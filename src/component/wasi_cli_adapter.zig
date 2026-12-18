@@ -1818,6 +1818,10 @@ fn isTransportManagedHeader(name: []const u8) bool {
 /// future the guest awaits (#488 cancel-propagation pattern). (#583 A2)
 pub const PendingHttpFetchShared = struct {
     done: std.atomic.Value(bool) = .{ .raw = false },
+    /// Flipped as soon as the outbound request body/trailers have flushed on
+    /// the wire so `Request::new`'s transmission future can settle before
+    /// waiting for a slow/streaming response body.
+    tx_done: std.atomic.Value(bool) = .{ .raw = false },
     cancelled: std.atomic.Value(bool) = .{ .raw = false },
     /// Worker fetches into this slot once before flipping `done`.
     /// Adapter takes ownership of `success.body` on settle and frees
@@ -2053,6 +2057,9 @@ pub const StagedHttpFetchP3 = struct {
 
 pub const PendingHttpFetchP3 = struct {
     armed: std.atomic.Value(bool) = .{ .raw = false },
+    /// Entry-level cancellation flag observed by both staged (`shared == null`)
+    /// and active worker fetches on `task.cancel` or future drop.
+    cancelled: std.atomic.Value(bool) = .{ .raw = false },
     /// Handle into `ComponentInstance.futures` of the async-future
     /// the guest is awaiting via `canon.lower (async)`.
     future_handle: u32,
@@ -2102,6 +2109,8 @@ const HttpFetchRequest = struct {
     trailers_names: [][]u8 = &.{},
     trailers_values: [][]u8 = &.{},
     use_chunked: bool = false,
+    /// Snapshotted CIDR allow-list enforced on initial connect and every redirect hop.
+    allow_list: []IpCidr = &.{},
     /// The `PendingHttpFetchShared` slot the worker will publish
     /// its outcome through.
     shared: *PendingHttpFetchShared,
@@ -2118,6 +2127,7 @@ const HttpFetchRequest = struct {
         if (self.trailers_names.len > 0) self.allocator.free(self.trailers_names);
         if (self.trailers_values.len > 0) self.allocator.free(self.trailers_values);
         if (self.trailers_buf.len > 0) self.allocator.free(self.trailers_buf);
+        if (self.allow_list.len > 0) self.allocator.free(self.allow_list);
         if (self.payload) |p| self.allocator.free(p);
     }
 };
@@ -3392,7 +3402,7 @@ fn mapHttpFetchError(err: anyerror) HttpErrorCode {
         // cancel lane can also surface from paths that map errors
         // generically, and every one of them must agree with the
         // drainer's `HTTP_request_denied` disposition.
-        error.HttpFetchCancelled => .HTTP_request_denied,
+        error.HttpFetchCancelled, error.HttpRequestDenied => .HTTP_request_denied,
         error.AccessDenied => .destination_IP_prohibited,
 
         // ── TLS (ConnectTcpError remaps `Connection.Tls.create` failures
@@ -3403,6 +3413,7 @@ fn mapHttpFetchError(err: anyerror) HttpErrorCode {
 
         // ── DNS / name resolution (`HostName.LookupError`) ─────────────────
         error.UnknownHostName,
+        error.NameTooLong,
         error.NameServerFailure,
         error.InvalidDnsARecord,
         error.InvalidDnsAAAARecord,
@@ -3893,6 +3904,127 @@ fn httpRedirectMethod(status: std.http.Status, method: std.http.Method) std.http
 /// payload-free requests follow up to `http_max_redirect_hops` hops
 /// and then fail with `error.TooManyHttpRedirects`, requests carrying a
 /// payload are never redirected and surface the 3xx response as-is.
+const max_http_trailers_count: usize = 256;
+const http_max_staged_body_bytes: usize = 64 * 1024 * 1024;
+
+fn isForbiddenOutboundTrailerName(name: []const u8) bool {
+    if (WasiCliAdapter.isHopByHopOrFramingHeader(name)) return true;
+    const extra = [_][]const u8{
+        "authorization",
+        "content-encoding",
+        "content-type",
+        "content-range",
+        "max-forwards",
+        "range",
+    };
+    for (extra) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    }
+    return false;
+}
+
+fn isSensitiveCrossOriginHeader(name: []const u8) bool {
+    return asciiEqualIgnoreCase(name, "authorization") or
+        asciiEqualIgnoreCase(name, "proxy-authorization") or
+        asciiEqualIgnoreCase(name, "cookie");
+}
+
+fn uriEffectivePort(uri: std.Uri) u16 {
+    if (uri.port) |p| return p;
+    if (asciiEqualIgnoreCase(uri.scheme, "https")) return 443;
+    return 80;
+}
+
+fn uriHostSlice(uri: std.Uri) ?[]const u8 {
+    const h = uri.host orelse return null;
+    const raw = switch (h) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    if (raw.len >= 2 and raw[0] == '[' and raw[raw.len - 1] == ']') {
+        return raw[1 .. raw.len - 1];
+    }
+    return raw;
+}
+
+fn urisSameOrigin(a: std.Uri, b: std.Uri) bool {
+    if (!asciiEqualIgnoreCase(a.scheme, b.scheme)) return false;
+    if (uriEffectivePort(a) != uriEffectivePort(b)) return false;
+    const ha = uriHostSlice(a) orelse return false;
+    const hb = uriHostSlice(b) orelse return false;
+    return asciiEqualIgnoreCase(ha, hb);
+}
+
+/// Enforce the configured `--allow-net` CIDR allow-list against a target URI
+/// before connecting (both initial request and every redirect hop).
+fn httpVerifyUriAllowedByCidrs(allow_list: []const IpCidr, io: std.Io, uri: std.Uri) !void {
+    if (allow_list.len == 0) return;
+    const host_str = uriHostSlice(uri) orelse return error.UriMissingHost;
+    if (host_str.len == 0) return error.UriMissingHost;
+    const port = uriEffectivePort(uri);
+
+    if (std.Io.net.IpAddress.parse(host_str, port)) |ip_addr| {
+        if (!WasiCliAdapter.templateAllows(allow_list, ip_addr)) return error.AccessDenied;
+        return;
+    } else |_| {}
+
+    const host = std.Io.net.HostName.init(host_str) catch return error.UnknownHostName;
+    var queue_buf: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&queue_buf);
+    try host.lookup(io, &queue, .{ .port = port });
+
+    var saw_any = false;
+    while (queue.getOneUncancelable(io)) |item| {
+        switch (item) {
+            .address => |addr| {
+                saw_any = true;
+                if (!WasiCliAdapter.templateAllows(allow_list, addr)) return error.AccessDenied;
+            },
+            .canonical_name => {},
+        }
+    } else |drain_err| switch (drain_err) {
+        error.Closed => {},
+    }
+    if (!saw_any) return error.UnknownHostName;
+}
+
+/// Panic-free parser for raw HTTP/1.1 chunked trailer bytes (`reader.trailers`).
+/// Unlike Zig 0.17.1 `std.http.HeaderIterator.next()`, this handles empty slices,
+/// bare `\n\n` line endings, and malformed lines without unwrapping null,
+/// validates field names/values, strips framing headers, and enforces size caps.
+fn parseHttpTrailerBlock(
+    allocator: Allocator,
+    raw_trailers: []const u8,
+    out: *std.ArrayListUnmanaged(HttpFieldEntry),
+) !void {
+    if (raw_trailers.len == 0) return;
+    var total_bytes: usize = 0;
+    var pos: usize = 0;
+    while (pos < raw_trailers.len) {
+        const nl = std.mem.indexOfScalarPos(u8, raw_trailers, pos, '\n') orelse raw_trailers.len;
+        var line = raw_trailers[pos..nl];
+        pos = if (nl < raw_trailers.len) nl + 1 else raw_trailers.len;
+        if (line.len > 0 and line[line.len - 1] == '\r') {
+            line = line[0 .. line.len - 1];
+        }
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = line[0..colon];
+        if (name.len == 0) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (!isValidFieldName(name) or !isValidFieldValue(value)) continue;
+        if (isTransportManagedHeader(name) or WasiCliAdapter.isHopByHopOrFramingHeader(name)) continue;
+        if (out.items.len >= max_http_trailers_count) return error.HttpHeadersOversize;
+        total_bytes += name.len + value.len;
+        if (total_bytes > max_http_header_bytes) return error.HttpHeadersOversize;
+        const name_copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_copy);
+        const value_copy = try allocator.dupe(u8, value);
+        errdefer allocator.free(value_copy);
+        try out.append(allocator, .{ .name = name_copy, .value = value_copy });
+    }
+}
+
 fn httpClientLowLevelFetch(
     allocator: Allocator,
     io: std.Io,
@@ -3903,7 +4035,7 @@ fn httpClientLowLevelFetch(
     options: HttpFetchOptions,
     cancelled: ?*std.atomic.Value(bool),
 ) anyerror!HttpLowLevelFetchResult {
-    return httpClientLowLevelFetchWithTrailers(allocator, io, url, method, extra_headers, payload, &.{}, false, options, cancelled);
+    return httpClientLowLevelFetchWithTrailers(allocator, io, url, method, extra_headers, payload, &.{}, false, null, null, null, options, cancelled);
 }
 
 fn httpClientLowLevelFetchWithTrailers(
@@ -3915,6 +4047,9 @@ fn httpClientLowLevelFetchWithTrailers(
     payload: ?[]const u8,
     req_trailers: []const std.http.Header,
     use_chunked: bool,
+    allow_list: ?[]const IpCidr,
+    tx_done: ?*std.atomic.Value(bool),
+    waker: ?Waker,
     options: HttpFetchOptions,
     cancelled: ?*std.atomic.Value(bool),
 ) anyerror!HttpLowLevelFetchResult {
@@ -3943,16 +4078,26 @@ fn httpClientLowLevelFetchWithTrailers(
     // A request carrying a payload is not repeatable, so it is never
     // redirected and the 3xx reaches the guest verbatim — the same
     // outcome the previous `.unhandled` redirect behavior produced.
-    const chunked_mode = use_chunked or req_trailers.len > 0;
+    var safe_trailers: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    defer safe_trailers.deinit(allocator);
+    for (req_trailers) |t| {
+        if (isForbiddenOutboundTrailerName(t.name)) continue;
+        try safe_trailers.append(allocator, t);
+    }
+    const chunked_mode = use_chunked or safe_trailers.items.len > 0;
     var filtered_hdrs: std.ArrayListUnmanaged(std.http.Header) = .empty;
     defer filtered_hdrs.deinit(allocator);
-    const effective_headers: []const std.http.Header = if (chunked_mode) blk: {
-        for (extra_headers) |h| {
-            if (asciiEqualIgnoreCase(h.name, "content-length") or asciiEqualIgnoreCase(h.name, "transfer-encoding")) continue;
-            try filtered_hdrs.append(allocator, h);
+    var cross_origin_hdrs: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    defer cross_origin_hdrs.deinit(allocator);
+    for (extra_headers) |h| {
+        if (WasiCliAdapter.isHopByHopOrFramingHeader(h.name)) continue;
+        try filtered_hdrs.append(allocator, h);
+        if (!isSensitiveCrossOriginHeader(h.name)) {
+            try cross_origin_hdrs.append(allocator, h);
         }
-        break :blk filtered_hdrs.items;
-    } else extra_headers;
+    }
+    const initial_uri = uri;
+    var strip_sensitive_headers = false;
     var hops_remaining: u16 = if (payload == null and !chunked_mode) http_max_redirect_hops else 0;
 
     while (true) {
@@ -3969,13 +4114,20 @@ fn httpClientLowLevelFetchWithTrailers(
         // happen inside `connectTcpOptions`, so a cancel that arrives
         // while the worker is parked there is only observable if this
         // hop went through the raced helper.
+        if (allow_list) |cidrs| {
+            try httpVerifyUriAllowedByCidrs(cidrs, io, uri);
+        }
+        const hop_headers: []const std.http.Header = if (strip_sensitive_headers)
+            cross_origin_hdrs.items
+        else
+            filtered_hdrs.items;
         const connect_timeout = options.connectTimeout();
         const connection = if (connect_timeout == .none and cancelled == null)
             null
         else
             try httpClientConnectWithTimeout(&client, uri, connect_timeout, cancelled);
         var req = client.request(hop_method, uri, .{
-            .extra_headers = effective_headers,
+            .extra_headers = hop_headers,
             .keep_alive = false,
             .connection = connection,
             // The adapter owns the redirect loop; see the doc comment.
@@ -4027,7 +4179,7 @@ fn httpClientLowLevelFetchWithTrailers(
                 std.http.BodyWriter.endChunked,
                 io,
                 cancelled,
-                .{ &body_writer, std.http.BodyWriter.EndChunkedOptions{ .trailers = req_trailers } },
+                .{ &body_writer, std.http.BodyWriter.EndChunkedOptions{ .trailers = safe_trailers.items } },
             );
             try httpRunGuarded(
                 std.http.Client.Connection.flush,
@@ -4035,6 +4187,10 @@ fn httpClientLowLevelFetchWithTrailers(
                 cancelled,
                 .{req.connection.?},
             );
+            if (tx_done) |td| {
+                td.store(true, .release);
+                if (waker) |w| w.signal();
+            }
         } else if (payload) |p| {
             req.transfer_encoding = .{ .content_length = p.len };
             var body_writer = try httpRunGuarded(
@@ -4066,6 +4222,10 @@ fn httpClientLowLevelFetchWithTrailers(
                 cancelled,
                 .{req.connection.?},
             );
+            if (tx_done) |td| {
+                td.store(true, .release);
+                if (waker) |w| w.signal();
+            }
         } else {
             try httpRunGuarded(
                 std.http.Client.Request.sendBodiless,
@@ -4091,7 +4251,7 @@ fn httpClientLowLevelFetchWithTrailers(
             .{ &req, no_redirect_buffer },
         );
 
-        if (response.head.status.class() == .redirect and payload == null) {
+        if (response.head.status.class() == .redirect and payload == null and !chunked_mode) {
             if (hops_remaining == 0) return error.TooManyHttpRedirects;
 
             const location = response.head.location orelse
@@ -4102,17 +4262,26 @@ fn httpClientLowLevelFetchWithTrailers(
                 error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
                 else => return error.HttpRedirectLocationInvalid,
             };
+            // Reject HTTPS -> HTTP downgrade redirects.
+            if (asciiEqualIgnoreCase(uri.scheme, "https") and asciiEqualIgnoreCase(next_uri.scheme, "http")) {
+                return error.HttpRequestDenied;
+            }
+            if (!urisSameOrigin(initial_uri, next_uri)) {
+                strip_sensitive_headers = true;
+            }
 
-            // Suppress the body drain `Request.deinit` performs for a
-            // half-read response. This hop's connection is never reused
-            // (`keep_alive = false`), and that discard would be an
-            // unbounded read sitting outside every WIT budget.
             if (req.connection) |conn| conn.closing = true;
 
             hop_method = httpRedirectMethod(response.head.status, hop_method);
             uri = next_uri;
             hops_remaining -= 1;
             continue;
+        }
+
+        if (tx_done) |td| {
+            if (!td.swap(true, .acq_rel)) {
+                if (waker) |w| w.signal();
+            }
         }
 
         // Snapshot headers BEFORE invoking `response.reader(...)` — that
@@ -4206,15 +4375,7 @@ fn httpClientLowLevelFetchWithTrailers(
             trl_list.deinit(allocator);
         }
         if (response.request.reader.state == .ready and response.request.reader.trailers.len > 0) {
-            var tit = response.iterateTrailers();
-            while (tit.next()) |t| {
-                if (isTransportManagedHeader(t.name)) continue;
-                const name_copy = try allocator.dupe(u8, t.name);
-                errdefer allocator.free(name_copy);
-                const value_copy = try allocator.dupe(u8, t.value);
-                errdefer allocator.free(value_copy);
-                try trl_list.append(allocator, .{ .name = name_copy, .value = value_copy });
-            }
+            try parseHttpTrailerBlock(allocator, response.request.reader.trailers, &trl_list);
         }
 
         var body_al = aw.toArrayList();
@@ -12177,6 +12338,9 @@ pub const WasiCliAdapter = struct {
             req.payload,
             req.trailers_buf,
             req.use_chunked,
+            if (req.allow_list.len > 0) req.allow_list else null,
+            &shared.tx_done,
+            shared.waker,
             req.options,
             &shared.cancelled,
         ) catch |err| switch (err) {
@@ -12457,6 +12621,9 @@ pub const WasiCliAdapter = struct {
             null;
         errdefer if (payload_copy) |p| self.allocator.free(p);
 
+        const allow_copy: []IpCidr = if (self.sockets_allow_list_template.len > 0) try self.allocator.dupe(IpCidr, self.sockets_allow_list_template) else &.{};
+        errdefer if (allow_copy.len > 0) self.allocator.free(allow_copy);
+
         const shared = try self.allocator.create(PendingHttpFetchShared);
         errdefer self.allocator.destroy(shared);
         shared.* = .{};
@@ -12479,6 +12646,7 @@ pub const WasiCliAdapter = struct {
             .headers_names = names,
             .headers_values = values,
             .payload = payload_copy,
+            .allow_list = allow_copy,
             .shared = shared,
         };
 
@@ -12596,6 +12764,9 @@ pub const WasiCliAdapter = struct {
             null;
         errdefer if (payload_copy) |p| self.allocator.free(p);
 
+        const allow_copy: []IpCidr = if (self.sockets_allow_list_template.len > 0) try self.allocator.dupe(IpCidr, self.sockets_allow_list_template) else &.{};
+        errdefer if (allow_copy.len > 0) self.allocator.free(allow_copy);
+
         const shared = try self.allocator.create(PendingHttpFetchShared);
         errdefer self.allocator.destroy(shared);
         shared.* = .{};
@@ -12618,6 +12789,7 @@ pub const WasiCliAdapter = struct {
             .trailers_names = t_names,
             .trailers_values = t_values,
             .use_chunked = use_chunked,
+            .allow_list = allow_copy,
             .shared = shared,
         };
 
@@ -12685,19 +12857,20 @@ pub const WasiCliAdapter = struct {
         trailers_future_handle: u32,
         tx_future_handle: ?u32,
     ) !u32 {
+        var owned_by_staged = false;
         const url_copy = try self.allocator.dupe(u8, url);
-        errdefer self.allocator.free(url_copy);
+        errdefer if (!owned_by_staged) self.allocator.free(url_copy);
         const names = try self.allocator.alloc([]u8, headers.len);
-        errdefer self.allocator.free(names);
+        errdefer if (!owned_by_staged) self.allocator.free(names);
         const values = try self.allocator.alloc([]u8, headers.len);
-        errdefer self.allocator.free(values);
+        errdefer if (!owned_by_staged) self.allocator.free(values);
         const header_buf = try self.allocator.alloc(std.http.Header, headers.len);
-        errdefer self.allocator.free(header_buf);
+        errdefer if (!owned_by_staged) self.allocator.free(header_buf);
         var filled: usize = 0;
-        errdefer {
+        errdefer if (!owned_by_staged) {
             for (names[0..filled]) |n| self.allocator.free(n);
             for (values[0..filled]) |v| self.allocator.free(v);
-        }
+        };
         while (filled < headers.len) : (filled += 1) {
             names[filled] = try self.allocator.dupe(u8, headers[filled].name);
             values[filled] = try self.allocator.dupe(u8, headers[filled].value);
@@ -12714,6 +12887,7 @@ pub const WasiCliAdapter = struct {
             .body_stream_handle = body_stream_handle,
             .trailers_future_handle = trailers_future_handle,
         };
+        owned_by_staged = true;
         errdefer {
             staged.deinit(self.allocator);
             self.allocator.destroy(staged);
@@ -12744,6 +12918,32 @@ pub const WasiCliAdapter = struct {
         return std.enums.fromInt(HttpErrorCode, disc) orelse .internal_error;
     }
 
+    fn futureHandleLive(ci: *ComponentInstance, h: u32) bool {
+        if (ci.futures.acquire(h)) |initial| {
+            var l = initial;
+            l.release();
+            return true;
+        }
+        return false;
+    }
+
+    fn abortStagedHttpFetchP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        operation_handle: u32,
+        entry: *PendingHttpFetchP3,
+        code: HttpErrorCode,
+        allocator: Allocator,
+    ) void {
+        if (!self.pending_http_fetches_p3.remove(operation_handle)) return;
+        self.settleTxFutureP3(ci, entry.tx_future_handle, code, allocator);
+        const bytes = self.lowerHttpP3ClientSendErr(code) catch {
+            closeFutureAfterSettleFailure(ci, entry.future_handle);
+            return;
+        };
+        settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
+    }
+
     fn advanceStagedHttpFetchP3(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
@@ -12754,18 +12954,57 @@ pub const WasiCliAdapter = struct {
         const entry = operation_lease.value();
         const staged = entry.staging orelse return;
 
+        // 0. Honor `task.cancel` or dropped response future before sending on wire.
+        if (entry.cancelled.load(.acquire) or !futureHandleLive(ci, entry.future_handle)) {
+            self.abortStagedHttpFetchP3(ci, operation_handle, entry, .HTTP_request_denied, allocator);
+            return;
+        }
+
         // 1. Drain guest body stream until EOF (write_closed).
         if (staged.body_stream_handle) |sh| {
             if (ci.streams.acquire(sh)) |initial_sl| {
                 var sl = initial_sl;
                 const s = sl.value();
+                var drain_err: ?HttpErrorCode = null;
+                var notify_write_waitable: ?async_mod.WaitableRegistration = null;
+                var notify_write_count: u32 = 0;
                 if (s.buffer.items.len > 0) {
-                    staged.staged_body.appendSlice(self.allocator, s.buffer.items) catch {};
-                    s.buffer.clearRetainingCapacity();
+                    const next_len = staged.staged_body.items.len +| s.buffer.items.len;
+                    if (next_len > http_max_staged_body_bytes) {
+                        drain_err = .HTTP_request_body_size;
+                    } else if (staged.staged_body.appendSlice(self.allocator, s.buffer.items)) |_| {
+                        s.buffer.clearRetainingCapacity();
+                    } else |_| {
+                        drain_err = .internal_error;
+                    }
+                }
+                if (drain_err == null) {
+                    if (s.pending_write) |pw| {
+                        const byte_len = std.math.mul(u32, pw.count, pw.elem_size) catch 0;
+                        const pw_bytes = ci.readGuestBytes(pw.guest_ptr, byte_len) orelse &.{};
+                        const next_len = staged.staged_body.items.len +| pw_bytes.len;
+                        if (next_len > http_max_staged_body_bytes) {
+                            drain_err = .HTTP_request_body_size;
+                        } else if (staged.staged_body.appendSlice(self.allocator, pw_bytes)) |_| {
+                            s.pending_write = null;
+                            s.write_ready = true;
+                            notify_write_waitable = s.write_waitable;
+                            notify_write_count = pw.count;
+                        } else |_| {
+                            drain_err = .internal_error;
+                        }
+                    }
                 }
                 const closed = s.write_closed;
-                if (closed) s.read_closed = true;
+                if (closed and drain_err == null) s.read_closed = true;
                 sl.release();
+                if (notify_write_waitable) |ww| {
+                    _ = ci.notifyWaitable(ww, async_canon.packStatus(.completed, notify_write_count));
+                }
+                if (drain_err) |code| {
+                    self.abortStagedHttpFetchP3(ci, operation_handle, entry, code, allocator);
+                    return;
+                }
                 if (closed) {
                     staged.body_stream_handle = null;
                 } else {
@@ -12781,17 +13020,15 @@ pub const WasiCliAdapter = struct {
         switch (decoded) {
             .pending => return, // guest still resolving trailers
             .err => |err_disc| {
-                const code = httpErrorCodeFromDisc(err_disc);
-                if (!self.pending_http_fetches_p3.remove(operation_handle)) return;
-                self.settleTxFutureP3(ci, entry.tx_future_handle, code, allocator);
-                const bytes = self.lowerHttpP3ClientSendErr(code) catch {
-                    closeFutureAfterSettleFailure(ci, entry.future_handle);
-                    return;
-                };
-                settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
+                self.abortStagedHttpFetchP3(ci, operation_handle, entry, httpErrorCodeFromDisc(err_disc), allocator);
                 return;
             },
             .none, .dropped, .fields => {
+                // Re-check cancellation atomically right before spawning worker.
+                if (entry.cancelled.load(.acquire) or !futureHandleLive(ci, entry.future_handle)) {
+                    self.abortStagedHttpFetchP3(ci, operation_handle, entry, .HTTP_request_denied, allocator);
+                    return;
+                }
                 var req_trailers: std.ArrayListUnmanaged(std.http.Header) = .empty;
                 defer req_trailers.deinit(self.allocator);
                 var fields_lease: ?HttpFieldsLease = null;
@@ -12801,7 +13038,11 @@ pub const WasiCliAdapter = struct {
                     if (fields_lease) |*fl| {
                         const tf = fl.value().*;
                         for (tf.entries.items) |e| {
-                            req_trailers.append(self.allocator, .{ .name = e.name, .value = e.value }) catch break;
+                            if (isForbiddenOutboundTrailerName(e.name)) continue;
+                            req_trailers.append(self.allocator, .{ .name = e.name, .value = e.value }) catch {
+                                self.abortStagedHttpFetchP3(ci, operation_handle, entry, .internal_error, allocator);
+                                return;
+                            };
                         }
                     }
                 }
@@ -12819,16 +13060,13 @@ pub const WasiCliAdapter = struct {
                     use_chunked,
                     staged.options,
                 ) catch {
-                    if (!self.pending_http_fetches_p3.remove(operation_handle)) return;
-                    self.settleTxFutureP3(ci, entry.tx_future_handle, .internal_error, allocator);
-                    const bytes = self.lowerHttpP3ClientSendErr(.internal_error) catch {
-                        closeFutureAfterSettleFailure(ci, entry.future_handle);
-                        return;
-                    };
-                    settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
+                    self.abortStagedHttpFetchP3(ci, operation_handle, entry, .internal_error, allocator);
                     return;
                 };
                 const locked = operation_lease.lock();
+                if (locked.cancelled.load(.acquire)) {
+                    started.shared.cancelled.store(true, .release);
+                }
                 locked.thread = started.thread;
                 locked.shared = started.shared;
                 const old_staged = locked.staging;
@@ -12885,6 +13123,13 @@ pub const WasiCliAdapter = struct {
                 continue;
             };
             if (!shared.done.load(.acquire)) {
+                if (shared.tx_done.load(.acquire) and entry.tx_future_handle != null) {
+                    const locked_tx = operation_lease.lock();
+                    const tx_h = locked_tx.tx_future_handle;
+                    locked_tx.tx_future_handle = null;
+                    operation_lease.unlock();
+                    self.settleTxFutureP3(ci, tx_h, null, allocator);
+                }
                 operation_lease.release();
                 continue;
             }
@@ -12968,10 +13213,11 @@ pub const WasiCliAdapter = struct {
 
         switch (shared.outcome) {
             .success => |s| {
+                // `buildHttpResponseP3FromBody` unconditionally takes ownership
+                // of `s.body`, `s.headers`, and `s.trailers` and frees any
+                // un-transferred pieces on failure — never free them here.
                 const resp_h = self.buildHttpResponseP3FromBody(ci, s.status, s.body, s.headers, s.trailers) catch {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                    if (s.trailers.len > 0) freeOwnedHttpHeaders(self.allocator, s.trailers);
+                    self.settleTxFutureP3(ci, entry.tx_future_handle, .internal_error, allocator);
                     const bytes = self.lowerHttpP3ClientSendErr(.internal_error) catch {
                         closeFutureAfterSettleFailure(ci, entry.future_handle);
                         return;
@@ -12979,10 +13225,9 @@ pub const WasiCliAdapter = struct {
                     settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
                     return;
                 };
-                // Ownership of `s.body` and `s.headers` transferred
-                // into the response resources by
-                // `buildHttpResponseP3FromBody` — do NOT free here.
                 const bytes = self.lowerHttpP3ClientSendOk(resp_h) catch {
+                    _ = self.http_responses_p3.remove(resp_h);
+                    self.settleTxFutureP3(ci, entry.tx_future_handle, .internal_error, allocator);
                     const bytes_err = self.lowerHttpP3ClientSendErr(.internal_error) catch {
                         closeFutureAfterSettleFailure(ci, entry.future_handle);
                         return;
@@ -13004,12 +13249,11 @@ pub const WasiCliAdapter = struct {
         }
     }
 
-    /// Build an `HttpResponseP3` resource plus its body stream,
-    /// headers, and trailers/transmission futures from the worker's
-    /// published outcome. On success both `body` and `headers`
-    /// ownership transfers into the response resources — caller must
-    /// NOT free them on the happy path. On failure the caller is
-    /// responsible for freeing both. (#589 / #583 A4)
+    /// Build an `HttpResponseP3` resource plus its body stream, headers, and
+    /// trailers/transmission futures from the worker's published outcome.
+    /// Unconditionally takes ownership of `body`, `headers`, and `trailers`,
+    /// freeing every un-published slice and rolling back published table slots
+    /// on any error so callers never double-free.
     fn buildHttpResponseP3FromBody(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
@@ -13018,32 +13262,47 @@ pub const WasiCliAdapter = struct {
         headers: []HttpFieldEntry,
         trailers: []HttpFieldEntry,
     ) !u32 {
+        var body_owned = true;
+        defer if (body_owned) self.allocator.free(body);
+        var headers_owned = true;
+        defer if (headers_owned) freeOwnedHttpHeaders(self.allocator, headers);
+        var trailers_owned = trailers.len > 0;
+        defer if (trailers_owned) freeOwnedHttpHeaders(self.allocator, trailers);
+
         // Body stream — pre-filled + write-closed (guest reads to EOF).
         const body_stream_h = ci.allocAsyncHandle();
         var body_stream: async_mod.AsyncStream = .{ .elem_type_idx = 0 };
         body_stream.buffer = std.ArrayListUnmanaged(u8).fromOwnedSlice(body);
         body_stream.write_closed = true;
         try ci.streams.put(ci.allocator, body_stream_h, body_stream);
+        body_owned = false;
         errdefer _ = ci.streams.remove(body_stream_h);
 
         // Trailers future — settled to canonical `ok(some(fields))` when the
         // server emitted chunked response trailers, or `ok(none)` otherwise.
+        var trailers_fields_h: ?u32 = null;
+        errdefer if (trailers_fields_h) |h| {
+            _ = self.http_fields_table.remove(h);
+        };
         const trailers_h: u32 = if (trailers.len > 0) blk: {
             const tf = try self.allocator.create(HttpFields);
             tf.* = .{
                 .entries = std.ArrayListUnmanaged(HttpFieldEntry).fromOwnedSlice(trailers),
                 .immutable = true,
             };
+            trailers_owned = false;
             const tf_h = self.pushHttpFields(tf) catch |err| {
                 tf.deinit(self.allocator);
                 self.allocator.destroy(tf);
                 return err;
             };
+            trailers_fields_h = tf_h;
             const reg = httpP3TypeRegistry();
             const vt: ctypes.ValType = .{ .result = HTTP_P3_RESULT_OPTION_TRAILERS_IDX };
             const size = abi.sizeOfType(reg, vt);
             const payload_buf = try ci.allocator.alloc(u8, size);
-            errdefer ci.allocator.free(payload_buf);
+            var payload_owned = true;
+            errdefer if (payload_owned) ci.allocator.free(payload_buf);
             @memset(payload_buf, 0);
             var h_iv = InterfaceValue{ .handle = tf_h };
             var opt_iv = InterfaceValue{ .option_val = .{ .is_some = true, .payload = &h_iv } };
@@ -13056,25 +13315,23 @@ pub const WasiCliAdapter = struct {
                 .write_closed = true,
                 .payload = payload_buf,
             });
+            payload_owned = false;
             break :blk fh;
         } else try allocReadyHttpP3OkNoneTrailersFuture(ci);
         errdefer _ = ci.futures.remove(trailers_h);
 
-        // Lift response headers into an `HttpFields` resource (#583 A4).
-        // `headers` was allocated with `self.allocator` by
-        // `httpClientLowLevelFetch`, so it splices directly as the
-        // field's backing storage; transport-managed headers
-        // (Content-Length, Connection, …) are already stripped by
-        // `isTransportManagedHeader`.
+        // Lift response headers into an `HttpFields` resource.
         const resp_fields = try self.allocator.create(HttpFields);
         resp_fields.* = .{
             .entries = std.ArrayListUnmanaged(HttpFieldEntry).fromOwnedSlice(headers),
         };
+        headers_owned = false;
         const resp_fields_h = self.pushHttpFields(resp_fields) catch |err| {
             resp_fields.deinit(self.allocator);
             self.allocator.destroy(resp_fields);
             return err;
         };
+        errdefer _ = self.http_fields_table.remove(resp_fields_h);
 
         const tx_h = try allocReadyHttpP3UnitOkFuture(ci);
         errdefer _ = ci.futures.remove(tx_h);
@@ -13600,6 +13857,7 @@ pub const WasiCliAdapter = struct {
                 var lease = self.pending_http_fetches_p3.acquire(operation_handle) orelse continue;
                 const entry = lease.value();
                 if (entry.armed.load(.acquire) and entry.ci == ci) {
+                    entry.cancelled.store(true, .release);
                     if (entry.shared) |shared| shared.cancelled.store(true, .release);
                 }
                 lease.release();
@@ -13645,6 +13903,7 @@ pub const WasiCliAdapter = struct {
                     entry.ci == ci and
                     entry.future_handle == future_handle)
                 {
+                    entry.cancelled.store(true, .release);
                     if (entry.shared) |shared| shared.cancelled.store(true, .release);
                 }
                 lease.release();
@@ -28399,7 +28658,11 @@ pub const WasiCliAdapter = struct {
             if (trl_lease) |*tl| {
                 const tf = tl.value().*;
                 for (tf.entries.items) |e| {
-                    req_trailers.append(self.allocator, .{ .name = e.name, .value = e.value }) catch break;
+                    if (isForbiddenOutboundTrailerName(e.name)) continue;
+                    req_trailers.append(self.allocator, .{ .name = e.name, .value = e.value }) catch {
+                        self.settleTxFutureP3(ci, r.transmission_future_handle, .internal_error, ci.allocator);
+                        return self.httpClientSendP3DenyDeferred(ci, results, .internal_error);
+                    };
                 }
             }
         }
@@ -64763,4 +65026,94 @@ test "wasi:http/filter@0.3.3: FilterRequestP3Outcome decoding and filter-action 
     // err(HTTP-request-denied = 15)
     const err_out = WasiCliAdapter.FilterRequestP3Outcome.fromTaskReturnValues(&.{ 1, 15, 0 });
     try testing.expectEqual(WasiCliAdapter.FilterRequestP3Outcome{ .err = 15 }, err_out);
+}
+
+test "wasi:http hardening: parseHttpTrailerBlock handles bare LF endings, strips framing headers, and never panics" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayListUnmanaged(HttpFieldEntry) = .empty;
+    defer {
+        for (out.items) |e| {
+            alloc.free(e.name);
+            alloc.free(e.value);
+        }
+        out.deinit(alloc);
+    }
+
+    try parseHttpTrailerBlock(alloc, "X-Check: ok\nContent-Length: 99\nTransfer-Encoding: chunked\nX-Good: val\n\n", &out);
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    try std.testing.expectEqualStrings("X-Check", out.items[0].name);
+    try std.testing.expectEqualStrings("ok", out.items[0].value);
+    try std.testing.expectEqualStrings("X-Good", out.items[1].name);
+    try std.testing.expectEqualStrings("val", out.items[1].value);
+
+    var empty_out: std.ArrayListUnmanaged(HttpFieldEntry) = .empty;
+    defer empty_out.deinit(alloc);
+    try parseHttpTrailerBlock(alloc, "", &empty_out);
+    try parseHttpTrailerBlock(alloc, "malformed-no-colon\n:empty-name\n\n", &empty_out);
+    try std.testing.expectEqual(@as(usize, 0), empty_out.items.len);
+}
+
+test "wasi:http hardening: httpVerifyUriAllowedByCidrs enforces --allow-net CIDR boundaries" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const loopback_cidrs = [_]IpCidr{
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 0 }, .prefix = 8 } },
+    };
+    const allowed_uri = try std.Uri.parse("http://127.0.0.1:8080/ok");
+    try httpVerifyUriAllowedByCidrs(&loopback_cidrs, io, allowed_uri);
+
+    const metadata_uri = try std.Uri.parse("http://169.254.169.254/latest/meta-data/");
+    try std.testing.expectError(error.AccessDenied, httpVerifyUriAllowedByCidrs(&loopback_cidrs, io, metadata_uri));
+
+    const rfc1918_uri = try std.Uri.parse("http://10.0.0.1:80/internal");
+    try std.testing.expectError(error.AccessDenied, httpVerifyUriAllowedByCidrs(&loopback_cidrs, io, rfc1918_uri));
+}
+
+test "wasi:http hardening: cancelling a staged P3 fetch settles denied without spawning worker" {
+    const alloc = std.testing.allocator;
+    var adapter = WasiCliAdapter.init(alloc);
+    defer adapter.deinit();
+
+    var dummy_comp: ctypes.Component = .{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{},
+        .exports = &.{},
+    };
+    const ci = try instance_mod.instantiate(&dummy_comp, alloc);
+    defer ci.deinit();
+
+    const body_sh = ci.allocAsyncHandle();
+    try ci.streams.put(ci.allocator, body_sh, .{ .elem_type_idx = 0, .write_closed = false });
+    const trl_fh = ci.allocAsyncHandle();
+    try ci.futures.put(ci.allocator, trl_fh, .{ .elem_type_idx = 0, .state = .pending });
+    const tx_fh = ci.allocAsyncHandle();
+    try ci.futures.put(ci.allocator, tx_fh, .{ .elem_type_idx = 0, .state = .pending });
+
+    const fh = try adapter.spawnStagedHttpFetchPendingP3(
+        ci,
+        "http://127.0.0.1:1/never-sent",
+        .POST,
+        &.{},
+        .{},
+        body_sh,
+        trl_fh,
+        tx_fh,
+    );
+
+    WasiCliAdapter.cancelPendingHttpFetchForFuture(&adapter, ci, fh);
+    adapter.drainPendingHttpFetchesP3(ci, alloc);
+
+    const remaining = try adapter.pending_http_fetches_p3.snapshotHandles(alloc);
+    defer alloc.free(remaining);
+    try std.testing.expectEqual(@as(usize, 0), remaining.len);
+
+    var tx_lease = ci.futures.acquire(tx_fh).?;
+    defer tx_lease.release();
+    try std.testing.expect(tx_lease.value().state == .ready);
 }
