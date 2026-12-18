@@ -268,7 +268,7 @@ fn executeCore(
                     break;
                 }
                 const remaining_ms: u32 = @intCast(@min(5000, @divTrunc(remaining_ns + 999_999, 1_000_000)));
-                var response = http.request(io, url, request.method, remaining_ms) catch |err| {
+                var response = http.requestWithOptions(io, url, request.method, request.request_headers, request.request_body, remaining_ms) catch |err| {
                     try appendFailure(allocator, &failures, "HTTP request failed: {s}", .{@errorName(err)});
                     break;
                 };

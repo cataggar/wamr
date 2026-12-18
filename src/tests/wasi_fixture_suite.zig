@@ -189,7 +189,7 @@ test "pinned fixture manifests and unfiltered counts" {
         .{ .path = "tests/wasi-testsuite/tests/c/testsuite/wasm32-wasip1", .name = "WASI C tests [wasm32-wasip1]", .version = .wasip1, .count = 14 },
         .{ .path = "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip1", .name = "WASI Rust tests [wasm32-wasip1]", .version = .wasip1, .count = 46 },
         .{ .path = "tests/wasi-testsuite/tests/assemblyscript/testsuite/wasm32-wasip1", .name = "WASI AssemblyScript tests [wasm32-wasip1]", .version = .wasip1, .count = 12 },
-        .{ .path = "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip3", .name = "WASI Rust tests [wasm32-wasip3]", .version = .wasip3, .count = 41 },
+        .{ .path = "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip3", .name = "WASI Rust tests [wasm32-wasip3]", .version = .wasip3, .count = 55 },
     };
     for (roots) |root| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

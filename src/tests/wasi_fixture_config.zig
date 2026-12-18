@@ -14,9 +14,31 @@ pub const Run = struct {
 };
 pub const Env = struct { name: []const u8, value: []const u8 };
 pub const Stream = struct { id: []const u8, payload: []const u8 = "" };
+pub const EndpointMode = enum { static, echo_body, echo_headers };
+pub const ServerKind = enum { listening, closed };
+pub const EndpointResponse = struct {
+    status: i64 = 200,
+    headers: []const Env = &.{},
+    body: []const u8 = "",
+    chunks: ?[]const []const u8 = null,
+    trailers: []const Env = &.{},
+};
+pub const Endpoint = struct {
+    method: []const u8 = "GET",
+    path: []const u8 = "/",
+    mode: EndpointMode = .static,
+    response: ?EndpointResponse = null,
+};
+pub const Server = struct {
+    name: []const u8,
+    kind: ServerKind = .listening,
+    endpoints: []const Endpoint = &.{},
+};
 pub const Request = struct {
     method: []const u8 = "GET",
     path: []const u8 = "/",
+    request_headers: []const Env = &.{},
+    request_body: []const u8 = "",
     status: i64 = 200,
     headers: []const Env = &.{},
     body: []const u8 = "",
@@ -36,6 +58,7 @@ pub const Config = struct {
     operations: []const Operation,
     proposals: []const Proposal = &.{},
     world: World = .cli_command,
+    servers: []const Server = &.{},
     debug: bool = false,
 };
 
@@ -105,7 +128,12 @@ fn parseRun(allocator: Allocator, map: Object) !Run {
 }
 
 fn parseRequest(allocator: Allocator, map: Object) !Request {
-    var result: Request = .{ .method = try text(map, "method", "GET"), .path = try text(map, "path", "/") };
+    var result: Request = .{
+        .method = try text(map, "method", "GET"),
+        .path = try text(map, "path", "/"),
+        .request_headers = try envEntries(allocator, map.get("headers")),
+        .request_body = try text(map, "body", ""),
+    };
     if (map.get("response")) |value| {
         const response = try object(value);
         result.status = try integer(response, "status", 200);
@@ -113,6 +141,93 @@ fn parseRequest(allocator: Allocator, map: Object) !Request {
         result.body = try text(response, "body", "");
     }
     return result;
+}
+
+fn isValidHttpMethod(method: []const u8) bool {
+    const allowed = [_][]const u8{ "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS" };
+    for (allowed) |m| if (std.ascii.eqlIgnoreCase(method, m)) return true;
+    return false;
+}
+
+fn isValidServerName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+fn parseEndpointResponse(allocator: Allocator, value: ?Value) !EndpointResponse {
+    const raw = value orelse return .{};
+    if (raw == .string) return .{ .body = raw.string };
+    const map = try object(raw);
+    const has_body = map.contains("body");
+    const chunks_val = map.get("chunks");
+    var chunks: ?[]const []const u8 = null;
+    if (chunks_val) |cv| {
+        if (cv != .null) {
+            if (has_body) return error.InvalidEndpointResponse;
+            chunks = try strings(allocator, cv);
+        }
+    }
+    const trailers = try envEntries(allocator, map.get("trailers"));
+    if (trailers.len > 0 and chunks == null) return error.InvalidEndpointResponse;
+    return .{
+        .status = try integer(map, "status", 200),
+        .headers = try envEntries(allocator, map.get("headers")),
+        .body = try text(map, "body", ""),
+        .chunks = chunks,
+        .trailers = trailers,
+    };
+}
+
+fn parseEndpoint(allocator: Allocator, value: Value) !Endpoint {
+    const map = try object(value);
+    const raw_method = try text(map, "method", "GET");
+    if (!isValidHttpMethod(raw_method)) return error.UnsupportedHttpMethod;
+    const method = try allocator.alloc(u8, raw_method.len);
+    _ = std.ascii.upperString(method, raw_method);
+    const path = try text(map, "path", "/");
+    const mode_str = try text(map, "mode", "static");
+    const mode: EndpointMode = if (std.mem.eql(u8, mode_str, "static"))
+        .static
+    else if (std.mem.eql(u8, mode_str, "echo-body"))
+        .echo_body
+    else if (std.mem.eql(u8, mode_str, "echo-headers"))
+        .echo_headers
+    else
+        return error.UnsupportedEndpointMode;
+    if (mode != .static) {
+        if (map.contains("response")) return error.InvalidEndpointResponse;
+        return .{ .method = method, .path = path, .mode = mode, .response = null };
+    }
+    return .{
+        .method = method,
+        .path = path,
+        .mode = .static,
+        .response = try parseEndpointResponse(allocator, map.get("response")),
+    };
+}
+
+fn parseServer(allocator: Allocator, value: Value) !Server {
+    const map = try object(value);
+    const name = try string(map.get("name") orelse return error.InvalidServerName);
+    if (!isValidServerName(name)) return error.InvalidServerName;
+    const kind_str = try text(map, "kind", "listening");
+    const kind: ServerKind = if (std.mem.eql(u8, kind_str, "listening"))
+        .listening
+    else if (std.mem.eql(u8, kind_str, "closed"))
+        .closed
+    else
+        return error.UnsupportedServerKind;
+    if (kind == .closed) {
+        if (map.contains("endpoints")) return error.InvalidServerConfig;
+        return .{ .name = name, .kind = .closed, .endpoints = &.{} };
+    }
+    const ep_items: []const Value = if (map.get("endpoints")) |v| try array(v) else &.{};
+    const endpoints = try allocator.alloc(Endpoint, ep_items.len);
+    for (ep_items, 0..) |item, i| endpoints[i] = try parseEndpoint(allocator, item);
+    return .{ .name = name, .kind = .listening, .endpoints = endpoints };
 }
 
 pub fn validSignal(name: []const u8) bool {
@@ -228,17 +343,19 @@ pub fn parse(allocator: Allocator, source: []const u8) !Config {
     const map = try object(value);
     const modern = if (map.get("operations")) |v| v != .null else false;
     const proposals_present = if (map.get("proposals")) |v| v != .null else false;
-    const has_modern_key = map.contains("operations") or map.contains("proposals") or map.contains("world");
+    const servers_present = if (map.get("servers")) |v| v != .null else false;
+    const has_modern_key = map.contains("operations") or map.contains("proposals") or map.contains("world") or map.contains("servers");
     const legacy_keys = [_][]const u8{ "args", "root", "env", "exit_code", "stderr", "stdout" };
     if (has_modern_key) {
         for (legacy_keys) |key| if (map.contains(key)) return error.MixedConfigStyles;
     }
     var operations: std.ArrayList(Operation) = .empty;
     var proposals: std.ArrayList(Proposal) = .empty;
+    var servers: std.ArrayList(Server) = .empty;
     var world: World = .cli_command;
     var debug = false;
-    if (modern or proposals_present) {
-        warnUnknown(map, &.{ "operations", "proposals", "world" });
+    if (modern or proposals_present or servers_present) {
+        warnUnknown(map, &.{ "operations", "proposals", "world", "servers", "debug" });
         if (modern) {
             for (try array(map.get("operations").?)) |op| try operations.append(allocator, try parseOperation(allocator, op));
         }
@@ -247,6 +364,15 @@ pub fn parse(allocator: Allocator, source: []const u8) !Config {
                 const name = try string(value_proposal);
                 const proposal: Proposal = if (std.mem.eql(u8, name, "http")) .http else if (std.mem.eql(u8, name, "sockets")) .sockets else return error.UnsupportedProposal;
                 try proposals.append(allocator, proposal);
+            }
+        }
+        if (servers_present) {
+            for (try array(map.get("servers").?)) |sv_val| {
+                const sv = try parseServer(allocator, sv_val);
+                for (servers.items) |existing| {
+                    if (std.ascii.eqlIgnoreCase(existing.name, sv.name)) return error.DuplicateServerName;
+                }
+                try servers.append(allocator, sv);
             }
         }
         const world_name = try text(map, "world", "wasi:cli/command");
@@ -263,7 +389,7 @@ pub fn parse(allocator: Allocator, source: []const u8) !Config {
         try operations.append(allocator, .{ .wait = try integer(map, "exit_code", 0) });
     }
     try validate(allocator, operations.items);
-    return .{ .operations = try operations.toOwnedSlice(allocator), .proposals = try proposals.toOwnedSlice(allocator), .world = world, .debug = debug };
+    return .{ .operations = try operations.toOwnedSlice(allocator), .proposals = try proposals.toOwnedSlice(allocator), .world = world, .servers = try servers.toOwnedSlice(allocator), .debug = debug };
 }
 
 pub fn defaultConfig(allocator: Allocator) !Config {

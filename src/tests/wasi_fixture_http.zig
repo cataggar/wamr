@@ -374,6 +374,8 @@ fn collect(
     io: std.Io,
     url: []const u8,
     method_name: []const u8,
+    req_headers: []const fixture.Env,
+    req_body: []const u8,
     out: *Collected,
 ) anyerror!void {
     const upper = try allocator.alloc(u8, method_name.len);
@@ -383,18 +385,22 @@ fn collect(
     if (uri.user != null or uri.password != null) return error.UnsupportedHttpRequestCredentials;
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
+    const extra = try allocator.alloc(std.http.Header, req_headers.len);
+    for (req_headers, 0..) |h, i| extra[i] = .{ .name = h.name, .value = h.value };
     var redirects: usize = 0;
     while (true) {
         var req = try client.request(method, uri, .{
             .keep_alive = false,
             .redirect_behavior = .unhandled,
+            .extra_headers = extra,
         });
         defer {
             if (req.connection) |connection| connection.closing = true;
             req.deinit();
         }
-        if (method.requestHasBody()) {
-            try req.sendBodyComplete(&.{});
+        if (req_body.len > 0 or method.requestHasBody()) {
+            const body_copy = try allocator.dupe(u8, req_body);
+            try req.sendBodyComplete(body_copy);
         } else {
             try req.sendBodiless();
         }
@@ -456,11 +462,22 @@ fn collect(
 
 /// Collect a response within one deadline; the caller owns the result.
 pub fn request(io: std.Io, url: []const u8, method: []const u8, milliseconds: u32) !Response {
+    return requestWithOptions(io, url, method, &.{}, "", milliseconds);
+}
+
+pub fn requestWithOptions(
+    io: std.Io,
+    url: []const u8,
+    method: []const u8,
+    req_headers: []const fixture.Env,
+    req_body: []const u8,
+    milliseconds: u32,
+) !Response {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     errdefer arena.deinit();
     var collected: Collected = .{};
     try network.withDeadline(void, io, milliseconds, collect, .{
-        arena.allocator(), io, url, method, &collected,
+        arena.allocator(), io, url, method, req_headers, req_body, &collected,
     });
     return .{
         .arena = arena,

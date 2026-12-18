@@ -627,6 +627,8 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     defer wasm_args.deinit(allocator);
     var env_flags: std.ArrayListUnmanaged([]const u8) = .empty;
     defer env_flags.deinit(allocator);
+    var allow_net: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer allow_net.deinit(allocator);
     var addr: ?std.Io.net.IpAddress = null;
     var tls_cert_path: ?[]const u8 = null;
     var tls_key_path: ?[]const u8 = null;
@@ -725,6 +727,16 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                     return 2;
                 }
                 try env_flags.append(allocator, spec);
+            } else if (std.mem.eql(u8, arg, "--allow-net") or std.mem.startsWith(u8, arg, "--allow-net=")) {
+                const spec = if (std.mem.eql(u8, arg, "--allow-net")) blk: {
+                    i += 1;
+                    if (i >= serve_args.len) {
+                        std.debug.print("error: --allow-net requires CIDR (e.g. 127.0.0.0/8)\n", .{});
+                        return 2;
+                    }
+                    break :blk serve_args[i];
+                } else arg["--allow-net=".len..];
+                try allow_net.append(allocator, spec);
             } else if (std.mem.eql(u8, arg, "--log-level") or std.mem.startsWith(u8, arg, "--log-level=")) {
                 const spec = if (std.mem.eql(u8, arg, "--log-level")) blk: {
                     i += 1;
@@ -892,7 +904,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     // Default to wasmtime's `127.0.0.1:8080` when `--addr` is omitted.
     const bind_addr = addr orelse (std.Io.net.IpAddress.parse("127.0.0.1", 8080) catch unreachable);
-    return runHttpComponent(wasm_data, allocator, path, wasm_args.items, env_list.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts);
+    return runHttpComponent(wasm_data, allocator, path, wasm_args.items, env_list.items, allow_net.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts);
 }
 
 fn parseMapDir(spec: []const u8) !MapDir {
@@ -1357,6 +1369,7 @@ fn runHttpComponent(
     wasm_path: []const u8,
     wasm_args: []const []const u8,
     env_vars: []const wamr.wasi_cli_adapter.EnvVar,
+    allow_net_cidrs: []const []const u8,
     listen_address: std.Io.net.IpAddress,
     log_level: ?wamr.wasi_cli_adapter.WasiLogLevel,
     log_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
@@ -1376,6 +1389,12 @@ fn runHttpComponent(
     for (wasm_args, 0..) |a, i| argv_buf[i + 1] = a;
     adapter.setArguments(argv_buf);
     adapter.setEnvironment(env_vars);
+    if (allow_net_cidrs.len > 0) {
+        adapter.setSocketsAllowList(allow_net_cidrs) catch |err| {
+            std.debug.print("Error: invalid --allow-net CIDR: {}\n", .{err});
+            return 2;
+        };
+    }
     if (log_level) |lvl| adapter.setLogLevel(lvl);
     if (log_format) |fmt| adapter.setLogFormat(fmt);
 
