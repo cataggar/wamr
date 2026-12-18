@@ -571,12 +571,27 @@ pub const ComponentThreadTarget = union(enum) {
     },
 };
 
+/// Synchronization handle for a lockstep stackful cooperative worker thread
+/// (WASI 0.3.3). Only one thread executes inside the component instance at a
+/// time; threads hand off execution by signaling the target's `turn_event` and
+/// waiting on their own.
+pub const CoopWorkerHandle = struct {
+    turn_event: std.Io.Event = .unset,
+    os_thread: if (!@import("builtin").single_threaded) ?std.Thread else void =
+        if (!@import("builtin").single_threaded) null else {},
+    finished: std.atomic.Value(bool) = .init(false),
+};
+
 pub const ComponentThread = struct {
     state: ComponentThreadState,
     target: ComponentThreadTarget,
     is_shared: bool = false,
     in_flight: bool = false,
     os_thread: ?std.Thread = null,
+    /// Lockstep cooperative worker synchronization handle (WASI 0.3.3).
+    coop_worker: ?*CoopWorkerHandle = null,
+    /// Per-thread `context.{get,set} i32 i` storage (`CanonicalABI.md` `Thread.storage = [0, 0]`).
+    context_slots: [N_CONTEXT_SLOTS]u32 = @as([N_CONTEXT_SLOTS]u32, @splat(0)),
     /// Persistent `*ExecEnv` for stackful cooperative coroutine execution (#1134).
     coro_env: ?*anyopaque = null,
     coro_started: bool = false,
@@ -618,6 +633,10 @@ pub const ComponentThreadTable = struct {
     entries: std.ArrayListUnmanaged(?ComponentThread) = .empty,
     ready_queue: std.ArrayListUnmanaged(u32) = .empty,
     os_threads: std.ArrayListUnmanaged(std.Thread) = .empty,
+    coop_workers: std.ArrayListUnmanaged(*CoopWorkerHandle) = .empty,
+    main_turn_event: std.Io.Event = .unset,
+    coop_shutdown: bool = false,
+    coop_trap_err: ?anyerror = null,
     active_shared_workers: usize = 0,
     shared_trap_err: ?anyerror = null,
     implicit_main_entry: ?ComponentThread = .{
@@ -628,7 +647,9 @@ pub const ComponentThreadTable = struct {
     current_thread_idx: u32 = 1,
 
     pub fn deinit(self: *ComponentThreadTable, allocator: std.mem.Allocator) void {
+        _ = self.joinCoopWorkers(allocator);
         _ = self.joinSharedThreads();
+        self.coop_workers.deinit(allocator);
         self.os_threads.deinit(allocator);
         self.entries.deinit(allocator);
         self.ready_queue.deinit(allocator);
@@ -653,6 +674,9 @@ pub const ComponentThreadTable = struct {
         };
         self.current_thread_idx = 1;
         self.shared_trap_err = null;
+        self.coop_trap_err = null;
+        self.coop_shutdown = false;
+        self.main_turn_event = .unset;
     }
 
     pub fn allocThread(
@@ -799,7 +823,7 @@ pub const ComponentThreadTable = struct {
         return self.getLocked(thread_idx);
     }
 
-    fn getLocked(self: *ComponentThreadTable, thread_idx: u32) ?*ComponentThread {
+    pub fn getLocked(self: *ComponentThreadTable, thread_idx: u32) ?*ComponentThread {
         if (thread_idx == 0) return null;
         if (thread_idx == 1) {
             if (self.implicit_main_entry != null) {
@@ -821,7 +845,7 @@ pub const ComponentThreadTable = struct {
         self.removeLocked(thread_idx);
     }
 
-    fn removeLocked(self: *ComponentThreadTable, thread_idx: u32) void {
+    pub fn removeLocked(self: *ComponentThreadTable, thread_idx: u32) void {
         self.removeFromReadyQueueLocked(thread_idx);
         if (thread_idx == 1) {
             self.implicit_main_entry = null;
@@ -855,7 +879,7 @@ pub const ComponentThreadTable = struct {
         self.removeFromReadyQueueLocked(thread_idx);
     }
 
-    fn removeFromReadyQueueLocked(self: *ComponentThreadTable, thread_idx: u32) void {
+    pub fn removeFromReadyQueueLocked(self: *ComponentThreadTable, thread_idx: u32) void {
         var i: usize = 0;
         while (i < self.ready_queue.items.len) {
             if (self.ready_queue.items[i] == thread_idx) {
@@ -864,6 +888,160 @@ pub const ComponentThreadTable = struct {
                 i += 1;
             }
         }
+    }
+
+    pub fn getContextSlot(self: *ComponentThreadTable, thread_idx: u32, slot: u32) ?u32 {
+        if (slot >= N_CONTEXT_SLOTS) return null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.getLocked(thread_idx) orelse return null;
+        return entry.context_slots[slot];
+    }
+
+    pub fn setContextSlot(self: *ComponentThreadTable, thread_idx: u32, slot: u32, value: u32) bool {
+        if (slot >= N_CONTEXT_SLOTS) return false;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.getLocked(thread_idx) orelse return false;
+        entry.context_slots[slot] = value;
+        return true;
+    }
+
+    pub fn turnEventLocked(self: *ComponentThreadTable, thread_idx: u32) ?*std.Io.Event {
+        if (thread_idx == 1) return &self.main_turn_event;
+        const entry = self.getLocked(thread_idx) orelse return null;
+        const worker = entry.coop_worker orelse return null;
+        return &worker.turn_event;
+    }
+
+    pub fn hasReadyOtherThan(self: *ComponentThreadTable, exclude_tid: u32) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.ready_queue.items) |idx| {
+            if (idx == exclude_tid) continue;
+            if (self.getLocked(idx)) |entry| {
+                if (entry.state == .ready) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn enqueueReadyLocked(
+        self: *ComponentThreadTable,
+        allocator: std.mem.Allocator,
+        thread_idx: u32,
+    ) !void {
+        const entry = self.getLocked(thread_idx) orelse return error.InvalidThreadIndex;
+        entry.state = .ready;
+        for (self.ready_queue.items) |existing| {
+            if (existing == thread_idx) return;
+        }
+        try self.ready_queue.append(allocator, thread_idx);
+    }
+
+    /// Pop the oldest `.ready` thread other than `exclude_tid`, including
+    /// already-started cooperative threads parked on their `turn_event`.
+    pub fn popReadyCoopLocked(self: *ComponentThreadTable, exclude_tid: u32) ?u32 {
+        var i: usize = 0;
+        while (i < self.ready_queue.items.len) {
+            const idx = self.ready_queue.items[i];
+            if (self.getLocked(idx)) |entry| {
+                if (entry.state == .ready) {
+                    if (idx == exclude_tid) {
+                        i += 1;
+                        continue;
+                    }
+                    _ = self.ready_queue.orderedRemove(i);
+                    return idx;
+                }
+            }
+            _ = self.ready_queue.orderedRemove(i);
+        }
+        return null;
+    }
+
+    /// Reap any cooperative OS worker threads that have already exited.
+    pub fn reapFinishedCoopWorkers(self: *ComponentThreadTable, allocator: std.mem.Allocator) void {
+        if (comptime @import("builtin").single_threaded) return;
+        while (true) {
+            self.mutex.lock();
+            var found: ?*CoopWorkerHandle = null;
+            var i: usize = 0;
+            while (i < self.coop_workers.items.len) : (i += 1) {
+                const w = self.coop_workers.items[i];
+                if (w.finished.load(.acquire) and w.os_thread != null) {
+                    found = self.coop_workers.swapRemove(i);
+                    break;
+                }
+            }
+            self.mutex.unlock();
+            const handle = found orelse break;
+            if (handle.os_thread) |t| t.join();
+            allocator.destroy(handle);
+        }
+    }
+
+    /// Wake and join all cooperative worker OS threads (used on trap, task
+    /// cleanup, and `ComponentInstance.deinit`). Returns any recorded trap.
+    pub fn joinCoopWorkers(self: *ComponentThreadTable, allocator: std.mem.Allocator) ?anyerror {
+        if (comptime @import("builtin").single_threaded) {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const err = self.coop_trap_err;
+            self.coop_trap_err = null;
+            self.coop_shutdown = false;
+            return err;
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mutex.lock();
+        self.coop_shutdown = true;
+        self.main_turn_event.set(io);
+        for (self.coop_workers.items) |w| {
+            w.turn_event.set(io);
+        }
+        self.mutex.unlock();
+
+        while (true) {
+            self.mutex.lock();
+            if (self.coop_workers.items.len == 0) {
+                self.mutex.unlock();
+                break;
+            }
+            // Wait until the popped worker has its os_thread handle published
+            // (or finished before publishing) before joining.
+            var found: ?*CoopWorkerHandle = null;
+            var i: usize = 0;
+            while (i < self.coop_workers.items.len) : (i += 1) {
+                const w = self.coop_workers.items[i];
+                if (w.os_thread != null or w.finished.load(.acquire)) {
+                    found = self.coop_workers.swapRemove(i);
+                    break;
+                }
+            }
+            self.mutex.unlock();
+            if (found) |handle| {
+                if (handle.os_thread) |t| t.join();
+                allocator.destroy(handle);
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.entries.items) |*slot| {
+            if (slot.*) |entry| {
+                if (!entry.is_shared) slot.* = null;
+            }
+        }
+        self.ready_queue.clearRetainingCapacity();
+        self.coop_shutdown = false;
+        self.current_thread_idx = 1;
+        if (self.implicit_main_entry) |*m| m.state = .running;
+        self.main_turn_event = .unset;
+        const err = self.coop_trap_err;
+        self.coop_trap_err = null;
+        return err;
     }
 
     pub fn popReady(self: *ComponentThreadTable) ?u32 {

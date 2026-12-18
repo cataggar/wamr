@@ -1614,8 +1614,9 @@ fn callComponentFuncByLocalWithHostTaskContext(
                 mut_owner_on_trap.thread_manager.signalTrap();
             }
         }
+        const coop_trap = mut_owner_on_trap.threads.joinCoopWorkers(mut_owner_on_trap.allocator);
         const shared_trap = mut_owner_on_trap.threads.joinSharedThreads();
-        if (had_shared_trap or shared_trap != null) {
+        if (had_shared_trap or shared_trap != null or coop_trap != null) {
             return error.Trap;
         }
         return error.TrapInCoreFunction;
@@ -1921,8 +1922,9 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
                 mut_owner_on_trap.thread_manager.signalTrap();
             }
         }
+        const coop_trap = mut_owner_on_trap.threads.joinCoopWorkers(mut_owner_on_trap.allocator);
         const shared_trap = mut_owner_on_trap.threads.joinSharedThreads();
-        if (had_shared_trap or shared_trap != null) {
+        if (had_shared_trap or shared_trap != null or coop_trap != null) {
             return error.Trap;
         }
         return error.TrapInCoreFunction;
@@ -2985,16 +2987,22 @@ pub fn dispatchCanonBuiltinWithCtx(
                 env.pushI32(@bitCast(outcome)) catch return error.StackOverflow;
                 return;
             }
-            try runReadyComponentThreads(comp_inst, thread_context, task_manager, allocator);
+            try yieldComponentThread(comp_inst, thread_context, task_manager, allocator);
             const outcome = threadCancellationOutcome(info.cancellable, task_manager, allocator);
             env.pushI32(@bitCast(outcome)) catch return error.StackOverflow;
         },
         .context_get => |info| {
-            // Sub-PR 1 only admits i32; the loader rejects others. Defend
-            // here too so a hand-constructed Canon doesn't bypass the
-            // limit silently.
+            // WASI 0.3.3: `context.get` reads `current_thread().storage[slot]`.
+            // Explicit threads (tid > 1) carry isolated per-thread storage on
+            // `ComponentThread.context_slots`; implicit main (tid == 1) retains
+            // the existing task_manager / implicit_task_context backing.
             if (info.val_type != .i32) return error.FunctionNotFound;
             const value: u32 = blk: {
+                const active_tid = comp_inst.threads.activeThreadIdx();
+                if (active_tid > 1) {
+                    if (comp_inst.threads.getContextSlot(active_tid, info.slot)) |v| break :blk v;
+                    return error.StackUnderflow;
+                }
                 if (task_manager) |tm| {
                     if (tm.currentTask()) |handle| {
                         if (tm.getContextSlot(handle, info.slot)) |v| break :blk v;
@@ -3012,6 +3020,11 @@ pub fn dispatchCanonBuiltinWithCtx(
         .context_set => |info| {
             if (info.val_type != .i32) return error.FunctionNotFound;
             const value: u32 = @bitCast(env.popI32() catch return error.StackUnderflow);
+            const active_tid = comp_inst.threads.activeThreadIdx();
+            if (active_tid > 1) {
+                if (!comp_inst.threads.setContextSlot(active_tid, info.slot, value)) return error.StackUnderflow;
+                return;
+            }
             if (task_manager) |tm| {
                 if (tm.currentTask()) |handle| {
                     if (!tm.setContextSlot(handle, info.slot, value)) return error.StackUnderflow;
@@ -3023,6 +3036,7 @@ pub fn dispatchCanonBuiltinWithCtx(
                 return error.FunctionNotFound;
             thread_ctx.implicit_task_context[info.slot] = value;
         },
+
         .task_return => |info| {
             // `canon task.return rs:<resultlist> opts:<opts>` — Binary.md
             // tag 0x09. Pops the lifted-callee's results off the env stack
@@ -4583,7 +4597,8 @@ fn dispatchAsyncCanon(
                 func_table_idx,
                 context_arg,
             );
-            const new_idx = comp_inst.threads.allocThread(allocator, target, false) catch
+            comp_inst.threads.reapFinishedCoopWorkers(comp_inst.allocator);
+            const new_idx = comp_inst.threads.allocThread(comp_inst.allocator, target, false) catch
                 return error.OutOfMemory;
             env.pushI32(@bitCast(new_idx)) catch return error.StackOverflow;
         },
@@ -4595,45 +4610,15 @@ fn dispatchAsyncCanon(
             if (target_idx == comp_inst.threads.activeThreadIdx()) return error.Trap;
             const entry = comp_inst.threads.get(target_idx) orelse return error.Trap;
             if (entry.state != .suspended) return error.Trap;
-            comp_inst.threads.enqueueReady(allocator, target_idx) catch return error.OutOfMemory;
+            comp_inst.threads.enqueueReady(comp_inst.allocator, target_idx) catch return error.OutOfMemory;
         },
         .thread_suspend => |info| {
             if (!@atomicLoad(bool, &comp_inst.may_leave, .acquire)) return error.Trap;
-            const current_idx = comp_inst.threads.activeThreadIdx();
-            if (current_idx == 0) return error.Trap;
-            const current_entry = comp_inst.threads.get(current_idx) orelse return error.Trap;
-            const sp_binding = resolveComponentThreadSpBinding(comp_inst, current_entry);
-            if (sp_binding) |spb| {
-                current_entry.saved_sp_global = spb.read();
-            }
-            const active_coro = async_mod.coro.getActiveTask();
-            var coro_resumed = false;
-            if (active_coro) |task| {
-                task.suspendTask();
-            }
-            defer if (!coro_resumed) {
-                if (active_coro) |task| {
-                    task.resumeTask();
-                }
-            };
-            current_entry.state = .suspended;
-            try runReadyComponentThreads(comp_inst, thread_context, task_manager, allocator);
-            comp_inst.threads.mutex.lock();
-            comp_inst.threads.current_thread_idx = current_idx;
-            comp_inst.threads.mutex.unlock();
-            if (comp_inst.threads.get(current_idx)) |ce| {
-                ce.state = .running;
-                if (active_coro) |task| {
-                    task.resumeTask();
-                    coro_resumed = true;
-                } else if (sp_binding) |spb| {
-                    if (ce.saved_sp_global != 0) spb.write(ce.saved_sp_global);
-                }
-                comp_inst.threads.removeFromReadyQueue(current_idx);
-            }
+            try suspendComponentThread(comp_inst, thread_context, task_manager, allocator);
             const outcome = threadCancellationOutcome(info.cancellable, task_manager, allocator);
             env.pushI32(@bitCast(outcome)) catch return error.StackOverflow;
         },
+
         .thread_suspend_then_resume => |info| {
             const raw_idx = env.popI32() catch return error.StackUnderflow;
             const outcome = try switchComponentThread(
@@ -5153,9 +5138,10 @@ fn spawnComponentThreadTarget(
     allocator: Allocator,
 ) ExecutionError!u32 {
     if (!is_shared or comptime (!config.lib_wasi_threads or @import("builtin").single_threaded)) {
-        const new_idx = comp_inst.threads.allocThread(allocator, target, is_shared) catch
+        comp_inst.threads.reapFinishedCoopWorkers(comp_inst.allocator);
+        const new_idx = comp_inst.threads.allocThread(comp_inst.allocator, target, is_shared) catch
             return error.OutOfMemory;
-        comp_inst.threads.enqueueReady(allocator, new_idx) catch {
+        comp_inst.threads.enqueueReady(comp_inst.allocator, new_idx) catch {
             comp_inst.threads.remove(new_idx);
             return error.OutOfMemory;
         };
@@ -5309,6 +5295,19 @@ fn copyGuestMemoryBytes(dst: []u8, src: []const u8) void {
     }
 }
 
+fn resolveAotSpBinding(ai: *const aot_runtime.AotInstance) ?async_mod.coro.StackPointerBinding {
+    if (ai.module.findExport("__stack_pointer", .global)) |exp| {
+        if (exp.index < ai.globals.len) {
+            switch (ai.globals[exp.index].value) {
+                .i32 => |*slot| return .{ .wasm_global_i32 = slot },
+                .i64 => |*slot| return .{ .wasm_global_i64 = slot },
+                else => {},
+            }
+        }
+    }
+    return null;
+}
+
 fn resolveComponentThreadSpBinding(
     comp_inst: *ComponentInstance,
     entry: *const async_mod.ComponentThread,
@@ -5325,14 +5324,430 @@ fn resolveComponentThreadSpBinding(
                     const b = async_mod.coro.StackPointerBinding.fromModuleInstance(mi);
                     if (b != .wasm_global) break :blk b;
                 }
+                if (ci_entry.aot_inst) |ai| {
+                    if (resolveAotSpBinding(ai)) |b| break :blk b;
+                }
             }
             break :blk null;
         },
-        .aot => null,
+        .aot => |t| blk: {
+            const ai: *aot_runtime.AotInstance = @ptrCast(@alignCast(t.aot_inst_ptr));
+            break :blk resolveAotSpBinding(ai);
+        },
     };
 }
 
-fn executeComponentThread(
+const CoopWorkerStartCtx = struct {
+    comp_inst: *ComponentInstance,
+    thread_idx: u32,
+    target: async_mod.ComponentThreadTarget,
+    handle: *async_mod.CoopWorkerHandle,
+    task_manager: ?*async_mod.TaskManager,
+    allocator: Allocator,
+    sp_binding: ?async_mod.coro.StackPointerBinding,
+    initial_sp: ?u64,
+};
+
+fn spawnCoopWorkerLocked(
+    comp_inst: *ComponentInstance,
+    target_idx: u32,
+    task_manager: ?*async_mod.TaskManager,
+    allocator: Allocator,
+) ExecutionError!*CoopWorkerStartCtx {
+    const entry = comp_inst.threads.getLocked(target_idx) orelse return error.Trap;
+    const handle = comp_inst.allocator.create(async_mod.CoopWorkerHandle) catch return error.OutOfMemory;
+    errdefer comp_inst.allocator.destroy(handle);
+    handle.* = .{};
+
+    comp_inst.threads.coop_workers.append(comp_inst.allocator, handle) catch return error.OutOfMemory;
+    errdefer _ = comp_inst.threads.coop_workers.pop();
+
+    const start_ctx = comp_inst.allocator.create(CoopWorkerStartCtx) catch return error.OutOfMemory;
+    const sp_binding = resolveComponentThreadSpBinding(comp_inst, entry);
+    entry.coop_worker = handle;
+    entry.coro_started = true;
+    entry.in_flight = true;
+    entry.state = .running;
+
+    start_ctx.* = .{
+        .comp_inst = comp_inst,
+        .thread_idx = target_idx,
+        .target = entry.target,
+        .handle = handle,
+        .task_manager = task_manager,
+        .allocator = allocator,
+        .sp_binding = sp_binding,
+        .initial_sp = if (entry.saved_sp_global != 0) entry.saved_sp_global else null,
+    };
+    return start_ctx;
+}
+
+fn launchCoopWorkerThread(start_ctx: *CoopWorkerStartCtx) ExecutionError!void {
+    if (comptime @import("builtin").single_threaded) unreachable;
+    const comp_inst = start_ctx.comp_inst;
+    const handle = start_ctx.handle;
+    const os_thread = std.Thread.spawn(.{}, runCoopComponentWorker, .{start_ctx}) catch {
+        handle.finished.store(true, .release);
+        comp_inst.allocator.destroy(start_ctx);
+        return error.Trap;
+    };
+    comp_inst.threads.mutex.lock();
+    handle.os_thread = os_thread;
+    comp_inst.threads.mutex.unlock();
+}
+
+fn runCoopComponentWorker(ctx: *CoopWorkerStartCtx) void {
+    const comp_inst = ctx.comp_inst;
+    const thread_idx = ctx.thread_idx;
+    const target = ctx.target;
+    const handle = ctx.handle;
+    const task_manager = ctx.task_manager;
+    const allocator = ctx.allocator;
+    const sp_binding = ctx.sp_binding;
+    var initial_sp = ctx.initial_sp;
+    comp_inst.allocator.destroy(ctx);
+
+    defer handle.finished.store(true, .release);
+
+    // If the guest exports `__stack_pointer` and supports guest allocation,
+    // give this cooperative thread an isolated 16 KiB shadow stack so its
+    // linear-memory frames never overlap the main thread across switches.
+    if (sp_binding != null and initial_sp == null) {
+        const shadow_size: u32 = 16 * 1024;
+        if (comp_inst.hostAllocGuest(shadow_size, 16)) |base_ptr| {
+            const top: u64 = @as(u64, base_ptr) + @as(u64, shadow_size);
+            initial_sp = top;
+            comp_inst.threads.mutex.lock();
+            if (comp_inst.threads.getLocked(thread_idx)) |e| {
+                e.saved_sp_global = top;
+                e.aux_stack_bottom = base_ptr;
+                e.aux_stack_top = base_ptr + shadow_size;
+            }
+            comp_inst.threads.mutex.unlock();
+        }
+    }
+    if (sp_binding) |spb| {
+        if (initial_sp) |sp| spb.write(sp);
+    }
+
+    var exec_err: ?anyerror = null;
+    switch (target) {
+        .implicit_main => exec_err = error.Trap,
+        .interp => |t| {
+            const mi: *core_types.ModuleInstance = @ptrCast(@alignCast(t.module_inst_ptr));
+            if (ExecEnv.create(mi, 4096, allocator)) |child_env| {
+                defer child_env.destroy();
+                if (comptime config.lib_wasi_threads) {
+                    child_env.setThreadManager(&comp_inst.thread_manager);
+                }
+                var ctx_scope = child_env.thread_context.enter();
+                defer ctx_scope.deinit();
+                var tm_scope = if (task_manager) |tm|
+                    child_env.thread_context.bindTaskManager(@ptrCast(tm))
+                else
+                    null;
+                defer if (tm_scope) |*s| s.deinit();
+                if (child_env.pushI32(t.context_arg)) {
+                    interp.executeFunction(child_env, t.func_idx) catch |err| {
+                        exec_err = err;
+                    };
+                } else |err| {
+                    exec_err = err;
+                }
+            } else |err| {
+                exec_err = err;
+            }
+        },
+        .aot => |t| {
+            const ai: *aot_runtime.AotInstance = @ptrCast(@alignCast(t.aot_inst_ptr));
+            var worker_tctx = execution_context.ThreadExecutionContext{};
+            var ctx_scope = worker_tctx.enter();
+            defer ctx_scope.deinit();
+            var tm_scope = if (task_manager) |tm|
+                worker_tctx.bindTaskManager(@ptrCast(tm))
+            else
+                null;
+            defer if (tm_scope) |*s| s.deinit();
+            const param_types = [_]core_types.ValType{.i32};
+            const args = [_]core_types.Value{.{ .i32 = t.context_arg }};
+            var results_buf: [1]aot_runtime.ScalarResult = undefined;
+            _ = aot_runtime.callFuncScalar(
+                ai,
+                t.func_idx,
+                &param_types,
+                &.{},
+                &args,
+                &results_buf,
+            ) catch |err| {
+                exec_err = err;
+            };
+        },
+    }
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var next_spawn: ?*CoopWorkerStartCtx = null;
+
+    comp_inst.threads.mutex.lock();
+    if (comp_inst.threads.coop_shutdown) {
+        // Instance is tearing down or already trapped — exit quietly.
+        comp_inst.threads.mutex.unlock();
+        return;
+    }
+
+    if (exec_err != null) {
+        if (comp_inst.threads.coop_trap_err == null) {
+            comp_inst.threads.coop_trap_err = error.Trap;
+        }
+        comp_inst.threads.coop_shutdown = true;
+        comp_inst.threads.current_thread_idx = 1;
+        comp_inst.threads.main_turn_event.set(io);
+        for (comp_inst.threads.coop_workers.items) |w| {
+            w.turn_event.set(io);
+        }
+        comp_inst.threads.mutex.unlock();
+        return;
+    }
+
+    // Normal thread completion: remove self from threads table per spec and
+    // hand the turn token to the next ready thread (or back to implicit main).
+    if (comp_inst.threads.getLocked(thread_idx)) |e| {
+        e.coro_completed = true;
+    }
+    comp_inst.threads.removeLocked(thread_idx);
+    const next_tid = comp_inst.threads.popReadyCoopLocked(thread_idx) orelse @as(u32, 1);
+    comp_inst.threads.current_thread_idx = next_tid;
+    if (comp_inst.threads.getLocked(next_tid)) |ne| {
+        ne.state = .running;
+        if (next_tid != 1 and !ne.coro_started) {
+            next_spawn = spawnCoopWorkerLocked(comp_inst, next_tid, task_manager, allocator) catch blk: {
+                if (comp_inst.threads.coop_trap_err == null) comp_inst.threads.coop_trap_err = error.Trap;
+                comp_inst.threads.coop_shutdown = true;
+                comp_inst.threads.current_thread_idx = 1;
+                comp_inst.threads.main_turn_event.set(io);
+                break :blk null;
+            };
+        } else if (comp_inst.threads.turnEventLocked(next_tid)) |ev| {
+            ev.set(io);
+        }
+    } else {
+        comp_inst.threads.current_thread_idx = 1;
+        comp_inst.threads.main_turn_event.set(io);
+    }
+    comp_inst.threads.mutex.unlock();
+
+    if (next_spawn) |sctx| {
+        launchCoopWorkerThread(sctx) catch {
+            comp_inst.threads.mutex.lock();
+            if (comp_inst.threads.coop_trap_err == null) comp_inst.threads.coop_trap_err = error.Trap;
+            comp_inst.threads.coop_shutdown = true;
+            comp_inst.threads.current_thread_idx = 1;
+            comp_inst.threads.main_turn_event.set(io);
+            comp_inst.threads.mutex.unlock();
+        };
+    }
+}
+
+/// Lockstep stackful cooperative turn handoff (WASI 0.3.3).
+/// Transitions `from_tid` to `.ready` (if `leave_ready`) or `.suspended`,
+/// hands the single execution token to `switch_to` (if non-null) or the next
+/// `.ready` thread, and parks `from_tid` on its `turn_event` until resumed.
+fn handoffCoopTurn(
+    comp_inst: *ComponentInstance,
+    from_tid: u32,
+    switch_to: ?u32,
+    leave_ready: bool,
+    thread_context: ?*execution_context.ThreadExecutionContext,
+    task_manager: ?*async_mod.TaskManager,
+    allocator: Allocator,
+) ExecutionError!void {
+    if (comptime @import("builtin").single_threaded) {
+        return handoffCoopTurnSingleThreaded(
+            comp_inst,
+            from_tid,
+            switch_to,
+            leave_ready,
+            thread_context,
+            task_manager,
+            allocator,
+        );
+    }
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const active_coro = async_mod.coro.getActiveTask();
+    var coro_resumed = false;
+    if (active_coro) |task| task.suspendTask();
+    defer if (!coro_resumed) {
+        if (active_coro) |task| task.resumeTask();
+    };
+
+    var sp_binding: ?async_mod.coro.StackPointerBinding = null;
+    var self_event: *std.Io.Event = undefined;
+    var next_spawn: ?*CoopWorkerStartCtx = null;
+
+    comp_inst.threads.mutex.lock();
+    const from_entry = comp_inst.threads.getLocked(from_tid) orelse {
+        comp_inst.threads.mutex.unlock();
+        return error.Trap;
+    };
+    sp_binding = resolveComponentThreadSpBinding(comp_inst, from_entry);
+    if (sp_binding) |spb| {
+        from_entry.saved_sp_global = spb.read();
+    }
+
+    if (leave_ready) {
+        comp_inst.threads.enqueueReadyLocked(comp_inst.allocator, from_tid) catch {
+            comp_inst.threads.mutex.unlock();
+            return error.OutOfMemory;
+        };
+    } else {
+        from_entry.state = .suspended;
+        comp_inst.threads.removeFromReadyQueueLocked(from_tid);
+    }
+
+    const chosen_next: ?u32 = blk: {
+        if (switch_to) |st| {
+            comp_inst.threads.removeFromReadyQueueLocked(st);
+            break :blk st;
+        }
+        if (comp_inst.threads.popReadyCoopLocked(from_tid)) |r| break :blk r;
+        if (from_tid != 1) break :blk @as(u32, 1);
+        break :blk null;
+    };
+
+    const next_tid = chosen_next orelse {
+        // Main thread with no other runnable cooperative thread: resume self.
+        from_entry.state = .running;
+        comp_inst.threads.removeFromReadyQueueLocked(from_tid);
+        comp_inst.threads.current_thread_idx = from_tid;
+        comp_inst.threads.mutex.unlock();
+        if (active_coro) |task| {
+            task.resumeTask();
+            coro_resumed = true;
+        }
+        return;
+    };
+
+    if (next_tid == from_tid) {
+        from_entry.state = .running;
+        comp_inst.threads.removeFromReadyQueueLocked(from_tid);
+        comp_inst.threads.current_thread_idx = from_tid;
+        comp_inst.threads.mutex.unlock();
+        if (active_coro) |task| {
+            task.resumeTask();
+            coro_resumed = true;
+        }
+        return;
+    }
+
+    self_event = comp_inst.threads.turnEventLocked(from_tid) orelse {
+        comp_inst.threads.mutex.unlock();
+        return error.Trap;
+    };
+    // Safe: `from_tid` is currently running and not inside `waitUncancelable`.
+    self_event.reset();
+
+    comp_inst.threads.current_thread_idx = next_tid;
+    const next_entry = comp_inst.threads.getLocked(next_tid) orelse {
+        comp_inst.threads.current_thread_idx = from_tid;
+        from_entry.state = .running;
+        comp_inst.threads.mutex.unlock();
+        return error.Trap;
+    };
+    next_entry.state = .running;
+    if (next_tid != 1 and !next_entry.coro_started) {
+        next_spawn = spawnCoopWorkerLocked(comp_inst, next_tid, task_manager, allocator) catch |err| {
+            comp_inst.threads.current_thread_idx = from_tid;
+            from_entry.state = .running;
+            comp_inst.threads.mutex.unlock();
+            return err;
+        };
+    } else {
+        const next_ev = comp_inst.threads.turnEventLocked(next_tid) orelse {
+            comp_inst.threads.current_thread_idx = from_tid;
+            from_entry.state = .running;
+            comp_inst.threads.mutex.unlock();
+            return error.Trap;
+        };
+        next_ev.set(io);
+    }
+    comp_inst.threads.mutex.unlock();
+
+    if (next_spawn) |sctx| {
+        try launchCoopWorkerThread(sctx);
+    }
+
+    // Park until another cooperative thread hands the execution token back.
+    self_event.waitUncancelable(io);
+
+    comp_inst.threads.mutex.lock();
+    const shutting_down = comp_inst.threads.coop_shutdown;
+    const trap_err = if (from_tid == 1) comp_inst.threads.coop_trap_err else null;
+    if (shutting_down) {
+        if (from_tid == 1) {
+            comp_inst.threads.mutex.unlock();
+            _ = comp_inst.threads.joinCoopWorkers(comp_inst.allocator);
+            if (trap_err != null) return error.Trap;
+            return;
+        }
+        comp_inst.threads.mutex.unlock();
+        return error.Trap;
+    }
+
+    comp_inst.threads.current_thread_idx = from_tid;
+    if (comp_inst.threads.getLocked(from_tid)) |ce| {
+        ce.state = .running;
+        comp_inst.threads.removeFromReadyQueueLocked(from_tid);
+        if (sp_binding) |spb| {
+            if (ce.saved_sp_global != 0) spb.write(ce.saved_sp_global);
+        }
+    }
+    comp_inst.threads.mutex.unlock();
+
+    if (active_coro) |task| {
+        task.resumeTask();
+        coro_resumed = true;
+    }
+    if (from_tid == 1) {
+        comp_inst.threads.reapFinishedCoopWorkers(comp_inst.allocator);
+    }
+}
+
+fn handoffCoopTurnSingleThreaded(
+    comp_inst: *ComponentInstance,
+    from_tid: u32,
+    switch_to: ?u32,
+    leave_ready: bool,
+    thread_context: ?*execution_context.ThreadExecutionContext,
+    task_manager: ?*async_mod.TaskManager,
+    allocator: Allocator,
+) ExecutionError!void {
+    const current_entry = comp_inst.threads.get(from_tid) orelse return error.Trap;
+    const sp_binding = resolveComponentThreadSpBinding(comp_inst, current_entry);
+    if (sp_binding) |spb| current_entry.saved_sp_global = spb.read();
+    if (leave_ready) {
+        comp_inst.threads.enqueueReady(comp_inst.allocator, from_tid) catch return error.OutOfMemory;
+    } else {
+        current_entry.state = .suspended;
+    }
+    if (switch_to) |st| {
+        try executeComponentThreadSync(comp_inst, st, thread_context, task_manager, allocator);
+    }
+    while (comp_inst.threads.popReady()) |ready_idx| {
+        try executeComponentThreadSync(comp_inst, ready_idx, thread_context, task_manager, allocator);
+    }
+    comp_inst.threads.mutex.lock();
+    comp_inst.threads.current_thread_idx = from_tid;
+    comp_inst.threads.mutex.unlock();
+    if (comp_inst.threads.get(from_tid)) |ce| {
+        ce.state = .running;
+        comp_inst.threads.removeFromReadyQueue(from_tid);
+        if (sp_binding) |spb| {
+            if (ce.saved_sp_global != 0) spb.write(ce.saved_sp_global);
+        }
+    }
+}
+
+fn executeComponentThreadSync(
     comp_inst: *ComponentInstance,
     thread_idx: u32,
     thread_context: ?*execution_context.ThreadExecutionContext,
@@ -5351,9 +5766,7 @@ fn executeComponentThread(
     const sp_binding = resolveComponentThreadSpBinding(comp_inst, entry);
     const saved_caller_sp: ?u64 = if (sp_binding) |spb| spb.read() else null;
     if (sp_binding) |spb| {
-        if (entry.saved_sp_global != 0) {
-            spb.write(entry.saved_sp_global);
-        }
+        if (entry.saved_sp_global != 0) spb.write(entry.saved_sp_global);
     }
     comp_inst.threads.removeFromReadyQueue(thread_idx);
     entry.state = .running;
@@ -5364,13 +5777,9 @@ fn executeComponentThread(
     comp_inst.threads.mutex.unlock();
     defer {
         if (sp_binding) |spb| {
-            if (saved_caller_sp) |caller_sp| {
-                spb.write(caller_sp);
-            }
+            if (saved_caller_sp) |caller_sp| spb.write(caller_sp);
         }
-        if (comp_inst.threads.get(thread_idx)) |e| {
-            e.coro_completed = true;
-        }
+        if (comp_inst.threads.get(thread_idx)) |e| e.coro_completed = true;
         comp_inst.threads.mutex.lock();
         comp_inst.threads.current_thread_idx = prev_thread_idx;
         comp_inst.threads.mutex.unlock();
@@ -5386,9 +5795,6 @@ fn executeComponentThread(
             if (comptime config.lib_wasi_threads) {
                 child_env.setThreadManager(&comp_inst.thread_manager);
             }
-            if (thread_context) |parent_ctx| {
-                child_env.thread_context.implicit_task_context = parent_ctx.implicit_task_context;
-            }
             var ctx_scope = child_env.thread_context.enter();
             defer ctx_scope.deinit();
             var tm_scope = if (task_manager) |tm|
@@ -5398,9 +5804,6 @@ fn executeComponentThread(
             defer if (tm_scope) |*s| s.deinit();
             child_env.pushI32(t.context_arg) catch return error.StackOverflow;
             interp.executeFunction(child_env, t.func_idx) catch return error.Trap;
-            if (thread_context) |parent_ctx| {
-                parent_ctx.implicit_task_context = child_env.thread_context.implicit_task_context;
-            }
         },
         .aot => |t| {
             const ai: *aot_runtime.AotInstance = @ptrCast(@alignCast(t.aot_inst_ptr));
@@ -5417,6 +5820,37 @@ fn executeComponentThread(
             ) catch return error.Trap;
         },
     }
+    _ = thread_context;
+}
+
+fn suspendComponentThread(
+    comp_inst: *ComponentInstance,
+    thread_context: ?*execution_context.ThreadExecutionContext,
+    task_manager: ?*async_mod.TaskManager,
+    allocator: Allocator,
+) ExecutionError!void {
+    const current_idx = comp_inst.threads.activeThreadIdx();
+    if (current_idx == 0) return error.Trap;
+    try handoffCoopTurn(comp_inst, current_idx, null, false, thread_context, task_manager, allocator);
+    if (current_idx == 1) {
+        try joinSharedComponentThreads(comp_inst);
+    }
+}
+
+fn yieldComponentThread(
+    comp_inst: *ComponentInstance,
+    thread_context: ?*execution_context.ThreadExecutionContext,
+    task_manager: ?*async_mod.TaskManager,
+    allocator: Allocator,
+) ExecutionError!void {
+    const current_idx = comp_inst.threads.activeThreadIdx();
+    if (current_idx == 0) return error.Trap;
+    if (comp_inst.threads.hasReadyOtherThan(current_idx)) {
+        try handoffCoopTurn(comp_inst, current_idx, null, true, thread_context, task_manager, allocator);
+    }
+    if (current_idx == 1) {
+        try joinSharedComponentThreads(comp_inst);
+    }
 }
 
 fn runReadyComponentThreads(
@@ -5425,10 +5859,13 @@ fn runReadyComponentThreads(
     task_manager: ?*async_mod.TaskManager,
     allocator: Allocator,
 ) ExecutionError!void {
-    while (comp_inst.threads.popReady()) |ready_idx| {
-        try executeComponentThread(comp_inst, ready_idx, thread_context, task_manager, allocator);
+    const current_idx = comp_inst.threads.activeThreadIdx();
+    while (comp_inst.threads.hasReadyOtherThan(current_idx)) {
+        try handoffCoopTurn(comp_inst, current_idx, null, true, thread_context, task_manager, allocator);
     }
-    try joinSharedComponentThreads(comp_inst);
+    if (current_idx == 1) {
+        try joinSharedComponentThreads(comp_inst);
+    }
 }
 
 fn switchComponentThread(
@@ -5447,53 +5884,27 @@ fn switchComponentThread(
     const current_idx = comp_inst.threads.activeThreadIdx();
     if (current_idx == 0 or target_idx == current_idx) return error.Trap;
 
-    const current_entry = comp_inst.threads.get(current_idx) orelse return error.Trap;
     const target_entry = comp_inst.threads.get(target_idx) orelse return error.Trap;
-
     if (!is_promote and target_entry.state != .suspended) {
         return error.Trap;
     }
-    const should_run_target = if (is_promote) target_entry.state == .ready else true;
-    const sp_binding = resolveComponentThreadSpBinding(comp_inst, current_entry);
-    if (sp_binding) |spb| {
-        current_entry.saved_sp_global = spb.read();
-    }
-    const active_coro = async_mod.coro.getActiveTask();
-    var coro_resumed = false;
-    if (active_coro) |task| {
-        task.suspendTask();
-    }
-    defer if (!coro_resumed) {
-        if (active_coro) |task| {
-            task.resumeTask();
-        }
-    };
+    const switch_to: ?u32 = if (is_promote)
+        (if (target_entry.state == .ready) target_idx else null)
+    else
+        target_idx;
 
-    if (is_yield) {
-        comp_inst.threads.enqueueReady(allocator, current_idx) catch return error.OutOfMemory;
-    } else {
-        current_entry.state = .suspended;
+    try handoffCoopTurn(
+        comp_inst,
+        current_idx,
+        switch_to,
+        is_yield,
+        thread_context,
+        task_manager,
+        allocator,
+    );
+    if (current_idx == 1) {
+        try joinSharedComponentThreads(comp_inst);
     }
-
-    if (should_run_target) {
-        try executeComponentThread(comp_inst, target_idx, thread_context, task_manager, allocator);
-    }
-    try runReadyComponentThreads(comp_inst, thread_context, task_manager, allocator);
-
-    comp_inst.threads.mutex.lock();
-    comp_inst.threads.current_thread_idx = current_idx;
-    comp_inst.threads.mutex.unlock();
-    if (comp_inst.threads.get(current_idx)) |ce| {
-        ce.state = .running;
-        comp_inst.threads.removeFromReadyQueue(current_idx);
-        if (active_coro) |task| {
-            task.resumeTask();
-            coro_resumed = true;
-        } else if (sp_binding) |spb| {
-            if (ce.saved_sp_global != 0) spb.write(ce.saved_sp_global);
-        }
-    }
-
     return threadCancellationOutcome(cancellable, task_manager, allocator);
 }
 
@@ -14463,4 +14874,251 @@ test "marshalValueAcrossMemoryTyped: map<string, u32> translates nested key poin
     try testing.expectEqual(@as(u32, 1), dst_v1.u32);
     try testing.expectEqualStrings("two", dst.readGuestBytes(dst_k2.string.ptr, dst_k2.string.len).?);
     try testing.expectEqual(@as(u32, 2), dst_v2.u32);
+}
+
+test "WASI 0.3.3 cooperative threading: multi-hop ping-pong, per-thread context isolation, promote fallback, and trap propagation" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const testing = std.testing;
+    const core_types_mod = @import("../runtime/common/types.zig");
+    const inst_mod_core = @import("../runtime/interpreter/instance.zig");
+
+    // Memory layout:
+    //   mem[0..4]   = log_count (u32)
+    //   mem[4..44]  = log entries (u32[10])
+    //   mem[48..52] = b_initial_ctx0
+    //   mem[52..56] = b_initial_ctx1
+    //   mem[56..60] = b_after_resume_ctx0
+    //   mem[60..64] = b_after_resume_ctx1
+    // Imports:
+    //   0: ctx_get_0 () -> i32
+    //   1: ctx_set_0 (i32) -> ()
+    //   2: ctx_get_1 () -> i32
+    //   3: ctx_set_1 (i32) -> ()
+    //   4: suspend_then_resume (i32) -> i32
+    //   5: resume_later (i32) -> ()
+    // Local funcs:
+    //   6 (slot 0): pingpong_worker(parent: i32) -> ()
+    //   7 (slot 1): log_and_resume_parent(parent: i32) -> ()  (appends 99 and calls resume_later(parent))
+    //   8 (slot 2): trap_worker(_: i32) -> ()                 (unreachable)
+    const imports = [_]core_types_mod.ImportDesc{
+        .{ .module_name = "$root", .field_name = "[context-get-0]", .kind = .function, .func_type_idx = 0 },
+        .{ .module_name = "$root", .field_name = "[context-set-0]", .kind = .function, .func_type_idx = 1 },
+        .{ .module_name = "$root", .field_name = "[context-get-1]", .kind = .function, .func_type_idx = 0 },
+        .{ .module_name = "$root", .field_name = "[context-set-1]", .kind = .function, .func_type_idx = 1 },
+        .{ .module_name = "$root", .field_name = "[thread-suspend-then-resume]", .kind = .function, .func_type_idx = 2 },
+        .{ .module_name = "$root", .field_name = "[thread-resume-later]", .kind = .function, .func_type_idx = 1 },
+    };
+    const func_types = [_]core_types_mod.FuncType{
+        .{ .params = &.{}, .results = &.{.i32} }, // 0
+        .{ .params = &.{.i32}, .results = &.{} }, // 1
+        .{ .params = &.{.i32}, .results = &.{.i32} }, // 2
+    };
+
+    // Helper bytecode: append constant `val` to log at mem[0] (count) and mem[4 + count*4]
+    // Uses local 1 (i32) for count.
+    const worker_locals = [_]core_types_mod.LocalDecl{.{ .count = 1, .val_type = .i32 }};
+    const pingpong_code = [_]u8{
+        // mem[64] = ctx_get_0(); mem[68] = ctx_get_1();
+        0x41, 0x30, 0x10, 0x00, 0x36, 0x02, 0x00,
+        0x41, 0x34, 0x10, 0x02, 0x36, 0x02, 0x00,
+        // ctx_set_0(0x20); ctx_set_1(0x21);
+        0x41, 0x20, 0x10, 0x01,
+        0x41, 0x21, 0x10, 0x03,
+        // append 2 to log:
+        0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01, // local.tee 1 = mem[0]
+        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A, // count*4 + 4
+        0x41, 0x02, 0x36, 0x02, 0x00, // store 2
+        0x41, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00, // mem[0] = count + 1
+        // drop suspend_then_resume(parent)
+        0x20, 0x00, 0x10, 0x04, 0x1A,
+        // mem[72] = ctx_get_0(); mem[76] = ctx_get_1();
+        0x41, 0x38, 0x10, 0x00, 0x36, 0x02, 0x00,
+        0x41, 0x3C, 0x10, 0x02, 0x36, 0x02, 0x00,
+        // append 4 to log:
+        0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01,
+        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A,
+        0x41, 0x04, 0x36, 0x02, 0x00,
+        0x41, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00,
+        0x0B,
+    };
+    const log99_code = [_]u8{
+        // append 99 (0x63 in SLEB = 0xE3 0x00) to log, then resume_later(parent)
+        0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01,
+        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A,
+        0x41, 0xE3, 0x00, 0x36, 0x02, 0x00,
+        0x41, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00,
+        0x20, 0x00, 0x10, 0x05,
+        0x0B,
+    };
+    const trap_code = [_]u8{ 0x00, 0x0B }; // unreachable
+    const log88_code = [_]u8{
+        0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01,
+        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A,
+        0x41, 0xD8, 0x00, 0x36, 0x02, 0x00,
+        0x41, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00,
+        0x0B,
+    };
+
+    const functions = [_]core_types_mod.WasmFunction{
+        .{ .type_idx = 1, .func_type = func_types[1], .local_count = 1, .locals = &worker_locals, .code = &pingpong_code },
+        .{ .type_idx = 1, .func_type = func_types[1], .local_count = 1, .locals = &worker_locals, .code = &log99_code },
+        .{ .type_idx = 1, .func_type = func_types[1], .local_count = 0, .locals = &.{}, .code = &trap_code },
+        .{ .type_idx = 1, .func_type = func_types[1], .local_count = 1, .locals = &worker_locals, .code = &log88_code },
+    };
+    const tables = [_]core_types_mod.TableType{
+        .{ .elem_type = .funcref, .limits = .{ .min = 4, .max = 4 } },
+    };
+    const memories = [_]core_types_mod.MemoryType{
+        .{ .limits = .{ .min = 1, .max = 1 } },
+    };
+    var module = core_types_mod.WasmModule{
+        .types = &func_types,
+        .imports = &imports,
+        .import_function_count = 6,
+        .functions = &functions,
+        .tables = &tables,
+        .memories = &memories,
+    };
+    const core_inst = try inst_mod_core.instantiate(&module, testing.allocator);
+    core_inst.tables[0].elements[0] = .{ .value = .{ .funcref = 6 }, .module_inst = @ptrCast(core_inst) };
+    core_inst.tables[0].elements[1] = .{ .value = .{ .funcref = 7 }, .module_inst = @ptrCast(core_inst) };
+    core_inst.tables[0].elements[2] = .{ .value = .{ .funcref = 8 }, .module_inst = @ptrCast(core_inst) };
+    core_inst.tables[0].elements[3] = .{ .value = .{ .funcref = 9 }, .module_inst = @ptrCast(core_inst) };
+
+    var comp = ctypes.Component{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{},
+        .exports = &.{},
+    };
+    const inst = try instance_mod.instantiate(&comp, testing.allocator);
+    defer inst.deinit();
+    const cis = try testing.allocator.alloc(ComponentInstance.CoreInstanceEntry, 1);
+    cis[0] = .{ .module_inst = core_inst };
+    inst.core_instances = cis;
+
+    var ctx_get0 = CanonBuiltinTrampolineCtx{ .comp_inst = inst, .canon = .{ .context_get = .{ .val_type = .i32, .slot = 0 } } };
+    var ctx_set0 = CanonBuiltinTrampolineCtx{ .comp_inst = inst, .canon = .{ .context_set = .{ .val_type = .i32, .slot = 0 } } };
+    var ctx_get1 = CanonBuiltinTrampolineCtx{ .comp_inst = inst, .canon = .{ .context_get = .{ .val_type = .i32, .slot = 1 } } };
+    var ctx_set1 = CanonBuiltinTrampolineCtx{ .comp_inst = inst, .canon = .{ .context_set = .{ .val_type = .i32, .slot = 1 } } };
+    var ctx_str = CanonBuiltinTrampolineCtx{ .comp_inst = inst, .canon = .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = false } } } };
+    var ctx_rl = CanonBuiltinTrampolineCtx{ .comp_inst = inst, .canon = .{ .async_canon = .thread_resume_later } };
+
+    const host_entries = try testing.allocator.alloc(?core_types_mod.HostFnEntry, 6);
+    host_entries[0] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&ctx_get0) };
+    host_entries[1] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&ctx_set0) };
+    host_entries[2] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&ctx_get1) };
+    host_entries[3] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&ctx_set1) };
+    host_entries[4] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&ctx_str) };
+    host_entries[5] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&ctx_rl) };
+    inst_mod_core.attachHostFuncEntries(core_inst, host_entries);
+
+    const env = try ExecEnv.create(core_inst, 64, testing.allocator);
+    defer env.destroy();
+
+    const appendLog = struct {
+        fn call(mem: []u8, v: u32) void {
+            const c = std.mem.readInt(u32, mem[0..4], .little);
+            std.mem.writeInt(u32, mem[4 + c * 4 ..][0..4], v, .little);
+            std.mem.writeInt(u32, mem[0..4], c + 1, .little);
+        }
+    }.call;
+
+    // 1. Multi-hop ping-pong: main -> B -> main -> B -> main, with isolated context slots 0 & 1.
+    try env.pushI32(0x10);
+    try dispatchCanonBuiltin(inst, .{ .context_set = .{ .val_type = .i32, .slot = 0 } }, env, null, testing.allocator);
+    try env.pushI32(0x11);
+    try dispatchCanonBuiltin(inst, .{ .context_set = .{ .val_type = .i32, .slot = 1 } }, env, null, testing.allocator);
+
+    appendLog(core_inst.memories[0].data, 1);
+
+    try env.pushI32(0); // slot 0 = pingpong_worker
+    try env.pushI32(1); // parent tid = 1
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_new_indirect = .{ .func_type_idx = 1, .table_idx = 0 } } }, env, null, testing.allocator);
+    const tid_b = try env.popI32();
+
+    // First hop: main -> B (B appends 2 and suspends back to main)
+    try env.pushI32(tid_b);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = false } } }, env, null, testing.allocator);
+    try testing.expectEqual(@as(i32, 0), try env.popI32());
+
+    // Main's context slots must still be (0x10, 0x11) and B must still be alive & suspended!
+    try dispatchCanonBuiltin(inst, .{ .context_get = .{ .val_type = .i32, .slot = 0 } }, env, null, testing.allocator);
+    try testing.expectEqual(@as(i32, 0x10), try env.popI32());
+    try dispatchCanonBuiltin(inst, .{ .context_get = .{ .val_type = .i32, .slot = 1 } }, env, null, testing.allocator);
+    try testing.expectEqual(@as(i32, 0x11), try env.popI32());
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, core_inst.memories[0].data[0..4], .little));
+    try testing.expect(inst.threads.get(@bitCast(tid_b)).?.state == .suspended);
+
+    appendLog(core_inst.memories[0].data, 3);
+
+    // Second hop: main -> B (B appends 4 and exits, returning to main)
+    try env.pushI32(tid_b);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = false } } }, env, null, testing.allocator);
+    try testing.expectEqual(@as(i32, 0), try env.popI32());
+
+    appendLog(core_inst.memories[0].data, 5);
+
+    const mem = core_inst.memories[0].data;
+    try testing.expectEqual(@as(u32, 5), std.mem.readInt(u32, mem[0..4], .little));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, mem[4..8], .little));
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, mem[8..12], .little));
+    try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, mem[12..16], .little));
+    try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, mem[16..20], .little));
+    try testing.expectEqual(@as(u32, 5), std.mem.readInt(u32, mem[20..24], .little));
+    // Verify B started with zeroed slots (0, 0) and retained (0x20, 0x21) across suspend/resume
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, mem[48..52], .little));
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, mem[52..56], .little));
+    try testing.expectEqual(@as(u32, 0x20), std.mem.readInt(u32, mem[56..60], .little));
+    try testing.expectEqual(@as(u32, 0x21), std.mem.readInt(u32, mem[60..64], .little));
+    try testing.expect(inst.threads.get(@bitCast(tid_b)) == null);
+
+    // 2. suspend-then-promote on a .suspended target falls back to plain suspend (runs ready C, not B).
+    try env.pushI32(3); // slot 3 = log88_worker (B stays suspended; later promoted via yield-then-promote)
+    try env.pushI32(1);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_new_indirect = .{ .func_type_idx = 1, .table_idx = 0 } } }, env, null, testing.allocator);
+    const tid_susp = try env.popI32();
+
+    try env.pushI32(1); // slot 1 = log99_worker (C becomes ready)
+    try env.pushI32(1);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_new_indirect = .{ .func_type_idx = 1, .table_idx = 0 } } }, env, null, testing.allocator);
+    const tid_ready = try env.popI32();
+    try env.pushI32(tid_ready);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .thread_resume_later }, env, null, testing.allocator);
+
+    try env.pushI32(tid_susp);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_suspend_then_promote = .{ .cancellable = false } } }, env, null, testing.allocator);
+    try testing.expectEqual(@as(i32, 0), try env.popI32());
+    // C ran (appended 99, removed from table); B is still suspended!
+    try testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, mem[0..4], .little));
+    try testing.expectEqual(@as(u32, 99), std.mem.readInt(u32, mem[24..28], .little));
+    try testing.expect(inst.threads.get(@bitCast(tid_ready)) == null);
+    try testing.expect(inst.threads.get(@bitCast(tid_susp)).?.state == .suspended);
+
+    // Now mark B ready and yield-then-promote(B) -> runs B directly.
+    try env.pushI32(tid_susp);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .thread_resume_later }, env, null, testing.allocator);
+    try env.pushI32(tid_susp);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_yield_then_promote = .{ .cancellable = false } } }, env, null, testing.allocator);
+    try testing.expectEqual(@as(i32, 0), try env.popI32());
+    try testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, mem[0..4], .little));
+    try testing.expectEqual(@as(u32, 88), std.mem.readInt(u32, mem[28..32], .little));
+    try testing.expect(inst.threads.get(@bitCast(tid_susp)) == null);
+
+    // 3. Cooperative worker trap propagates error.Trap cleanly without hanging.
+    try env.pushI32(2); // slot 2 = trap_worker
+    try env.pushI32(1);
+    try dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_new_indirect = .{ .func_type_idx = 1, .table_idx = 0 } } }, env, null, testing.allocator);
+    const tid_trap = try env.popI32();
+    try env.pushI32(tid_trap);
+    try testing.expectError(
+        error.Trap,
+        dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = false } } }, env, null, testing.allocator),
+    );
 }

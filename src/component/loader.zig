@@ -1727,11 +1727,26 @@ fn parseCanon(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!cty
             break :blk .{ .async_canon = .{ .thread_new_indirect = .{ .func_type_idx = ft, .table_idx = tbl } } };
         },
         0x28 => .{ .async_canon = .thread_resume_later },
-        0x29 => .{ .async_canon = .{ .thread_suspend = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2a => .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2b => .{ .async_canon = .{ .thread_yield_then_resume = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2c => .{ .async_canon = .{ .thread_suspend_then_promote = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2d => .{ .async_canon = .{ .thread_yield_then_promote = .{ .cancellable = try parseCancelByte(reader) } } },
+        0x29 => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_suspend = .{ .cancellable = false } } };
+        },
+        0x2a => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = false } } };
+        },
+        0x2b => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_yield_then_resume = .{ .cancellable = false } } };
+        },
+        0x2c => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_suspend_then_promote = .{ .cancellable = false } } };
+        },
+        0x2d => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_yield_then_promote = .{ .cancellable = false } } };
+        },
         0x40 => blk: {
             const is_shared = try parseSharedByte(reader);
             const ft = try reader.readU32();
@@ -1782,6 +1797,12 @@ fn parseAsyncByte(reader: *BinaryReader) LoadError!bool {
 /// vocabulary at the leaf. (#478 sub-PR 3.)
 fn parseCancelByte(reader: *BinaryReader) LoadError!bool {
     return parseAsyncByte(reader);
+}
+
+/// Enforce the required `0x00` trailing byte for WASI 0.3.3 cooperative
+/// threading built-ins (`0x29..0x2d`) per WebAssembly/component-model#716.
+fn parseZeroByte(reader: *BinaryReader) LoadError!void {
+    if ((try reader.readByte()) != 0x00) return error.InvalidEncoding;
 }
 
 /// Parse the `sh?` immediate byte (`0x00` = unshared, `0x01` = shared)
@@ -2286,39 +2307,39 @@ test "parseCanon: explicit thread canon builtins (0x26..0x2d)" {
     var r_rl = BinaryReader{ .data = &[_]u8{0x28} };
     try std.testing.expect((try parseCanon(&r_rl, std.testing.allocator)).async_canon == .thread_resume_later);
 
-    // 0x29 thread.suspend cancel?=1
-    var r_sus = BinaryReader{ .data = &[_]u8{ 0x29, 0x01 } };
+    // 0x29..0x2d enforce trailing 0x00 byte per WebAssembly/component-model#716
+    var r_sus = BinaryReader{ .data = &[_]u8{ 0x29, 0x00 } };
     const c_sus = try parseCanon(&r_sus, std.testing.allocator);
     try std.testing.expect(c_sus.async_canon == .thread_suspend);
-    try std.testing.expectEqual(true, c_sus.async_canon.thread_suspend.cancellable);
+    try std.testing.expectEqual(false, c_sus.async_canon.thread_suspend.cancellable);
 
-    // 0x2a thread.suspend-then-resume cancel?=0
     var r_str = BinaryReader{ .data = &[_]u8{ 0x2a, 0x00 } };
     const c_str = try parseCanon(&r_str, std.testing.allocator);
     try std.testing.expect(c_str.async_canon == .thread_suspend_then_resume);
     try std.testing.expectEqual(false, c_str.async_canon.thread_suspend_then_resume.cancellable);
 
-    // 0x2b thread.yield-then-resume cancel?=1
-    var r_ytr = BinaryReader{ .data = &[_]u8{ 0x2b, 0x01 } };
+    var r_ytr = BinaryReader{ .data = &[_]u8{ 0x2b, 0x00 } };
     const c_ytr = try parseCanon(&r_ytr, std.testing.allocator);
     try std.testing.expect(c_ytr.async_canon == .thread_yield_then_resume);
-    try std.testing.expectEqual(true, c_ytr.async_canon.thread_yield_then_resume.cancellable);
+    try std.testing.expectEqual(false, c_ytr.async_canon.thread_yield_then_resume.cancellable);
 
-    // 0x2c thread.suspend-then-promote cancel?=0
     var r_stp = BinaryReader{ .data = &[_]u8{ 0x2c, 0x00 } };
     const c_stp = try parseCanon(&r_stp, std.testing.allocator);
     try std.testing.expect(c_stp.async_canon == .thread_suspend_then_promote);
     try std.testing.expectEqual(false, c_stp.async_canon.thread_suspend_then_promote.cancellable);
 
-    // 0x2d thread.yield-then-promote cancel?=1
-    var r_ytp = BinaryReader{ .data = &[_]u8{ 0x2d, 0x01 } };
+    var r_ytp = BinaryReader{ .data = &[_]u8{ 0x2d, 0x00 } };
     const c_ytp = try parseCanon(&r_ytp, std.testing.allocator);
     try std.testing.expect(c_ytp.async_canon == .thread_yield_then_promote);
-    try std.testing.expectEqual(true, c_ytp.async_canon.thread_yield_then_promote.cancellable);
+    try std.testing.expectEqual(false, c_ytp.async_canon.thread_yield_then_promote.cancellable);
 
-    // Invalid cancel? byte rejected
-    var r_bad = BinaryReader{ .data = &[_]u8{ 0x29, 0x02 } };
-    try std.testing.expectError(error.InvalidEncoding, parseCanon(&r_bad, std.testing.allocator));
+    // Non-zero trailing byte (including legacy 0x01) rejected on 0x29..0x2d
+    for ([_]u8{ 0x29, 0x2a, 0x2b, 0x2c, 0x2d }) |op| {
+        var r_one = BinaryReader{ .data = &[_]u8{ op, 0x01 } };
+        try std.testing.expectError(error.InvalidEncoding, parseCanon(&r_one, std.testing.allocator));
+        var r_two = BinaryReader{ .data = &[_]u8{ op, 0x02 } };
+        try std.testing.expectError(error.InvalidEncoding, parseCanon(&r_two, std.testing.allocator));
+    }
 }
 
 test "parseCanon: thread.spawn-{ref,indirect} and thread.available-parallelism (0x40..0x42)" {
