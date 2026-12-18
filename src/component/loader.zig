@@ -284,7 +284,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                 var i: u32 = 0;
                 while (i < count) : (i += 1) {
                     const local_idx: u32 = @intCast(imports.items.len);
-                    const imp = try parseImport(&reader);
+                    const imp = try parseImport(&reader, allocator);
                     try imports.append(allocator, imp);
                     if (imp.desc == .type) try type_indexspace.append(allocator, null);
                     // Instance-typed imports contribute to the
@@ -299,7 +299,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                 var i: u32 = 0;
                 while (i < count) : (i += 1) {
                     const local_idx: u32 = @intCast(exports.items.len);
-                    const exp = try parseTopLevelExport(&reader);
+                    const exp = try parseTopLevelExport(&reader, allocator);
                     try exports.append(allocator, exp);
                     // An `(export <name> (instance N))` decl contributes a
                     // new compinstance-indexspace slot that aliases the
@@ -1266,8 +1266,10 @@ fn parseInstance(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!
             const exps = try allocator.alloc(ctypes.InlineExport, count);
             for (exps) |*e| {
                 // inlineexport ::= n:<exportname'> si:<sortidx>
-                // exportname' carries a 0x00/0x01/0x02 prefix tag — must use readExternName.
-                e.name = try readExternName(reader);
+                // inlineexport ::= na:<nameattributes> si:<sortidx>
+                const parsed_name = try readExternName(reader, allocator);
+                e.name = parsed_name.name;
+                e.attributes = parsed_name.attributes;
                 e.sort_idx = try readSortIdx(reader);
             }
             return .{ .exports = exps };
@@ -1491,9 +1493,9 @@ fn parseDecl(
         0x02 => .{ .alias = try parseAlias(reader) },
         0x03 => blk: {
             if (scope != .component_type) return error.InvalidEncoding;
-            break :blk .{ .import = try parseImport(reader) };
+            break :blk .{ .import = try parseImport(reader, allocator) };
         },
-        0x04 => .{ .@"export" = try parseExport(reader) },
+        0x04 => .{ .@"export" = try parseExport(reader, allocator) },
         else => error.InvalidEncoding,
     };
 }
@@ -1843,47 +1845,80 @@ fn readExternDesc(reader: *BinaryReader) LoadError!ctypes.ExternDesc {
     };
 }
 
-/// Read an `importname'` / `exportname'` (identical grammar per spec):
+const ParsedExternName = struct {
+    name: []const u8,
+    attributes: []const ctypes.ExternNameAttribute = &.{},
+};
+
+/// Read a Component Model `nameattributes` (`importname'` / `exportname'`):
 ///
-///   importname' ::= 0x00 len:<u32> in:<importname>
-///                 | 0x01 len:<u32> in:<importname>
-///                 | 0x02 len:<u32> in:<importname> vs:<versionsuffix>
-///
-/// The prefix tag distinguishes plain names from annotated/versioned names.
-/// For now we return the raw `in` bytes and swallow any `versionsuffix` —
-/// the runtime only needs the interface name to match against host bindings.
-fn readExternName(reader: *BinaryReader) LoadError![]const u8 {
+///   nameattributes ::= 0x00 len:<u32> en:<externname>
+///                    | 0x01 len:<u32> en:<externname>
+///                    | 0x02 len:<u32> en:<externname> a*:vec(<attribute>)
+///   attribute      ::= 0x00 len:<u32> in:<interfacename>   => (implements "in")
+///                    | 0x01 len:<u32> s:<semversuffix>     => (version-suffix "s")
+///                    | 0x02 n:<name>                       => (external-id n)
+fn readExternName(
+    reader: *BinaryReader,
+    allocator: std.mem.Allocator,
+) LoadError!ParsedExternName {
     const prefix = try reader.readByte();
     if (prefix > 0x02) return error.InvalidEncoding;
     const name = try reader.readName();
-    if (prefix == 0x02) {
-        // versionsuffix ::= len:<u32> vs:<semversuffix> — skip over it.
-        _ = try reader.readName();
+    if (prefix != 0x02) return .{ .name = name, .attributes = &.{} };
+
+    const count = try reader.readU32();
+    if (count == 0) return .{ .name = name, .attributes = &.{} };
+    const attributes = try allocator.alloc(ctypes.ExternNameAttribute, count);
+    errdefer allocator.free(attributes);
+    var seen_implements = false;
+    var seen_version_suffix = false;
+    var seen_external_id = false;
+    for (attributes) |*attr| {
+        const tag = try reader.readByte();
+        attr.* = switch (tag) {
+            0x00 => blk: {
+                if (seen_implements) return error.InvalidEncoding;
+                seen_implements = true;
+                break :blk .{ .implements = try reader.readName() };
+            },
+            0x01 => blk: {
+                if (seen_version_suffix) return error.InvalidEncoding;
+                seen_version_suffix = true;
+                break :blk .{ .version_suffix = try reader.readName() };
+            },
+            0x02 => blk: {
+                if (seen_external_id) return error.InvalidEncoding;
+                seen_external_id = true;
+                break :blk .{ .external_id = try reader.readName() };
+            },
+            else => return error.InvalidEncoding,
+        };
     }
-    return name;
+    return .{ .name = name, .attributes = attributes };
 }
 
-fn parseImport(reader: *BinaryReader) LoadError!ctypes.ImportDecl {
-    const name = try readExternName(reader);
+fn parseImport(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.ImportDecl {
+    const parsed = try readExternName(reader, allocator);
     const desc = try readExternDesc(reader);
-    return .{ .name = name, .desc = desc };
+    return .{ .name = parsed.name, .desc = desc, .attributes = parsed.attributes };
 }
 
-fn parseExport(reader: *BinaryReader) LoadError!ctypes.ExportDecl {
+fn parseExport(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.ExportDecl {
     // exportdecl (used inside component/instance type bodies):
-    //   en:<exportname'> ed:<externdesc>
-    const name = try readExternName(reader);
+    //   na:<nameattributes> ed:<externdesc>
+    const parsed = try readExternName(reader, allocator);
     const desc = try readExternDesc(reader);
-    return .{ .name = name, .desc = desc };
+    return .{ .name = parsed.name, .desc = desc, .attributes = parsed.attributes };
 }
 
 /// Parse a top-level `export` entry from the export section:
-///   export ::= en:<exportname'> si:<sortidx> ed?:<externdesc>?
+///   export ::= na:<nameattributes> si:<sortidx> ed?:<externdesc>?
 ///
 /// Distinct from `parseExport` (the declarator form used inside
 /// component/instance types), which has no sortidx and a mandatory descriptor.
-fn parseTopLevelExport(reader: *BinaryReader) LoadError!ctypes.ExportDecl {
-    const name = try readExternName(reader);
+fn parseTopLevelExport(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.ExportDecl {
+    const parsed = try readExternName(reader, allocator);
     const sort_idx = try readSortIdx(reader);
     const has_desc = try reader.readByte();
     const desc: ctypes.ExternDesc = switch (has_desc) {
@@ -1891,7 +1926,7 @@ fn parseTopLevelExport(reader: *BinaryReader) LoadError!ctypes.ExportDecl {
         0x01 => try readExternDesc(reader),
         else => return error.InvalidEncoding,
     };
-    return .{ .name = name, .desc = desc, .sort_idx = sort_idx };
+    return .{ .name = parsed.name, .desc = desc, .sort_idx = sort_idx, .attributes = parsed.attributes };
 }
 
 /// When a top-level export omits its externdesc, the sortidx itself describes
@@ -2704,4 +2739,79 @@ test "load: map rejects direct and transitive handle/async values" {
         0x63, 0x73, 0x01,
     };
     try std.testing.expectError(error.InvalidEncoding, load(&bad_transitive, arena.allocator()));
+}
+
+// ── WASI 0.3.1 implements & @external-id (0x02 nameattributes) tests ────────
+
+test "load: 0x02 nameattributes decodes implements, version-suffix, and external-id" {
+    // Component with:
+    //   type 0: instance {} (0x42 0x00)
+    //   import "users" (implements "local:p/store@0.1.0") (external-id "user-db") : instance 0
+    const imp_name = "users";
+    const impl_iface = "local:p/store@0.1.0";
+    const ext_id = "user-db";
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try buf.appendSlice(std.testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00 });
+    // Section 7 (type): 1 empty instance type
+    try buf.appendSlice(std.testing.allocator, &.{ 0x07, 0x03, 0x01, 0x42, 0x00 });
+    // Build section 10 (import) body
+    var sec: std.ArrayListUnmanaged(u8) = .empty;
+    defer sec.deinit(std.testing.allocator);
+    try sec.append(std.testing.allocator, 0x01); // count=1
+    try sec.append(std.testing.allocator, 0x02); // nameattributes prefix 0x02
+    try sec.append(std.testing.allocator, @intCast(imp_name.len));
+    try sec.appendSlice(std.testing.allocator, imp_name);
+    try sec.append(std.testing.allocator, 0x02); // 2 attributes
+    // attr 0: implements (0x00)
+    try sec.append(std.testing.allocator, 0x00);
+    try sec.append(std.testing.allocator, @intCast(impl_iface.len));
+    try sec.appendSlice(std.testing.allocator, impl_iface);
+    // attr 1: external-id (0x02)
+    try sec.append(std.testing.allocator, 0x02);
+    try sec.append(std.testing.allocator, @intCast(ext_id.len));
+    try sec.appendSlice(std.testing.allocator, ext_id);
+    // externdesc: instance 0 (0x05 0x00)
+    try sec.appendSlice(std.testing.allocator, &.{ 0x05, 0x00 });
+    try buf.append(std.testing.allocator, 0x0a);
+    try buf.append(std.testing.allocator, @intCast(sec.items.len));
+    try buf.appendSlice(std.testing.allocator, sec.items);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const comp = try load(buf.items, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), comp.imports.len);
+    try std.testing.expectEqualStrings("users", comp.imports[0].name);
+    try std.testing.expectEqualStrings("local:p/store@0.1.0", comp.imports[0].implementsAttr().?);
+    try std.testing.expectEqualStrings("user-db", comp.imports[0].externalIdAttr().?);
+}
+
+test "load: 0x02 nameattributes rejects duplicate attribute kinds and unknown tags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Duplicate implements (0x00 twice)
+    const dup_impl = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x03, 0x01, 0x42, 0x00,
+        0x0a, 0x0d, 0x01,
+        0x02, 0x01, 'a',
+        0x02, // 2 attrs
+        0x00, 0x01, 'x',
+        0x00, 0x01, 'y',
+        0x05, 0x00,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&dup_impl, arena.allocator()));
+
+    // Unknown attr tag 0x03
+    const bad_tag = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x03, 0x01, 0x42, 0x00,
+        0x0a, 0x0a, 0x01,
+        0x02, 0x01, 'a',
+        0x01, // 1 attr
+        0x03, 0x01, 'x',
+        0x05, 0x00,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_tag, arena.allocator()));
 }

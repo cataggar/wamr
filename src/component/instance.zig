@@ -3613,7 +3613,7 @@ pub fn instantiateWithOptions(
         const si = exp.sort_idx orelse continue;
         switch (si.sort) {
             .func => registerLiftedExport(inst, component, allocator, exp.name, si.idx),
-            .instance => registerInstanceExport(inst, component, allocator, exp.name, si.idx),
+            .instance => registerInstanceExport(inst, component, allocator, exp.name, exp.implementsAttr(), si.idx),
             else => {},
         }
     }
@@ -3687,6 +3687,7 @@ fn registerInstanceExport(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     instance_idx: u32,
 ) void {
     const ier_or_err = indexspace.resolveInstanceExpr(component, instance_idx);
@@ -3698,6 +3699,7 @@ fn registerInstanceExport(
             component,
             allocator,
             instance_name,
+            implements_name,
             local_idx,
         ),
         .sub_export => |se| {
@@ -3710,6 +3712,7 @@ fn registerInstanceExport(
                     component,
                     allocator,
                     instance_name,
+                    implements_name,
                     local_idx,
                     se.name,
                 ),
@@ -3727,11 +3730,12 @@ fn registerInstanceExportLocal(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     local_idx: u32,
 ) void {
     if (local_idx >= component.instances.len) return;
     const expr = component.instances[local_idx];
-    const expose_bare = isWasiCliRunName(instance_name);
+    const expose_bare = isWasiCliRunName(implements_name orelse instance_name);
 
     switch (expr) {
         .exports => |inline_exports| {
@@ -3771,6 +3775,7 @@ fn registerInstanceExportLocal(
                         inst,
                         allocator,
                         instance_name,
+                        implements_name,
                         child,
                         instance_name, // child's published name == parent export name
                     );
@@ -3820,6 +3825,7 @@ fn registerInstanceExportSubExport(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     local_idx: u32,
     sub_name: []const u8,
 ) void {
@@ -3830,11 +3836,11 @@ fn registerInstanceExportSubExport(
         // to the existing local-instantiate path against the
         // `(local_idx -> instances[i])` AST, matching `with` arg
         // names against shim imports.
-        registerInstanceExportLocal(inst, component, allocator, instance_name, local_idx);
+        registerInstanceExportLocal(inst, component, allocator, instance_name, implements_name, local_idx);
         return;
     };
 
-    publishChildInstanceMembers(inst, allocator, instance_name, child, sub_name);
+    publishChildInstanceMembers(inst, allocator, instance_name, implements_name, child, sub_name);
 }
 
 /// Publish each function member of the child's `<sub_name>` instance
@@ -3848,6 +3854,7 @@ fn publishChildInstanceMembers(
     inst: *ComponentInstance,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     child: *ComponentInstance,
     sub_name: []const u8,
 ) void {
@@ -3861,7 +3868,7 @@ fn publishChildInstanceMembers(
     // post-registration view: it was populated by the child's own
     // `registerInstanceExport` walk over its `(export <name>
     // (instance ...))` decls.
-    const expose_bare = isWasiCliRunName(instance_name);
+    const expose_bare = isWasiCliRunName(implements_name orelse instance_name);
     const arena = inst.module_arena.allocator();
 
     // Two-key prefix match: `<sub_name>/<member>` and the bare

@@ -34202,7 +34202,8 @@ pub fn findHttpIncomingHandlerExportName(
 ) !?[]const u8 {
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        if (!matchesWasiPrefix(exp.name, "wasi:http/incoming-handler")) continue;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:http/incoming-handler")) continue;
         const dotted = try std.fmt.allocPrint(allocator, "{s}/handle", .{exp.name});
         if (inst.getExport(dotted) != null) return dotted;
         allocator.free(dotted);
@@ -34229,10 +34230,11 @@ pub fn findHttpIncomingHandlerExportNameP3(
     // test fixtures) at the @0.3.x version band.
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        const is_handler = matchesWasiPrefix(exp.name, "wasi:http/handler");
-        const is_incoming = matchesWasiPrefix(exp.name, "wasi:http/incoming-handler");
+        const iface = exp.implementsAttr() orelse exp.name;
+        const is_handler = matchesWasiPrefix(iface, "wasi:http/handler");
+        const is_incoming = matchesWasiPrefix(iface, "wasi:http/incoming-handler");
         if (!is_handler and !is_incoming) continue;
-        const v = wasiVersion(exp.name);
+        const v = wasiVersion(iface);
         if (v != .p3 and v != .unspecified) continue;
         const dotted = try std.fmt.allocPrint(allocator, "{s}/handle", .{exp.name});
         if (inst.getExport(dotted) != null) return dotted;
@@ -34338,95 +34340,96 @@ pub fn populateWasiProviders(
     var matched_config_store: ?[]const u8 = null;
     for (component.imports) |imp| {
         if (imp.desc != .instance) continue;
+        const iface = imp.implementsAttr() orelse imp.name;
         // wasi:cli/* — version-multiplex onto either the 0.2 (P2) or
         // 0.3 (P3) HostInstance set. `terminal-input` aliases against
         // `terminal-stdin/output` only via the more-specific prefix
         // matcher (`matchesWasiPrefix`), so the order doesn't matter.
-        if (matchesWasiPrefix(imp.name, "wasi:cli/stdout")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/stdout")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_stdout_p3 = matched_stdout_p3 orelse imp.name,
                 else => matched_stdout = matched_stdout orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/stderr")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/stderr")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_stderr_p3 = matched_stderr_p3 orelse imp.name,
                 else => matched_stderr = matched_stderr orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/stdin")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/stdin")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_stdin_p3 = matched_stdin_p3 orelse imp.name,
                 else => matched_stdin = matched_stdin orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/exit")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/exit")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_exit_p3 = matched_exit_p3 orelse imp.name,
                 else => matched_exit = matched_exit orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/environment")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/environment")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_environment_p3 = matched_environment_p3 orelse imp.name,
                 else => matched_environment = matched_environment orelse imp.name,
             }
         }
         // `wasi:cli/types` is new in 0.3 — no 0.2 counterpart.
-        if (matched_cli_types_p3 == null and matchesWasiPrefix(imp.name, "wasi:cli/types") and wasiVersion(imp.name) == .p3)
+        if (matched_cli_types_p3 == null and matchesWasiPrefix(iface, "wasi:cli/types") and wasiVersion(iface) == .p3)
             matched_cli_types_p3 = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-stdin")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdin")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_stdin_p3 = matched_terminal_stdin_p3 orelse imp.name,
                 else => matched_terminal_stdin = matched_terminal_stdin orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-stdout")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdout")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_stdout_p3 = matched_terminal_stdout_p3 orelse imp.name,
                 else => matched_terminal_stdout = matched_terminal_stdout orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-stderr")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-stderr")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_stderr_p3 = matched_terminal_stderr_p3 orelse imp.name,
                 else => matched_terminal_stderr = matched_terminal_stderr orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-input")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-input")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_input_p3 = matched_terminal_input_p3 orelse imp.name,
                 else => matched_terminal_input = matched_terminal_input orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-output")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-output")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_output_p3 = matched_terminal_output_p3 orelse imp.name,
                 else => matched_terminal_output = matched_terminal_output orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:io/streams")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:io/streams")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_streams_p3 = matched_streams_p3 orelse imp.name,
                 else => matched_streams = matched_streams orelse imp.name,
             }
         }
-        if (matched_poll == null and matchesWasiPrefix(imp.name, "wasi:io/poll"))
+        if (matched_poll == null and matchesWasiPrefix(iface, "wasi:io/poll"))
             matched_poll = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:io/error")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:io/error")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_error_p3 = matched_error_p3 orelse imp.name,
                 else => matched_error = matched_error orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:clocks/wall-clock")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:clocks/wall-clock")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_system_clock_p3 = matched_system_clock_p3 orelse imp.name,
                 else => matched_wall_clock = matched_wall_clock orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:clocks/monotonic-clock")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:clocks/monotonic-clock")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_monotonic_clock_p3 = matched_monotonic_clock_p3 orelse imp.name,
                 else => matched_monotonic_clock = matched_monotonic_clock orelse imp.name,
             }
@@ -34434,7 +34437,7 @@ pub fn populateWasiProviders(
         // 0.3 renamed `wall-clock` → `system-clock` (#483). Some 0.3 WIT
         // revisions retain the old `wall-clock` spelling (handled above).
         if (matched_system_clock_p3 == null and
-            matchesWasiPrefix(imp.name, "wasi:clocks/system-clock"))
+            matchesWasiPrefix(iface, "wasi:clocks/system-clock"))
             matched_system_clock_p3 = imp.name;
         // #534: wasi:clocks/types@0.3 — a type-only instance holding
         // `duration` (and, in newer revisions, `instant`). Components
@@ -34442,37 +34445,37 @@ pub fn populateWasiProviders(
         // even when the monotonic/system clock interfaces alias the
         // types from it. P3-only; no 0.2 counterpart.
         if (matched_clocks_types_p3 == null and
-            matchesWasiPrefix(imp.name, "wasi:clocks/types") and
-            wasiVersion(imp.name) == .p3)
+            matchesWasiPrefix(iface, "wasi:clocks/types") and
+            wasiVersion(iface) == .p3)
             matched_clocks_types_p3 = imp.name;
         // `wasi:random/insecure-seed` shares the `wasi:random/insecure`
         // prefix, so test the more-specific name first. #485 splits each
         // interface by version so 0.2 and 0.3 imports route to different
         // HostInstances.
-        if (matchesWasiPrefix(imp.name, "wasi:random/insecure-seed")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:random/insecure-seed")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_random_insecure_seed_p3 = matched_random_insecure_seed_p3 orelse imp.name,
                 else => matched_random_insecure_seed = matched_random_insecure_seed orelse imp.name,
             }
-        } else if (matchesWasiPrefix(imp.name, "wasi:random/insecure")) {
-            switch (wasiVersion(imp.name)) {
+        } else if (matchesWasiPrefix(iface, "wasi:random/insecure")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_random_insecure_p3 = matched_random_insecure_p3 orelse imp.name,
                 else => matched_random_insecure = matched_random_insecure orelse imp.name,
             }
-        } else if (matchesWasiPrefix(imp.name, "wasi:random/random")) {
-            switch (wasiVersion(imp.name)) {
+        } else if (matchesWasiPrefix(iface, "wasi:random/random")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_random_p3 = matched_random_p3 orelse imp.name,
                 else => matched_random = matched_random orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:filesystem/types")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:filesystem/types")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_fs_types_p3 = matched_fs_types_p3 orelse imp.name,
                 else => matched_fs_types = matched_fs_types orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:filesystem/preopens")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:filesystem/preopens")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_fs_preopens_p3 = matched_fs_preopens_p3 orelse imp.name,
                 else => matched_fs_preopens = matched_fs_preopens orelse imp.name,
             }
@@ -34480,14 +34483,14 @@ pub fn populateWasiProviders(
         // wasi:sockets/* (#148). `instance-network` shares the
         // `wasi:sockets/` prefix with `network`, so probe more-specific
         // names first to avoid an aliasing match.
-        if (matched_sockets_instance_network == null and matchesWasiPrefix(imp.name, "wasi:sockets/instance-network"))
+        if (matched_sockets_instance_network == null and matchesWasiPrefix(iface, "wasi:sockets/instance-network"))
             matched_sockets_instance_network = imp.name;
-        if (matched_sockets_tcp_create == null and matchesWasiPrefix(imp.name, "wasi:sockets/tcp-create-socket"))
+        if (matched_sockets_tcp_create == null and matchesWasiPrefix(iface, "wasi:sockets/tcp-create-socket"))
             matched_sockets_tcp_create = imp.name;
-        if (matched_sockets_udp_create == null and matchesWasiPrefix(imp.name, "wasi:sockets/udp-create-socket"))
+        if (matched_sockets_udp_create == null and matchesWasiPrefix(iface, "wasi:sockets/udp-create-socket"))
             matched_sockets_udp_create = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:sockets/ip-name-lookup")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:sockets/ip-name-lookup")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_sockets_ip_name_lookup_p3 = matched_sockets_ip_name_lookup_p3 orelse imp.name,
                 else => matched_sockets_ip_name_lookup = matched_sockets_ip_name_lookup orelse imp.name,
             }
@@ -34495,33 +34498,33 @@ pub fn populateWasiProviders(
         // wasi:sockets/types is new in 0.3 — collapses tcp + tcp-create
         // + udp + udp-create. No 0.2 alias, but version-gate anyway.
         if (matched_sockets_types_p3 == null and
-            matchesWasiPrefix(imp.name, "wasi:sockets/types") and
-            wasiVersion(imp.name) == .p3)
+            matchesWasiPrefix(iface, "wasi:sockets/types") and
+            wasiVersion(iface) == .p3)
             matched_sockets_types_p3 = imp.name;
-        if (matched_sockets_tcp == null and matchesWasiPrefix(imp.name, "wasi:sockets/tcp"))
+        if (matched_sockets_tcp == null and matchesWasiPrefix(iface, "wasi:sockets/tcp"))
             matched_sockets_tcp = imp.name;
-        if (matched_sockets_udp == null and matchesWasiPrefix(imp.name, "wasi:sockets/udp"))
+        if (matched_sockets_udp == null and matchesWasiPrefix(iface, "wasi:sockets/udp"))
             matched_sockets_udp = imp.name;
-        if (matched_sockets_network == null and matchesWasiPrefix(imp.name, "wasi:sockets/network"))
+        if (matched_sockets_network == null and matchesWasiPrefix(iface, "wasi:sockets/network"))
             matched_sockets_network = imp.name;
         // wasi:http/* (#149). `outgoing-handler` and `incoming-handler`
         // share the `wasi:http/` prefix with `types`, but `matchesWasiPrefix`
         // matches at interface-name granularity so order doesn't matter.
-        if (matched_http_outgoing_handler == null and matchesWasiPrefix(imp.name, "wasi:http/outgoing-handler"))
+        if (matched_http_outgoing_handler == null and matchesWasiPrefix(iface, "wasi:http/outgoing-handler"))
             matched_http_outgoing_handler = imp.name;
-        if (matched_http_incoming_handler == null and matchesWasiPrefix(imp.name, "wasi:http/incoming-handler"))
+        if (matched_http_incoming_handler == null and matchesWasiPrefix(iface, "wasi:http/incoming-handler"))
             matched_http_incoming_handler = imp.name;
         // wasi:http@0.3.0 (#487). New `handler`/`client` interfaces have
         // distinct prefixes from the 0.2 `incoming-handler`/`outgoing-handler`
         // (matchesWasiPrefix matches at interface granularity), so order
         // is irrelevant. `types` is split by `@version` so 0.2 and 0.3
         // imports route to different HostInstances.
-        if (matched_http_handler_p3 == null and matchesWasiPrefix(imp.name, "wasi:http/handler"))
+        if (matched_http_handler_p3 == null and matchesWasiPrefix(iface, "wasi:http/handler"))
             matched_http_handler_p3 = imp.name;
-        if (matched_http_client_p3 == null and matchesWasiPrefix(imp.name, "wasi:http/client"))
+        if (matched_http_client_p3 == null and matchesWasiPrefix(iface, "wasi:http/client"))
             matched_http_client_p3 = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:http/types")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:http/types")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_http_types_p3 = matched_http_types_p3 orelse imp.name,
                 else => matched_http_types = matched_http_types orelse imp.name,
             }
@@ -34530,8 +34533,8 @@ pub fn populateWasiProviders(
         // `wasi:logging/logging`; route a `@0.2.x` import (when /if
         // upstream publishes one) to a separate HostInstance so both
         // versions can coexist on the same component.
-        if (matchesWasiPrefix(imp.name, "wasi:logging/logging")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:logging/logging")) {
+            switch (wasiVersion(iface)) {
                 .p2 => matched_logging_p2 = matched_logging_p2 orelse imp.name,
                 else => matched_logging = matched_logging orelse imp.name,
             }
@@ -34540,23 +34543,23 @@ pub fn populateWasiProviders(
         // memory-store backend handles every supported version band;
         // any version routes to the same HostInstance. Probe more-
         // specific names first so `atomics` doesn't alias `store`.
-        if (matched_keyvalue_atomics == null and matchesWasiPrefix(imp.name, "wasi:keyvalue/atomics"))
+        if (matched_keyvalue_atomics == null and matchesWasiPrefix(iface, "wasi:keyvalue/atomics"))
             matched_keyvalue_atomics = imp.name;
-        if (matched_keyvalue_batch == null and matchesWasiPrefix(imp.name, "wasi:keyvalue/batch"))
+        if (matched_keyvalue_batch == null and matchesWasiPrefix(iface, "wasi:keyvalue/batch"))
             matched_keyvalue_batch = imp.name;
-        if (matched_keyvalue_store == null and matchesWasiPrefix(imp.name, "wasi:keyvalue/store"))
+        if (matched_keyvalue_store == null and matchesWasiPrefix(iface, "wasi:keyvalue/store"))
             matched_keyvalue_store = imp.name;
         // #972 E2: wasi:blobstore/* — `blobstore`, `container`, `types`.
-        if (matched_blobstore == null and matchesWasiPrefix(imp.name, "wasi:blobstore/blobstore"))
+        if (matched_blobstore == null and matchesWasiPrefix(iface, "wasi:blobstore/blobstore"))
             matched_blobstore = imp.name;
-        if (matched_blobstore_container == null and matchesWasiPrefix(imp.name, "wasi:blobstore/container"))
+        if (matched_blobstore_container == null and matchesWasiPrefix(iface, "wasi:blobstore/container"))
             matched_blobstore_container = imp.name;
-        if (matched_blobstore_types == null and matchesWasiPrefix(imp.name, "wasi:blobstore/types"))
+        if (matched_blobstore_types == null and matchesWasiPrefix(iface, "wasi:blobstore/types"))
             matched_blobstore_types = imp.name;
         // wasi:config/store@0.2.0-rc.1 (#583 B6). All versions route
         // to the same single host instance — the interface shape is
         // stable across 0.2.x and (if it ships) 0.3.x.
-        if (matched_config_store == null and matchesWasiPrefix(imp.name, "wasi:config/store"))
+        if (matched_config_store == null and matchesWasiPrefix(iface, "wasi:config/store"))
             matched_config_store = imp.name;
     }
     // Always populate every interface's members so the adapter's
@@ -34886,7 +34889,70 @@ pub fn populateWasiProviders(
     if (matched_config_store) |name| {
         try adapter.populateWasiConfigStore(providers, name);
     }
+
+    // WASI 0.3.1 `implements`: if a component imports the same WASI interface
+    // multiple times under distinct plain names (e.g. `import users: wasi:keyvalue/store;
+    // import catalog: wasi:keyvalue/store;`), bind every additional unmatched import
+    // name to the matching host instance already populated for its `implements` target.
+    for (component.imports) |imp| {
+        if (imp.desc != .instance) continue;
+        if (providers.contains(imp.name)) continue;
+        const iface = imp.implementsAttr() orelse continue;
+        const v = wasiVersion(iface);
+        const primary: ?[]const u8 =
+            if (matchesWasiPrefix(iface, "wasi:cli/stdout")) (if (v == .p3) matched_stdout_p3 else matched_stdout) else
+            if (matchesWasiPrefix(iface, "wasi:cli/stderr")) (if (v == .p3) matched_stderr_p3 else matched_stderr) else
+            if (matchesWasiPrefix(iface, "wasi:cli/stdin")) (if (v == .p3) matched_stdin_p3 else matched_stdin) else
+            if (matchesWasiPrefix(iface, "wasi:cli/exit")) (if (v == .p3) matched_exit_p3 else matched_exit) else
+            if (matchesWasiPrefix(iface, "wasi:cli/environment")) (if (v == .p3) matched_environment_p3 else matched_environment) else
+            if (matchesWasiPrefix(iface, "wasi:cli/types")) matched_cli_types_p3 else
+            if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdin")) (if (v == .p3) matched_terminal_stdin_p3 else matched_terminal_stdin) else
+            if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdout")) (if (v == .p3) matched_terminal_stdout_p3 else matched_terminal_stdout) else
+            if (matchesWasiPrefix(iface, "wasi:cli/terminal-stderr")) (if (v == .p3) matched_terminal_stderr_p3 else matched_terminal_stderr) else
+            if (matchesWasiPrefix(iface, "wasi:cli/terminal-input")) (if (v == .p3) matched_terminal_input_p3 else matched_terminal_input) else
+            if (matchesWasiPrefix(iface, "wasi:cli/terminal-output")) (if (v == .p3) matched_terminal_output_p3 else matched_terminal_output) else
+            if (matchesWasiPrefix(iface, "wasi:io/streams")) (if (v == .p3) matched_streams_p3 else matched_streams) else
+            if (matchesWasiPrefix(iface, "wasi:io/poll")) matched_poll else
+            if (matchesWasiPrefix(iface, "wasi:io/error")) (if (v == .p3) matched_error_p3 else matched_error) else
+            if (matchesWasiPrefix(iface, "wasi:clocks/wall-clock")) (if (v == .p3) matched_system_clock_p3 else matched_wall_clock) else
+            if (matchesWasiPrefix(iface, "wasi:clocks/monotonic-clock")) (if (v == .p3) matched_monotonic_clock_p3 else matched_monotonic_clock) else
+            if (matchesWasiPrefix(iface, "wasi:clocks/system-clock")) matched_system_clock_p3 else
+            if (matchesWasiPrefix(iface, "wasi:clocks/types")) matched_clocks_types_p3 else
+            if (matchesWasiPrefix(iface, "wasi:random/insecure-seed")) (if (v == .p3) matched_random_insecure_seed_p3 else matched_random_insecure_seed) else
+            if (matchesWasiPrefix(iface, "wasi:random/insecure")) (if (v == .p3) matched_random_insecure_p3 else matched_random_insecure) else
+            if (matchesWasiPrefix(iface, "wasi:random/random")) (if (v == .p3) matched_random_p3 else matched_random) else
+            if (matchesWasiPrefix(iface, "wasi:filesystem/types")) (if (v == .p3) matched_fs_types_p3 else matched_fs_types) else
+            if (matchesWasiPrefix(iface, "wasi:filesystem/preopens")) (if (v == .p3) matched_fs_preopens_p3 else matched_fs_preopens) else
+            if (matchesWasiPrefix(iface, "wasi:sockets/instance-network")) matched_sockets_instance_network else
+            if (matchesWasiPrefix(iface, "wasi:sockets/tcp-create-socket")) matched_sockets_tcp_create else
+            if (matchesWasiPrefix(iface, "wasi:sockets/udp-create-socket")) matched_sockets_udp_create else
+            if (matchesWasiPrefix(iface, "wasi:sockets/ip-name-lookup")) (if (v == .p3) matched_sockets_ip_name_lookup_p3 else matched_sockets_ip_name_lookup) else
+            if (matchesWasiPrefix(iface, "wasi:sockets/types")) matched_sockets_types_p3 else
+            if (matchesWasiPrefix(iface, "wasi:sockets/tcp")) matched_sockets_tcp else
+            if (matchesWasiPrefix(iface, "wasi:sockets/udp")) matched_sockets_udp else
+            if (matchesWasiPrefix(iface, "wasi:sockets/network")) matched_sockets_network else
+            if (matchesWasiPrefix(iface, "wasi:http/outgoing-handler")) matched_http_outgoing_handler else
+            if (matchesWasiPrefix(iface, "wasi:http/incoming-handler")) matched_http_incoming_handler else
+            if (matchesWasiPrefix(iface, "wasi:http/handler")) matched_http_handler_p3 else
+            if (matchesWasiPrefix(iface, "wasi:http/client")) matched_http_client_p3 else
+            if (matchesWasiPrefix(iface, "wasi:http/types")) (if (v == .p3) matched_http_types_p3 else matched_http_types) else
+            if (matchesWasiPrefix(iface, "wasi:logging/logging")) (if (v == .p2) matched_logging_p2 else matched_logging) else
+            if (matchesWasiPrefix(iface, "wasi:keyvalue/atomics")) matched_keyvalue_atomics else
+            if (matchesWasiPrefix(iface, "wasi:keyvalue/batch")) matched_keyvalue_batch else
+            if (matchesWasiPrefix(iface, "wasi:keyvalue/store")) matched_keyvalue_store else
+            if (matchesWasiPrefix(iface, "wasi:blobstore/blobstore")) matched_blobstore else
+            if (matchesWasiPrefix(iface, "wasi:blobstore/container")) matched_blobstore_container else
+            if (matchesWasiPrefix(iface, "wasi:blobstore/types")) matched_blobstore_types else
+            if (matchesWasiPrefix(iface, "wasi:config/store")) matched_config_store else
+            null;
+        if (primary) |p| {
+            if (providers.get(p)) |binding| {
+                try providers.put(adapter.allocator, imp.name, binding);
+            }
+        }
+    }
 }
+
 
 /// Run an already-loaded component. See `runComponentBytes` for the
 /// byte-level entry point and the policy notes that apply equally here.
@@ -34998,8 +35064,9 @@ pub fn runComponentBytes(
 pub fn hasWasiCliRunP3Export(component: *const ctypes_root.Component) bool {
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        if (!matchesWasiPrefix(exp.name, "wasi:cli/run")) continue;
-        if (wasiVersion(exp.name) == .p3) return true;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:cli/run")) continue;
+        if (wasiVersion(iface) == .p3) return true;
     }
     return false;
 }
@@ -35025,11 +35092,12 @@ pub fn findRunP3ExportName(
 ) !?[]const u8 {
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        if (!matchesWasiPrefix(exp.name, "wasi:cli/run")) continue;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:cli/run")) continue;
         // Only treat 0.3 (or unspecified, for hand-authored test
         // fixtures) as P3. A 0.2 `wasi:cli/run` export should fall
         // through to the legacy synchronous path.
-        const v = wasiVersion(exp.name);
+        const v = wasiVersion(iface);
         if (v != .p3 and v != .unspecified) continue;
         const dotted = try std.fmt.allocPrint(allocator, "{s}/run", .{exp.name});
         if (inst.getExport(dotted) != null) return dotted;
@@ -63925,4 +63993,65 @@ test "adapter resource safety: wasi:http/incoming-handler HTTP/2 protocol error 
         }
     }
     try testing.expect(saw_goaway_protocol_err);
+}
+
+test "implements: populateWasiProviders auto-binds plain-named and duplicated WASI implements imports (WASI 0.3.1)" {
+    const testing = std.testing;
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+
+    const comp = ctypes_root.Component{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{
+            .{
+                .name = "users",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:keyvalue/store@0.2.0-draft2" },
+                    .{ .external_id = "user-db" },
+                },
+            },
+            .{
+                .name = "catalog",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:keyvalue/store@0.2.0-draft2" },
+                    .{ .external_id = "catalog-db" },
+                },
+            },
+            .{
+                .name = "out",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:cli/stdout@0.3.3" },
+                },
+            },
+        },
+        .exports = &.{
+            .{
+                .name = "entry",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:cli/run@0.3.3" },
+                },
+            },
+        },
+    };
+
+    try testing.expect(hasWasiCliRunP3Export(&comp));
+
+    var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
+    defer providers.deinit(testing.allocator);
+    try populateWasiProviders(&adapter, &comp, &providers);
+
+    try testing.expect(providers.get("users") != null);
+    try testing.expect(providers.get("catalog") != null);
+    try testing.expect(providers.get("out") != null);
 }
