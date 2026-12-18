@@ -65,6 +65,10 @@ pub const ServerPool = struct {
     io: std.Io,
     env_entries: std.ArrayList(fixture.Env) = .empty,
     listeners: std.ArrayList(*ListeningServer) = .empty,
+    /// Bound, non-listening TCP sockets retained for `kind == .closed` servers:
+    /// the kernel holds each port exclusively (no bind-close race) and replies
+    /// with TCP RST (`ConnectionRefused`) to every incoming `connect()`.
+    closed_sockets: std.ArrayList(std.Io.net.Socket) = .empty,
 
     pub fn init(allocator: Allocator, io: std.Io) ServerPool {
         return .{ .allocator = allocator, .io = io };
@@ -77,9 +81,10 @@ pub const ServerPool = struct {
             _ = std.ascii.upperString(env_name["HTTP_SERVER_".len..], spec.name);
             if (spec.kind == .closed) {
                 const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-                var tmp = try addr.listen(self.io, .{});
-                const port = tmp.socket.address.getPort();
-                tmp.deinit(self.io);
+                var sock = try addr.bind(self.io, .{ .mode = .stream });
+                errdefer sock.close(self.io);
+                const port = sock.address.getPort();
+                try self.closed_sockets.append(self.allocator, sock);
                 const val = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{port});
                 try self.env_entries.append(self.allocator, .{ .name = env_name, .value = val });
                 continue;
@@ -107,6 +112,10 @@ pub const ServerPool = struct {
             listener.stop();
             self.allocator.destroy(listener);
         }
+        for (self.closed_sockets.items) |*sock| {
+            sock.close(self.io);
+        }
+        self.closed_sockets.deinit(self.allocator);
         self.listeners.deinit(self.allocator);
         self.env_entries.deinit(self.allocator);
     }
@@ -352,4 +361,31 @@ fn setConnectionReadTimeout(stream: std.Io.net.Stream) void {
         std.posix.SO.RCVTIMEO,
         std.mem.asBytes(&tv),
     ) catch {};
+}
+
+test "closed mock server retains bound port exclusively and refuses connections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    var pool = ServerPool.init(alloc, io);
+    defer pool.deinit();
+
+    const specs = [_]fixture.Server{
+        .{ .name = "dead", .kind = .closed, .endpoints = &.{} },
+    };
+    try pool.start(&specs);
+    try std.testing.expectEqual(@as(usize, 1), pool.env_entries.items.len);
+    try std.testing.expectEqualStrings("HTTP_SERVER_DEAD", pool.env_entries.items[0].name);
+    const val = pool.env_entries.items[0].value;
+    const colon = std.mem.lastIndexOfScalar(u8, val, ':').?;
+    const port = try std.fmt.parseInt(u16, val[colon + 1 ..], 10);
+
+    // 1. Connecting to the reserved port must deterministically fail with ConnectionRefused.
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    try std.testing.expectError(error.ConnectionRefused, addr.connect(io, .{ .mode = .stream }));
+
+    // 2. Another socket cannot steal the reserved port while the pool is alive.
+    try std.testing.expectError(error.AddressInUse, addr.bind(io, .{ .mode = .stream }));
 }

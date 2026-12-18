@@ -5758,6 +5758,13 @@ fn handoffCoopTurn(
     }
 }
 
+/// Single-threaded (`wasm32-wasi`) cooperative turn handoff.
+///
+/// Targets with `builtin.single_threaded == true` lack OS threads and native
+/// stack switching, so a newly created cooperative thread can run to completion
+/// when switched to, while a true multi-hop suspension cycle back into an
+/// already `in_flight` caller cannot suspend without returning and therefore
+/// traps explicitly instead of silently mis-resuming.
 fn handoffCoopTurnSingleThreaded(
     comp_inst: *ComponentInstance,
     from_tid: u32,
@@ -5769,27 +5776,57 @@ fn handoffCoopTurnSingleThreaded(
 ) ExecutionError!void {
     const current_entry = comp_inst.threads.get(from_tid) orelse return error.Trap;
     const sp_binding = resolveComponentThreadSpBinding(comp_inst, current_entry);
-    if (sp_binding) |spb| current_entry.saved_sp_global = spb.read();
+    const saved_from_sp: u64 = if (sp_binding) |spb| blk: {
+        const sp = spb.read();
+        current_entry.saved_sp_global = sp;
+        break :blk sp;
+    } else current_entry.saved_sp_global;
+
+    // Always restore caller thread index, `.running` state, and saved SP on
+    // every exit path (including nested worker traps).
+    defer {
+        comp_inst.threads.mutex.lock();
+        comp_inst.threads.current_thread_idx = from_tid;
+        if (comp_inst.threads.getLocked(from_tid)) |ce| {
+            ce.state = .running;
+            comp_inst.threads.removeFromReadyQueueLocked(from_tid);
+        }
+        comp_inst.threads.mutex.unlock();
+        if (sp_binding) |spb| {
+            if (saved_from_sp != 0) spb.write(saved_from_sp);
+        }
+    }
+
     if (leave_ready) {
         comp_inst.threads.enqueueReady(comp_inst.allocator, from_tid) catch return error.OutOfMemory;
     } else {
         current_entry.state = .suspended;
+        comp_inst.threads.removeFromReadyQueue(from_tid);
     }
+
     if (switch_to) |st| {
+        const target = comp_inst.threads.get(st) orelse return error.Trap;
+        if (target.in_flight or target.target == .implicit_main) {
+            // Cannot suspend `from_tid` and resume an already-active ancestor
+            // on a single-threaded target without stack switching.
+            if (!leave_ready) return error.Trap;
+            return;
+        }
         try executeComponentThreadSync(comp_inst, st, thread_context, task_manager, allocator);
     }
+
+    var ran_other = switch_to != null;
     while (comp_inst.threads.popReady()) |ready_idx| {
+        if (ready_idx == from_tid) continue;
+        const target = comp_inst.threads.get(ready_idx) orelse continue;
+        if (target.in_flight or target.target == .implicit_main) continue;
+        ran_other = true;
         try executeComponentThreadSync(comp_inst, ready_idx, thread_context, task_manager, allocator);
     }
-    comp_inst.threads.mutex.lock();
-    comp_inst.threads.current_thread_idx = from_tid;
-    comp_inst.threads.mutex.unlock();
-    if (comp_inst.threads.get(from_tid)) |ce| {
-        ce.state = .running;
-        comp_inst.threads.removeFromReadyQueue(from_tid);
-        if (sp_binding) |spb| {
-            if (ce.saved_sp_global != 0) spb.write(ce.saved_sp_global);
-        }
+
+    // Worker `thread.suspend` with zero runnable threads is a deadlock.
+    if (!leave_ready and !ran_other and from_tid != 1) {
+        return error.Trap;
     }
 }
 
@@ -15170,4 +15207,53 @@ test "WASI 0.3.3 cooperative threading: multi-hop ping-pong, per-thread context 
         error.Trap,
         dispatchCanonBuiltin(inst, .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = false } } }, env, null, testing.allocator),
     );
+}
+
+test "WASI 0.3.3: single-threaded cooperative handoff traps on worker deadlock and suspend-to-in-flight" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var dummy_comp: ctypes.Component = .{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{},
+        .exports = &.{},
+    };
+    const ci = try instance_mod.instantiate(&dummy_comp, alloc);
+    defer ci.deinit();
+
+    // Ensure implicit main (tid 1) exists and is in_flight.
+    const main_tid = ci.threads.activeThreadIdx();
+    try testing.expectEqual(@as(u32, 1), main_tid);
+    ci.threads.get(1).?.in_flight = true;
+
+    // Create a synthetic worker (tid 2).
+    const worker_tid = try ci.threads.allocThread(alloc, .{ .implicit_main = {} }, false);
+    ci.threads.get(worker_tid).?.state = .running;
+    ci.threads.get(worker_tid).?.in_flight = true;
+
+    // 1. Worker `thread.suspend` with zero ready threads traps as deadlock.
+    try testing.expectError(
+        error.Trap,
+        handoffCoopTurnSingleThreaded(ci, worker_tid, null, false, null, null, alloc),
+    );
+    try testing.expectEqual(worker_tid, ci.threads.activeThreadIdx());
+
+    // 2. Worker `thread.suspend-then-resume` targeting an already-in_flight
+    //    caller traps explicitly rather than silently mis-resuming.
+    try testing.expectError(
+        error.Trap,
+        handoffCoopTurnSingleThreaded(ci, worker_tid, main_tid, false, null, null, alloc),
+    );
+    try testing.expectEqual(worker_tid, ci.threads.activeThreadIdx());
+
+    // 3. Worker `thread.yield` with no other runnable non-in-flight thread
+    //    returns cleanly and preserves current_thread_idx.
+    try handoffCoopTurnSingleThreaded(ci, worker_tid, null, true, null, null, alloc);
+    try testing.expectEqual(worker_tid, ci.threads.activeThreadIdx());
 }

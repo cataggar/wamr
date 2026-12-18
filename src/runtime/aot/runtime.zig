@@ -2152,7 +2152,7 @@ pub const AotInstance = struct {
     /// thread switches never observe a zeroed or freed `globals_ptr`.
     globals_storage: []u128 = &.{},
     /// Count of active (including cooperatively parked) AOT invocations on this instance.
-    globals_active_calls: usize = 0,
+    globals_active_calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     allocator: std.mem.Allocator,
     /// Stable vmctx storage used by AOT calls and MemoryInstance subscriber lists.
     /// Page-aligned (4096 B) so hot-loop VmCtx loads (`[rbx + 8]`, `[rbx + 432]`)
@@ -2486,6 +2486,13 @@ pub fn instantiateWithOverrides(
     inst.global_offsets = global_layout.offsets;
     inst.global_storage_size = global_layout.size;
     errdefer if (inst.global_offsets.len > 0) allocator.free(inst.global_offsets);
+    const init_global_words = globalStorageWordCount(inst);
+    if (init_global_words > 0) {
+        inst.globals_storage = allocator.alloc(u128, init_global_words) catch return error.OutOfMemory;
+        @memset(inst.globals_storage, 0);
+        writeGlobalsToStorage(inst, std.mem.sliceAsBytes(inst.globals_storage));
+    }
+    errdefer if (inst.globals_storage.len > 0) allocator.free(inst.globals_storage);
 
     // #672 commit 1: allocate tag instances. Imported entries borrow when
     // an override is supplied (cross-instance tag identity, future #670);
@@ -2717,6 +2724,13 @@ pub fn cloneForThread(
     else
         &.{};
     errdefer if (global_offsets.len > 0) allocator.free(global_offsets);
+    const clone_global_words = globalStorageWordCount(parent);
+    const clone_globals_storage: []u128 = if (clone_global_words > 0) blk_gs: {
+        const gs = allocator.alloc(u128, clone_global_words) catch return error.OutOfMemory;
+        @memset(gs, 0);
+        break :blk_gs gs;
+    } else &.{};
+    errdefer if (clone_globals_storage.len > 0) allocator.free(clone_globals_storage);
     const host_functions: []const ?*const anyopaque = if (parent.host_functions.len > 0)
         allocator.dupe(?*const anyopaque, parent.host_functions) catch
             return error.OutOfMemory
@@ -2794,6 +2808,7 @@ pub fn cloneForThread(
         .tags_owned = tags_owned,
         .global_offsets = global_offsets,
         .global_storage_size = parent.global_storage_size,
+        .globals_storage = clone_globals_storage,
         .allocator = allocator,
         .code_base = parent.code_base,
         .code_size = parent.code_size,
@@ -4183,9 +4198,8 @@ pub fn callFunc(inst: *AotInstance, func_idx: u32, comptime Result: type) Runtim
     const vmctx_storage_addr = @intFromPtr(&inst.vmctx);
     const globals_word_count = globalStorageWordCount(inst);
     const globals_buf = ensureGlobalsStorage(inst) catch return error.OutOfMemory;
-    if (inst.globals_active_calls == 0) writeGlobalsToStorage(inst, globals_buf);
-    inst.globals_active_calls += 1;
-    defer inst.globals_active_calls -= 1;
+    if (inst.globals_active_calls.fetchAdd(1, .acq_rel) == 0) writeGlobalsToStorage(inst, globals_buf);
+    defer _ = inst.globals_active_calls.fetchSub(1, .acq_rel);
 
     // Always provide a valid persistent globals pointer — compiled code may
     // access globals across non-LIFO cooperative thread switches.
@@ -4499,6 +4513,11 @@ pub fn republishThreadContext(
 fn ensureGlobalsStorage(inst: *AotInstance) ![]u8 {
     const word_count = globalStorageWordCount(inst);
     if (word_count == 0) return &.{};
+    if (inst.globals_storage.len >= word_count) {
+        return std.mem.sliceAsBytes(inst.globals_storage[0..word_count]);
+    }
+    inst.lockCancellationContext();
+    defer inst.unlockCancellationContext();
     if (inst.globals_storage.len < word_count) {
         if (inst.globals_storage.len > 0) inst.allocator.free(inst.globals_storage);
         inst.globals_storage = try inst.allocator.alloc(u128, word_count);
@@ -4739,9 +4758,8 @@ pub fn callFuncScalar(
     const vmctx_storage_addr = @intFromPtr(&inst.vmctx);
     const globals_word_count = globalStorageWordCount(inst);
     const globals_buf = ensureGlobalsStorage(inst) catch return error.OutOfMemory;
-    if (inst.globals_active_calls == 0) writeGlobalsToStorage(inst, globals_buf);
-    inst.globals_active_calls += 1;
-    defer inst.globals_active_calls -= 1;
+    if (inst.globals_active_calls.fetchAdd(1, .acq_rel) == 0) writeGlobalsToStorage(inst, globals_buf);
+    defer _ = inst.globals_active_calls.fetchSub(1, .acq_rel);
 
     refreshVmCtxForInstance(inst, globals_buf);
     const vmctx: *VmCtx = @ptrFromInt(vmctx_storage_addr);
