@@ -2418,6 +2418,7 @@ pub const ComponentInstance = struct {
     }
 
     pub fn deinit(self: *ComponentInstance) void {
+        _ = self.threads.joinCoopWorkers(self.allocator);
         _ = self.threads.joinSharedThreads();
         if (comptime config.lib_wasi_threads) self.thread_manager.deinit();
         // The cached `cabi_realloc` ExecEnv must be freed before the

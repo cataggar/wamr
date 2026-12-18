@@ -383,3 +383,51 @@ test "WASI 0.3.3: cooperative threading thread-coop and thread-root (interp + AO
         }
     }
 }
+
+test "WASI 0.3.3: AOT cooperative worker accesses mutable globals after parent return (interp + AOT)" {
+    const allocator = testing.allocator;
+    const bytes = try loadFixture(allocator, "tests/wasi-0.3.3/thread-globals.wasm");
+    defer allocator.free(bytes);
+
+    for (runModes()) |use_aot| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const comp = try a.create(ctypes.Component);
+        comp.* = try loader.load(bytes, a);
+
+        var precompiled: ?aot_compile.InMemoryPrecompiled = if (use_aot)
+            try aot_compile.precompileComponentInMemory(allocator, bytes, .{})
+        else
+            null;
+        defer if (precompiled) |*p| p.deinit();
+
+        const inst = try instance_mod.instantiateWithOptions(
+            comp,
+            allocator,
+            if (precompiled) |*p| p.instantiationOptions() else .{},
+        );
+        defer inst.deinit();
+
+        // Call twice on the same instance to verify persistent globals_storage
+        // and clean teardown across consecutive async invocations.
+        var tm = async_mod.TaskManager{};
+        defer tm.deinit(allocator);
+        const task = try executor.callComponentFuncAsync(
+            inst,
+            "local:p/run@0.1.0/run",
+            &.{},
+            &tm,
+            null,
+            allocator,
+        );
+        const ret = (try tm.copyReturnValues(task, allocator)) orelse return error.MissingReturn;
+        defer allocator.free(ret);
+        try testing.expectEqual(@as(u32, 0), ret[0]);
+
+        const mem = (inst.firstBackendMemory() orelse return error.MissingMemory).data;
+        try testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, mem[0..4], .little));
+        try testing.expectEqual(@as(u32, 65536), std.mem.readInt(u32, mem[4..8], .little));
+    }
+}

@@ -580,6 +580,7 @@ pub const CoopWorkerHandle = struct {
     os_thread: if (!@import("builtin").single_threaded) ?std.Thread else void =
         if (!@import("builtin").single_threaded) null else {},
     finished: std.atomic.Value(bool) = .init(false),
+    spawn_failed: std.atomic.Value(bool) = .init(false),
 };
 
 pub const ComponentThread = struct {
@@ -1013,7 +1014,7 @@ pub const ComponentThreadTable = struct {
             var i: usize = 0;
             while (i < self.coop_workers.items.len) : (i += 1) {
                 const w = self.coop_workers.items[i];
-                if (w.os_thread != null or w.finished.load(.acquire)) {
+                if (w.os_thread != null or w.spawn_failed.load(.acquire)) {
                     found = self.coop_workers.swapRemove(i);
                     break;
                 }

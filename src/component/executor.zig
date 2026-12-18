@@ -705,14 +705,9 @@ fn marshalValueAcrossMemory(
         },
         .map => |pl| {
             if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
-            const bytes = src.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = dst.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = dst.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
+            // Non-empty maps require element layout (`marshalValueAcrossMemoryTyped`);
+            // copying `pl.len` raw bytes would silently truncate entries.
+            return error.LiftError;
         },
         .record_val => |fields| {
             const out = try arena.alloc(InterfaceValue, fields.len);
@@ -5298,6 +5293,21 @@ fn copyGuestMemoryBytes(dst: []u8, src: []const u8) void {
 fn resolveAotSpBinding(ai: *const aot_runtime.AotInstance) ?async_mod.coro.StackPointerBinding {
     if (ai.module.findExport("__stack_pointer", .global)) |exp| {
         if (exp.index < ai.globals.len) {
+            if (ai.globals_storage.len > 0 and exp.index < ai.global_offsets.len) {
+                const raw = std.mem.sliceAsBytes(ai.globals_storage);
+                const off = ai.global_offsets[exp.index];
+                switch (ai.globals[exp.index].value) {
+                    .i32 => if (off + 4 <= raw.len) {
+                        const slot: *i32 = @ptrCast(@alignCast(raw[off .. off + 4].ptr));
+                        return .{ .wasm_global_i32 = slot };
+                    },
+                    .i64 => if (off + 8 <= raw.len) {
+                        const slot: *i64 = @ptrCast(@alignCast(raw[off .. off + 8].ptr));
+                        return .{ .wasm_global_i64 = slot };
+                    },
+                    else => {},
+                }
+            }
             switch (ai.globals[exp.index].value) {
                 .i32 => |*slot| return .{ .wasm_global_i32 = slot },
                 .i64 => |*slot| return .{ .wasm_global_i64 = slot },
@@ -5306,6 +5316,18 @@ fn resolveAotSpBinding(ai: *const aot_runtime.AotInstance) ?async_mod.coro.Stack
         }
     }
     return null;
+}
+
+fn republishAotThreadContexts(
+    comp_inst: *ComponentInstance,
+    thread_context: ?*execution_context.ThreadExecutionContext,
+) void {
+    const tc = thread_context orelse execution_context.current() orelse return;
+    for (comp_inst.core_instances) |ci_entry| {
+        if (ci_entry.aot_inst) |ai| {
+            aot_runtime.republishThreadContext(ai, tc);
+        }
+    }
 }
 
 fn resolveComponentThreadSpBinding(
@@ -5348,12 +5370,20 @@ const CoopWorkerStartCtx = struct {
     initial_sp: ?u64,
 };
 
+const max_coop_workers: usize = 64;
+
 fn spawnCoopWorkerLocked(
     comp_inst: *ComponentInstance,
     target_idx: u32,
     task_manager: ?*async_mod.TaskManager,
     allocator: Allocator,
 ) ExecutionError!*CoopWorkerStartCtx {
+    var live_workers: usize = 0;
+    for (comp_inst.threads.coop_workers.items) |w| {
+        if (!w.finished.load(.acquire)) live_workers += 1;
+    }
+    if (live_workers >= max_coop_workers) return error.Trap;
+
     const entry = comp_inst.threads.getLocked(target_idx) orelse return error.Trap;
     const handle = comp_inst.allocator.create(async_mod.CoopWorkerHandle) catch return error.OutOfMemory;
     errdefer comp_inst.allocator.destroy(handle);
@@ -5386,8 +5416,13 @@ fn launchCoopWorkerThread(start_ctx: *CoopWorkerStartCtx) ExecutionError!void {
     if (comptime @import("builtin").single_threaded) unreachable;
     const comp_inst = start_ctx.comp_inst;
     const handle = start_ctx.handle;
-    const os_thread = std.Thread.spawn(.{}, runCoopComponentWorker, .{start_ctx}) catch {
+    const os_thread = std.Thread.spawn(
+        .{ .stack_size = 2 * 1024 * 1024 },
+        runCoopComponentWorker,
+        .{start_ctx},
+    ) catch {
         handle.finished.store(true, .release);
+        handle.spawn_failed.store(true, .release);
         comp_inst.allocator.destroy(start_ctx);
         return error.Trap;
     };
@@ -5404,28 +5439,14 @@ fn runCoopComponentWorker(ctx: *CoopWorkerStartCtx) void {
     const task_manager = ctx.task_manager;
     const allocator = ctx.allocator;
     const sp_binding = ctx.sp_binding;
-    var initial_sp = ctx.initial_sp;
+    const initial_sp = ctx.initial_sp;
     comp_inst.allocator.destroy(ctx);
 
     defer handle.finished.store(true, .release);
 
-    // If the guest exports `__stack_pointer` and supports guest allocation,
-    // give this cooperative thread an isolated 16 KiB shadow stack so its
-    // linear-memory frames never overlap the main thread across switches.
-    if (sp_binding != null and initial_sp == null) {
-        const shadow_size: u32 = 16 * 1024;
-        if (comp_inst.hostAllocGuest(shadow_size, 16)) |base_ptr| {
-            const top: u64 = @as(u64, base_ptr) + @as(u64, shadow_size);
-            initial_sp = top;
-            comp_inst.threads.mutex.lock();
-            if (comp_inst.threads.getLocked(thread_idx)) |e| {
-                e.saved_sp_global = top;
-                e.aux_stack_bottom = base_ptr;
-                e.aux_stack_top = base_ptr + shadow_size;
-            }
-            comp_inst.threads.mutex.unlock();
-        }
-    }
+    // Per Component Model cooperative threading spec, guest shims own their
+    // own per-thread stacks via `context.{get,set}` slots 0/1; never invoke
+    // guest `cabi_realloc` on the suspended parent's live `__stack_pointer`.
     if (sp_binding) |spb| {
         if (initial_sp) |sp| spb.write(sp);
     }
@@ -5604,13 +5625,31 @@ fn handoffCoopTurn(
         comp_inst.threads.removeFromReadyQueueLocked(from_tid);
     }
 
+    const saved_from_sp: u64 = from_entry.saved_sp_global;
+
     const chosen_next: ?u32 = blk: {
         if (switch_to) |st| {
             comp_inst.threads.removeFromReadyQueueLocked(st);
             break :blk st;
         }
         if (comp_inst.threads.popReadyCoopLocked(from_tid)) |r| break :blk r;
-        if (from_tid != 1) break :blk @as(u32, 1);
+        // Never force a `.suspended` main thread back to `.running` on yield:
+        // when yielding with no other ready thread, resume self; when a worker
+        // suspends with zero runnable threads, abort as deadlock trap.
+        if (leave_ready) break :blk from_tid;
+        if (from_tid != 1) {
+            if (comp_inst.threads.coop_trap_err == null) {
+                comp_inst.threads.coop_trap_err = error.Trap;
+            }
+            comp_inst.threads.coop_shutdown = true;
+            comp_inst.threads.current_thread_idx = 1;
+            comp_inst.threads.main_turn_event.set(io);
+            for (comp_inst.threads.coop_workers.items) |w| {
+                w.turn_event.set(io);
+            }
+            comp_inst.threads.mutex.unlock();
+            return error.Trap;
+        }
         break :blk null;
     };
 
@@ -5679,6 +5718,16 @@ fn handoffCoopTurn(
     // Park until another cooperative thread hands the execution token back.
     self_event.waitUncancelable(io);
 
+    // Always restore our saved `__stack_pointer` and AOT `vmctx.thread_context`
+    // on every wake/exit path (including worker trap or shutdown) so a trapped
+    // worker never poisons subsequent calls on the instance.
+    defer {
+        if (sp_binding) |spb| {
+            if (saved_from_sp != 0) spb.write(saved_from_sp);
+        }
+        republishAotThreadContexts(comp_inst, thread_context);
+    }
+
     comp_inst.threads.mutex.lock();
     const shutting_down = comp_inst.threads.coop_shutdown;
     const trap_err = if (from_tid == 1) comp_inst.threads.coop_trap_err else null;
@@ -5697,9 +5746,6 @@ fn handoffCoopTurn(
     if (comp_inst.threads.getLocked(from_tid)) |ce| {
         ce.state = .running;
         comp_inst.threads.removeFromReadyQueueLocked(from_tid);
-        if (sp_binding) |spb| {
-            if (ce.saved_sp_global != 0) spb.write(ce.saved_sp_global);
-        }
     }
     comp_inst.threads.mutex.unlock();
 
@@ -5833,6 +5879,8 @@ fn suspendComponentThread(
     if (current_idx == 0) return error.Trap;
     try handoffCoopTurn(comp_inst, current_idx, null, false, thread_context, task_manager, allocator);
     if (current_idx == 1) {
+        comp_inst.threads.reapFinishedCoopWorkers(comp_inst.allocator);
+        republishAotThreadContexts(comp_inst, thread_context);
         try joinSharedComponentThreads(comp_inst);
     }
 }
@@ -6341,6 +6389,9 @@ pub fn callComponentFuncAsyncWithHostTaskContext(
     defer current_task_scope.deinit();
 
     if (lift_opts.is_async) {
+        // Cooperative threads belong to this async task and must not outlive
+        // `task_manager` or `allocator` after the root task completes.
+        defer _ = @constCast(owner_for_type).threads.joinCoopWorkers(owner_for_type.allocator);
         // Async-lifted ABI: drive the core fn and let `task.return`
         // populate task.return_values on its own.
         var status: u32 = 0;
@@ -14922,8 +14973,8 @@ test "WASI 0.3.3 cooperative threading: multi-hop ping-pong, per-thread context 
         0x41, 0x30, 0x10, 0x00, 0x36, 0x02, 0x00,
         0x41, 0x34, 0x10, 0x02, 0x36, 0x02, 0x00,
         // ctx_set_0(0x20); ctx_set_1(0x21);
-        0x41, 0x20, 0x10, 0x01,
-        0x41, 0x21, 0x10, 0x03,
+        0x41, 0x20, 0x10, 0x01, 0x41, 0x21, 0x10,
+        0x03,
         // append 2 to log:
         0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01, // local.tee 1 = mem[0]
         0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A, // count*4 + 4
@@ -14932,31 +14983,29 @@ test "WASI 0.3.3 cooperative threading: multi-hop ping-pong, per-thread context 
         // drop suspend_then_resume(parent)
         0x20, 0x00, 0x10, 0x04, 0x1A,
         // mem[72] = ctx_get_0(); mem[76] = ctx_get_1();
-        0x41, 0x38, 0x10, 0x00, 0x36, 0x02, 0x00,
-        0x41, 0x3C, 0x10, 0x02, 0x36, 0x02, 0x00,
+        0x41, 0x38, 0x10, 0x00, 0x36,
+        0x02, 0x00, 0x41, 0x3C, 0x10, 0x02, 0x36, 0x02, 0x00,
         // append 4 to log:
-        0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01,
-        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A,
-        0x41, 0x04, 0x36, 0x02, 0x00,
-        0x41, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00,
-        0x0B,
+        0x41,
+        0x00, 0x28, 0x02, 0x00, 0x22, 0x01, 0x41, 0x04, 0x6C, 0x41,
+        0x04, 0x6A, 0x41, 0x04, 0x36, 0x02, 0x00, 0x41, 0x00, 0x20,
+        0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00, 0x0B,
     };
     const log99_code = [_]u8{
         // append 99 (0x63 in SLEB = 0xE3 0x00) to log, then resume_later(parent)
         0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01,
-        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A,
-        0x41, 0xE3, 0x00, 0x36, 0x02, 0x00,
-        0x41, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00,
-        0x20, 0x00, 0x10, 0x05,
-        0x0B,
+        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A, 0x41,
+        0xE3, 0x00, 0x36, 0x02, 0x00, 0x41, 0x00,
+        0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02,
+        0x00, 0x20, 0x00, 0x10, 0x05, 0x0B,
     };
     const trap_code = [_]u8{ 0x00, 0x0B }; // unreachable
     const log88_code = [_]u8{
         0x41, 0x00, 0x28, 0x02, 0x00, 0x22, 0x01,
-        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A,
-        0x41, 0xD8, 0x00, 0x36, 0x02, 0x00,
-        0x41, 0x00, 0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02, 0x00,
-        0x0B,
+        0x41, 0x04, 0x6C, 0x41, 0x04, 0x6A, 0x41,
+        0xD8, 0x00, 0x36, 0x02, 0x00, 0x41, 0x00,
+        0x20, 0x01, 0x41, 0x01, 0x6A, 0x36, 0x02,
+        0x00, 0x0B,
     };
 
     const functions = [_]core_types_mod.WasmFunction{

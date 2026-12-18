@@ -2147,6 +2147,12 @@ pub const AotInstance = struct {
     global_offsets: []u32 = &.{},
     /// Total byte size of the globals storage described by `global_offsets`.
     global_storage_size: u32 = 0,
+    /// Instance-owned flat globals buffer backing `vmctx.globals_ptr`.
+    /// Persists for the lifetime of the `AotInstance` so non-LIFO cooperative
+    /// thread switches never observe a zeroed or freed `globals_ptr`.
+    globals_storage: []u128 = &.{},
+    /// Count of active (including cooperatively parked) AOT invocations on this instance.
+    globals_active_calls: usize = 0,
     allocator: std.mem.Allocator,
     /// Stable vmctx storage used by AOT calls and MemoryInstance subscriber lists.
     /// Page-aligned (4096 B) so hot-loop VmCtx loads (`[rbx + 8]`, `[rbx + 432]`)
@@ -2832,6 +2838,7 @@ pub fn destroy(inst: *AotInstance) void {
     freeTables(inst.tables, inst.tables_owned, allocator);
     freeGlobals(inst.globals, inst.globals_owned, allocator);
     freeTags(inst.tags, inst.tags_owned, allocator);
+    if (inst.globals_storage.len > 0) allocator.free(inst.globals_storage);
     if (inst.global_offsets.len > 0) allocator.free(inst.global_offsets);
     if (inst.host_functions.len > 0) allocator.free(inst.host_functions);
     // inst.func_table aliases tables[0].native_backing (freed by TableInstance.release).
@@ -4049,16 +4056,17 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                 if (seg_end > tbl_size) continue;
                 for (seg.func_indices, 0..) |func_idx, j| {
                     const dst = seg.offset + @as(u32, @intCast(j));
+                    const owns_tbl0 = inst.tables_owned.len == 0 or inst.tables_owned[0];
                     if (func_idx == std.math.maxInt(u32)) {
                         native_table[dst] = 0;
                         if (dst < tbl.type_backing.len) tbl.type_backing[dst] = 0;
-                        tbl.elements[dst] = types.TableElement.nullForType(tbl.table_type.elem_type);
+                        if (owns_tbl0) tbl.elements[dst] = types.TableElement.nullForType(tbl.table_type.elem_type);
                     } else if (func_idx < n_addrs) {
                         native_table[dst] = func_addrs[func_idx];
                         if (dst < tbl.type_backing.len and func_idx < inst.func_sig_ids.len) {
                             tbl.type_backing[dst] = inst.func_sig_ids[func_idx];
                         }
-                        tbl.elements[dst] = .{ .value = .{ .funcref = func_idx } };
+                        if (owns_tbl0) tbl.elements[dst] = .{ .value = .{ .funcref = func_idx } };
                     }
                 }
             }
@@ -4109,16 +4117,17 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                         if (seg_end > sz) continue;
                         for (seg.func_indices, 0..) |func_idx, j| {
                             const dst = seg.offset + @as(u32, @intCast(j));
+                            const owns_tbl_i = inst.tables_owned.len <= idx or inst.tables_owned[idx];
                             if (func_idx == std.math.maxInt(u32)) {
                                 backing[dst] = 0;
                                 if (dst < tbl_i.type_backing.len) tbl_i.type_backing[dst] = 0;
-                                tbl_i.elements[dst] = types.TableElement.nullForType(tbl_i.table_type.elem_type);
+                                if (owns_tbl_i) tbl_i.elements[dst] = types.TableElement.nullForType(tbl_i.table_type.elem_type);
                             } else if (func_idx < n_addrs) {
                                 backing[dst] = func_addrs[func_idx];
                                 if (dst < tbl_i.type_backing.len and func_idx < inst.func_sig_ids.len) {
                                     tbl_i.type_backing[dst] = inst.func_sig_ids[func_idx];
                                 }
-                                tbl_i.elements[dst] = .{ .value = .{ .funcref = func_idx } };
+                                if (owns_tbl_i) tbl_i.elements[dst] = .{ .value = .{ .funcref = func_idx } };
                             }
                         }
                     }
@@ -4171,28 +4180,17 @@ pub fn callFunc(inst: *AotInstance, func_idx: u32, comptime Result: type) Runtim
         return error.FunctionNotFound;
     });
 
-    const previous_globals_ptr = inst.vmctx.globals_ptr;
     const vmctx_storage_addr = @intFromPtr(&inst.vmctx);
-    // Host imports may re-enter the same AOT instance (notably cabi_realloc).
-    // Reuse the active globals slab so mutable globals are not forked.
-    const reuse_globals = previous_globals_ptr != 0;
     const globals_word_count = globalStorageWordCount(inst);
-    var globals_words: []u128 = &.{};
-    if (!reuse_globals) {
-        globals_words = inst.allocator.alloc(u128, globals_word_count) catch return error.OutOfMemory;
-    }
-    defer if (!reuse_globals) inst.allocator.free(globals_words);
-    const globals_buf: []u8 = if (reuse_globals)
-        @as([*]u8, @ptrFromInt(previous_globals_ptr))[0 .. globals_word_count * @sizeOf(u128)]
-    else
-        std.mem.sliceAsBytes(globals_words);
-    if (!reuse_globals) writeGlobalsToStorage(inst, globals_buf);
+    const globals_buf = ensureGlobalsStorage(inst) catch return error.OutOfMemory;
+    if (inst.globals_active_calls == 0) writeGlobalsToStorage(inst, globals_buf);
+    inst.globals_active_calls += 1;
+    defer inst.globals_active_calls -= 1;
 
-    // Always provide a valid globals pointer — compiled code may access globals
-    // even if none are explicitly initialized (they default to zero).
+    // Always provide a valid persistent globals pointer — compiled code may
+    // access globals across non-LIFO cooperative thread switches.
     refreshVmCtxForInstance(inst, globals_buf);
     const vmctx: *VmCtx = @ptrFromInt(vmctx_storage_addr);
-    defer @as(*VmCtx, @ptrFromInt(vmctx_storage_addr)).globals_ptr = previous_globals_ptr;
     const vmctx_scope = VmCtxExecutionScope.enter(inst, call_thread_context);
     defer vmctx_scope.deinit();
 
@@ -4477,6 +4475,38 @@ fn globalOffsetAt(inst: *const AotInstance, idx: usize) ?usize {
     return null;
 }
 
+pub fn republishThreadContext(
+    inst: *AotInstance,
+    context: *execution_context.ThreadExecutionContext,
+) void {
+    const vmctx = &inst.vmctx;
+    inst.lockCancellationContext();
+    defer inst.unlockCancellationContext();
+    const context_ptr = @intFromPtr(context);
+    const wasi_ctx = if (context.process_state) |state|
+        @intFromPtr(state.ptr)
+    else
+        0;
+    publishCancellationContextLocked(
+        inst,
+        vmctx,
+        context_ptr,
+        wasi_ctx,
+        context.cancellationGroupToken(),
+    );
+}
+
+fn ensureGlobalsStorage(inst: *AotInstance) ![]u8 {
+    const word_count = globalStorageWordCount(inst);
+    if (word_count == 0) return &.{};
+    if (inst.globals_storage.len < word_count) {
+        if (inst.globals_storage.len > 0) inst.allocator.free(inst.globals_storage);
+        inst.globals_storage = try inst.allocator.alloc(u128, word_count);
+        @memset(inst.globals_storage, 0);
+    }
+    return std.mem.sliceAsBytes(inst.globals_storage[0..word_count]);
+}
+
 pub fn writeGlobalsToStorage(inst: *const AotInstance, storage: []u8) void {
     @memset(storage, 0);
     for (inst.globals, 0..) |g, i| {
@@ -4706,26 +4736,15 @@ pub fn callFuncScalar(
         return error.FunctionNotFound;
     });
 
-    const previous_globals_ptr = inst.vmctx.globals_ptr;
     const vmctx_storage_addr = @intFromPtr(&inst.vmctx);
-    // Host imports may re-enter the same AOT instance (notably cabi_realloc).
-    // Reuse the active globals slab so mutable globals are not forked.
-    const reuse_globals = previous_globals_ptr != 0;
     const globals_word_count = globalStorageWordCount(inst);
-    var globals_words: []u128 = &.{};
-    if (!reuse_globals) {
-        globals_words = inst.allocator.alloc(u128, globals_word_count) catch return error.OutOfMemory;
-    }
-    defer if (!reuse_globals) inst.allocator.free(globals_words);
-    const globals_buf: []u8 = if (reuse_globals)
-        @as([*]u8, @ptrFromInt(previous_globals_ptr))[0 .. globals_word_count * @sizeOf(u128)]
-    else
-        std.mem.sliceAsBytes(globals_words);
-    if (!reuse_globals) writeGlobalsToStorage(inst, globals_buf);
+    const globals_buf = ensureGlobalsStorage(inst) catch return error.OutOfMemory;
+    if (inst.globals_active_calls == 0) writeGlobalsToStorage(inst, globals_buf);
+    inst.globals_active_calls += 1;
+    defer inst.globals_active_calls -= 1;
 
     refreshVmCtxForInstance(inst, globals_buf);
     const vmctx: *VmCtx = @ptrFromInt(vmctx_storage_addr);
-    defer @as(*VmCtx, @ptrFromInt(vmctx_storage_addr)).globals_ptr = previous_globals_ptr;
     const vmctx_scope = VmCtxExecutionScope.enter(inst, call_thread_context);
     defer vmctx_scope.deinit();
 
@@ -6081,7 +6100,7 @@ test "POSIX hardware guard-page fault traps with out_of_bounds_memory" {
     try std.testing.expect(aot_call_state.trap_occurred.load(.seq_cst));
     try std.testing.expectEqual(
         TrapReason.out_of_bounds_memory,
-        @as(TrapReason, @enumFromInt(aot_call_state.trap_reason.load(.acquire))),
+        @as(TrapReason, @fromBackingInt(@intCast(aot_call_state.trap_reason.load(.acquire)))),
     );
 }
 
