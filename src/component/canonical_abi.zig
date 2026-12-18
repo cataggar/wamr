@@ -101,6 +101,7 @@ pub const TypeRegistry = struct {
             .record => |idx| self.get(idx),
             .variant => |idx| self.get(idx),
             .list => |idx| self.get(idx),
+            .map => |idx| self.get(idx),
             .tuple => |idx| self.get(idx),
             .flags => |idx| self.get(idx),
             .enum_ => |idx| self.get(idx),
@@ -174,6 +175,7 @@ pub const InterfaceValue = union(enum) {
     // Memory references (ptr+len into guest linear memory)
     string: PtrLen,
     list: PtrLen,
+    map: PtrLen,
 
     // Compound values (fully lifted, allocator-owned)
     record_val: []const InterfaceValue,
@@ -273,7 +275,7 @@ pub fn alignment(t: ctypes.ValType) u32 {
         // Async ABI handle types (future / stream / error-context) share
         // the resource-handle layout: a 4-byte i32 handle. (#478 sub-PR 3.)
         .future, .stream, .error_context => 4,
-        .list => 4,
+        .list, .map => 4,
         .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => 0,
     };
 }
@@ -289,7 +291,7 @@ pub fn elemSize(t: ctypes.ValType) u32 {
         .string => 8,
         .own, .borrow => 4,
         .future, .stream, .error_context => 4,
-        .list => 8,
+        .list, .map => 8,
         .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => 0,
     };
 }
@@ -337,7 +339,7 @@ fn alignOfTypeDef(reg: TypeRegistry, td: ctypes.TypeDef) u32 {
             }
             break :blk @max(disc_align, payload_align);
         },
-        .list => 4, // ptr + len
+        .list, .map => 4, // ptr + len
         .tuple => |tup| blk: {
             var max_align: u32 = 1;
             for (tup.fields) |f| {
@@ -395,7 +397,7 @@ fn sizeOfTypeDef(reg: TypeRegistry, td: ctypes.TypeDef) u32 {
             const total_align = @max(disc_sz, payload_align);
             break :blk alignUp(payload_offset + payload_size, total_align);
         },
-        .list => 8, // ptr + len
+        .list, .map => 8, // ptr + len
         .tuple => |tup| blk: {
             var offset: u32 = 0;
             for (tup.fields) |f| {
@@ -459,7 +461,7 @@ pub fn flatten(t: ctypes.ValType) []const ctypes.CoreValType {
         .f32 => &.{.f32},
         .f64 => &.{.f64},
         .string => &.{ .i32, .i32 },
-        .list => &.{ .i32, .i32 },
+        .list, .map => &.{ .i32, .i32 },
         // Compound types: caller must use flattenType() with registry
         .enum_ => &.{.i32},
         .flags, .record, .variant, .tuple, .option, .result, .type_idx => &.{.i32},
@@ -475,7 +477,7 @@ pub fn flattenCount(reg: TypeRegistry, t: ctypes.ValType) u32 {
         .s64, .u64 => 1,
         .f32, .f64 => 1,
         .string => 2,
-        .list => 2,
+        .list, .map => 2,
         .enum_ => 1,
         .flags => |idx| blk: {
             const td = reg.get(idx) orelse break :blk 1;
@@ -550,7 +552,7 @@ pub fn flattenCountDef(reg: TypeRegistry, td: ctypes.TypeDef) u32 {
             break :blk 1 + max_payload;
         },
         .resource => 1,
-        .list => 2,
+        .list, .map => 2,
         else => 1,
     };
 }
@@ -583,6 +585,10 @@ pub fn loadVal(memory: []const u8, ptr: u32, t: ctypes.ValType) !InterfaceValue 
             .ptr = loadU32(memory, ptr),
             .len = loadU32At(memory, ptr, 4),
         } },
+        .map => .{ .map = .{
+            .ptr = loadU32(memory, ptr),
+            .len = loadU32At(memory, ptr, 4),
+        } },
         .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => error.CompoundNeedsRegistry,
     };
 }
@@ -600,7 +606,7 @@ pub fn loadValReg(memory: []const u8, ptr: u32, t: ctypes.ValType, reg: TypeRegi
     return switch (t) {
         // Primitives delegate to existing path
         .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .f32, .f64, .char, .own, .borrow, .future, .stream, .error_context, .string => loadVal(memory, ptr, t),
-        .list => loadVal(memory, ptr, t),
+        .list, .map => loadVal(memory, ptr, t),
         .enum_ => |idx| blk: {
             const td = reg.get(idx) orelse break :blk error.InvalidTypeIndex;
             const disc_sz = discriminantSize(td.enum_.names.len);
@@ -723,6 +729,11 @@ fn loadValFromDef(memory: []const u8, ptr: u32, td: ctypes.TypeDef, reg: TypeReg
         .val => |v| try loadValReg(memory, ptr, v, reg, alloc),
         // `(type (list T))` — list is laid out in linear memory as (ptr, len).
         .list => .{ .list = .{
+            .ptr = loadU32(memory, ptr),
+            .len = loadU32At(memory, ptr, 4),
+        } },
+        // `(type (map K V))` — despecialized as `list<tuple<K, V>>`, laid out as (ptr, len).
+        .map => .{ .map = .{
             .ptr = loadU32(memory, ptr),
             .len = loadU32At(memory, ptr, 4),
         } },
@@ -857,6 +868,11 @@ pub fn storeVal(memory: []u8, ptr: u32, t: ctypes.ValType, val: InterfaceValue) 
             storeU32(memory, ptr, val.list.ptr);
             storeU32At(memory, ptr, 4, val.list.len);
         },
+        .map => {
+            const pl = if (val == .map) val.map else val.list;
+            storeU32(memory, ptr, pl.ptr);
+            storeU32At(memory, ptr, 4, pl.len);
+        },
         .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => return error.CompoundNeedsRegistry,
     }
 }
@@ -872,7 +888,7 @@ pub const StoreError = error{
 pub fn storeValReg(memory: []u8, ptr: u32, t: ctypes.ValType, val: InterfaceValue, reg: TypeRegistry) StoreError!void {
     switch (t) {
         .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .f32, .f64, .char, .own, .borrow, .future, .stream, .error_context, .string => try storeVal(memory, ptr, t, val),
-        .list => try storeVal(memory, ptr, t, val),
+        .list, .map => try storeVal(memory, ptr, t, val),
         .enum_ => {
             const idx = t.enum_;
             const td = reg.get(idx) orelse return error.InvalidTypeIndex;
@@ -1024,6 +1040,12 @@ fn storeValFromDef(memory: []u8, ptr: u32, td: ctypes.TypeDef, val: InterfaceVal
             storeU32(memory, ptr, val.list.ptr);
             storeU32At(memory, ptr, 4, val.list.len);
         },
+        // `(type (map K V))` — despecialized as `list<tuple<K, V>>`, stored as (ptr, len).
+        .map => {
+            const pl = if (val == .map) val.map else val.list;
+            storeU32(memory, ptr, pl.ptr);
+            storeU32At(memory, ptr, 4, pl.len);
+        },
         .record => |r| {
             var offset: u32 = ptr;
             for (r.fields, 0..) |f, i| {
@@ -1166,6 +1188,10 @@ pub fn liftFlat(core_vals: []const u32, t: ctypes.ValType) !InterfaceValue {
             .ptr = core_vals[0],
             .len = if (core_vals.len > 1) core_vals[1] else 0,
         } },
+        .map => .{ .map = .{
+            .ptr = core_vals[0],
+            .len = if (core_vals.len > 1) core_vals[1] else 0,
+        } },
         .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => error.CompoundNeedsRegistry,
     };
 }
@@ -1243,6 +1269,8 @@ pub fn liftFlatReg(
                 .option => .{ .option = idx },
                 .result => .{ .result = idx },
                 .enum_ => .{ .enum_ = idx },
+                .list => .{ .list = idx },
+                .map => .{ .map = idx },
                 .resource => .{ .own = idx },
                 else => break :blk error.CompoundNeedsRegistry,
             };
@@ -1320,6 +1348,12 @@ pub fn lowerFlat(val: InterfaceValue, t: ctypes.ValType, out: []u32) !u32 {
         .list => {
             out[0] = val.list.ptr;
             if (out.len > 1) out[1] = val.list.len;
+            return 2;
+        },
+        .map => {
+            const pl = if (val == .map) val.map else val.list;
+            out[0] = pl.ptr;
+            if (out.len > 1) out[1] = pl.len;
             return 2;
         },
         .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => return error.CompoundNeedsRegistry,
@@ -1528,6 +1562,28 @@ fn listLayout(reg: TypeRegistry, element: ctypes.ValType) struct { alignment: u3
     };
 }
 
+/// Canonical ABI entry layout for `map<K, V>` despecialized as `tuple<K, V>`.
+pub const MapEntryLayout = struct {
+    alignment: u32,
+    val_offset: u32,
+    size: u32,
+};
+
+pub fn mapEntryLayout(reg: TypeRegistry, m: ctypes.MapType) MapEntryLayout {
+    const ka = @max(@as(u32, 1), alignOfType(reg, m.key));
+    const ks = sizeOfType(reg, m.key);
+    const va = @max(@as(u32, 1), alignOfType(reg, m.value));
+    const vs = sizeOfType(reg, m.value);
+    const entry_align = @max(ka, va);
+    const val_offset = alignUp(ks, va);
+    const entry_size = alignUp(val_offset + vs, entry_align);
+    return .{
+        .alignment = entry_align,
+        .val_offset = val_offset,
+        .size = @max(@as(u32, 1), entry_size),
+    };
+}
+
 pub fn validatePtrLenValue(memory_len: usize, val: InterfaceValue, t: ctypes.ValType, reg: TypeRegistry, context: []const u8) (CanonPtrLenError || error{InvalidTypeIndex})!void {
     if (comptime !config.wamr_strict_canon) return;
     switch (t) {
@@ -1542,6 +1598,19 @@ pub fn validatePtrLenValue(memory_len: usize, val: InterfaceValue, t: ctypes.Val
                 try validatePtrLen(memory_len, val.list, .list, layout.alignment, layout.size, context);
             } else {
                 try validatePtrLen(memory_len, val.list, .list, 1, 1, context);
+            }
+        },
+        .map => |idx| {
+            const pl = if (val == .map) val.map else val.list;
+            if (reg.get(idx)) |td| {
+                const m = switch (td) {
+                    .map => |mp| mp,
+                    else => return error.InvalidTypeIndex,
+                };
+                const layout = mapEntryLayout(reg, m);
+                try validatePtrLen(memory_len, pl, .list, layout.alignment, layout.size, context);
+            } else {
+                try validatePtrLen(memory_len, pl, .list, 1, 1, context);
             }
         },
         .record => |idx| {
@@ -1580,6 +1649,11 @@ fn validatePtrLenValueFromDef(memory_len: usize, val: InterfaceValue, td: ctypes
         .list => |list| {
             const layout = listLayout(reg, list.element);
             try validatePtrLen(memory_len, val.list, .list, layout.alignment, layout.size, context);
+        },
+        .map => |m| {
+            const pl = if (val == .map) val.map else val.list;
+            const layout = mapEntryLayout(reg, m);
+            try validatePtrLen(memory_len, pl, .list, layout.alignment, layout.size, context);
         },
         .record => |record| for (record.fields, val.record_val) |field, field_val| try validatePtrLenValue(memory_len, field_val, field.type, reg, context),
         .tuple => |tuple| for (tuple.fields, val.tuple_val) |field_t, field_val| try validatePtrLenValue(memory_len, field_val, field_t, reg, context),
@@ -2510,4 +2584,48 @@ test "storeValReg: result<option<list<u8>>, error> ok some clears discriminant p
     // list ptr,len land at offsets 8 and 12.
     try std.testing.expectEqual(@as(u32, 100), std.mem.readInt(u32, mem[8..12], .little));
     try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, mem[12..16], .little));
+}
+
+test "map<K, V> layout, store/load, flat lift/lower, and validation (WASI 0.3.1)" {
+    const types = [_]ctypes.TypeDef{
+        .{ .map = .{ .key = .string, .value = .u32 } }, // 0: map<string, u32>
+        .{ .map = .{ .key = .u8, .value = .u64 } }, // 1: map<u8, u64>
+    };
+    const reg = TypeRegistry.fromTypes(&types);
+
+    try std.testing.expectEqual(@as(u32, 4), alignOfType(reg, .{ .map = 0 }));
+    try std.testing.expectEqual(@as(u32, 8), sizeOfType(reg, .{ .map = 0 }));
+    try std.testing.expectEqual(@as(u32, 2), flattenCount(reg, .{ .map = 0 }));
+
+    const l0 = mapEntryLayout(reg, types[0].map);
+    try std.testing.expectEqual(@as(u32, 4), l0.alignment);
+    try std.testing.expectEqual(@as(u32, 8), l0.val_offset);
+    try std.testing.expectEqual(@as(u32, 12), l0.size);
+
+    const l1 = mapEntryLayout(reg, types[1].map);
+    try std.testing.expectEqual(@as(u32, 8), l1.alignment);
+    try std.testing.expectEqual(@as(u32, 8), l1.val_offset);
+    try std.testing.expectEqual(@as(u32, 16), l1.size);
+
+    var mem: [64]u8 = @splat(0);
+    try storeValReg(&mem, 0, .{ .map = 0 }, .{ .map = .{ .ptr = 16, .len = 2 } }, reg);
+    const loaded = try loadValReg(&mem, 0, .{ .map = 0 }, reg, std.testing.allocator);
+    try std.testing.expect(loaded == .map);
+    try std.testing.expectEqual(@as(u32, 16), loaded.map.ptr);
+    try std.testing.expectEqual(@as(u32, 2), loaded.map.len);
+
+    var flat: [2]u32 = undefined;
+    try std.testing.expectEqual(@as(u32, 2), try lowerFlat(loaded, .{ .map = 0 }, &flat));
+    const lifted = try liftFlat(&flat, .{ .map = 0 });
+    try std.testing.expect(lifted == .map);
+    try std.testing.expectEqual(@as(u32, 16), lifted.map.ptr);
+    try std.testing.expectEqual(@as(u32, 2), lifted.map.len);
+
+    try validatePtrLenValue(64, loaded, .{ .map = 0 }, reg, "map-test");
+    if (comptime config.wamr_strict_canon) {
+        try std.testing.expectError(
+            error.CanonListMisaligned,
+            validatePtrLenValue(64, .{ .map = .{ .ptr = 4, .len = 1 } }, .{ .map = 1 }, reg, "map-test"),
+        );
+    }
 }

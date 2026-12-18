@@ -7546,7 +7546,7 @@ fn describeInterfaceValue(v: InterfaceValue, ci: ?*const ComponentInstance, verb
     var fbs: std.Io.Writer = .fixed(&S.buf);
     fbs.print("{f}", .{InterfaceValueBrief{ .v = v }}) catch return @tagName(v);
 
-    if (verbose and (v == .string or v == .list)) {
+    if (verbose and (v == .string or v == .list or v == .map)) {
         if (ci) |ci_ptr| {
             if (describeHexDump(v, ci_ptr)) |hex| {
                 fbs.writeAll("; hex=\"") catch return fbs.buffered();
@@ -7585,11 +7585,13 @@ fn describeHexDump(v: InterfaceValue, ci: *const ComponentInstance) ?[]const u8 
     const ptr: u32 = switch (v) {
         .string => |sl| sl.ptr,
         .list => |sl| sl.ptr,
+        .map => |sl| sl.ptr,
         else => return null,
     };
     const len: u32 = switch (v) {
         .string => |sl| sl.len,
         .list => |sl| sl.len,
+        .map => |sl| sl.len,
         else => return null,
     };
 
@@ -7624,6 +7626,7 @@ const InterfaceValueBrief = struct {
             .handle => |h| try writer.print("handle({d})", .{h}),
             .string => |sl| try writer.print("string(ptr=0x{x},len={d})", .{ sl.ptr, sl.len }),
             .list => |sl| try writer.print("list(ptr=0x{x},len={d})", .{ sl.ptr, sl.len }),
+            .map => |sl| try writer.print("map(ptr=0x{x},len={d})", .{ sl.ptr, sl.len }),
             .enum_val => |d| try writer.print("enum({d})", .{d}),
             .variant_val => |vv| try writer.print("variant(disc={d})", .{vv.discriminant}),
             .option_val => |ov| try writer.print("option({s})", .{if (ov.is_some) "some" else "none"}),

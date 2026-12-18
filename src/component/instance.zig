@@ -5051,6 +5051,7 @@ fn rewriteValTypeAbsolute(base: u32, vt: ctypes.ValType) ctypes.ValType {
         .record => |i| .{ .record = base + i },
         .variant => |i| .{ .variant = base + i },
         .list => |i| .{ .list = base + i },
+        .map => |i| .{ .map = base + i },
         .tuple => |i| .{ .tuple = base + i },
         .flags => |i| .{ .flags = base + i },
         .enum_ => |i| .{ .enum_ = base + i },
@@ -5072,6 +5073,7 @@ fn rewriteTypeDefAbsolute(
     return switch (td) {
         .val => |v| .{ .val = rewriteValTypeAbsolute(base, v) },
         .list => |l| .{ .list = .{ .element = rewriteValTypeAbsolute(base, l.element) } },
+        .map => |m| .{ .map = .{ .key = rewriteValTypeAbsolute(base, m.key), .value = rewriteValTypeAbsolute(base, m.value) } },
         .option => |o| .{ .option = .{ .inner = rewriteValTypeAbsolute(base, o.inner) } },
         .result => |r| .{ .result = .{
             .ok = if (r.ok) |ok| rewriteValTypeAbsolute(base, ok) else null,
@@ -5170,7 +5172,7 @@ fn resolveOuterTypeAliasToParent(
     if (local >= component.types.len) return null;
     const td = component.types[local];
     return switch (td) {
-        .val, .record, .variant, .tuple, .flags, .enum_, .option, .result, .list => td,
+        .val, .record, .variant, .tuple, .flags, .enum_, .option, .result, .list, .map => td,
         else => null,
     };
 }

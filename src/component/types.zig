@@ -31,6 +31,7 @@ pub const ValType = union(enum) {
     record: u32,
     variant: u32,
     list: u32,
+    map: u32,
     tuple: u32,
     flags: u32,
     enum_: u32,
@@ -148,6 +149,12 @@ pub const ListType = struct {
     element: ValType,
 };
 
+/// `map<K, V>` — Component Model associative dictionary (WASI 0.3.1, binary `0x63`).
+pub const MapType = struct {
+    key: ValType,
+    value: ValType,
+};
+
 pub const TupleType = struct {
     fields: []const ValType,
 };
@@ -255,6 +262,7 @@ pub const TypeDef = union(enum) {
     record: RecordType,
     variant: VariantType,
     list: ListType,
+    map: MapType,
     tuple: TupleType,
     flags: FlagsType,
     enum_: EnumType,

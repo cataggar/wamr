@@ -563,6 +563,17 @@ fn rewriteValueBackToCallerOwned(
             @memcpy(dest, bytes);
             return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
         },
+        .map => |pl| {
+            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
+            const bytes = callee.readGuestBytes(pl.ptr, pl.len) orelse
+                return error.MemoryNotAvailable;
+            const new_ptr = caller.hostAllocGuest(pl.len, 1) orelse
+                return error.ReallocFailed;
+            const dest = caller.writableGuestBytes(new_ptr, pl.len) orelse
+                return error.MemoryNotAvailable;
+            @memcpy(dest, bytes);
+            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
+        },
         .record_val => |fields| {
             const out = try allocator.alloc(InterfaceValue, fields.len);
             errdefer allocator.free(out);
@@ -628,7 +639,7 @@ fn rewriteValueBackToCallerOwned(
 /// nothing to translate (pure-scalar sigs are the common case).
 fn interfaceValueContainsPtrLen(val: InterfaceValue) bool {
     return switch (val) {
-        .string, .list => true,
+        .string, .list, .map => true,
         .record_val => |fields| blk: {
             for (fields) |f| if (interfaceValueContainsPtrLen(f)) break :blk true;
             break :blk false;
@@ -691,6 +702,17 @@ fn marshalValueAcrossMemory(
                 return error.MemoryNotAvailable;
             @memcpy(dest, bytes);
             return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
+        },
+        .map => |pl| {
+            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
+            const bytes = src.readGuestBytes(pl.ptr, pl.len) orelse
+                return error.MemoryNotAvailable;
+            const new_ptr = dst.hostAllocGuest(pl.len, 1) orelse
+                return error.ReallocFailed;
+            const dest = dst.writableGuestBytes(new_ptr, pl.len) orelse
+                return error.MemoryNotAvailable;
+            @memcpy(dest, bytes);
+            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
         },
         .record_val => |fields| {
             const out = try arena.alloc(InterfaceValue, fields.len);
@@ -755,7 +777,7 @@ fn marshalValueAcrossMemory(
 /// untyped values.
 fn valTypeHasPtrLen(reg: TypeRegistry, t: ctypes.ValType) bool {
     switch (t) {
-        .string, .list => return true,
+        .string, .list, .map => return true,
         .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .f32, .f64, .char, .own, .borrow, .future, .stream, .error_context => return false,
         else => {},
     }
@@ -777,6 +799,7 @@ fn valTypeHasPtrLen(reg: TypeRegistry, t: ctypes.ValType) bool {
         .result => |r| (if (r.ok) |ok| valTypeHasPtrLen(reg, ok) else false) or
             (if (r.err) |er| valTypeHasPtrLen(reg, er) else false),
         .list => |l| valTypeHasPtrLen(reg, l.element) or true, // .list itself is a PtrLen
+        .map => |m| valTypeHasPtrLen(reg, m.key) or valTypeHasPtrLen(reg, m.value) or true, // .map itself is a PtrLen
         .flags, .enum_, .resource => false,
         .val => |v| valTypeHasPtrLen(reg, v),
         .func, .component, .instance => false,
@@ -877,6 +900,48 @@ fn marshalValueAcrossMemoryTyped(
                 try abi.storeValReg(dst_bytes, off, et, translated, reg);
             }
             return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
+        },
+        .map => |pl| {
+            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
+            const map_t: ?ctypes.MapType = blk: {
+                const td = reg.resolve(t) orelse break :blk null;
+                break :blk switch (td) {
+                    .map => |m| m,
+                    else => null,
+                };
+            };
+            if (map_t == null) return try marshalValueAcrossMemory(src, dst, val, arena);
+            const mt = map_t.?;
+            const layout = abi.mapEntryLayout(reg, mt);
+            const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
+                return error.MemoryNotAvailable;
+            if (!valTypeHasPtrLen(reg, mt.key) and !valTypeHasPtrLen(reg, mt.value)) {
+                const bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
+                const new_ptr = dst.hostAllocGuest(total_bytes, layout.alignment) orelse
+                    return error.ReallocFailed;
+                const dest = dst.writableGuestBytes(new_ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
+                @memcpy(dest, bytes);
+                return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
+            }
+            const src_bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
+                return error.MemoryNotAvailable;
+            const new_ptr = dst.hostAllocGuest(total_bytes, layout.alignment) orelse
+                return error.ReallocFailed;
+            var i: u32 = 0;
+            while (i < pl.len) : (i += 1) {
+                const off: u32 = i * layout.size;
+                const lifted_k = try abi.loadValReg(src_bytes, off, mt.key, reg, arena);
+                const lifted_v = try abi.loadValReg(src_bytes, off + layout.val_offset, mt.value, reg, arena);
+                const trans_k = try marshalValueAcrossMemoryTyped(src, dst, lifted_k, mt.key, reg, arena);
+                const trans_v = try marshalValueAcrossMemoryTyped(src, dst, lifted_v, mt.value, reg, arena);
+                const dst_bytes = dst.writableGuestBytes(new_ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
+                try abi.storeValReg(dst_bytes, off, mt.key, trans_k, reg);
+                try abi.storeValReg(dst_bytes, off + layout.val_offset, mt.value, trans_v, reg);
+            }
+            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
         },
         .record_val => |fields| {
             const td = reg.resolve(t);
@@ -1041,6 +1106,51 @@ fn rewriteValueBackToCallerOwnedTyped(
                 try abi.storeValReg(dst_bytes, off, et, translated, reg);
             }
             return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
+        },
+        .map => |pl| {
+            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
+            const map_t: ?ctypes.MapType = blk: {
+                const td = reg.resolve(t) orelse break :blk null;
+                break :blk switch (td) {
+                    .map => |m| m,
+                    else => null,
+                };
+            };
+            if (map_t == null) return try rewriteValueBackToCallerOwned(caller, callee, val, allocator);
+            const mt = map_t.?;
+            const layout = abi.mapEntryLayout(reg, mt);
+            const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
+                return error.MemoryNotAvailable;
+            if (!valTypeHasPtrLen(reg, mt.key) and !valTypeHasPtrLen(reg, mt.value)) {
+                const bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
+                const new_ptr = caller.hostAllocGuest(total_bytes, layout.alignment) orelse
+                    return error.ReallocFailed;
+                const dest = caller.writableGuestBytes(new_ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
+                @memcpy(dest, bytes);
+                return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
+            }
+            const src_bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
+                return error.MemoryNotAvailable;
+            const new_ptr = caller.hostAllocGuest(total_bytes, layout.alignment) orelse
+                return error.ReallocFailed;
+            var i: u32 = 0;
+            while (i < pl.len) : (i += 1) {
+                const off: u32 = i * layout.size;
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                defer arena.deinit();
+                const arena_alloc = arena.allocator();
+                const lifted_k = try abi.loadValReg(src_bytes, off, mt.key, reg, arena_alloc);
+                const lifted_v = try abi.loadValReg(src_bytes, off + layout.val_offset, mt.value, reg, arena_alloc);
+                const trans_k = try marshalValueAcrossMemoryTyped(callee, caller, lifted_k, mt.key, reg, arena_alloc);
+                const trans_v = try marshalValueAcrossMemoryTyped(callee, caller, lifted_v, mt.value, reg, arena_alloc);
+                const dst_bytes = caller.writableGuestBytes(new_ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
+                try abi.storeValReg(dst_bytes, off, mt.key, trans_k, reg);
+                try abi.storeValReg(dst_bytes, off + layout.val_offset, mt.value, trans_v, reg);
+            }
+            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
         },
         .record_val => |fields| {
             const td = reg.resolve(t);
@@ -1922,7 +2032,7 @@ fn validateCanonPtrLenValue(mem: []const u8, val: InterfaceValue, t: ctypes.ValT
 fn typeContainsPtrLen(t: ctypes.ValType, registry: TypeRegistry) bool {
     if (comptime !config.wamr_strict_canon) return false;
     return switch (t) {
-        .string, .list => true,
+        .string, .list, .map => true,
         .record => |idx| if (registry.get(idx)) |td| blk: {
             for (td.record.fields) |field| if (typeContainsPtrLen(field.type, registry)) break :blk true;
             break :blk false;
@@ -1946,7 +2056,7 @@ fn typeDefContainsPtrLen(td: ctypes.TypeDef, registry: TypeRegistry) bool {
     if (comptime !config.wamr_strict_canon) return false;
     return switch (td) {
         .val => |inner| typeContainsPtrLen(inner, registry),
-        .list => true,
+        .list, .map => true,
         .record => |record| blk: {
             for (record.fields) |field| if (typeContainsPtrLen(field.type, registry)) break :blk true;
             break :blk false;
@@ -1989,6 +2099,11 @@ fn pushInterfaceValue(frame: *CallFrame, val: InterfaceValue, t: ctypes.ValType,
         .list => {
             try frame.pushSlot(.{ .i32 = @bitCast(val.list.ptr) });
             try frame.pushSlot(.{ .i32 = @bitCast(val.list.len) });
+        },
+        .map => {
+            const pl = if (val == .map) val.map else val.list;
+            try frame.pushSlot(.{ .i32 = @bitCast(pl.ptr) });
+            try frame.pushSlot(.{ .i32 = @bitCast(pl.len) });
         },
         // result<T, E>: flat repr is `[i32 disc] ++ join(flatten(T), flatten(E))`,
         // where the per-slot join takes the wider of the two arms (treated as
@@ -2045,6 +2160,7 @@ fn pushInterfaceValue(frame: *CallFrame, val: InterfaceValue, t: ctypes.ValType,
             const reified: ctypes.ValType = switch (td) {
                 .val => |inner| inner,
                 .list => .{ .list = idx },
+                .map => .{ .map = idx },
                 .record => .{ .record = idx },
                 .tuple => .{ .tuple = idx },
                 .variant => .{ .variant = idx },
@@ -2141,6 +2257,13 @@ fn lowerFlatReg(
             if (out.len < 2) return error.BufferTooSmall;
             out[0] = val.list.ptr;
             out[1] = val.list.len;
+            return 2;
+        },
+        .map => {
+            if (out.len < 2) return error.BufferTooSmall;
+            const pl = if (val == .map) val.map else val.list;
+            out[0] = pl.ptr;
+            out[1] = pl.len;
             return 2;
         },
         .enum_ => |idx| {
@@ -2241,6 +2364,7 @@ fn lowerFlatReg(
             const reified: ctypes.ValType = switch (td) {
                 .val => |inner| inner,
                 .list => .{ .list = idx },
+                .map => .{ .map = idx },
                 .record => .{ .record = idx },
                 .tuple => .{ .tuple = idx },
                 .variant => .{ .variant = idx },
@@ -2307,6 +2431,10 @@ fn popInterfaceValue(frame: *CallFrame, t: ctypes.ValType, registry: TypeRegistr
             .ptr = @bitCast((try frame.popSlot(.i32)).i32),
         } },
         .list => .{ .list = .{
+            .len = @bitCast((try frame.popSlot(.i32)).i32),
+            .ptr = @bitCast((try frame.popSlot(.i32)).i32),
+        } },
+        .map => .{ .map = .{
             .len = @bitCast((try frame.popSlot(.i32)).i32),
             .ptr = @bitCast((try frame.popSlot(.i32)).i32),
         } },
@@ -2415,6 +2543,7 @@ fn popInterfaceValue(frame: *CallFrame, t: ctypes.ValType, registry: TypeRegistr
             const reified: ctypes.ValType = switch (td) {
                 .val => |inner| inner,
                 .list => .{ .list = idx },
+                .map => .{ .map = idx },
                 .record => .{ .record = idx },
                 .tuple => .{ .tuple = idx },
                 .variant => .{ .variant = idx },
@@ -2499,6 +2628,7 @@ fn liftFlatReg(
         .future, .stream, .error_context => .{ .val = .{ .handle = slots[0] }, .used = 1 },
         .string => .{ .val = .{ .string = .{ .ptr = slots[0], .len = if (slots.len > 1) slots[1] else 0 } }, .used = 2 },
         .list => .{ .val = .{ .list = .{ .ptr = slots[0], .len = if (slots.len > 1) slots[1] else 0 } }, .used = 2 },
+        .map => .{ .val = .{ .map = .{ .ptr = slots[0], .len = if (slots.len > 1) slots[1] else 0 } }, .used = 2 },
         .enum_ => |idx| blk: {
             const td = registry.get(idx) orelse return error.InvalidTypeIndex;
             if (td != .enum_) return error.InvalidTypeIndex;
@@ -2623,6 +2753,7 @@ fn liftFlatReg(
             const reified: ctypes.ValType = switch (td) {
                 .val => |inner| inner,
                 .list => .{ .list = idx },
+                .map => .{ .map = idx },
                 .record => .{ .record = idx },
                 .tuple => .{ .tuple = idx },
                 .variant => .{ .variant = idx },
@@ -10835,6 +10966,7 @@ fn traceCanonValue(mem: ?[]const u8, val: InterfaceValue) void {
             std.debug.print(")", .{});
         },
         .list => |pl| std.debug.print("list(ptr=0x{x},len={d})", .{ pl.ptr, pl.len }),
+        .map => |pl| std.debug.print("map(ptr=0x{x},len={d})", .{ pl.ptr, pl.len }),
         .bool => |v| std.debug.print("{any}", .{v}),
         .s8 => |v| std.debug.print("{d}", .{v}),
         .u8 => |v| std.debug.print("{d}", .{v}),
@@ -14263,4 +14395,72 @@ test "component shared-everything threads: worker trap in thread.spawn-indirect 
     );
     try testing.expect(inst.thread_termination.isTerminating());
     try testing.expectEqual(@as(usize, 0), inst.thread_manager.activeComponentThreadCount());
+}
+
+test "marshalValueAcrossMemoryTyped: map<string, u32> translates nested key pointers across memories (WASI 0.3.1)" {
+    const testing = std.testing;
+    var src_comp = ctypes.Component{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{},
+        .exports = &.{},
+    };
+    const src = try instance_mod.instantiate(&src_comp, testing.allocator);
+    defer src.deinit();
+    try src.enableTestMem(testing.allocator, 4096);
+    defer src.disableTestMem();
+    const dst = try instance_mod.instantiate(&src_comp, testing.allocator);
+    defer dst.deinit();
+    try dst.enableTestMem(testing.allocator, 4096);
+    defer dst.disableTestMem();
+    _ = dst.hostAllocGuest(64, 1).?;
+
+    const types = [_]ctypes.TypeDef{
+        .{ .map = .{ .key = .string, .value = .u32 } },
+    };
+    const reg = TypeRegistry.fromTypes(&types);
+
+    const k1 = "one";
+    const k2 = "two";
+    const k1_ptr = src.hostAllocGuest(@intCast(k1.len), 1).?;
+    @memcpy(src.writableGuestBytes(k1_ptr, @intCast(k1.len)).?, k1);
+    const k2_ptr = src.hostAllocGuest(@intCast(k2.len), 1).?;
+    @memcpy(src.writableGuestBytes(k2_ptr, @intCast(k2.len)).?, k2);
+
+    const layout = abi.mapEntryLayout(reg, types[0].map);
+    const map_ptr = src.hostAllocGuest(layout.size * 2, layout.alignment).?;
+    const src_entries = src.writableGuestBytes(map_ptr, layout.size * 2).?;
+    try abi.storeValReg(src_entries, 0, .string, .{ .string = .{ .ptr = k1_ptr, .len = @intCast(k1.len) } }, reg);
+    try abi.storeValReg(src_entries, layout.val_offset, .u32, .{ .u32 = 1 }, reg);
+    try abi.storeValReg(src_entries, layout.size, .string, .{ .string = .{ .ptr = k2_ptr, .len = @intCast(k2.len) } }, reg);
+    try abi.storeValReg(src_entries, layout.size + layout.val_offset, .u32, .{ .u32 = 2 }, reg);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const out = try marshalValueAcrossMemoryTyped(
+        src,
+        dst,
+        .{ .map = .{ .ptr = map_ptr, .len = 2 } },
+        .{ .map = 0 },
+        reg,
+        arena.allocator(),
+    );
+    try testing.expect(out == .map);
+    try testing.expectEqual(@as(u32, 2), out.map.len);
+
+    const dst_entries = dst.readGuestBytes(out.map.ptr, layout.size * 2).?;
+    const dst_k1 = try abi.loadValReg(dst_entries, 0, .string, reg, arena.allocator());
+    const dst_v1 = try abi.loadValReg(dst_entries, layout.val_offset, .u32, reg, arena.allocator());
+    const dst_k2 = try abi.loadValReg(dst_entries, layout.size, .string, reg, arena.allocator());
+    const dst_v2 = try abi.loadValReg(dst_entries, layout.size + layout.val_offset, .u32, reg, arena.allocator());
+    try testing.expectEqualStrings("one", dst.readGuestBytes(dst_k1.string.ptr, dst_k1.string.len).?);
+    try testing.expectEqual(@as(u32, 1), dst_v1.u32);
+    try testing.expectEqualStrings("two", dst.readGuestBytes(dst_k2.string.ptr, dst_k2.string.len).?);
+    try testing.expectEqual(@as(u32, 2), dst_v2.u32);
 }

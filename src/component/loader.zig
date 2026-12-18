@@ -347,6 +347,8 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
         &type_indexspace,
     );
 
+    try validateMapTypeDefs(type_defs.items, type_indexspace.items);
+
     return .{
         .core_modules = try core_modules.toOwnedSlice(allocator),
         .core_instances = try core_instances.toOwnedSlice(allocator),
@@ -452,7 +454,7 @@ fn resolveTopLevelTypeAliases(
                     type_indexspace.items[slot] = new_idx;
                     any_change = true;
                 },
-                .record, .variant, .tuple, .flags, .enum_, .option, .result, .list => {
+                .record, .variant, .tuple, .flags, .enum_, .option, .result, .list, .map => {
                     if (typeDefHasOnlyPrimitiveRefs(resolved)) {
                         const new_idx: u32 = @intCast(type_defs.items.len);
                         try type_defs.append(allocator, resolved);
@@ -692,6 +694,10 @@ fn remapInstanceBodyTypeDef(
         .val => |v| return .{ .val = (try remapInstanceBodyValType(allocator, slots, v, type_defs, type_indexspace, memo, depth)) orelse return null },
         .option => |o| return .{ .option = .{ .inner = (try remapInstanceBodyValType(allocator, slots, o.inner, type_defs, type_indexspace, memo, depth)) orelse return null } },
         .list => |l| return .{ .list = .{ .element = (try remapInstanceBodyValType(allocator, slots, l.element, type_defs, type_indexspace, memo, depth)) orelse return null } },
+        .map => |m| return .{ .map = .{
+            .key = (try remapInstanceBodyValType(allocator, slots, m.key, type_defs, type_indexspace, memo, depth)) orelse return null,
+            .value = (try remapInstanceBodyValType(allocator, slots, m.value, type_defs, type_indexspace, memo, depth)) orelse return null,
+        } },
         .result => |r| {
             const ok: ?ctypes.ValType = if (r.ok) |t|
                 ((try remapInstanceBodyValType(allocator, slots, t, type_defs, type_indexspace, memo, depth)) orelse return null)
@@ -768,6 +774,7 @@ fn remapInstanceBodyValType(
         .record => |i| .{ .record = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .variant => |i| .{ .variant = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .list => |i| .{ .list = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
+        .map => |i| .{ .map = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .tuple => |i| .{ .tuple = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .flags => |i| .{ .flags = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .enum_ => |i| .{ .enum_ = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
@@ -813,10 +820,191 @@ fn typeDefHasOnlyPrimitiveRefs(td: ctypes.TypeDef) bool {
             break :blk true;
         },
         .list => |l| isPrimitiveValType(l.element),
+        .map => |m| isPrimitiveValType(m.key) and isPrimitiveValType(m.value),
         // `.flags` / `.enum_` carry only name lists — always safe.
         .flags, .enum_ => true,
         else => false,
     };
+}
+
+fn isValidMapKeyPrimitive(vt: ctypes.ValType) bool {
+    return switch (vt) {
+        .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .char, .string => true,
+        else => false,
+    };
+}
+
+fn isDirectMapKeyAllowed(vt: ctypes.ValType) bool {
+    return switch (vt) {
+        .type_idx => true,
+        else => isValidMapKeyPrimitive(vt),
+    };
+}
+
+fn isDirectForbiddenMapValue(vt: ctypes.ValType) bool {
+    return switch (vt) {
+        .own, .borrow, .future, .stream, .error_context => true,
+        else => false,
+    };
+}
+
+fn resolveTypeDefInSpace(
+    idx: u32,
+    type_defs: []const ctypes.TypeDef,
+    type_indexspace: []const ?u32,
+) ?ctypes.TypeDef {
+    if (type_indexspace.len > 0) {
+        if (idx >= type_indexspace.len) return null;
+        const local = type_indexspace[idx] orelse return null;
+        if (local >= type_defs.len) return null;
+        return type_defs[local];
+    }
+    if (idx >= type_defs.len) return null;
+    return type_defs[idx];
+}
+
+fn validateMapKeyValType(
+    vt: ctypes.ValType,
+    type_defs: []const ctypes.TypeDef,
+    type_indexspace: []const ?u32,
+    depth: u32,
+) LoadError!void {
+    if (depth > 64) return error.InvalidEncoding;
+    switch (vt) {
+        .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .char, .string => return,
+        .type_idx => |idx| {
+            const td = resolveTypeDefInSpace(idx, type_defs, type_indexspace) orelse return;
+            switch (td) {
+                .val => |inner| return validateMapKeyValType(inner, type_defs, type_indexspace, depth + 1),
+                else => return error.InvalidEncoding,
+            }
+        },
+        else => return error.InvalidEncoding,
+    }
+}
+
+fn valTypeContainsForbiddenMapValue(
+    vt: ctypes.ValType,
+    type_defs: []const ctypes.TypeDef,
+    type_indexspace: []const ?u32,
+    depth: u32,
+) bool {
+    if (depth > 64) return false;
+    return switch (vt) {
+        .own, .borrow, .future, .stream, .error_context => true,
+        .record, .variant, .list, .map, .tuple, .flags, .enum_, .option, .result, .type_idx => blk: {
+            const idx: u32 = switch (vt) {
+                .record => |i| i,
+                .variant => |i| i,
+                .list => |i| i,
+                .map => |i| i,
+                .tuple => |i| i,
+                .flags => |i| i,
+                .enum_ => |i| i,
+                .option => |i| i,
+                .result => |i| i,
+                .type_idx => |i| i,
+                else => unreachable,
+            };
+            const td = resolveTypeDefInSpace(idx, type_defs, type_indexspace) orelse break :blk false;
+            break :blk typeDefContainsForbiddenMapValue(td, type_defs, type_indexspace, depth + 1);
+        },
+        else => false,
+    };
+}
+
+fn typeDefContainsForbiddenMapValue(
+    td: ctypes.TypeDef,
+    type_defs: []const ctypes.TypeDef,
+    type_indexspace: []const ?u32,
+    depth: u32,
+) bool {
+    if (depth > 64) return false;
+    return switch (td) {
+        .val => |v| valTypeContainsForbiddenMapValue(v, type_defs, type_indexspace, depth + 1),
+        .record => |r| blk: {
+            for (r.fields) |f| {
+                if (valTypeContainsForbiddenMapValue(f.type, type_defs, type_indexspace, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .variant => |v| blk: {
+            for (v.cases) |c| {
+                if (c.type) |ct| {
+                    if (valTypeContainsForbiddenMapValue(ct, type_defs, type_indexspace, depth + 1)) break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .list => |l| valTypeContainsForbiddenMapValue(l.element, type_defs, type_indexspace, depth + 1),
+        .map => |m| valTypeContainsForbiddenMapValue(m.value, type_defs, type_indexspace, depth + 1),
+        .tuple => |t| blk: {
+            for (t.fields) |f| {
+                if (valTypeContainsForbiddenMapValue(f, type_defs, type_indexspace, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .option => |o| valTypeContainsForbiddenMapValue(o.inner, type_defs, type_indexspace, depth + 1),
+        .result => |r| (if (r.ok) |ok| valTypeContainsForbiddenMapValue(ok, type_defs, type_indexspace, depth + 1) else false) or
+            (if (r.err) |er| valTypeContainsForbiddenMapValue(er, type_defs, type_indexspace, depth + 1) else false),
+        .resource => true,
+        else => false,
+    };
+}
+
+fn validateMapTypeDefs(
+    type_defs: []const ctypes.TypeDef,
+    type_indexspace: []const ?u32,
+) LoadError!void {
+    for (type_defs) |td| {
+        switch (td) {
+            .map => |m| {
+                try validateMapKeyValType(m.key, type_defs, type_indexspace, 0);
+                if (valTypeContainsForbiddenMapValue(m.value, type_defs, type_indexspace, 0)) {
+                    return error.InvalidEncoding;
+                }
+            },
+            .component => |c| try validateMapInDecls(c.decls),
+            .instance => |inst| try validateMapInDecls(inst.decls),
+            else => {},
+        }
+    }
+}
+
+fn validateMapInDecls(decls: []const ctypes.Decl) LoadError!void {
+    const max_slots = 512;
+    var local_defs: [max_slots]ctypes.TypeDef = undefined;
+    var local_space: [max_slots]?u32 = @as([max_slots]?u32, @splat(null));
+    var def_count: u32 = 0;
+    var slot_count: u32 = 0;
+    for (decls) |d| {
+        switch (d) {
+            .type => |td| {
+                if (slot_count < max_slots and def_count < max_slots) {
+                    local_defs[def_count] = td;
+                    local_space[slot_count] = def_count;
+                    def_count += 1;
+                    slot_count += 1;
+                }
+            },
+            .alias => {
+                if (slot_count < max_slots) slot_count += 1;
+            },
+            .import => |imp| if (imp.desc == .type) {
+                if (slot_count < max_slots) slot_count += 1;
+            },
+            .@"export" => |exp| if (exp.desc == .type) {
+                if (slot_count < max_slots) {
+                    if (exp.desc.type == .eq and exp.desc.type.eq < slot_count) {
+                        local_space[slot_count] = local_space[exp.desc.type.eq];
+                    }
+                    slot_count += 1;
+                }
+            },
+            .core_type => {},
+        }
+    }
+    try validateMapTypeDefs(local_defs[0..def_count], local_space[0..slot_count]);
 }
 
 fn isPrimitiveValType(vt: ctypes.ValType) bool {
@@ -1152,7 +1340,7 @@ fn parseTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!c
     // wit-bindgen 0.45 / wit-component 0.245.)
     const tag = try reader.peekByte();
     return switch (tag) {
-        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x3F, 0x40, 0x41, 0x42, 0x43 => parseCompoundTypeDef(reader, allocator),
+        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x63, 0x3F, 0x40, 0x41, 0x42, 0x43 => parseCompoundTypeDef(reader, allocator),
         else => .{ .val = try readValType(reader) },
     };
 }
@@ -1191,6 +1379,14 @@ fn parseCompoundTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) Loa
             // list
             const elem = try readValType(reader);
             break :blk .{ .list = .{ .element = elem } };
+        },
+        0x63 => blk: {
+            // map: `0x63` + key valtype + value valtype (WASI 0.3.1, map feature).
+            const key = try readValType(reader);
+            if (!isDirectMapKeyAllowed(key)) return error.InvalidEncoding;
+            const value = try readValType(reader);
+            if (isDirectForbiddenMapValue(value)) return error.InvalidEncoding;
+            break :blk .{ .map = .{ .key = key, .value = value } };
         },
         0x6F => blk: {
             // tuple
@@ -2443,4 +2639,69 @@ test "loader #571: isPrimitiveValType discriminates primitives vs compound refs"
     try testing.expect(!isPrimitiveValType(.{ .type_idx = 0 }));
     try testing.expect(!isPrimitiveValType(.{ .list = 0 }));
     try testing.expect(!isPrimitiveValType(.{ .own = 0 }));
+}
+
+// ── WASI 0.3.1 map<K, V> (0x63) tests ───────────────────────────────────────
+
+test "load: map<string, u32> (0x63) decodes cleanly" {
+    const data = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        // section 7 (type), size=4, count=1: map(string=0x73, u32=0x79)
+        0x07, 0x04, 0x01, 0x63, 0x73, 0x79,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const comp = try load(&data, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), comp.types.len);
+    try std.testing.expect(comp.types[0] == .map);
+    try std.testing.expect(comp.types[0].map.key == .string);
+    try std.testing.expect(comp.types[0].map.value == .u32);
+}
+
+test "load: map rejects invalid direct and indirect keys" {
+    // Direct f32 key (0x76)
+    const bad_direct = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x04, 0x01, 0x63, 0x76, 0x79,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_direct, arena.allocator()));
+
+    // Indirect type alias to f64 (type 0 = f64, type 1 = map<type 0, u32>)
+    const bad_indirect_alias = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x05, 0x02, 0x75, 0x63, 0x00, 0x79,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_indirect_alias, arena.allocator()));
+
+    // Non-primitive compound key (type 0 = list<u8>, type 1 = map<type 0, u32>)
+    const bad_compound_key = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x06, 0x02, 0x70, 0x7D, 0x63, 0x00, 0x79,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_compound_key, arena.allocator()));
+}
+
+test "load: map rejects direct and transitive handle/async values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Direct error-context value (0x64)
+    const bad_errctx = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x04, 0x01, 0x63, 0x73, 0x64,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_errctx, arena.allocator()));
+
+    // Transitive resource handle value:
+    // type 0 = own<0> (0x69 0x00), type 1 = record { "h": type 0 }, type 2 = map<string, type 1>
+    const bad_transitive = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x0b, 0x03,
+        0x69, 0x00,
+        0x72, 0x01, 0x01, 'h', 0x00,
+        0x63, 0x73, 0x01,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_transitive, arena.allocator()));
 }
