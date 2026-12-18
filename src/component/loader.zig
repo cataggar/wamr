@@ -850,34 +850,54 @@ fn isDirectForbiddenMapValue(vt: ctypes.ValType) bool {
 
 const max_type_nesting_depth: u32 = 64;
 
-fn resolveTypeDefIndexInSpace(
-    idx: u32,
+/// A resolved type definition together with the scope in which its own
+/// inner type indices live (so `.outer` aliases resolve their inner fields
+/// in their defining scope rather than the child scope).
+const ScopedTypeRef = struct {
+    scope: *const MapTypeScope,
+    def_idx: u32,
+};
+
+const MapTypeScope = struct {
+    parent: ?*const MapTypeScope = null,
     type_defs: []const ctypes.TypeDef,
-    type_indexspace: []const ?u32,
-) LoadError!?u32 {
-    if (idx >= type_indexspace.len) return error.InvalidEncoding;
-    const def_idx = type_indexspace[idx] orelse return null;
-    if (def_idx >= type_defs.len) return error.InvalidEncoding;
-    return def_idx;
+    slots: []const ?ScopedTypeRef,
+    /// Per-`def_idx` memo state: 0=unvisited, 1=visiting(cycle), 2=clean, 3=forbidden.
+    memo_state: []u8,
+    /// Per-`def_idx` maximum descendant depth observed when memoized as clean,
+    /// ensuring order-independent depth-budget enforcement on memo hits.
+    memo_depth: []u8,
+    /// Per-`def_idx` active-stack cycle marker for key-alias validation.
+    key_visiting: []u8,
+};
+
+fn resolveScopedTypeRef(
+    scope: *const MapTypeScope,
+    idx: u32,
+) LoadError!?ScopedTypeRef {
+    if (idx >= scope.slots.len) return error.InvalidEncoding;
+    const ref = scope.slots[idx] orelse return null;
+    if (ref.def_idx >= ref.scope.type_defs.len) return error.InvalidEncoding;
+    return ref;
 }
 
 fn validateMapKeyValType(
+    scope: *const MapTypeScope,
     vt: ctypes.ValType,
-    type_defs: []const ctypes.TypeDef,
-    type_indexspace: []const ?u32,
-    visiting: []u8,
     depth: u32,
 ) LoadError!void {
     if (depth > max_type_nesting_depth) return error.InvalidEncoding;
     switch (vt) {
         .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .char, .string => return,
         .type_idx => |idx| {
-            const def_idx = (try resolveTypeDefIndexInSpace(idx, type_defs, type_indexspace)) orelse return;
-            if (visiting[def_idx] != 0) return error.InvalidEncoding;
-            visiting[def_idx] = 1;
-            defer visiting[def_idx] = 0;
-            switch (type_defs[def_idx]) {
-                .val => |inner| return validateMapKeyValType(inner, type_defs, type_indexspace, visiting, depth + 1),
+            // An abstract/imported type with no concrete `eq` bound cannot be
+            // proved to be a `<keytype>` primitive; fail closed.
+            const ref = (try resolveScopedTypeRef(scope, idx)) orelse return error.InvalidEncoding;
+            if (ref.scope.key_visiting[ref.def_idx] != 0) return error.InvalidEncoding;
+            ref.scope.key_visiting[ref.def_idx] = 1;
+            defer ref.scope.key_visiting[ref.def_idx] = 0;
+            switch (ref.scope.type_defs[ref.def_idx]) {
+                .val => |inner| return validateMapKeyValType(ref.scope, inner, depth + 1),
                 else => return error.InvalidEncoding,
             }
         },
@@ -885,18 +905,19 @@ fn validateMapKeyValType(
     }
 }
 
-/// Memo states for O(n) cycle-detecting forbidden-map-value traversal:
-/// 0 = unvisited, 1 = on active stack (cycle -> InvalidEncoding), 2 = clean, 3 = forbidden.
+const ForbiddenCheck = struct {
+    forbidden: bool,
+    max_subdepth: u32,
+};
+
 fn valTypeContainsForbiddenMapValue(
+    scope: *const MapTypeScope,
     vt: ctypes.ValType,
-    type_defs: []const ctypes.TypeDef,
-    type_indexspace: []const ?u32,
-    memo: []u8,
     depth: u32,
-) LoadError!bool {
+) LoadError!ForbiddenCheck {
     if (depth > max_type_nesting_depth) return error.InvalidEncoding;
     return switch (vt) {
-        .own, .borrow, .future, .stream, .error_context => true,
+        .own, .borrow, .future, .stream, .error_context => .{ .forbidden = true, .max_subdepth = 0 },
         .record, .variant, .list, .map, .tuple, .flags, .enum_, .option, .result, .type_idx => blk: {
             const idx: u32 = switch (vt) {
                 .record => |i| i,
@@ -911,66 +932,118 @@ fn valTypeContainsForbiddenMapValue(
                 .type_idx => |i| i,
                 else => unreachable,
             };
-            const def_idx = (try resolveTypeDefIndexInSpace(idx, type_defs, type_indexspace)) orelse break :blk false;
-            switch (memo[def_idx]) {
+            const ref = (try resolveScopedTypeRef(scope, idx)) orelse break :blk .{ .forbidden = false, .max_subdepth = 0 };
+            switch (ref.scope.memo_state[ref.def_idx]) {
                 1 => return error.InvalidEncoding,
-                2 => break :blk false,
-                3 => break :blk true,
+                2 => {
+                    const cached_sub: u32 = ref.scope.memo_depth[ref.def_idx];
+                    if (depth + cached_sub > max_type_nesting_depth) return error.InvalidEncoding;
+                    break :blk .{ .forbidden = false, .max_subdepth = cached_sub };
+                },
+                3 => break :blk .{ .forbidden = true, .max_subdepth = 0 },
                 else => {},
             }
-            memo[def_idx] = 1;
-            const forbidden = try typeDefContainsForbiddenMapValue(
-                type_defs[def_idx],
-                type_defs,
-                type_indexspace,
-                memo,
+            ref.scope.memo_state[ref.def_idx] = 1;
+            const res = try typeDefContainsForbiddenMapValue(
+                ref.scope,
+                ref.scope.type_defs[ref.def_idx],
                 depth + 1,
             );
-            memo[def_idx] = if (forbidden) 3 else 2;
-            break :blk forbidden;
+            const sub = res.max_subdepth + 1;
+            ref.scope.memo_state[ref.def_idx] = if (res.forbidden) 3 else 2;
+            ref.scope.memo_depth[ref.def_idx] = @intCast(@min(sub, max_type_nesting_depth + 1));
+            break :blk .{ .forbidden = res.forbidden, .max_subdepth = sub };
         },
-        else => false,
+        else => .{ .forbidden = false, .max_subdepth = 0 },
     };
 }
 
 fn typeDefContainsForbiddenMapValue(
+    scope: *const MapTypeScope,
     td: ctypes.TypeDef,
-    type_defs: []const ctypes.TypeDef,
-    type_indexspace: []const ?u32,
-    memo: []u8,
     depth: u32,
-) LoadError!bool {
+) LoadError!ForbiddenCheck {
     if (depth > max_type_nesting_depth) return error.InvalidEncoding;
     return switch (td) {
-        .val => |v| valTypeContainsForbiddenMapValue(v, type_defs, type_indexspace, memo, depth + 1),
+        .val => |v| valTypeContainsForbiddenMapValue(scope, v, depth + 1),
         .record => |r| blk: {
+            var max_sub: u32 = 0;
             for (r.fields) |f| {
-                if (try valTypeContainsForbiddenMapValue(f.type, type_defs, type_indexspace, memo, depth + 1)) break :blk true;
+                const sub = try valTypeContainsForbiddenMapValue(scope, f.type, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
             }
-            break :blk false;
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
         },
         .variant => |v| blk: {
+            var max_sub: u32 = 0;
             for (v.cases) |c| {
                 if (c.type) |ct| {
-                    if (try valTypeContainsForbiddenMapValue(ct, type_defs, type_indexspace, memo, depth + 1)) break :blk true;
+                    const sub = try valTypeContainsForbiddenMapValue(scope, ct, depth + 1);
+                    if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                    max_sub = @max(max_sub, sub.max_subdepth + 1);
                 }
             }
-            break :blk false;
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
         },
-        .list => |l| valTypeContainsForbiddenMapValue(l.element, type_defs, type_indexspace, memo, depth + 1),
-        .map => |m| valTypeContainsForbiddenMapValue(m.value, type_defs, type_indexspace, memo, depth + 1),
+        .list => |l| blk: {
+            const sub = try valTypeContainsForbiddenMapValue(scope, l.element, depth + 1);
+            break :blk .{ .forbidden = sub.forbidden, .max_subdepth = sub.max_subdepth + 1 };
+        },
+        .map => |m| blk: {
+            const sub = try valTypeContainsForbiddenMapValue(scope, m.value, depth + 1);
+            break :blk .{ .forbidden = sub.forbidden, .max_subdepth = sub.max_subdepth + 1 };
+        },
         .tuple => |t| blk: {
+            var max_sub: u32 = 0;
             for (t.fields) |f| {
-                if (try valTypeContainsForbiddenMapValue(f, type_defs, type_indexspace, memo, depth + 1)) break :blk true;
+                const sub = try valTypeContainsForbiddenMapValue(scope, f, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
             }
-            break :blk false;
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
         },
-        .option => |o| valTypeContainsForbiddenMapValue(o.inner, type_defs, type_indexspace, memo, depth + 1),
-        .result => |r| (if (r.ok) |ok| try valTypeContainsForbiddenMapValue(ok, type_defs, type_indexspace, memo, depth + 1) else false) or
-            (if (r.err) |er| try valTypeContainsForbiddenMapValue(er, type_defs, type_indexspace, memo, depth + 1) else false),
-        .resource => true,
-        else => false,
+        .option => |o| blk: {
+            const sub = try valTypeContainsForbiddenMapValue(scope, o.inner, depth + 1);
+            break :blk .{ .forbidden = sub.forbidden, .max_subdepth = sub.max_subdepth + 1 };
+        },
+        .result => |r| blk: {
+            var max_sub: u32 = 0;
+            if (r.ok) |ok| {
+                const sub = try valTypeContainsForbiddenMapValue(scope, ok, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
+            }
+            if (r.err) |er| {
+                const sub = try valTypeContainsForbiddenMapValue(scope, er, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
+            }
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
+        },
+        .resource => .{ .forbidden = true, .max_subdepth = 0 },
+        else => .{ .forbidden = false, .max_subdepth = 0 },
     };
+}
+
+fn validateMapScope(
+    scope: *const MapTypeScope,
+    allocator: std.mem.Allocator,
+    depth: u32,
+) LoadError!void {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    for (scope.type_defs) |td| {
+        switch (td) {
+            .map => |m| {
+                try validateMapKeyValType(scope, m.key, 0);
+                const check = try valTypeContainsForbiddenMapValue(scope, m.value, 0);
+                if (check.forbidden) return error.InvalidEncoding;
+            },
+            .component => |c| try validateMapInDeclsScoped(c.decls, scope, allocator, depth + 1),
+            .instance => |inst| try validateMapInDeclsScoped(inst.decls, scope, allocator, depth + 1),
+            else => {},
+        }
+    }
 }
 
 fn validateMapTypeDefs(
@@ -981,38 +1054,33 @@ fn validateMapTypeDefs(
 ) LoadError!void {
     if (depth > max_type_nesting_depth) return error.InvalidEncoding;
 
-    var has_map = false;
-    for (type_defs) |td| {
-        if (td == .map) {
-            has_map = true;
-            break;
-        }
-    }
+    const memo_state: []u8 = if (type_defs.len > 0) try allocator.alloc(u8, type_defs.len) else &.{};
+    defer if (memo_state.len > 0) allocator.free(memo_state);
+    if (memo_state.len > 0) @memset(memo_state, 0);
 
-    var memo: []u8 = &.{};
-    var visiting: []u8 = &.{};
-    if (has_map and type_defs.len > 0) {
-        memo = try allocator.alloc(u8, type_defs.len);
-        @memset(memo, 0);
-        visiting = try allocator.alloc(u8, type_defs.len);
-        @memset(visiting, 0);
-    }
-    defer if (memo.len > 0) allocator.free(memo);
-    defer if (visiting.len > 0) allocator.free(visiting);
+    const memo_depth: []u8 = if (type_defs.len > 0) try allocator.alloc(u8, type_defs.len) else &.{};
+    defer if (memo_depth.len > 0) allocator.free(memo_depth);
+    if (memo_depth.len > 0) @memset(memo_depth, 0);
 
-    for (type_defs) |td| {
-        switch (td) {
-            .map => |m| {
-                try validateMapKeyValType(m.key, type_defs, type_indexspace, visiting, 0);
-                if (try valTypeContainsForbiddenMapValue(m.value, type_defs, type_indexspace, memo, 0)) {
-                    return error.InvalidEncoding;
-                }
-            },
-            .component => |c| try validateMapInDecls(c.decls, allocator, depth + 1),
-            .instance => |inst| try validateMapInDecls(inst.decls, allocator, depth + 1),
-            else => {},
-        }
+    const key_visiting: []u8 = if (type_defs.len > 0) try allocator.alloc(u8, type_defs.len) else &.{};
+    defer if (key_visiting.len > 0) allocator.free(key_visiting);
+    if (key_visiting.len > 0) @memset(key_visiting, 0);
+
+    const slots: []?ScopedTypeRef = if (type_indexspace.len > 0) try allocator.alloc(?ScopedTypeRef, type_indexspace.len) else &.{};
+    defer if (slots.len > 0) allocator.free(slots);
+
+    var scope = MapTypeScope{
+        .parent = null,
+        .type_defs = type_defs,
+        .slots = slots,
+        .memo_state = memo_state,
+        .memo_depth = memo_depth,
+        .key_visiting = key_visiting,
+    };
+    for (type_indexspace, 0..) |maybe_def, i| {
+        slots[i] = if (maybe_def) |def_idx| .{ .scope = &scope, .def_idx = def_idx } else null;
     }
+    try validateMapScope(&scope, allocator, depth);
 }
 
 fn aliasIntroducesTypeSlot(alias: ctypes.Alias) bool {
@@ -1022,43 +1090,105 @@ fn aliasIntroducesTypeSlot(alias: ctypes.Alias) bool {
     };
 }
 
+fn resolveOuterTypeSlot(
+    parent: ?*const MapTypeScope,
+    outer_count: u32,
+    idx: u32,
+) ?ScopedTypeRef {
+    var cur: ?*const MapTypeScope = parent;
+    var steps: u32 = if (outer_count > 0) outer_count - 1 else 0;
+    while (steps > 0) : (steps -= 1) {
+        cur = if (cur) |s| s.parent else null;
+    }
+    const target_scope = cur orelse return null;
+    if (idx >= target_scope.slots.len) return null;
+    return target_scope.slots[idx];
+}
+
 fn validateMapInDecls(
     decls: []const ctypes.Decl,
     allocator: std.mem.Allocator,
     depth: u32,
 ) LoadError!void {
+    return validateMapInDeclsScoped(decls, null, allocator, depth);
+}
+
+fn validateMapInDeclsScoped(
+    decls: []const ctypes.Decl,
+    parent: ?*const MapTypeScope,
+    allocator: std.mem.Allocator,
+    depth: u32,
+) LoadError!void {
     if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+
     var local_defs: std.ArrayListUnmanaged(ctypes.TypeDef) = .empty;
     defer local_defs.deinit(allocator);
-    var local_space: std.ArrayListUnmanaged(?u32) = .empty;
-    defer local_space.deinit(allocator);
+    for (decls) |d| {
+        if (d == .type) try local_defs.append(allocator, d.type);
+    }
 
+    const memo_state: []u8 = if (local_defs.items.len > 0) try allocator.alloc(u8, local_defs.items.len) else &.{};
+    defer if (memo_state.len > 0) allocator.free(memo_state);
+    if (memo_state.len > 0) @memset(memo_state, 0);
+
+    const memo_depth: []u8 = if (local_defs.items.len > 0) try allocator.alloc(u8, local_defs.items.len) else &.{};
+    defer if (memo_depth.len > 0) allocator.free(memo_depth);
+    if (memo_depth.len > 0) @memset(memo_depth, 0);
+
+    const key_visiting: []u8 = if (local_defs.items.len > 0) try allocator.alloc(u8, local_defs.items.len) else &.{};
+    defer if (key_visiting.len > 0) allocator.free(key_visiting);
+    if (key_visiting.len > 0) @memset(key_visiting, 0);
+
+    var local_slots: std.ArrayListUnmanaged(?ScopedTypeRef) = .empty;
+    defer local_slots.deinit(allocator);
+
+    var scope = MapTypeScope{
+        .parent = parent,
+        .type_defs = local_defs.items,
+        .slots = &.{},
+        .memo_state = memo_state,
+        .memo_depth = memo_depth,
+        .key_visiting = key_visiting,
+    };
+
+    var def_cursor: u32 = 0;
     for (decls) |d| {
         switch (d) {
-            .type => |td| {
-                const def_idx: u32 = @intCast(local_defs.items.len);
-                try local_defs.append(allocator, td);
-                try local_space.append(allocator, def_idx);
+            .type => {
+                try local_slots.append(allocator, .{ .scope = &scope, .def_idx = def_cursor });
+                def_cursor += 1;
             },
             .alias => |al| {
                 if (aliasIntroducesTypeSlot(al)) {
-                    try local_space.append(allocator, null);
+                    const resolved: ?ScopedTypeRef = switch (al) {
+                        .outer => |o| if (o.outer_count == 0)
+                            (if (o.idx < local_slots.items.len) local_slots.items[o.idx] else null)
+                        else
+                            resolveOuterTypeSlot(parent, o.outer_count, o.idx),
+                        .instance_export => null,
+                    };
+                    try local_slots.append(allocator, resolved);
                 }
             },
             .import => |imp| if (imp.desc == .type) {
-                try local_space.append(allocator, null);
-            },
-            .@"export" => |exp| if (exp.desc == .type) {
-                const mapped: ?u32 = if (exp.desc.type == .eq and exp.desc.type.eq < local_space.items.len)
-                    local_space.items[exp.desc.type.eq]
+                const mapped: ?ScopedTypeRef = if (imp.desc.type == .eq and imp.desc.type.eq < local_slots.items.len)
+                    local_slots.items[imp.desc.type.eq]
                 else
                     null;
-                try local_space.append(allocator, mapped);
+                try local_slots.append(allocator, mapped);
+            },
+            .@"export" => |exp| if (exp.desc == .type) {
+                const mapped: ?ScopedTypeRef = if (exp.desc.type == .eq and exp.desc.type.eq < local_slots.items.len)
+                    local_slots.items[exp.desc.type.eq]
+                else
+                    null;
+                try local_slots.append(allocator, mapped);
             },
             .core_type => {},
         }
     }
-    try validateMapTypeDefs(local_defs.items, local_space.items, allocator, depth);
+    scope.slots = local_slots.items;
+    try validateMapScope(&scope, allocator, depth);
 }
 
 fn isPrimitiveValType(vt: ctypes.ValType) bool {
@@ -2971,4 +3101,74 @@ test "readExternName: rejects attribute count > 3 before allocation" {
     };
     var reader = BinaryReader{ .data = &data };
     try std.testing.expectError(error.InvalidEncoding, readExternName(&reader, std.testing.allocator));
+}
+
+test "validateMap: nested instance rejects map key aliasing enclosing f32 via outer alias" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Outer scope:
+    //   type 0 = f32 (0x76)
+    //   type 1 = instance {
+    //     alias outer 1 0 (type)  -> slot 0 (resolves to outer f32!)
+    //     type map<slot 0, u32>   -> slot 1 (MUST reject!)
+    //   }
+    const payload = [_]u8{
+        0x02, // 2 top-level types
+        0x76, // type 0: f32
+        0x42, 0x02, // type 1: instance with 2 decls
+        // decl 0: alias (0x02) sort=type (0x03) target=outer (0x02) count=1 idx=0
+        0x02, 0x03,
+        0x02, 0x01,
+        0x00,
+        // decl 1: type (0x01) map (0x63) key=type_idx 0 value=u32 (0x79)
+        0x01,
+        0x63, 0x00,
+        0x79,
+    };
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    try bytes.appendSlice(a, &[_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 });
+    try bytes.append(a, 0x07);
+    try bytes.append(a, payload.len);
+    try bytes.appendSlice(a, &payload);
+    try std.testing.expectError(error.InvalidEncoding, load(bytes.items, a));
+}
+
+test "validateMap: nested instance rejects map value aliasing enclosing resource-bearing record" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Outer scope:
+    //   type 0 = record { h: own<0> } (uses own handle -> forbidden value)
+    //   type 1 = instance {
+    //     alias outer 1 0 (type)  -> slot 0 (resolves to outer record with own!)
+    //     type map<string, slot 0> -> slot 1 (MUST reject!)
+    //   }
+    const payload = [_]u8{
+        0x02,
+        0x72, 0x01, 0x01, 'h', 0x69, 0x00, // type 0: record { h: own<0> }
+        0x42, 0x02, // type 1: instance with 2 decls
+        0x02, 0x03, 0x02, 0x01, 0x00, // alias outer 1 0 (type)
+        0x01, 0x63, 0x73, 0x00, // type map<string, type_idx 0>
+    };
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    try bytes.appendSlice(a, &[_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 });
+    try bytes.append(a, 0x07);
+    try bytes.append(a, payload.len);
+    try bytes.appendSlice(a, &payload);
+    try std.testing.expectError(error.InvalidEncoding, load(bytes.items, a));
+}
+
+test "validateMap: rejects abstract imported type used as map key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Component type:
+    //   decl 0: import "k" (type (sub resource)) -> abstract slot 0
+    //   decl 1: type map<slot 0, u32> -> MUST reject!
+    const decls = [_]ctypes.Decl{
+        .{ .import = .{ .name = "k", .desc = .{ .type = .sub_resource } } },
+        .{ .type = .{ .map = .{ .key = .{ .type_idx = 0 }, .value = .u32 } } },
+    };
+    try std.testing.expectError(error.InvalidEncoding, validateMapInDecls(&decls, a, 0));
 }
