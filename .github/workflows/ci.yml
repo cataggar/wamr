@@ -183,9 +183,12 @@ jobs:
         uses: ./.github/actions/zig-cache
 
       - name: Install wasmtime
-        run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v51.0.2
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+        uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          ghr-version: v0.10.5
+          tools: bytecodealliance/wasmtime@v51.0.2
 
       - name: Build for wasm32-wasi
         run: zig build -Doptimize=safe -Dtarget=wasm32-wasi -Dstrip=true
@@ -505,9 +508,12 @@ jobs:
         run: rustup target add wasm32-wasip1
 
       - name: Install wasmtime v51.0.2
-        run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v51.0.2
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+        uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          ghr-version: v0.10.5
+          tools: bytecodealliance/wasmtime@v51.0.2
 
       - name: Build and run component-examples (wasmtime parity)
         run: zig build install examples examples-run-wasmtime

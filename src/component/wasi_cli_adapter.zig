@@ -1442,24 +1442,15 @@ pub const IpCidr = union(enum) {
         return error.InvalidAddress;
     }
 
-    /// Same-family bit-prefix match. IPv4-mapped IPv6 addresses
-    /// (`::ffff:0:0/96`) are unwrapped to their embedded IPv4 address so a
-    /// broad IPv6 CIDR like `::/0` cannot bypass IPv4 restrictions.
+    /// Same-family bit-prefix match. Mixed families never match — IPv4-
+    /// mapped IPv6 unwrapping is applied at the policy layer (`templateAllows`).
     pub fn containsAddr(self: IpCidr, addr: std.Io.net.IpAddress) bool {
-        const normalized: std.Io.net.IpAddress = switch (addr) {
-            .ip4 => addr,
-            .ip6 => |a| if (std.mem.allEqual(u8, a.bytes[0..10], 0) and
-                a.bytes[10] == 0xff and a.bytes[11] == 0xff)
-                .{ .ip4 = .{ .bytes = a.bytes[12..16].*, .port = a.port } }
-            else
-                addr,
-        };
         return switch (self) {
-            .ip4 => |c| switch (normalized) {
+            .ip4 => |c| switch (addr) {
                 .ip4 => |a| matchPrefix(&c.bytes, &a.bytes, c.prefix),
                 .ip6 => false,
             },
-            .ip6 => |c| switch (normalized) {
+            .ip6 => |c| switch (addr) {
                 .ip6 => |a| matchPrefix(&c.bytes, &a.bytes, c.prefix),
                 .ip4 => false,
             },
@@ -21876,7 +21867,15 @@ pub const WasiCliAdapter = struct {
     /// unrestricted.
     fn templateAllows(template: []const IpCidr, addr: std.Io.net.IpAddress) bool {
         if (template.len == 0) return true;
-        for (template) |cidr| if (cidr.containsAddr(addr)) return true;
+        const effective: std.Io.net.IpAddress = switch (addr) {
+            .ip4 => addr,
+            .ip6 => |a| if (std.mem.allEqual(u8, a.bytes[0..10], 0) and
+                a.bytes[10] == 0xff and a.bytes[11] == 0xff)
+                .{ .ip4 = .{ .bytes = a.bytes[12..16].*, .port = a.port } }
+            else
+                addr,
+        };
+        for (template) |cidr| if (cidr.containsAddr(effective)) return true;
         return false;
     }
 

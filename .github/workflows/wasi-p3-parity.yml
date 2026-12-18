@@ -73,9 +73,12 @@ jobs:
       # `WASMTIME` env var fall back to the unqualified `wasmtime`
       # name resolved through `PATH`.
       - name: Install wasmtime v51.0.2
-        run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v51.0.2
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+        uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          ghr-version: v0.10.5
+          tools: bytecodealliance/wasmtime@v51.0.2
 
       - name: Build wamr (ReleaseSafe)
         # ReleaseSafe instead of Debug for the same reason as the

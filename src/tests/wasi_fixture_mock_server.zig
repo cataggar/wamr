@@ -76,23 +76,43 @@ pub const ServerPool = struct {
 
     pub fn start(self: *ServerPool, specs: []const fixture.Server) !void {
         if (self.env_entries.items.len != 0 or specs.len == 0) return;
+        try self.env_entries.ensureUnusedCapacity(self.allocator, specs.len);
         for (specs) |spec| {
             const env_name = try std.fmt.allocPrint(self.allocator, "HTTP_SERVER_{s}", .{spec.name});
             _ = std.ascii.upperString(env_name["HTTP_SERVER_".len..], spec.name);
             if (spec.kind == .closed) {
                 const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-                var sock = try addr.bind(self.io, .{ .mode = .stream });
-                errdefer sock.close(self.io);
-                const port = sock.address.getPort();
-                try self.closed_sockets.append(self.allocator, sock);
+                const port: u16 = if (comptime !builtin.os.tag.isDarwin() and builtin.os.tag != .windows) blk: {
+                    // Linux/BSD: retain a bound, non-listening socket so the
+                    // kernel holds the port exclusively and sends immediate RST.
+                    var sock = try addr.bind(self.io, .{ .mode = .stream });
+                    var sock_owned = true;
+                    errdefer if (sock_owned) sock.close(self.io);
+                    const p = sock.address.getPort();
+                    try self.closed_sockets.append(self.allocator, sock);
+                    sock_owned = false;
+                    break :blk p;
+                } else blk: {
+                    // macOS drops SYNs (Timeout) on bound-unlistening sockets;
+                    // bind-and-release an ephemeral port so connect() gets RST.
+                    var tmp = try addr.listen(self.io, .{});
+                    const p = tmp.socket.address.getPort();
+                    tmp.deinit(self.io);
+                    break :blk p;
+                };
                 const val = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{port});
-                try self.env_entries.append(self.allocator, .{ .name = env_name, .value = val });
+                self.env_entries.appendAssumeCapacity(.{ .name = env_name, .value = val });
                 continue;
             }
             const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-            const server = try addr.listen(self.io, .{ .kernel_backlog = 64 });
+            var server = try addr.listen(self.io, .{ .kernel_backlog = 64 });
+            var server_owned = true;
+            errdefer if (server_owned) server.deinit(self.io);
             const port = server.socket.address.getPort();
+            const val = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{port});
             const listener = try self.allocator.create(ListeningServer);
+            var listener_owned = true;
+            errdefer if (listener_owned) self.allocator.destroy(listener);
             listener.* = .{
                 .allocator = self.allocator,
                 .io = self.io,
@@ -100,10 +120,16 @@ pub const ServerPool = struct {
                 .server = server,
                 .port = port,
             };
-            listener.thread = try std.Thread.spawn(.{}, ListeningServer.serveLoop, .{listener});
+            server_owned = false;
             try self.listeners.append(self.allocator, listener);
-            const val = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{port});
-            try self.env_entries.append(self.allocator, .{ .name = env_name, .value = val });
+            listener_owned = false;
+            errdefer {
+                _ = self.listeners.pop();
+                listener.server.deinit(self.io);
+                self.allocator.destroy(listener);
+            }
+            listener.thread = try std.Thread.spawn(.{}, ListeningServer.serveLoop, .{listener});
+            self.env_entries.appendAssumeCapacity(.{ .name = env_name, .value = val });
         }
     }
 
@@ -353,12 +379,25 @@ fn handleConnection(
 }
 
 fn setConnectionReadTimeout(stream: std.Io.net.Stream) void {
-    if (comptime builtin.os.tag == .windows) return;
+    if (comptime builtin.os.tag == .windows) {
+        const ws2 = std.os.windows.ws2_32;
+        const timeout_ms: u32 = 2000;
+        const bytes = std.mem.asBytes(&timeout_ms);
+        _ = ws2.setsockopt(stream.socket.handle, ws2.SOL.SOCKET, ws2.SO.RCVTIMEO, bytes.ptr, @intCast(bytes.len));
+        _ = ws2.setsockopt(stream.socket.handle, ws2.SOL.SOCKET, ws2.SO.SNDTIMEO, bytes.ptr, @intCast(bytes.len));
+        return;
+    }
     const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
     std.posix.setsockopt(
         stream.socket.handle,
         std.posix.SOL.SOCKET,
         std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&tv),
+    ) catch {};
+    std.posix.setsockopt(
+        stream.socket.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.SNDTIMEO,
         std.mem.asBytes(&tv),
     ) catch {};
 }
@@ -386,6 +425,8 @@ test "closed mock server retains bound port exclusively and refuses connections"
     const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     try std.testing.expectError(error.ConnectionRefused, addr.connect(io, .{ .mode = .stream }));
 
-    // 2. Another socket cannot steal the reserved port while the pool is alive.
-    try std.testing.expectError(error.AddressInUse, addr.bind(io, .{ .mode = .stream }));
+    // 2. On Linux/BSD, the retained bound socket blocks another process from stealing the port.
+    if (comptime !builtin.os.tag.isDarwin() and builtin.os.tag != .windows) {
+        try std.testing.expectError(error.AddressInUse, addr.bind(io, .{ .mode = .stream }));
+    }
 }
