@@ -565,14 +565,7 @@ fn rewriteValueBackToCallerOwned(
         },
         .map => |pl| {
             if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
-            const bytes = callee.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = caller.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = caller.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
+            return error.LiftError;
         },
         .record_val => |fields| {
             const out = try allocator.alloc(InterfaceValue, fields.len);
@@ -911,22 +904,27 @@ fn marshalValueAcrossMemoryTyped(
             const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
                 return error.MemoryNotAvailable;
             if (!valTypeHasPtrLen(reg, mt.key) and !valTypeHasPtrLen(reg, mt.value)) {
-                const bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
+                if (src.readGuestBytes(pl.ptr, total_bytes) == null)
                     return error.MemoryNotAvailable;
                 const new_ptr = dst.hostAllocGuest(total_bytes, layout.alignment) orelse
                     return error.ReallocFailed;
+                const bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
                 const dest = dst.writableGuestBytes(new_ptr, total_bytes) orelse
                     return error.MemoryNotAvailable;
                 @memcpy(dest, bytes);
                 return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
             }
-            const src_bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
+            if (src.readGuestBytes(pl.ptr, total_bytes) == null)
                 return error.MemoryNotAvailable;
             const new_ptr = dst.hostAllocGuest(total_bytes, layout.alignment) orelse
                 return error.ReallocFailed;
             var i: u32 = 0;
             while (i < pl.len) : (i += 1) {
                 const off: u32 = i * layout.size;
+                // Re-fetch source slice after any hostAllocGuest / memory.grow.
+                const src_bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
                 const lifted_k = try abi.loadValReg(src_bytes, off, mt.key, reg, arena);
                 const lifted_v = try abi.loadValReg(src_bytes, off + layout.val_offset, mt.value, reg, arena);
                 const trans_k = try marshalValueAcrossMemoryTyped(src, dst, lifted_k, mt.key, reg, arena);
@@ -1117,16 +1115,18 @@ fn rewriteValueBackToCallerOwnedTyped(
             const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
                 return error.MemoryNotAvailable;
             if (!valTypeHasPtrLen(reg, mt.key) and !valTypeHasPtrLen(reg, mt.value)) {
-                const bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
+                if (callee.readGuestBytes(pl.ptr, total_bytes) == null)
                     return error.MemoryNotAvailable;
                 const new_ptr = caller.hostAllocGuest(total_bytes, layout.alignment) orelse
                     return error.ReallocFailed;
+                const bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
                 const dest = caller.writableGuestBytes(new_ptr, total_bytes) orelse
                     return error.MemoryNotAvailable;
                 @memcpy(dest, bytes);
                 return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
             }
-            const src_bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
+            if (callee.readGuestBytes(pl.ptr, total_bytes) == null)
                 return error.MemoryNotAvailable;
             const new_ptr = caller.hostAllocGuest(total_bytes, layout.alignment) orelse
                 return error.ReallocFailed;
@@ -1136,6 +1136,9 @@ fn rewriteValueBackToCallerOwnedTyped(
                 var arena = std.heap.ArenaAllocator.init(allocator);
                 defer arena.deinit();
                 const arena_alloc = arena.allocator();
+                // Re-fetch callee slice after any hostAllocGuest / memory.grow.
+                const src_bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
+                    return error.MemoryNotAvailable;
                 const lifted_k = try abi.loadValReg(src_bytes, off, mt.key, reg, arena_alloc);
                 const lifted_v = try abi.loadValReg(src_bytes, off + layout.val_offset, mt.value, reg, arena_alloc);
                 const trans_k = try marshalValueAcrossMemoryTyped(callee, caller, lifted_k, mt.key, reg, arena_alloc);
@@ -1391,6 +1394,25 @@ fn callComponentFuncByLocalWithHostTaskContext(
     if (exported.core_instance_idx >= owner_inst.core_instances.len)
         return error.CoreInstanceNotAvailable;
     const core_entry = owner_inst.core_instances[exported.core_instance_idx];
+    const saved_active_core = blk_ac: {
+        const m_threads = &@constCast(owner_inst).threads;
+        const tid = m_threads.activeThreadIdx();
+        m_threads.mutex.lock();
+        defer m_threads.mutex.unlock();
+        if (m_threads.getLocked(tid)) |te| {
+            const prev = te.active_core_idx;
+            te.active_core_idx = exported.core_instance_idx;
+            break :blk_ac prev;
+        }
+        break :blk_ac @as(?u32, null);
+    };
+    defer {
+        const m_threads = &@constCast(owner_inst).threads;
+        const tid = m_threads.activeThreadIdx();
+        m_threads.mutex.lock();
+        if (m_threads.getLocked(tid)) |te| te.active_core_idx = saved_active_core;
+        m_threads.mutex.unlock();
+    }
     const inherited_task_manager = taskManagerFor(execution_context.current());
 
     // Build a backend-agnostic CallFrame: InterpFrame for the interp
@@ -1793,6 +1815,25 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
     if (exported.core_instance_idx >= owner_inst.core_instances.len)
         return error.CoreInstanceNotAvailable;
     const core_entry = owner_inst.core_instances[exported.core_instance_idx];
+    const saved_active_core = blk_ac: {
+        const m_threads = &@constCast(owner_inst).threads;
+        const tid = m_threads.activeThreadIdx();
+        m_threads.mutex.lock();
+        defer m_threads.mutex.unlock();
+        if (m_threads.getLocked(tid)) |te| {
+            const prev = te.active_core_idx;
+            te.active_core_idx = exported.core_instance_idx;
+            break :blk_ac prev;
+        }
+        break :blk_ac @as(?u32, null);
+    };
+    defer {
+        const m_threads = &@constCast(owner_inst).threads;
+        const tid = m_threads.activeThreadIdx();
+        m_threads.mutex.lock();
+        if (m_threads.getLocked(tid)) |te| te.active_core_idx = saved_active_core;
+        m_threads.mutex.unlock();
+    }
 
     const lift_opts = LiftOptions.fromOpts(exported.opts);
     if (!lift_opts.is_async) return error.InvalidFuncType;
@@ -4970,10 +5011,14 @@ fn validateAndBuildAotTableTarget(
         .nonfuncref => |opt| opt orelse return error.Trap,
         else => return error.Trap,
     };
-    if (!isAotFuncThreadStart(ai, target_func_idx)) return error.Trap;
+    const target_ai: *aot_runtime.AotInstance = if (elem.aot_inst) |ptr|
+        @ptrCast(@alignCast(ptr))
+    else
+        ai;
+    if (!isAotFuncThreadStart(target_ai, target_func_idx)) return error.Trap;
     return .{
         .aot = .{
-            .aot_inst_ptr = @ptrCast(ai),
+            .aot_inst_ptr = @ptrCast(target_ai),
             .func_idx = target_func_idx,
             .context_arg = context_arg,
         },
@@ -5341,6 +5386,20 @@ fn resolveComponentThreadSpBinding(
             break :blk if (b != .wasm_global) b else null;
         },
         .implicit_main => blk: {
+            // Prefer the active core instance currently executing on this thread
+            // (when set on the thread entry) before falling back to scanning.
+            if (entry.active_core_idx) |cidx| {
+                if (cidx < comp_inst.core_instances.len) {
+                    const ci_entry = comp_inst.core_instances[cidx];
+                    if (ci_entry.module_inst) |mi| {
+                        const b = async_mod.coro.StackPointerBinding.fromModuleInstance(mi);
+                        if (b != .wasm_global) break :blk b;
+                    }
+                    if (ci_entry.aot_inst) |ai| {
+                        if (resolveAotSpBinding(ai)) |b| break :blk b;
+                    }
+                }
+            }
             for (comp_inst.core_instances) |ci_entry| {
                 if (ci_entry.module_inst) |mi| {
                     const b = async_mod.coro.StackPointerBinding.fromModuleInstance(mi);
@@ -5378,11 +5437,7 @@ fn spawnCoopWorkerLocked(
     task_manager: ?*async_mod.TaskManager,
     allocator: Allocator,
 ) ExecutionError!*CoopWorkerStartCtx {
-    var live_workers: usize = 0;
-    for (comp_inst.threads.coop_workers.items) |w| {
-        if (!w.finished.load(.acquire)) live_workers += 1;
-    }
-    if (live_workers >= max_coop_workers) return error.Trap;
+    if (comp_inst.threads.coop_workers.items.len >= max_coop_workers) return error.Trap;
 
     const entry = comp_inst.threads.getLocked(target_idx) orelse return error.Trap;
     const handle = comp_inst.allocator.create(async_mod.CoopWorkerHandle) catch return error.OutOfMemory;
@@ -5530,27 +5585,51 @@ fn runCoopComponentWorker(ctx: *CoopWorkerStartCtx) void {
     }
 
     // Normal thread completion: remove self from threads table per spec and
-    // hand the turn token to the next ready thread (or back to implicit main).
+    // hand the turn token to the next `.ready` thread. If no thread is `.ready`
+    // and implicit main is still `.suspended`, all threads are deadlocked.
     if (comp_inst.threads.getLocked(thread_idx)) |e| {
         e.coro_completed = true;
     }
     comp_inst.threads.removeLocked(thread_idx);
-    const next_tid = comp_inst.threads.popReadyCoopLocked(thread_idx) orelse @as(u32, 1);
-    comp_inst.threads.current_thread_idx = next_tid;
-    if (comp_inst.threads.getLocked(next_tid)) |ne| {
-        ne.state = .running;
-        if (next_tid != 1 and !ne.coro_started) {
-            next_spawn = spawnCoopWorkerLocked(comp_inst, next_tid, task_manager, allocator) catch blk: {
-                if (comp_inst.threads.coop_trap_err == null) comp_inst.threads.coop_trap_err = error.Trap;
-                comp_inst.threads.coop_shutdown = true;
-                comp_inst.threads.current_thread_idx = 1;
-                comp_inst.threads.main_turn_event.set(io);
-                break :blk null;
-            };
-        } else if (comp_inst.threads.turnEventLocked(next_tid)) |ev| {
-            ev.set(io);
+    if (comp_inst.threads.popReadyCoopLocked(thread_idx)) |next_tid| {
+        comp_inst.threads.current_thread_idx = next_tid;
+        if (comp_inst.threads.getLocked(next_tid)) |ne| {
+            ne.state = .running;
+            if (next_tid != 1 and !ne.coro_started) {
+                next_spawn = spawnCoopWorkerLocked(comp_inst, next_tid, task_manager, allocator) catch blk: {
+                    if (comp_inst.threads.coop_trap_err == null) comp_inst.threads.coop_trap_err = error.Trap;
+                    comp_inst.threads.coop_shutdown = true;
+                    comp_inst.threads.current_thread_idx = 1;
+                    comp_inst.threads.main_turn_event.set(io);
+                    break :blk null;
+                };
+            } else if (comp_inst.threads.turnEventLocked(next_tid)) |ev| {
+                ev.set(io);
+            }
+        } else {
+            comp_inst.threads.current_thread_idx = 1;
+            comp_inst.threads.main_turn_event.set(io);
         }
     } else {
+        // Check if any other non-shared worker remains parked `.suspended` while
+        // main is also `.suspended` (unresumable multi-thread deadlock). When no
+        // worker threads remain, return control cleanly to implicit main.
+        var has_suspended_worker = false;
+        for (comp_inst.threads.entries.items) |slot| {
+            if (slot) |e| {
+                if (!e.is_shared and e.state == .suspended) {
+                    has_suspended_worker = true;
+                    break;
+                }
+            }
+        }
+        const main_suspended = if (comp_inst.threads.getLocked(1)) |me| me.state == .suspended else false;
+        if (main_suspended and has_suspended_worker) {
+            if (comp_inst.threads.coop_trap_err == null) {
+                comp_inst.threads.coop_trap_err = error.Trap;
+            }
+            comp_inst.threads.coop_shutdown = true;
+        }
         comp_inst.threads.current_thread_idx = 1;
         comp_inst.threads.main_turn_event.set(io);
     }
@@ -5603,6 +5682,9 @@ fn handoffCoopTurn(
 
     var sp_binding: ?async_mod.coro.StackPointerBinding = null;
     var self_event: *std.Io.Event = undefined;
+    // Reap completed cooperative workers before spawning any new worker so
+    // long sequential chains never accumulate unjoined OS-thread handles.
+    comp_inst.threads.reapFinishedCoopWorkers(comp_inst.allocator);
     var next_spawn: ?*CoopWorkerStartCtx = null;
 
     comp_inst.threads.mutex.lock();
@@ -5712,21 +5794,29 @@ fn handoffCoopTurn(
     comp_inst.threads.mutex.unlock();
 
     if (next_spawn) |sctx| {
-        try launchCoopWorkerThread(sctx);
+        launchCoopWorkerThread(sctx) catch |err| {
+            comp_inst.threads.mutex.lock();
+            comp_inst.threads.current_thread_idx = from_tid;
+            if (comp_inst.threads.getLocked(from_tid)) |ce| ce.state = .running;
+            comp_inst.threads.mutex.unlock();
+            return err;
+        };
     }
 
     // Park until another cooperative thread hands the execution token back.
     self_event.waitUncancelable(io);
 
-    // Always restore our saved `__stack_pointer` and AOT `vmctx.thread_context`
-    // on every wake/exit path (including worker trap or shutdown) so a trapped
-    // worker never poisons subsequent calls on the instance.
-    defer {
+    // Restore our saved `__stack_pointer` and AOT `vmctx.thread_context` for
+    // live resumes and main-thread post-join cleanup, but NEVER let a dying
+    // worker exiting under `coop_shutdown` clobber SP or publish its soon-to-be-
+    // dead stack `worker_tctx` into `vmctx.thread_context`.
+    var restore_on_exit = true;
+    defer if (restore_on_exit) {
         if (sp_binding) |spb| {
             if (saved_from_sp != 0) spb.write(saved_from_sp);
         }
         republishAotThreadContexts(comp_inst, thread_context);
-    }
+    };
 
     comp_inst.threads.mutex.lock();
     const shutting_down = comp_inst.threads.coop_shutdown;
@@ -5738,6 +5828,7 @@ fn handoffCoopTurn(
             if (trap_err != null) return error.Trap;
             return;
         }
+        restore_on_exit = false;
         comp_inst.threads.mutex.unlock();
         return error.Trap;
     }
@@ -5815,18 +5906,17 @@ fn handoffCoopTurnSingleThreaded(
         try executeComponentThreadSync(comp_inst, st, thread_context, task_manager, allocator);
     }
 
-    var ran_other = switch_to != null;
     while (comp_inst.threads.popReady()) |ready_idx| {
         if (ready_idx == from_tid) continue;
         const target = comp_inst.threads.get(ready_idx) orelse continue;
         if (target.in_flight or target.target == .implicit_main) continue;
-        ran_other = true;
         try executeComponentThreadSync(comp_inst, ready_idx, thread_context, task_manager, allocator);
     }
 
-    // Worker `thread.suspend` with zero runnable threads is a deadlock.
-    if (!leave_ready and !ran_other and from_tid != 1) {
-        return error.Trap;
+    // Worker `thread.suspend` that was never explicitly resumed is a deadlock.
+    if (!leave_ready and from_tid != 1) {
+        const still_suspended = if (comp_inst.threads.get(from_tid)) |ce| ce.state == .suspended else true;
+        if (still_suspended) return error.Trap;
     }
 }
 
@@ -5970,6 +6060,7 @@ fn switchComponentThread(
     if (current_idx == 0 or target_idx == current_idx) return error.Trap;
 
     const target_entry = comp_inst.threads.get(target_idx) orelse return error.Trap;
+    if (target_entry.is_shared) return error.Trap;
     if (!is_promote and target_entry.state != .suspended) {
         return error.Trap;
     }
@@ -6426,9 +6517,20 @@ pub fn callComponentFuncAsyncWithHostTaskContext(
     defer current_task_scope.deinit();
 
     if (lift_opts.is_async) {
-        // Cooperative threads belong to this async task and must not outlive
-        // `task_manager` or `allocator` after the root task completes.
-        defer _ = @constCast(owner_for_type).threads.joinCoopWorkers(owner_for_type.allocator);
+        // Only join cooperative workers at the outermost async task boundary on
+        // implicit main (thread 1) so nested/reentrant async calls never
+        // self-join a worker or terminate an enclosing task's workers.
+        const mut_threads = &@constCast(owner_for_type).threads;
+        mut_threads.mutex.lock();
+        const is_outermost_main = (mut_threads.active_async_depth == 0 and mut_threads.current_thread_idx == 1);
+        mut_threads.active_async_depth += 1;
+        mut_threads.mutex.unlock();
+        defer {
+            mut_threads.mutex.lock();
+            if (mut_threads.active_async_depth > 0) mut_threads.active_async_depth -= 1;
+            mut_threads.mutex.unlock();
+            if (is_outermost_main) _ = mut_threads.joinCoopWorkers(owner_for_type.allocator);
+        }
         // Async-lifted ABI: drive the core fn and let `task.return`
         // populate task.return_values on its own.
         var status: u32 = 0;

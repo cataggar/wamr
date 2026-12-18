@@ -1341,15 +1341,9 @@ pub const ComponentInstance = struct {
                 return .{ .mi = src_mi, .table = src_mi.tables[exp.index] };
             }
             if (src_entry.aot_inst) |ai| {
-                if (ai.module.findExport(ie.name, .table)) |exp| {
-                    if (exp.index < ai.tables.len) return .{ .ai = ai, .aot_table_idx = exp.index };
-                }
-                if (idx < ai.tables.len) {
-                    return .{ .ai = ai, .aot_table_idx = idx };
-                }
-                if (ai.tables.len > 0) {
-                    return .{ .ai = ai, .aot_table_idx = 0 };
-                }
+                const exp = ai.module.findExport(ie.name, .table) orelse return null;
+                if (exp.index >= ai.tables.len) return null;
+                return .{ .ai = ai, .aot_table_idx = exp.index };
             }
             return null;
         }

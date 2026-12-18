@@ -598,6 +598,7 @@ pub const ComponentThread = struct {
     coro_started: bool = false,
     coro_completed: bool = false,
     saved_sp_global: u64 = 0,
+    active_core_idx: ?u32 = null,
     aux_stack_top: ?u32 = null,
     aux_stack_bottom: ?u32 = null,
 };
@@ -638,6 +639,7 @@ pub const ComponentThreadTable = struct {
     main_turn_event: std.Io.Event = .unset,
     coop_shutdown: bool = false,
     coop_trap_err: ?anyerror = null,
+    active_async_depth: u32 = 0,
     active_shared_workers: usize = 0,
     shared_trap_err: ?anyerror = null,
     implicit_main_entry: ?ComponentThread = .{

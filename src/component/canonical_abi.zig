@@ -299,8 +299,10 @@ pub fn elemSize(t: ctypes.ValType) u32 {
 // ── Compound layout (registry-aware) ────────────────────────────────────────
 
 pub fn alignUp(offset: u32, al: u32) u32 {
-    if (al == 0) return offset;
-    return (offset + al - 1) & ~(al - 1);
+    if (al <= 1) return offset;
+    const mask: u64 = @as(u64, al) - 1;
+    const aligned: u64 = (@as(u64, offset) + mask) & ~mask;
+    return if (aligned > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(aligned);
 }
 
 /// Byte size of a discriminant for n cases.
@@ -1576,7 +1578,9 @@ pub fn mapEntryLayout(reg: TypeRegistry, m: ctypes.MapType) MapEntryLayout {
     const vs = sizeOfType(reg, m.value);
     const entry_align = @max(ka, va);
     const val_offset = alignUp(ks, va);
-    const entry_size = alignUp(val_offset + vs, entry_align);
+    const sum: u64 = @as(u64, val_offset) + @as(u64, vs);
+    const clamped: u32 = if (sum > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(sum);
+    const entry_size = alignUp(clamped, entry_align);
     return .{
         .alignment = entry_align,
         .val_offset = val_offset,
@@ -1602,16 +1606,13 @@ pub fn validatePtrLenValue(memory_len: usize, val: InterfaceValue, t: ctypes.Val
         },
         .map => |idx| {
             const pl = if (val == .map) val.map else val.list;
-            if (reg.get(idx)) |td| {
-                const m = switch (td) {
-                    .map => |mp| mp,
-                    else => return error.InvalidTypeIndex,
-                };
-                const layout = mapEntryLayout(reg, m);
-                try validatePtrLen(memory_len, pl, .list, layout.alignment, layout.size, context);
-            } else {
-                try validatePtrLen(memory_len, pl, .list, 1, 1, context);
-            }
+            const td = reg.get(idx) orelse return error.InvalidTypeIndex;
+            const m = switch (td) {
+                .map => |mp| mp,
+                else => return error.InvalidTypeIndex,
+            };
+            const layout = mapEntryLayout(reg, m);
+            try validatePtrLen(memory_len, pl, .list, layout.alignment, layout.size, context);
         },
         .record => |idx| {
             const td = reg.get(idx) orelse return error.InvalidTypeIndex;
