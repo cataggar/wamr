@@ -2375,6 +2375,26 @@ pub fn build(b: *std.Build) void {
     const run_component_aot_canonlift_tests = b.addRunArtifact(component_aot_canonlift_tests);
     test_step.dependOn(&run_component_aot_canonlift_tests.step);
 
+    // WASI v0.3.3 cumulative component conformance suite (map<K, V>,
+    // implements/@external-id, wasi:http/filter@0.3.3, wasi:clocks/timezone@0.3.3,
+    // and cooperative threading 0x26..0x2d across interpreter and AOT).
+    const wasi_0_3_3_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/wasi_0_3_3_conformance_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    wasi_0_3_3_module.addImport("wamr", lib_module);
+    const wasi_0_3_3_tests = b.addTest(.{
+        .root_module = wasi_0_3_3_module,
+    });
+    const run_wasi_0_3_3_tests = b.addRunArtifact(wasi_0_3_3_tests);
+    test_step.dependOn(&run_wasi_0_3_3_tests.step);
+    const test_wasi_0_3_3_step = b.step(
+        "test-wasi-0-3-3",
+        "Run WASI 0.3.3 component conformance tests (map, implements, http/filter, cooperative threading)",
+    );
+    test_wasi_0_3_3_step.dependOn(&run_wasi_0_3_3_tests.step);
+
     // #1134: wit-zigar comptime host bindings, embedded AOT cores, std.Io
     // zero-copy WASI 0.3 streams, and stackful async coroutines.
     const component_wit_zigar_module = b.createModule(.{
