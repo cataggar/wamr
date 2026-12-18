@@ -1,6 +1,7 @@
 //! Native Zig HTTP/1.1 mock endpoint servers for upstream wasi-testsuite
 //! `servers` sidecar configurations (outbound `wasi:http/client` fixtures).
 const std = @import("std");
+const builtin = @import("builtin");
 const fixture = @import("wasi_fixture_config.zig");
 const Allocator = std.mem.Allocator;
 
@@ -39,6 +40,7 @@ const ListeningServer = struct {
                 stream.close(self.io);
                 break;
             }
+            setConnectionReadTimeout(stream);
             handleConnection(self.allocator, self.io, stream, self.spec.endpoints);
         }
     }
@@ -339,4 +341,15 @@ fn handleConnection(
     }
 
     writeAll(io, stream, out.items) catch {};
+}
+
+fn setConnectionReadTimeout(stream: std.Io.net.Stream) void {
+    if (comptime builtin.os.tag == .windows) return;
+    const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+    std.posix.setsockopt(
+        stream.socket.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&tv),
+    ) catch {};
 }

@@ -21,3 +21,7 @@ and exercised in both interpreter and AOT modes by
   against Wasmtime 51.0.2 (`ok`).
 - `thread-root.wasm` — WASI 0.3.3 root-thread `thread.suspend` / `thread.yield`
   with `thread.resume-later`, cross-validated against Wasmtime 51.0.2 (`ok`).
+- `thread-globals.wasm` — WASI 0.3.3 AOT/interpreter regression fixture
+  verifying mutable core globals and `__stack_pointer` remain valid on a
+  cooperative worker resumed after `thread.yield-then-resume` and parent
+  return, cross-validated against Wasmtime 51.0.2 (`ok`).
