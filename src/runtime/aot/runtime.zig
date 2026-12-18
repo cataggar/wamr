@@ -4052,11 +4052,13 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                     if (func_idx == std.math.maxInt(u32)) {
                         native_table[dst] = 0;
                         if (dst < tbl.type_backing.len) tbl.type_backing[dst] = 0;
+                        tbl.elements[dst] = types.TableElement.nullForType(tbl.table_type.elem_type);
                     } else if (func_idx < n_addrs) {
                         native_table[dst] = func_addrs[func_idx];
                         if (dst < tbl.type_backing.len and func_idx < inst.func_sig_ids.len) {
                             tbl.type_backing[dst] = inst.func_sig_ids[func_idx];
                         }
+                        tbl.elements[dst] = .{ .value = .{ .funcref = func_idx } };
                     }
                 }
             }
@@ -4110,11 +4112,13 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                             if (func_idx == std.math.maxInt(u32)) {
                                 backing[dst] = 0;
                                 if (dst < tbl_i.type_backing.len) tbl_i.type_backing[dst] = 0;
+                                tbl_i.elements[dst] = types.TableElement.nullForType(tbl_i.table_type.elem_type);
                             } else if (func_idx < n_addrs) {
                                 backing[dst] = func_addrs[func_idx];
                                 if (dst < tbl_i.type_backing.len and func_idx < inst.func_sig_ids.len) {
                                     tbl_i.type_backing[dst] = inst.func_sig_ids[func_idx];
                                 }
+                                tbl_i.elements[dst] = .{ .value = .{ .funcref = func_idx } };
                             }
                         }
                     }

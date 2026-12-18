@@ -853,12 +853,21 @@ const http_p3_local_types = [_]ctypes.TypeDef{
     .{ .result = .{ .ok = null, .err = .{ .variant = 9 } } }, // 11: result<_, error-code>
     .{ .option = .{ .inner = .{ .own = 0 } } }, // 12: option<own<trailers>>
     .{ .result = .{ .ok = .{ .type_idx = 12 }, .err = .{ .variant = 9 } } }, // 13: result<option<own<trailers>>, error-code>
+    .{ .variant = .{ .cases = &http_p3_filter_action_cases } }, // 14: variant filter-action (WASI 0.3.3)
+    .{ .result = .{ .ok = .{ .variant = 14 }, .err = .{ .variant = 9 } } }, // 15: result<filter-action, error-code>
+};
+
+const http_p3_filter_action_cases = [_]ctypes.Case{
+    .{ .name = "forward", .type = .{ .own = 0 } },
+    .{ .name = "respond", .type = .{ .own = 0 } },
 };
 
 const HTTP_P3_ERROR_CODE_VARIANT_IDX: u32 = 9;
 const HTTP_P3_RESULT_CLIENT_SEND_IDX: u32 = 10;
 const HTTP_P3_RESULT_UNIT_ERR_IDX: u32 = 11;
 const HTTP_P3_RESULT_OPTION_TRAILERS_IDX: u32 = 13;
+const HTTP_P3_FILTER_ACTION_VARIANT_IDX: u32 = 14;
+const HTTP_P3_RESULT_FILTER_ACTION_IDX: u32 = 15;
 
 fn httpP3TypeRegistry() abi.TypeRegistry {
     return abi.TypeRegistry.fromTypes(&http_p3_local_types);
@@ -8360,6 +8369,7 @@ pub const WasiCliAdapter = struct {
     // `multi-clock-wait` wasi-p3 fixtures) fail to link even when every
     // other 0.2 / 0.3 clock import has a provider.
     clocks_types_p3_iface: HostInstance = .{},
+    clocks_timezone_p3_iface: HostInstance = .{},
     fs_types_p3_iface: HostInstance = .{},
     fs_preopens_p3_iface: HostInstance = .{},
     http_types_p3_iface: HostInstance = .{},
@@ -8852,6 +8862,7 @@ pub const WasiCliAdapter = struct {
         self.clocks_wall_p3_iface.deinit(self.allocator);
         self.clocks_monotonic_p3_iface.deinit(self.allocator);
         self.clocks_types_p3_iface.deinit(self.allocator);
+        self.clocks_timezone_p3_iface.deinit(self.allocator);
         self.fs_types_p3_iface.deinit(self.allocator);
         self.fs_preopens_p3_iface.deinit(self.allocator);
         self.http_types_p3_iface.deinit(self.allocator);
@@ -10776,6 +10787,66 @@ pub const WasiCliAdapter = struct {
         try providers.put(self.allocator, iface_name, .{
             .host_instance = &self.clocks_types_p3_iface,
         });
+    }
+
+    /// Populate `wasi:clocks/timezone@0.3.x` (`@unstable(feature = clocks-timezone)`).
+    /// Returns `none` for `iana-id` and `utc-offset` (permitted by WIT when no host
+    /// timezone mapping is exposed) and `"UTC"` for `to-debug-string`.
+    pub fn populateWasiClocksTimezoneP3(
+        self: *WasiCliAdapter,
+        providers: *std.StringHashMapUnmanaged(ImportBinding),
+        iface_name: []const u8,
+    ) !void {
+        try self.clocks_timezone_p3_iface.members.put(self.allocator, "iana-id", .{ .func = .{
+            .call = &clocksTimezoneIanaIdP3,
+            .context = @ptrCast(self),
+        } });
+        try self.clocks_timezone_p3_iface.members.put(self.allocator, "utc-offset", .{ .func = .{
+            .call = &clocksTimezoneUtcOffsetP3,
+            .context = @ptrCast(self),
+        } });
+        try self.clocks_timezone_p3_iface.members.put(self.allocator, "to-debug-string", .{ .func = .{
+            .call = &clocksTimezoneDebugStringP3,
+            .context = @ptrCast(self),
+        } });
+        try providers.put(self.allocator, iface_name, .{
+            .host_instance = &self.clocks_timezone_p3_iface,
+        });
+    }
+
+    fn clocksTimezoneIanaIdP3(
+        _: ?*anyopaque,
+        _: *ComponentInstance,
+        _: []const InterfaceValue,
+        results: []InterfaceValue,
+        _: Allocator,
+    ) anyerror!void {
+        if (results.len > 0) results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+    }
+
+    fn clocksTimezoneUtcOffsetP3(
+        _: ?*anyopaque,
+        _: *ComponentInstance,
+        _: []const InterfaceValue,
+        results: []InterfaceValue,
+        _: Allocator,
+    ) anyerror!void {
+        if (results.len > 0) results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+    }
+
+    fn clocksTimezoneDebugStringP3(
+        _: ?*anyopaque,
+        ci: *ComponentInstance,
+        _: []const InterfaceValue,
+        results: []InterfaceValue,
+        _: Allocator,
+    ) anyerror!void {
+        if (results.len == 0) return;
+        const label = "UTC";
+        const ptr = ci.hostAllocGuest(@intCast(label.len), 1) orelse return error.OutOfMemory;
+        const dst = ci.writableGuestBytes(ptr, @intCast(label.len)) orelse return error.MemoryNotAvailable;
+        @memcpy(dst, label);
+        results[0] = .{ .string = .{ .ptr = ptr, .len = @intCast(label.len) } };
     }
 
     /// Register `wasi:random/random` (#147).
@@ -27903,6 +27974,86 @@ pub const WasiCliAdapter = struct {
     /// The guest delivers its result via `canon task.return` which
     /// deposits the lowered flat values on the owning task; this
     /// function reads them back out of `task.return_values`.
+    /// Outcome of `wasi:http/filter-handler@0.3.3.handle-request`
+    /// (`async func(req: request) -> result<filter-action, error-code>`).
+    pub const FilterRequestP3Outcome = union(enum) {
+        /// `ok(filter-action::forward(request))` — decoded request handle.
+        forward: u32,
+        /// `ok(filter-action::respond(response))` — decoded response handle.
+        respond: u32,
+        /// `err(error-code)` — `error-code` discriminant.
+        err: u32,
+
+        /// Decode canonical-ABI flat `result<filter-action, error-code>` slots
+        /// deposited by `canon task.return`:
+        ///   - `flat[0]`: 0 = ok, 1 = err
+        ///   - ok: `flat[1]` = 0 (forward) | 1 (respond), `flat[2]` = wire handle
+        ///   - err: `flat[1]` = `error-code` discriminant
+        pub fn fromTaskReturnValues(flat: []const u32) FilterRequestP3Outcome {
+            const disc: u32 = if (flat.len > 0) flat[0] else 1;
+            if (disc != 0) {
+                const err_disc: u32 = if (flat.len > 1)
+                    flat[1]
+                else
+                    @backingInt(HttpErrorCode.internal_error);
+                return .{ .err = err_disc };
+            }
+            if (flat.len < 3) return .{ .err = @backingInt(HttpErrorCode.internal_error) };
+            const action_disc = flat[1];
+            const decoded_handle = executor_root.decodeResourceWire(flat[2]);
+            return switch (action_disc) {
+                0 => .{ .forward = decoded_handle },
+                1 => .{ .respond = decoded_handle },
+                else => .{ .err = @backingInt(HttpErrorCode.internal_error) },
+            };
+        }
+    };
+
+    /// Invoke a guest-exported `wasi:http/filter-handler@0.3.3.handle-request`
+    /// (`async func(req: request) -> result<filter-action, error-code>`).
+    pub fn dispatchHttpFilterRequestP3(
+        _: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        export_dotted_name: []const u8,
+        request_handle: u32,
+        allocator: Allocator,
+    ) !FilterRequestP3Outcome {
+        const exported = ci.getExport(export_dotted_name) orelse return error.NoHandleExport;
+        switch (exported) {
+            .local => {},
+            else => return error.ForwardedExportUnsupported,
+        }
+
+        var task_mgr = async_mod.TaskManager{};
+        defer task_mgr.deinit(allocator);
+
+        const args: [1]InterfaceValue = .{.{ .handle = request_handle }};
+        const task_handle = try executor_root.callComponentFuncAsync(
+            ci,
+            export_dotted_name,
+            &args,
+            &task_mgr,
+            null,
+            allocator,
+        );
+        const return_values = try task_mgr.copyReturnValues(task_handle, allocator) orelse
+            return error.NoHandleExport;
+        defer allocator.free(return_values);
+        return FilterRequestP3Outcome.fromTaskReturnValues(return_values);
+    }
+
+    /// Invoke a guest-exported `wasi:http/filter-handler@0.3.3.handle-response`
+    /// (`async func(resp: response) -> result<response, error-code>`).
+    pub fn dispatchHttpFilterResponseP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        export_dotted_name: []const u8,
+        response_handle: u32,
+        allocator: Allocator,
+    ) !HandleP3Outcome {
+        return self.dispatchHttpHandlerP3(ci, export_dotted_name, response_handle, allocator);
+    }
+
     pub fn dispatchHttpHandlerP3(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
@@ -34243,6 +34394,44 @@ pub fn findHttpIncomingHandlerExportNameP3(
     return null;
 }
 
+pub const HttpFilterExportNames = struct {
+    handle_request: []const u8,
+    handle_response: []const u8,
+
+    pub fn deinit(self: HttpFilterExportNames, allocator: Allocator) void {
+        allocator.free(self.handle_request);
+        allocator.free(self.handle_response);
+    }
+};
+
+/// Locate the callable `handle-request` and `handle-response` exports of a
+/// `wasi:http/filter-handler@0.3.3` component (experimental `wasi:http/filter`
+/// world, WASI 0.3.3). Matches either the export name directly or its
+/// `(implements ...)` attribute.
+pub fn findHttpFilterHandlerExportNamesP3(
+    component: *const ctypes_root.Component,
+    inst: *const ComponentInstance,
+    allocator: Allocator,
+) !?HttpFilterExportNames {
+    for (component.exports) |exp| {
+        if (exp.desc != .instance) continue;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:http/filter-handler")) continue;
+        const v = wasiVersion(iface);
+        if (v != .p3 and v != .unspecified) continue;
+        const req_name = try std.fmt.allocPrint(allocator, "{s}/handle-request", .{exp.name});
+        errdefer allocator.free(req_name);
+        const resp_name = try std.fmt.allocPrint(allocator, "{s}/handle-response", .{exp.name});
+        errdefer allocator.free(resp_name);
+        if (inst.getExport(req_name) != null and inst.getExport(resp_name) != null) {
+            return .{ .handle_request = req_name, .handle_response = resp_name };
+        }
+        allocator.free(resp_name);
+        allocator.free(req_name);
+    }
+    return null;
+}
+
 /// Bind WASI cli/run-style imports for `component` against `adapter`.
 ///
 /// Walks every top-level instance import and, for each name that
@@ -34288,6 +34477,7 @@ pub fn populateWasiProviders(
     var matched_monotonic_clock_p3: ?[]const u8 = null;
     var matched_system_clock_p3: ?[]const u8 = null;
     var matched_clocks_types_p3: ?[]const u8 = null;
+    var matched_clocks_timezone_p3: ?[]const u8 = null;
     var matched_random: ?[]const u8 = null;
     var matched_random_insecure: ?[]const u8 = null;
     var matched_random_insecure_seed: ?[]const u8 = null;
@@ -34448,6 +34638,10 @@ pub fn populateWasiProviders(
             matchesWasiPrefix(iface, "wasi:clocks/types") and
             wasiVersion(iface) == .p3)
             matched_clocks_types_p3 = imp.name;
+        if (matched_clocks_timezone_p3 == null and
+            matchesWasiPrefix(iface, "wasi:clocks/timezone") and
+            wasiVersion(iface) == .p3)
+            matched_clocks_timezone_p3 = imp.name;
         // `wasi:random/insecure-seed` shares the `wasi:random/insecure`
         // prefix, so test the more-specific name first. #485 splits each
         // interface by version so 0.2 and 0.3 imports route to different
@@ -34712,6 +34906,9 @@ pub fn populateWasiProviders(
     if (matched_clocks_types_p3) |name| {
         try adapter.populateWasiClocksTypesP3(providers, name);
     }
+    if (matched_clocks_timezone_p3) |name| {
+        try adapter.populateWasiClocksTimezoneP3(providers, name);
+    }
 
     try adapter.populateWasiRandomRandom(
         providers,
@@ -34918,6 +35115,7 @@ pub fn populateWasiProviders(
             if (matchesWasiPrefix(iface, "wasi:clocks/monotonic-clock")) (if (v == .p3) matched_monotonic_clock_p3 else matched_monotonic_clock) else
             if (matchesWasiPrefix(iface, "wasi:clocks/system-clock")) matched_system_clock_p3 else
             if (matchesWasiPrefix(iface, "wasi:clocks/types")) matched_clocks_types_p3 else
+            if (matchesWasiPrefix(iface, "wasi:clocks/timezone")) matched_clocks_timezone_p3 else
             if (matchesWasiPrefix(iface, "wasi:random/insecure-seed")) (if (v == .p3) matched_random_insecure_seed_p3 else matched_random_insecure_seed) else
             if (matchesWasiPrefix(iface, "wasi:random/insecure")) (if (v == .p3) matched_random_insecure_p3 else matched_random_insecure) else
             if (matchesWasiPrefix(iface, "wasi:random/random")) (if (v == .p3) matched_random_p3 else matched_random) else
@@ -64054,4 +64252,28 @@ test "implements: populateWasiProviders auto-binds plain-named and duplicated WA
     try testing.expect(providers.get("users") != null);
     try testing.expect(providers.get("catalog") != null);
     try testing.expect(providers.get("out") != null);
+}
+
+test "wasi:http/filter@0.3.3: FilterRequestP3Outcome decoding and filter-action ABI layout" {
+    const testing = std.testing;
+    const reg = httpP3TypeRegistry();
+
+    // `variant filter-action { forward(request), respond(response) }` has align 4, size 8.
+    try testing.expectEqual(@as(u32, 4), abi.alignOfType(reg, .{ .variant = HTTP_P3_FILTER_ACTION_VARIANT_IDX }));
+    try testing.expectEqual(@as(u32, 8), abi.sizeOfType(reg, .{ .variant = HTTP_P3_FILTER_ACTION_VARIANT_IDX }));
+    // `result<filter-action, error-code>` matches the 40-byte error-code result envelope.
+    try testing.expectEqual(@as(u32, 8), abi.alignOfType(reg, .{ .result = HTTP_P3_RESULT_FILTER_ACTION_IDX }));
+    try testing.expectEqual(@as(u32, 40), abi.sizeOfType(reg, .{ .result = HTTP_P3_RESULT_FILTER_ACTION_IDX }));
+
+    // ok(forward(req_handle = 4 -> wire 5))
+    const fwd = WasiCliAdapter.FilterRequestP3Outcome.fromTaskReturnValues(&.{ 0, 0, 5, 0, 0, 0, 0, 0 });
+    try testing.expectEqual(WasiCliAdapter.FilterRequestP3Outcome{ .forward = 4 }, fwd);
+
+    // ok(respond(resp_handle = 7 -> wire 8))
+    const resp = WasiCliAdapter.FilterRequestP3Outcome.fromTaskReturnValues(&.{ 0, 1, 8, 0, 0, 0, 0, 0 });
+    try testing.expectEqual(WasiCliAdapter.FilterRequestP3Outcome{ .respond = 7 }, resp);
+
+    // err(HTTP-request-denied = 15)
+    const err_out = WasiCliAdapter.FilterRequestP3Outcome.fromTaskReturnValues(&.{ 1, 15, 0 });
+    try testing.expectEqual(WasiCliAdapter.FilterRequestP3Outcome{ .err = 15 }, err_out);
 }
