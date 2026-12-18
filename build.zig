@@ -1232,7 +1232,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Wasmtime parity gate (#583 C1, original #489 proposal) ────────
     // Runs the *same* `wasm32-wasip3` fixtures through upstream Wasmtime
-    // (CI pin: v46.0.1, matching the updated upstream suite — see the
+    // (CI pin: v51.0.2, matching the updated upstream suite — see the
     // `examples-wasmtime` job in `.github/workflows/ci.yml`).
     // The wasm test corpus is identical, so a wamr regression that
     // Wasmtime *also* exhibits flags as a fixture bug rather than a

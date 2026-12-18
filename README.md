@@ -1,7 +1,7 @@
 # WAMR: WebAssembly Micro Runtime
 
 This compatibility branch preserves Unikraft's `a53205d` native AOT APIs and
-profile while requiring the signed `cataggar/zig` 0.17.0 compiler. Package
+profile while requiring the signed `cataggar/zig` 0.17.1 compiler. Package
 versions are unchanged; WABT and TLS are pinned to immutable compatible sources.
 
 A fork of [bytecodealliance/wasm-micro-runtime](https://github.com/bytecodealliance/wasm-micro-runtime) ported from C to Zig and maintained with AI assistance. It passes the [WebAssembly/spec](https://github.com/WebAssembly/spec) test suite: 257 `.wast` files and 65,135 assertions, gated against `tests/spec-baseline.tsv` on every PR (`zig build spec-testsuite`). It supports the [Component Model](https://github.com/webassembly/component-model). It has a very fast cold start, small engine binary size with no dependencies, and is easy to build & fork.
@@ -143,7 +143,7 @@ the gate against regressions in already-shipped WASI host functions.
 `zig build wasi-p3-parity` is the cross-runtime gate ([#583
 C1](https://github.com/cataggar/wamr/issues/583)): it runs the same
 `wasm32-wasip3` corpus through wamr **and** upstream
-[Wasmtime](https://wasmtime.dev/) (CI pin `v46.0.1`, matching the
+[Wasmtime](https://wasmtime.dev/) (CI pin `v51.0.2`, matching the
 updated upstream suite) and diffs the JSON reports via
 [`scripts/diff_testsuite_reports.zig`](scripts/diff_testsuite_reports.zig).
 The classifier exits non-zero on:
@@ -164,7 +164,7 @@ The currently empty skip-list at
 maps each known Wasmtime-side or fixture-side bug to an upstream
 tracking issue. Entries listed there are *documented* deltas — they
 are reported on stderr but never fail the parity gate. Wasmtime
-v46.0.1 passes all 41 fixtures in the updated corpus. To document a new Wasmtime delta,
+v51.0.2 passes all 41 fixtures in the updated corpus. To document a new Wasmtime delta,
 file an upstream issue at `bytecodealliance/wasmtime` (or
 `WebAssembly/wasi-testsuite` for fixture bugs) and add an entry
 keyed by fixture name with the tracking URL as the value. The CI

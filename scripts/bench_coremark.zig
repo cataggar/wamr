@@ -3658,7 +3658,7 @@ test "wasmtime version host validation and workflow contract" {
     );
 
     const workflow = try std.Io.Dir.cwd().readFileAlloc(io, ".github/workflows/coremark-aarch64.yml", allocator, .limited(4 * 1024 * 1024));
-    try std.testing.expect(std.mem.indexOf(u8, workflow, "runs-on: ubuntu-24.04-arm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, workflow, "runs-on: ubuntu-26.04-arm") != null);
     try std.testing.expect(std.mem.indexOf(u8, workflow, "group: coremark-aarch64-${{ github.event_name }}-${{ github.ref }}") != null);
     try std.testing.expect(std.mem.indexOf(u8, workflow, "- profile") != null);
     try std.testing.expect(std.mem.indexOf(u8, workflow, "- paired-profile") != null);
