@@ -1442,16 +1442,24 @@ pub const IpCidr = union(enum) {
         return error.InvalidAddress;
     }
 
-    /// Same-family bit-prefix match. Mixed families never match — IPv4-
-    /// mapped IPv6 addresses are matched as IPv6 only (callers receive an
-    /// `IpAddress` already discriminated by the wasi:sockets layer).
+    /// Same-family bit-prefix match. IPv4-mapped IPv6 addresses
+    /// (`::ffff:0:0/96`) are unwrapped to their embedded IPv4 address so a
+    /// broad IPv6 CIDR like `::/0` cannot bypass IPv4 restrictions.
     pub fn containsAddr(self: IpCidr, addr: std.Io.net.IpAddress) bool {
+        const normalized: std.Io.net.IpAddress = switch (addr) {
+            .ip4 => addr,
+            .ip6 => |a| if (std.mem.allEqual(u8, a.bytes[0..10], 0) and
+                a.bytes[10] == 0xff and a.bytes[11] == 0xff)
+                .{ .ip4 = .{ .bytes = a.bytes[12..16].*, .port = a.port } }
+            else
+                addr,
+        };
         return switch (self) {
-            .ip4 => |c| switch (addr) {
+            .ip4 => |c| switch (normalized) {
                 .ip4 => |a| matchPrefix(&c.bytes, &a.bytes, c.prefix),
                 .ip6 => false,
             },
-            .ip6 => |c| switch (addr) {
+            .ip6 => |c| switch (normalized) {
                 .ip6 => |a| matchPrefix(&c.bytes, &a.bytes, c.prefix),
                 .ip4 => false,
             },
@@ -3312,7 +3320,7 @@ fn mapFsError(err: anyerror) FsErrorCode {
 /// returns. Several variants carry payloads in the WIT (option<u64>,
 /// option<string>, etc.); the adapter only ever returns no-payload
 /// codes from default-deny stubs, so payload handling is deferred.
-const HttpErrorCode = enum(u32) {
+pub const HttpErrorCode = enum(u32) {
     DNS_timeout = 0,
     DNS_error = 1,
     destination_not_found = 2,
@@ -3664,16 +3672,71 @@ fn httpClientConnectBeforeDeadline(
 /// drives redirects itself and routes every hop back through this
 /// function, instead of letting `Request.receiveHead` reconnect via
 /// the untimed `Client.connect`.
+fn httpResolveAndVetIp(
+    io: std.Io,
+    host_str: []const u8,
+    port: u16,
+    allow_list: []const IpCidr,
+) anyerror!std.Io.net.IpAddress {
+    if (std.Io.net.IpAddress.parse(host_str, port)) |ip_addr| {
+        if (!WasiCliAdapter.templateAllows(allow_list, ip_addr)) return error.AccessDenied;
+        return ip_addr;
+    } else |_| {}
+
+    const host = std.Io.net.HostName.init(host_str) catch return error.UnknownHostName;
+    var queue_buf: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&queue_buf);
+    try host.lookup(io, &queue, .{ .port = port });
+
+    var chosen: ?std.Io.net.IpAddress = null;
+    while (queue.getOneUncancelable(io)) |item| {
+        switch (item) {
+            .address => |addr| {
+                if (!WasiCliAdapter.templateAllows(allow_list, addr)) return error.AccessDenied;
+                if (chosen == null) chosen = addr;
+            },
+            .canonical_name => {},
+        }
+    } else |drain_err| switch (drain_err) {
+        error.Closed => {},
+    }
+    return chosen orelse error.UnknownHostName;
+}
+
+fn formatIpLiteralHost(addr: std.Io.net.IpAddress, buf: *[64]u8) ![]const u8 {
+    return switch (addr) {
+        .ip4 => |v4| std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+            v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3],
+        }),
+        .ip6 => |v6| blk: {
+            var groups: [8]u16 = undefined;
+            for (0..8) |i| {
+                groups[i] = std.mem.readInt(u16, v6.bytes[i * 2 ..][0..2], .big);
+            }
+            break :blk std.fmt.bufPrint(buf, "{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}", .{
+                groups[0], groups[1], groups[2], groups[3],
+                groups[4], groups[5], groups[6], groups[7],
+            });
+        },
+    };
+}
+
 fn httpClientConnectWithTimeout(
     client: *std.http.Client,
     uri: std.Uri,
+    allow_list: ?[]const IpCidr,
     timeout: std.Io.Timeout,
     cancelled: ?*std.atomic.Value(bool),
 ) anyerror!*std.http.Client.Connection {
-    // Convert once so name lookup, TCP connection, and synchronous
-    // setup consume one budget rather than resetting the duration.
+    // Convert once so name lookup, CIDR vetting, TCP connect, and TLS
+    // handshake consume one budget and perform at most one DNS resolution
+    // (eliminating DNS-rebinding TOCTOU).
     const deadline = timeout.toDeadline(client.io);
-    const protocol = std.http.Client.Protocol.fromUri(uri) orelse
+    const protocol: std.http.Client.Protocol = if (asciiEqualIgnoreCase(uri.scheme, "http"))
+        .plain
+    else if (asciiEqualIgnoreCase(uri.scheme, "https"))
+        .tls
+    else
         return error.UnsupportedUriScheme;
 
     if (protocol == .tls and client.now == null) {
@@ -3688,20 +3751,44 @@ fn httpClientConnectWithTimeout(
         std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
     }
 
-    var host_name_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try std.Io.net.HostName.fromUri(uri, &host_name_buffer);
+    const host_str = uriHostSlice(uri) orelse return error.UriMissingHost;
+    if (host_str.len == 0) return error.UriMissingHost;
     const port: u16 = uri.port orelse switch (protocol) {
         .plain => 80,
         .tls => 443,
     };
+
+    var host_name_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+    const original_host = std.Io.net.HostName.fromUri(uri, &host_name_buffer) catch |err| blk: {
+        // IPv6 bracketed literals fail RFC 1123 `HostName.validate` (due to ':')
+        // but are handled natively by `IpAddress.parse` / `HostName{ .bytes }`.
+        if (std.Io.net.IpAddress.parse(host_str, port)) |_| {
+            break :blk std.Io.net.HostName{ .bytes = host_str };
+        } else |_| return err;
+    };
+
+    var ip_buf: [64]u8 = undefined;
+    const dial_host: std.Io.net.HostName = if (allow_list) |cidrs| blk: {
+        if (cidrs.len == 0) break :blk original_host;
+        const vetted = try httpRunWithOptionalDeadline(
+            httpResolveAndVetIp,
+            client.io,
+            deadline,
+            cancelled,
+            .{ client.io, host_str, port, cidrs },
+        );
+        const ip_text = try formatIpLiteralHost(vetted, &ip_buf);
+        break :blk std.Io.net.HostName{ .bytes = ip_text };
+    } else original_host;
+
     return httpClientConnectBeforeDeadline(
         client,
         .{
-            .host = host,
+            .host = dial_host,
             .port = port,
             .protocol = protocol,
-            // Ignored by Zig 0.16, but retained for forward
-            // compatibility. The Select race enforces it today.
+            .proxied_host = original_host,
+            .proxied_port = port,
             .timeout = deadline,
         },
         deadline,
@@ -4073,7 +4160,13 @@ fn httpClientLowLevelFetchWithTrailers(
     // buffer of its own.
     const no_redirect_buffer: []u8 = &.{};
 
+    for (url) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return error.UnexpectedCharacter;
+    }
     var uri = try std.Uri.parse(url);
+    if (!asciiEqualIgnoreCase(uri.scheme, "http") and !asciiEqualIgnoreCase(uri.scheme, "https")) {
+        return error.UnsupportedUriScheme;
+    }
     var hop_method = method;
     // A request carrying a payload is not repeatable, so it is never
     // redirected and the 3xx reaches the guest verbatim — the same
@@ -4114,18 +4207,16 @@ fn httpClientLowLevelFetchWithTrailers(
         // happen inside `connectTcpOptions`, so a cancel that arrives
         // while the worker is parked there is only observable if this
         // hop went through the raced helper.
-        if (allow_list) |cidrs| {
-            try httpVerifyUriAllowedByCidrs(cidrs, io, uri);
-        }
         const hop_headers: []const std.http.Header = if (strip_sensitive_headers)
             cross_origin_hdrs.items
         else
             filtered_hdrs.items;
         const connect_timeout = options.connectTimeout();
-        const connection = if (connect_timeout == .none and cancelled == null)
+        const has_allow_list = if (allow_list) |c| c.len > 0 else false;
+        const connection = if (!has_allow_list and connect_timeout == .none and cancelled == null)
             null
         else
-            try httpClientConnectWithTimeout(&client, uri, connect_timeout, cancelled);
+            try httpClientConnectWithTimeout(&client, uri, allow_list, connect_timeout, cancelled);
         var req = client.request(hop_method, uri, .{
             .extra_headers = hop_headers,
             .keep_alive = false,
@@ -4233,6 +4324,11 @@ fn httpClientLowLevelFetchWithTrailers(
                 cancelled,
                 .{&req},
             );
+            if (tx_done) |td| {
+                if (!td.swap(true, .acq_rel)) {
+                    if (waker) |w| w.signal();
+                }
+            }
         }
 
         // Pre-receive-head sync point: request fully on the wire; bail
@@ -4262,8 +4358,11 @@ fn httpClientLowLevelFetchWithTrailers(
                 error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
                 else => return error.HttpRedirectLocationInvalid,
             };
-            // Reject HTTPS -> HTTP downgrade redirects.
-            if (asciiEqualIgnoreCase(uri.scheme, "https") and asciiEqualIgnoreCase(next_uri.scheme, "http")) {
+            if (!asciiEqualIgnoreCase(next_uri.scheme, "http") and !asciiEqualIgnoreCase(next_uri.scheme, "https")) {
+                return error.UnsupportedUriScheme;
+            }
+            // Reject any downgrade away from HTTPS (e.g. https -> http/ws).
+            if (asciiEqualIgnoreCase(uri.scheme, "https") and !asciiEqualIgnoreCase(next_uri.scheme, "https")) {
                 return error.HttpRequestDenied;
             }
             if (!urisSameOrigin(initial_uri, next_uri)) {
@@ -12927,6 +13026,24 @@ pub const WasiCliAdapter = struct {
         return false;
     }
 
+    fn closeGuestBodyStreamDropped(ci: *ComponentInstance, sh_opt: ?u32) void {
+        const sh = sh_opt orelse return;
+        if (ci.streams.acquire(sh)) |initial_sl| {
+            var sl = initial_sl;
+            const s = sl.value();
+            s.buffer.clearRetainingCapacity();
+            const had_pending = s.pending_write != null;
+            s.pending_write = null;
+            s.read_closed = true;
+            s.write_ready = true;
+            const ww = s.write_waitable;
+            sl.release();
+            if (had_pending or ww != null) {
+                _ = ci.notifyWaitable(ww, async_canon.packStatus(.dropped, 0));
+            }
+        }
+    }
+
     fn abortStagedHttpFetchP3(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
@@ -12935,9 +13052,15 @@ pub const WasiCliAdapter = struct {
         code: HttpErrorCode,
         allocator: Allocator,
     ) void {
+        if (entry.staging) |staged| {
+            closeGuestBodyStreamDropped(ci, staged.body_stream_handle);
+            staged.body_stream_handle = null;
+        }
         if (!self.pending_http_fetches_p3.remove(operation_handle)) return;
-        self.settleTxFutureP3(ci, entry.tx_future_handle, code, allocator);
-        const bytes = self.lowerHttpP3ClientSendErr(code) catch {
+        const tx_h = entry.tx_future_handle;
+        entry.tx_future_handle = null;
+        self.settleTxFutureP3(ci, tx_h, code, allocator);
+        const bytes = self.lowerHttpP3ClientSendErr(ci, code) catch {
             closeFutureAfterSettleFailure(ci, entry.future_handle);
             return;
         };
@@ -12980,16 +13103,22 @@ pub const WasiCliAdapter = struct {
                 }
                 if (drain_err == null) {
                     if (s.pending_write) |pw| {
-                        const byte_len = std.math.mul(u32, pw.count, pw.elem_size) catch 0;
-                        const pw_bytes = ci.readGuestBytes(pw.guest_ptr, byte_len) orelse &.{};
-                        const next_len = staged.staged_body.items.len +| pw_bytes.len;
-                        if (next_len > http_max_staged_body_bytes) {
-                            drain_err = .HTTP_request_body_size;
-                        } else if (staged.staged_body.appendSlice(self.allocator, pw_bytes)) |_| {
-                            s.pending_write = null;
-                            s.write_ready = true;
-                            notify_write_waitable = s.write_waitable;
-                            notify_write_count = pw.count;
+                        if (std.math.mul(u32, pw.count, pw.elem_size)) |byte_len| {
+                            if (ci.readGuestBytes(pw.guest_ptr, byte_len)) |pw_bytes| {
+                                const next_len = staged.staged_body.items.len +| pw_bytes.len;
+                                if (next_len > http_max_staged_body_bytes) {
+                                    drain_err = .HTTP_request_body_size;
+                                } else if (staged.staged_body.appendSlice(self.allocator, pw_bytes)) |_| {
+                                    s.pending_write = null;
+                                    s.write_ready = true;
+                                    notify_write_waitable = s.write_waitable;
+                                    notify_write_count = pw.count;
+                                } else |_| {
+                                    drain_err = .internal_error;
+                                }
+                            } else {
+                                drain_err = .internal_error;
+                            }
                         } else |_| {
                             drain_err = .internal_error;
                         }
@@ -13168,6 +13297,24 @@ pub const WasiCliAdapter = struct {
     /// transfer into the response resources on the happy path. On
     /// any failure path along the way both are freed here so the
     /// shared block can be torn down without leaks.
+    const BuiltHttpResponseP3 = struct {
+        resp_h: u32,
+        headers_h: u32,
+        body_stream_h: u32,
+        trailers_h: u32,
+        trailers_fields_h: ?u32,
+        tx_h: u32,
+
+        fn rollback(self_bundle: BuiltHttpResponseP3, adapter: *WasiCliAdapter, ci: *ComponentInstance) void {
+            _ = adapter.http_responses_p3.remove(self_bundle.resp_h);
+            _ = adapter.http_fields_table.remove(self_bundle.headers_h);
+            _ = ci.streams.remove(self_bundle.body_stream_h);
+            _ = ci.futures.remove(self_bundle.trailers_h);
+            if (self_bundle.trailers_fields_h) |tf_h| _ = adapter.http_fields_table.remove(tf_h);
+            _ = ci.futures.remove(self_bundle.tx_h);
+        }
+    };
+
     fn settlePendingHttpFetchP3(
         self: *WasiCliAdapter,
         entry: *PendingHttpFetchP3,
@@ -13175,35 +13322,35 @@ pub const WasiCliAdapter = struct {
     ) void {
         const ci = entry.ci;
         const shared = entry.shared orelse return;
+        const tx_h = entry.tx_future_handle;
+        entry.tx_future_handle = null;
+        const tx_flushed = shared.tx_done.load(.acquire);
+        const cancelled = shared.cancelled.load(.acquire) or entry.cancelled.load(.acquire);
+
+        // Settle the independent Request::new transmission future using its own
+        // completion state even if the response future was dropped or response
+        // download failed after the request had already flushed on the wire.
+        if (tx_h != null) {
+            const tx_err: ?HttpErrorCode = if (tx_flushed)
+                null
+            else if (cancelled)
+                .HTTP_request_denied
+            else switch (shared.outcome) {
+                .success => null,
+                .failure => |code| code,
+            };
+            self.settleTxFutureP3(ci, tx_h, tx_err, allocator);
+        }
+
         var existence_lease = ci.futures.acquire(entry.future_handle) orelse {
-            // Future slot already gone (guest dropped). Discard
-            // outcome resources and bail.
-            switch (shared.outcome) {
-                .success => |s| {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                    if (s.trailers.len > 0) freeOwnedHttpHeaders(self.allocator, s.trailers);
-                },
-                .failure => {},
-            }
+            freePendingHttpOutcome(self.allocator, shared.outcome);
             return;
         };
         existence_lease.release();
 
-        // task.cancel mid-fetch: settle as HTTP_request_denied, the
-        // closest WIT discriminant for "request was not delivered".
-        // Mirrors `settlePendingHttpFetch` for the P2 path.
-        if (shared.cancelled.load(.acquire)) {
-            switch (shared.outcome) {
-                .success => |s| {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                    if (s.trailers.len > 0) freeOwnedHttpHeaders(self.allocator, s.trailers);
-                },
-                .failure => {},
-            }
-            self.settleTxFutureP3(ci, entry.tx_future_handle, .HTTP_request_denied, allocator);
-            const bytes = self.lowerHttpP3ClientSendErr(.HTTP_request_denied) catch {
+        if (cancelled) {
+            freePendingHttpOutcome(self.allocator, shared.outcome);
+            const bytes = self.lowerHttpP3ClientSendErr(ci, .HTTP_request_denied) catch {
                 closeFutureAfterSettleFailure(ci, entry.future_handle);
                 return;
             };
@@ -13213,34 +13360,32 @@ pub const WasiCliAdapter = struct {
 
         switch (shared.outcome) {
             .success => |s| {
-                // `buildHttpResponseP3FromBody` unconditionally takes ownership
-                // of `s.body`, `s.headers`, and `s.trailers` and frees any
-                // un-transferred pieces on failure — never free them here.
-                const resp_h = self.buildHttpResponseP3FromBody(ci, s.status, s.body, s.headers, s.trailers) catch {
-                    self.settleTxFutureP3(ci, entry.tx_future_handle, .internal_error, allocator);
-                    const bytes = self.lowerHttpP3ClientSendErr(.internal_error) catch {
+                const built = self.buildHttpResponseP3FromBody(ci, s.status, s.body, s.headers, s.trailers) catch {
+                    const bytes = self.lowerHttpP3ClientSendErr(ci, .internal_error) catch {
                         closeFutureAfterSettleFailure(ci, entry.future_handle);
                         return;
                     };
                     settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
                     return;
                 };
-                const bytes = self.lowerHttpP3ClientSendOk(resp_h) catch {
-                    _ = self.http_responses_p3.remove(resp_h);
-                    self.settleTxFutureP3(ci, entry.tx_future_handle, .internal_error, allocator);
-                    const bytes_err = self.lowerHttpP3ClientSendErr(.internal_error) catch {
+                const bytes = self.lowerHttpP3ClientSendOk(ci, built.resp_h) catch {
+                    built.rollback(self, ci);
+                    const bytes_err = self.lowerHttpP3ClientSendErr(ci, .internal_error) catch {
                         closeFutureAfterSettleFailure(ci, entry.future_handle);
                         return;
                     };
                     settleFutureDeferred(ci, entry.future_handle, bytes_err, allocator);
                     return;
                 };
-                self.settleTxFutureP3(ci, entry.tx_future_handle, null, allocator);
+                if (!futureHandleLive(ci, entry.future_handle)) {
+                    ci.allocator.free(bytes);
+                    built.rollback(self, ci);
+                    return;
+                }
                 settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
             },
             .failure => |code| {
-                self.settleTxFutureP3(ci, entry.tx_future_handle, code, allocator);
-                const bytes = self.lowerHttpP3ClientSendErr(code) catch {
+                const bytes = self.lowerHttpP3ClientSendErr(ci, code) catch {
                     closeFutureAfterSettleFailure(ci, entry.future_handle);
                     return;
                 };
@@ -13253,7 +13398,8 @@ pub const WasiCliAdapter = struct {
     /// trailers/transmission futures from the worker's published outcome.
     /// Unconditionally takes ownership of `body`, `headers`, and `trailers`,
     /// freeing every un-published slice and rolling back published table slots
-    /// on any error so callers never double-free.
+    /// on any error so callers never double-free. Copies `body` into
+    /// `ci.allocator` so `ci.streams` frees with the matching allocator.
     fn buildHttpResponseP3FromBody(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
@@ -13261,25 +13407,29 @@ pub const WasiCliAdapter = struct {
         body: []u8,
         headers: []HttpFieldEntry,
         trailers: []HttpFieldEntry,
-    ) !u32 {
-        var body_owned = true;
-        defer if (body_owned) self.allocator.free(body);
+    ) !BuiltHttpResponseP3 {
+        defer self.allocator.free(body);
         var headers_owned = true;
         defer if (headers_owned) freeOwnedHttpHeaders(self.allocator, headers);
         var trailers_owned = trailers.len > 0;
         defer if (trailers_owned) freeOwnedHttpHeaders(self.allocator, trailers);
 
-        // Body stream — pre-filled + write-closed (guest reads to EOF).
+        // Body stream — allocated with `ci.allocator` so `AsyncStream.deinit`
+        // frees with the exact allocator that owns `ci.streams`.
+        const ci_body: []u8 = if (body.len > 0) try ci.allocator.dupe(u8, body) else &.{};
+        var ci_body_owned = ci_body.len > 0;
+        errdefer if (ci_body_owned) ci.allocator.free(ci_body);
+
         const body_stream_h = ci.allocAsyncHandle();
         var body_stream: async_mod.AsyncStream = .{ .elem_type_idx = 0 };
-        body_stream.buffer = std.ArrayListUnmanaged(u8).fromOwnedSlice(body);
+        if (ci_body.len > 0) {
+            body_stream.buffer = std.ArrayListUnmanaged(u8).fromOwnedSlice(ci_body);
+        }
         body_stream.write_closed = true;
         try ci.streams.put(ci.allocator, body_stream_h, body_stream);
-        body_owned = false;
+        ci_body_owned = false;
         errdefer _ = ci.streams.remove(body_stream_h);
 
-        // Trailers future — settled to canonical `ok(some(fields))` when the
-        // server emitted chunked response trailers, or `ok(none)` otherwise.
         var trailers_fields_h: ?u32 = null;
         errdefer if (trailers_fields_h) |h| {
             _ = self.http_fields_table.remove(h);
@@ -13320,7 +13470,6 @@ pub const WasiCliAdapter = struct {
         } else try allocReadyHttpP3OkNoneTrailersFuture(ci);
         errdefer _ = ci.futures.remove(trailers_h);
 
-        // Lift response headers into an `HttpFields` resource.
         const resp_fields = try self.allocator.create(HttpFields);
         resp_fields.* = .{
             .entries = std.ArrayListUnmanaged(HttpFieldEntry).fromOwnedSlice(headers),
@@ -13346,61 +13495,59 @@ pub const WasiCliAdapter = struct {
             .transmission_future_handle = tx_h,
         };
         const resp_h = try self.pushHttpResponseP3(resp);
-        return resp_h;
+        return .{
+            .resp_h = resp_h,
+            .headers_h = resp_fields_h,
+            .body_stream_h = body_stream_h,
+            .trailers_h = trailers_h,
+            .trailers_fields_h = trailers_fields_h,
+            .tx_h = tx_h,
+        };
     }
 
     /// Lower a `result<own<response>, error-code>` ok-arm envelope for
-    /// `response_handle`. Owned by `self.allocator`; the executor
-    /// frees the bytes on future-slot deinit. (#589)
-    fn lowerHttpP3ClientSendOk(self: *WasiCliAdapter, response_handle: u32) ![]u8 {
+    /// `response_handle`. Owned by `ci.allocator` so `ci.futures` frees with
+    /// the matching allocator.
+    fn lowerHttpP3ClientSendOk(self: *WasiCliAdapter, ci: *ComponentInstance, response_handle: u32) ![]u8 {
         const val = try httpP3BuildClientSendOkIv(self.allocator, response_handle);
         defer val.deinit(self.allocator);
-        return try httpP3LowerAsyncPayload(self.allocator, .client_send_ok, val);
+        return try httpP3LowerAsyncPayload(ci.allocator, .client_send_ok, val);
     }
 
-    /// Lower a `result<own<response>, error-code>` err-arm envelope
-    /// for `code`. Owned by `self.allocator`; the executor frees the
-    /// bytes on future-slot deinit. (#589)
-    fn lowerHttpP3ClientSendErr(self: *WasiCliAdapter, code: HttpErrorCode) ![]u8 {
+    /// Lower a `result<own<response>, error-code>` err-arm envelope for `code`.
+    /// Owned by `ci.allocator` so `ci.futures` frees with the matching allocator.
+    fn lowerHttpP3ClientSendErr(self: *WasiCliAdapter, ci: *ComponentInstance, code: HttpErrorCode) ![]u8 {
         const val = try httpP3BuildClientSendErrIv(self.allocator, code);
         defer val.deinit(self.allocator);
-        return try httpP3LowerAsyncPayload(self.allocator, .client_send_err, val);
+        return try httpP3LowerAsyncPayload(ci.allocator, .client_send_err, val);
     }
 
-    fn lowerHttpP3UnitOk(self: *WasiCliAdapter) ![]u8 {
+    fn lowerHttpP3UnitOk(_: *WasiCliAdapter, ci: *ComponentInstance) ![]u8 {
         const val = InterfaceValue{ .result_val = .{ .is_ok = true, .payload = null } };
-        return try httpP3LowerAsyncPayload(self.allocator, .unit_ok, val);
+        return try httpP3LowerAsyncPayload(ci.allocator, .unit_ok, val);
     }
 
-    fn lowerHttpP3UnitErr(self: *WasiCliAdapter, code: HttpErrorCode) ![]u8 {
+    fn lowerHttpP3UnitErr(self: *WasiCliAdapter, ci: *ComponentInstance, code: HttpErrorCode) ![]u8 {
         const val = try httpP3BuildClientSendErrIv(self.allocator, code);
         defer val.deinit(self.allocator);
-        return try httpP3LowerAsyncPayload(self.allocator, .unit_err, val);
+        return try httpP3LowerAsyncPayload(ci.allocator, .unit_err, val);
     }
 
     fn settleTxFutureP3(self: *WasiCliAdapter, ci: *ComponentInstance, tx_opt: ?u32, err_code: ?HttpErrorCode, allocator: Allocator) void {
         const tx_h = tx_opt orelse return;
-        const bytes = (if (err_code) |code| self.lowerHttpP3UnitErr(code) else self.lowerHttpP3UnitOk()) catch {
+        const bytes = (if (err_code) |code| self.lowerHttpP3UnitErr(ci, code) else self.lowerHttpP3UnitOk(ci)) catch {
             closeFutureAfterSettleFailure(ci, tx_h);
             return;
         };
         settleFutureDeferred(ci, tx_h, bytes, allocator);
     }
 
-    /// Mint an already-settled P3 future whose payload is the
-    /// canonical-ABI envelope for a `result<own<response>,
-    /// error-code>` err-arm. Used by the synchronous deny paths
-    /// (`httpClientSendP3` empty-allow-list / bad-URI rejections)
-    /// so they return `.handle` like the deferred path — the
-    /// `canon.lower (async)` trampoline collapses ready futures
-    /// to `STATUS_RETURNED` with `mem[retptr..] := payload` so
-    /// the guest observes the error synchronously. (#589)
     fn spawnReadyHttpP3ClientSendErrFuture(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         code: HttpErrorCode,
     ) !u32 {
-        const bytes = try self.lowerHttpP3ClientSendErr(code);
+        const bytes = try self.lowerHttpP3ClientSendErr(ci, code);
         const fh = ci.allocAsyncHandle();
         ci.futures.put(ci.allocator, fh, .{
             .elem_type_idx = 0,
@@ -13408,7 +13555,7 @@ pub const WasiCliAdapter = struct {
             .state = .ready,
             .write_closed = true,
         }) catch |err| {
-            self.allocator.free(bytes);
+            ci.allocator.free(bytes);
             return err;
         };
         return fh;
@@ -13857,8 +14004,10 @@ pub const WasiCliAdapter = struct {
                 var lease = self.pending_http_fetches_p3.acquire(operation_handle) orelse continue;
                 const entry = lease.value();
                 if (entry.armed.load(.acquire) and entry.ci == ci) {
-                    entry.cancelled.store(true, .release);
-                    if (entry.shared) |shared| shared.cancelled.store(true, .release);
+                    const locked = lease.lock();
+                    locked.cancelled.store(true, .release);
+                    if (locked.shared) |shared| shared.cancelled.store(true, .release);
+                    lease.unlock();
                 }
                 lease.release();
             }
@@ -13903,8 +14052,10 @@ pub const WasiCliAdapter = struct {
                     entry.ci == ci and
                     entry.future_handle == future_handle)
                 {
-                    entry.cancelled.store(true, .release);
-                    if (entry.shared) |shared| shared.cancelled.store(true, .release);
+                    const locked = lease.lock();
+                    locked.cancelled.store(true, .release);
+                    if (locked.shared) |shared| shared.cancelled.store(true, .release);
+                    lease.unlock();
                 }
                 lease.release();
             }
@@ -24332,19 +24483,21 @@ pub const WasiCliAdapter = struct {
         if (r.path_with_query) |old| self.allocator.free(old);
         r.path_with_query = null;
 
-        // Read option<string>
-        switch (args[1]) {
-            .option_val => |opt| {
-                if (opt.is_some) {
-                    if (opt.payload) |p| {
-                        r.path_with_query = try extractArgBytesAlloc(self.allocator, ci, p.*);
-                    }
-                }
-            },
-            else => {
-                // May be a direct string/list_val
-                r.path_with_query = try extractArgBytesAlloc(self.allocator, ci, args[1]);
-            },
+        // Read option<string> and validate before storing (reject CRLF/spaces).
+        const maybe_new: ?[]u8 = switch (args[1]) {
+            .option_val => |opt| if (opt.is_some and opt.payload != null)
+                try extractArgBytesAlloc(self.allocator, ci, opt.payload.?.*)
+            else
+                null,
+            else => try extractArgBytesAlloc(self.allocator, ci, args[1]),
+        };
+        if (maybe_new) |nv| {
+            if (!isValidPathWithQuery(nv)) {
+                self.allocator.free(nv);
+                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                return;
+            }
+            r.path_with_query = nv;
         }
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
     }
@@ -24475,17 +24628,20 @@ pub const WasiCliAdapter = struct {
         if (r.authority) |old| self.allocator.free(old);
         r.authority = null;
 
-        switch (args[1]) {
-            .option_val => |opt| {
-                if (opt.is_some) {
-                    if (opt.payload) |p| {
-                        r.authority = try extractArgBytesAlloc(self.allocator, ci, p.*);
-                    }
-                }
-            },
-            else => {
-                r.authority = try extractArgBytesAlloc(self.allocator, ci, args[1]);
-            },
+        const maybe_new: ?[]u8 = switch (args[1]) {
+            .option_val => |opt| if (opt.is_some and opt.payload != null)
+                try extractArgBytesAlloc(self.allocator, ci, opt.payload.?.*)
+            else
+                null,
+            else => try extractArgBytesAlloc(self.allocator, ci, args[1]),
+        };
+        if (maybe_new) |nv| {
+            if (!isValidAuthority(nv)) {
+                self.allocator.free(nv);
+                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                return;
+            }
+            r.authority = nv;
         }
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
     }
@@ -28645,6 +28801,17 @@ pub const WasiCliAdapter = struct {
         var body_buf: ?[]u8 = null;
         defer if (body_buf) |b| self.allocator.free(b);
         if (r.body_stream_handle) |sh| {
+            const too_large: bool = if (ci.streams.acquire(sh)) |initial_sl| blk_sz: {
+                var sl = initial_sl;
+                const over = sl.value().buffer.items.len > http_max_staged_body_bytes;
+                sl.release();
+                break :blk_sz over;
+            } else false;
+            if (too_large) {
+                closeGuestBodyStreamDropped(ci, sh);
+                self.settleTxFutureP3(ci, r.transmission_future_handle, .HTTP_request_body_size, ci.allocator);
+                return self.httpClientSendP3DenyDeferred(ci, results, .HTTP_request_body_size);
+            }
             body_buf = self.drainByteStream(ci, sh) catch null;
         }
         const payload: ?[]const u8 = if (body_buf) |b| (if (b.len > 0) b else null) else null;
@@ -28808,7 +28975,7 @@ pub const WasiCliAdapter = struct {
     /// Invoke a guest-exported `wasi:http/filter-handler@0.3.3.handle-request`
     /// (`async func(req: request) -> result<filter-action, error-code>`).
     pub fn dispatchHttpFilterRequestP3(
-        _: *WasiCliAdapter,
+        self: *WasiCliAdapter,
         ci: *ComponentInstance,
         export_dotted_name: []const u8,
         request_handle: u32,
@@ -28835,7 +29002,26 @@ pub const WasiCliAdapter = struct {
         const return_values = try task_mgr.copyReturnValues(task_handle, allocator) orelse
             return error.NoHandleExport;
         defer allocator.free(return_values);
-        return FilterRequestP3Outcome.fromTaskReturnValues(return_values);
+        const outcome = FilterRequestP3Outcome.fromTaskReturnValues(return_values);
+        switch (outcome) {
+            .forward => |req_h| {
+                if (self.http_requests_p3.acquire(req_h)) |initial| {
+                    var l = initial;
+                    l.release();
+                    return outcome;
+                }
+                return .{ .err = @backingInt(HttpErrorCode.HTTP_protocol_error) };
+            },
+            .respond => |resp_h| {
+                if (self.http_responses_p3.acquire(resp_h)) |initial| {
+                    var l = initial;
+                    l.release();
+                    return outcome;
+                }
+                return .{ .err = @backingInt(HttpErrorCode.HTTP_protocol_error) };
+            },
+            .err => return outcome,
+        }
     }
 
     /// Invoke a guest-exported `wasi:http/filter-handler@0.3.3.handle-response`
@@ -28847,7 +29033,16 @@ pub const WasiCliAdapter = struct {
         response_handle: u32,
         allocator: Allocator,
     ) !HandleP3Outcome {
-        return self.dispatchHttpHandlerP3(ci, export_dotted_name, response_handle, allocator);
+        const outcome = try self.dispatchHttpHandlerP3(ci, export_dotted_name, response_handle, allocator);
+        if (outcome.is_ok) {
+            if (self.http_responses_p3.acquire(outcome.payload)) |initial| {
+                var l = initial;
+                l.release();
+                return outcome;
+            }
+            return .{ .is_ok = false, .payload = @backingInt(HttpErrorCode.HTTP_protocol_error) };
+        }
+        return outcome;
     }
 
     pub fn dispatchHttpHandlerP3(
@@ -65116,4 +65311,40 @@ test "wasi:http hardening: cancelling a staged P3 fetch settles denied without s
     var tx_lease = ci.futures.acquire(tx_fh).?;
     defer tx_lease.release();
     try std.testing.expect(tx_lease.value().state == .ready);
+}
+
+test "wasi:http R2 hardening: IPv4-mapped IPv6 cannot bypass IPv4 CIDRs via ::/0" {
+    const v6_any = [_]IpCidr{
+        .{ .ip6 = .{ .bytes = @splat(0), .prefix = 0 } },
+    };
+    const mapped_metadata = try std.Io.net.IpAddress.parse("::ffff:169.254.169.254", 80);
+    try std.testing.expect(!WasiCliAdapter.templateAllows(&v6_any, mapped_metadata));
+
+    const v4_loopback = [_]IpCidr{
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 0 }, .prefix = 8 } },
+    };
+    const mapped_loopback = try std.Io.net.IpAddress.parse("::ffff:127.0.0.1", 80);
+    try std.testing.expect(WasiCliAdapter.templateAllows(&v4_loopback, mapped_loopback));
+    try std.testing.expect(!WasiCliAdapter.templateAllows(&v4_loopback, mapped_metadata));
+}
+
+test "wasi:http R2 hardening: rejects ws/wss schemes and CRLF/space URL smuggling" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.testing.expectError(
+        error.UnsupportedUriScheme,
+        httpClientLowLevelFetch(alloc, io, "ws://127.0.0.1:80/", .GET, &.{}, null, .{}, null),
+    );
+    try std.testing.expectError(
+        error.UnsupportedUriScheme,
+        httpClientLowLevelFetch(alloc, io, "wss://127.0.0.1:443/", .GET, &.{}, null, .{}, null),
+    );
+    try std.testing.expectError(
+        error.UnexpectedCharacter,
+        httpClientLowLevelFetch(alloc, io, "http://127.0.0.1:80/a\r\nX-Injected: 1", .GET, &.{}, null, .{}, null),
+    );
+    try std.testing.expectError(
+        error.UnexpectedCharacter,
+        httpClientLowLevelFetch(alloc, io, "http://127.0.0.1:80/a HTTP/1.1", .GET, &.{}, null, .{}, null),
+    );
 }

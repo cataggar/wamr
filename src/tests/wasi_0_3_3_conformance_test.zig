@@ -315,22 +315,44 @@ test "WASI 0.3.3: wasi:http/filter-handler@0.3.3 forward, respond, error, and ha
             return error.MissingFilterExport;
         defer names.deinit(allocator);
 
-        // 1. filter-action::forward(42)
-        const fwd = try adapter.dispatchHttpFilterRequestP3(inst, names.handle_request, 42, allocator);
-        try testing.expectEqual(wasi_cli.WasiCliAdapter.FilterRequestP3Outcome{ .forward = 42 }, fwd);
+        // Publish live HttpRequestP3 (handle 0) and HttpResponseP3 (handle 0)
+        // resources so dispatch handle validation accepts genuine handles and
+        // rejects forged wire handles.
+        const live_req = try allocator.create(wasi_cli.HttpRequestP3);
+        live_req.* = .{ .headers_handle = 0, .trailers_future_handle = 0, .transmission_future_handle = 0 };
+        const req_h = try adapter.http_requests_p3.publish(live_req);
 
-        // 2. filter-action::respond(999) when request handle == 99
-        const rsp = try adapter.dispatchHttpFilterRequestP3(inst, names.handle_request, 99, allocator);
-        try testing.expectEqual(wasi_cli.WasiCliAdapter.FilterRequestP3Outcome{ .respond = 999 }, rsp);
+        const live_resp = try allocator.create(wasi_cli.HttpResponseP3);
+        live_resp.* = .{ .headers_handle = 0, .trailers_future_handle = 0, .transmission_future_handle = 0 };
+        const resp_h = try adapter.http_responses_p3.publish(live_resp);
 
-        // 3. err(error-code) when request handle == 100
+        // 1. filter-action::forward(live req_h == 0)
+        const fwd = try adapter.dispatchHttpFilterRequestP3(inst, names.handle_request, req_h, allocator);
+        try testing.expectEqual(wasi_cli.WasiCliAdapter.FilterRequestP3Outcome{ .forward = req_h }, fwd);
+
+        // 2. filter-action::respond(live resp_h == 0) triggered by request_handle == 1
+        const rsp = try adapter.dispatchHttpFilterRequestP3(inst, names.handle_request, 2, allocator);
+        try testing.expectEqual(wasi_cli.WasiCliAdapter.FilterRequestP3Outcome{ .respond = resp_h }, rsp);
+
+        // 3. Forged response handle (999, not in http_responses_p3) must be rejected!
+        const forged = try adapter.dispatchHttpFilterRequestP3(inst, names.handle_request, 99, allocator);
+        try testing.expectEqual(
+            wasi_cli.WasiCliAdapter.FilterRequestP3Outcome{ .err = @backingInt(wasi_cli.HttpErrorCode.HTTP_protocol_error) },
+            forged,
+        );
+
+        // 4. Guest err(error-code) when request handle == 100
         const err_out = try adapter.dispatchHttpFilterRequestP3(inst, names.handle_request, 100, allocator);
         try testing.expectEqual(wasi_cli.WasiCliAdapter.FilterRequestP3Outcome{ .err = 38 }, err_out);
 
-        // 4. handle-response(77) -> ok(77)
-        const resp_out = try adapter.dispatchHttpFilterResponseP3(inst, names.handle_response, 77, allocator);
+        // 5. handle-response(live resp_h == 0) -> ok(0), forged 77 -> err(HTTP_protocol_error)
+        const resp_out = try adapter.dispatchHttpFilterResponseP3(inst, names.handle_response, resp_h, allocator);
         try testing.expect(resp_out.is_ok);
-        try testing.expectEqual(@as(u32, 77), resp_out.payload);
+        try testing.expectEqual(resp_h, resp_out.payload);
+
+        const forged_resp = try adapter.dispatchHttpFilterResponseP3(inst, names.handle_response, 77, allocator);
+        try testing.expect(!forged_resp.is_ok);
+        try testing.expectEqual(@as(u32, @backingInt(wasi_cli.HttpErrorCode.HTTP_protocol_error)), forged_resp.payload);
     }
 }
 
