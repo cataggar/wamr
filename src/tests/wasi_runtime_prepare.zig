@@ -7,6 +7,7 @@ const compile = @import("wasi_fixture_compile.zig");
 const fs = @import("wasi_fixture_fs.zig");
 const profile = @import("wasi_fixture_profile.zig");
 const sampling = @import("wasi_fixture_sampling.zig");
+const mock_server = @import("wasi_fixture_mock_server.zig");
 const Allocator = std.mem.Allocator;
 
 fn cleanSnapshot(allocator: Allocator, io: std.Io, source: []const u8, temp_path: []const u8) !fs.Snapshot {
@@ -35,6 +36,7 @@ pub const Preparation = struct {
     timing: ?profile.Sink = null,
     sampling: ?sampling.Sampling = null,
     snapshots: std.ArrayList(fs.Snapshot) = .empty,
+    servers: ?mock_server.ServerPool = null,
 
     pub fn command(raw: *anyopaque, _: usize, run: fixture.Run) ![]const []const u8 {
         const self: *Preparation = @ptrCast(@alignCast(raw));
@@ -88,7 +90,21 @@ pub const Preparation = struct {
             }
             artifact = plan.input;
         }
-        const args = try runtime.command(self.allocator, self.adapter, self.executable, artifact, run, root, self.config.proposals, self.config.world, self.version);
+        var effective_run = run;
+        if (self.config.servers.len > 0) {
+            if (self.servers == null) {
+                self.servers = mock_server.ServerPool.init(self.allocator, self.io);
+            }
+            try self.servers.?.start(self.config.servers);
+            const extra = self.servers.?.env_entries.items;
+            if (extra.len > 0) {
+                const merged = try self.allocator.alloc(fixture.Env, run.env.len + extra.len);
+                @memcpy(merged[0..run.env.len], run.env);
+                @memcpy(merged[run.env.len..], extra);
+                effective_run.env = merged;
+            }
+        }
+        const args = try runtime.command(self.allocator, self.adapter, self.executable, artifact, effective_run, root, self.config.proposals, self.config.world, self.version);
         if (self.sampling) |sampler| {
             return sampler.command(self.allocator, self.io, self.fixture_path, .fixture_execution, args);
         }
@@ -97,6 +113,10 @@ pub const Preparation = struct {
 
     /// Attempt all snapshot removals, reporting every failure.
     pub fn deinit(self: *Preparation) !void {
+        if (self.servers) |*pool| {
+            pool.deinit();
+            self.servers = null;
+        }
         var first_error: ?anyerror = null;
         for (self.snapshots.items) |*snapshot| {
             snapshot.destroy(self.io) catch |err| {

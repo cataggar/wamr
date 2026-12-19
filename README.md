@@ -1,7 +1,7 @@
 # WAMR: WebAssembly Micro Runtime
 
 This compatibility branch preserves Unikraft's `a53205d` native AOT APIs and
-profile while requiring the signed `cataggar/zig` 0.17.0 compiler. Package
+profile while requiring the signed `cataggar/zig` 0.17.1 compiler. Package
 versions are unchanged; WABT and TLS are pinned to immutable compatible sources.
 
 A fork of [bytecodealliance/wasm-micro-runtime](https://github.com/bytecodealliance/wasm-micro-runtime) ported from C to Zig and maintained with AI assistance. It passes the [WebAssembly/spec](https://github.com/WebAssembly/spec) test suite: 257 `.wast` files and 65,135 assertions, gated against `tests/spec-baseline.tsv` on every PR (`zig build spec-testsuite`). It supports the [Component Model](https://github.com/webassembly/component-model). It has a very fast cold start, small engine binary size with no dependencies, and is easy to build & fork.
@@ -60,7 +60,7 @@ for measured cold-start and throughput numbers across every mode
 
 ## Building
 
-Requires [Zig](https://ziglang.org/) 0.16. No other dependencies.
+Requires [Zig](https://ziglang.org/) 0.17.1. No other dependencies.
 
 ```console
 $ git clone https://github.com/cataggar/wamr
@@ -117,9 +117,10 @@ WASI conformance ([WebAssembly/wasi-testsuite][wts]):
 $ git submodule update --init tests/wasi-testsuite
 $ pip install -r tests/wasi-testsuite/test-runner/requirements.txt
 $ zig build wasi-testsuite      # WASI Preview 1 + Preview 2 — 70 / 72 passing
-$ zig build wasi-p3-testsuite-unfiltered # WASI Preview 3 — 41 / 41 passing
-$ zig build wasi-p3-testsuite-jit-unfiltered -Djit=true # Same 41-fixture contract with no sidecars
+$ zig build wasi-p3-testsuite-unfiltered # WASI Preview 3 — 55 / 55 passing
+$ zig build wasi-p3-testsuite-jit-unfiltered -Djit=true # Same 55-fixture contract with no sidecars
 $ zig build wasi-p3-parity      # Same fixtures via wamr + wasmtime, diff the reports
+$ zig build test-wasi-0-3-3     # WASI 0.3.3 cumulative component conformance (map, implements, http/filter, threading)
 ```
 
 The upstream `do_wait` timeout is 5s; that matches GitHub Actions runner
@@ -134,7 +135,7 @@ The suite drives the freshly-built `wamr` CLI through the in-tree adapter at
 and applies the curated expectations at
 [`tests/wasi-testsuite-expectations.toml`](tests/wasi-testsuite-expectations.toml) (Preview 1 / 2)
 and [`tests/wasi-p3-testsuite-expectations.toml`](tests/wasi-p3-testsuite-expectations.toml)
-(Preview 3, currently empty). The unfiltered P3 contract requires all 41
+(Preview 3, currently empty). The unfiltered P3 contract requires all 55
 fixtures to execute and pass. Every entry
 in either expectation file must carry a one-line rationale and a follow-up issue number.
 When a previously-skipped test starts passing, delete the entry — the suite is
@@ -143,7 +144,7 @@ the gate against regressions in already-shipped WASI host functions.
 `zig build wasi-p3-parity` is the cross-runtime gate ([#583
 C1](https://github.com/cataggar/wamr/issues/583)): it runs the same
 `wasm32-wasip3` corpus through wamr **and** upstream
-[Wasmtime](https://wasmtime.dev/) (CI pin `v46.0.1`, matching the
+[Wasmtime](https://wasmtime.dev/) (CI pin `v51.0.2`, matching the
 updated upstream suite) and diffs the JSON reports via
 [`scripts/diff_testsuite_reports.zig`](scripts/diff_testsuite_reports.zig).
 The classifier exits non-zero on:
@@ -159,12 +160,14 @@ The classifier exits non-zero on:
   wamr passes but Wasmtime fails for which the skip-list has no
   tracking entry.
 
-The currently empty skip-list at
+The skip-list at
 [`tests/wasi-p3-parity-skip.json`](tests/wasi-p3-parity-skip.json)
 maps each known Wasmtime-side or fixture-side bug to an upstream
 tracking issue. Entries listed there are *documented* deltas — they
-are reported on stderr but never fail the parity gate. Wasmtime
-v46.0.1 passes all 41 fixtures in the updated corpus. To document a new Wasmtime delta,
+are reported on stderr but never fail the parity gate. On the
+55-fixture `prod/testsuite-base` (`de056c60`, WASI 0.3.2) corpus,
+WAMR passes all 55 fixtures and Wasmtime v51.0.2 passes 53 / 55
+(with `http-client-path-none` and `http-request` documented). To document a new Wasmtime delta,
 file an upstream issue at `bytecodealliance/wasmtime` (or
 `WebAssembly/wasi-testsuite` for fixture bugs) and add an entry
 keyed by fixture name with the tracking URL as the value. The CI
@@ -178,20 +181,21 @@ merge queue.
 
 ## WASI
 
-`wamr` ships the WASI 0.2.x **and** 0.3.0 interface surface (`wasi:cli`,
-`wasi:clocks`, `wasi:filesystem`, `wasi:http`, `wasi:io`, `wasi:random`,
-`wasi:sockets`). The Preview 1 gate is green (`zig build wasi-testsuite`
-— **70 / 72** Preview 1 fixtures; the 2 skips are a narrow
-environ-inheritance behavioral mismatch and a flaky upstream fixture
-that compares clock reads without accounting for second rollover, not
-crashes). The Preview 3
-gate (`zig build wasi-p3-testsuite-unfiltered`) executes all 41 fixtures:
-all 41 pass through both manifest AOT and no-sidecar JIT after
-[#881](https://github.com/cataggar/wamr/issues/881) and
-[#905](https://github.com/cataggar/wamr/issues/905).
-Outbound HTTP and
-HTTPS issue real requests via `std.http.Client` and Zig 0.16's
-`std.crypto.tls`.
+`wamr` ships the WASI 0.2.x **and** cumulative 0.3.0–0.3.3 interface surface
+(`wasi:cli`, `wasi:clocks` including `timezone`, `wasi:filesystem`,
+`wasi:http` including `filter@0.3.3`, `wasi:io`, `wasi:random`,
+`wasi:sockets`) plus the Component Model features required by WASI 0.3.3
+(`map<K, V>`, `implements` / `@external-id`, and cooperative threading
+`0x26..0x2d` with per-thread `context.{get,set}`). The Preview 1 gate is
+green (`zig build wasi-testsuite` — **70 / 72** Preview 1 fixtures; the 2
+skips are a narrow environ-inheritance behavioral mismatch and a flaky
+upstream fixture that compares clock reads without accounting for second
+rollover, not crashes). The Preview 3 gate
+(`zig build wasi-p3-testsuite-unfiltered`) executes all 55 fixtures:
+all 55 pass through both manifest AOT and no-sidecar JIT, and
+`zig build test-wasi-0-3-3` verifies cumulative WASI 0.3.3 features in
+both interpreter and AOT modes. Outbound HTTP and HTTPS issue real
+requests via `std.http.Client` and Zig's `std.crypto.tls`.
 
 See **[`docs/wasi.md`](docs/wasi.md)** for the full feature matrix —
 interface → version → method count → fixture pass-rate → known

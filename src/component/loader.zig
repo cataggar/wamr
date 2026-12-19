@@ -284,7 +284,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                 var i: u32 = 0;
                 while (i < count) : (i += 1) {
                     const local_idx: u32 = @intCast(imports.items.len);
-                    const imp = try parseImport(&reader);
+                    const imp = try parseImport(&reader, allocator);
                     try imports.append(allocator, imp);
                     if (imp.desc == .type) try type_indexspace.append(allocator, null);
                     // Instance-typed imports contribute to the
@@ -299,7 +299,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                 var i: u32 = 0;
                 while (i < count) : (i += 1) {
                     const local_idx: u32 = @intCast(exports.items.len);
-                    const exp = try parseTopLevelExport(&reader);
+                    const exp = try parseTopLevelExport(&reader, allocator);
                     try exports.append(allocator, exp);
                     // An `(export <name> (instance N))` decl contributes a
                     // new compinstance-indexspace slot that aliases the
@@ -346,6 +346,8 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
         &type_defs,
         &type_indexspace,
     );
+
+    try validateMapTypeDefs(type_defs.items, type_indexspace.items, allocator, 0);
 
     return .{
         .core_modules = try core_modules.toOwnedSlice(allocator),
@@ -452,7 +454,7 @@ fn resolveTopLevelTypeAliases(
                     type_indexspace.items[slot] = new_idx;
                     any_change = true;
                 },
-                .record, .variant, .tuple, .flags, .enum_, .option, .result, .list => {
+                .record, .variant, .tuple, .flags, .enum_, .option, .result, .list, .map => {
                     if (typeDefHasOnlyPrimitiveRefs(resolved)) {
                         const new_idx: u32 = @intCast(type_defs.items.len);
                         try type_defs.append(allocator, resolved);
@@ -692,6 +694,10 @@ fn remapInstanceBodyTypeDef(
         .val => |v| return .{ .val = (try remapInstanceBodyValType(allocator, slots, v, type_defs, type_indexspace, memo, depth)) orelse return null },
         .option => |o| return .{ .option = .{ .inner = (try remapInstanceBodyValType(allocator, slots, o.inner, type_defs, type_indexspace, memo, depth)) orelse return null } },
         .list => |l| return .{ .list = .{ .element = (try remapInstanceBodyValType(allocator, slots, l.element, type_defs, type_indexspace, memo, depth)) orelse return null } },
+        .map => |m| return .{ .map = .{
+            .key = (try remapInstanceBodyValType(allocator, slots, m.key, type_defs, type_indexspace, memo, depth)) orelse return null,
+            .value = (try remapInstanceBodyValType(allocator, slots, m.value, type_defs, type_indexspace, memo, depth)) orelse return null,
+        } },
         .result => |r| {
             const ok: ?ctypes.ValType = if (r.ok) |t|
                 ((try remapInstanceBodyValType(allocator, slots, t, type_defs, type_indexspace, memo, depth)) orelse return null)
@@ -768,6 +774,7 @@ fn remapInstanceBodyValType(
         .record => |i| .{ .record = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .variant => |i| .{ .variant = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .list => |i| .{ .list = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
+        .map => |i| .{ .map = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .tuple => |i| .{ .tuple = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .flags => |i| .{ .flags = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .enum_ => |i| .{ .enum_ = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
@@ -813,10 +820,375 @@ fn typeDefHasOnlyPrimitiveRefs(td: ctypes.TypeDef) bool {
             break :blk true;
         },
         .list => |l| isPrimitiveValType(l.element),
+        .map => |m| isPrimitiveValType(m.key) and isPrimitiveValType(m.value),
         // `.flags` / `.enum_` carry only name lists — always safe.
         .flags, .enum_ => true,
         else => false,
     };
+}
+
+fn isValidMapKeyPrimitive(vt: ctypes.ValType) bool {
+    return switch (vt) {
+        .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .char, .string => true,
+        else => false,
+    };
+}
+
+fn isDirectMapKeyAllowed(vt: ctypes.ValType) bool {
+    return switch (vt) {
+        .type_idx => true,
+        else => isValidMapKeyPrimitive(vt),
+    };
+}
+
+fn isDirectForbiddenMapValue(vt: ctypes.ValType) bool {
+    return switch (vt) {
+        .own, .borrow, .future, .stream, .error_context => true,
+        else => false,
+    };
+}
+
+const max_type_nesting_depth: u32 = 64;
+
+/// A resolved type definition together with the scope in which its own
+/// inner type indices live (so `.outer` aliases resolve their inner fields
+/// in their defining scope rather than the child scope).
+const ScopedTypeRef = struct {
+    scope: *const MapTypeScope,
+    def_idx: u32,
+};
+
+const MapTypeScope = struct {
+    parent: ?*const MapTypeScope = null,
+    type_defs: []const ctypes.TypeDef,
+    slots: []const ?ScopedTypeRef,
+    /// Per-`def_idx` memo state: 0=unvisited, 1=visiting(cycle), 2=clean, 3=forbidden.
+    memo_state: []u8,
+    /// Per-`def_idx` maximum descendant depth observed when memoized as clean,
+    /// ensuring order-independent depth-budget enforcement on memo hits.
+    memo_depth: []u8,
+    /// Per-`def_idx` active-stack cycle marker for key-alias validation.
+    key_visiting: []u8,
+};
+
+fn resolveScopedTypeRef(
+    scope: *const MapTypeScope,
+    idx: u32,
+) LoadError!?ScopedTypeRef {
+    if (idx >= scope.slots.len) return error.InvalidEncoding;
+    const ref = scope.slots[idx] orelse return null;
+    if (ref.def_idx >= ref.scope.type_defs.len) return error.InvalidEncoding;
+    return ref;
+}
+
+fn validateMapKeyValType(
+    scope: *const MapTypeScope,
+    vt: ctypes.ValType,
+    depth: u32,
+) LoadError!void {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    switch (vt) {
+        .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .char, .string => return,
+        .type_idx => |idx| {
+            // An abstract/imported type with no concrete `eq` bound cannot be
+            // proved to be a `<keytype>` primitive; fail closed.
+            const ref = (try resolveScopedTypeRef(scope, idx)) orelse return error.InvalidEncoding;
+            if (ref.scope.key_visiting[ref.def_idx] != 0) return error.InvalidEncoding;
+            ref.scope.key_visiting[ref.def_idx] = 1;
+            defer ref.scope.key_visiting[ref.def_idx] = 0;
+            switch (ref.scope.type_defs[ref.def_idx]) {
+                .val => |inner| return validateMapKeyValType(ref.scope, inner, depth + 1),
+                else => return error.InvalidEncoding,
+            }
+        },
+        else => return error.InvalidEncoding,
+    }
+}
+
+const ForbiddenCheck = struct {
+    forbidden: bool,
+    max_subdepth: u32,
+};
+
+fn valTypeContainsForbiddenMapValue(
+    scope: *const MapTypeScope,
+    vt: ctypes.ValType,
+    depth: u32,
+) LoadError!ForbiddenCheck {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    return switch (vt) {
+        .own, .borrow, .future, .stream, .error_context => .{ .forbidden = true, .max_subdepth = 0 },
+        .record, .variant, .list, .map, .tuple, .flags, .enum_, .option, .result, .type_idx => blk: {
+            const idx: u32 = switch (vt) {
+                .record => |i| i,
+                .variant => |i| i,
+                .list => |i| i,
+                .map => |i| i,
+                .tuple => |i| i,
+                .flags => |i| i,
+                .enum_ => |i| i,
+                .option => |i| i,
+                .result => |i| i,
+                .type_idx => |i| i,
+                else => unreachable,
+            };
+            const ref = (try resolveScopedTypeRef(scope, idx)) orelse break :blk .{ .forbidden = false, .max_subdepth = 0 };
+            switch (ref.scope.memo_state[ref.def_idx]) {
+                1 => return error.InvalidEncoding,
+                2 => {
+                    const cached_sub: u32 = ref.scope.memo_depth[ref.def_idx];
+                    if (depth + cached_sub > max_type_nesting_depth) return error.InvalidEncoding;
+                    break :blk .{ .forbidden = false, .max_subdepth = cached_sub };
+                },
+                3 => break :blk .{ .forbidden = true, .max_subdepth = 0 },
+                else => {},
+            }
+            ref.scope.memo_state[ref.def_idx] = 1;
+            const res = try typeDefContainsForbiddenMapValue(
+                ref.scope,
+                ref.scope.type_defs[ref.def_idx],
+                depth + 1,
+            );
+            const sub = res.max_subdepth + 1;
+            ref.scope.memo_state[ref.def_idx] = if (res.forbidden) 3 else 2;
+            ref.scope.memo_depth[ref.def_idx] = @intCast(@min(sub, max_type_nesting_depth + 1));
+            break :blk .{ .forbidden = res.forbidden, .max_subdepth = sub };
+        },
+        else => .{ .forbidden = false, .max_subdepth = 0 },
+    };
+}
+
+fn typeDefContainsForbiddenMapValue(
+    scope: *const MapTypeScope,
+    td: ctypes.TypeDef,
+    depth: u32,
+) LoadError!ForbiddenCheck {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    return switch (td) {
+        .val => |v| valTypeContainsForbiddenMapValue(scope, v, depth + 1),
+        .record => |r| blk: {
+            var max_sub: u32 = 0;
+            for (r.fields) |f| {
+                const sub = try valTypeContainsForbiddenMapValue(scope, f.type, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
+            }
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
+        },
+        .variant => |v| blk: {
+            var max_sub: u32 = 0;
+            for (v.cases) |c| {
+                if (c.type) |ct| {
+                    const sub = try valTypeContainsForbiddenMapValue(scope, ct, depth + 1);
+                    if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                    max_sub = @max(max_sub, sub.max_subdepth + 1);
+                }
+            }
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
+        },
+        .list => |l| blk: {
+            const sub = try valTypeContainsForbiddenMapValue(scope, l.element, depth + 1);
+            break :blk .{ .forbidden = sub.forbidden, .max_subdepth = sub.max_subdepth + 1 };
+        },
+        .map => |m| blk: {
+            const sub = try valTypeContainsForbiddenMapValue(scope, m.value, depth + 1);
+            break :blk .{ .forbidden = sub.forbidden, .max_subdepth = sub.max_subdepth + 1 };
+        },
+        .tuple => |t| blk: {
+            var max_sub: u32 = 0;
+            for (t.fields) |f| {
+                const sub = try valTypeContainsForbiddenMapValue(scope, f, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
+            }
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
+        },
+        .option => |o| blk: {
+            const sub = try valTypeContainsForbiddenMapValue(scope, o.inner, depth + 1);
+            break :blk .{ .forbidden = sub.forbidden, .max_subdepth = sub.max_subdepth + 1 };
+        },
+        .result => |r| blk: {
+            var max_sub: u32 = 0;
+            if (r.ok) |ok| {
+                const sub = try valTypeContainsForbiddenMapValue(scope, ok, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
+            }
+            if (r.err) |er| {
+                const sub = try valTypeContainsForbiddenMapValue(scope, er, depth + 1);
+                if (sub.forbidden) break :blk .{ .forbidden = true, .max_subdepth = 0 };
+                max_sub = @max(max_sub, sub.max_subdepth + 1);
+            }
+            break :blk .{ .forbidden = false, .max_subdepth = max_sub };
+        },
+        .resource => .{ .forbidden = true, .max_subdepth = 0 },
+        else => .{ .forbidden = false, .max_subdepth = 0 },
+    };
+}
+
+fn validateMapScope(
+    scope: *const MapTypeScope,
+    allocator: std.mem.Allocator,
+    depth: u32,
+) LoadError!void {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    for (scope.type_defs) |td| {
+        switch (td) {
+            .map => |m| {
+                try validateMapKeyValType(scope, m.key, 0);
+                const check = try valTypeContainsForbiddenMapValue(scope, m.value, 0);
+                if (check.forbidden) return error.InvalidEncoding;
+            },
+            .component => |c| try validateMapInDeclsScoped(c.decls, scope, allocator, depth + 1),
+            .instance => |inst| try validateMapInDeclsScoped(inst.decls, scope, allocator, depth + 1),
+            else => {},
+        }
+    }
+}
+
+fn validateMapTypeDefs(
+    type_defs: []const ctypes.TypeDef,
+    type_indexspace: []const ?u32,
+    allocator: std.mem.Allocator,
+    depth: u32,
+) LoadError!void {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+
+    const memo_state: []u8 = if (type_defs.len > 0) try allocator.alloc(u8, type_defs.len) else &.{};
+    defer if (memo_state.len > 0) allocator.free(memo_state);
+    if (memo_state.len > 0) @memset(memo_state, 0);
+
+    const memo_depth: []u8 = if (type_defs.len > 0) try allocator.alloc(u8, type_defs.len) else &.{};
+    defer if (memo_depth.len > 0) allocator.free(memo_depth);
+    if (memo_depth.len > 0) @memset(memo_depth, 0);
+
+    const key_visiting: []u8 = if (type_defs.len > 0) try allocator.alloc(u8, type_defs.len) else &.{};
+    defer if (key_visiting.len > 0) allocator.free(key_visiting);
+    if (key_visiting.len > 0) @memset(key_visiting, 0);
+
+    const slots: []?ScopedTypeRef = if (type_indexspace.len > 0) try allocator.alloc(?ScopedTypeRef, type_indexspace.len) else &.{};
+    defer if (slots.len > 0) allocator.free(slots);
+
+    var scope = MapTypeScope{
+        .parent = null,
+        .type_defs = type_defs,
+        .slots = slots,
+        .memo_state = memo_state,
+        .memo_depth = memo_depth,
+        .key_visiting = key_visiting,
+    };
+    for (type_indexspace, 0..) |maybe_def, i| {
+        slots[i] = if (maybe_def) |def_idx| .{ .scope = &scope, .def_idx = def_idx } else null;
+    }
+    try validateMapScope(&scope, allocator, depth);
+}
+
+fn aliasIntroducesTypeSlot(alias: ctypes.Alias) bool {
+    return switch (alias) {
+        .instance_export => |ie| ie.sort == .type,
+        .outer => |o| o.sort == .type,
+    };
+}
+
+fn resolveOuterTypeSlot(
+    parent: ?*const MapTypeScope,
+    outer_count: u32,
+    idx: u32,
+) ?ScopedTypeRef {
+    var cur: ?*const MapTypeScope = parent;
+    var steps: u32 = if (outer_count > 0) outer_count - 1 else 0;
+    while (steps > 0) : (steps -= 1) {
+        cur = if (cur) |s| s.parent else null;
+    }
+    const target_scope = cur orelse return null;
+    if (idx >= target_scope.slots.len) return null;
+    return target_scope.slots[idx];
+}
+
+fn validateMapInDecls(
+    decls: []const ctypes.Decl,
+    allocator: std.mem.Allocator,
+    depth: u32,
+) LoadError!void {
+    return validateMapInDeclsScoped(decls, null, allocator, depth);
+}
+
+fn validateMapInDeclsScoped(
+    decls: []const ctypes.Decl,
+    parent: ?*const MapTypeScope,
+    allocator: std.mem.Allocator,
+    depth: u32,
+) LoadError!void {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+
+    var local_defs: std.ArrayListUnmanaged(ctypes.TypeDef) = .empty;
+    defer local_defs.deinit(allocator);
+    for (decls) |d| {
+        if (d == .type) try local_defs.append(allocator, d.type);
+    }
+
+    const memo_state: []u8 = if (local_defs.items.len > 0) try allocator.alloc(u8, local_defs.items.len) else &.{};
+    defer if (memo_state.len > 0) allocator.free(memo_state);
+    if (memo_state.len > 0) @memset(memo_state, 0);
+
+    const memo_depth: []u8 = if (local_defs.items.len > 0) try allocator.alloc(u8, local_defs.items.len) else &.{};
+    defer if (memo_depth.len > 0) allocator.free(memo_depth);
+    if (memo_depth.len > 0) @memset(memo_depth, 0);
+
+    const key_visiting: []u8 = if (local_defs.items.len > 0) try allocator.alloc(u8, local_defs.items.len) else &.{};
+    defer if (key_visiting.len > 0) allocator.free(key_visiting);
+    if (key_visiting.len > 0) @memset(key_visiting, 0);
+
+    var local_slots: std.ArrayListUnmanaged(?ScopedTypeRef) = .empty;
+    defer local_slots.deinit(allocator);
+
+    var scope = MapTypeScope{
+        .parent = parent,
+        .type_defs = local_defs.items,
+        .slots = &.{},
+        .memo_state = memo_state,
+        .memo_depth = memo_depth,
+        .key_visiting = key_visiting,
+    };
+
+    var def_cursor: u32 = 0;
+    for (decls) |d| {
+        switch (d) {
+            .type => {
+                try local_slots.append(allocator, .{ .scope = &scope, .def_idx = def_cursor });
+                def_cursor += 1;
+            },
+            .alias => |al| {
+                if (aliasIntroducesTypeSlot(al)) {
+                    const resolved: ?ScopedTypeRef = switch (al) {
+                        .outer => |o| if (o.outer_count == 0)
+                            (if (o.idx < local_slots.items.len) local_slots.items[o.idx] else null)
+                        else
+                            resolveOuterTypeSlot(parent, o.outer_count, o.idx),
+                        .instance_export => null,
+                    };
+                    try local_slots.append(allocator, resolved);
+                }
+            },
+            .import => |imp| if (imp.desc == .type) {
+                const mapped: ?ScopedTypeRef = if (imp.desc.type == .eq and imp.desc.type.eq < local_slots.items.len)
+                    local_slots.items[imp.desc.type.eq]
+                else
+                    null;
+                try local_slots.append(allocator, mapped);
+            },
+            .@"export" => |exp| if (exp.desc == .type) {
+                const mapped: ?ScopedTypeRef = if (exp.desc.type == .eq and exp.desc.type.eq < local_slots.items.len)
+                    local_slots.items[exp.desc.type.eq]
+                else
+                    null;
+                try local_slots.append(allocator, mapped);
+            },
+            .core_type => {},
+        }
+    }
+    scope.slots = local_slots.items;
+    try validateMapScope(&scope, allocator, depth);
 }
 
 fn isPrimitiveValType(vt: ctypes.ValType) bool {
@@ -1078,8 +1450,10 @@ fn parseInstance(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!
             const exps = try allocator.alloc(ctypes.InlineExport, count);
             for (exps) |*e| {
                 // inlineexport ::= n:<exportname'> si:<sortidx>
-                // exportname' carries a 0x00/0x01/0x02 prefix tag — must use readExternName.
-                e.name = try readExternName(reader);
+                // inlineexport ::= na:<nameattributes> si:<sortidx>
+                const parsed_name = try readExternName(reader, allocator);
+                e.name = parsed_name.name;
+                e.attributes = parsed_name.attributes;
                 e.sort_idx = try readSortIdx(reader);
             }
             return .{ .exports = exps };
@@ -1150,14 +1524,20 @@ fn parseTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!c
     // body parser and record the async-ness on the returned `FuncType`.
     // (#520 — required to load wasm32-wasip3 fixtures emitted by
     // wit-bindgen 0.45 / wit-component 0.245.)
+    return parseTypeDefDepth(reader, allocator, 0);
+}
+
+fn parseTypeDefDepth(reader: *BinaryReader, allocator: std.mem.Allocator, depth: u32) LoadError!ctypes.TypeDef {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
     const tag = try reader.peekByte();
     return switch (tag) {
-        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x3F, 0x40, 0x41, 0x42, 0x43 => parseCompoundTypeDef(reader, allocator),
+        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x63, 0x3F, 0x40, 0x41, 0x42, 0x43 => parseCompoundTypeDefDepth(reader, allocator, depth),
         else => .{ .val = try readValType(reader) },
     };
 }
 
-fn parseCompoundTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.TypeDef {
+fn parseCompoundTypeDefDepth(reader: *BinaryReader, allocator: std.mem.Allocator, depth: u32) LoadError!ctypes.TypeDef {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
     const tag = try reader.readByte();
     return switch (tag) {
         // Defined types
@@ -1191,6 +1571,14 @@ fn parseCompoundTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) Loa
             // list
             const elem = try readValType(reader);
             break :blk .{ .list = .{ .element = elem } };
+        },
+        0x63 => blk: {
+            // map: `0x63` + key valtype + value valtype (WASI 0.3.1, map feature).
+            const key = try readValType(reader);
+            if (!isDirectMapKeyAllowed(key)) return error.InvalidEncoding;
+            const value = try readValType(reader);
+            if (isDirectForbiddenMapValue(value)) return error.InvalidEncoding;
+            break :blk .{ .map = .{ .key = key, .value = value } };
         },
         0x6F => blk: {
             // tuple
@@ -1260,17 +1648,19 @@ fn parseCompoundTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) Loa
         0x41 => blk: {
             // component type
             const count = try reader.readU32();
+            if (count > reader.data.len - reader.pos) return error.InvalidEncoding;
             const decls = try allocator.alloc(ctypes.Decl, count);
             errdefer allocator.free(decls);
-            for (decls) |*d| d.* = try parseDecl(reader, allocator, .component_type);
+            for (decls) |*d| d.* = try parseDeclDepth(reader, allocator, .component_type, depth + 1);
             break :blk .{ .component = .{ .decls = decls } };
         },
         0x42 => blk: {
             // instance type
             const count = try reader.readU32();
+            if (count > reader.data.len - reader.pos) return error.InvalidEncoding;
             const decls = try allocator.alloc(ctypes.Decl, count);
             errdefer allocator.free(decls);
-            for (decls) |*d| d.* = try parseDecl(reader, allocator, .instance_type);
+            for (decls) |*d| d.* = try parseDeclDepth(reader, allocator, .instance_type, depth + 1);
             break :blk .{ .instance = .{ .decls = decls } };
         },
         else => error.InvalidEncoding,
@@ -1283,21 +1673,23 @@ const DeclScope = enum { component_type, instance_type };
 /// Parse a single declarator inside a component-type or instance-type body.
 ///
 /// See: <https://github.com/WebAssembly/component-model/blob/main/design/mvp/Binary.md#type-definitions>
-fn parseDecl(
+fn parseDeclDepth(
     reader: *BinaryReader,
     allocator: std.mem.Allocator,
     scope: DeclScope,
+    depth: u32,
 ) LoadError!ctypes.Decl {
+    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
     const tag = try reader.readByte();
     return switch (tag) {
         0x00 => .{ .core_type = try parseCoreType(reader, allocator) },
-        0x01 => .{ .type = try parseTypeDef(reader, allocator) },
+        0x01 => .{ .type = try parseTypeDefDepth(reader, allocator, depth) },
         0x02 => .{ .alias = try parseAlias(reader) },
         0x03 => blk: {
             if (scope != .component_type) return error.InvalidEncoding;
-            break :blk .{ .import = try parseImport(reader) };
+            break :blk .{ .import = try parseImport(reader, allocator) };
         },
-        0x04 => .{ .@"export" = try parseExport(reader) },
+        0x04 => .{ .@"export" = try parseExport(reader, allocator) },
         else => error.InvalidEncoding,
     };
 }
@@ -1422,15 +1814,9 @@ fn parseCanon(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!cty
         0x0a => try parseContextCanon(reader, .get),
         0x0b => try parseContextCanon(reader, .set),
         0x0c => blk: {
-            // canon thread.yield (formerly task.yield) — Binary.md tag 0x0c
-            // immediate is a single `cancel?` byte: 0x00 = plain, 0x01 = cancellable.
-            const cancel = try reader.readByte();
-            const cancellable = switch (cancel) {
-                0x00 => false,
-                0x01 => true,
-                else => return error.InvalidEncoding,
-            };
-            break :blk .{ .task_yield = .{ .cancellable = cancellable } };
+            // canon thread.yield — Binary.md tag 0x0c 0x00 (#716 removed cancellable=0x01).
+            try parseZeroByte(reader);
+            break :blk .{ .task_yield = .{ .cancellable = false } };
         },
         0x09 => blk: {
             // canon task.return rs:<resultlist> opts:<opts>. The resultlist
@@ -1529,11 +1915,26 @@ fn parseCanon(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!cty
             break :blk .{ .async_canon = .{ .thread_new_indirect = .{ .func_type_idx = ft, .table_idx = tbl } } };
         },
         0x28 => .{ .async_canon = .thread_resume_later },
-        0x29 => .{ .async_canon = .{ .thread_suspend = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2a => .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2b => .{ .async_canon = .{ .thread_yield_then_resume = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2c => .{ .async_canon = .{ .thread_suspend_then_promote = .{ .cancellable = try parseCancelByte(reader) } } },
-        0x2d => .{ .async_canon = .{ .thread_yield_then_promote = .{ .cancellable = try parseCancelByte(reader) } } },
+        0x29 => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_suspend = .{ .cancellable = false } } };
+        },
+        0x2a => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_suspend_then_resume = .{ .cancellable = false } } };
+        },
+        0x2b => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_yield_then_resume = .{ .cancellable = false } } };
+        },
+        0x2c => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_suspend_then_promote = .{ .cancellable = false } } };
+        },
+        0x2d => blk: {
+            try parseZeroByte(reader);
+            break :blk .{ .async_canon = .{ .thread_yield_then_promote = .{ .cancellable = false } } };
+        },
         0x40 => blk: {
             const is_shared = try parseSharedByte(reader);
             const ft = try reader.readU32();
@@ -1584,6 +1985,12 @@ fn parseAsyncByte(reader: *BinaryReader) LoadError!bool {
 /// vocabulary at the leaf. (#478 sub-PR 3.)
 fn parseCancelByte(reader: *BinaryReader) LoadError!bool {
     return parseAsyncByte(reader);
+}
+
+/// Enforce the required `0x00` trailing byte for WASI 0.3.3 cooperative
+/// threading built-ins (`0x29..0x2d`) per WebAssembly/component-model#716.
+fn parseZeroByte(reader: *BinaryReader) LoadError!void {
+    if ((try reader.readByte()) != 0x00) return error.InvalidEncoding;
 }
 
 /// Parse the `sh?` immediate byte (`0x00` = unshared, `0x01` = shared)
@@ -1647,47 +2054,81 @@ fn readExternDesc(reader: *BinaryReader) LoadError!ctypes.ExternDesc {
     };
 }
 
-/// Read an `importname'` / `exportname'` (identical grammar per spec):
+const ParsedExternName = struct {
+    name: []const u8,
+    attributes: []const ctypes.ExternNameAttribute = &.{},
+};
+
+/// Read a Component Model `nameattributes` (`importname'` / `exportname'`):
 ///
-///   importname' ::= 0x00 len:<u32> in:<importname>
-///                 | 0x01 len:<u32> in:<importname>
-///                 | 0x02 len:<u32> in:<importname> vs:<versionsuffix>
-///
-/// The prefix tag distinguishes plain names from annotated/versioned names.
-/// For now we return the raw `in` bytes and swallow any `versionsuffix` —
-/// the runtime only needs the interface name to match against host bindings.
-fn readExternName(reader: *BinaryReader) LoadError![]const u8 {
+///   nameattributes ::= 0x00 len:<u32> en:<externname>
+///                    | 0x01 len:<u32> en:<externname>
+///                    | 0x02 len:<u32> en:<externname> a*:vec(<attribute>)
+///   attribute      ::= 0x00 len:<u32> in:<interfacename>   => (implements "in")
+///                    | 0x01 len:<u32> s:<semversuffix>     => (version-suffix "s")
+///                    | 0x02 n:<name>                       => (external-id n)
+fn readExternName(
+    reader: *BinaryReader,
+    allocator: std.mem.Allocator,
+) LoadError!ParsedExternName {
     const prefix = try reader.readByte();
     if (prefix > 0x02) return error.InvalidEncoding;
     const name = try reader.readName();
-    if (prefix == 0x02) {
-        // versionsuffix ::= len:<u32> vs:<semversuffix> — skip over it.
-        _ = try reader.readName();
+    if (prefix != 0x02) return .{ .name = name, .attributes = &.{} };
+
+    const count = try reader.readU32();
+    if (count == 0) return .{ .name = name, .attributes = &.{} };
+    if (count > 3) return error.InvalidEncoding;
+    const attributes = try allocator.alloc(ctypes.ExternNameAttribute, count);
+    errdefer allocator.free(attributes);
+    var seen_implements = false;
+    var seen_version_suffix = false;
+    var seen_external_id = false;
+    for (attributes) |*attr| {
+        const tag = try reader.readByte();
+        attr.* = switch (tag) {
+            0x00 => blk: {
+                if (seen_implements) return error.InvalidEncoding;
+                seen_implements = true;
+                break :blk .{ .implements = try reader.readName() };
+            },
+            0x01 => blk: {
+                if (seen_version_suffix) return error.InvalidEncoding;
+                seen_version_suffix = true;
+                break :blk .{ .version_suffix = try reader.readName() };
+            },
+            0x02 => blk: {
+                if (seen_external_id) return error.InvalidEncoding;
+                seen_external_id = true;
+                break :blk .{ .external_id = try reader.readName() };
+            },
+            else => return error.InvalidEncoding,
+        };
     }
-    return name;
+    return .{ .name = name, .attributes = attributes };
 }
 
-fn parseImport(reader: *BinaryReader) LoadError!ctypes.ImportDecl {
-    const name = try readExternName(reader);
+fn parseImport(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.ImportDecl {
+    const parsed = try readExternName(reader, allocator);
     const desc = try readExternDesc(reader);
-    return .{ .name = name, .desc = desc };
+    return .{ .name = parsed.name, .desc = desc, .attributes = parsed.attributes };
 }
 
-fn parseExport(reader: *BinaryReader) LoadError!ctypes.ExportDecl {
+fn parseExport(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.ExportDecl {
     // exportdecl (used inside component/instance type bodies):
-    //   en:<exportname'> ed:<externdesc>
-    const name = try readExternName(reader);
+    //   na:<nameattributes> ed:<externdesc>
+    const parsed = try readExternName(reader, allocator);
     const desc = try readExternDesc(reader);
-    return .{ .name = name, .desc = desc };
+    return .{ .name = parsed.name, .desc = desc, .attributes = parsed.attributes };
 }
 
 /// Parse a top-level `export` entry from the export section:
-///   export ::= en:<exportname'> si:<sortidx> ed?:<externdesc>?
+///   export ::= na:<nameattributes> si:<sortidx> ed?:<externdesc>?
 ///
 /// Distinct from `parseExport` (the declarator form used inside
 /// component/instance types), which has no sortidx and a mandatory descriptor.
-fn parseTopLevelExport(reader: *BinaryReader) LoadError!ctypes.ExportDecl {
-    const name = try readExternName(reader);
+fn parseTopLevelExport(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.ExportDecl {
+    const parsed = try readExternName(reader, allocator);
     const sort_idx = try readSortIdx(reader);
     const has_desc = try reader.readByte();
     const desc: ctypes.ExternDesc = switch (has_desc) {
@@ -1695,7 +2136,7 @@ fn parseTopLevelExport(reader: *BinaryReader) LoadError!ctypes.ExportDecl {
         0x01 => try readExternDesc(reader),
         else => return error.InvalidEncoding,
     };
-    return .{ .name = name, .desc = desc, .sort_idx = sort_idx };
+    return .{ .name = parsed.name, .desc = desc, .sort_idx = sort_idx, .attributes = parsed.attributes };
 }
 
 /// When a top-level export omits its externdesc, the sortidx itself describes
@@ -1795,11 +2236,9 @@ test "parseCanon: task.yield with cancel? = 0x00" {
     try std.testing.expectEqual(false, c.task_yield.cancellable);
 }
 
-test "parseCanon: task.yield with cancel? = 0x01 (cancellable)" {
+test "parseCanon: thread.yield rejects removed #716 cancel byte 0x01" {
     var reader = BinaryReader{ .data = &[_]u8{ 0x0c, 0x01 } };
-    const c = try parseCanon(&reader, std.testing.allocator);
-    try std.testing.expect(c == .task_yield);
-    try std.testing.expectEqual(true, c.task_yield.cancellable);
+    try std.testing.expectError(error.InvalidEncoding, parseCanon(&reader, std.testing.allocator));
 }
 
 test "parseCanon: task.yield rejects invalid cancel byte" {
@@ -2055,39 +2494,39 @@ test "parseCanon: explicit thread canon builtins (0x26..0x2d)" {
     var r_rl = BinaryReader{ .data = &[_]u8{0x28} };
     try std.testing.expect((try parseCanon(&r_rl, std.testing.allocator)).async_canon == .thread_resume_later);
 
-    // 0x29 thread.suspend cancel?=1
-    var r_sus = BinaryReader{ .data = &[_]u8{ 0x29, 0x01 } };
+    // 0x29..0x2d enforce trailing 0x00 byte per WebAssembly/component-model#716
+    var r_sus = BinaryReader{ .data = &[_]u8{ 0x29, 0x00 } };
     const c_sus = try parseCanon(&r_sus, std.testing.allocator);
     try std.testing.expect(c_sus.async_canon == .thread_suspend);
-    try std.testing.expectEqual(true, c_sus.async_canon.thread_suspend.cancellable);
+    try std.testing.expectEqual(false, c_sus.async_canon.thread_suspend.cancellable);
 
-    // 0x2a thread.suspend-then-resume cancel?=0
     var r_str = BinaryReader{ .data = &[_]u8{ 0x2a, 0x00 } };
     const c_str = try parseCanon(&r_str, std.testing.allocator);
     try std.testing.expect(c_str.async_canon == .thread_suspend_then_resume);
     try std.testing.expectEqual(false, c_str.async_canon.thread_suspend_then_resume.cancellable);
 
-    // 0x2b thread.yield-then-resume cancel?=1
-    var r_ytr = BinaryReader{ .data = &[_]u8{ 0x2b, 0x01 } };
+    var r_ytr = BinaryReader{ .data = &[_]u8{ 0x2b, 0x00 } };
     const c_ytr = try parseCanon(&r_ytr, std.testing.allocator);
     try std.testing.expect(c_ytr.async_canon == .thread_yield_then_resume);
-    try std.testing.expectEqual(true, c_ytr.async_canon.thread_yield_then_resume.cancellable);
+    try std.testing.expectEqual(false, c_ytr.async_canon.thread_yield_then_resume.cancellable);
 
-    // 0x2c thread.suspend-then-promote cancel?=0
     var r_stp = BinaryReader{ .data = &[_]u8{ 0x2c, 0x00 } };
     const c_stp = try parseCanon(&r_stp, std.testing.allocator);
     try std.testing.expect(c_stp.async_canon == .thread_suspend_then_promote);
     try std.testing.expectEqual(false, c_stp.async_canon.thread_suspend_then_promote.cancellable);
 
-    // 0x2d thread.yield-then-promote cancel?=1
-    var r_ytp = BinaryReader{ .data = &[_]u8{ 0x2d, 0x01 } };
+    var r_ytp = BinaryReader{ .data = &[_]u8{ 0x2d, 0x00 } };
     const c_ytp = try parseCanon(&r_ytp, std.testing.allocator);
     try std.testing.expect(c_ytp.async_canon == .thread_yield_then_promote);
-    try std.testing.expectEqual(true, c_ytp.async_canon.thread_yield_then_promote.cancellable);
+    try std.testing.expectEqual(false, c_ytp.async_canon.thread_yield_then_promote.cancellable);
 
-    // Invalid cancel? byte rejected
-    var r_bad = BinaryReader{ .data = &[_]u8{ 0x29, 0x02 } };
-    try std.testing.expectError(error.InvalidEncoding, parseCanon(&r_bad, std.testing.allocator));
+    // Non-zero trailing byte (including legacy 0x01) rejected on 0x29..0x2d
+    for ([_]u8{ 0x29, 0x2a, 0x2b, 0x2c, 0x2d }) |op| {
+        var r_one = BinaryReader{ .data = &[_]u8{ op, 0x01 } };
+        try std.testing.expectError(error.InvalidEncoding, parseCanon(&r_one, std.testing.allocator));
+        var r_two = BinaryReader{ .data = &[_]u8{ op, 0x02 } };
+        try std.testing.expectError(error.InvalidEncoding, parseCanon(&r_two, std.testing.allocator));
+    }
 }
 
 test "parseCanon: thread.spawn-{ref,indirect} and thread.available-parallelism (0x40..0x42)" {
@@ -2443,4 +2882,293 @@ test "loader #571: isPrimitiveValType discriminates primitives vs compound refs"
     try testing.expect(!isPrimitiveValType(.{ .type_idx = 0 }));
     try testing.expect(!isPrimitiveValType(.{ .list = 0 }));
     try testing.expect(!isPrimitiveValType(.{ .own = 0 }));
+}
+
+// ── WASI 0.3.1 map<K, V> (0x63) tests ───────────────────────────────────────
+
+test "load: map<string, u32> (0x63) decodes cleanly" {
+    const data = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        // section 7 (type), size=4, count=1: map(string=0x73, u32=0x79)
+        0x07, 0x04, 0x01, 0x63, 0x73, 0x79,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const comp = try load(&data, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), comp.types.len);
+    try std.testing.expect(comp.types[0] == .map);
+    try std.testing.expect(comp.types[0].map.key == .string);
+    try std.testing.expect(comp.types[0].map.value == .u32);
+}
+
+test "load: map rejects invalid direct and indirect keys" {
+    // Direct f32 key (0x76)
+    const bad_direct = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x04, 0x01, 0x63, 0x76, 0x79,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_direct, arena.allocator()));
+
+    // Indirect type alias to f64 (type 0 = f64, type 1 = map<type 0, u32>)
+    const bad_indirect_alias = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x05, 0x02, 0x75, 0x63, 0x00, 0x79,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_indirect_alias, arena.allocator()));
+
+    // Non-primitive compound key (type 0 = list<u8>, type 1 = map<type 0, u32>)
+    const bad_compound_key = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x06, 0x02, 0x70, 0x7D, 0x63, 0x00, 0x79,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_compound_key, arena.allocator()));
+}
+
+test "load: map rejects direct and transitive handle/async values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Direct error-context value (0x64)
+    const bad_errctx = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x04, 0x01, 0x63, 0x73, 0x64,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_errctx, arena.allocator()));
+
+    // Transitive resource handle value:
+    // type 0 = own<0> (0x69 0x00), type 1 = record { "h": type 0 }, type 2 = map<string, type 1>
+    const bad_transitive = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x0b, 0x03, 0x69, 0x00, 0x72, 0x01, 0x01,
+        'h',  0x00, 0x63, 0x73, 0x01,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_transitive, arena.allocator()));
+}
+
+// ── WASI 0.3.1 implements & @external-id (0x02 nameattributes) tests ────────
+
+test "load: 0x02 nameattributes decodes implements, version-suffix, and external-id" {
+    // Component with:
+    //   type 0: instance {} (0x42 0x00)
+    //   import "users" (implements "local:p/store@0.1.0") (external-id "user-db") : instance 0
+    const imp_name = "users";
+    const impl_iface = "local:p/store@0.1.0";
+    const ext_id = "user-db";
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try buf.appendSlice(std.testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00 });
+    // Section 7 (type): 1 empty instance type
+    try buf.appendSlice(std.testing.allocator, &.{ 0x07, 0x03, 0x01, 0x42, 0x00 });
+    // Build section 10 (import) body
+    var sec: std.ArrayListUnmanaged(u8) = .empty;
+    defer sec.deinit(std.testing.allocator);
+    try sec.append(std.testing.allocator, 0x01); // count=1
+    try sec.append(std.testing.allocator, 0x02); // nameattributes prefix 0x02
+    try sec.append(std.testing.allocator, @intCast(imp_name.len));
+    try sec.appendSlice(std.testing.allocator, imp_name);
+    try sec.append(std.testing.allocator, 0x02); // 2 attributes
+    // attr 0: implements (0x00)
+    try sec.append(std.testing.allocator, 0x00);
+    try sec.append(std.testing.allocator, @intCast(impl_iface.len));
+    try sec.appendSlice(std.testing.allocator, impl_iface);
+    // attr 1: external-id (0x02)
+    try sec.append(std.testing.allocator, 0x02);
+    try sec.append(std.testing.allocator, @intCast(ext_id.len));
+    try sec.appendSlice(std.testing.allocator, ext_id);
+    // externdesc: instance 0 (0x05 0x00)
+    try sec.appendSlice(std.testing.allocator, &.{ 0x05, 0x00 });
+    try buf.append(std.testing.allocator, 0x0a);
+    try buf.append(std.testing.allocator, @intCast(sec.items.len));
+    try buf.appendSlice(std.testing.allocator, sec.items);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const comp = try load(buf.items, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), comp.imports.len);
+    try std.testing.expectEqualStrings("users", comp.imports[0].name);
+    try std.testing.expectEqualStrings("local:p/store@0.1.0", comp.imports[0].implementsAttr().?);
+    try std.testing.expectEqualStrings("user-db", comp.imports[0].externalIdAttr().?);
+}
+
+test "load: 0x02 nameattributes rejects duplicate attribute kinds and unknown tags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Duplicate implements (0x00 twice)
+    const dup_impl = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x03, 0x01, 0x42, 0x00, 0x0a, 0x0d, 0x01,
+        0x02, 0x01, 'a',
+        0x02, // 2 attrs
+        0x00,
+        0x01,
+        'x',
+        0x00,
+        0x01,
+        'y',
+        0x05,
+        0x00,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&dup_impl, arena.allocator()));
+
+    // Unknown attr tag 0x03
+    const bad_tag = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00,
+        0x07, 0x03, 0x01, 0x42, 0x00, 0x0a, 0x0a, 0x01,
+        0x02, 0x01, 'a',
+        0x01, // 1 attr
+        0x03,
+        0x01,
+        'x',
+        0x05,
+        0x00,
+    };
+    try std.testing.expectError(error.InvalidEncoding, load(&bad_tag, arena.allocator()));
+}
+
+test "validateMap: cyclic record type graph rejects immediately without hang" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const payload = [_]u8{
+        0x02,
+        0x72,
+        0x02,
+        0x01,
+        'a',
+        0x00,
+        0x01,
+        'b',
+        0x00,
+        0x63,
+        0x73,
+        0x00,
+    };
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    try bytes.appendSlice(a, &[_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 });
+    try bytes.append(a, 0x07);
+    try bytes.append(a, payload.len);
+    try bytes.appendSlice(a, &payload);
+    try std.testing.expectError(error.InvalidEncoding, load(bytes.items, a));
+}
+
+test "loader: deeply nested component/instance types reject cleanly without stack overflow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    try body.append(a, 0x01);
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        try body.appendSlice(a, &[_]u8{ 0x42, 0x01, 0x01 });
+    }
+    try body.appendSlice(a, &[_]u8{ 0x42, 0x00 });
+
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    try bytes.appendSlice(a, &[_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 });
+    try bytes.append(a, 0x07);
+    var len = body.items.len;
+    while (true) {
+        var b: u8 = @intCast(len & 0x7f);
+        len >>= 7;
+        if (len != 0) b |= 0x80;
+        try bytes.append(a, b);
+        if (len == 0) break;
+    }
+    try bytes.appendSlice(a, body.items);
+    try std.testing.expectError(error.InvalidEncoding, load(bytes.items, a));
+}
+
+test "validateMap: rejects invalid map past 512 decls in nested instance type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const total_decls: usize = 520;
+    var decls = try a.alloc(ctypes.Decl, total_decls);
+    for (decls[0 .. total_decls - 1]) |*d| {
+        d.* = .{ .type = .{ .val = .u32 } };
+    }
+    decls[total_decls - 1] = .{ .type = .{ .map = .{ .key = .f32, .value = .u32 } } };
+    try std.testing.expectError(error.InvalidEncoding, validateMapInDecls(decls, a, 0));
+}
+
+test "readExternName: rejects attribute count > 3 before allocation" {
+    const data = [_]u8{
+        0x02, 0x03, 'f',  'o',  'o',
+        0x80, 0x80, 0x80, 0x80, 0x01,
+    };
+    var reader = BinaryReader{ .data = &data };
+    try std.testing.expectError(error.InvalidEncoding, readExternName(&reader, std.testing.allocator));
+}
+
+test "validateMap: nested instance rejects map key aliasing enclosing f32 via outer alias" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Outer scope:
+    //   type 0 = f32 (0x76)
+    //   type 1 = instance {
+    //     alias outer 1 0 (type)  -> slot 0 (resolves to outer f32!)
+    //     type map<slot 0, u32>   -> slot 1 (MUST reject!)
+    //   }
+    const payload = [_]u8{
+        0x02, // 2 top-level types
+        0x76, // type 0: f32
+        0x42, 0x02, // type 1: instance with 2 decls
+        // decl 0: alias (0x02) sort=type (0x03) target=outer (0x02) count=1 idx=0
+        0x02, 0x03,
+        0x02, 0x01,
+        0x00,
+        // decl 1: type (0x01) map (0x63) key=type_idx 0 value=u32 (0x79)
+        0x01,
+        0x63, 0x00,
+        0x79,
+    };
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    try bytes.appendSlice(a, &[_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 });
+    try bytes.append(a, 0x07);
+    try bytes.append(a, payload.len);
+    try bytes.appendSlice(a, &payload);
+    try std.testing.expectError(error.InvalidEncoding, load(bytes.items, a));
+}
+
+test "validateMap: nested instance rejects map value aliasing enclosing resource-bearing record" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Outer scope:
+    //   type 0 = record { h: own<0> } (uses own handle -> forbidden value)
+    //   type 1 = instance {
+    //     alias outer 1 0 (type)  -> slot 0 (resolves to outer record with own!)
+    //     type map<string, slot 0> -> slot 1 (MUST reject!)
+    //   }
+    const payload = [_]u8{
+        0x02,
+        0x72, 0x01, 0x01, 'h', 0x69, 0x00, // type 0: record { h: own<0> }
+        0x42, 0x02, // type 1: instance with 2 decls
+        0x02, 0x03, 0x02, 0x01, 0x00, // alias outer 1 0 (type)
+        0x01, 0x63, 0x73, 0x00, // type map<string, type_idx 0>
+    };
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    try bytes.appendSlice(a, &[_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 });
+    try bytes.append(a, 0x07);
+    try bytes.append(a, payload.len);
+    try bytes.appendSlice(a, &payload);
+    try std.testing.expectError(error.InvalidEncoding, load(bytes.items, a));
+}
+
+test "validateMap: rejects abstract imported type used as map key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Component type:
+    //   decl 0: import "k" (type (sub resource)) -> abstract slot 0
+    //   decl 1: type map<slot 0, u32> -> MUST reject!
+    const decls = [_]ctypes.Decl{
+        .{ .import = .{ .name = "k", .desc = .{ .type = .sub_resource } } },
+        .{ .type = .{ .map = .{ .key = .{ .type_idx = 0 }, .value = .u32 } } },
+    };
+    try std.testing.expectError(error.InvalidEncoding, validateMapInDecls(&decls, a, 0));
 }

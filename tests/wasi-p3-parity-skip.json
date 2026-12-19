@@ -1,4 +1,6 @@
 {
-  "_comment": "Wasmtime-parity skip-list for `scripts/diff-testsuite-reports.py` (issue #583 C1). Add an entry only for a wamr-pass / Wasmtime-fail delta with an upstream tracking URL; the gate fails when an entry becomes stale.",
-  "_last_polled": "2026-07-14 — Wasmtime 46.0.1 passes all 41 fixtures in wasi-testsuite prod/testsuite-base 7d0a7811, so the four v44.0.1 exceptions were retired."
+  "_comment": "Wasmtime-parity skip-list for `scripts/diff_testsuite_reports.zig` (issue #583 C1). Add an entry only for a wamr-pass / Wasmtime-fail delta with an upstream tracking URL; the gate fails when an entry becomes stale.",
+  "_last_polled": "2026-12-20 — WAMR passes all 55 fixtures in wasi-testsuite prod/testsuite-base de056c60 (WASI 0.3.2); Wasmtime 51.0.2 passes 53/55 with two upstream deltas documented below.",
+  "http-client-path-none": "tracking https://github.com/WebAssembly/WASI/issues/949 — Wasmtime 51.0.2 fails sending a request with `path-with-query: none` (`HTTP-request-URI-invalid`), also marked expected-fail in upstream `tests/wasi-testsuite/expectations/wasmtime/linux.toml`",
+  "http-request": "tracking https://github.com/bytecodealliance/wasmtime/pull/14747 — Wasmtime 51.0.2 rejects userinfo in `request.set_authority` (`user@1.2.3.4:80`), while wasi-testsuite `de056c60` `tests/rust/wasm32-wasip3/src/bin/http-request.rs:212` still asserts it succeeds"
 }

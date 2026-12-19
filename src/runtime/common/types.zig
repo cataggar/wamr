@@ -853,6 +853,8 @@ pub const TableElement = struct {
     value: Value,
     /// For funcref/nonfuncref: the originating module instance (for cross-module dispatch).
     module_inst: ?*ModuleInstance = null,
+    /// For AOT funcref/nonfuncref: the originating `*AotInstance` (for cross-module indirect calls/threads).
+    aot_inst: ?*anyopaque = null,
 
     /// Create a null element for a given ref type.
     pub fn nullForType(vt: ValType) TableElement {

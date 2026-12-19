@@ -2,7 +2,7 @@
     .name = .wamr,
     .version = "0.1.0",
     .fingerprint = 0xf0e1e3d4e985a2fc,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .wabt = .{
             .url = "git+https://github.com/cataggar/wabt.git#840ea5be8eaf17935bc901a265feae62aad2fa8d",

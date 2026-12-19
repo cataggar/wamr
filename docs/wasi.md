@@ -18,10 +18,14 @@ seam where each interface name is version-multiplexed onto the matching
   environ-inheritance behavioral mismatch and a flaky upstream fixture
   that compares clock reads without accounting for second rollover,
   not crashes).
-* P3 conformance and parity: all 41 `wasm32-wasip3` fixtures pass in
-  manifest AOT, no-sidecar JIT, and Wasmtime 46.0.1 after
-  [PR #908](https://github.com/cataggar/wamr/pull/908). The unfiltered
-  WAMR gates execute the full corpus in both runtime modes.
+* P3 conformance and parity: all 55 `wasm32-wasip3` fixtures from
+  `wasi-testsuite` `prod/testsuite-base` (`de056c60`, WASI 0.3.2) pass in
+  both manifest AOT and no-sidecar JIT; Wasmtime 51.0.2 passes 53 / 55
+  (`http-client-path-none` and `http-request` are documented upstream
+  deltas in `tests/wasi-p3-parity-skip.json`). Cumulative WASI 0.3.3
+  features (`map<K, V>`, `implements`/`@external-id`, cooperative
+  threading `0x26..0x2d`, `wasi:http/filter@0.3.3`, and
+  `wasi:clocks/timezone@0.3.x`) are gated by `zig build test-wasi-0-3-3`.
 * Curated component gate: `zig build wasi-p2-testsuite` — 5 / 5 passing
   (`zig-hello`, `zig-exit`, `zig-calculator-cmd`, `mixed-zig-rust-calc`,
   `zig-http`).
@@ -39,7 +43,7 @@ seam where each interface name is version-multiplexed onto the matching
 
 ## Status overview
 
-| Interface family | 0.2.x | 0.3.0 | One-line status |
+| Interface family | 0.2.x | 0.3.0–0.3.3 | One-line status |
 | ---------------- | :---: | :---: | --------------- |
 | `wasi:cli`         | ✅ | ✅ | Real stdio capture, env / args / exit / terminal stubs. |
 | `wasi:clocks`      | ✅ | ✅ | Monotonic + wall / system clock; `wait-for` / `wait-until` host-driven. |
@@ -102,7 +106,7 @@ correspond 1:1 with the WIT functions / methods / `[constructor]` /
 | `wasi:blobstore/container@0.2.0-draft` | 14 | unit tests (`#972 E2`) | `container` (`name`, `info`, `get-data`, `write-data`, `list-objects`, `delete-object`, `delete-objects`, `has-object`, `object-info`, `clear`, `[resource-drop]container`) + `stream-object-names` (`read-stream-object-names`, `skip-stream-object-names`, `[resource-drop]stream-object-names`). |
 | `wasi:blobstore/types@0.2.0-draft`     |  8 | unit tests (`#972 E2`) | `outgoing-value` (`new-outgoing-value`, `outgoing-value-write-body`, `finish`, `[resource-drop]outgoing-value`) + `incoming-value` (`incoming-value-consume-sync`, `incoming-value-consume-async`, `size`, `[resource-drop]incoming-value`) bridged to `wasi:io/streams`. |
 
-### WASI Preview 3 (0.3.0)
+### WASI Preview 3 (0.3.0–0.3.3)
 
 | Interface                                | Methods | Fixture coverage | Limitations / tracking |
 | ---------------------------------------- | ------: | ---------------- | ---------------------- |
@@ -115,6 +119,7 @@ correspond 1:1 with the WIT functions / methods / `[constructor]` /
 | `wasi:clocks/monotonic-clock@0.3.0`      |  4 | `wasi-p3-testsuite` | `wait-for` / `wait-until` host-driven (#558). |
 | `wasi:clocks/system-clock@0.3.0`         |  2 | `wasi-p3-testsuite` | Renamed from `wall-clock` (#483). |
 | `wasi:clocks/types@0.3.0`                |  0 | `wasi-p3-testsuite` | Type-only instance (#534). |
+| `wasi:clocks/timezone@0.3.x`             |  2 | `test-wasi-0-3-3` | `iana-id`, `utc-offset` (WASI 0.3.x). |
 | `wasi:random/random@0.3.0`               |  2 | `wasi-p3-testsuite` | — |
 | `wasi:random/insecure@0.3.0`             |  2 | `wasi-p3-testsuite` | — |
 | `wasi:random/insecure-seed@0.3.0`        |  1 | `wasi-p3-testsuite` | — |
@@ -124,11 +129,12 @@ correspond 1:1 with the WIT functions / methods / `[constructor]` /
 | `wasi:sockets/ip-name-lookup@0.3.0`      |  1 | `wasi-p3-testsuite` | — |
 | `wasi:http/types@0.3.0`                  | 40 | `wasi-p3-testsuite` (`http-*`) | Unified `request` / `response` resource (#487 / #568). |
 | `wasi:http/handler@0.3.0`                |  1 | `wasi-p3-testsuite` (`http-service`), unit tests (`#972 E1`) | Incoming-handler trampoline (#549 / #580); HTTP/1.1 keep-alive + chunked + trailers + 431/413 limits (#595); HTTP/2 (`h2c` prior-knowledge and TLS `h2` ALPN, RFC 9113 framing, RFC 7541 HPACK, flow control, stream multiplexing; `#972 E1`); HTTPS termination live — TLS 1.3 server handshake (RSA + ECDSA certs) via the `cataggar/tls.zig` dependency (#799). |
-| `wasi:http/client@0.3.0`                 |  1 | `wasi-p3-testsuite` (`http-request`, `http-fields`) | Outbound; async state machine (#583 A2 / #590). |
+| `wasi:http/client@0.3.x`                 |  1 | `wasi-p3-testsuite` (`http-client*`, `http-request`, `http-fields`) | Outbound HTTP/HTTPS; concurrent body streaming, chunked request/response trailers, and deferred tx-future settlement. |
+| `wasi:http/filter-handler@0.3.3`         |  2 | `test-wasi-0-3-3` | Experimental WASI 0.3.3 HTTP filter world (`handle-request` with `filter-action::{forward,respond}` + `handle-response`). |
 
 `wasi-testsuite-expectations.toml` carries the narrow Preview-1 exceptions.
 `wasi-p3-testsuite-expectations.toml` currently carries no exclusions.
-The unfiltered P3 contract asserts that all 41 fixtures execute and pass, so
+The unfiltered P3 contract asserts that all 55 fixtures execute and pass, so
 either expectation file cannot make the P3 result appear green by excluding
 its corpus. Direct invocations of `scripts/wasi_p3_profile.zig` require
 `zig build build-wasi-p3-unfiltered` first, outside the measured samples.
@@ -525,10 +531,10 @@ session while an unlocked stream callback is running.
 
 ### Conformance & CI (section C)
 
-* **Wasmtime parity matrix.** Completed by
-  [PR #908](https://github.com/cataggar/wamr/pull/908): CI runs the same
-  41-fixture Preview 3 corpus through manifest AOT, no-sidecar JIT, and
-  Wasmtime 46.0.1. All three modes pass 41 / 41 with zero parity deltas.
+* **Wasmtime parity matrix.** CI runs the 55-fixture `prod/testsuite-base`
+  (`de056c60`, WASI 0.3.2) Preview 3 corpus through manifest AOT,
+  no-sidecar JIT, and Wasmtime 51.0.2. WAMR passes 55 / 55 in both AOT and
+  JIT; Wasmtime 51.0.2 passes 53 / 55 with two documented upstream deltas.
   ([#583 C1](https://github.com/cataggar/wamr/issues/583))
 * **Stable host-import audit.** Refreshed for `#972`: 380 / 381
   methods are implemented (99.7 %), with no missing stable imports.
@@ -553,9 +559,10 @@ $ pip install -r tests/wasi-testsuite/test-runner/requirements.txt
 ```console
 $ zig build wasi-testsuite                            # WASI Preview 1 — 70 / 72
 $ zig build wasi-p2-testsuite                         # Curated components — 5 / 5
-$ zig build wasi-p3-testsuite                         # Preview 3 AOT — 41 / 41
-$ zig build wasi-p3-testsuite-jit -Djit=true          # Preview 3 JIT — 41 / 41
-$ zig build wasi-p3-testsuite-wasmtime                # Wasmtime 46.0.1 — 41 / 41
+$ zig build wasi-p3-testsuite-unfiltered              # Preview 3 AOT — 55 / 55
+$ zig build wasi-p3-testsuite-jit-unfiltered -Djit=true # Preview 3 JIT — 55 / 55
+$ zig build wasi-p3-parity                            # WAMR vs Wasmtime 51.0.2 parity
+$ zig build test-wasi-0-3-3                           # WASI 0.3.3 cumulative features
 $ zig build test-wasi-threads -Daot=false             # Feature-disabled ABI
 $ zig build test-wasi-threads -Dlib_wasi_threads=true -Daot=false
                                                        # Preview-1 interpreter threads

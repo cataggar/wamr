@@ -1,0 +1,17 @@
+{
+  "name": "wamr (Ubuntu 26.04)",
+  "image": "mcr.microsoft.com/mirror/docker/library/ubuntu:resolute",
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {
+      "username": "codespace",
+      "upgradePackages": false
+    },
+    "ghcr.io/devcontainers/features/sshd:1": {
+      "version": "latest"
+    },
+    "ghcr.io/devcontainers/features/git:1": {},
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "remoteUser": "codespace",
+  "postCreateCommand": "bash .devcontainer/setup.sh"
+}

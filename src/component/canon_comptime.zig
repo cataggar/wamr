@@ -288,6 +288,31 @@ pub fn String(comptime T: type) type {
     };
 }
 
+/// Companion wrapper for WIT `map<K, V>` (WASI 0.3.1).
+/// Per CanonicalABI.md, `despecialize(MapType(K, V)) = ListType(TupleType([K, V]))`,
+/// so on the wire `WitMap(K, V)` lowers/lifts identically to a slice of `{ key: K, value: V }`.
+pub fn WitMap(comptime K: type, comptime V: type) type {
+    return struct {
+        pub const is_wit_map = true;
+        pub const KeyType = K;
+        pub const ValueType = V;
+        pub const Entry = struct {
+            key: K,
+            value: V,
+        };
+
+        entries: []const Entry,
+
+        pub fn init(entries: []const Entry) @This() {
+            return .{ .entries = entries };
+        }
+
+        pub fn slice(self: @This()) []const Entry {
+            return self.entries;
+        }
+    };
+}
+
 /// Errors produced by Canonical ABI memory validation, UTF-8 checking,
 /// discriminant decoding, resource table operations, and core execution.
 pub const Error = error{
@@ -345,6 +370,10 @@ fn isGenericWitString(comptime T: type) bool {
     return isWitString(T) and @hasField(T, "slice") and !@hasField(T, "bytes");
 }
 
+fn isWitMap(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_wit_map") and T.is_wit_map;
+}
+
 // ============================================================================
 // Section 3: Comptime Type Layout & Flat Representation Engine
 // ============================================================================
@@ -389,7 +418,7 @@ pub fn variantDiscSize(comptime num_cases: usize) u32 {
 pub fn isBlittable(comptime T: type, comptime arch: Arch) bool {
     return comptime blk: {
         _ = arch;
-        if (T == Char or isWitResult(T) or isWitHandle(T) or isWitString(T)) break :blk false;
+        if (T == Char or isWitResult(T) or isWitHandle(T) or isWitString(T) or isWitMap(T)) break :blk false;
         break :blk switch (@typeInfo(T)) {
             .int => |info| switch (info.bits) {
                 8, 16, 32, 64 => true,
@@ -440,7 +469,7 @@ pub fn layoutOf(comptime T: type, comptime arch: Arch) TypeLayout {
             };
         }
 
-        if (isWitString(T)) {
+        if (isWitString(T) or isWitMap(T)) {
             break :outer .{
                 .size = ptr_size * 2,
                 .align_ = ptr_align,
@@ -1090,6 +1119,16 @@ pub fn storeToMemory(
         return;
     }
 
+    if (comptime isWitMap(T)) {
+        const AddrT = arch.AddrInt();
+        const ptr_align: u32 = if (arch == .wasm64) 8 else 4;
+        const ptr_size: u64 = if (arch == .wasm64) 8 else 4;
+        const stored = try storeSliceData(T.Entry, arch, ctx, val.entries);
+        try ctx.writeInt(AddrT, base_u64, @intCast(stored.ptr), ptr_align);
+        try ctx.writeInt(AddrT, base_u64 + ptr_size, @intCast(stored.len), ptr_align);
+        return;
+    }
+
     if (comptime isWitResult(T)) {
         const pay_off = base_offset + comptime variantPayloadOffset(T, arch);
         switch (val.payload) {
@@ -1264,6 +1303,11 @@ pub fn loadFromMemory(
     if (comptime isGenericWitString(T)) {
         const bytes = try loadSliceData(u8, arch, ctx, base_offset, true);
         return T{ .slice = bytes };
+    }
+
+    if (comptime isWitMap(T)) {
+        const entries = try loadSliceData(T.Entry, arch, ctx, base_offset, false);
+        return T{ .entries = entries };
     }
 
     if (comptime isWitResult(T)) {
@@ -1540,6 +1584,16 @@ pub fn lowerToFlat(
         };
     }
 
+    if (comptime isWitMap(T)) {
+        const FlatAddr = arch.FlatAddrType();
+        const AddrU = arch.AddrInt();
+        const stored = try storeSliceData(T.Entry, arch, ctx, val.entries);
+        return .{
+            @as(FlatAddr, @bitCast(@as(AddrU, @intCast(stored.ptr)))),
+            @as(FlatAddr, @bitCast(@as(AddrU, @intCast(stored.len)))),
+        };
+    }
+
     if (comptime isWitResult(T)) {
         return lowerVariantLikeResult(T.OkType, T.ErrType, arch, ctx, val.payload);
     }
@@ -1748,6 +1802,14 @@ pub fn liftFromFlat(
         const raw_len: u64 = @intCast(@as(AddrU, @bitCast(flat[1])));
         const bytes = try loadSliceFromPtrLen(u8, arch, ctx, raw_ptr, raw_len, true);
         return T{ .slice = bytes };
+    }
+
+    if (comptime isWitMap(T)) {
+        const AddrU = arch.AddrInt();
+        const raw_ptr: u64 = @intCast(@as(AddrU, @bitCast(flat[0])));
+        const raw_len: u64 = @intCast(@as(AddrU, @bitCast(flat[1])));
+        const entries = try loadSliceFromPtrLen(T.Entry, arch, ctx, raw_ptr, raw_len, false);
+        return T{ .entries = entries };
     }
 
     if (comptime isWitResult(T)) {
@@ -2739,6 +2801,16 @@ pub fn interfaceValueToZig(
         return T{ .slice = bytes };
     }
 
+    if (comptime isWitMap(T)) {
+        const pl: abi.InterfaceValue.PtrLen = switch (iv) {
+            .map => |m| m,
+            .list => |l| l,
+            else => return error.InvalidDiscriminant,
+        };
+        const entries = try loadSliceFromPtrLen(T.Entry, arch, ctx, pl.ptr, pl.len, false);
+        return T{ .entries = entries };
+    }
+
     if (comptime isWitResult(T)) {
         switch (iv) {
             .result_val => |rv| {
@@ -2829,6 +2901,7 @@ pub fn interfaceValueToZig(
             const pl: abi.InterfaceValue.PtrLen = switch (iv) {
                 .string => |s| s,
                 .list => |l| l,
+                .map => |m| m,
                 else => return error.InvalidDiscriminant,
             };
             const is_str = (comptime ptr.child == u8) and (iv == .string);
@@ -2950,6 +3023,14 @@ pub fn zigToInterfaceValue(
         try validateStringBytes(ctx, val.slice, true);
         const stored = try storeSliceData(u8, arch, ctx, val.slice);
         return .{ .string = .{
+            .ptr = std.math.cast(u32, stored.ptr) orelse return error.OutOfBounds,
+            .len = std.math.cast(u32, stored.len) orelse return error.OutOfBounds,
+        } };
+    }
+
+    if (comptime isWitMap(T)) {
+        const stored = try storeSliceData(T.Entry, arch, ctx, val.entries);
+        return .{ .map = .{
             .ptr = std.math.cast(u32, stored.ptr) orelse return error.OutOfBounds,
             .len = std.math.cast(u32, stored.len) orelse return error.OutOfBounds,
         } };
@@ -4127,4 +4208,49 @@ test "callTypedExport: calls lifted guest export on ComponentInstance via CallFr
 
     const sum = try callTypedExport(fn (i32, i32) i32, .{}, ci, "add", .{ 19, 23 }, testing.allocator);
     try testing.expectEqual(@as(i32, 42), sum);
+}
+
+test "WitMap<WitString, u32> comptime Canonical ABI round-trip (WASI 0.3.1)" {
+    const M = WitMap(WitString, u32);
+    const layout = comptime layoutOf(M, .wasm32);
+    try std.testing.expectEqual(@as(u64, 8), layout.size);
+    try std.testing.expectEqual(@as(u32, 4), layout.align_);
+    try std.testing.expectEqual(@as(usize, 2), layout.flat_types.len);
+    try std.testing.expect(layout.needs_realloc);
+
+    var mem: [512]u8 = @splat(0);
+    var bump = BumpAllocator.init(64, mem.len);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = bump.memoryContext(&mem, arena.allocator());
+
+    const entries = [_]M.Entry{
+        .{ .key = WitString.init("alpha"), .value = 10 },
+        .{ .key = WitString.init("beta"), .value = 20 },
+    };
+    const original = M.init(&entries);
+
+    // Memory round-trip
+    try storeToMemory(M, .wasm32, &ctx, 0, original);
+    const from_mem = try loadFromMemory(M, .wasm32, &ctx, 0);
+    try std.testing.expectEqual(@as(usize, 2), from_mem.entries.len);
+    try std.testing.expectEqualStrings("alpha", from_mem.entries[0].key.slice());
+    try std.testing.expectEqual(@as(u32, 10), from_mem.entries[0].value);
+    try std.testing.expectEqualStrings("beta", from_mem.entries[1].key.slice());
+    try std.testing.expectEqual(@as(u32, 20), from_mem.entries[1].value);
+
+    // Flat round-trip
+    const flat = try lowerToFlat(M, .wasm32, &ctx, original);
+    const from_flat = try liftFromFlat(M, .wasm32, &ctx, flat);
+    try std.testing.expectEqual(@as(usize, 2), from_flat.entries.len);
+    try std.testing.expectEqualStrings("beta", from_flat.entries[1].key.slice());
+    try std.testing.expectEqual(@as(u32, 20), from_flat.entries[1].value);
+
+    // InterfaceValue round-trip
+    const iv = try zigToInterfaceValue(M, .wasm32, &ctx, original, arena.allocator());
+    try std.testing.expect(iv == .map);
+    const from_iv = try interfaceValueToZig(M, .wasm32, &ctx, iv);
+    try std.testing.expectEqual(@as(usize, 2), from_iv.entries.len);
+    try std.testing.expectEqualStrings("alpha", from_iv.entries[0].key.slice());
+    try std.testing.expectEqual(@as(u32, 10), from_iv.entries[0].value);
 }

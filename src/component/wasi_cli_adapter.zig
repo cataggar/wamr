@@ -853,12 +853,21 @@ const http_p3_local_types = [_]ctypes.TypeDef{
     .{ .result = .{ .ok = null, .err = .{ .variant = 9 } } }, // 11: result<_, error-code>
     .{ .option = .{ .inner = .{ .own = 0 } } }, // 12: option<own<trailers>>
     .{ .result = .{ .ok = .{ .type_idx = 12 }, .err = .{ .variant = 9 } } }, // 13: result<option<own<trailers>>, error-code>
+    .{ .variant = .{ .cases = &http_p3_filter_action_cases } }, // 14: variant filter-action (WASI 0.3.3)
+    .{ .result = .{ .ok = .{ .variant = 14 }, .err = .{ .variant = 9 } } }, // 15: result<filter-action, error-code>
+};
+
+const http_p3_filter_action_cases = [_]ctypes.Case{
+    .{ .name = "forward", .type = .{ .own = 0 } },
+    .{ .name = "respond", .type = .{ .own = 0 } },
 };
 
 const HTTP_P3_ERROR_CODE_VARIANT_IDX: u32 = 9;
 const HTTP_P3_RESULT_CLIENT_SEND_IDX: u32 = 10;
 const HTTP_P3_RESULT_UNIT_ERR_IDX: u32 = 11;
 const HTTP_P3_RESULT_OPTION_TRAILERS_IDX: u32 = 13;
+const HTTP_P3_FILTER_ACTION_VARIANT_IDX: u32 = 14;
+const HTTP_P3_RESULT_FILTER_ACTION_IDX: u32 = 15;
 
 fn httpP3TypeRegistry() abi.TypeRegistry {
     return abi.TypeRegistry.fromTypes(&http_p3_local_types);
@@ -878,10 +887,17 @@ const HttpP3AsyncReturn = enum {
     /// `result<own<response>, error-code>` — `client.send` /
     /// `handler.handle` err arm.
     client_send_err,
+    /// `result<_, error-code>` — request/response transmission future.
+    unit_ok,
+    unit_err,
+    /// `result<option<own<trailers>>, error-code>` — trailers future.
+    trailers_ok_none,
 
     pub fn valType(self: HttpP3AsyncReturn) ctypes.ValType {
         return switch (self) {
             .client_send_ok, .client_send_err => .{ .result = HTTP_P3_RESULT_CLIENT_SEND_IDX },
+            .unit_ok, .unit_err => .{ .result = HTTP_P3_RESULT_UNIT_ERR_IDX },
+            .trailers_ok_none => .{ .result = HTTP_P3_RESULT_OPTION_TRAILERS_IDX },
         };
     }
 };
@@ -1427,8 +1443,7 @@ pub const IpCidr = union(enum) {
     }
 
     /// Same-family bit-prefix match. Mixed families never match — IPv4-
-    /// mapped IPv6 addresses are matched as IPv6 only (callers receive an
-    /// `IpAddress` already discriminated by the wasi:sockets layer).
+    /// mapped IPv6 unwrapping is applied at the policy layer (`templateAllows`).
     pub fn containsAddr(self: IpCidr, addr: std.Io.net.IpAddress) bool {
         return switch (self) {
             .ip4 => |c| switch (addr) {
@@ -1729,6 +1744,7 @@ pub const HttpFetchOutcome = union(enum) {
         status: u16,
         body: []u8,
         headers: []HttpFieldEntry,
+        trailers: []HttpFieldEntry = &.{},
     },
     /// Transport / TLS / parse failure mapped to a
     /// `wasi:http/types.error-code` discriminant.
@@ -1801,6 +1817,10 @@ fn isTransportManagedHeader(name: []const u8) bool {
 /// future the guest awaits (#488 cancel-propagation pattern). (#583 A2)
 pub const PendingHttpFetchShared = struct {
     done: std.atomic.Value(bool) = .{ .raw = false },
+    /// Flipped as soon as the outbound request body/trailers have flushed on
+    /// the wire so `Request::new`'s transmission future can settle before
+    /// waiting for a slow/streaming response body.
+    tx_done: std.atomic.Value(bool) = .{ .raw = false },
     cancelled: std.atomic.Value(bool) = .{ .raw = false },
     /// Worker fetches into this slot once before flipping `done`.
     /// Adapter takes ownership of `success.body` on settle and frees
@@ -2010,11 +2030,40 @@ pub const PendingHttpFetch = struct {
 /// The worker thread (`httpFetchWorker`) and the shared coordination
 /// block (`PendingHttpFetchShared`) are reused unchanged from the
 /// P2 path; only the settle side differs.
+/// Deferred request state held while a guest's concurrent `spawn_local` task
+/// is still writing the `body` stream or `trailers` future for `client.send`.
+pub const StagedHttpFetchP3 = struct {
+    url: []u8,
+    method: std.http.Method,
+    header_names: [][]u8,
+    header_values: [][]u8,
+    header_buf: []std.http.Header,
+    options: HttpFetchOptions,
+    body_stream_handle: ?u32,
+    trailers_future_handle: u32,
+    staged_body: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn deinit(self: *StagedHttpFetchP3, allocator: Allocator) void {
+        allocator.free(self.url);
+        for (self.header_names) |n| allocator.free(n);
+        for (self.header_values) |v| allocator.free(v);
+        allocator.free(self.header_names);
+        allocator.free(self.header_values);
+        allocator.free(self.header_buf);
+        self.staged_body.deinit(allocator);
+    }
+};
+
 pub const PendingHttpFetchP3 = struct {
     armed: std.atomic.Value(bool) = .{ .raw = false },
+    /// Entry-level cancellation flag observed by both staged (`shared == null`)
+    /// and active worker fetches on `task.cancel` or future drop.
+    cancelled: std.atomic.Value(bool) = .{ .raw = false },
     /// Handle into `ComponentInstance.futures` of the async-future
     /// the guest is awaiting via `canon.lower (async)`.
     future_handle: u32,
+    /// Optional request transmission-result future (`Request::new`'s second tuple item).
+    tx_future_handle: ?u32 = null,
     /// `ComponentInstance` that owns the future slot. Stored so the
     /// drainer can write the canonical-ABI bytes back to the guest's
     /// `async_lower_retptr` and fire its WaitableSet wakeup. Borrowed
@@ -2029,6 +2078,9 @@ pub const PendingHttpFetchP3 = struct {
     /// Heap-allocated coordination block — outlives both threads up
     /// to the post-join free in `drainPendingHttpFetchesP3` / `deinit`.
     shared: ?*PendingHttpFetchShared,
+    /// Non-null while waiting for guest body stream EOF / trailers future
+    /// settlement before launching the outbound HTTP worker thread.
+    staging: ?*StagedHttpFetchP3 = null,
 };
 
 /// Snapshot of an `OutgoingRequest` plus body bytes that the worker
@@ -2051,6 +2103,13 @@ const HttpFetchRequest = struct {
     headers_values: [][]u8,
     /// Optional request body bytes, owned host-allocated.
     payload: ?[]u8,
+    /// Optional request trailer headers (forces Transfer-Encoding: chunked).
+    trailers_buf: []std.http.Header = &.{},
+    trailers_names: [][]u8 = &.{},
+    trailers_values: [][]u8 = &.{},
+    use_chunked: bool = false,
+    /// Snapshotted CIDR allow-list enforced on initial connect and every redirect hop.
+    allow_list: []IpCidr = &.{},
     /// The `PendingHttpFetchShared` slot the worker will publish
     /// its outcome through.
     shared: *PendingHttpFetchShared,
@@ -2062,6 +2121,12 @@ const HttpFetchRequest = struct {
         self.allocator.free(self.headers_names);
         self.allocator.free(self.headers_values);
         self.allocator.free(self.headers_buf);
+        for (self.trailers_names) |n| self.allocator.free(n);
+        for (self.trailers_values) |v| self.allocator.free(v);
+        if (self.trailers_names.len > 0) self.allocator.free(self.trailers_names);
+        if (self.trailers_values.len > 0) self.allocator.free(self.trailers_values);
+        if (self.trailers_buf.len > 0) self.allocator.free(self.trailers_buf);
+        if (self.allow_list.len > 0) self.allocator.free(self.allow_list);
         if (self.payload) |p| self.allocator.free(p);
     }
 };
@@ -3246,7 +3311,7 @@ fn mapFsError(err: anyerror) FsErrorCode {
 /// returns. Several variants carry payloads in the WIT (option<u64>,
 /// option<string>, etc.); the adapter only ever returns no-payload
 /// codes from default-deny stubs, so payload handling is deferred.
-const HttpErrorCode = enum(u32) {
+pub const HttpErrorCode = enum(u32) {
     DNS_timeout = 0,
     DNS_error = 1,
     destination_not_found = 2,
@@ -3336,7 +3401,7 @@ fn mapHttpFetchError(err: anyerror) HttpErrorCode {
         // cancel lane can also surface from paths that map errors
         // generically, and every one of them must agree with the
         // drainer's `HTTP_request_denied` disposition.
-        error.HttpFetchCancelled => .HTTP_request_denied,
+        error.HttpFetchCancelled, error.HttpRequestDenied => .HTTP_request_denied,
         error.AccessDenied => .destination_IP_prohibited,
 
         // ── TLS (ConnectTcpError remaps `Connection.Tls.create` failures
@@ -3347,6 +3412,7 @@ fn mapHttpFetchError(err: anyerror) HttpErrorCode {
 
         // ── DNS / name resolution (`HostName.LookupError`) ─────────────────
         error.UnknownHostName,
+        error.NameTooLong,
         error.NameServerFailure,
         error.InvalidDnsARecord,
         error.InvalidDnsAAAARecord,
@@ -3399,6 +3465,7 @@ fn mapHttpFetchError(err: anyerror) HttpErrorCode {
 const HttpLowLevelFetchResult = struct {
     status: u16,
     headers: []HttpFieldEntry,
+    trailers: []HttpFieldEntry = &.{},
     body: []u8,
 };
 
@@ -3596,16 +3663,71 @@ fn httpClientConnectBeforeDeadline(
 /// drives redirects itself and routes every hop back through this
 /// function, instead of letting `Request.receiveHead` reconnect via
 /// the untimed `Client.connect`.
+fn httpResolveAndVetIp(
+    io: std.Io,
+    host_str: []const u8,
+    port: u16,
+    allow_list: []const IpCidr,
+) anyerror!std.Io.net.IpAddress {
+    if (std.Io.net.IpAddress.parse(host_str, port)) |ip_addr| {
+        if (!WasiCliAdapter.templateAllows(allow_list, ip_addr)) return error.AccessDenied;
+        return ip_addr;
+    } else |_| {}
+
+    const host = std.Io.net.HostName.init(host_str) catch return error.UnknownHostName;
+    var queue_buf: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&queue_buf);
+    try host.lookup(io, &queue, .{ .port = port });
+
+    var chosen: ?std.Io.net.IpAddress = null;
+    while (queue.getOneUncancelable(io)) |item| {
+        switch (item) {
+            .address => |addr| {
+                if (!WasiCliAdapter.templateAllows(allow_list, addr)) return error.AccessDenied;
+                if (chosen == null) chosen = addr;
+            },
+            .canonical_name => {},
+        }
+    } else |drain_err| switch (drain_err) {
+        error.Closed => {},
+    }
+    return chosen orelse error.UnknownHostName;
+}
+
+fn formatIpLiteralHost(addr: std.Io.net.IpAddress, buf: *[64]u8) ![]const u8 {
+    return switch (addr) {
+        .ip4 => |v4| std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+            v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3],
+        }),
+        .ip6 => |v6| blk: {
+            var groups: [8]u16 = undefined;
+            for (0..8) |i| {
+                groups[i] = std.mem.readInt(u16, v6.bytes[i * 2 ..][0..2], .big);
+            }
+            break :blk std.fmt.bufPrint(buf, "{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}", .{
+                groups[0], groups[1], groups[2], groups[3],
+                groups[4], groups[5], groups[6], groups[7],
+            });
+        },
+    };
+}
+
 fn httpClientConnectWithTimeout(
     client: *std.http.Client,
     uri: std.Uri,
+    allow_list: ?[]const IpCidr,
     timeout: std.Io.Timeout,
     cancelled: ?*std.atomic.Value(bool),
 ) anyerror!*std.http.Client.Connection {
-    // Convert once so name lookup, TCP connection, and synchronous
-    // setup consume one budget rather than resetting the duration.
+    // Convert once so name lookup, CIDR vetting, TCP connect, and TLS
+    // handshake consume one budget and perform at most one DNS resolution
+    // (eliminating DNS-rebinding TOCTOU).
     const deadline = timeout.toDeadline(client.io);
-    const protocol = std.http.Client.Protocol.fromUri(uri) orelse
+    const protocol: std.http.Client.Protocol = if (asciiEqualIgnoreCase(uri.scheme, "http"))
+        .plain
+    else if (asciiEqualIgnoreCase(uri.scheme, "https"))
+        .tls
+    else
         return error.UnsupportedUriScheme;
 
     if (protocol == .tls and client.now == null) {
@@ -3620,20 +3742,44 @@ fn httpClientConnectWithTimeout(
         std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
     }
 
-    var host_name_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try std.Io.net.HostName.fromUri(uri, &host_name_buffer);
+    const host_str = uriHostSlice(uri) orelse return error.UriMissingHost;
+    if (host_str.len == 0) return error.UriMissingHost;
     const port: u16 = uri.port orelse switch (protocol) {
         .plain => 80,
         .tls => 443,
     };
+
+    var host_name_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+    const original_host = std.Io.net.HostName.fromUri(uri, &host_name_buffer) catch |err| blk: {
+        // IPv6 bracketed literals fail RFC 1123 `HostName.validate` (due to ':')
+        // but are handled natively by `IpAddress.parse` / `HostName{ .bytes }`.
+        if (std.Io.net.IpAddress.parse(host_str, port)) |_| {
+            break :blk std.Io.net.HostName{ .bytes = host_str };
+        } else |_| return err;
+    };
+
+    var ip_buf: [64]u8 = undefined;
+    const dial_host: std.Io.net.HostName = if (allow_list) |cidrs| blk: {
+        if (cidrs.len == 0) break :blk original_host;
+        const vetted = try httpRunWithOptionalDeadline(
+            httpResolveAndVetIp,
+            client.io,
+            deadline,
+            cancelled,
+            .{ client.io, host_str, port, cidrs },
+        );
+        const ip_text = try formatIpLiteralHost(vetted, &ip_buf);
+        break :blk std.Io.net.HostName{ .bytes = ip_text };
+    } else original_host;
+
     return httpClientConnectBeforeDeadline(
         client,
         .{
-            .host = host,
+            .host = dial_host,
             .port = port,
             .protocol = protocol,
-            // Ignored by Zig 0.16, but retained for forward
-            // compatibility. The Select race enforces it today.
+            .proxied_host = original_host,
+            .proxied_port = port,
             .timeout = deadline,
         },
         deadline,
@@ -3836,6 +3982,127 @@ fn httpRedirectMethod(status: std.http.Status, method: std.http.Method) std.http
 /// payload-free requests follow up to `http_max_redirect_hops` hops
 /// and then fail with `error.TooManyHttpRedirects`, requests carrying a
 /// payload are never redirected and surface the 3xx response as-is.
+const max_http_trailers_count: usize = 256;
+const http_max_staged_body_bytes: usize = 64 * 1024 * 1024;
+
+fn isForbiddenOutboundTrailerName(name: []const u8) bool {
+    if (WasiCliAdapter.isHopByHopOrFramingHeader(name)) return true;
+    const extra = [_][]const u8{
+        "authorization",
+        "content-encoding",
+        "content-type",
+        "content-range",
+        "max-forwards",
+        "range",
+    };
+    for (extra) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    }
+    return false;
+}
+
+fn isSensitiveCrossOriginHeader(name: []const u8) bool {
+    return asciiEqualIgnoreCase(name, "authorization") or
+        asciiEqualIgnoreCase(name, "proxy-authorization") or
+        asciiEqualIgnoreCase(name, "cookie");
+}
+
+fn uriEffectivePort(uri: std.Uri) u16 {
+    if (uri.port) |p| return p;
+    if (asciiEqualIgnoreCase(uri.scheme, "https")) return 443;
+    return 80;
+}
+
+fn uriHostSlice(uri: std.Uri) ?[]const u8 {
+    const h = uri.host orelse return null;
+    const raw = switch (h) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    if (raw.len >= 2 and raw[0] == '[' and raw[raw.len - 1] == ']') {
+        return raw[1 .. raw.len - 1];
+    }
+    return raw;
+}
+
+fn urisSameOrigin(a: std.Uri, b: std.Uri) bool {
+    if (!asciiEqualIgnoreCase(a.scheme, b.scheme)) return false;
+    if (uriEffectivePort(a) != uriEffectivePort(b)) return false;
+    const ha = uriHostSlice(a) orelse return false;
+    const hb = uriHostSlice(b) orelse return false;
+    return asciiEqualIgnoreCase(ha, hb);
+}
+
+/// Enforce the configured `--allow-net` CIDR allow-list against a target URI
+/// before connecting (both initial request and every redirect hop).
+fn httpVerifyUriAllowedByCidrs(allow_list: []const IpCidr, io: std.Io, uri: std.Uri) !void {
+    if (allow_list.len == 0) return;
+    const host_str = uriHostSlice(uri) orelse return error.UriMissingHost;
+    if (host_str.len == 0) return error.UriMissingHost;
+    const port = uriEffectivePort(uri);
+
+    if (std.Io.net.IpAddress.parse(host_str, port)) |ip_addr| {
+        if (!WasiCliAdapter.templateAllows(allow_list, ip_addr)) return error.AccessDenied;
+        return;
+    } else |_| {}
+
+    const host = std.Io.net.HostName.init(host_str) catch return error.UnknownHostName;
+    var queue_buf: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&queue_buf);
+    try host.lookup(io, &queue, .{ .port = port });
+
+    var saw_any = false;
+    while (queue.getOneUncancelable(io)) |item| {
+        switch (item) {
+            .address => |addr| {
+                saw_any = true;
+                if (!WasiCliAdapter.templateAllows(allow_list, addr)) return error.AccessDenied;
+            },
+            .canonical_name => {},
+        }
+    } else |drain_err| switch (drain_err) {
+        error.Closed => {},
+    }
+    if (!saw_any) return error.UnknownHostName;
+}
+
+/// Panic-free parser for raw HTTP/1.1 chunked trailer bytes (`reader.trailers`).
+/// Unlike Zig 0.17.1 `std.http.HeaderIterator.next()`, this handles empty slices,
+/// bare `\n\n` line endings, and malformed lines without unwrapping null,
+/// validates field names/values, strips framing headers, and enforces size caps.
+fn parseHttpTrailerBlock(
+    allocator: Allocator,
+    raw_trailers: []const u8,
+    out: *std.ArrayListUnmanaged(HttpFieldEntry),
+) !void {
+    if (raw_trailers.len == 0) return;
+    var total_bytes: usize = 0;
+    var pos: usize = 0;
+    while (pos < raw_trailers.len) {
+        const nl = std.mem.indexOfScalarPos(u8, raw_trailers, pos, '\n') orelse raw_trailers.len;
+        var line = raw_trailers[pos..nl];
+        pos = if (nl < raw_trailers.len) nl + 1 else raw_trailers.len;
+        if (line.len > 0 and line[line.len - 1] == '\r') {
+            line = line[0 .. line.len - 1];
+        }
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = line[0..colon];
+        if (name.len == 0) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (!isValidFieldName(name) or !isValidFieldValue(value)) continue;
+        if (isTransportManagedHeader(name) or WasiCliAdapter.isHopByHopOrFramingHeader(name)) continue;
+        if (out.items.len >= max_http_trailers_count) return error.HttpHeadersOversize;
+        total_bytes += name.len + value.len;
+        if (total_bytes > max_http_header_bytes) return error.HttpHeadersOversize;
+        const name_copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_copy);
+        const value_copy = try allocator.dupe(u8, value);
+        errdefer allocator.free(value_copy);
+        try out.append(allocator, .{ .name = name_copy, .value = value_copy });
+    }
+}
+
 fn httpClientLowLevelFetch(
     allocator: Allocator,
     io: std.Io,
@@ -3843,6 +4110,24 @@ fn httpClientLowLevelFetch(
     method: std.http.Method,
     extra_headers: []const std.http.Header,
     payload: ?[]const u8,
+    options: HttpFetchOptions,
+    cancelled: ?*std.atomic.Value(bool),
+) anyerror!HttpLowLevelFetchResult {
+    return httpClientLowLevelFetchWithTrailers(allocator, io, url, method, extra_headers, payload, &.{}, false, null, null, null, options, cancelled);
+}
+
+fn httpClientLowLevelFetchWithTrailers(
+    allocator: Allocator,
+    io: std.Io,
+    url: []const u8,
+    method: std.http.Method,
+    extra_headers: []const std.http.Header,
+    payload: ?[]const u8,
+    req_trailers: []const std.http.Header,
+    use_chunked: bool,
+    allow_list: ?[]const IpCidr,
+    tx_done: ?*std.atomic.Value(bool),
+    waker: ?Waker,
     options: HttpFetchOptions,
     cancelled: ?*std.atomic.Value(bool),
 ) anyerror!HttpLowLevelFetchResult {
@@ -3866,12 +4151,38 @@ fn httpClientLowLevelFetch(
     // buffer of its own.
     const no_redirect_buffer: []u8 = &.{};
 
+    for (url) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return error.UnexpectedCharacter;
+    }
     var uri = try std.Uri.parse(url);
+    if (!asciiEqualIgnoreCase(uri.scheme, "http") and !asciiEqualIgnoreCase(uri.scheme, "https")) {
+        return error.UnsupportedUriScheme;
+    }
     var hop_method = method;
     // A request carrying a payload is not repeatable, so it is never
     // redirected and the 3xx reaches the guest verbatim — the same
     // outcome the previous `.unhandled` redirect behavior produced.
-    var hops_remaining: u16 = if (payload == null) http_max_redirect_hops else 0;
+    var safe_trailers: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    defer safe_trailers.deinit(allocator);
+    for (req_trailers) |t| {
+        if (isForbiddenOutboundTrailerName(t.name)) continue;
+        try safe_trailers.append(allocator, t);
+    }
+    const chunked_mode = use_chunked or safe_trailers.items.len > 0;
+    var filtered_hdrs: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    defer filtered_hdrs.deinit(allocator);
+    var cross_origin_hdrs: std.ArrayListUnmanaged(std.http.Header) = .empty;
+    defer cross_origin_hdrs.deinit(allocator);
+    for (extra_headers) |h| {
+        if (WasiCliAdapter.isHopByHopOrFramingHeader(h.name)) continue;
+        try filtered_hdrs.append(allocator, h);
+        if (!isSensitiveCrossOriginHeader(h.name)) {
+            try cross_origin_hdrs.append(allocator, h);
+        }
+    }
+    const initial_uri = uri;
+    var strip_sensitive_headers = false;
+    var hops_remaining: u16 = if (payload == null and !chunked_mode) http_max_redirect_hops else 0;
 
     while (true) {
         // Acquire this hop's connection ourselves whenever there is
@@ -3887,13 +4198,18 @@ fn httpClientLowLevelFetch(
         // happen inside `connectTcpOptions`, so a cancel that arrives
         // while the worker is parked there is only observable if this
         // hop went through the raced helper.
+        const hop_headers: []const std.http.Header = if (strip_sensitive_headers)
+            cross_origin_hdrs.items
+        else
+            filtered_hdrs.items;
         const connect_timeout = options.connectTimeout();
-        const connection = if (connect_timeout == .none and cancelled == null)
+        const has_allow_list = if (allow_list) |c| c.len > 0 else false;
+        const connection = if (!has_allow_list and connect_timeout == .none and cancelled == null)
             null
         else
-            try httpClientConnectWithTimeout(&client, uri, connect_timeout, cancelled);
+            try httpClientConnectWithTimeout(&client, uri, allow_list, connect_timeout, cancelled);
         var req = client.request(hop_method, uri, .{
-            .extra_headers = extra_headers,
+            .extra_headers = hop_headers,
             .keep_alive = false,
             .connection = connection,
             // The adapter owns the redirect loop; see the doc comment.
@@ -3920,7 +4236,44 @@ fn httpClientLowLevelFetch(
         // between request chunks and not only at the end of the whole
         // payload. The chunking is invisible on the wire: the writer
         // buffers and the framing is fixed by `content_length`.
-        if (payload) |p| {
+        if (chunked_mode) {
+            req.transfer_encoding = .chunked;
+            var body_writer = try httpRunGuarded(
+                std.http.Client.Request.sendBodyUnflushed,
+                io,
+                cancelled,
+                .{ &req, &.{} },
+            );
+            if (payload) |p| {
+                var offset: usize = 0;
+                while (offset < p.len) {
+                    const end = @min(offset + http_cancel_body_chunk_bytes, p.len);
+                    try httpRunGuarded(
+                        std.Io.Writer.writeAll,
+                        io,
+                        cancelled,
+                        .{ &body_writer.writer, p[offset..end] },
+                    );
+                    offset = end;
+                }
+            }
+            try httpRunGuarded(
+                std.http.BodyWriter.endChunked,
+                io,
+                cancelled,
+                .{ &body_writer, std.http.BodyWriter.EndChunkedOptions{ .trailers = safe_trailers.items } },
+            );
+            try httpRunGuarded(
+                std.http.Client.Connection.flush,
+                io,
+                cancelled,
+                .{req.connection.?},
+            );
+            if (tx_done) |td| {
+                td.store(true, .release);
+                if (waker) |w| w.signal();
+            }
+        } else if (payload) |p| {
             req.transfer_encoding = .{ .content_length = p.len };
             var body_writer = try httpRunGuarded(
                 std.http.Client.Request.sendBodyUnflushed,
@@ -3951,6 +4304,10 @@ fn httpClientLowLevelFetch(
                 cancelled,
                 .{req.connection.?},
             );
+            if (tx_done) |td| {
+                td.store(true, .release);
+                if (waker) |w| w.signal();
+            }
         } else {
             try httpRunGuarded(
                 std.http.Client.Request.sendBodiless,
@@ -3958,6 +4315,11 @@ fn httpClientLowLevelFetch(
                 cancelled,
                 .{&req},
             );
+            if (tx_done) |td| {
+                if (!td.swap(true, .acq_rel)) {
+                    if (waker) |w| w.signal();
+                }
+            }
         }
 
         // Pre-receive-head sync point: request fully on the wire; bail
@@ -3976,7 +4338,7 @@ fn httpClientLowLevelFetch(
             .{ &req, no_redirect_buffer },
         );
 
-        if (response.head.status.class() == .redirect and payload == null) {
+        if (response.head.status.class() == .redirect and payload == null and !chunked_mode) {
             if (hops_remaining == 0) return error.TooManyHttpRedirects;
 
             const location = response.head.location orelse
@@ -3987,17 +4349,29 @@ fn httpClientLowLevelFetch(
                 error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
                 else => return error.HttpRedirectLocationInvalid,
             };
+            if (!asciiEqualIgnoreCase(next_uri.scheme, "http") and !asciiEqualIgnoreCase(next_uri.scheme, "https")) {
+                return error.UnsupportedUriScheme;
+            }
+            // Reject any downgrade away from HTTPS (e.g. https -> http/ws).
+            if (asciiEqualIgnoreCase(uri.scheme, "https") and !asciiEqualIgnoreCase(next_uri.scheme, "https")) {
+                return error.HttpRequestDenied;
+            }
+            if (!urisSameOrigin(initial_uri, next_uri)) {
+                strip_sensitive_headers = true;
+            }
 
-            // Suppress the body drain `Request.deinit` performs for a
-            // half-read response. This hop's connection is never reused
-            // (`keep_alive = false`), and that discard would be an
-            // unbounded read sitting outside every WIT budget.
             if (req.connection) |conn| conn.closing = true;
 
             hop_method = httpRedirectMethod(response.head.status, hop_method);
             uri = next_uri;
             hops_remaining -= 1;
             continue;
+        }
+
+        if (tx_done) |td| {
+            if (!td.swap(true, .acq_rel)) {
+                if (waker) |w| w.signal();
+            }
         }
 
         // Snapshot headers BEFORE invoking `response.reader(...)` — that
@@ -4082,6 +4456,18 @@ fn httpClientLowLevelFetch(
             };
         }
 
+        var trl_list: std.ArrayListUnmanaged(HttpFieldEntry) = .empty;
+        errdefer {
+            for (trl_list.items) |e| {
+                allocator.free(e.name);
+                allocator.free(e.value);
+            }
+            trl_list.deinit(allocator);
+        }
+        if (response.request.reader.state == .ready and response.request.reader.trailers.len > 0) {
+            try parseHttpTrailerBlock(allocator, response.request.reader.trailers, &trl_list);
+        }
+
         var body_al = aw.toArrayList();
         const body = try body_al.toOwnedSlice(allocator);
         errdefer allocator.free(body);
@@ -4089,6 +4475,7 @@ fn httpClientLowLevelFetch(
         return .{
             .status = status_code,
             .headers = try hdr_list.toOwnedSlice(allocator),
+            .trailers = try trl_list.toOwnedSlice(allocator),
             .body = body,
         };
     }
@@ -4188,6 +4575,7 @@ fn liftFieldEntries(
         // error variant.
         if (!isValidFieldName(raw_name)) return error.InvalidFieldSyntax;
         if (!isValidFieldValue(raw_value)) return error.InvalidFieldSyntax;
+        if (isForbiddenFieldName(raw_name)) return error.ForbiddenFieldName;
 
         const name_copy = try lowercaseFieldName(allocator, raw_name);
         errdefer allocator.free(name_copy);
@@ -4251,6 +4639,25 @@ pub const field_value_lut: [256]bool = blk: {
     break :blk t;
 };
 
+/// Forbidden HTTP header names per WASI HTTP (WebAssembly/WASI#940).
+pub fn isForbiddenFieldName(name: []const u8) bool {
+    const forbidden = [_][]const u8{
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "http2-settings",
+        "host",
+    };
+    for (forbidden) |f| {
+        if (asciiEqualIgnoreCase(name, f)) return true;
+    }
+    return false;
+}
+
 pub fn isValidFieldValue(value: []const u8) bool {
     for (value) |c| {
         if (!field_value_lut[c]) return false;
@@ -4296,6 +4703,7 @@ pub const path_char_lut: [256]bool = blk: {
 /// (0x00..0x1F), DEL (0x7F), and ASCII non-pchar (SP, `"`, `<`, `>`, `[`,
 /// `\`, `]`, `^`, `` ` ``, `{`, `|`, `}`, `#`).
 pub fn isValidPathWithQuery(path: []const u8) bool {
+    if (path.len > 0 and path[0] != '/' and path[0] != '?' and !std.mem.eql(u8, path, "*")) return false;
     for (path) |c| {
         if (!path_char_lut[c]) return false;
     }
@@ -4648,6 +5056,7 @@ pub const RequestOptions = struct {
     connect_timeout_ns: ?u64 = null,
     first_byte_timeout_ns: ?u64 = null,
     between_bytes_timeout_ns: ?u64 = null,
+    immutable: bool = false,
 };
 
 /// `wasi:http/types.response-outparam`. Server-side handoff slot. The
@@ -7546,7 +7955,7 @@ fn describeInterfaceValue(v: InterfaceValue, ci: ?*const ComponentInstance, verb
     var fbs: std.Io.Writer = .fixed(&S.buf);
     fbs.print("{f}", .{InterfaceValueBrief{ .v = v }}) catch return @tagName(v);
 
-    if (verbose and (v == .string or v == .list)) {
+    if (verbose and (v == .string or v == .list or v == .map)) {
         if (ci) |ci_ptr| {
             if (describeHexDump(v, ci_ptr)) |hex| {
                 fbs.writeAll("; hex=\"") catch return fbs.buffered();
@@ -7585,11 +7994,13 @@ fn describeHexDump(v: InterfaceValue, ci: *const ComponentInstance) ?[]const u8 
     const ptr: u32 = switch (v) {
         .string => |sl| sl.ptr,
         .list => |sl| sl.ptr,
+        .map => |sl| sl.ptr,
         else => return null,
     };
     const len: u32 = switch (v) {
         .string => |sl| sl.len,
         .list => |sl| sl.len,
+        .map => |sl| sl.len,
         else => return null,
     };
 
@@ -7624,6 +8035,7 @@ const InterfaceValueBrief = struct {
             .handle => |h| try writer.print("handle({d})", .{h}),
             .string => |sl| try writer.print("string(ptr=0x{x},len={d})", .{ sl.ptr, sl.len }),
             .list => |sl| try writer.print("list(ptr=0x{x},len={d})", .{ sl.ptr, sl.len }),
+            .map => |sl| try writer.print("map(ptr=0x{x},len={d})", .{ sl.ptr, sl.len }),
             .enum_val => |d| try writer.print("enum({d})", .{d}),
             .variant_val => |vv| try writer.print("variant(disc={d})", .{vv.discriminant}),
             .option_val => |ov| try writer.print("option({s})", .{if (ov.is_some) "some" else "none"}),
@@ -7851,6 +8263,7 @@ fn freePendingHttpOutcome(
         .success => |success| {
             allocator.free(success.body);
             freeOwnedHttpHeaders(allocator, success.headers);
+            if (success.trailers.len > 0) freeOwnedHttpHeaders(allocator, success.trailers);
         },
         .failure => {},
     }
@@ -7871,6 +8284,11 @@ fn destroyPendingHttpFetchP3(
     allocator: Allocator,
     pending: *PendingHttpFetchP3,
 ) void {
+    if (pending.staging) |staged| {
+        staged.deinit(allocator);
+        allocator.destroy(staged);
+        pending.staging = null;
+    }
     if (pending.shared) |shared| shared.cancelled.store(true, .release);
     if (pending.thread) |thread| thread.join();
     if (pending.shared) |shared| {
@@ -8357,6 +8775,7 @@ pub const WasiCliAdapter = struct {
     // `multi-clock-wait` wasi-p3 fixtures) fail to link even when every
     // other 0.2 / 0.3 clock import has a provider.
     clocks_types_p3_iface: HostInstance = .{},
+    clocks_timezone_p3_iface: HostInstance = .{},
     fs_types_p3_iface: HostInstance = .{},
     fs_preopens_p3_iface: HostInstance = .{},
     http_types_p3_iface: HostInstance = .{},
@@ -8849,6 +9268,7 @@ pub const WasiCliAdapter = struct {
         self.clocks_wall_p3_iface.deinit(self.allocator);
         self.clocks_monotonic_p3_iface.deinit(self.allocator);
         self.clocks_types_p3_iface.deinit(self.allocator);
+        self.clocks_timezone_p3_iface.deinit(self.allocator);
         self.fs_types_p3_iface.deinit(self.allocator);
         self.fs_preopens_p3_iface.deinit(self.allocator);
         self.http_types_p3_iface.deinit(self.allocator);
@@ -10775,6 +11195,66 @@ pub const WasiCliAdapter = struct {
         });
     }
 
+    /// Populate `wasi:clocks/timezone@0.3.x` (`@unstable(feature = clocks-timezone)`).
+    /// Returns `none` for `iana-id` and `utc-offset` (permitted by WIT when no host
+    /// timezone mapping is exposed) and `"UTC"` for `to-debug-string`.
+    pub fn populateWasiClocksTimezoneP3(
+        self: *WasiCliAdapter,
+        providers: *std.StringHashMapUnmanaged(ImportBinding),
+        iface_name: []const u8,
+    ) !void {
+        try self.clocks_timezone_p3_iface.members.put(self.allocator, "iana-id", .{ .func = .{
+            .call = &clocksTimezoneIanaIdP3,
+            .context = @ptrCast(self),
+        } });
+        try self.clocks_timezone_p3_iface.members.put(self.allocator, "utc-offset", .{ .func = .{
+            .call = &clocksTimezoneUtcOffsetP3,
+            .context = @ptrCast(self),
+        } });
+        try self.clocks_timezone_p3_iface.members.put(self.allocator, "to-debug-string", .{ .func = .{
+            .call = &clocksTimezoneDebugStringP3,
+            .context = @ptrCast(self),
+        } });
+        try providers.put(self.allocator, iface_name, .{
+            .host_instance = &self.clocks_timezone_p3_iface,
+        });
+    }
+
+    fn clocksTimezoneIanaIdP3(
+        _: ?*anyopaque,
+        _: *ComponentInstance,
+        _: []const InterfaceValue,
+        results: []InterfaceValue,
+        _: Allocator,
+    ) anyerror!void {
+        if (results.len > 0) results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+    }
+
+    fn clocksTimezoneUtcOffsetP3(
+        _: ?*anyopaque,
+        _: *ComponentInstance,
+        _: []const InterfaceValue,
+        results: []InterfaceValue,
+        _: Allocator,
+    ) anyerror!void {
+        if (results.len > 0) results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+    }
+
+    fn clocksTimezoneDebugStringP3(
+        _: ?*anyopaque,
+        ci: *ComponentInstance,
+        _: []const InterfaceValue,
+        results: []InterfaceValue,
+        _: Allocator,
+    ) anyerror!void {
+        if (results.len == 0) return;
+        const label = "UTC";
+        const ptr = ci.hostAllocGuest(@intCast(label.len), 1) orelse return error.OutOfMemory;
+        const dst = ci.writableGuestBytes(ptr, @intCast(label.len)) orelse return error.MemoryNotAvailable;
+        @memcpy(dst, label);
+        results[0] = .{ .string = .{ .ptr = ptr, .len = @intCast(label.len) } };
+    }
+
     /// Register `wasi:random/random` (#147).
     ///
     /// Members:
@@ -11939,13 +12419,18 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const result = httpClientLowLevelFetch(
+        const result = httpClientLowLevelFetchWithTrailers(
             alloc,
             req.io,
             req.url,
             req.method,
             req.headers_buf,
             req.payload,
+            req.trailers_buf,
+            req.use_chunked,
+            if (req.allow_list.len > 0) req.allow_list else null,
+            &shared.tx_done,
+            shared.waker,
             req.options,
             &shared.cancelled,
         ) catch |err| switch (err) {
@@ -11973,6 +12458,7 @@ pub const WasiCliAdapter = struct {
             .status = result.status,
             .body = result.body,
             .headers = result.headers,
+            .trailers = result.trailers,
         } };
         shared.done.store(true, .release);
     }
@@ -12044,13 +12530,7 @@ pub const WasiCliAdapter = struct {
         // Guest dropped the future — the retained lease keeps this exact
         // node alive, but closing resources must never receive completion.
         if (future_lease.isClosing()) {
-            switch (shared.outcome) {
-                .success => |s| {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                },
-                .failure => {},
-            }
+            freePendingHttpOutcome(self.allocator, shared.outcome);
             return;
         }
         // Guest issued `task.cancel` mid-fetch (or adapter signalled
@@ -12058,13 +12538,7 @@ pub const WasiCliAdapter = struct {
         // — the closest WIT discriminant for "the request was not
         // delivered" without inventing new error-code variants.
         if (shared.cancelled.load(.acquire)) {
-            switch (shared.outcome) {
-                .success => |s| {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                },
-                .failure => {},
-            }
+            freePendingHttpOutcome(self.allocator, shared.outcome);
             _ = setPendingHttpFutureState(
                 entry,
                 .{ .ready_err = @backingInt(HttpErrorCode.HTTP_request_denied) },
@@ -12073,6 +12547,7 @@ pub const WasiCliAdapter = struct {
         }
         switch (shared.outcome) {
             .success => |s| {
+                if (s.trailers.len > 0) freeOwnedHttpHeaders(self.allocator, s.trailers);
                 const resp_fields = self.allocator.create(HttpFields) catch {
                     self.allocator.free(s.body);
                     freeOwnedHttpHeaders(self.allocator, s.headers);
@@ -12236,6 +12711,9 @@ pub const WasiCliAdapter = struct {
             null;
         errdefer if (payload_copy) |p| self.allocator.free(p);
 
+        const allow_copy: []IpCidr = if (self.sockets_allow_list_template.len > 0) try self.allocator.dupe(IpCidr, self.sockets_allow_list_template) else &.{};
+        errdefer if (allow_copy.len > 0) self.allocator.free(allow_copy);
+
         const shared = try self.allocator.create(PendingHttpFetchShared);
         errdefer self.allocator.destroy(shared);
         shared.* = .{};
@@ -12258,6 +12736,7 @@ pub const WasiCliAdapter = struct {
             .headers_names = names,
             .headers_values = values,
             .payload = payload_copy,
+            .allow_list = allow_copy,
             .shared = shared,
         };
 
@@ -12314,15 +12793,16 @@ pub const WasiCliAdapter = struct {
     ///
     /// Mirrors `spawnHttpFetchPending` but for the P3 path; the
     /// worker thread / coordination block are reused verbatim.
-    fn spawnHttpFetchPendingP3(
+    fn spawnHttpFetchWorkerThread(
         self: *WasiCliAdapter,
-        ci: *ComponentInstance,
         url: []const u8,
         method: std.http.Method,
         headers: []const std.http.Header,
         payload: ?[]const u8,
+        req_trailers: []const std.http.Header,
+        use_chunked: bool,
         options: HttpFetchOptions,
-    ) !u32 {
+    ) !struct { thread: std.Thread, shared: *PendingHttpFetchShared } {
         const url_copy = try self.allocator.dupe(u8, url);
         errdefer self.allocator.free(url_copy);
 
@@ -12347,17 +12827,39 @@ pub const WasiCliAdapter = struct {
             };
         }
 
+        const t_names: [][]u8 = if (req_trailers.len > 0) try self.allocator.alloc([]u8, req_trailers.len) else &.{};
+        errdefer if (t_names.len > 0) self.allocator.free(t_names);
+        const t_values: [][]u8 = if (req_trailers.len > 0) try self.allocator.alloc([]u8, req_trailers.len) else &.{};
+        errdefer if (t_values.len > 0) self.allocator.free(t_values);
+        const t_buf: []std.http.Header = if (req_trailers.len > 0) try self.allocator.alloc(std.http.Header, req_trailers.len) else &.{};
+        errdefer if (t_buf.len > 0) self.allocator.free(t_buf);
+
+        var t_filled: usize = 0;
+        errdefer {
+            for (t_names[0..t_filled]) |n| self.allocator.free(n);
+            for (t_values[0..t_filled]) |v| self.allocator.free(v);
+        }
+        while (t_filled < req_trailers.len) : (t_filled += 1) {
+            t_names[t_filled] = try self.allocator.dupe(u8, req_trailers[t_filled].name);
+            t_values[t_filled] = try self.allocator.dupe(u8, req_trailers[t_filled].value);
+            t_buf[t_filled] = .{
+                .name = t_names[t_filled],
+                .value = t_values[t_filled],
+            };
+        }
+
         const payload_copy: ?[]u8 = if (payload) |p|
             try self.allocator.dupe(u8, p)
         else
             null;
         errdefer if (payload_copy) |p| self.allocator.free(p);
 
+        const allow_copy: []IpCidr = if (self.sockets_allow_list_template.len > 0) try self.allocator.dupe(IpCidr, self.sockets_allow_list_template) else &.{};
+        errdefer if (allow_copy.len > 0) self.allocator.free(allow_copy);
+
         const shared = try self.allocator.create(PendingHttpFetchShared);
         errdefer self.allocator.destroy(shared);
         shared.* = .{};
-        // Self-pipe waker so the host can sleep on this fetch's
-        // completion instead of re-polling on a 1ms cadence (#833).
         shared.waker = Waker.init() catch null;
         errdefer if (shared.waker) |*w| w.deinit();
 
@@ -12373,11 +12875,30 @@ pub const WasiCliAdapter = struct {
             .headers_names = names,
             .headers_values = values,
             .payload = payload_copy,
+            .trailers_buf = t_buf,
+            .trailers_names = t_names,
+            .trailers_values = t_values,
+            .use_chunked = use_chunked,
+            .allow_list = allow_copy,
             .shared = shared,
         };
 
-        // Mint the `.pending` async future on `ci.futures` first so a
-        // thread-spawn failure doesn't strand the shared struct.
+        const thread = try std.Thread.spawn(.{}, httpFetchWorker, .{req});
+        return .{ .thread = thread, .shared = shared };
+    }
+
+    fn spawnHttpFetchPendingP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        url: []const u8,
+        method: std.http.Method,
+        headers: []const std.http.Header,
+        payload: ?[]const u8,
+        req_trailers: []const std.http.Header,
+        use_chunked: bool,
+        options: HttpFetchOptions,
+        tx_future_handle: ?u32,
+    ) !u32 {
         const fh = ci.allocAsyncHandle();
         try ci.futures.put(ci.allocator, fh, .{
             .elem_type_idx = 0,
@@ -12387,6 +12908,7 @@ pub const WasiCliAdapter = struct {
 
         const published_operation = try self.pending_http_fetches_p3.publishLeased(.{
             .future_handle = fh,
+            .tx_future_handle = tx_future_handle,
             .ci = ci,
             .thread = null,
             .shared = null,
@@ -12396,16 +12918,286 @@ pub const WasiCliAdapter = struct {
         var operation_lease = published_operation.lease;
         errdefer operation_lease.release();
 
-        const thread = std.Thread.spawn(.{}, httpFetchWorker, .{req}) catch |err| {
-            return err;
-        };
+        const started = try self.spawnHttpFetchWorkerThread(
+            url,
+            method,
+            headers,
+            payload,
+            req_trailers,
+            use_chunked,
+            options,
+        );
         const operation = operation_lease.lock();
-        operation.thread = thread;
-        operation.shared = shared;
+        operation.thread = started.thread;
+        operation.shared = started.shared;
         operation_lease.unlock();
         operation.armed.store(true, .release);
         operation_lease.release();
         return fh;
+    }
+
+    fn spawnStagedHttpFetchPendingP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        url: []const u8,
+        method: std.http.Method,
+        headers: []const std.http.Header,
+        options: HttpFetchOptions,
+        body_stream_handle: ?u32,
+        trailers_future_handle: u32,
+        tx_future_handle: ?u32,
+    ) !u32 {
+        var owned_by_staged = false;
+        const url_copy = try self.allocator.dupe(u8, url);
+        errdefer if (!owned_by_staged) self.allocator.free(url_copy);
+        const names = try self.allocator.alloc([]u8, headers.len);
+        errdefer if (!owned_by_staged) self.allocator.free(names);
+        const values = try self.allocator.alloc([]u8, headers.len);
+        errdefer if (!owned_by_staged) self.allocator.free(values);
+        const header_buf = try self.allocator.alloc(std.http.Header, headers.len);
+        errdefer if (!owned_by_staged) self.allocator.free(header_buf);
+        var filled: usize = 0;
+        errdefer if (!owned_by_staged) {
+            for (names[0..filled]) |n| self.allocator.free(n);
+            for (values[0..filled]) |v| self.allocator.free(v);
+        };
+        while (filled < headers.len) : (filled += 1) {
+            names[filled] = try self.allocator.dupe(u8, headers[filled].name);
+            values[filled] = try self.allocator.dupe(u8, headers[filled].value);
+            header_buf[filled] = .{ .name = names[filled], .value = values[filled] };
+        }
+        const staged = try self.allocator.create(StagedHttpFetchP3);
+        staged.* = .{
+            .url = url_copy,
+            .method = method,
+            .header_names = names,
+            .header_values = values,
+            .header_buf = header_buf,
+            .options = options,
+            .body_stream_handle = body_stream_handle,
+            .trailers_future_handle = trailers_future_handle,
+        };
+        owned_by_staged = true;
+        errdefer {
+            staged.deinit(self.allocator);
+            self.allocator.destroy(staged);
+        }
+
+        const fh = ci.allocAsyncHandle();
+        try ci.futures.put(ci.allocator, fh, .{
+            .elem_type_idx = 0,
+            .state = .pending,
+        });
+        errdefer _ = ci.futures.remove(fh);
+
+        const published = try self.pending_http_fetches_p3.publishLeased(.{
+            .future_handle = fh,
+            .tx_future_handle = tx_future_handle,
+            .ci = ci,
+            .thread = null,
+            .shared = null,
+            .staging = staged,
+        });
+        var lease = published.lease;
+        lease.value().armed.store(true, .release);
+        lease.release();
+        return fh;
+    }
+
+    fn httpErrorCodeFromDisc(disc: u32) HttpErrorCode {
+        return std.enums.fromInt(HttpErrorCode, disc) orelse .internal_error;
+    }
+
+    fn futureHandleLive(ci: *ComponentInstance, h: u32) bool {
+        if (ci.futures.acquire(h)) |initial| {
+            var l = initial;
+            l.release();
+            return true;
+        }
+        return false;
+    }
+
+    fn closeGuestBodyStreamDropped(ci: *ComponentInstance, sh_opt: ?u32) void {
+        const sh = sh_opt orelse return;
+        if (ci.streams.acquire(sh)) |initial_sl| {
+            var sl = initial_sl;
+            const s = sl.value();
+            s.buffer.clearRetainingCapacity();
+            const had_pending = s.pending_write != null;
+            s.pending_write = null;
+            s.read_closed = true;
+            s.write_ready = true;
+            const ww = s.write_waitable;
+            sl.release();
+            if (had_pending or ww != null) {
+                _ = ci.notifyWaitable(ww, async_canon.packStatus(.dropped, 0));
+            }
+        }
+    }
+
+    fn abortStagedHttpFetchP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        operation_handle: u32,
+        entry: *PendingHttpFetchP3,
+        code: HttpErrorCode,
+        allocator: Allocator,
+    ) void {
+        if (entry.staging) |staged| {
+            closeGuestBodyStreamDropped(ci, staged.body_stream_handle);
+            staged.body_stream_handle = null;
+        }
+        if (!self.pending_http_fetches_p3.remove(operation_handle)) return;
+        const tx_h = entry.tx_future_handle;
+        entry.tx_future_handle = null;
+        self.settleTxFutureP3(ci, tx_h, code, allocator);
+        const bytes = self.lowerHttpP3ClientSendErr(ci, code) catch {
+            closeFutureAfterSettleFailure(ci, entry.future_handle);
+            return;
+        };
+        settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
+    }
+
+    fn advanceStagedHttpFetchP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        operation_handle: u32,
+        operation_lease: *PendingHttpFetchP3Table.Lease,
+        allocator: Allocator,
+    ) void {
+        const entry = operation_lease.value();
+        const staged = entry.staging orelse return;
+
+        // 0. Honor `task.cancel` or dropped response future before sending on wire.
+        if (entry.cancelled.load(.acquire) or !futureHandleLive(ci, entry.future_handle)) {
+            self.abortStagedHttpFetchP3(ci, operation_handle, entry, .HTTP_request_denied, allocator);
+            return;
+        }
+
+        // 1. Drain guest body stream until EOF (write_closed).
+        if (staged.body_stream_handle) |sh| {
+            if (ci.streams.acquire(sh)) |initial_sl| {
+                var sl = initial_sl;
+                const s = sl.value();
+                var drain_err: ?HttpErrorCode = null;
+                var notify_write_waitable: ?async_mod.WaitableRegistration = null;
+                var notify_write_count: u32 = 0;
+                if (s.buffer.items.len > 0) {
+                    const next_len = staged.staged_body.items.len +| s.buffer.items.len;
+                    if (next_len > http_max_staged_body_bytes) {
+                        drain_err = .HTTP_request_body_size;
+                    } else if (staged.staged_body.appendSlice(self.allocator, s.buffer.items)) |_| {
+                        s.buffer.clearRetainingCapacity();
+                    } else |_| {
+                        drain_err = .internal_error;
+                    }
+                }
+                if (drain_err == null) {
+                    if (s.pending_write) |pw| {
+                        if (std.math.mul(u32, pw.count, pw.elem_size)) |byte_len| {
+                            if (ci.readGuestBytes(pw.guest_ptr, byte_len)) |pw_bytes| {
+                                const next_len = staged.staged_body.items.len +| pw_bytes.len;
+                                if (next_len > http_max_staged_body_bytes) {
+                                    drain_err = .HTTP_request_body_size;
+                                } else if (staged.staged_body.appendSlice(self.allocator, pw_bytes)) |_| {
+                                    s.pending_write = null;
+                                    s.write_ready = true;
+                                    notify_write_waitable = s.write_waitable;
+                                    notify_write_count = pw.count;
+                                } else |_| {
+                                    drain_err = .internal_error;
+                                }
+                            } else {
+                                drain_err = .internal_error;
+                            }
+                        } else |_| {
+                            drain_err = .internal_error;
+                        }
+                    }
+                }
+                const closed = s.write_closed;
+                if (closed and drain_err == null) s.read_closed = true;
+                sl.release();
+                if (notify_write_waitable) |ww| {
+                    _ = ci.notifyWaitable(ww, async_canon.packStatus(.completed, notify_write_count));
+                }
+                if (drain_err) |code| {
+                    self.abortStagedHttpFetchP3(ci, operation_handle, entry, code, allocator);
+                    return;
+                }
+                if (closed) {
+                    staged.body_stream_handle = null;
+                } else {
+                    return; // guest spawn_local task still producing body bytes
+                }
+            } else {
+                staged.body_stream_handle = null;
+            }
+        }
+
+        // 2. Check trailers future once body stream is complete.
+        const decoded = decodeHttpTrailerFuture(ci, staged.trailers_future_handle, allocator) catch .dropped;
+        switch (decoded) {
+            .pending => return, // guest still resolving trailers
+            .err => |err_disc| {
+                self.abortStagedHttpFetchP3(ci, operation_handle, entry, httpErrorCodeFromDisc(err_disc), allocator);
+                return;
+            },
+            .none, .dropped, .fields => {
+                // Re-check cancellation atomically right before spawning worker.
+                if (entry.cancelled.load(.acquire) or !futureHandleLive(ci, entry.future_handle)) {
+                    self.abortStagedHttpFetchP3(ci, operation_handle, entry, .HTTP_request_denied, allocator);
+                    return;
+                }
+                var req_trailers: std.ArrayListUnmanaged(std.http.Header) = .empty;
+                defer req_trailers.deinit(self.allocator);
+                var fields_lease: ?HttpFieldsLease = null;
+                defer if (fields_lease) |*fl| fl.release();
+                if (decoded == .fields) {
+                    fields_lease = self.lookupHttpFields(decoded.fields);
+                    if (fields_lease) |*fl| {
+                        const tf = fl.value().*;
+                        for (tf.entries.items) |e| {
+                            if (isForbiddenOutboundTrailerName(e.name)) continue;
+                            req_trailers.append(self.allocator, .{ .name = e.name, .value = e.value }) catch {
+                                self.abortStagedHttpFetchP3(ci, operation_handle, entry, .internal_error, allocator);
+                                return;
+                            };
+                        }
+                    }
+                }
+                const use_chunked = req_trailers.items.len > 0;
+                const payload: ?[]const u8 = if (staged.staged_body.items.len > 0)
+                    staged.staged_body.items
+                else
+                    null;
+                const started = self.spawnHttpFetchWorkerThread(
+                    staged.url,
+                    staged.method,
+                    staged.header_buf,
+                    payload,
+                    req_trailers.items,
+                    use_chunked,
+                    staged.options,
+                ) catch {
+                    self.abortStagedHttpFetchP3(ci, operation_handle, entry, .internal_error, allocator);
+                    return;
+                };
+                const locked = operation_lease.lock();
+                if (locked.cancelled.load(.acquire)) {
+                    started.shared.cancelled.store(true, .release);
+                }
+                locked.thread = started.thread;
+                locked.shared = started.shared;
+                const old_staged = locked.staging;
+                locked.staging = null;
+                operation_lease.unlock();
+                if (old_staged) |os| {
+                    os.deinit(self.allocator);
+                    self.allocator.destroy(os);
+                }
+            },
+        }
     }
 
     /// Drain any pending P3 outbound HTTP fetches whose worker thread
@@ -12441,11 +13233,23 @@ pub const WasiCliAdapter = struct {
                 operation_lease.release();
                 continue;
             }
+            if (entry.staging != null) {
+                self.advanceStagedHttpFetchP3(ci, operation_handle, &operation_lease, allocator);
+                operation_lease.release();
+                continue;
+            }
             const shared = entry.shared orelse {
                 operation_lease.release();
                 continue;
             };
             if (!shared.done.load(.acquire)) {
+                if (shared.tx_done.load(.acquire) and entry.tx_future_handle != null) {
+                    const locked_tx = operation_lease.lock();
+                    const tx_h = locked_tx.tx_future_handle;
+                    locked_tx.tx_future_handle = null;
+                    operation_lease.unlock();
+                    self.settleTxFutureP3(ci, tx_h, null, allocator);
+                }
                 operation_lease.release();
                 continue;
             }
@@ -12484,6 +13288,24 @@ pub const WasiCliAdapter = struct {
     /// transfer into the response resources on the happy path. On
     /// any failure path along the way both are freed here so the
     /// shared block can be torn down without leaks.
+    const BuiltHttpResponseP3 = struct {
+        resp_h: u32,
+        headers_h: u32,
+        body_stream_h: u32,
+        trailers_h: u32,
+        trailers_fields_h: ?u32,
+        tx_h: u32,
+
+        fn rollback(self_bundle: BuiltHttpResponseP3, adapter: *WasiCliAdapter, ci: *ComponentInstance) void {
+            _ = adapter.http_responses_p3.remove(self_bundle.resp_h);
+            _ = adapter.http_fields_table.remove(self_bundle.headers_h);
+            _ = ci.streams.remove(self_bundle.body_stream_h);
+            _ = ci.futures.remove(self_bundle.trailers_h);
+            if (self_bundle.trailers_fields_h) |tf_h| _ = adapter.http_fields_table.remove(tf_h);
+            _ = ci.futures.remove(self_bundle.tx_h);
+        }
+    };
+
     fn settlePendingHttpFetchP3(
         self: *WasiCliAdapter,
         entry: *PendingHttpFetchP3,
@@ -12491,32 +13313,35 @@ pub const WasiCliAdapter = struct {
     ) void {
         const ci = entry.ci;
         const shared = entry.shared orelse return;
+        const tx_h = entry.tx_future_handle;
+        entry.tx_future_handle = null;
+        const tx_flushed = shared.tx_done.load(.acquire);
+        const cancelled = shared.cancelled.load(.acquire) or entry.cancelled.load(.acquire);
+
+        // Settle the independent Request::new transmission future using its own
+        // completion state even if the response future was dropped or response
+        // download failed after the request had already flushed on the wire.
+        if (tx_h != null) {
+            const tx_err: ?HttpErrorCode = if (tx_flushed)
+                null
+            else if (cancelled)
+                .HTTP_request_denied
+            else switch (shared.outcome) {
+                .success => null,
+                .failure => |code| code,
+            };
+            self.settleTxFutureP3(ci, tx_h, tx_err, allocator);
+        }
+
         var existence_lease = ci.futures.acquire(entry.future_handle) orelse {
-            // Future slot already gone (guest dropped). Discard
-            // outcome resources and bail.
-            switch (shared.outcome) {
-                .success => |s| {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                },
-                .failure => {},
-            }
+            freePendingHttpOutcome(self.allocator, shared.outcome);
             return;
         };
         existence_lease.release();
 
-        // task.cancel mid-fetch: settle as HTTP_request_denied, the
-        // closest WIT discriminant for "request was not delivered".
-        // Mirrors `settlePendingHttpFetch` for the P2 path.
-        if (shared.cancelled.load(.acquire)) {
-            switch (shared.outcome) {
-                .success => |s| {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                },
-                .failure => {},
-            }
-            const bytes = self.lowerHttpP3ClientSendErr(.HTTP_request_denied) catch {
+        if (cancelled) {
+            freePendingHttpOutcome(self.allocator, shared.outcome);
+            const bytes = self.lowerHttpP3ClientSendErr(ci, .HTTP_request_denied) catch {
                 closeFutureAfterSettleFailure(ci, entry.future_handle);
                 return;
             };
@@ -12526,31 +13351,32 @@ pub const WasiCliAdapter = struct {
 
         switch (shared.outcome) {
             .success => |s| {
-                const resp_h = self.buildHttpResponseP3FromBody(ci, s.status, s.body, s.headers) catch {
-                    self.allocator.free(s.body);
-                    freeOwnedHttpHeaders(self.allocator, s.headers);
-                    const bytes = self.lowerHttpP3ClientSendErr(.internal_error) catch {
+                const built = self.buildHttpResponseP3FromBody(ci, s.status, s.body, s.headers, s.trailers) catch {
+                    const bytes = self.lowerHttpP3ClientSendErr(ci, .internal_error) catch {
                         closeFutureAfterSettleFailure(ci, entry.future_handle);
                         return;
                     };
                     settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
                     return;
                 };
-                // Ownership of `s.body` and `s.headers` transferred
-                // into the response resources by
-                // `buildHttpResponseP3FromBody` — do NOT free here.
-                const bytes = self.lowerHttpP3ClientSendOk(resp_h) catch {
-                    const bytes_err = self.lowerHttpP3ClientSendErr(.internal_error) catch {
+                const bytes = self.lowerHttpP3ClientSendOk(ci, built.resp_h) catch {
+                    built.rollback(self, ci);
+                    const bytes_err = self.lowerHttpP3ClientSendErr(ci, .internal_error) catch {
                         closeFutureAfterSettleFailure(ci, entry.future_handle);
                         return;
                     };
                     settleFutureDeferred(ci, entry.future_handle, bytes_err, allocator);
                     return;
                 };
+                if (!futureHandleLive(ci, entry.future_handle)) {
+                    ci.allocator.free(bytes);
+                    built.rollback(self, ci);
+                    return;
+                }
                 settleFutureDeferred(ci, entry.future_handle, bytes, allocator);
             },
             .failure => |code| {
-                const bytes = self.lowerHttpP3ClientSendErr(code) catch {
+                const bytes = self.lowerHttpP3ClientSendErr(ci, code) catch {
                     closeFutureAfterSettleFailure(ci, entry.future_handle);
                     return;
                 };
@@ -12559,49 +13385,95 @@ pub const WasiCliAdapter = struct {
         }
     }
 
-    /// Build an `HttpResponseP3` resource plus its body stream,
-    /// headers, and trailers/transmission futures from the worker's
-    /// published outcome. On success both `body` and `headers`
-    /// ownership transfers into the response resources — caller must
-    /// NOT free them on the happy path. On failure the caller is
-    /// responsible for freeing both. (#589 / #583 A4)
+    /// Build an `HttpResponseP3` resource plus its body stream, headers, and
+    /// trailers/transmission futures from the worker's published outcome.
+    /// Unconditionally takes ownership of `body`, `headers`, and `trailers`,
+    /// freeing every un-published slice and rolling back published table slots
+    /// on any error so callers never double-free. Copies `body` into
+    /// `ci.allocator` so `ci.streams` frees with the matching allocator.
     fn buildHttpResponseP3FromBody(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         status: u16,
         body: []u8,
         headers: []HttpFieldEntry,
-    ) !u32 {
-        // Body stream — pre-filled + write-closed (guest reads to EOF).
+        trailers: []HttpFieldEntry,
+    ) !BuiltHttpResponseP3 {
+        defer self.allocator.free(body);
+        var headers_owned = true;
+        defer if (headers_owned) freeOwnedHttpHeaders(self.allocator, headers);
+        var trailers_owned = trailers.len > 0;
+        defer if (trailers_owned) freeOwnedHttpHeaders(self.allocator, trailers);
+
+        // Body stream — allocated with `ci.allocator` so `AsyncStream.deinit`
+        // frees with the exact allocator that owns `ci.streams`.
+        const ci_body: []u8 = if (body.len > 0) try ci.allocator.dupe(u8, body) else &.{};
+        var ci_body_owned = ci_body.len > 0;
+        errdefer if (ci_body_owned) ci.allocator.free(ci_body);
+
         const body_stream_h = ci.allocAsyncHandle();
         var body_stream: async_mod.AsyncStream = .{ .elem_type_idx = 0 };
-        body_stream.buffer = std.ArrayListUnmanaged(u8).fromOwnedSlice(body);
+        if (ci_body.len > 0) {
+            body_stream.buffer = std.ArrayListUnmanaged(u8).fromOwnedSlice(ci_body);
+        }
         body_stream.write_closed = true;
         try ci.streams.put(ci.allocator, body_stream_h, body_stream);
+        ci_body_owned = false;
         errdefer _ = ci.streams.remove(body_stream_h);
 
-        // Trailers future — settled to `ok(none)`; the lower-level
-        // outbound path does not surface trailers yet.
-        const trailers_h = try allocReadyUnitFuture(ci);
+        var trailers_fields_h: ?u32 = null;
+        errdefer if (trailers_fields_h) |h| {
+            _ = self.http_fields_table.remove(h);
+        };
+        const trailers_h: u32 = if (trailers.len > 0) blk: {
+            const tf = try self.allocator.create(HttpFields);
+            tf.* = .{
+                .entries = std.ArrayListUnmanaged(HttpFieldEntry).fromOwnedSlice(trailers),
+                .immutable = true,
+            };
+            trailers_owned = false;
+            const tf_h = self.pushHttpFields(tf) catch |err| {
+                tf.deinit(self.allocator);
+                self.allocator.destroy(tf);
+                return err;
+            };
+            trailers_fields_h = tf_h;
+            const reg = httpP3TypeRegistry();
+            const vt: ctypes.ValType = .{ .result = HTTP_P3_RESULT_OPTION_TRAILERS_IDX };
+            const size = abi.sizeOfType(reg, vt);
+            const payload_buf = try ci.allocator.alloc(u8, size);
+            var payload_owned = true;
+            errdefer if (payload_owned) ci.allocator.free(payload_buf);
+            @memset(payload_buf, 0);
+            var h_iv = InterfaceValue{ .handle = tf_h };
+            var opt_iv = InterfaceValue{ .option_val = .{ .is_some = true, .payload = &h_iv } };
+            const res_iv = InterfaceValue{ .result_val = .{ .is_ok = true, .payload = &opt_iv } };
+            try abi.storeValReg(payload_buf, 0, vt, res_iv, reg);
+            const fh = ci.allocAsyncHandle();
+            try ci.futures.put(ci.allocator, fh, .{
+                .elem_type_idx = 0,
+                .state = .ready,
+                .write_closed = true,
+                .payload = payload_buf,
+            });
+            payload_owned = false;
+            break :blk fh;
+        } else try allocReadyHttpP3OkNoneTrailersFuture(ci);
         errdefer _ = ci.futures.remove(trailers_h);
 
-        // Lift response headers into an `HttpFields` resource (#583 A4).
-        // `headers` was allocated with `self.allocator` by
-        // `httpClientLowLevelFetch`, so it splices directly as the
-        // field's backing storage; transport-managed headers
-        // (Content-Length, Connection, …) are already stripped by
-        // `isTransportManagedHeader`.
         const resp_fields = try self.allocator.create(HttpFields);
         resp_fields.* = .{
             .entries = std.ArrayListUnmanaged(HttpFieldEntry).fromOwnedSlice(headers),
         };
+        headers_owned = false;
         const resp_fields_h = self.pushHttpFields(resp_fields) catch |err| {
             resp_fields.deinit(self.allocator);
             self.allocator.destroy(resp_fields);
             return err;
         };
+        errdefer _ = self.http_fields_table.remove(resp_fields_h);
 
-        const tx_h = try allocReadyUnitFuture(ci);
+        const tx_h = try allocReadyHttpP3UnitOkFuture(ci);
         errdefer _ = ci.futures.remove(tx_h);
 
         const resp = try self.allocator.create(HttpResponseP3);
@@ -12614,41 +13486,59 @@ pub const WasiCliAdapter = struct {
             .transmission_future_handle = tx_h,
         };
         const resp_h = try self.pushHttpResponseP3(resp);
-        return resp_h;
+        return .{
+            .resp_h = resp_h,
+            .headers_h = resp_fields_h,
+            .body_stream_h = body_stream_h,
+            .trailers_h = trailers_h,
+            .trailers_fields_h = trailers_fields_h,
+            .tx_h = tx_h,
+        };
     }
 
     /// Lower a `result<own<response>, error-code>` ok-arm envelope for
-    /// `response_handle`. Owned by `self.allocator`; the executor
-    /// frees the bytes on future-slot deinit. (#589)
-    fn lowerHttpP3ClientSendOk(self: *WasiCliAdapter, response_handle: u32) ![]u8 {
+    /// `response_handle`. Owned by `ci.allocator` so `ci.futures` frees with
+    /// the matching allocator.
+    fn lowerHttpP3ClientSendOk(self: *WasiCliAdapter, ci: *ComponentInstance, response_handle: u32) ![]u8 {
         const val = try httpP3BuildClientSendOkIv(self.allocator, response_handle);
         defer val.deinit(self.allocator);
-        return try httpP3LowerAsyncPayload(self.allocator, .client_send_ok, val);
+        return try httpP3LowerAsyncPayload(ci.allocator, .client_send_ok, val);
     }
 
-    /// Lower a `result<own<response>, error-code>` err-arm envelope
-    /// for `code`. Owned by `self.allocator`; the executor frees the
-    /// bytes on future-slot deinit. (#589)
-    fn lowerHttpP3ClientSendErr(self: *WasiCliAdapter, code: HttpErrorCode) ![]u8 {
+    /// Lower a `result<own<response>, error-code>` err-arm envelope for `code`.
+    /// Owned by `ci.allocator` so `ci.futures` frees with the matching allocator.
+    fn lowerHttpP3ClientSendErr(self: *WasiCliAdapter, ci: *ComponentInstance, code: HttpErrorCode) ![]u8 {
         const val = try httpP3BuildClientSendErrIv(self.allocator, code);
         defer val.deinit(self.allocator);
-        return try httpP3LowerAsyncPayload(self.allocator, .client_send_err, val);
+        return try httpP3LowerAsyncPayload(ci.allocator, .client_send_err, val);
     }
 
-    /// Mint an already-settled P3 future whose payload is the
-    /// canonical-ABI envelope for a `result<own<response>,
-    /// error-code>` err-arm. Used by the synchronous deny paths
-    /// (`httpClientSendP3` empty-allow-list / bad-URI rejections)
-    /// so they return `.handle` like the deferred path — the
-    /// `canon.lower (async)` trampoline collapses ready futures
-    /// to `STATUS_RETURNED` with `mem[retptr..] := payload` so
-    /// the guest observes the error synchronously. (#589)
+    fn lowerHttpP3UnitOk(_: *WasiCliAdapter, ci: *ComponentInstance) ![]u8 {
+        const val = InterfaceValue{ .result_val = .{ .is_ok = true, .payload = null } };
+        return try httpP3LowerAsyncPayload(ci.allocator, .unit_ok, val);
+    }
+
+    fn lowerHttpP3UnitErr(self: *WasiCliAdapter, ci: *ComponentInstance, code: HttpErrorCode) ![]u8 {
+        const val = try httpP3BuildClientSendErrIv(self.allocator, code);
+        defer val.deinit(self.allocator);
+        return try httpP3LowerAsyncPayload(ci.allocator, .unit_err, val);
+    }
+
+    fn settleTxFutureP3(self: *WasiCliAdapter, ci: *ComponentInstance, tx_opt: ?u32, err_code: ?HttpErrorCode, allocator: Allocator) void {
+        const tx_h = tx_opt orelse return;
+        const bytes = (if (err_code) |code| self.lowerHttpP3UnitErr(ci, code) else self.lowerHttpP3UnitOk(ci)) catch {
+            closeFutureAfterSettleFailure(ci, tx_h);
+            return;
+        };
+        settleFutureDeferred(ci, tx_h, bytes, allocator);
+    }
+
     fn spawnReadyHttpP3ClientSendErrFuture(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         code: HttpErrorCode,
     ) !u32 {
-        const bytes = try self.lowerHttpP3ClientSendErr(code);
+        const bytes = try self.lowerHttpP3ClientSendErr(ci, code);
         const fh = ci.allocAsyncHandle();
         ci.futures.put(ci.allocator, fh, .{
             .elem_type_idx = 0,
@@ -12656,7 +13546,7 @@ pub const WasiCliAdapter = struct {
             .state = .ready,
             .write_closed = true,
         }) catch |err| {
-            self.allocator.free(bytes);
+            ci.allocator.free(bytes);
             return err;
         };
         return fh;
@@ -12817,6 +13707,9 @@ pub const WasiCliAdapter = struct {
         // kernel queue resolves synchronously without spending the
         // hint budget. (#576)
         if (self.completeReadyPendingUdpReceives(ci, allocator)) fired = true;
+        // Advance staged P3 outbound HTTP fetches (collecting guest-written
+        // body stream / trailers future) BEFORE parking in poll().
+        self.drainPendingHttpFetchesP3(ci, allocator);
 
         // Caller asked us not to block (poll variant); return immediately.
         const hint_ns = wait_for_ns_hint orelse {
@@ -13102,7 +13995,10 @@ pub const WasiCliAdapter = struct {
                 var lease = self.pending_http_fetches_p3.acquire(operation_handle) orelse continue;
                 const entry = lease.value();
                 if (entry.armed.load(.acquire) and entry.ci == ci) {
-                    if (entry.shared) |shared| shared.cancelled.store(true, .release);
+                    const locked = lease.lock();
+                    locked.cancelled.store(true, .release);
+                    if (locked.shared) |shared| shared.cancelled.store(true, .release);
+                    lease.unlock();
                 }
                 lease.release();
             }
@@ -13147,7 +14043,10 @@ pub const WasiCliAdapter = struct {
                     entry.ci == ci and
                     entry.future_handle == future_handle)
                 {
-                    if (entry.shared) |shared| shared.cancelled.store(true, .release);
+                    const locked = lease.lock();
+                    locked.cancelled.store(true, .release);
+                    if (locked.shared) |shared| shared.cancelled.store(true, .release);
+                    lease.unlock();
                 }
                 lease.release();
             }
@@ -20968,7 +21867,15 @@ pub const WasiCliAdapter = struct {
     /// unrestricted.
     fn templateAllows(template: []const IpCidr, addr: std.Io.net.IpAddress) bool {
         if (template.len == 0) return true;
-        for (template) |cidr| if (cidr.containsAddr(addr)) return true;
+        const effective: std.Io.net.IpAddress = switch (addr) {
+            .ip4 => addr,
+            .ip6 => |a| if (std.mem.allEqual(u8, a.bytes[0..10], 0) and
+                a.bytes[10] == 0xff and a.bytes[11] == 0xff)
+                .{ .ip4 = .{ .bytes = a.bytes[12..16].*, .port = a.port } }
+            else
+                addr,
+        };
+        for (template) |cidr| if (cidr.containsAddr(effective)) return true;
         return false;
     }
 
@@ -22921,6 +23828,10 @@ pub const WasiCliAdapter = struct {
                     results[0] = try httpHeaderErr(allocator, .invalid_syntax);
                     return;
                 },
+                error.ForbiddenFieldName => {
+                    results[0] = try httpHeaderErr(allocator, .forbidden);
+                    return;
+                },
                 else => return e,
             };
         }
@@ -23151,6 +24062,10 @@ pub const WasiCliAdapter = struct {
             results[0] = try httpHeaderErr(allocator, .invalid_syntax);
             return;
         }
+        if (isForbiddenFieldName(name)) {
+            results[0] = try httpHeaderErr(allocator, .forbidden);
+            return;
+        }
 
         const lower_name = try lowercaseFieldName(self.allocator, name);
         errdefer self.allocator.free(lower_name);
@@ -23198,6 +24113,10 @@ pub const WasiCliAdapter = struct {
 
         if (!isValidFieldName(name)) {
             results[0] = try httpHeaderErr(allocator, .invalid_syntax);
+            return;
+        }
+        if (isForbiddenFieldName(name)) {
+            results[0] = try httpHeaderErr(allocator, .forbidden);
             return;
         }
 
@@ -23563,19 +24482,21 @@ pub const WasiCliAdapter = struct {
         if (r.path_with_query) |old| self.allocator.free(old);
         r.path_with_query = null;
 
-        // Read option<string>
-        switch (args[1]) {
-            .option_val => |opt| {
-                if (opt.is_some) {
-                    if (opt.payload) |p| {
-                        r.path_with_query = try extractArgBytesAlloc(self.allocator, ci, p.*);
-                    }
-                }
-            },
-            else => {
-                // May be a direct string/list_val
-                r.path_with_query = try extractArgBytesAlloc(self.allocator, ci, args[1]);
-            },
+        // Read option<string> and validate before storing (reject CRLF/spaces).
+        const maybe_new: ?[]u8 = switch (args[1]) {
+            .option_val => |opt| if (opt.is_some and opt.payload != null)
+                try extractArgBytesAlloc(self.allocator, ci, opt.payload.?.*)
+            else
+                null,
+            else => try extractArgBytesAlloc(self.allocator, ci, args[1]),
+        };
+        if (maybe_new) |nv| {
+            if (!isValidPathWithQuery(nv)) {
+                self.allocator.free(nv);
+                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                return;
+            }
+            r.path_with_query = nv;
         }
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
     }
@@ -23706,17 +24627,20 @@ pub const WasiCliAdapter = struct {
         if (r.authority) |old| self.allocator.free(old);
         r.authority = null;
 
-        switch (args[1]) {
-            .option_val => |opt| {
-                if (opt.is_some) {
-                    if (opt.payload) |p| {
-                        r.authority = try extractArgBytesAlloc(self.allocator, ci, p.*);
-                    }
-                }
-            },
-            else => {
-                r.authority = try extractArgBytesAlloc(self.allocator, ci, args[1]);
-            },
+        const maybe_new: ?[]u8 = switch (args[1]) {
+            .option_val => |opt| if (opt.is_some and opt.payload != null)
+                try extractArgBytesAlloc(self.allocator, ci, opt.payload.?.*)
+            else
+                null,
+            else => try extractArgBytesAlloc(self.allocator, ci, args[1]),
+        };
+        if (maybe_new) |nv| {
+            if (!isValidAuthority(nv)) {
+                self.allocator.free(nv);
+                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                return;
+            }
+            r.authority = nv;
         }
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
     }
@@ -26361,6 +27285,43 @@ pub const WasiCliAdapter = struct {
         return h;
     }
 
+    /// Allocate a settled `future<result<option<trailers>, error-code>>`
+    /// carrying canonical `Ok(None)` bytes (40 zero bytes) so guest
+    /// `trailers.await` reads a valid discriminant instead of uninitialized stack.
+    fn allocReadyHttpP3OkNoneTrailersFuture(ci: *ComponentInstance) !u32 {
+        const reg = httpP3TypeRegistry();
+        const size = abi.sizeOfType(reg, .{ .result = HTTP_P3_RESULT_OPTION_TRAILERS_IDX });
+        const payload_buf = try ci.allocator.alloc(u8, size);
+        errdefer ci.allocator.free(payload_buf);
+        @memset(payload_buf, 0);
+        const h = ci.allocAsyncHandle();
+        try ci.futures.put(ci.allocator, h, .{
+            .elem_type_idx = 0,
+            .state = .ready,
+            .write_closed = true,
+            .payload = payload_buf,
+        });
+        return h;
+    }
+
+    /// Allocate a settled `future<result<_, error-code>>` carrying canonical
+    /// `Ok(())` bytes (40 zero bytes).
+    fn allocReadyHttpP3UnitOkFuture(ci: *ComponentInstance) !u32 {
+        const reg = httpP3TypeRegistry();
+        const size = abi.sizeOfType(reg, .{ .result = HTTP_P3_RESULT_UNIT_ERR_IDX });
+        const payload_buf = try ci.allocator.alloc(u8, size);
+        errdefer ci.allocator.free(payload_buf);
+        @memset(payload_buf, 0);
+        const h = ci.allocAsyncHandle();
+        try ci.futures.put(ci.allocator, h, .{
+            .elem_type_idx = 0,
+            .state = .ready,
+            .write_closed = true,
+            .payload = payload_buf,
+        });
+        return h;
+    }
+
     /// Allocate a pending unit-type future entry in `ci.futures`.
     fn allocPendingUnitFuture(ci: *ComponentInstance) !u32 {
         const h = ci.allocAsyncHandle();
@@ -26724,6 +27685,15 @@ pub const WasiCliAdapter = struct {
             fields.immutable = true;
             fields_lease.unlock();
             fields_lease.release();
+        }
+        if (options_handle) |opt_h| {
+            if (self.lookupRequestOptionsP3(opt_h)) |owned_opt| {
+                var opt_lease = owned_opt;
+                const opts_ptr = opt_lease.lock().*;
+                opts_ptr.immutable = true;
+                opt_lease.unlock();
+                opt_lease.release();
+            }
         }
 
         const r = try self.allocator.create(HttpRequestP3);
@@ -27324,6 +28294,7 @@ pub const WasiCliAdapter = struct {
         self: *WasiCliAdapter,
         args: []const InterfaceValue,
         results: []InterfaceValue,
+        allocator: Allocator,
         comptime field: []const u8,
     ) !void {
         if (args.len < 2 or results.len == 0) return error.InvalidArgs;
@@ -27349,6 +28320,13 @@ pub const WasiCliAdapter = struct {
             else => null,
         };
         const r = r_lease.lock().*;
+        if (r.immutable) {
+            r_lease.unlock();
+            const err_iv = try allocator.create(InterfaceValue);
+            err_iv.* = .{ .variant_val = .{ .discriminant = 1, .payload = null } }; // request-options-error::immutable
+            results[0] = .{ .result_val = .{ .is_ok = false, .payload = err_iv } };
+            return;
+        }
         @field(r, field) = new_val;
         r_lease.unlock();
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
@@ -27369,10 +28347,10 @@ pub const WasiCliAdapter = struct {
         _: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
-        try requestOptionsSetTimeout(self, args, results, "connect_timeout_ns");
+        try requestOptionsSetTimeout(self, args, results, allocator, "connect_timeout_ns");
     }
     fn httpRequestOptionsGetFirstByteTimeoutP3(
         ctx_opaque: ?*anyopaque,
@@ -27389,10 +28367,10 @@ pub const WasiCliAdapter = struct {
         _: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
-        try requestOptionsSetTimeout(self, args, results, "first_byte_timeout_ns");
+        try requestOptionsSetTimeout(self, args, results, allocator, "first_byte_timeout_ns");
     }
     fn httpRequestOptionsGetBetweenBytesTimeoutP3(
         ctx_opaque: ?*anyopaque,
@@ -27409,10 +28387,10 @@ pub const WasiCliAdapter = struct {
         _: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
-        try requestOptionsSetTimeout(self, args, results, "between_bytes_timeout_ns");
+        try requestOptionsSetTimeout(self, args, results, allocator, "between_bytes_timeout_ns");
     }
 
     fn httpRequestOptionsCloneP3(
@@ -27441,6 +28419,7 @@ pub const WasiCliAdapter = struct {
         src_lease.release();
         const dst = try self.allocator.create(RequestOptions);
         dst.* = snapshot;
+        dst.immutable = false;
         const h = try self.pushRequestOptionsP3(dst);
         results[0] = .{ .handle = h };
     }
@@ -27731,6 +28710,7 @@ pub const WasiCliAdapter = struct {
         const r = r_lease.value().*;
 
         if (!self.hasSocketsAllowList()) {
+            self.settleTxFutureP3(ci, r.transmission_future_handle, .HTTP_request_denied, ci.allocator);
             return self.httpClientSendP3DenyDeferred(ci, results, .HTTP_request_denied);
         }
 
@@ -27743,6 +28723,7 @@ pub const WasiCliAdapter = struct {
         } else "https";
 
         const authority = r.authority orelse {
+            self.settleTxFutureP3(ci, r.transmission_future_handle, .HTTP_request_URI_invalid, ci.allocator);
             return self.httpClientSendP3DenyDeferred(ci, results, .HTTP_request_URI_invalid);
         };
         const path = r.path_with_query orelse "/";
@@ -27776,31 +28757,82 @@ pub const WasiCliAdapter = struct {
             }
         }
 
-        // Drain the body stream (if any) into a contiguous buffer; the
-        // worker dupes it into its own owned snapshot below.
+        // Check if body stream is still open or trailers future is still
+        // pending (e.g. a concurrent `wit_bindgen::spawn_local` producer).
+        // When so, stage the fetch so the guest task can run and finish
+        // writing body + trailers before we transmit on the wire.
+        const body_open: bool = if (r.body_stream_handle) |sh| blk: {
+            if (ci.streams.acquire(sh)) |initial_sl| {
+                var sl = initial_sl;
+                const open = !sl.value().write_closed;
+                sl.release();
+                break :blk open;
+            }
+            break :blk false;
+        } else false;
+        const trailers_decoded = decodeHttpTrailerFuture(ci, r.trailers_future_handle, self.allocator) catch .dropped;
+        const fetch_options = self.httpFetchOptionsP3(r);
+
+        if (body_open or trailers_decoded == .pending) {
+            const fh = self.spawnStagedHttpFetchPendingP3(
+                ci,
+                url,
+                method,
+                extra_hdrs.items,
+                fetch_options,
+                r.body_stream_handle,
+                r.trailers_future_handle,
+                r.transmission_future_handle,
+            ) catch {
+                self.settleTxFutureP3(ci, r.transmission_future_handle, .internal_error, ci.allocator);
+                return self.httpClientSendP3DenyDeferred(ci, results, .internal_error);
+            };
+            results[0] = .{ .handle = fh };
+            return;
+        }
+
+        if (trailers_decoded == .err) {
+            const code = httpErrorCodeFromDisc(trailers_decoded.err);
+            self.settleTxFutureP3(ci, r.transmission_future_handle, code, ci.allocator);
+            return self.httpClientSendP3DenyDeferred(ci, results, code);
+        }
+
         var body_buf: ?[]u8 = null;
         defer if (body_buf) |b| self.allocator.free(b);
         if (r.body_stream_handle) |sh| {
+            const too_large: bool = if (ci.streams.acquire(sh)) |initial_sl| blk_sz: {
+                var sl = initial_sl;
+                const over = sl.value().buffer.items.len > http_max_staged_body_bytes;
+                sl.release();
+                break :blk_sz over;
+            } else false;
+            if (too_large) {
+                closeGuestBodyStreamDropped(ci, sh);
+                self.settleTxFutureP3(ci, r.transmission_future_handle, .HTTP_request_body_size, ci.allocator);
+                return self.httpClientSendP3DenyDeferred(ci, results, .HTTP_request_body_size);
+            }
             body_buf = self.drainByteStream(ci, sh) catch null;
         }
         const payload: ?[]const u8 = if (body_buf) |b| (if (b.len > 0) b else null) else null;
 
-        // Mark the request's transmission future ready synchronously —
-        // we've snapshotted the body for transport. (Mirrors the
-        // pre-#589 synchronous behaviour so guests awaiting this
-        // future on the request side still resolve.)
-        if (ci.futures.acquire(r.transmission_future_handle)) |initial_lease| {
-            var future_lease = initial_lease;
-            const tx = future_lease.value();
-            tx.state = .ready;
-            tx.write_closed = true;
-            future_lease.release();
+        var req_trailers: std.ArrayListUnmanaged(std.http.Header) = .empty;
+        defer req_trailers.deinit(self.allocator);
+        var trl_lease: ?HttpFieldsLease = null;
+        defer if (trl_lease) |*tl| tl.release();
+        if (trailers_decoded == .fields) {
+            trl_lease = self.lookupHttpFields(trailers_decoded.fields);
+            if (trl_lease) |*tl| {
+                const tf = tl.value().*;
+                for (tf.entries.items) |e| {
+                    if (isForbiddenOutboundTrailerName(e.name)) continue;
+                    req_trailers.append(self.allocator, .{ .name = e.name, .value = e.value }) catch {
+                        self.settleTxFutureP3(ci, r.transmission_future_handle, .internal_error, ci.allocator);
+                        return self.httpClientSendP3DenyDeferred(ci, results, .internal_error);
+                    };
+                }
+            }
         }
-
-        // `request.new` retains only the resource handle. Copy the
-        // scalar timeout now so dropping/cloning request-options
-        // cannot race the worker.
-        const fetch_options = self.httpFetchOptionsP3(r);
+        const use_chunked = req_trailers.items.len > 0;
 
         const fh = self.spawnHttpFetchPendingP3(
             ci,
@@ -27808,8 +28840,12 @@ pub const WasiCliAdapter = struct {
             method,
             extra_hdrs.items,
             payload,
+            req_trailers.items,
+            use_chunked,
             fetch_options,
+            r.transmission_future_handle,
         ) catch {
+            self.settleTxFutureP3(ci, r.transmission_future_handle, .internal_error, ci.allocator);
             return self.httpClientSendP3DenyDeferred(ci, results, .internal_error);
         };
         results[0] = .{ .handle = fh };
@@ -27900,6 +28936,114 @@ pub const WasiCliAdapter = struct {
     /// The guest delivers its result via `canon task.return` which
     /// deposits the lowered flat values on the owning task; this
     /// function reads them back out of `task.return_values`.
+    /// Outcome of `wasi:http/filter-handler@0.3.3.handle-request`
+    /// (`async func(req: request) -> result<filter-action, error-code>`).
+    pub const FilterRequestP3Outcome = union(enum) {
+        /// `ok(filter-action::forward(request))` — decoded request handle.
+        forward: u32,
+        /// `ok(filter-action::respond(response))` — decoded response handle.
+        respond: u32,
+        /// `err(error-code)` — `error-code` discriminant.
+        err: u32,
+
+        /// Decode canonical-ABI flat `result<filter-action, error-code>` slots
+        /// deposited by `canon task.return`:
+        ///   - `flat[0]`: 0 = ok, 1 = err
+        ///   - ok: `flat[1]` = 0 (forward) | 1 (respond), `flat[2]` = wire handle
+        ///   - err: `flat[1]` = `error-code` discriminant
+        pub fn fromTaskReturnValues(flat: []const u32) FilterRequestP3Outcome {
+            const disc: u32 = if (flat.len > 0) flat[0] else 1;
+            if (disc != 0) {
+                const err_disc: u32 = if (flat.len > 1)
+                    flat[1]
+                else
+                    @backingInt(HttpErrorCode.internal_error);
+                return .{ .err = err_disc };
+            }
+            if (flat.len < 3) return .{ .err = @backingInt(HttpErrorCode.internal_error) };
+            const action_disc = flat[1];
+            const decoded_handle = executor_root.decodeResourceWire(flat[2]);
+            return switch (action_disc) {
+                0 => .{ .forward = decoded_handle },
+                1 => .{ .respond = decoded_handle },
+                else => .{ .err = @backingInt(HttpErrorCode.internal_error) },
+            };
+        }
+    };
+
+    /// Invoke a guest-exported `wasi:http/filter-handler@0.3.3.handle-request`
+    /// (`async func(req: request) -> result<filter-action, error-code>`).
+    pub fn dispatchHttpFilterRequestP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        export_dotted_name: []const u8,
+        request_handle: u32,
+        allocator: Allocator,
+    ) !FilterRequestP3Outcome {
+        const exported = ci.getExport(export_dotted_name) orelse return error.NoHandleExport;
+        switch (exported) {
+            .local => {},
+            else => return error.ForwardedExportUnsupported,
+        }
+
+        var task_mgr = async_mod.TaskManager{};
+        defer task_mgr.deinit(allocator);
+
+        const args: [1]InterfaceValue = .{.{ .handle = request_handle }};
+        const task_handle = try executor_root.callComponentFuncAsync(
+            ci,
+            export_dotted_name,
+            &args,
+            &task_mgr,
+            null,
+            allocator,
+        );
+        const return_values = try task_mgr.copyReturnValues(task_handle, allocator) orelse
+            return error.NoHandleExport;
+        defer allocator.free(return_values);
+        const outcome = FilterRequestP3Outcome.fromTaskReturnValues(return_values);
+        switch (outcome) {
+            .forward => |req_h| {
+                if (self.http_requests_p3.acquire(req_h)) |initial| {
+                    var l = initial;
+                    l.release();
+                    return outcome;
+                }
+                return .{ .err = @backingInt(HttpErrorCode.HTTP_protocol_error) };
+            },
+            .respond => |resp_h| {
+                if (self.http_responses_p3.acquire(resp_h)) |initial| {
+                    var l = initial;
+                    l.release();
+                    return outcome;
+                }
+                return .{ .err = @backingInt(HttpErrorCode.HTTP_protocol_error) };
+            },
+            .err => return outcome,
+        }
+    }
+
+    /// Invoke a guest-exported `wasi:http/filter-handler@0.3.3.handle-response`
+    /// (`async func(resp: response) -> result<response, error-code>`).
+    pub fn dispatchHttpFilterResponseP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        export_dotted_name: []const u8,
+        response_handle: u32,
+        allocator: Allocator,
+    ) !HandleP3Outcome {
+        const outcome = try self.dispatchHttpHandlerP3(ci, export_dotted_name, response_handle, allocator);
+        if (outcome.is_ok) {
+            if (self.http_responses_p3.acquire(outcome.payload)) |initial| {
+                var l = initial;
+                l.release();
+                return outcome;
+            }
+            return .{ .is_ok = false, .payload = @backingInt(HttpErrorCode.HTTP_protocol_error) };
+        }
+        return outcome;
+    }
+
     pub fn dispatchHttpHandlerP3(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
@@ -28123,9 +29267,9 @@ pub const WasiCliAdapter = struct {
         };
         errdefer _ = ci.streams.remove(body_handle);
 
-        const trailers_handle = try allocReadyUnitFuture(ci);
+        const trailers_handle = try allocReadyHttpP3OkNoneTrailersFuture(ci);
         errdefer _ = ci.futures.remove(trailers_handle);
-        const tx_handle = try allocReadyUnitFuture(ci);
+        const tx_handle = try allocReadyHttpP3UnitOkFuture(ci);
         errdefer _ = ci.futures.remove(tx_handle);
 
         const r = try self.allocator.create(HttpRequestP3);
@@ -29255,10 +30399,10 @@ pub const WasiCliAdapter = struct {
                 .payload = payload_buf,
             });
             break :blk fh;
-        } else try allocReadyUnitFuture(ci);
+        } else try allocReadyHttpP3OkNoneTrailersFuture(ci);
         errdefer _ = ci.futures.remove(trailers_handle);
 
-        const tx_handle = try allocReadyUnitFuture(ci);
+        const tx_handle = try allocReadyHttpP3UnitOkFuture(ci);
         errdefer _ = ci.futures.remove(tx_handle);
 
         const r = try self.allocator.create(HttpRequestP3);
@@ -34199,7 +35343,8 @@ pub fn findHttpIncomingHandlerExportName(
 ) !?[]const u8 {
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        if (!matchesWasiPrefix(exp.name, "wasi:http/incoming-handler")) continue;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:http/incoming-handler")) continue;
         const dotted = try std.fmt.allocPrint(allocator, "{s}/handle", .{exp.name});
         if (inst.getExport(dotted) != null) return dotted;
         allocator.free(dotted);
@@ -34226,14 +35371,53 @@ pub fn findHttpIncomingHandlerExportNameP3(
     // test fixtures) at the @0.3.x version band.
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        const is_handler = matchesWasiPrefix(exp.name, "wasi:http/handler");
-        const is_incoming = matchesWasiPrefix(exp.name, "wasi:http/incoming-handler");
+        const iface = exp.implementsAttr() orelse exp.name;
+        const is_handler = matchesWasiPrefix(iface, "wasi:http/handler");
+        const is_incoming = matchesWasiPrefix(iface, "wasi:http/incoming-handler");
         if (!is_handler and !is_incoming) continue;
-        const v = wasiVersion(exp.name);
+        const v = wasiVersion(iface);
         if (v != .p3 and v != .unspecified) continue;
         const dotted = try std.fmt.allocPrint(allocator, "{s}/handle", .{exp.name});
         if (inst.getExport(dotted) != null) return dotted;
         allocator.free(dotted);
+    }
+    return null;
+}
+
+pub const HttpFilterExportNames = struct {
+    handle_request: []const u8,
+    handle_response: []const u8,
+
+    pub fn deinit(self: HttpFilterExportNames, allocator: Allocator) void {
+        allocator.free(self.handle_request);
+        allocator.free(self.handle_response);
+    }
+};
+
+/// Locate the callable `handle-request` and `handle-response` exports of a
+/// `wasi:http/filter-handler@0.3.3` component (experimental `wasi:http/filter`
+/// world, WASI 0.3.3). Matches either the export name directly or its
+/// `(implements ...)` attribute.
+pub fn findHttpFilterHandlerExportNamesP3(
+    component: *const ctypes_root.Component,
+    inst: *const ComponentInstance,
+    allocator: Allocator,
+) !?HttpFilterExportNames {
+    for (component.exports) |exp| {
+        if (exp.desc != .instance) continue;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:http/filter-handler")) continue;
+        const v = wasiVersion(iface);
+        if (v != .p3 and v != .unspecified) continue;
+        const req_name = try std.fmt.allocPrint(allocator, "{s}/handle-request", .{exp.name});
+        errdefer allocator.free(req_name);
+        const resp_name = try std.fmt.allocPrint(allocator, "{s}/handle-response", .{exp.name});
+        errdefer allocator.free(resp_name);
+        if (inst.getExport(req_name) != null and inst.getExport(resp_name) != null) {
+            return .{ .handle_request = req_name, .handle_response = resp_name };
+        }
+        allocator.free(resp_name);
+        allocator.free(req_name);
     }
     return null;
 }
@@ -34283,6 +35467,7 @@ pub fn populateWasiProviders(
     var matched_monotonic_clock_p3: ?[]const u8 = null;
     var matched_system_clock_p3: ?[]const u8 = null;
     var matched_clocks_types_p3: ?[]const u8 = null;
+    var matched_clocks_timezone_p3: ?[]const u8 = null;
     var matched_random: ?[]const u8 = null;
     var matched_random_insecure: ?[]const u8 = null;
     var matched_random_insecure_seed: ?[]const u8 = null;
@@ -34335,95 +35520,96 @@ pub fn populateWasiProviders(
     var matched_config_store: ?[]const u8 = null;
     for (component.imports) |imp| {
         if (imp.desc != .instance) continue;
+        const iface = imp.implementsAttr() orelse imp.name;
         // wasi:cli/* — version-multiplex onto either the 0.2 (P2) or
         // 0.3 (P3) HostInstance set. `terminal-input` aliases against
         // `terminal-stdin/output` only via the more-specific prefix
         // matcher (`matchesWasiPrefix`), so the order doesn't matter.
-        if (matchesWasiPrefix(imp.name, "wasi:cli/stdout")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/stdout")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_stdout_p3 = matched_stdout_p3 orelse imp.name,
                 else => matched_stdout = matched_stdout orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/stderr")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/stderr")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_stderr_p3 = matched_stderr_p3 orelse imp.name,
                 else => matched_stderr = matched_stderr orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/stdin")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/stdin")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_stdin_p3 = matched_stdin_p3 orelse imp.name,
                 else => matched_stdin = matched_stdin orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/exit")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/exit")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_exit_p3 = matched_exit_p3 orelse imp.name,
                 else => matched_exit = matched_exit orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/environment")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/environment")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_environment_p3 = matched_environment_p3 orelse imp.name,
                 else => matched_environment = matched_environment orelse imp.name,
             }
         }
         // `wasi:cli/types` is new in 0.3 — no 0.2 counterpart.
-        if (matched_cli_types_p3 == null and matchesWasiPrefix(imp.name, "wasi:cli/types") and wasiVersion(imp.name) == .p3)
+        if (matched_cli_types_p3 == null and matchesWasiPrefix(iface, "wasi:cli/types") and wasiVersion(iface) == .p3)
             matched_cli_types_p3 = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-stdin")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdin")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_stdin_p3 = matched_terminal_stdin_p3 orelse imp.name,
                 else => matched_terminal_stdin = matched_terminal_stdin orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-stdout")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdout")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_stdout_p3 = matched_terminal_stdout_p3 orelse imp.name,
                 else => matched_terminal_stdout = matched_terminal_stdout orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-stderr")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-stderr")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_stderr_p3 = matched_terminal_stderr_p3 orelse imp.name,
                 else => matched_terminal_stderr = matched_terminal_stderr orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-input")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-input")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_input_p3 = matched_terminal_input_p3 orelse imp.name,
                 else => matched_terminal_input = matched_terminal_input orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:cli/terminal-output")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:cli/terminal-output")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_terminal_output_p3 = matched_terminal_output_p3 orelse imp.name,
                 else => matched_terminal_output = matched_terminal_output orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:io/streams")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:io/streams")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_streams_p3 = matched_streams_p3 orelse imp.name,
                 else => matched_streams = matched_streams orelse imp.name,
             }
         }
-        if (matched_poll == null and matchesWasiPrefix(imp.name, "wasi:io/poll"))
+        if (matched_poll == null and matchesWasiPrefix(iface, "wasi:io/poll"))
             matched_poll = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:io/error")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:io/error")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_error_p3 = matched_error_p3 orelse imp.name,
                 else => matched_error = matched_error orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:clocks/wall-clock")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:clocks/wall-clock")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_system_clock_p3 = matched_system_clock_p3 orelse imp.name,
                 else => matched_wall_clock = matched_wall_clock orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:clocks/monotonic-clock")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:clocks/monotonic-clock")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_monotonic_clock_p3 = matched_monotonic_clock_p3 orelse imp.name,
                 else => matched_monotonic_clock = matched_monotonic_clock orelse imp.name,
             }
@@ -34431,7 +35617,7 @@ pub fn populateWasiProviders(
         // 0.3 renamed `wall-clock` → `system-clock` (#483). Some 0.3 WIT
         // revisions retain the old `wall-clock` spelling (handled above).
         if (matched_system_clock_p3 == null and
-            matchesWasiPrefix(imp.name, "wasi:clocks/system-clock"))
+            matchesWasiPrefix(iface, "wasi:clocks/system-clock"))
             matched_system_clock_p3 = imp.name;
         // #534: wasi:clocks/types@0.3 — a type-only instance holding
         // `duration` (and, in newer revisions, `instant`). Components
@@ -34439,37 +35625,41 @@ pub fn populateWasiProviders(
         // even when the monotonic/system clock interfaces alias the
         // types from it. P3-only; no 0.2 counterpart.
         if (matched_clocks_types_p3 == null and
-            matchesWasiPrefix(imp.name, "wasi:clocks/types") and
-            wasiVersion(imp.name) == .p3)
+            matchesWasiPrefix(iface, "wasi:clocks/types") and
+            wasiVersion(iface) == .p3)
             matched_clocks_types_p3 = imp.name;
+        if (matched_clocks_timezone_p3 == null and
+            matchesWasiPrefix(iface, "wasi:clocks/timezone") and
+            wasiVersion(iface) == .p3)
+            matched_clocks_timezone_p3 = imp.name;
         // `wasi:random/insecure-seed` shares the `wasi:random/insecure`
         // prefix, so test the more-specific name first. #485 splits each
         // interface by version so 0.2 and 0.3 imports route to different
         // HostInstances.
-        if (matchesWasiPrefix(imp.name, "wasi:random/insecure-seed")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:random/insecure-seed")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_random_insecure_seed_p3 = matched_random_insecure_seed_p3 orelse imp.name,
                 else => matched_random_insecure_seed = matched_random_insecure_seed orelse imp.name,
             }
-        } else if (matchesWasiPrefix(imp.name, "wasi:random/insecure")) {
-            switch (wasiVersion(imp.name)) {
+        } else if (matchesWasiPrefix(iface, "wasi:random/insecure")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_random_insecure_p3 = matched_random_insecure_p3 orelse imp.name,
                 else => matched_random_insecure = matched_random_insecure orelse imp.name,
             }
-        } else if (matchesWasiPrefix(imp.name, "wasi:random/random")) {
-            switch (wasiVersion(imp.name)) {
+        } else if (matchesWasiPrefix(iface, "wasi:random/random")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_random_p3 = matched_random_p3 orelse imp.name,
                 else => matched_random = matched_random orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:filesystem/types")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:filesystem/types")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_fs_types_p3 = matched_fs_types_p3 orelse imp.name,
                 else => matched_fs_types = matched_fs_types orelse imp.name,
             }
         }
-        if (matchesWasiPrefix(imp.name, "wasi:filesystem/preopens")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:filesystem/preopens")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_fs_preopens_p3 = matched_fs_preopens_p3 orelse imp.name,
                 else => matched_fs_preopens = matched_fs_preopens orelse imp.name,
             }
@@ -34477,14 +35667,14 @@ pub fn populateWasiProviders(
         // wasi:sockets/* (#148). `instance-network` shares the
         // `wasi:sockets/` prefix with `network`, so probe more-specific
         // names first to avoid an aliasing match.
-        if (matched_sockets_instance_network == null and matchesWasiPrefix(imp.name, "wasi:sockets/instance-network"))
+        if (matched_sockets_instance_network == null and matchesWasiPrefix(iface, "wasi:sockets/instance-network"))
             matched_sockets_instance_network = imp.name;
-        if (matched_sockets_tcp_create == null and matchesWasiPrefix(imp.name, "wasi:sockets/tcp-create-socket"))
+        if (matched_sockets_tcp_create == null and matchesWasiPrefix(iface, "wasi:sockets/tcp-create-socket"))
             matched_sockets_tcp_create = imp.name;
-        if (matched_sockets_udp_create == null and matchesWasiPrefix(imp.name, "wasi:sockets/udp-create-socket"))
+        if (matched_sockets_udp_create == null and matchesWasiPrefix(iface, "wasi:sockets/udp-create-socket"))
             matched_sockets_udp_create = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:sockets/ip-name-lookup")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:sockets/ip-name-lookup")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_sockets_ip_name_lookup_p3 = matched_sockets_ip_name_lookup_p3 orelse imp.name,
                 else => matched_sockets_ip_name_lookup = matched_sockets_ip_name_lookup orelse imp.name,
             }
@@ -34492,33 +35682,33 @@ pub fn populateWasiProviders(
         // wasi:sockets/types is new in 0.3 — collapses tcp + tcp-create
         // + udp + udp-create. No 0.2 alias, but version-gate anyway.
         if (matched_sockets_types_p3 == null and
-            matchesWasiPrefix(imp.name, "wasi:sockets/types") and
-            wasiVersion(imp.name) == .p3)
+            matchesWasiPrefix(iface, "wasi:sockets/types") and
+            wasiVersion(iface) == .p3)
             matched_sockets_types_p3 = imp.name;
-        if (matched_sockets_tcp == null and matchesWasiPrefix(imp.name, "wasi:sockets/tcp"))
+        if (matched_sockets_tcp == null and matchesWasiPrefix(iface, "wasi:sockets/tcp"))
             matched_sockets_tcp = imp.name;
-        if (matched_sockets_udp == null and matchesWasiPrefix(imp.name, "wasi:sockets/udp"))
+        if (matched_sockets_udp == null and matchesWasiPrefix(iface, "wasi:sockets/udp"))
             matched_sockets_udp = imp.name;
-        if (matched_sockets_network == null and matchesWasiPrefix(imp.name, "wasi:sockets/network"))
+        if (matched_sockets_network == null and matchesWasiPrefix(iface, "wasi:sockets/network"))
             matched_sockets_network = imp.name;
         // wasi:http/* (#149). `outgoing-handler` and `incoming-handler`
         // share the `wasi:http/` prefix with `types`, but `matchesWasiPrefix`
         // matches at interface-name granularity so order doesn't matter.
-        if (matched_http_outgoing_handler == null and matchesWasiPrefix(imp.name, "wasi:http/outgoing-handler"))
+        if (matched_http_outgoing_handler == null and matchesWasiPrefix(iface, "wasi:http/outgoing-handler"))
             matched_http_outgoing_handler = imp.name;
-        if (matched_http_incoming_handler == null and matchesWasiPrefix(imp.name, "wasi:http/incoming-handler"))
+        if (matched_http_incoming_handler == null and matchesWasiPrefix(iface, "wasi:http/incoming-handler"))
             matched_http_incoming_handler = imp.name;
         // wasi:http@0.3.0 (#487). New `handler`/`client` interfaces have
         // distinct prefixes from the 0.2 `incoming-handler`/`outgoing-handler`
         // (matchesWasiPrefix matches at interface granularity), so order
         // is irrelevant. `types` is split by `@version` so 0.2 and 0.3
         // imports route to different HostInstances.
-        if (matched_http_handler_p3 == null and matchesWasiPrefix(imp.name, "wasi:http/handler"))
+        if (matched_http_handler_p3 == null and matchesWasiPrefix(iface, "wasi:http/handler"))
             matched_http_handler_p3 = imp.name;
-        if (matched_http_client_p3 == null and matchesWasiPrefix(imp.name, "wasi:http/client"))
+        if (matched_http_client_p3 == null and matchesWasiPrefix(iface, "wasi:http/client"))
             matched_http_client_p3 = imp.name;
-        if (matchesWasiPrefix(imp.name, "wasi:http/types")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:http/types")) {
+            switch (wasiVersion(iface)) {
                 .p3 => matched_http_types_p3 = matched_http_types_p3 orelse imp.name,
                 else => matched_http_types = matched_http_types orelse imp.name,
             }
@@ -34527,8 +35717,8 @@ pub fn populateWasiProviders(
         // `wasi:logging/logging`; route a `@0.2.x` import (when /if
         // upstream publishes one) to a separate HostInstance so both
         // versions can coexist on the same component.
-        if (matchesWasiPrefix(imp.name, "wasi:logging/logging")) {
-            switch (wasiVersion(imp.name)) {
+        if (matchesWasiPrefix(iface, "wasi:logging/logging")) {
+            switch (wasiVersion(iface)) {
                 .p2 => matched_logging_p2 = matched_logging_p2 orelse imp.name,
                 else => matched_logging = matched_logging orelse imp.name,
             }
@@ -34537,23 +35727,23 @@ pub fn populateWasiProviders(
         // memory-store backend handles every supported version band;
         // any version routes to the same HostInstance. Probe more-
         // specific names first so `atomics` doesn't alias `store`.
-        if (matched_keyvalue_atomics == null and matchesWasiPrefix(imp.name, "wasi:keyvalue/atomics"))
+        if (matched_keyvalue_atomics == null and matchesWasiPrefix(iface, "wasi:keyvalue/atomics"))
             matched_keyvalue_atomics = imp.name;
-        if (matched_keyvalue_batch == null and matchesWasiPrefix(imp.name, "wasi:keyvalue/batch"))
+        if (matched_keyvalue_batch == null and matchesWasiPrefix(iface, "wasi:keyvalue/batch"))
             matched_keyvalue_batch = imp.name;
-        if (matched_keyvalue_store == null and matchesWasiPrefix(imp.name, "wasi:keyvalue/store"))
+        if (matched_keyvalue_store == null and matchesWasiPrefix(iface, "wasi:keyvalue/store"))
             matched_keyvalue_store = imp.name;
         // #972 E2: wasi:blobstore/* — `blobstore`, `container`, `types`.
-        if (matched_blobstore == null and matchesWasiPrefix(imp.name, "wasi:blobstore/blobstore"))
+        if (matched_blobstore == null and matchesWasiPrefix(iface, "wasi:blobstore/blobstore"))
             matched_blobstore = imp.name;
-        if (matched_blobstore_container == null and matchesWasiPrefix(imp.name, "wasi:blobstore/container"))
+        if (matched_blobstore_container == null and matchesWasiPrefix(iface, "wasi:blobstore/container"))
             matched_blobstore_container = imp.name;
-        if (matched_blobstore_types == null and matchesWasiPrefix(imp.name, "wasi:blobstore/types"))
+        if (matched_blobstore_types == null and matchesWasiPrefix(iface, "wasi:blobstore/types"))
             matched_blobstore_types = imp.name;
         // wasi:config/store@0.2.0-rc.1 (#583 B6). All versions route
         // to the same single host instance — the interface shape is
         // stable across 0.2.x and (if it ships) 0.3.x.
-        if (matched_config_store == null and matchesWasiPrefix(imp.name, "wasi:config/store"))
+        if (matched_config_store == null and matchesWasiPrefix(iface, "wasi:config/store"))
             matched_config_store = imp.name;
     }
     // Always populate every interface's members so the adapter's
@@ -34705,6 +35895,9 @@ pub fn populateWasiProviders(
     // catches accidental unmatched imports elsewhere.
     if (matched_clocks_types_p3) |name| {
         try adapter.populateWasiClocksTypesP3(providers, name);
+    }
+    if (matched_clocks_timezone_p3) |name| {
+        try adapter.populateWasiClocksTimezoneP3(providers, name);
     }
 
     try adapter.populateWasiRandomRandom(
@@ -34883,6 +36076,24 @@ pub fn populateWasiProviders(
     if (matched_config_store) |name| {
         try adapter.populateWasiConfigStore(providers, name);
     }
+
+    // WASI 0.3.1 `implements`: if a component imports the same WASI interface
+    // multiple times under distinct plain names (e.g. `import users: wasi:keyvalue/store;
+    // import catalog: wasi:keyvalue/store;`), bind every additional unmatched import
+    // name to the matching host instance already populated for its `implements` target.
+    for (component.imports) |imp| {
+        if (imp.desc != .instance) continue;
+        if (providers.contains(imp.name)) continue;
+        const iface = imp.implementsAttr() orelse continue;
+        const v = wasiVersion(iface);
+        const primary: ?[]const u8 =
+            if (matchesWasiPrefix(iface, "wasi:cli/stdout")) (if (v == .p3) matched_stdout_p3 else matched_stdout) else if (matchesWasiPrefix(iface, "wasi:cli/stderr")) (if (v == .p3) matched_stderr_p3 else matched_stderr) else if (matchesWasiPrefix(iface, "wasi:cli/stdin")) (if (v == .p3) matched_stdin_p3 else matched_stdin) else if (matchesWasiPrefix(iface, "wasi:cli/exit")) (if (v == .p3) matched_exit_p3 else matched_exit) else if (matchesWasiPrefix(iface, "wasi:cli/environment")) (if (v == .p3) matched_environment_p3 else matched_environment) else if (matchesWasiPrefix(iface, "wasi:cli/types")) matched_cli_types_p3 else if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdin")) (if (v == .p3) matched_terminal_stdin_p3 else matched_terminal_stdin) else if (matchesWasiPrefix(iface, "wasi:cli/terminal-stdout")) (if (v == .p3) matched_terminal_stdout_p3 else matched_terminal_stdout) else if (matchesWasiPrefix(iface, "wasi:cli/terminal-stderr")) (if (v == .p3) matched_terminal_stderr_p3 else matched_terminal_stderr) else if (matchesWasiPrefix(iface, "wasi:cli/terminal-input")) (if (v == .p3) matched_terminal_input_p3 else matched_terminal_input) else if (matchesWasiPrefix(iface, "wasi:cli/terminal-output")) (if (v == .p3) matched_terminal_output_p3 else matched_terminal_output) else if (matchesWasiPrefix(iface, "wasi:io/streams")) (if (v == .p3) matched_streams_p3 else matched_streams) else if (matchesWasiPrefix(iface, "wasi:io/poll")) matched_poll else if (matchesWasiPrefix(iface, "wasi:io/error")) (if (v == .p3) matched_error_p3 else matched_error) else if (matchesWasiPrefix(iface, "wasi:clocks/wall-clock")) (if (v == .p3) matched_system_clock_p3 else matched_wall_clock) else if (matchesWasiPrefix(iface, "wasi:clocks/monotonic-clock")) (if (v == .p3) matched_monotonic_clock_p3 else matched_monotonic_clock) else if (matchesWasiPrefix(iface, "wasi:clocks/system-clock")) matched_system_clock_p3 else if (matchesWasiPrefix(iface, "wasi:clocks/types")) matched_clocks_types_p3 else if (matchesWasiPrefix(iface, "wasi:clocks/timezone")) matched_clocks_timezone_p3 else if (matchesWasiPrefix(iface, "wasi:random/insecure-seed")) (if (v == .p3) matched_random_insecure_seed_p3 else matched_random_insecure_seed) else if (matchesWasiPrefix(iface, "wasi:random/insecure")) (if (v == .p3) matched_random_insecure_p3 else matched_random_insecure) else if (matchesWasiPrefix(iface, "wasi:random/random")) (if (v == .p3) matched_random_p3 else matched_random) else if (matchesWasiPrefix(iface, "wasi:filesystem/types")) (if (v == .p3) matched_fs_types_p3 else matched_fs_types) else if (matchesWasiPrefix(iface, "wasi:filesystem/preopens")) (if (v == .p3) matched_fs_preopens_p3 else matched_fs_preopens) else if (matchesWasiPrefix(iface, "wasi:sockets/instance-network")) matched_sockets_instance_network else if (matchesWasiPrefix(iface, "wasi:sockets/tcp-create-socket")) matched_sockets_tcp_create else if (matchesWasiPrefix(iface, "wasi:sockets/udp-create-socket")) matched_sockets_udp_create else if (matchesWasiPrefix(iface, "wasi:sockets/ip-name-lookup")) (if (v == .p3) matched_sockets_ip_name_lookup_p3 else matched_sockets_ip_name_lookup) else if (matchesWasiPrefix(iface, "wasi:sockets/types")) matched_sockets_types_p3 else if (matchesWasiPrefix(iface, "wasi:sockets/tcp")) matched_sockets_tcp else if (matchesWasiPrefix(iface, "wasi:sockets/udp")) matched_sockets_udp else if (matchesWasiPrefix(iface, "wasi:sockets/network")) matched_sockets_network else if (matchesWasiPrefix(iface, "wasi:http/outgoing-handler")) matched_http_outgoing_handler else if (matchesWasiPrefix(iface, "wasi:http/incoming-handler")) matched_http_incoming_handler else if (matchesWasiPrefix(iface, "wasi:http/handler")) matched_http_handler_p3 else if (matchesWasiPrefix(iface, "wasi:http/client")) matched_http_client_p3 else if (matchesWasiPrefix(iface, "wasi:http/types")) (if (v == .p3) matched_http_types_p3 else matched_http_types) else if (matchesWasiPrefix(iface, "wasi:logging/logging")) (if (v == .p2) matched_logging_p2 else matched_logging) else if (matchesWasiPrefix(iface, "wasi:keyvalue/atomics")) matched_keyvalue_atomics else if (matchesWasiPrefix(iface, "wasi:keyvalue/batch")) matched_keyvalue_batch else if (matchesWasiPrefix(iface, "wasi:keyvalue/store")) matched_keyvalue_store else if (matchesWasiPrefix(iface, "wasi:blobstore/blobstore")) matched_blobstore else if (matchesWasiPrefix(iface, "wasi:blobstore/container")) matched_blobstore_container else if (matchesWasiPrefix(iface, "wasi:blobstore/types")) matched_blobstore_types else if (matchesWasiPrefix(iface, "wasi:config/store")) matched_config_store else null;
+        if (primary) |p| {
+            if (providers.get(p)) |binding| {
+                try providers.put(adapter.allocator, imp.name, binding);
+            }
+        }
+    }
 }
 
 /// Run an already-loaded component. See `runComponentBytes` for the
@@ -34995,8 +36206,9 @@ pub fn runComponentBytes(
 pub fn hasWasiCliRunP3Export(component: *const ctypes_root.Component) bool {
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        if (!matchesWasiPrefix(exp.name, "wasi:cli/run")) continue;
-        if (wasiVersion(exp.name) == .p3) return true;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:cli/run")) continue;
+        if (wasiVersion(iface) == .p3) return true;
     }
     return false;
 }
@@ -35022,11 +36234,12 @@ pub fn findRunP3ExportName(
 ) !?[]const u8 {
     for (component.exports) |exp| {
         if (exp.desc != .instance) continue;
-        if (!matchesWasiPrefix(exp.name, "wasi:cli/run")) continue;
+        const iface = exp.implementsAttr() orelse exp.name;
+        if (!matchesWasiPrefix(iface, "wasi:cli/run")) continue;
         // Only treat 0.3 (or unspecified, for hand-authored test
         // fixtures) as P3. A 0.2 `wasi:cli/run` export should fall
         // through to the legacy synchronous path.
-        const v = wasiVersion(exp.name);
+        const v = wasiVersion(iface);
         if (v != .p3 and v != .unspecified) continue;
         const dotted = try std.fmt.allocPrint(allocator, "{s}/run", .{exp.name});
         if (inst.getExport(dotted) != null) return dotted;
@@ -63922,4 +65135,215 @@ test "adapter resource safety: wasi:http/incoming-handler HTTP/2 protocol error 
         }
     }
     try testing.expect(saw_goaway_protocol_err);
+}
+
+test "implements: populateWasiProviders auto-binds plain-named and duplicated WASI implements imports (WASI 0.3.1)" {
+    const testing = std.testing;
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+
+    const comp = ctypes_root.Component{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{
+            .{
+                .name = "users",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:keyvalue/store@0.2.0-draft2" },
+                    .{ .external_id = "user-db" },
+                },
+            },
+            .{
+                .name = "catalog",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:keyvalue/store@0.2.0-draft2" },
+                    .{ .external_id = "catalog-db" },
+                },
+            },
+            .{
+                .name = "out",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:cli/stdout@0.3.3" },
+                },
+            },
+        },
+        .exports = &.{
+            .{
+                .name = "entry",
+                .desc = .{ .instance = 0 },
+                .attributes = &.{
+                    .{ .implements = "wasi:cli/run@0.3.3" },
+                },
+            },
+        },
+    };
+
+    try testing.expect(hasWasiCliRunP3Export(&comp));
+
+    var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
+    defer providers.deinit(testing.allocator);
+    try populateWasiProviders(&adapter, &comp, &providers);
+
+    try testing.expect(providers.get("users") != null);
+    try testing.expect(providers.get("catalog") != null);
+    try testing.expect(providers.get("out") != null);
+}
+
+test "wasi:http/filter@0.3.3: FilterRequestP3Outcome decoding and filter-action ABI layout" {
+    const testing = std.testing;
+    const reg = httpP3TypeRegistry();
+
+    // `variant filter-action { forward(request), respond(response) }` has align 4, size 8.
+    try testing.expectEqual(@as(u32, 4), abi.alignOfType(reg, .{ .variant = HTTP_P3_FILTER_ACTION_VARIANT_IDX }));
+    try testing.expectEqual(@as(u32, 8), abi.sizeOfType(reg, .{ .variant = HTTP_P3_FILTER_ACTION_VARIANT_IDX }));
+    // `result<filter-action, error-code>` matches the 40-byte error-code result envelope.
+    try testing.expectEqual(@as(u32, 8), abi.alignOfType(reg, .{ .result = HTTP_P3_RESULT_FILTER_ACTION_IDX }));
+    try testing.expectEqual(@as(u32, 40), abi.sizeOfType(reg, .{ .result = HTTP_P3_RESULT_FILTER_ACTION_IDX }));
+
+    // ok(forward(req_handle = 4 -> wire 5))
+    const fwd = WasiCliAdapter.FilterRequestP3Outcome.fromTaskReturnValues(&.{ 0, 0, 5, 0, 0, 0, 0, 0 });
+    try testing.expectEqual(WasiCliAdapter.FilterRequestP3Outcome{ .forward = 4 }, fwd);
+
+    // ok(respond(resp_handle = 7 -> wire 8))
+    const resp = WasiCliAdapter.FilterRequestP3Outcome.fromTaskReturnValues(&.{ 0, 1, 8, 0, 0, 0, 0, 0 });
+    try testing.expectEqual(WasiCliAdapter.FilterRequestP3Outcome{ .respond = 7 }, resp);
+
+    // err(HTTP-request-denied = 15)
+    const err_out = WasiCliAdapter.FilterRequestP3Outcome.fromTaskReturnValues(&.{ 1, 15, 0 });
+    try testing.expectEqual(WasiCliAdapter.FilterRequestP3Outcome{ .err = 15 }, err_out);
+}
+
+test "wasi:http hardening: parseHttpTrailerBlock handles bare LF endings, strips framing headers, and never panics" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayListUnmanaged(HttpFieldEntry) = .empty;
+    defer {
+        for (out.items) |e| {
+            alloc.free(e.name);
+            alloc.free(e.value);
+        }
+        out.deinit(alloc);
+    }
+
+    try parseHttpTrailerBlock(alloc, "X-Check: ok\nContent-Length: 99\nTransfer-Encoding: chunked\nX-Good: val\n\n", &out);
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    try std.testing.expectEqualStrings("X-Check", out.items[0].name);
+    try std.testing.expectEqualStrings("ok", out.items[0].value);
+    try std.testing.expectEqualStrings("X-Good", out.items[1].name);
+    try std.testing.expectEqualStrings("val", out.items[1].value);
+
+    var empty_out: std.ArrayListUnmanaged(HttpFieldEntry) = .empty;
+    defer empty_out.deinit(alloc);
+    try parseHttpTrailerBlock(alloc, "", &empty_out);
+    try parseHttpTrailerBlock(alloc, "malformed-no-colon\n:empty-name\n\n", &empty_out);
+    try std.testing.expectEqual(@as(usize, 0), empty_out.items.len);
+}
+
+test "wasi:http hardening: httpVerifyUriAllowedByCidrs enforces --allow-net CIDR boundaries" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const loopback_cidrs = [_]IpCidr{
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 0 }, .prefix = 8 } },
+    };
+    const allowed_uri = try std.Uri.parse("http://127.0.0.1:8080/ok");
+    try httpVerifyUriAllowedByCidrs(&loopback_cidrs, io, allowed_uri);
+
+    const metadata_uri = try std.Uri.parse("http://169.254.169.254/latest/meta-data/");
+    try std.testing.expectError(error.AccessDenied, httpVerifyUriAllowedByCidrs(&loopback_cidrs, io, metadata_uri));
+
+    const rfc1918_uri = try std.Uri.parse("http://10.0.0.1:80/internal");
+    try std.testing.expectError(error.AccessDenied, httpVerifyUriAllowedByCidrs(&loopback_cidrs, io, rfc1918_uri));
+}
+
+test "wasi:http hardening: cancelling a staged P3 fetch settles denied without spawning worker" {
+    const alloc = std.testing.allocator;
+    var adapter = WasiCliAdapter.init(alloc);
+    defer adapter.deinit();
+
+    var dummy_comp: ctypes.Component = .{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{},
+        .exports = &.{},
+    };
+    const ci = try instance_mod.instantiate(&dummy_comp, alloc);
+    defer ci.deinit();
+
+    const body_sh = ci.allocAsyncHandle();
+    try ci.streams.put(ci.allocator, body_sh, .{ .elem_type_idx = 0, .write_closed = false });
+    const trl_fh = ci.allocAsyncHandle();
+    try ci.futures.put(ci.allocator, trl_fh, .{ .elem_type_idx = 0, .state = .pending });
+    const tx_fh = ci.allocAsyncHandle();
+    try ci.futures.put(ci.allocator, tx_fh, .{ .elem_type_idx = 0, .state = .pending });
+
+    const fh = try adapter.spawnStagedHttpFetchPendingP3(
+        ci,
+        "http://127.0.0.1:1/never-sent",
+        .POST,
+        &.{},
+        .{},
+        body_sh,
+        trl_fh,
+        tx_fh,
+    );
+
+    WasiCliAdapter.cancelPendingHttpFetchForFuture(&adapter, ci, fh);
+    adapter.drainPendingHttpFetchesP3(ci, alloc);
+
+    const remaining = try adapter.pending_http_fetches_p3.snapshotHandles(alloc);
+    defer alloc.free(remaining);
+    try std.testing.expectEqual(@as(usize, 0), remaining.len);
+
+    var tx_lease = ci.futures.acquire(tx_fh).?;
+    defer tx_lease.release();
+    try std.testing.expect(tx_lease.value().state == .ready);
+}
+
+test "wasi:http R2 hardening: IPv4-mapped IPv6 cannot bypass IPv4 CIDRs via ::/0" {
+    const v6_any = [_]IpCidr{
+        .{ .ip6 = .{ .bytes = @splat(0), .prefix = 0 } },
+    };
+    const mapped_metadata = try std.Io.net.IpAddress.parse("::ffff:169.254.169.254", 80);
+    try std.testing.expect(!WasiCliAdapter.templateAllows(&v6_any, mapped_metadata));
+
+    const v4_loopback = [_]IpCidr{
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 0 }, .prefix = 8 } },
+    };
+    const mapped_loopback = try std.Io.net.IpAddress.parse("::ffff:127.0.0.1", 80);
+    try std.testing.expect(WasiCliAdapter.templateAllows(&v4_loopback, mapped_loopback));
+    try std.testing.expect(!WasiCliAdapter.templateAllows(&v4_loopback, mapped_metadata));
+}
+
+test "wasi:http R2 hardening: rejects ws/wss schemes and CRLF/space URL smuggling" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.testing.expectError(
+        error.UnsupportedUriScheme,
+        httpClientLowLevelFetch(alloc, io, "ws://127.0.0.1:80/", .GET, &.{}, null, .{}, null),
+    );
+    try std.testing.expectError(
+        error.UnsupportedUriScheme,
+        httpClientLowLevelFetch(alloc, io, "wss://127.0.0.1:443/", .GET, &.{}, null, .{}, null),
+    );
+    try std.testing.expectError(
+        error.UnexpectedCharacter,
+        httpClientLowLevelFetch(alloc, io, "http://127.0.0.1:80/a\r\nX-Injected: 1", .GET, &.{}, null, .{}, null),
+    );
+    try std.testing.expectError(
+        error.UnexpectedCharacter,
+        httpClientLowLevelFetch(alloc, io, "http://127.0.0.1:80/a HTTP/1.1", .GET, &.{}, null, .{}, null),
+    );
 }

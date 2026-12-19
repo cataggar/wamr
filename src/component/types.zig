@@ -31,6 +31,7 @@ pub const ValType = union(enum) {
     record: u32,
     variant: u32,
     list: u32,
+    map: u32,
     tuple: u32,
     flags: u32,
     enum_: u32,
@@ -148,6 +149,12 @@ pub const ListType = struct {
     element: ValType,
 };
 
+/// `map<K, V>` — Component Model associative dictionary (WASI 0.3.1, binary `0x63`).
+pub const MapType = struct {
+    key: ValType,
+    value: ValType,
+};
+
 pub const TupleType = struct {
     fields: []const ValType,
 };
@@ -255,6 +262,7 @@ pub const TypeDef = union(enum) {
     record: RecordType,
     variant: VariantType,
     list: ListType,
+    map: MapType,
     tuple: TupleType,
     flags: FlagsType,
     enum_: EnumType,
@@ -645,9 +653,43 @@ pub const TypeBound = union(enum) {
     sub_resource,
 };
 
+/// Attribute attached to a Component Model extern name via the `0x02`
+/// `nameattributes` prefix (WASI 0.3.1, `implements` / `@external-id`).
+pub const ExternNameAttribute = union(enum) {
+    /// `0x00` — `(implements "<interface-name>")`
+    implements: []const u8,
+    /// `0x01` — `(version-suffix "<semver-suffix>")`
+    version_suffix: []const u8,
+    /// `0x02` — `(external-id "<id>")`
+    external_id: []const u8,
+};
+
+pub fn findImplementsAttr(attrs: []const ExternNameAttribute) ?[]const u8 {
+    for (attrs) |a| {
+        if (a == .implements) return a.implements;
+    }
+    return null;
+}
+
+pub fn findExternalIdAttr(attrs: []const ExternNameAttribute) ?[]const u8 {
+    for (attrs) |a| {
+        if (a == .external_id) return a.external_id;
+    }
+    return null;
+}
+
 pub const ImportDecl = struct {
     name: []const u8,
     desc: ExternDesc,
+    attributes: []const ExternNameAttribute = &.{},
+
+    pub fn implementsAttr(self: ImportDecl) ?[]const u8 {
+        return findImplementsAttr(self.attributes);
+    }
+
+    pub fn externalIdAttr(self: ImportDecl) ?[]const u8 {
+        return findExternalIdAttr(self.attributes);
+    }
 };
 
 pub const ExportDecl = struct {
@@ -658,6 +700,15 @@ pub const ExportDecl = struct {
     /// Null for export declarators inside a component-type / instance-type
     /// body, which carry only a name and a descriptor.
     sort_idx: ?SortIdx = null,
+    attributes: []const ExternNameAttribute = &.{},
+
+    pub fn implementsAttr(self: ExportDecl) ?[]const u8 {
+        return findImplementsAttr(self.attributes);
+    }
+
+    pub fn externalIdAttr(self: ExportDecl) ?[]const u8 {
+        return findExternalIdAttr(self.attributes);
+    }
 };
 
 // ── Instance expressions ────────────────────────────────────────────────────
@@ -700,6 +751,15 @@ pub const InstantiateArg = struct {
 pub const InlineExport = struct {
     name: []const u8,
     sort_idx: SortIdx,
+    attributes: []const ExternNameAttribute = &.{},
+
+    pub fn implementsAttr(self: InlineExport) ?[]const u8 {
+        return findImplementsAttr(self.attributes);
+    }
+
+    pub fn externalIdAttr(self: InlineExport) ?[]const u8 {
+        return findExternalIdAttr(self.attributes);
+    }
 };
 
 // ── Start function ──────────────────────────────────────────────────────────

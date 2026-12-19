@@ -86,7 +86,7 @@ pub fn command(
         .sockets => sockets = true,
     };
     if (runtime == .wamr) {
-        if (world != .http_service and sockets) try args.appendSlice(allocator, &.{
+        if ((world != .http_service and sockets) or (world == .http_service and http)) try args.appendSlice(allocator, &.{
             "--allow-net", "127.0.0.0/8", "--allow-net", "::1/128",
         });
         if (world == .http_service) try args.appendSlice(allocator, &.{ "--addr", "127.0.0.1:0" });
@@ -134,6 +134,8 @@ test "WAMR and Wasmtime commands preserve environment, root and proposal flags" 
     }, wasmtime);
     const service = try command(a, .wamr, &.{"wamr"}, "service.wasm", .{}, "/ignored", &.{.sockets}, .http_service, .wasip3);
     try std.testing.expectEqualDeep(&[_][]const u8{ "wamr", "serve", "--addr", "127.0.0.1:0", "service.wasm" }, service);
+    const http_service = try command(a, .wamr, &.{"wamr"}, "service.wasm", .{}, "/ignored", &.{.http}, .http_service, .wasip3);
+    try std.testing.expectEqualDeep(&[_][]const u8{ "wamr", "serve", "--allow-net", "127.0.0.0/8", "--allow-net", "::1/128", "--addr", "127.0.0.1:0", "service.wasm" }, http_service);
     try std.testing.expectError(error.MissingExecutable, command(a, .wamr, &.{}, "test.wasm", .{}, null, &.{}, .cli_command, .wasip1));
 }
 

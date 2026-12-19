@@ -90,14 +90,14 @@ jobs:
             echo "ZIG_LOCAL_CACHE_DIR=$ROOT/zig-local-cache"
           } >> "$GITHUB_ENV"
 
-      - name: Install Zig 0.17.0
-        uses: cataggar/ghr/actions/install@a3be8c61b9d5c2bd6d38e6d067c69d70434a6db9 # v0.9.1
+      - name: Install Zig 0.17.1
+        uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          ghr-version: v0.9.1
+          ghr-version: v0.10.5
           tools: >-
-            cataggar/zig@v0.17.0
+            cataggar/zig@v0.17.1
             RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 
       - name: Test isolated harness

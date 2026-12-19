@@ -3,7 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const Value = std.json.Value;
-const expected_fixtures = 41;
+const expected_fixtures = 55;
 
 const Contract = struct {
     fixtures: usize,
@@ -210,7 +210,7 @@ test "unfiltered report distinguishes skipped and failing fixtures" {
     try std.testing.expectError(error.InvalidSuiteCount, parseContract(allocator, "{\"results\":[]}"));
     try std.testing.expectError(error.InvalidReport, parseContract(allocator, "{\"results\":[{\"tests\":[{\"executed\":\"yes\"}]}]}"));
     try std.testing.expectError(error.InvalidReport, parseContract(allocator, "{\"results\":[{\"tests\":[{\"executed\":true,\"failures\":[\"bad\"]}]}]}"));
-    var valid: Contract = .{ .fixtures = 41, .executed = 41, .failures = &.{}, .passed = 41 };
+    var valid: Contract = .{ .fixtures = 55, .executed = 55, .failures = &.{}, .passed = 55 };
     try std.testing.expectEqual(Outcome.pass, outcome(valid, .{ .exited = 0 }));
     try std.testing.expectEqual(Outcome.runner_failed, outcome(valid, .{ .exited = 1 }));
     valid.failures = &.{"failure"};

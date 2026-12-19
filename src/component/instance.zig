@@ -1341,12 +1341,9 @@ pub const ComponentInstance = struct {
                 return .{ .mi = src_mi, .table = src_mi.tables[exp.index] };
             }
             if (src_entry.aot_inst) |ai| {
-                if (idx < ai.tables.len) {
-                    return .{ .ai = ai, .aot_table_idx = idx };
-                }
-                if (ai.tables.len > 0) {
-                    return .{ .ai = ai, .aot_table_idx = 0 };
-                }
+                const exp = ai.module.findExport(ie.name, .table) orelse return null;
+                if (exp.index >= ai.tables.len) return null;
+                return .{ .ai = ai, .aot_table_idx = exp.index };
             }
             return null;
         }
@@ -2415,6 +2412,7 @@ pub const ComponentInstance = struct {
     }
 
     pub fn deinit(self: *ComponentInstance) void {
+        _ = self.threads.joinCoopWorkers(self.allocator);
         _ = self.threads.joinSharedThreads();
         if (comptime config.lib_wasi_threads) self.thread_manager.deinit();
         // The cached `cabi_realloc` ExecEnv must be freed before the
@@ -3613,7 +3611,7 @@ pub fn instantiateWithOptions(
         const si = exp.sort_idx orelse continue;
         switch (si.sort) {
             .func => registerLiftedExport(inst, component, allocator, exp.name, si.idx),
-            .instance => registerInstanceExport(inst, component, allocator, exp.name, si.idx),
+            .instance => registerInstanceExport(inst, component, allocator, exp.name, exp.implementsAttr(), si.idx),
             else => {},
         }
     }
@@ -3687,6 +3685,7 @@ fn registerInstanceExport(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     instance_idx: u32,
 ) void {
     const ier_or_err = indexspace.resolveInstanceExpr(component, instance_idx);
@@ -3698,6 +3697,7 @@ fn registerInstanceExport(
             component,
             allocator,
             instance_name,
+            implements_name,
             local_idx,
         ),
         .sub_export => |se| {
@@ -3710,6 +3710,7 @@ fn registerInstanceExport(
                     component,
                     allocator,
                     instance_name,
+                    implements_name,
                     local_idx,
                     se.name,
                 ),
@@ -3727,11 +3728,12 @@ fn registerInstanceExportLocal(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     local_idx: u32,
 ) void {
     if (local_idx >= component.instances.len) return;
     const expr = component.instances[local_idx];
-    const expose_bare = isWasiCliRunName(instance_name);
+    const expose_bare = isWasiCliRunName(implements_name orelse instance_name);
 
     switch (expr) {
         .exports => |inline_exports| {
@@ -3771,6 +3773,7 @@ fn registerInstanceExportLocal(
                         inst,
                         allocator,
                         instance_name,
+                        implements_name,
                         child,
                         instance_name, // child's published name == parent export name
                     );
@@ -3820,6 +3823,7 @@ fn registerInstanceExportSubExport(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     local_idx: u32,
     sub_name: []const u8,
 ) void {
@@ -3830,11 +3834,11 @@ fn registerInstanceExportSubExport(
         // to the existing local-instantiate path against the
         // `(local_idx -> instances[i])` AST, matching `with` arg
         // names against shim imports.
-        registerInstanceExportLocal(inst, component, allocator, instance_name, local_idx);
+        registerInstanceExportLocal(inst, component, allocator, instance_name, implements_name, local_idx);
         return;
     };
 
-    publishChildInstanceMembers(inst, allocator, instance_name, child, sub_name);
+    publishChildInstanceMembers(inst, allocator, instance_name, implements_name, child, sub_name);
 }
 
 /// Publish each function member of the child's `<sub_name>` instance
@@ -3848,6 +3852,7 @@ fn publishChildInstanceMembers(
     inst: *ComponentInstance,
     allocator: std.mem.Allocator,
     instance_name: []const u8,
+    implements_name: ?[]const u8,
     child: *ComponentInstance,
     sub_name: []const u8,
 ) void {
@@ -3861,7 +3866,7 @@ fn publishChildInstanceMembers(
     // post-registration view: it was populated by the child's own
     // `registerInstanceExport` walk over its `(export <name>
     // (instance ...))` decls.
-    const expose_bare = isWasiCliRunName(instance_name);
+    const expose_bare = isWasiCliRunName(implements_name orelse instance_name);
     const arena = inst.module_arena.allocator();
 
     // Two-key prefix match: `<sub_name>/<member>` and the bare
@@ -5051,6 +5056,7 @@ fn rewriteValTypeAbsolute(base: u32, vt: ctypes.ValType) ctypes.ValType {
         .record => |i| .{ .record = base + i },
         .variant => |i| .{ .variant = base + i },
         .list => |i| .{ .list = base + i },
+        .map => |i| .{ .map = base + i },
         .tuple => |i| .{ .tuple = base + i },
         .flags => |i| .{ .flags = base + i },
         .enum_ => |i| .{ .enum_ = base + i },
@@ -5072,6 +5078,7 @@ fn rewriteTypeDefAbsolute(
     return switch (td) {
         .val => |v| .{ .val = rewriteValTypeAbsolute(base, v) },
         .list => |l| .{ .list = .{ .element = rewriteValTypeAbsolute(base, l.element) } },
+        .map => |m| .{ .map = .{ .key = rewriteValTypeAbsolute(base, m.key), .value = rewriteValTypeAbsolute(base, m.value) } },
         .option => |o| .{ .option = .{ .inner = rewriteValTypeAbsolute(base, o.inner) } },
         .result => |r| .{ .result = .{
             .ok = if (r.ok) |ok| rewriteValTypeAbsolute(base, ok) else null,
@@ -5170,7 +5177,7 @@ fn resolveOuterTypeAliasToParent(
     if (local >= component.types.len) return null;
     const td = component.types[local];
     return switch (td) {
-        .val, .record, .variant, .tuple, .flags, .enum_, .option, .result, .list => td,
+        .val, .record, .variant, .tuple, .flags, .enum_, .option, .result, .list, .map => td,
         else => null,
     };
 }
