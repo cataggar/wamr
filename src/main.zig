@@ -4,6 +4,7 @@ const wamr = @import("wamr");
 const cli_sandbox = @import("cli/sandbox.zig");
 const cli_invoke = @import("cli/invoke.zig");
 const cli_cache = @import("cli/cache.zig");
+const cli_bind_addr = @import("cli/bind_addr.zig");
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
 // CLI threshold at info prevents in-process JIT optimization messages from
@@ -426,14 +427,10 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         }
     }
 
-    // #1141: `--cache-clear` runs before anything is compiled; with no
-    // input file it is the whole command.
+    // #1141: `--cache-clear` runs before anything is compiled.
     var cache_session = cli_cache.Session.init(allocator, init.io, init.environ_map, cache_flags);
     defer cache_session.deinit();
-    if (cache_flags.clear) {
-        const cleared = cache_session.runClear(wasm_path == null);
-        if (wasm_path == null) return if (cleared) 0 else 1;
-    }
+    if (cache_session.handleClear(wasm_path != null)) |rc| return rc;
 
     const path = wasm_path orelse {
         std.debug.print("error: missing wasm/cwasm file — usage: wamr run <file> [args...]\n", .{});
@@ -594,13 +591,12 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             std.debug.print("Error: JIT compile of {s} failed: {s}\n", .{ path, @errorName(err) });
             return 1;
         };
-        const cwasm = compiled.cwasm;
-        defer allocator.free(cwasm);
+        defer allocator.free(compiled.cwasm);
         cache_session.reportCore(path, compiled);
         return runAot(
             init.io,
             allocator,
-            cwasm,
+            compiled.cwasm,
             wasm_args.items,
             env_flags.items,
             init.environ_map,
@@ -698,7 +694,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                     }
                     break :blk serve_args[i];
                 } else arg["--addr=".len..];
-                addr = parseAddr(spec) catch {
+                addr = cli_bind_addr.parse(spec) catch {
                     std.debug.print("error: invalid --addr address '{s}'\n", .{spec});
                     return 2;
                 };
@@ -848,10 +844,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     var cache_session = cli_cache.Session.init(allocator, init.io, init.environ_map, cache_flags);
     defer cache_session.deinit();
-    if (cache_flags.clear) {
-        const cleared = cache_session.runClear(wasm_path == null);
-        if (wasm_path == null) return if (cleared) 0 else 1;
-    }
+    if (cache_session.handleClear(wasm_path != null)) |rc| return rc;
 
     const path = wasm_path orelse {
         std.debug.print("error: missing component file — usage: wamr serve [options] <component.wasm>\n", .{});
@@ -969,39 +962,6 @@ fn parseMapDir(spec: []const u8) !MapDir {
     const guest = spec[sep + 2 ..];
     if (host.len == 0 or guest.len == 0) return error.MissingSeparator;
     return .{ .host_path = host, .guest_name = guest };
-}
-
-/// Parse a `--addr <ip:port>` bind spec into an `IpAddress`. Matches
-/// `wasmtime serve --addr`: an IP literal + port (no hostname
-/// resolution). IPv6 is bracketed, e.g. `[::1]:8080`.
-fn parseAddr(spec: []const u8) !std.Io.net.IpAddress {
-    if (spec.len == 0) return error.InvalidAddress;
-
-    var host: []const u8 = undefined;
-    var port_text: []const u8 = undefined;
-    if (spec[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, spec, ']') orelse return error.InvalidAddress;
-        if (close + 1 >= spec.len or spec[close + 1] != ':') return error.InvalidAddress;
-        host = spec[1..close];
-        port_text = spec[close + 2 ..];
-    } else {
-        var colon: ?usize = null;
-        var i = spec.len;
-        while (i > 0) {
-            i -= 1;
-            if (spec[i] == ':') {
-                colon = i;
-                break;
-            }
-        }
-        const c = colon orelse return error.InvalidAddress;
-        host = spec[0..c];
-        port_text = spec[c + 1 ..];
-    }
-
-    if (host.len == 0 or port_text.len == 0) return error.InvalidAddress;
-    const port = try std.fmt.parseInt(u16, port_text, 10);
-    return std.Io.net.IpAddress.parse(host, port);
 }
 
 /// Result of `loadComponentManifestOrPrint`: either an on-disk manifest
@@ -2479,6 +2439,7 @@ test {
     std.testing.refAllDecls(cli_sandbox);
     std.testing.refAllDecls(cli_invoke);
     std.testing.refAllDecls(cli_cache);
+    std.testing.refAllDecls(cli_bind_addr);
 }
 
 test "subcommand parsing" {
@@ -2489,18 +2450,6 @@ test "subcommand parsing" {
     try std.testing.expectEqual(@as(?Subcommand, null), parseSubcommand("--version"));
     try std.testing.expectEqual(@as(?Subcommand, null), parseSubcommand("foo.wasm"));
     try std.testing.expectEqual(@as(?Subcommand, null), parseSubcommand(""));
-}
-
-test "parseAddr accepts ipv4/ipv6 literals and rejects junk" {
-    const a = try parseAddr("127.0.0.1:8080");
-    try std.testing.expectEqual(@as(u16, 8080), a.getPort());
-    const eph = try parseAddr("127.0.0.1:0");
-    try std.testing.expectEqual(@as(u16, 0), eph.getPort());
-    const v6 = try parseAddr("[::1]:8080");
-    try std.testing.expectEqual(@as(u16, 8080), v6.getPort());
-    try std.testing.expectError(error.InvalidAddress, parseAddr(""));
-    try std.testing.expectError(error.InvalidAddress, parseAddr("127.0.0.1"));
-    try std.testing.expectError(error.InvalidAddress, parseAddr(":8080"));
 }
 
 test "parseMapDir splits HOST::GUEST" {

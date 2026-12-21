@@ -75,6 +75,8 @@ pub const Session = struct {
     dir_path: ?[]u8 = null,
     identity: ?[]u8 = null,
     cache: ?cwasm_cache.Cache = null,
+    /// `--cache-clear` was given.
+    clear: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -82,7 +84,7 @@ pub const Session = struct {
         environ_map: *const std.process.Environ.Map,
         flags: CacheFlags,
     ) Session {
-        var self: Session = .{ .allocator = allocator, .io = io };
+        var self: Session = .{ .allocator = allocator, .io = io, .clear = flags.clear };
         if (comptime !wamr.config.jit) return self;
         if (!flags.enabled and !flags.clear) return self;
         self.dir_path = if (flags.dir) |d|
@@ -123,10 +125,19 @@ pub const Session = struct {
         return if (self.cache) |*c| c else null;
     }
 
-    /// Execute `--cache-clear`. `report` prints a summary (used when no input
-    /// file was given, so clearing is the whole command). Returns false when
-    /// the directory could not be resolved/opened or an entry survived.
-    pub fn runClear(self: *const Session, report: bool) bool {
+    /// Execute `--cache-clear`, if given, before anything is compiled. With
+    /// no input file clearing is the whole command: it prints a summary and
+    /// returns the exit code. Otherwise returns null and the run continues.
+    pub fn handleClear(self: *const Session, has_input: bool) ?u8 {
+        if (!self.clear) return null;
+        const cleared = self.runClear(!has_input);
+        if (has_input) return null;
+        return if (cleared) 0 else 1;
+    }
+
+    /// `report` prints a summary. Returns false when the directory could not
+    /// be resolved/opened or an entry survived.
+    fn runClear(self: *const Session, report: bool) bool {
         const verbose = report or debugEnabled();
         const dir = self.dir_path orelse {
             if (verbose)
