@@ -8,6 +8,8 @@ $ zig build check-architecture   # = check-layers + check-file-sizes
 
 They are inspired by [zwasm](https://github.com/zwasm/zwasm)'s `zone_check` and `file_growth_ratchet`, adapted to wamr's zero-Python automation policy ([`scripts/automation_policy.zig`](../scripts/automation_policy.zig)) and committed-baseline style.
 
+Both `--write-baseline` commands write and sync a temporary file in the destination directory, then close it and atomically replace the baseline. A failed scan, write, or rename leaves the previous baseline intact.
+
 ## Module layer dependency checker
 
 [`scripts/layer_check.zig`](../scripts/layer_check.zig) tokenizes every `src/**/*.zig` file with `std.zig.Tokenizer`, so imports in comments and string literals are ignored. It resolves relative file imports and checks named imports against an explicit registry. An unregistered name fails the check rather than silently hiding a dependency.

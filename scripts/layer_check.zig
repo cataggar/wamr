@@ -489,7 +489,7 @@ pub fn main(init: std.process.Init) !void {
             try out.appendSlice(allocator, key);
             try out.append(allocator, '\n');
         }
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = baseline_path, .data = out.items });
+        try source_files.writeBaseline(.cwd(), io, baseline_path, out.items);
         std.debug.print("wrote {d} baselined layer violations to {s}\n", .{ keys.len, baseline_path });
         return;
     }
@@ -510,6 +510,10 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     std.debug.print("layer check: {d} files, {d} src imports, {d} baselined violations, {d} layers\n", .{ files.len, import_count, keys.len, layers.len });
+}
+
+test {
+    _ = source_files;
 }
 
 test "the committed layer policy is a valid DAG with the expected boundaries" {

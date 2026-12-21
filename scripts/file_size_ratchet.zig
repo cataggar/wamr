@@ -148,7 +148,7 @@ pub fn main(init: std.process.Init) !void {
         file.* = .{ .path = path, .lines = countLines(contents) };
     }
     if (args.len == 2) {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = baseline_path, .data = try renderBaseline(allocator, files) });
+        try source_files.writeBaseline(.cwd(), io, baseline_path, try renderBaseline(allocator, files));
         std.debug.print("wrote {s}\n", .{baseline_path});
         return;
     }

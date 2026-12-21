@@ -41,6 +41,48 @@ pub fn readSource(allocator: Allocator, io: std.Io, path: []const u8) ![:0]u8 {
     return std.Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(64 * 1024 * 1024), .of(u8), 0);
 }
 
+pub fn writeBaseline(dir: std.Io.Dir, io: std.Io, path: []const u8, contents: []const u8) !void {
+    var pending = try dir.createFileAtomic(io, path, .{ .replace = true });
+    defer pending.deinit(io);
+    try pending.file.writeStreamingAll(io, contents);
+    try pending.file.sync(io);
+    try pending.replace(io);
+}
+
 pub fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+test "atomic baseline replacement preserves the original on sync or rename failure" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = "baseline.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "original\n" });
+
+    var failing = io.vtable.*;
+    failing.fileSync = struct {
+        fn sync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+            return error.NoSpaceLeft;
+        }
+    }.sync;
+    const failing_io: std.Io = .{ .userdata = io.userdata, .vtable = &failing };
+    try std.testing.expectError(error.NoSpaceLeft, writeBaseline(tmp.dir, failing_io, path, "unpublished\n"));
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("original\n", try tmp.dir.readFile(io, path, &buf));
+
+    failing.fileSync = io.vtable.fileSync;
+    failing.dirRename = struct {
+        fn rename(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir, _: []const u8) std.Io.Dir.RenameError!void {
+            return error.AccessDenied;
+        }
+    }.rename;
+    try std.testing.expectError(error.AccessDenied, writeBaseline(tmp.dir, failing_io, path, "unpublished\n"));
+    try std.testing.expectEqualStrings("original\n", try tmp.dir.readFile(io, path, &buf));
+
+    try writeBaseline(tmp.dir, io, path, "new\n");
+    try std.testing.expectEqualStrings("new\n", try tmp.dir.readFile(io, path, &buf));
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings(path, (try entries.next(io)).?.name);
+    try std.testing.expect(try entries.next(io) == null);
 }
