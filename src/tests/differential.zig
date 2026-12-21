@@ -5039,3 +5039,369 @@ test "differential: i32 FMA — 100 - (5 * 7) == 65 (MSUB fusion)" {
     defer testing.allocator.free(wasm);
     try expectDiffI32(wasm, "f", 65);
 }
+
+fn buildBulkMemoryTestModule(allocator: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, &[_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+
+    // Types:
+    //   0: (i32, i32, i32) -> ()
+    //   1: (i32, i32, i32) -> (i32)
+    try appendSection(&out, allocator, 0x01, &[_]u8{
+        0x02,
+        0x60,
+        0x03,
+        0x7F,
+        0x7F,
+        0x7F,
+        0x00,
+        0x60,
+        0x03,
+        0x7F,
+        0x7F,
+        0x7F,
+        0x01,
+        0x7F,
+    });
+    // Functions: copy (0), fill (0), fill_keep_dst (1).
+    try appendSection(&out, allocator, 0x03, &[_]u8{ 0x03, 0x00, 0x00, 0x01 });
+    // Memory: 1 page (65536 bytes).
+    try appendSection(&out, allocator, 0x05, &[_]u8{ 0x01, 0x00, 0x01 });
+    // Exports: "mem" (memory 0), "copy" (func 0), "fill" (func 1), "fill_keep_dst" (func 2).
+    try appendSection(&out, allocator, 0x07, &[_]u8{
+        0x04,
+        0x03,
+        0x6D,
+        0x65,
+        0x6D,
+        0x02,
+        0x00,
+        0x04,
+        0x63,
+        0x6F,
+        0x70,
+        0x79,
+        0x00,
+        0x00,
+        0x04,
+        0x66,
+        0x69,
+        0x6C,
+        0x6C,
+        0x00,
+        0x01,
+        0x0D,
+        0x66,
+        0x69,
+        0x6C,
+        0x6C,
+        0x5F,
+        0x6B,
+        0x65,
+        0x65,
+        0x70,
+        0x5F,
+        0x64,
+        0x73,
+        0x74,
+        0x00,
+        0x02,
+    });
+
+    const copy_body = [_]u8{
+        0x00, // 0 locals
+        0x20, 0x00, // local.get 0 (dst)
+        0x20, 0x01, // local.get 1 (src)
+        0x20, 0x02, // local.get 2 (len)
+        0xFC, 0x0A, 0x00, 0x00, // memory.copy 0 0
+        0x0B,
+    };
+    const fill_body = [_]u8{
+        0x00, // 0 locals
+        0x20, 0x00, // local.get 0 (dst)
+        0x20, 0x01, // local.get 1 (val)
+        0x20, 0x02, // local.get 2 (len)
+        0xFC, 0x0B, 0x00, // memory.fill 0
+        0x0B,
+    };
+    // Keep dst live across memory.fill while val dies at memory.fill.
+    const fill_keep_dst_body = [_]u8{
+        0x00, // 0 locals
+        0x20, 0x00, // local.get 0 (dst)
+        0x20, 0x01, // local.get 1 (val)
+        0x20, 0x02, // local.get 2 (len)
+        0xFC, 0x0B, 0x00, // memory.fill 0
+        0x20, 0x00, // local.get 0 (dst)
+        0x20, 0x00, // local.get 0 (dst)
+        0x2D, 0x00, 0x00, // i32.load8_u
+        0x6A, // i32.add
+        0x0B,
+    };
+
+    var code_payload: std.ArrayList(u8) = .empty;
+    defer code_payload.deinit(allocator);
+    try code_payload.append(allocator, 0x03);
+    for ([_][]const u8{ &copy_body, &fill_body, &fill_keep_dst_body }) |b| {
+        try encodeULEB128(&code_payload, allocator, @intCast(b.len));
+        try code_payload.appendSlice(allocator, b);
+    }
+    try appendSection(&out, allocator, 0x0A, code_payload.items);
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn seedBulkMemory(buf: []u8) void {
+    for (buf, 0..) |*slot, i| {
+        slot.* = @truncate((i *% 31 +% 17) & 0xFF);
+    }
+}
+
+fn runInterpBulk3(
+    inst: *wamr.types.ModuleInstance,
+    func_idx: u32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    has_result: bool,
+) !i32 {
+    var env = try ExecEnv.create(inst, 4096, testing.allocator);
+    defer env.destroy();
+    try env.pushI32(@bitCast(a0));
+    try env.pushI32(@bitCast(a1));
+    try env.pushI32(@bitCast(a2));
+    try interp.executeFunction(env, func_idx);
+    return if (has_result) try env.popI32() else 0;
+}
+
+test "differential: dynamic memory.copy and memory.fill across interp, AOT, and JIT .fast" {
+    const wasm = try buildBulkMemoryTestModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+
+    // Interpreter instance.
+    var interp_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer interp_arena.deinit();
+    const interp_mod = try loader_mod.load(wasm, interp_arena.allocator());
+    const interp_inst = try instance_mod.instantiate(&interp_mod, testing.allocator);
+    defer instance_mod.destroy(interp_inst);
+    const interp_copy_idx = interp_inst.module.findExport("copy", .function).?.index;
+    const interp_fill_idx = interp_inst.module.findExport("fill", .function).?.index;
+    const interp_fill_keep_idx = interp_inst.module.findExport("fill_keep_dst", .function).?.index;
+    const interp_mem = interp_inst.memories[0].data;
+
+    // AOT (.full) harness.
+    const aot_h: ?*aot_harness.Harness = if (comptime can_exec_aot) try aot_harness.Harness.init(testing.allocator, wasm) else null;
+    defer if (aot_h) |h| h.deinit();
+
+    // JIT (.fast) instance compiled through component_aot_compile.
+    const fast_cwasm: ?[]u8 = if (comptime can_exec_aot)
+        try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{ .pass_preset = .fast })
+    else
+        null;
+    defer if (fast_cwasm) |b| testing.allocator.free(b);
+
+    var fast_mod: ?wamr.aot_loader.AotModule = if (fast_cwasm) |b| try wamr.aot_loader.load(b, testing.allocator) else null;
+    defer if (fast_mod) |*m| wamr.aot_loader.unload(m, testing.allocator);
+
+    const fast_inst: ?*aot_runtime.AotInstance = if (fast_mod) |*m| blk: {
+        const inst = try aot_runtime.instantiate(m, testing.allocator);
+        errdefer aot_runtime.destroy(inst);
+        try aot_runtime.mapCodeExecutable(inst);
+        break :blk inst;
+    } else null;
+    defer if (fast_inst) |inst| aot_runtime.destroy(inst);
+
+    const mem_size: u32 = 65536;
+    const copy_cases = [_]struct { dst: u32, src: u32, len: u32 }{
+        // Forward overlapping (dst < src < dst + len): small and multi-KB.
+        .{ .dst = 100, .src = 107, .len = 32 },
+        .{ .dst = 64, .src = 81, .len = 4096 },
+        // Backward overlapping (src < dst < src + len): small and multi-KB.
+        .{ .dst = 107, .src = 100, .len = 32 },
+        .{ .dst = 81, .src = 64, .len = 4096 },
+        // Non-overlapping: small, medium, large.
+        .{ .dst = 300, .src = 12, .len = 19 },
+        .{ .dst = 2048, .src = 512, .len = 256 },
+        .{ .dst = 32768, .src = 1024, .len = 8192 },
+        // Exact boundary len == 0 must succeed as a no-op.
+        .{ .dst = mem_size, .src = mem_size, .len = 0 },
+        .{ .dst = mem_size, .src = 0, .len = 0 },
+        .{ .dst = 0, .src = mem_size, .len = 0 },
+    };
+
+    for (copy_cases) |tc| {
+        seedBulkMemory(interp_mem);
+        _ = try runInterpBulk3(interp_inst, interp_copy_idx, tc.dst, tc.src, tc.len, false);
+
+        if (aot_h) |h| {
+            const aot_mem = h.inst.memories[0].data;
+            seedBulkMemory(aot_mem);
+            const fn_idx = h.findFuncExport("copy").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.src) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            _ = try h.callScalar(fn_idx, &args, &res_buf);
+            try testing.expectEqualSlices(u8, interp_mem, aot_mem);
+        }
+
+        if (fast_inst) |inst| {
+            const jit_mem = inst.memories[0].data;
+            seedBulkMemory(jit_mem);
+            const fn_idx = aot_runtime.findExportFunc(inst, "copy").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.src) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            _ = try aot_runtime.callFuncScalar(
+                inst,
+                fn_idx,
+                &.{ .i32, .i32, .i32 },
+                &.{},
+                &args,
+                &res_buf,
+            );
+            try testing.expectEqualSlices(u8, interp_mem, jit_mem);
+        }
+    }
+
+    // Dynamic memory.fill: large fill, boundary len == 0, and dst-live-across-fill.
+    const fill_cases = [_]struct { dst: u32, val: u32, len: u32 }{
+        .{ .dst = 512, .val = 0x1234_005A, .len = 8192 },
+        .{ .dst = mem_size, .val = 0xFF, .len = 0 },
+    };
+    for (fill_cases) |tc| {
+        seedBulkMemory(interp_mem);
+        _ = try runInterpBulk3(interp_inst, interp_fill_idx, tc.dst, tc.val, tc.len, false);
+
+        if (aot_h) |h| {
+            const aot_mem = h.inst.memories[0].data;
+            seedBulkMemory(aot_mem);
+            const fn_idx = h.findFuncExport("fill").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.val) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            _ = try h.callScalar(fn_idx, &args, &res_buf);
+            try testing.expectEqualSlices(u8, interp_mem, aot_mem);
+        }
+
+        if (fast_inst) |inst| {
+            const jit_mem = inst.memories[0].data;
+            seedBulkMemory(jit_mem);
+            const fn_idx = aot_runtime.findExportFunc(inst, "fill").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.val) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            _ = try aot_runtime.callFuncScalar(
+                inst,
+                fn_idx,
+                &.{ .i32, .i32, .i32 },
+                &.{},
+                &args,
+                &res_buf,
+            );
+            try testing.expectEqualSlices(u8, interp_mem, jit_mem);
+        }
+    }
+
+    // fill_keep_dst: dst remains live across memory.fill while val ends at memory.fill.
+    seedBulkMemory(interp_mem);
+    const expected_keep = try runInterpBulk3(interp_inst, interp_fill_keep_idx, 1024, 0xA7, 2048, true);
+    try testing.expectEqual(@as(i32, 1024 + 0xA7), expected_keep);
+    if (aot_h) |h| {
+        const aot_mem = h.inst.memories[0].data;
+        seedBulkMemory(aot_mem);
+        const fn_idx = h.findFuncExport("fill_keep_dst").?;
+        var res_buf: [1]aot_runtime.ScalarResult = undefined;
+        const args = [_]wamr.types.Value{
+            .{ .i32 = 1024 },
+            .{ .i32 = 0xA7 },
+            .{ .i32 = 2048 },
+        };
+        const res = try h.callScalar(fn_idx, &args, &res_buf);
+        try testing.expectEqual(expected_keep, res[0].i32);
+        try testing.expectEqualSlices(u8, interp_mem, aot_mem);
+    }
+
+    // Trap cases: len == 0 past memory_size and u32 wraparound must trap in interp, AOT, and JIT .fast.
+    const copy_trap_cases = [_]struct { dst: u32, src: u32, len: u32 }{
+        .{ .dst = mem_size + 1, .src = 0, .len = 0 },
+        .{ .dst = 0, .src = mem_size + 1, .len = 0 },
+        .{ .dst = 0xFFFF_FFF0, .src = 0, .len = 0x20 },
+        .{ .dst = 0, .src = 0xFFFF_FFF0, .len = 0x20 },
+    };
+    for (copy_trap_cases) |tc| {
+        try testing.expectError(
+            error.OutOfBoundsMemoryAccess,
+            runInterpBulk3(interp_inst, interp_copy_idx, tc.dst, tc.src, tc.len, false),
+        );
+        if (aot_h) |h| {
+            const fn_idx = h.findFuncExport("copy").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.src) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            try testing.expectError(error.WasmTrap, h.callScalar(fn_idx, &args, &res_buf));
+        }
+        if (fast_inst) |inst| {
+            const fn_idx = aot_runtime.findExportFunc(inst, "copy").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.src) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            try testing.expectError(
+                error.WasmTrap,
+                aot_runtime.callFuncScalar(inst, fn_idx, &.{ .i32, .i32, .i32 }, &.{}, &args, &res_buf),
+            );
+        }
+    }
+
+    const fill_trap_cases = [_]struct { dst: u32, val: u32, len: u32 }{
+        .{ .dst = mem_size + 1, .val = 0xAA, .len = 0 },
+        .{ .dst = 0xFFFF_FFF0, .val = 0xAA, .len = 0x20 },
+    };
+    for (fill_trap_cases) |tc| {
+        try testing.expectError(
+            error.OutOfBoundsMemoryAccess,
+            runInterpBulk3(interp_inst, interp_fill_idx, tc.dst, tc.val, tc.len, false),
+        );
+        if (aot_h) |h| {
+            const fn_idx = h.findFuncExport("fill").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.val) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            try testing.expectError(error.WasmTrap, h.callScalar(fn_idx, &args, &res_buf));
+        }
+        if (fast_inst) |inst| {
+            const fn_idx = aot_runtime.findExportFunc(inst, "fill").?;
+            var res_buf: [1]aot_runtime.ScalarResult = undefined;
+            const args = [_]wamr.types.Value{
+                .{ .i32 = @bitCast(tc.dst) },
+                .{ .i32 = @bitCast(tc.val) },
+                .{ .i32 = @bitCast(tc.len) },
+            };
+            try testing.expectError(
+                error.WasmTrap,
+                aot_runtime.callFuncScalar(inst, fn_idx, &.{ .i32, .i32, .i32 }, &.{}, &args, &res_buf),
+            );
+        }
+    }
+}

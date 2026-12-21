@@ -3381,12 +3381,10 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             const d: usize = @intCast(dst);
             const s: usize = @intCast(src);
             const len: usize = @intCast(n);
+            if (len == 0) return ip;
             if (dst_mem == src_mem) {
-                if (d <= s) {
-                    std.mem.copyForwards(u8, dst_mem.data[d .. d + len], src_mem.data[s .. s + len]);
-                } else {
-                    std.mem.copyBackwards(u8, dst_mem.data[d .. d + len], src_mem.data[s .. s + len]);
-                }
+                if (d == s) return ip;
+                @memmove(dst_mem.data[d .. d + len], src_mem.data[s .. s + len]);
             } else {
                 @memcpy(dst_mem.data[d .. d + len], src_mem.data[s .. s + len]);
             }
@@ -3401,6 +3399,7 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             if (!memInBounds(dst, n, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
             const d: usize = @intCast(dst);
             const len: usize = @intCast(n);
+            if (len == 0) return ip;
             @memset(mem.data[d .. d + len], val);
         },
         12 => { // table.init
