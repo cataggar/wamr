@@ -68,6 +68,10 @@ pub const VmCtx = extern struct {
     cancel_group_token: u32 = 0,
     _pad_cancel_group: u32 = 0,
     func_table_type_backing_ptr: usize = 0,
+    tier_counters_ptr: usize = 0,
+    tier_trigger_fn: usize = 0,
+    tier_counters_len: u32 = 0,
+    _pad_tier: u32 = 0,
 };
 
 pub const vmctx_func_table_type_backing_ptr_offset: u32 = @offsetOf(VmCtx, "func_table_type_backing_ptr");

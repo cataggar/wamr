@@ -11,6 +11,8 @@
 const std = @import("std");
 const spec_json_runner = @import("spec_json_runner.zig");
 const aot_skiplist = @import("aot_skiplist.zig");
+const aot_harness = @import("aot_harness.zig");
+var g_aot_run_wast: bool = false;
 
 const Dir = std.Io.Dir;
 const print = std.debug.print;
@@ -20,6 +22,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (init.environ_map.get("WAMR_AOT_RUN_WAST") != null) g_aot_run_wast = true;
+    if (init.environ_map.get("WAMR_JIT_TIER")) |t| {
+        if (std.mem.eql(u8, t, "baseline")) aot_harness.g_jit_tier = .baseline else if (std.mem.eql(u8, t, "tiered")) aot_harness.g_jit_tier = .tiered else aot_harness.g_jit_tier = .ssa;
+    }
 
     // Parse `--mode=interp|aot` (optional; default interp). Remaining
     // positional arg is the test path.
@@ -225,7 +231,7 @@ fn printResult(name: []const u8, result: TestResult) void {
 /// In AOT mode, .wast files are currently skipped (see issue #102 —
 /// a .wast-aware AOT harness is follow-up work).
 fn runWastFile(path: []const u8, mode: spec_json_runner.Mode, allocator: std.mem.Allocator, io: std.Io) TestResult {
-    if (mode == .aot) {
+    if (mode == .aot and !g_aot_run_wast) {
         // Reported as a single skip so summary counters make sense.
         return .{ .file = path, .passed = 0, .failed = 0, .skipped = 1, .total = 1 };
     }
@@ -236,7 +242,7 @@ fn runWastFile(path: []const u8, mode: spec_json_runner.Mode, allocator: std.mem
     defer allocator.free(source);
 
     const base = std.fs.path.stem(path);
-    const result = wast_runner.run(allocator, source, base, io);
+    const result = wast_runner.runMode(allocator, source, base, io, mode);
     return .{
         .file = path,
         .passed = result.passed,

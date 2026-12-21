@@ -1806,8 +1806,9 @@ fn validateModule(module: *const types.WasmModule) LoadError!void {
     };
     if (module.functions.len > 0) {
         for (module.functions) |func| {
-            validateFunctionTypes(module, &func) catch |err| {
-                if (err == error.TypeMismatch and (has_advanced_types or hasGcOpcodes(func.code))) {
+            var saw_gc_op = false;
+            validateFunctionTypes(module, &func, &saw_gc_op) catch |err| {
+                if (err == error.TypeMismatch and (has_advanced_types or saw_gc_op)) {
                     continue;
                 }
                 return err;
@@ -1817,24 +1818,6 @@ fn validateModule(module: *const types.WasmModule) LoadError!void {
 
     // Validate ref.func references are "declared" (in element segments, exports, or globals)
     try validateDeclaredFuncRefs(module, total_funcs);
-}
-
-/// Check if a function body contains GC-related opcodes or typed reference block types.
-/// Checks for:
-/// - 0xFB prefix (GC instruction namespace)
-/// - 0x63/0x64 (ref null/ref) as block type immediates after block/loop/if/try_table
-/// Note: 0x63/0x64 as standalone opcodes are f64.lt/f64.gt, so we only check them
-/// when they appear immediately after a block-introducing opcode.
-fn hasGcOpcodes(code: []const u8) bool {
-    var i: usize = 0;
-    while (i < code.len) : (i += 1) {
-        if (code[i] == 0xFB) return true;
-        // Check for block types with reference type encoding
-        if ((code[i] == 0x02 or code[i] == 0x03 or code[i] == 0x04 or code[i] == 0x06) and
-            i + 1 < code.len and (code[i + 1] == 0x63 or code[i + 1] == 0x64))
-            return true;
-    }
-    return false;
 }
 
 fn validateMemoryLimits(mem: types.MemoryType) LoadError!void {
@@ -3103,7 +3086,7 @@ fn peekLabelTypes(stack: []VT, sp: *u32, label_types: []const VT, cur_frame: ?*C
 }
 
 /// Validate the operand type stack of a function body (WebAssembly spec §3.3).
-fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.WasmFunction) LoadError!void {
+fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.WasmFunction, saw_gc_op: *bool) LoadError!void {
     const code = func.code;
     const func_type = func.func_type;
 
@@ -3240,6 +3223,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
 
             // block, loop, if
             0x02, 0x03, 0x04 => {
+                if (i < code.len and (code[i] == 0x63 or code[i] == 0x64)) saw_gc_op.* = true;
                 const bt = try readBlockType(code, &i, module.types);
                 if (op == 0x04) {
                     if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)))
@@ -4062,6 +4046,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
 
             // 0xFB prefix (GC opcodes)
             0xFB => {
+                saw_gc_op.* = true;
                 const sub = readU32Leb(code, &i);
                 switch (sub) {
                     0x1C => { // ref.i31: [i32] -> [i31ref]

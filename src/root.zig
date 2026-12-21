@@ -62,6 +62,8 @@ pub const aot_loader = @import("runtime/aot/loader.zig");
 
 /// AOT runtime.
 pub const aot_runtime = @import("runtime/aot/runtime.zig");
+/// Compiler-free JIT code-cache and two-tier runtime state.
+pub const aot_tiering = @import("runtime/aot/tiering.zig");
 
 /// AOT ↔ WASI host function bridge.
 pub const aot_host_bridge = @import("runtime/aot/host_bridge.zig");
@@ -92,6 +94,8 @@ pub const x86_64_emit = @import("compiler/codegen/x86_64/emit.zig");
 
 /// x86-64 IR-to-native compiler.
 pub const x86_64_compile = @import("compiler/codegen/x86_64/compile.zig");
+/// x86-64 single-pass baseline JIT compiler (Tier 0).
+pub const baseline_x86_64 = @import("compiler/baseline/x86_64.zig");
 
 /// AArch64 machine code emitter.
 pub const aarch64_emit = @import("compiler/codegen/aarch64/emit.zig");
@@ -172,6 +176,8 @@ pub const component_instance = @import("component/instance.zig");
 pub const component_core_backend = @import("component/core_backend.zig");
 pub const component_aot = @import("component/aot.zig");
 pub const component_aot_compile = @import("component/aot_compile.zig");
+/// Two-tier JIT driver bridging Tier-0 baseline and Tier-1 SSA.
+pub const component_jit_tiering = @import("component/jit_tiering.zig");
 
 /// Component Model async ABI (tasks, futures, streams).
 pub const component_async = @import("component/async.zig");

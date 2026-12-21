@@ -24,10 +24,14 @@ pub const WastResult = struct {
 /// 3. Write JSON + .wasm to temp dir
 /// 4. Run through WAMR's JSON-based spec test runner
 pub fn run(allocator: std.mem.Allocator, source: []const u8, name: []const u8, io: std.Io) WastResult {
-    return runInner(allocator, source, name, io) catch return .{ .skipped = 1 };
+    return runMode(allocator, source, name, io, .interp);
 }
 
-fn runInner(allocator: std.mem.Allocator, source: []const u8, name: []const u8, io: std.Io) !WastResult {
+pub fn runMode(allocator: std.mem.Allocator, source: []const u8, name: []const u8, io: std.Io, mode: spec_json_runner.Mode) WastResult {
+    return runInner(allocator, source, name, io, mode) catch return .{ .skipped = 1 };
+}
+
+fn runInner(allocator: std.mem.Allocator, source: []const u8, name: []const u8, io: std.Io, mode: spec_json_runner.Mode) !WastResult {
     // Convert .wast to JSON + wasm modules in memory
     var json_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer json_buf.deinit(allocator);
@@ -68,7 +72,7 @@ fn runInner(allocator: std.mem.Allocator, source: []const u8, name: []const u8, 
     const json_path = try std.fs.path.join(allocator, &.{ dir_name, json_name });
     defer allocator.free(json_path);
 
-    const result = try spec_json_runner.runSpecTestFile(json_path, allocator, io);
+    const result = try spec_json_runner.runSpecTestFileMode(json_path, mode, allocator, io);
 
     // Cleanup temp dir
     cwd.deleteTree(io, dir_name) catch {};

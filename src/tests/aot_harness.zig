@@ -26,6 +26,8 @@ const aot_runtime = root.aot_runtime;
 const platform = root.platform;
 
 /// True on targets where the AOT runtime can execute generated code.
+pub var g_jit_tier: root.component_jit_tiering.JitTier = .ssa;
+
 pub const can_exec_aot = switch (builtin.cpu.arch) {
     .x86_64, .aarch64 => true,
     else => false,
@@ -1031,40 +1033,50 @@ fn compileToAot(
 ) ![]u8 {
     const a = arena.allocator();
 
-    var ir_module = try frontend.lowerModule(module, a);
-    defer ir_module.deinit();
+    const code: []const u8, const offsets: []const u32 = if (builtin.cpu.arch == .x86_64 and g_jit_tier != .ssa and !root.component_jit_tiering.moduleHasMemory64OrShared(module)) blk: {
+        const r = try root.component_jit_tiering.compileModuleBaseline(a, module, .{
+            .jit_tier = g_jit_tier,
+            .guard_page_bounds_elision = false,
+            .cancel_points = root.component_jit_tiering.moduleUsesThreads(module),
+        });
+        break :blk .{ r.code, r.offsets };
+    } else ssa_blk: {
+        var ir_module = try frontend.lowerModule(module, a);
+        defer ir_module.deinit();
 
-    const target: passes.TargetArch = switch (builtin.cpu.arch) {
-        .aarch64 => .aarch64,
-        else => .x86_64,
-    };
+        const target: passes.TargetArch = switch (builtin.cpu.arch) {
+            .aarch64 => .aarch64,
+            else => .x86_64,
+        };
 
-    // Opt-in IR verifier (#624). Fuzz / differential harness callers can
-    // toggle this via `InitOptions.verify_ir`; default `false` to avoid
-    // regressing pre-existing differential tests whose IR shapes have not
-    // yet been audited against the invariants.
-    _ = try passes.runPassesWithOptions(
-        &ir_module,
-        passes.defaultPassesForTarget(target),
-        a,
-        .{ .verify_mode = if (verify_ir) .after_each_pass else .off },
-    );
+        // Opt-in IR verifier (#624). Fuzz / differential harness callers can
+        // toggle this via `InitOptions.verify_ir`; default `false` to avoid
+        // regressing pre-existing differential tests whose IR shapes have not
+        // yet been audited against the invariants.
+        _ = try passes.runPassesWithOptions(
+            &ir_module,
+            passes.defaultPassesForTarget(target),
+            a,
+            .{ .verify_mode = if (verify_ir) .after_each_pass else .off },
+        );
 
-    // #540/#1144: apply the same phi-residency lowering (aarch64 and x86_64)
-    // the standalone `wamrc` driver (`main.zig`) and component/JIT pipeline
-    // (`aot_compile.zig`) run, so this in-process harness compiles production
-    // codegen rather than the pre-#540 frame round-trip (#808).
-    try passes.applyPostOptCodegenLowering(&ir_module, target, a);
+        // #540/#1144: apply the same phi-residency lowering (aarch64 and x86_64)
+        // the standalone `wamrc` driver (`main.zig`) and component/JIT pipeline
+        // (`aot_compile.zig`) run, so this in-process harness compiles production
+        // codegen rather than the pre-#540 frame round-trip (#808).
+        try passes.applyPostOptCodegenLowering(&ir_module, target, a);
 
-    const code: []const u8, const offsets: []const u32 = switch (builtin.cpu.arch) {
-        .aarch64 => blk: {
-            const r = try aarch64_compile.compileModule(&ir_module, a);
-            break :blk .{ r.code, r.offsets };
-        },
-        else => blk: {
-            const r = try x86_64_compile.compileModule(&ir_module, a);
-            break :blk .{ r.code, r.offsets };
-        },
+        const ssa_code: []const u8, const ssa_offsets: []const u32 = switch (builtin.cpu.arch) {
+            .aarch64 => blk: {
+                const r = try aarch64_compile.compileModule(&ir_module, a);
+                break :blk .{ r.code, r.offsets };
+            },
+            else => blk: {
+                const r = try x86_64_compile.compileModule(&ir_module, a);
+                break :blk .{ r.code, r.offsets };
+            },
+        };
+        break :ssa_blk .{ ssa_code, ssa_offsets };
     };
 
     var exports: std.ArrayList(emit_aot.ExportEntry) = .empty;

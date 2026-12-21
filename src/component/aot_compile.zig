@@ -38,12 +38,14 @@ const aot_bisect = @import("../compiler/aot_bisect.zig");
 const codegen_cache = @import("../compiler/codegen_cache.zig");
 const control = @import("../compiler/control.zig");
 const native_profile = @import("../compiler/native_profile.zig");
+const jit_tiering = @import("jit_tiering.zig");
 
 // Re-export the on-disk JSON schema from `aot.zig` so `precompileComponent`
 // and `loadManifest` agree on layout without duplicating the schema.
 pub const Manifest = aot.Manifest;
 pub const ManifestModuleEntry = aot.ManifestModuleEntry;
 pub const manifest_format_version = aot.manifest_format_version;
+pub const JitTier = jit_tiering.JitTier;
 
 pub const PrecompileError = control.Error || error{
     InvalidComponent,
@@ -159,6 +161,14 @@ pub const PrecompileOptions = struct {
     cancel_points: bool = false,
     /// Emit deterministic fuel-decrement polls on VmCtx.cancel_flag.
     fuel_points: bool = false,
+    /// JIT execution tier selection: `.ssa` (default, unchanged for `wamrc`),
+    /// `.baseline` (fast single-pass Tier-0), or `.tiered` (Tier-0 + background Tier-1 `.full`).
+    jit_tier: JitTier = .ssa,
+    /// Hotness counter threshold before enqueueing background Tier-1 promotion.
+    tier1_threshold: i32 = 64,
+    /// Optional per-local deferral mask for baseline/tiered lazy compilation.
+    baseline_lazy_skip: []const bool = &.{},
+    baseline_lazy_entry_stubs: []const bool = &.{},
 };
 
 /// #862 lazy-JIT design-spike: retained state a caller needs to compile
@@ -321,6 +331,40 @@ pub fn compileCoreWasmCached(
     const module = core_loader.load(wasm_bytes, ma) catch return error.CoreCompileFailed;
     if (comptime config.unikraft_jit) try native_profile.validateModule(&module);
     try finishPhase(opts, &phase_start, "parse_ns");
+
+    // Fast Tier-0 single-pass baseline / tiered JIT path: skip SSA IR
+    // lowering, dominators, liveness, and linear-scan allocation entirely.
+    if (!config.unikraft_jit and opts.jit_tier != .ssa and opts.target_arch == .x86_64 and
+        !opts.fuel_points and !opts.lazy_jit and cache_ctx.reuse == null and cache_ctx.produced == null and
+        !opts.frame_attribution.enabled and !jit_tiering.moduleHasMemory64OrShared(&module))
+    {
+        const target_abi = codegen_cache.TargetAbi.forHost(opts.target_arch);
+        var base_res = jit_tiering.compileModuleBaseline(allocator, &module, .{
+            .jit_tier = opts.jit_tier,
+            .fallback_preset = opts.pass_preset,
+            .verify_mode = opts.verify_mode,
+            .guard_page_bounds_elision = jit_tiering.hostGuardPageBoundsElision(&module),
+            .cancel_points = opts.cancel_points or jit_tiering.moduleUsesThreads(&module),
+            .lazy_skip = if (opts.jit_tier == .tiered and !jit_tiering.moduleHasSharedTable(&module)) opts.baseline_lazy_skip else &.{},
+            .lazy_entry_stubs = opts.baseline_lazy_entry_stubs,
+        }) catch return error.CoreCompileFailed;
+        defer base_res.deinit(allocator);
+        if (opts.metrics) |m| m.code_bytes = base_res.code.len;
+        try finishPhase(opts, &phase_start, "codegen_ns");
+        const cwasm = try emitModuleToCwasm(
+            allocator,
+            &module,
+            wasm_bytes,
+            base_res.code,
+            base_res.offsets,
+            target_abi,
+            opts.fuel_points,
+            opts.cancel_points or jit_tiering.moduleUsesThreads(&module),
+        );
+        errdefer allocator.free(cwasm);
+        try finishPhase(opts, &phase_start, "emit_ns");
+        return cwasm;
+    }
 
     var ir_module = frontend.lowerModuleControlled(&module, allocator, opts.control) catch |err| switch (err) {
         error.CompileCancelled, error.CompileLimitExceeded, error.CodeLimitExceeded, error.ClockFailed => return @errorCast(err),
@@ -529,253 +573,16 @@ pub fn compileCoreWasmCached(
     // copies what it needs into its caller-owned output buffer, so
     // everything in here (and in `module_arena`) is safe to drop on
     // return.
-    var emit_arena = std.heap.ArenaAllocator.init(allocator);
-    defer emit_arena.deinit();
-    const ea = emit_arena.allocator();
-
-    var exports: std.ArrayList(emit_aot.ExportEntry) = .empty;
-    for (module.exports) |exp| {
-        if (exp.kind == .tag) continue;
-        exports.append(ea, .{
-            .name = exp.name,
-            .kind = @fromBackingInt(@intCast(@backingInt(exp.kind))),
-            .index = exp.index,
-        }) catch return error.OutOfMemory;
-    }
-
-    var imports: std.ArrayList(emit_aot.ImportEntry) = .empty;
-    for (module.imports) |imp| {
-        switch (imp.kind) {
-            .function => imports.append(ea, .{
-                .module_name = imp.module_name,
-                .field_name = imp.field_name,
-                .kind = .function,
-                .func_type_idx = imp.func_type_idx orelse 0,
-            }) catch return error.OutOfMemory,
-            .table => {
-                const table_type = imp.table_type orelse continue;
-                imports.append(ea, .{
-                    .module_name = imp.module_name,
-                    .field_name = imp.field_name,
-                    .kind = .table,
-                    .table_elem_type = table_type.elem_type,
-                    .table_min = @intCast(table_type.limits.min),
-                    .table_max = if (table_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
-                }) catch return error.OutOfMemory;
-            },
-            .memory => {
-                const memory_type = imp.memory_type orelse continue;
-                imports.append(ea, .{
-                    .module_name = imp.module_name,
-                    .field_name = imp.field_name,
-                    .kind = .memory,
-                    .memory_min = @intCast(memory_type.limits.min),
-                    .memory_max = if (memory_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
-                    .memory_is64 = memory_type.is_memory64,
-                    .memory_shared = memory_type.is_shared,
-                }) catch return error.OutOfMemory;
-            },
-            .global => {
-                const global_type = imp.global_type orelse continue;
-                imports.append(ea, .{
-                    .module_name = imp.module_name,
-                    .field_name = imp.field_name,
-                    .kind = .global,
-                    .global_val_type = global_type.val_type,
-                    .global_mutable = global_type.mutability == .mutable,
-                }) catch return error.OutOfMemory;
-            },
-            .tag => {
-                const type_idx = imp.tag_type_idx orelse continue;
-                imports.append(ea, .{
-                    .module_name = imp.module_name,
-                    .field_name = imp.field_name,
-                    .kind = .tag,
-                    .tag_type_idx = type_idx,
-                }) catch return error.OutOfMemory;
-            },
-        }
-    }
-
-    var mem_entries: std.ArrayList(emit_aot.MemoryEntry) = .empty;
-    for (module.memories) |mem| {
-        mem_entries.append(ea, .{
-            .min_pages = @intCast(mem.limits.min),
-            .max_pages = if (mem.limits.max) |m| @as(?u32, @intCast(m)) else null,
-            .is_shared = mem.is_shared,
-        }) catch return error.OutOfMemory;
-    }
-
-    // Locally-defined tables (#681). Imported tables already round-trip
-    // via `import_entries`; local tables need section 15 so the loader
-    // populates `module.tables` and `allocateTables` creates the matching
-    // `TableInstance`s. wit-component cores rely on this for
-    // `(table $imports)`.
-    var table_entries: std.ArrayList(emit_aot.TableEntry) = .empty;
-    for (module.tables) |t| {
-        table_entries.append(ea, .{
-            .elem_type = t.elem_type,
-            .min = @intCast(t.limits.min),
-            .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
-        }) catch return error.OutOfMemory;
-    }
-
-    var data_segs: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
-    for (module.data_segments) |seg| {
-        const entry = emit_aot.dataSegmentEntry(seg) catch
-            return error.UnsupportedDataSegmentOffset;
-        data_segs.append(ea, entry) catch return error.OutOfMemory;
-    }
-
-    var func_type_entries: std.ArrayList(emit_aot.FuncTypeEntry) = .empty;
-    for (module.types) |ft| {
-        if (ft.kind != .func) {
-            func_type_entries.append(ea, .{ .params = &.{}, .results = &.{} }) catch return error.OutOfMemory;
-            continue;
-        }
-        const params_bytes = ea.alloc(u8, ft.params.len) catch return error.OutOfMemory;
-        for (ft.params, 0..) |p, j| params_bytes[j] = @backingInt(p);
-        const results_bytes = ea.alloc(u8, ft.results.len) catch return error.OutOfMemory;
-        for (ft.results, 0..) |r, j| results_bytes[j] = @backingInt(r);
-        func_type_entries.append(ea, .{ .params = params_bytes, .results = results_bytes }) catch return error.OutOfMemory;
-    }
-
-    var local_func_tidx_list: std.ArrayList(u32) = .empty;
-    for (module.functions) |f| {
-        local_func_tidx_list.append(ea, f.type_idx) catch return error.OutOfMemory;
-    }
-
-    // Locally-declared tags (#672). `module.tag_types` is parallel to the
-    // wasm tag section: each entry is a function-type index describing the
-    // exception parameters.
-    var tag_entries: std.ArrayList(emit_aot.TagEntry) = .empty;
-    for (module.tag_types) |type_idx| {
-        tag_entries.append(ea, .{ .type_idx = type_idx }) catch return error.OutOfMemory;
-    }
-
-    // Build global entries in wasm-flat order (imported globals first,
-    // then local globals). `evalInitExpr` is shared with the on-disk
-    // wamrc path so the resulting `.cwasm` is byte-identical for this
-    // section. `tmp_globals` is the running prefix `evalInitExpr` uses
-    // to resolve `global.get` in a `global` init expression.
-    var global_entries: std.ArrayList(emit_aot.GlobalEntry) = .empty;
-    var tmp_globals: std.ArrayList(*core_types.GlobalInstance) = .empty;
-    defer {
-        for (tmp_globals.items) |g| allocator.destroy(g);
-        tmp_globals.deinit(allocator);
-    }
-    for (module.imports) |imp| {
-        if (imp.kind != .global) continue;
-        const gt = imp.global_type orelse continue;
-        const val = defaultZeroValue(gt.val_type);
-        const gi = allocator.create(core_types.GlobalInstance) catch return error.OutOfMemory;
-        gi.* = .{ .global_type = gt, .value = val };
-        tmp_globals.append(allocator, gi) catch return error.OutOfMemory;
-        global_entries.append(ea, .{
-            .val_type = @backingInt(gt.val_type),
-            .mutability = if (gt.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        }) catch return error.OutOfMemory;
-    }
-    for (module.globals) |g| {
-        const val = if (comptime config.unikraft_jit) switch (g.init_expr) {
-            .i32_const => |v| core_types.Value{ .i32 = v },
-            .i64_const => |v| core_types.Value{ .i64 = v },
-            .f32_const => |v| core_types.Value{ .f32 = v },
-            .f64_const => |v| core_types.Value{ .f64 = v },
-            else => return error.UnsupportedNativeFeature,
-        } else interp_instance.evalInitExpr(g.init_expr, tmp_globals.items, null) catch defaultZeroValue(g.global_type.val_type);
-        const gi = allocator.create(core_types.GlobalInstance) catch return error.OutOfMemory;
-        gi.* = .{ .global_type = g.global_type, .value = val };
-        tmp_globals.append(allocator, gi) catch return error.OutOfMemory;
-        global_entries.append(ea, .{
-            .val_type = @backingInt(g.global_type.val_type),
-            .mutability = if (g.global_type.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        }) catch return error.OutOfMemory;
-    }
-
-    // Build element segment entries. Declarative segments contribute
-    // nothing at runtime; passive segments emit with offset = 0 and
-    // `is_passive = true` (only usable via `table.init`). Funcidx
-    // null sentinels are encoded as `0xFFFFFFFF`, matching the loader.
-    var elem_entries: std.ArrayList(emit_aot.ElemEntry) = .empty;
-    for (module.elements) |seg| {
-        if (seg.is_declarative) continue;
-        const offset: u32 = if (seg.is_passive) 0 else blk: {
-            const off = seg.offset orelse continue;
-            break :blk switch (off) {
-                .i32_const => |v| @as(u32, @bitCast(v)),
-                else => continue,
-            };
-        };
-        const indices = ea.alloc(u32, seg.func_indices.len) catch return error.OutOfMemory;
-        for (seg.func_indices, 0..) |fi, j| {
-            indices[j] = fi orelse 0xFFFFFFFF;
-        }
-        elem_entries.append(ea, .{
-            .table_idx = seg.table_idx,
-            .offset = offset,
-            .func_indices = indices,
-            .is_passive = seg.is_passive,
-        }) catch return error.OutOfMemory;
-    }
-
-    // Parse the wasm `name` custom section directly from the source
-    // bytes for trap-decode diagnostics (#694). The interpreter loader
-    // skips custom sections, so this is a separate pass over the same
-    // buffer. A malformed or absent name section is non-fatal:
-    // fall back to no names and let the trap helpers print
-    // `local_func[N]` without a symbol.
-    const fn_name_entries: ?[]emit_aot.FunctionNameEntry = blk: {
-        const parsed = name_section_mod.parseFunctionNames(wasm_bytes, ea) catch break :blk null;
-        if (parsed.len == 0) break :blk null;
-        const entries = ea.alloc(emit_aot.FunctionNameEntry, parsed.len) catch break :blk null;
-        for (parsed, 0..) |p, idx| {
-            entries[idx] = .{ .index = p.index, .name = p.name };
-        }
-        break :blk entries;
-    };
-
-    const target_info_opts: emit_aot.AotEmitOptions = if (config.unikraft_jit)
-        emit_aot.nativeFuelTargetInfoOptions()
-    else blk: {
-        var ti = emit_aot.targetInfoOptions(switch (target_abi) {
-            .x86_64_sysv => .x86_64_sysv,
-            .x86_64_win64 => .x86_64_win64,
-            .aarch64_aapcs => .aarch64_aapcs64,
-        });
-        if (opts.fuel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_fuel_metered;
-        if (opts.cancel_points or ir_module.spawns_threads) ti.e_flags |= emit_aot.native_abi.hosted_flag_cancel_points;
-        break :blk ti;
-    };
-    const cwasm = emit_aot.emit(
+    const cwasm = try emitModuleToCwasm(
         allocator,
+        &module,
+        wasm_bytes,
         code,
         offsets,
-        exports.items,
-        target_info_opts,
-        if (data_segs.items.len > 0) data_segs.items else null,
-        if (imports.items.len > 0) imports.items else null,
-        if (mem_entries.items.len > 0) mem_entries.items else null,
-        // Plain wasm32-wasip1 modules (AssemblyScript / Rust / clang
-        // wasi-libc) carry a mutable `i32` shadow stack pointer global
-        // that every function prologue reads/writes; failing to emit it
-        // leaves SP=0 at startup and AS aborts inside its runtime with
-        // `abort:  in (1:1)`. Componentize-js cores tolerate empty
-        // globals/elems because canon-lift wraps them; standalone cores
-        // do not. See `phase-b-diagnosis.md` (#662 Phase B).
-        if (global_entries.items.len > 0) global_entries.items else null,
-        if (elem_entries.items.len > 0) elem_entries.items else null,
-        module.start_function,
-        if (func_type_entries.items.len > 0) func_type_entries.items else null,
-        if (local_func_tidx_list.items.len > 0) local_func_tidx_list.items else null,
-        if (tag_entries.items.len > 0) tag_entries.items else null,
-        if (table_entries.items.len > 0) table_entries.items else null,
-        fn_name_entries,
-    ) catch return error.CoreCompileFailed;
+        target_abi,
+        opts.fuel_points,
+        opts.cancel_points or ir_module.spawns_threads,
+    );
     errdefer allocator.free(cwasm);
     try finishPhase(opts, &phase_start, "emit_ns");
 
@@ -1420,6 +1227,9 @@ pub const InMemoryPrecompiled = struct {
     /// interpreter fallback) are freed by `deinit`.
     lazy_sidecars: []?LazyJitOut = &.{},
     lazy_jit_enabled: bool = false,
+    tiered_enabled: bool = false,
+    tiered_lazy_indices: [][]u32 = &.{},
+    tier1_threshold: i32 = 64,
     /// Ready to pass as `Options.precompiled_cores`. Borrows from
     /// `cwasm_buffers` (bytes) and the caller's `component_bytes`
     /// (`core_wasm`); valid for the lifetime of this struct.
@@ -1440,6 +1250,14 @@ pub const InMemoryPrecompiled = struct {
                 };
             }
         }
+        if (comptime !config.unikraft_jit) {
+            if (opts.lazy_jit_attach == null and self.tiered_enabled) {
+                opts.lazy_jit_attach = .{
+                    .ctx = self,
+                    .attach_fn = &attachTieringOpaque,
+                };
+            }
+        }
         return opts;
     }
 
@@ -1448,6 +1266,8 @@ pub const InMemoryPrecompiled = struct {
             if (maybe_out) |out| deinitLazyJitOut(out);
         }
         if (self.lazy_sidecars.len > 0) self.allocator.free(self.lazy_sidecars);
+        for (self.tiered_lazy_indices) |slice| if (slice.len > 0) self.allocator.free(slice);
+        if (self.tiered_lazy_indices.len > 0) self.allocator.free(self.tiered_lazy_indices);
         for (self.cwasm_buffers) |buf| self.allocator.free(buf);
         self.allocator.free(self.cwasm_buffers);
         self.allocator.free(self.pcs);
@@ -1513,6 +1333,29 @@ pub const InMemoryPrecompiled = struct {
 fn deinitLazyDriverOpaque(ctx: *anyopaque) void {
     const driver: *LazyCompileDriver = @ptrCast(@alignCast(ctx));
     driver.deinit();
+}
+
+fn attachTieringOpaque(
+    ctx: *anyopaque,
+    precompiled: *const core_backend.PrecompiledCore,
+    inst: *aot_runtime.AotInstance,
+    allocator: std.mem.Allocator,
+) core_backend.LazyJitAttachError!?core_backend.LazyJitHandle {
+    const self: *InMemoryPrecompiled = @ptrCast(@alignCast(ctx));
+    if (!self.tiered_enabled) return null;
+    const raw = precompiled.core_wasm orelse return if (self.tiered_lazy_indices.len > 0) error.LazyJitSidecarUnavailable else null;
+    const idx = self.indexOfPrecompiled(precompiled);
+    if (self.tiered_lazy_indices.len > 0 and idx == null) return error.LazyJitSidecarUnavailable;
+    const lazy_indices: []const u32 = if (idx) |i| (if (i < self.tiered_lazy_indices.len) self.tiered_lazy_indices[i] else &.{}) else &.{};
+    jit_tiering.attachTiering(inst, raw, .{
+        .tier1_threshold = self.tier1_threshold,
+        .lazy_local_indices = lazy_indices,
+        .scratch_allocator = self.allocator,
+    }, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedOptions => return error.LazyJitSidecarUnavailable,
+    };
+    return null;
 }
 
 fn attachLazyJitOpaque(
@@ -1582,6 +1425,17 @@ pub fn precompileComponentInMemory(
         if (lazy_sidecars.len > 0) allocator.free(lazy_sidecars);
     }
     if (lazy_sidecars.len > 0) @memset(lazy_sidecars, null);
+    const want_tiered = !opts.lazy_jit and opts.jit_tier == .tiered and opts.target_arch == .x86_64;
+    if (opts.baseline_lazy_skip.len > 0 and !want_tiered) return error.UnsupportedOptions;
+    const tiered_lazy_indices: [][]u32 = if (want_tiered and opts.baseline_lazy_skip.len > 0)
+        allocator.alloc([]u32, n) catch return error.OutOfMemory
+    else
+        &.{};
+    errdefer {
+        for (tiered_lazy_indices) |s| if (s.len > 0) allocator.free(s);
+        if (tiered_lazy_indices.len > 0) allocator.free(tiered_lazy_indices);
+    }
+    if (tiered_lazy_indices.len > 0) @memset(tiered_lazy_indices, &.{});
 
     for (core_data_list.items, 0..) |core_ref, idx| {
         // Override opts.module_idx per core so `:mod=N` bisect
@@ -1608,6 +1462,20 @@ pub fn precompileComponentInMemory(
         cwasm_buffers[idx] = cwasm;
         built += 1;
         if (opts.lazy_jit) lazy_sidecars[idx] = lazy_out;
+        if (tiered_lazy_indices.len > 0) {
+            var llist: std.ArrayList(u32) = .empty;
+            errdefer llist.deinit(allocator);
+            var parse_arena = std.heap.ArenaAllocator.init(allocator);
+            defer parse_arena.deinit();
+            const parsed_core = core_loader.load(core_ref.data, parse_arena.allocator()) catch return error.CoreCompileFailed;
+            if (!jit_tiering.moduleHasSharedTable(&parsed_core)) {
+                const lim = @min(opts.baseline_lazy_skip.len, parsed_core.functions.len);
+                for (0..lim) |fi| {
+                    if (opts.baseline_lazy_skip[fi]) llist.append(allocator, @intCast(fi)) catch return error.OutOfMemory;
+                }
+            }
+            tiered_lazy_indices[idx] = llist.toOwnedSlice(allocator) catch return error.OutOfMemory;
+        }
         pcs[idx] = .{
             .module_idx = core_ref.local_idx,
             .cwasm_bytes = cwasm,
@@ -1619,7 +1487,240 @@ pub fn precompileComponentInMemory(
         .cwasm_buffers = cwasm_buffers,
         .lazy_sidecars = lazy_sidecars,
         .lazy_jit_enabled = opts.lazy_jit,
+        .tiered_enabled = want_tiered,
+        .tiered_lazy_indices = tiered_lazy_indices,
+        .tier1_threshold = opts.tier1_threshold,
         .pcs = pcs,
         .allocator = allocator,
     };
+}
+
+pub fn emitModuleToCwasm(
+    allocator: std.mem.Allocator,
+    module: *const core_types.WasmModule,
+    wasm_bytes: []const u8,
+    code: []const u8,
+    offsets: []const u32,
+    target_abi: codegen_cache.TargetAbi,
+    fuel_points: bool,
+    cancel_points: bool,
+) PrecompileError![]u8 {
+    var emit_arena = std.heap.ArenaAllocator.init(allocator);
+    defer emit_arena.deinit();
+    const ea = emit_arena.allocator();
+
+    var exports: std.ArrayList(emit_aot.ExportEntry) = .empty;
+    for (module.exports) |exp| {
+        if (exp.kind == .tag) continue;
+        exports.append(ea, .{
+            .name = exp.name,
+            .kind = @fromBackingInt(@intCast(@backingInt(exp.kind))),
+            .index = exp.index,
+        }) catch return error.OutOfMemory;
+    }
+
+    var imports: std.ArrayList(emit_aot.ImportEntry) = .empty;
+    for (module.imports) |imp| {
+        switch (imp.kind) {
+            .function => imports.append(ea, .{
+                .module_name = imp.module_name,
+                .field_name = imp.field_name,
+                .kind = .function,
+                .func_type_idx = imp.func_type_idx orelse 0,
+            }) catch return error.OutOfMemory,
+            .table => {
+                const table_type = imp.table_type orelse continue;
+                imports.append(ea, .{
+                    .module_name = imp.module_name,
+                    .field_name = imp.field_name,
+                    .kind = .table,
+                    .table_elem_type = table_type.elem_type,
+                    .table_min = @intCast(table_type.limits.min),
+                    .table_max = if (table_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
+                }) catch return error.OutOfMemory;
+            },
+            .memory => {
+                const memory_type = imp.memory_type orelse continue;
+                imports.append(ea, .{
+                    .module_name = imp.module_name,
+                    .field_name = imp.field_name,
+                    .kind = .memory,
+                    .memory_min = @intCast(memory_type.limits.min),
+                    .memory_max = if (memory_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
+                    .memory_is64 = memory_type.is_memory64,
+                    .memory_shared = memory_type.is_shared,
+                }) catch return error.OutOfMemory;
+            },
+            .global => {
+                const global_type = imp.global_type orelse continue;
+                imports.append(ea, .{
+                    .module_name = imp.module_name,
+                    .field_name = imp.field_name,
+                    .kind = .global,
+                    .global_val_type = global_type.val_type,
+                    .global_mutable = global_type.mutability == .mutable,
+                }) catch return error.OutOfMemory;
+            },
+            .tag => {
+                const type_idx = imp.tag_type_idx orelse continue;
+                imports.append(ea, .{
+                    .module_name = imp.module_name,
+                    .field_name = imp.field_name,
+                    .kind = .tag,
+                    .tag_type_idx = type_idx,
+                }) catch return error.OutOfMemory;
+            },
+        }
+    }
+
+    var mem_entries: std.ArrayList(emit_aot.MemoryEntry) = .empty;
+    for (module.memories) |mem| {
+        mem_entries.append(ea, .{
+            .min_pages = @intCast(mem.limits.min),
+            .max_pages = if (mem.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .is_shared = mem.is_shared,
+        }) catch return error.OutOfMemory;
+    }
+
+    var table_entries: std.ArrayList(emit_aot.TableEntry) = .empty;
+    for (module.tables) |t| {
+        table_entries.append(ea, .{
+            .elem_type = t.elem_type,
+            .min = @intCast(t.limits.min),
+            .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
+        }) catch return error.OutOfMemory;
+    }
+
+    var data_segs: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
+    for (module.data_segments) |seg| {
+        const entry = emit_aot.dataSegmentEntry(seg) catch
+            return error.UnsupportedDataSegmentOffset;
+        data_segs.append(ea, entry) catch return error.OutOfMemory;
+    }
+
+    var func_type_entries: std.ArrayList(emit_aot.FuncTypeEntry) = .empty;
+    for (module.types) |ft| {
+        if (ft.kind != .func) {
+            func_type_entries.append(ea, .{ .params = &.{}, .results = &.{} }) catch return error.OutOfMemory;
+            continue;
+        }
+        const params_bytes = ea.alloc(u8, ft.params.len) catch return error.OutOfMemory;
+        for (ft.params, 0..) |p, j| params_bytes[j] = @backingInt(p);
+        const results_bytes = ea.alloc(u8, ft.results.len) catch return error.OutOfMemory;
+        for (ft.results, 0..) |r, j| results_bytes[j] = @backingInt(r);
+        func_type_entries.append(ea, .{ .params = params_bytes, .results = results_bytes }) catch return error.OutOfMemory;
+    }
+
+    var local_func_tidx_list: std.ArrayList(u32) = .empty;
+    for (module.functions) |f| {
+        local_func_tidx_list.append(ea, f.type_idx) catch return error.OutOfMemory;
+    }
+
+    var tag_entries: std.ArrayList(emit_aot.TagEntry) = .empty;
+    for (module.tag_types) |type_idx| {
+        tag_entries.append(ea, .{ .type_idx = type_idx }) catch return error.OutOfMemory;
+    }
+
+    var global_entries: std.ArrayList(emit_aot.GlobalEntry) = .empty;
+    var tmp_globals: std.ArrayList(*core_types.GlobalInstance) = .empty;
+    defer {
+        for (tmp_globals.items) |g| allocator.destroy(g);
+        tmp_globals.deinit(allocator);
+    }
+    for (module.imports) |imp| {
+        if (imp.kind != .global) continue;
+        const gt = imp.global_type orelse continue;
+        const val = defaultZeroValue(gt.val_type);
+        const gi = allocator.create(core_types.GlobalInstance) catch return error.OutOfMemory;
+        gi.* = .{ .global_type = gt, .value = val };
+        tmp_globals.append(allocator, gi) catch return error.OutOfMemory;
+        global_entries.append(ea, .{
+            .val_type = @backingInt(gt.val_type),
+            .mutability = if (gt.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
+            .init_i64 = valueToI64(val),
+            .init_v128 = valueToV128(val),
+        }) catch return error.OutOfMemory;
+    }
+    for (module.globals) |g| {
+        const val = if (comptime config.unikraft_jit) switch (g.init_expr) {
+            .i32_const => |v| core_types.Value{ .i32 = v },
+            .i64_const => |v| core_types.Value{ .i64 = v },
+            .f32_const => |v| core_types.Value{ .f32 = v },
+            .f64_const => |v| core_types.Value{ .f64 = v },
+            else => return error.UnsupportedNativeFeature,
+        } else interp_instance.evalInitExpr(g.init_expr, tmp_globals.items, null) catch defaultZeroValue(g.global_type.val_type);
+        const gi = allocator.create(core_types.GlobalInstance) catch return error.OutOfMemory;
+        gi.* = .{ .global_type = g.global_type, .value = val };
+        tmp_globals.append(allocator, gi) catch return error.OutOfMemory;
+        global_entries.append(ea, .{
+            .val_type = @backingInt(g.global_type.val_type),
+            .mutability = if (g.global_type.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
+            .init_i64 = valueToI64(val),
+            .init_v128 = valueToV128(val),
+        }) catch return error.OutOfMemory;
+    }
+
+    var elem_entries: std.ArrayList(emit_aot.ElemEntry) = .empty;
+    for (module.elements) |seg| {
+        if (seg.is_declarative) continue;
+        const offset: u32 = if (seg.is_passive) 0 else blk: {
+            const off = seg.offset orelse continue;
+            break :blk switch (off) {
+                .i32_const => |v| @as(u32, @bitCast(v)),
+                else => continue,
+            };
+        };
+        const indices = ea.alloc(u32, seg.func_indices.len) catch return error.OutOfMemory;
+        for (seg.func_indices, 0..) |fi, j| {
+            indices[j] = fi orelse 0xFFFFFFFF;
+        }
+        elem_entries.append(ea, .{
+            .table_idx = seg.table_idx,
+            .offset = offset,
+            .func_indices = indices,
+            .is_passive = seg.is_passive,
+        }) catch return error.OutOfMemory;
+    }
+
+    const fn_name_entries: ?[]emit_aot.FunctionNameEntry = blk: {
+        const parsed = name_section_mod.parseFunctionNames(wasm_bytes, ea) catch break :blk null;
+        if (parsed.len == 0) break :blk null;
+        const entries = ea.alloc(emit_aot.FunctionNameEntry, parsed.len) catch break :blk null;
+        for (parsed, 0..) |p, idx| {
+            entries[idx] = .{ .index = p.index, .name = p.name };
+        }
+        break :blk entries;
+    };
+
+    const target_info_opts: emit_aot.AotEmitOptions = if (config.unikraft_jit)
+        emit_aot.nativeFuelTargetInfoOptions()
+    else blk: {
+        var ti = emit_aot.targetInfoOptions(switch (target_abi) {
+            .x86_64_sysv => .x86_64_sysv,
+            .x86_64_win64 => .x86_64_win64,
+            .aarch64_aapcs => .aarch64_aapcs64,
+        });
+        if (fuel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_fuel_metered;
+        if (cancel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_cancel_points;
+        break :blk ti;
+    };
+
+    return emit_aot.emit(
+        allocator,
+        code,
+        offsets,
+        exports.items,
+        target_info_opts,
+        if (data_segs.items.len > 0) data_segs.items else null,
+        if (imports.items.len > 0) imports.items else null,
+        if (mem_entries.items.len > 0) mem_entries.items else null,
+        if (global_entries.items.len > 0) global_entries.items else null,
+        if (elem_entries.items.len > 0) elem_entries.items else null,
+        module.start_function,
+        if (func_type_entries.items.len > 0) func_type_entries.items else null,
+        if (local_func_tidx_list.items.len > 0) local_func_tidx_list.items else null,
+        if (tag_entries.items.len > 0) tag_entries.items else null,
+        if (table_entries.items.len > 0) table_entries.items else null,
+        fn_name_entries,
+    ) catch return error.CoreCompileFailed;
 }
