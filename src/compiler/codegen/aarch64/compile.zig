@@ -10164,7 +10164,8 @@ fn globalTypeAt(fctx: *const FuncCompileCtx, idx: u32, fallback: ir.IrType) !ir.
     if (fctx.global_types) |types| {
         if (types.len != fctx.global_offsets.?.len) return error.InvalidGlobalMetadata;
         if (i >= types.len) return error.GlobalIndexOutOfRange;
-        return types[i];
+        if (types[i] != fallback) return error.GlobalTypeMismatch;
+        return fallback;
     }
     return fallback;
 }
@@ -10242,7 +10243,8 @@ fn emitGlobalSet(
     v128_cache: *V128RegCache,
     fctx: *const FuncCompileCtx,
 ) !void {
-    const ty = try globalTypeAt(fctx, gs.idx, inst.type);
+    const val_ty = vregTypeKnown(fctx, gs.val) orelse inst.type;
+    const ty = try globalTypeAt(fctx, gs.idx, val_ty);
     const byte_offset = try globalByteOffset(fctx, gs.idx);
     if (ty == .v128) {
         const vt = try v128_cache.ensure(code, v128_map, gs.val, null);
@@ -14687,6 +14689,47 @@ test "compileFunction: present global metadata rejects out-of-range set" {
         compileFunctionImpl(&func, .{
             .allocator = allocator,
             .global_types = &.{.i32},
+            .global_offsets = &.{0},
+        }, allocator),
+    );
+}
+
+test "compileFunction: global_get rejects declared type mismatch" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+
+    const block_id = try func.newBlock();
+    const value = func.newVReg();
+    try func.getBlock(block_id).append(.{ .op = .{ .global_get = 0 }, .dest = value, .type = .i32 });
+    try func.getBlock(block_id).append(.{ .op = .{ .ret = value } });
+
+    try std.testing.expectError(
+        error.GlobalTypeMismatch,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .global_types = &.{.v128},
+            .global_offsets = &.{0},
+        }, allocator),
+    );
+}
+
+test "compileFunction: global_set rejects source type mismatch" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 0);
+    defer func.deinit();
+
+    const block_id = try func.newBlock();
+    const value = func.newVReg();
+    try func.getBlock(block_id).append(.{ .op = .{ .v128_const = 0 }, .dest = value, .type = .v128 });
+    try func.getBlock(block_id).append(.{ .op = .{ .global_set = .{ .idx = 0, .val = value } }, .type = .i64 });
+    try func.getBlock(block_id).append(.{ .op = .{ .ret = null } });
+
+    try std.testing.expectError(
+        error.GlobalTypeMismatch,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .global_types = &.{.i64},
             .global_offsets = &.{0},
         }, allocator),
     );
