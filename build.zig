@@ -2271,6 +2271,20 @@ pub fn build(b: *std.Build) void {
     });
     simd_nan_step.dependOn(&b.addRunArtifact(simd_nan_tests).step);
 
+    const simd_aot_spec_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/simd_aot_spec_test.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    simd_aot_spec_module.addImport("config", config_module);
+    simd_aot_spec_module.addImport("wamr", lib_module);
+    simd_aot_spec_module.addImport("wabt", wabt_module);
+    const simd_aot_spec_tests = b.addTest(.{ .root_module = simd_aot_spec_module });
+    const simd_aot_spec_step = b.step("test-simd-aot-spec", "Run all 66 SIMD-128 & Relaxed-SIMD spec wast files in native AOT mode");
+    simd_aot_spec_step.dependOn(&b.addRunArtifact(simd_aot_spec_tests).step);
+    const simd_aot_unit_tests = b.addTest(.{ .root_module = simd_aot_spec_module, .filters = &.{"native AOT SIMD-128:"} });
+    test_step.dependOn(&b.addRunArtifact(simd_aot_unit_tests).step);
+
     // #694: regression test for active elem segments referencing
     // funcidx ≥ 256 (was capped by a fixed 256-entry buffer in
     // `mapCodeExecutable`, silently dropping both the native pointer

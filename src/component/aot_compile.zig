@@ -759,6 +759,9 @@ pub const LazyCompileDriver = struct {
                         // points.
                         .cancel_points = self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
                         .fuel_points = self.lazy_out.fuel_points,
+                        .func_types = self.lazy_out.ir_module.func_types.items,
+                        .func_type_indices = self.lazy_out.ir_module.func_type_indices.items,
+                        .global_types = self.lazy_out.ir_module.global_types orelse &.{},
                         .guard_page_bounds_elision = !self.lazy_out.ir_module.has_memory64 and
                             !self.lazy_out.ir_module.has_shared_memory and
                             @sizeOf(usize) == 8 and

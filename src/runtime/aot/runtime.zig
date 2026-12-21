@@ -13,6 +13,7 @@ const host_trampolines = @import("host_trampolines.zig");
 const platform = @import("../../platform/platform.zig");
 const sig_registry = @import("../common/sig_registry.zig");
 const trap_jmp = @import("trap_jmp.zig");
+pub const v128_call = @import("v128_call.zig");
 const config = @import("../../config.zig");
 const execution_context = @import("../common/execution_context.zig");
 const thread_manager = @import("../../wasi/thread_manager.zig");
@@ -4637,7 +4638,7 @@ fn globalValueFromI64(inst: *const AotInstance, old: types.Value, raw: i64) type
     };
 }
 
-fn valueToRawBits(inst: *const AotInstance, pt: types.ValType, v: types.Value) ScalarCallError!u64 {
+pub fn valueToRawBits(inst: *const AotInstance, pt: types.ValType, v: types.Value) ScalarCallError!u64 {
     return switch (pt) {
         .i32 => blk: {
             if (v != .i32) return error.InvalidArgType;
@@ -4687,7 +4688,7 @@ fn valueToRawBits(inst: *const AotInstance, pt: types.ValType, v: types.Value) S
 /// so test-harness comparisons against `.funcref = N` work transparently.
 /// Returns null if `ptr` is 0 (null funcref); returns the u64 ptr unchanged
 /// when no matching function exists (will compare unequal to any index).
-fn funcPtrToIndex(inst: *const AotInstance, ptr: u64) ?u64 {
+pub fn funcPtrToIndex(inst: *const AotInstance, ptr: u64) ?u64 {
     if (ptr == 0) return null;
     for (inst.funcptrs, 0..) |*fp, i| {
         if (@as(u64, @atomicLoad(usize, fp, .acquire)) == ptr) return @as(u64, @intCast(i));
@@ -4741,18 +4742,48 @@ pub fn callFuncScalar(
     const effective_args: usize = args.len + @as(usize, if (needs_hrp) 1 else 0);
     if (effective_args > MaxScalarArgs) return error.UnsupportedSignature;
 
-    // Lazy-JIT: if `func_idx` names a deferred local function, resolve it
-    // through the per-slot state machine before falling back to the
-    // instance's already-published callable-pointer table. Lazy-eligible
-    // slots transition `pending -> compiling -> ready` with acquire/release
-    // ordering so same-slot first-call races serialize correctly while
-    // other lazy locals remain independent. Checked BEFORE the
-    // `getCallableAddr` fallback below because a module where EVERY
-    // function is lazy-eligible (e.g. this spike's own test fixture) never
-    // maps any code up front, so `code_base` legitimately stays null until
-    // the first lazy compile publishes a `ready` slot.
-    const lazy_resolved_addr = try resolveDynamicLocalAddr(inst, func_idx);
+    var raw: [MaxScalarArgs]u64 = @as([MaxScalarArgs]u64, @splat(0));
+    for (args, param_types, 0..) |v, pt, i| {
+        raw[i] = try valueToRawBits(inst, pt, v);
+    }
+    var hrp_buf: [MaxScalarResults - 1]u64 = @splat(0);
+    if (needs_hrp) raw[args.len] = @intFromPtr(&hrp_buf);
 
+    const ScalarCtx = struct {
+        raw_args: []const u64,
+        result: u64 = 0,
+        fn invoke(addr: [*]const u8, vmctx: *VmCtx, ctx_ptr: *anyopaque) void {
+            const sc: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            sc.result = invokeScalarCallable(addr, vmctx, sc.raw_args);
+        }
+    };
+    var sctx = ScalarCtx{ .raw_args = raw[0..effective_args] };
+    const inst_after = try runGuardedAotCall(inst, func_idx, @ptrCast(&sctx), &ScalarCtx.invoke);
+    if (result_types.len == 0) return results_out[0..0];
+
+    results_out[0] = decodeScalarResult(inst_after, result_types[0], sctx.result);
+    for (1..result_types.len) |i| {
+        results_out[i] = decodeScalarResult(inst_after, result_types[i], hrp_buf[i - 1]);
+    }
+    return results_out[0..result_types.len];
+}
+
+/// Execute `invoke_fn(addr, vmctx, ctx)` under the full AOT execution guard:
+/// lazy-JIT resolution, globals slab sync, guard-page range, Windows VEH, and POSIX trap_jmp.
+pub fn runGuardedAotCall(
+    inst: *AotInstance,
+    func_idx: u32,
+    ctx: *anyopaque,
+    invoke_fn: *const fn ([*]const u8, *VmCtx, *anyopaque) void,
+) RuntimeError!*AotInstance {
+    if (comptime !can_execute_native) return error.UnsupportedArchitecture;
+    const call_thread_context = execution_context.current() orelse &inst.thread_context;
+    var execution_scope = call_thread_context.enter();
+    defer execution_scope.deinit();
+
+    // Resolve deferred local functions through main's per-slot lazy-JIT state
+    // machine before falling back to an already-published callable address.
+    const lazy_resolved_addr = try resolveDynamicLocalAddr(inst, func_idx);
     const addr = lazy_resolved_addr orelse (getCallableAddr(inst, func_idx) orelse {
         if (inst.code_base == null) return error.CodeMappingFailed;
         return error.FunctionNotFound;
@@ -4768,19 +4799,6 @@ pub fn callFuncScalar(
     defer fuel_scope.deinit();
     const vmctx_scope = VmCtxExecutionScope.enter(inst, call_thread_context);
     defer vmctx_scope.deinit();
-
-    // Marshal args to raw 64-bit bit patterns.Multi-value calls append a
-    // hidden return pointer (HRP) at raw[args.len] pointing at `hrp_buf`;
-    // the callee stores results[1..] there (codegen writes RAX for results[0]
-    // and `[HRP + (i-1)*8]` for i in [1, result_count)).
-    var raw: [MaxScalarArgs]u64 = @as([MaxScalarArgs]u64, @splat(0));
-    for (args, param_types, 0..) |v, pt, i| {
-        raw[i] = try valueToRawBits(inst, pt, v);
-    }
-    var hrp_buf: [MaxScalarResults - 1]u64 = @splat(0);
-    if (needs_hrp) {
-        raw[args.len] = @intFromPtr(&hrp_buf);
-    }
 
     inst.last_trap_reason.store(@backingInt(TrapReason.unknown), .release);
     var aot_call_state = AotCallState{};
@@ -4802,24 +4820,8 @@ pub fn callFuncScalar(
         aot_call_state.trap_decode.mem_base = vmctx.memory_base;
         aot_call_state.trap_decode.mem_size = vmctx.memory_size;
         ensureVehInstalled();
-    }
-
-    // Arm the trap-as-error path. Trap helpers called from generated code
-    // consult this call-local state and longjmp back to the capture site.
-    //
-    // We do NOT arm this for the hardware-VEH path (ud2/int3 traps inside
-    // generated code); those are still routed via the VEH, which proved
-    // unstable for our use case. All wasm traps now go through explicit
-    // helper calls, so the VEH is effectively unused.
-    if (comptime windows_trap_supported) {
         aot_call_state.trap_occurred.store(false, .seq_cst);
         aot_call_state.last_trap_code.store(0, .seq_cst);
-        // Reserve extra stack headroom so the VEH and trapLongjmp can
-        // run safely after a STATUS_STACK_OVERFLOW consumes the guard
-        // page. Without this, the OS leaves ~4KB of space below the
-        // former guard for user-mode dispatch — enough for the VEH to
-        // fire, but RtlRestoreContext and the subsequent return path
-        // may overflow. 16 KB is generous and idempotent across calls.
         var guarantee: u32 = 16 * 1024;
         _ = SetThreadStackGuarantee(&guarantee);
         aot_call_state.trap_catching.store(true, .seq_cst);
@@ -4828,133 +4830,30 @@ pub fn callFuncScalar(
             aot_call_state.trap_catching.store(false, .seq_cst);
             const cancelled = aot_call_state.cancel_unwind.load(.acquire);
             if (!cancelled) call_thread_context.markTrap();
-            // If the trap was a stack overflow, the OS consumed the
-            // thread's guard page. Re-arm it here so a subsequent
-            // overflow in this process is also catchable rather than
-            // silently aborting. Runs on the post-longjmp stack, which
-            // is well clear of the former-guard region.
-            if (aot_call_state.last_trap_code.load(.seq_cst) == 0xC00000FD) {
-                resetStackGuardPage();
-            }
-            inst.last_trap_reason.store(
-                aot_call_state.trap_reason.load(.acquire),
-                .release,
-            );
+            if (aot_call_state.last_trap_code.load(.seq_cst) == 0xC00000FD) resetStackGuardPage();
+            inst.last_trap_reason.store(aot_call_state.trap_reason.load(.acquire), .release);
             return if (cancelled) error.ThreadCancelled else error.WasmTrap;
         }
     }
-
-    // #798 Lever 1: POSIX x86_64 analogue. The trap helpers (aotTrapOOB,
-    // aotTrapUnreachable, ...) longjmp back to the `trap_jmp.capture` site
-    // below when the call-local trap state is armed; we then return
-    // `error.WasmTrap` instead of aborting the process.
     if (comptime posix_trap_supported) {
         ensurePosixTrapHandlerInstalled();
         aot_call_state.trap_occurred.store(false, .seq_cst);
         aot_call_state.trap_catching.store(true, .seq_cst);
         if (trap_jmp.capture(&aot_call_state.posix_trap_buf) != 0) {
-            // A trap helper unwound back here.
             aot_call_state.trap_catching.store(false, .seq_cst);
             const cancelled = aot_call_state.cancel_unwind.load(.acquire);
             if (!cancelled) call_thread_context.markTrap();
-            inst.last_trap_reason.store(
-                aot_call_state.trap_reason.load(.acquire),
-                .release,
-            );
+            inst.last_trap_reason.store(aot_call_state.trap_reason.load(.acquire), .release);
             return if (cancelled) error.ThreadCancelled else error.WasmTrap;
         }
     }
 
-    const raw_result: u64 = switch (effective_args) {
-        0 => blk: {
-            const f: CallFn0 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx);
-        },
-        1 => blk: {
-            const f: CallFn1 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0]);
-        },
-        2 => blk: {
-            const f: CallFn2 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1]);
-        },
-        3 => blk: {
-            const f: CallFn3 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2]);
-        },
-        4 => blk: {
-            const f: CallFn4 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3]);
-        },
-        5 => blk: {
-            const f: CallFn5 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4]);
-        },
-        6 => blk: {
-            const f: CallFn6 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
-        },
-        7 => blk: {
-            const f: CallFn7 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6]);
-        },
-        8 => blk: {
-            const f: CallFn8 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
-        },
-        9 => blk: {
-            const f: CallFn9 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8]);
-        },
-        10 => blk: {
-            const f: CallFn10 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9]);
-        },
-        11 => blk: {
-            const f: CallFn11 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10]);
-        },
-        12 => blk: {
-            const f: CallFn12 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11]);
-        },
-        13 => blk: {
-            const f: CallFn13 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12]);
-        },
-        14 => blk: {
-            const f: CallFn14 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13]);
-        },
-        15 => blk: {
-            const f: CallFn15 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14]);
-        },
-        16 => blk: {
-            const f: CallFn16 = @ptrCast(@alignCast(addr));
-            break :blk f(vmctx, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
-        },
-        else => unreachable,
-    };
+    invoke_fn(addr, vmctx, ctx);
 
-    if (comptime windows_trap_supported) {
-        aot_call_state.trap_catching.store(false, .seq_cst);
-    }
-    if (comptime posix_trap_supported) {
-        aot_call_state.trap_catching.store(false, .seq_cst);
-    }
-
+    if (comptime windows_trap_supported) aot_call_state.trap_catching.store(false, .seq_cst);
+    if (comptime posix_trap_supported) aot_call_state.trap_catching.store(false, .seq_cst);
     const vmctx_after: *VmCtx = @ptrFromInt(vmctx_storage_addr);
-    const inst_after: *AotInstance = @ptrFromInt(vmctx_after.instance_ptr);
-
-    if (result_types.len == 0) return results_out[0..0];
-
-    results_out[0] = decodeScalarResult(inst_after, result_types[0], raw_result);
-    var i: usize = 1;
-    while (i < result_types.len) : (i += 1) {
-        results_out[i] = decodeScalarResult(inst_after, result_types[i], hrp_buf[i - 1]);
-    }
-    return results_out[0..result_types.len];
+    return @ptrFromInt(vmctx_after.instance_ptr);
 }
 
 /// Decode a raw 64-bit result slot into a typed ScalarResult.

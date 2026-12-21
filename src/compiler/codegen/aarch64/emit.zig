@@ -111,7 +111,7 @@ pub const Cond = enum(u4) {
     al = 0b1110, // always
 
     pub fn invert(self: Cond) Cond {
-        return @enumFromInt(@backingInt(self) ^ 1);
+        return @fromBackingInt(@intCast(@backingInt(self) ^ 1));
     }
 };
 
@@ -149,7 +149,7 @@ pub const CodeBuffer = struct {
     }
 
     /// Emit a 4-byte AArch64 instruction word (little-endian).
-    fn emit32(self: *CodeBuffer, word: u32) !void {
+    pub fn emit32(self: *CodeBuffer, word: u32) !void {
         if ((word & 0x1F) == Reg.x16.encoding() or
             (word & 0xFC000000) == 0x94000000 or
             (word & 0xFFFFFC1F) == 0xD63F0000)

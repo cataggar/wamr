@@ -40,7 +40,7 @@ const triage_mode: bool = blk: {
 const can_exec_aot = builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64;
 // The x86_64 backend rejects UnsupportedV128; SIMD interpreter/class checks
 // still run there, while SIMD AOT assertions remain native AArch64 coverage.
-const can_exec_simd_aot = builtin.cpu.arch == .aarch64;
+const can_exec_simd_aot = builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64;
 
 /// Run `name` (a `() -> i32` export) through the interpreter.
 fn runInterpI32(allocator: std.mem.Allocator, wasm: []const u8, name: []const u8) !i32 {

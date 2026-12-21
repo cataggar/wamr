@@ -736,7 +736,7 @@ fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) void {
             live.put(l.index, {}) catch {};
         },
 
-        .v128_bitwise => |bin| {
+        inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |bin| {
             live.put(bin.lhs, {}) catch {};
             live.put(bin.rhs, {}) catch {};
         },
@@ -745,16 +745,12 @@ fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) void {
             live.put(sel.b, {}) catch {};
             live.put(sel.mask, {}) catch {};
         },
-        .i32x4_binop => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+        .simd_relaxed_ternary => |t| {
+            live.put(t.a, {}) catch {};
+            live.put(t.b, {}) catch {};
+            live.put(t.c, {}) catch {};
         },
-        .i32x4_unop => |un| live.put(un.vector, {}) catch {},
-        .i32x4_extadd_pairwise_i16x8 => |op| live.put(op.vector, {}) catch {},
-        .i32x4_dot_i16x8_s => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
-        },
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8, .simd_relaxed_unary => |op| live.put(op.vector, {}) catch {},
         .i32x4_extend_i16x8 => |op| live.put(op.vector, {}) catch {},
         .f32x4_binop => |bin| {
             live.put(bin.lhs, {}) catch {};
@@ -1523,7 +1519,7 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) void {
             last_use.put(l.index, pos) catch {};
         },
 
-        .v128_bitwise => |bin| {
+        inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |bin| {
             last_use.put(bin.lhs, pos) catch {};
             last_use.put(bin.rhs, pos) catch {};
         },
@@ -1532,16 +1528,12 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) void {
             last_use.put(sel.b, pos) catch {};
             last_use.put(sel.mask, pos) catch {};
         },
-        .i32x4_binop => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+        .simd_relaxed_ternary => |t| {
+            last_use.put(t.a, pos) catch {};
+            last_use.put(t.b, pos) catch {};
+            last_use.put(t.c, pos) catch {};
         },
-        .i32x4_unop => |un| last_use.put(un.vector, pos) catch {},
-        .i32x4_extadd_pairwise_i16x8 => |op| last_use.put(op.vector, pos) catch {},
-        .i32x4_dot_i16x8_s => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
-        },
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8, .simd_relaxed_unary => |op| last_use.put(op.vector, pos) catch {},
         .i32x4_extend_i16x8 => |op| last_use.put(op.vector, pos) catch {},
         .f32x4_binop => |bin| {
             last_use.put(bin.lhs, pos) catch {};
@@ -4158,4 +4150,3 @@ test "populateClobberLiveVregs: marks only vregs live across clobber and exclude
     try std.testing.expect(bs.isSet(v_live));
     try std.testing.expect(!bs.isSet(v_hole));
 }
-

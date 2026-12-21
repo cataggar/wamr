@@ -240,29 +240,15 @@ pub fn forEachOperand(
             cb(ctx, sel.b);
             cb(ctx, sel.mask);
         },
-        .i32x4_binop => |bin| {
+        inline .i32x4_binop, .f32x4_binop, .i8x16_binop, .i16x8_binop, .i64x2_binop, .f64x2_binop, .simd_relaxed_binary => |bin| {
             cb(ctx, bin.lhs);
             cb(ctx, bin.rhs);
         },
-        .f32x4_binop => |bin| {
-            cb(ctx, bin.lhs);
-            cb(ctx, bin.rhs);
-        },
-        .i8x16_binop => |bin| {
-            cb(ctx, bin.lhs);
-            cb(ctx, bin.rhs);
-        },
-        .i16x8_binop => |bin| {
-            cb(ctx, bin.lhs);
-            cb(ctx, bin.rhs);
-        },
-        .i64x2_binop => |bin| {
-            cb(ctx, bin.lhs);
-            cb(ctx, bin.rhs);
-        },
-        .f64x2_binop => |bin| {
-            cb(ctx, bin.lhs);
-            cb(ctx, bin.rhs);
+        .simd_relaxed_unary => |un| cb(ctx, un.vector),
+        .simd_relaxed_ternary => |t| {
+            cb(ctx, t.a);
+            cb(ctx, t.b);
+            cb(ctx, t.c);
         },
         .i32x4_unop => |un| cb(ctx, un.vector),
         .f32x4_unop => |un| cb(ctx, un.vector),
@@ -1236,12 +1222,13 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
         .simd_all_true => |op| try ctx.expect(op.vector, .v128, "vector"),
         .simd_bitmask => |op| try ctx.expect(op.vector, .v128, "vector"),
 
-        .i32x4_binop => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),
-        .f32x4_binop => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),
-        .i8x16_binop => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),
-        .i16x8_binop => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),
-        .i64x2_binop => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),
-        .f64x2_binop => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),
+        inline .i32x4_binop, .f32x4_binop, .i8x16_binop, .i16x8_binop, .i64x2_binop, .f64x2_binop, .simd_relaxed_binary => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),
+        .simd_relaxed_unary => |un| try ctx.expect(un.vector, .v128, "vector"),
+        .simd_relaxed_ternary => |t| {
+            try ctx.expect(t.a, .v128, "a");
+            try ctx.expect(t.b, .v128, "b");
+            try ctx.expect(t.c, .v128, "c");
+        },
 
         .i32x4_unop => |un| try ctx.expect(un.vector, .v128, "vector"),
         .f32x4_unop => |un| try ctx.expect(un.vector, .v128, "vector"),

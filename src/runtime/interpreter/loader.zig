@@ -4312,18 +4312,16 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
 
             // 0xFD prefix (SIMD opcodes)
             0xFD => {
+                const total_memories: u32 = module.import_memory_count + @as(u32, @intCast(module.memories.len));
                 const sub = readU32Leb(code, &i);
                 switch (sub) {
-                    // v128.load variants: [addr] -> [v128]
                     0x00...0x0A => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
+                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
-                    0x0B => { // v128.store: [addr v128] -> []
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
+                    0x0B => {
+                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                     },
@@ -4381,27 +4379,23 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
-                    // v128.load lane: [addr v128] -> [v128]
                     0x54...0x57 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
+                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
+                        if (i >= code.len or code[i] >= (@as(u8, 16) >> @intCast((sub - 0x54) & 3))) return error.IllegalOpcode;
                         i += 1;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
-                    // v128.store lane: [addr v128] -> []
                     0x58...0x5B => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
+                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
+                        if (i >= code.len or code[i] >= (@as(u8, 16) >> @intCast((sub - 0x58) & 3))) return error.IllegalOpcode;
                         i += 1;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                     },
-                    // v128.load zero: [addr] -> [v128]
                     0x5C, 0x5D => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
+                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },

@@ -375,6 +375,9 @@ fn formatPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
         .f64x2_promote_low_f32x4,
         .f64x2_extract_lane,
         .f64x2_replace_lane,
+        .simd_relaxed_unary,
+        .simd_relaxed_binary,
+        .simd_relaxed_ternary,
         => try formatGenericSimdPayload(op, w),
 
         // #672 EH ops.
@@ -443,6 +446,14 @@ fn formatGenericSimdPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
             operands[n] = sel.mask;
             n += 1;
         },
+        .simd_relaxed_ternary => |t| {
+            operands[n] = t.a;
+            n += 1;
+            operands[n] = t.b;
+            n += 1;
+            operands[n] = t.c;
+            n += 1;
+        },
         inline .simd_all_true, .simd_bitmask => |o| {
             operands[n] = o.vector;
             n += 1;
@@ -459,13 +470,13 @@ fn formatGenericSimdPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
             operands[n] = s.indices;
             n += 1;
         },
-        inline .i32x4_binop, .i16x8_binop, .i8x16_binop, .i64x2_binop, .f32x4_binop, .f64x2_binop => |b| {
+        inline .i32x4_binop, .i16x8_binop, .i8x16_binop, .i64x2_binop, .f32x4_binop, .f64x2_binop, .simd_relaxed_binary => |b| {
             operands[n] = b.lhs;
             n += 1;
             operands[n] = b.rhs;
             n += 1;
         },
-        inline .i32x4_unop, .i16x8_unop, .i8x16_unop, .i64x2_unop, .f32x4_unop, .f64x2_unop => |u| {
+        inline .i32x4_unop, .i16x8_unop, .i8x16_unop, .i64x2_unop, .f32x4_unop, .f64x2_unop, .simd_relaxed_unary => |u| {
             operands[n] = u.vector;
             n += 1;
         },

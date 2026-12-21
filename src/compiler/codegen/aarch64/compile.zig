@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const ir = @import("../../ir/ir.zig");
 const emit = @import("emit.zig");
 const schedule = @import("schedule.zig");
+const simd_extra = @import("simd_extra.zig");
 const coalesce_post = @import("coalesce_post.zig");
 const range_split = @import("../../ir/range_split.zig");
 const codegen_cache = @import("../../codegen_cache.zig");
@@ -318,18 +319,26 @@ const V128RegCache = struct {
         dirty: bool = false,
     };
 
-    // Legacy/bisect fallback cache for v128 values that do not have a direct
-    // linear-scan V-register home. With enable_vreg_alloc=true, typical v128
-    // values use v3-v7/v16-v31 directly and never enter this cache; stack
-    // spills and enable_vreg_alloc=false still use it as before. Q8-Q15 are
-    // intentionally excluded because using them would require SIMD
-    // callee-save prologue/epilogue wiring (deferred).
+    // With enable_vreg_alloc=true, linear-scan owns v3-v7/v16-v27 and this
+    // cache exclusively owns v28-v31 (slots 12..16) so spill reloads never
+    // clobber live linear-scan registers. With enable_vreg_alloc=false, all
+    // 16 slots (v16-v31) are available.
     const regs = [_]u5{
         16, 17, 18, 19,
         20, 21, 22, 23,
         24, 25, 26, 27,
         28, 29, 30, 31,
     };
+    const alloc_partition_start: usize = 12;
+
+    fn slotStart(v128_map: *const V128StackMap) usize {
+        return if (v128_map.alloc_result != null) alloc_partition_start else 0;
+    }
+
+    fn isCacheReg(v128_map: *const V128StackMap, vt: u5) bool {
+        const idx = slotForReg(vt) orelse return false;
+        return idx >= slotStart(v128_map);
+    }
 
     slots: [regs.len]Slot = @splat(.{}),
     current_block_insts: []const ir.Inst = &.{},
@@ -413,29 +422,40 @@ const V128RegCache = struct {
         v128_map: *V128StackMap,
         excluded_reg: ?u5,
     ) !usize {
-        if (self.chooseFreeSlot(excluded_reg)) |idx| return idx;
-        const idx = self.chooseEvictionSlot(excluded_reg) orelse return error.OutOfV128ScratchRegs;
+        return self.allocSlot2(code, v128_map, excluded_reg, null);
+    }
+
+    fn allocSlot2(
+        self: *V128RegCache,
+        code: *emit.CodeBuffer,
+        v128_map: *V128StackMap,
+        ex0: ?u5,
+        ex1: ?u5,
+    ) !usize {
+        const start = slotStart(v128_map);
+        if (self.chooseFreeSlot(start, ex0, ex1)) |idx| return idx;
+        const idx = self.chooseEvictionSlot(start, ex0, ex1) orelse return error.OutOfV128ScratchRegs;
         try self.evictSlot(code, v128_map, idx, true);
         return idx;
     }
 
-    fn chooseFreeSlot(self: *const V128RegCache, excluded_reg: ?u5) ?usize {
-        for (self.slots, 0..) |slot, idx| {
+    fn chooseFreeSlot(self: *const V128RegCache, start: usize, ex0: ?u5, ex1: ?u5) ?usize {
+        for (self.slots[start..], start..) |slot, idx| {
             const reg = regForSlot(idx);
-            if (excluded_reg != null and excluded_reg.? == reg) continue;
+            if ((ex0 != null and ex0.? == reg) or (ex1 != null and ex1.? == reg)) continue;
             if (slot.vreg == null) return idx;
         }
         return null;
     }
 
-    fn chooseEvictionSlot(self: *const V128RegCache, excluded_reg: ?u5) ?usize {
+    fn chooseEvictionSlot(self: *const V128RegCache, start: usize, ex0: ?u5, ex1: ?u5) ?usize {
         var best_idx: ?usize = null;
         var best_category: u2 = 3;
         var best_next: usize = 0;
 
-        for (self.slots, 0..) |slot, idx| {
+        for (self.slots[start..], start..) |slot, idx| {
             const reg = regForSlot(idx);
-            if (excluded_reg != null and excluded_reg.? == reg) continue;
+            if ((ex0 != null and ex0.? == reg) or (ex1 != null and ex1.? == reg)) continue;
             const vreg = slot.vreg orelse continue;
             const maybe_next = self.nextUseIndex(vreg);
             const next = maybe_next orelse std.math.maxInt(usize);
@@ -481,8 +501,19 @@ const V128RegCache = struct {
         dest: ir.VReg,
         excluded_reg: ?u5,
     ) !u5 {
+        return self.defineFreshAvoiding(code, v128_map, dest, excluded_reg, null);
+    }
+
+    fn defineFreshAvoiding(
+        self: *V128RegCache,
+        code: *emit.CodeBuffer,
+        v128_map: *V128StackMap,
+        dest: ir.VReg,
+        ex0: ?u5,
+        ex1: ?u5,
+    ) !u5 {
         if (v128_map.reg(dest)) |reg| return reg;
-        const idx = try self.allocSlot(code, v128_map, excluded_reg);
+        const idx = try self.allocSlot2(code, v128_map, ex0, ex1);
         _ = try v128_map.assign(dest);
         self.slots[idx] = .{ .vreg = dest, .dirty = true };
         return regForSlot(idx);
@@ -884,172 +915,6 @@ pub fn compileFunctionWithSandboxOptionsPublic(
         },
         .allocator = allocator,
     }, allocator);
-}
-
-fn isSupportedV128Def(inst: ir.Inst) bool {
-    return switch (inst.op) {
-        .local_get,
-        .global_get,
-        .call,
-        .call_indirect,
-        .call_ref,
-        .call_result,
-        .v128_const,
-        .v128_load,
-        .v128_load_splat,
-        .v128_load_zero,
-        .v128_load_extend,
-        .v128_load_lane,
-        .v128_not,
-        .v128_bitwise,
-        .v128_bitselect,
-        .i32x4_binop,
-        .i32x4_unop,
-        .f32x4_unop,
-        .f32x4_binop,
-        .f32x4_convert_i32x4,
-        .i32x4_trunc_sat,
-        .f32x4_demote_f64x2_zero,
-        .f32x4_splat,
-        .f32x4_replace_lane,
-        .i32x4_extadd_pairwise_i16x8,
-        .i32x4_dot_i16x8_s,
-        .i32x4_extend_i16x8,
-        .i32x4_extmul_i16x8,
-        .i32x4_shift,
-        .i32x4_splat,
-        .i32x4_replace_lane,
-        .i8x16_binop,
-        .i8x16_shuffle,
-        .i8x16_swizzle,
-        .i8x16_unop,
-        .i8x16_shift,
-        .i8x16_splat,
-        .i8x16_replace_lane,
-        .i8x16_narrow_i16x8,
-        .i16x8_binop,
-        .i16x8_unop,
-        .i16x8_extadd_pairwise_i8x16,
-        .i16x8_extend_i8x16,
-        .i16x8_extmul_i8x16,
-        .i16x8_shift,
-        .i16x8_splat,
-        .i16x8_replace_lane,
-        .i16x8_narrow_i32x4,
-        .i64x2_binop,
-        .i64x2_unop,
-        .f64x2_convert_low_i32x4,
-        .f64x2_promote_low_f32x4,
-        .i64x2_extend_i32x4,
-        .i64x2_extmul_i32x4,
-        .i64x2_shift,
-        .i64x2_splat,
-        .i64x2_replace_lane,
-        .f64x2_unop,
-        .f64x2_binop,
-        .f64x2_splat,
-        .f64x2_replace_lane,
-        => inst.type == .v128,
-        else => false,
-    };
-}
-
-fn functionHasUnsupportedV128(func: *const ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var vreg_types = std.AutoHashMap(ir.VReg, ir.IrType).init(allocator);
-    defer vreg_types.deinit();
-
-    for (func.blocks.items) |block| {
-        for (block.instructions.items) |inst| {
-            switch (inst.op) {
-                .v128_const,
-                .v128_load,
-                .v128_load_splat,
-                .v128_load_zero,
-                .v128_load_extend,
-                .v128_load_lane,
-                .v128_not,
-                .v128_bitwise,
-                .v128_bitselect,
-                .i32x4_binop,
-                .i32x4_unop,
-                .f32x4_unop,
-                .f32x4_binop,
-                .f32x4_convert_i32x4,
-                .i32x4_trunc_sat,
-                .f32x4_demote_f64x2_zero,
-                .f32x4_splat,
-                .f32x4_replace_lane,
-                .i32x4_extadd_pairwise_i16x8,
-                .i32x4_dot_i16x8_s,
-                .i32x4_extend_i16x8,
-                .i32x4_extmul_i16x8,
-                .i32x4_shift,
-                .i32x4_splat,
-                .i32x4_replace_lane,
-                .i8x16_binop,
-                .i8x16_shuffle,
-                .i8x16_swizzle,
-                .i8x16_unop,
-                .i8x16_shift,
-                .i8x16_splat,
-                .i8x16_replace_lane,
-                .i8x16_narrow_i16x8,
-                .i16x8_binop,
-                .i16x8_unop,
-                .i16x8_extadd_pairwise_i8x16,
-                .i16x8_extend_i8x16,
-                .i16x8_extmul_i8x16,
-                .i16x8_shift,
-                .i16x8_splat,
-                .i16x8_replace_lane,
-                .i16x8_narrow_i32x4,
-                .i64x2_binop,
-                .i64x2_unop,
-                .f64x2_convert_low_i32x4,
-                .f64x2_promote_low_f32x4,
-                .i64x2_extend_i32x4,
-                .i64x2_extmul_i32x4,
-                .i64x2_shift,
-                .i64x2_splat,
-                .i64x2_replace_lane,
-                .f64x2_unop,
-                .f64x2_binop,
-                .f64x2_splat,
-                .f64x2_replace_lane,
-                => {
-                    if (!isSupportedV128Def(inst)) return true;
-                },
-                .v128_store,
-                .v128_store_lane,
-                .f32x4_extract_lane,
-                .i32x4_extract_lane,
-                .i8x16_extract_lane,
-                .i16x8_extract_lane,
-                .i64x2_extract_lane,
-                .f64x2_extract_lane,
-                => {},
-                else => {},
-            }
-            if (inst.dest != null and inst.type == .v128 and !isSupportedV128Def(inst)) return true;
-            if (inst.dest) |dest| try vreg_types.put(dest, inst.type);
-        }
-    }
-
-    for (func.blocks.items) |block| {
-        for (block.instructions.items) |inst| {
-            switch (inst.op) {
-                .select => |sel| {
-                    if ((vreg_types.get(sel.if_true) orelse .void) == .v128 or
-                        (vreg_types.get(sel.if_false) orelse .void) == .v128)
-                    {
-                        return true;
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-    return false;
 }
 
 /// Relax `B.cond` patches whose target is outside the AArch64 imm19
@@ -2087,11 +1952,6 @@ pub fn compileFunctionImpl(
 ) ![]u8 {
     // #781: optional sub-phase stopwatch (null on the untimed path).
     const tmr = ctx.codegen_timer;
-
-    if (tmr) |t| t.begin();
-    const unsupported_v128 = try functionHasUnsupportedV128(func, allocator);
-    if (tmr) |t| t.end(.prepass);
-    if (unsupported_v128) return error.UnsupportedV128;
 
     // Drive scalar and SIMD virtual registers from linear-scan allocation when
     // enabled. `RegMap.assign` and V128StackMap/V128RegCache consult their
@@ -3492,7 +3352,7 @@ pub fn compileFunctionImpl(
                     if (early_inst.dest) |d| {
                         if (alloc_result_storage.?.get(d)) |loc| {
                             if (loc == .reg) {
-                                const assigned_reg: emit.Reg = @enumFromInt(@as(u5, @intCast(loc.reg)));
+                                const assigned_reg: emit.Reg = @fromBackingInt(@intCast(@as(u5, @intCast(loc.reg))));
                                 if (assigned_reg == param_reg) {
                                     can_bypass = false;
                                     break;
@@ -3579,7 +3439,7 @@ pub fn compileFunctionImpl(
                     while (r > 8) {
                         r -= 1;
                         if (!used_reg[r]) {
-                            fctx.saved_mem_base_reg = @enumFromInt(@as(u5, @intCast(r)));
+                            fctx.saved_mem_base_reg = @fromBackingInt(@intCast(@as(u5, @intCast(r))));
                             mask = 0;
                             fctx.frameless = true;
                             break;
@@ -5406,7 +5266,11 @@ fn isV128Inst(inst: ir.Inst) bool {
         .f64x2_splat,
         .f64x2_extract_lane,
         .f64x2_replace_lane,
+        .simd_relaxed_unary,
+        .simd_relaxed_binary,
+        .simd_relaxed_ternary,
         => true,
+        .select => inst.type == .v128,
         else => false,
     };
 }
@@ -5708,6 +5572,9 @@ fn compileInst(
         .f64x2_splat => |src| try emitF64x2Splat(code, inst, src, reg_map, v128_map, v128_cache),
         .f64x2_extract_lane => |lane| try emitF64x2ExtractLane(code, inst, lane, reg_map, v128_map, v128_cache),
         .f64x2_replace_lane => |lane| try emitF64x2ReplaceLane(code, inst, lane, reg_map, v128_map, v128_cache, fctx),
+        .simd_relaxed_unary => |op| try emitSimdRelaxedUnaryInst(code, inst, op, v128_map, v128_cache, fctx),
+        .simd_relaxed_binary => |op| try emitSimdRelaxedBinaryInst(code, inst, op, v128_map, v128_cache, fctx),
+        .simd_relaxed_ternary => |op| try emitSimdRelaxedTernaryInst(code, inst, op, v128_map, v128_cache, fctx),
 
         .add => |bin| if (inst.type == .f32 or inst.type == .f64)
             try emitFBinOp(code, inst, bin, reg_map, .add)
@@ -5760,7 +5627,10 @@ fn compileInst(
         .wrap_i64 => |vreg| try emitWrap(code, inst, vreg, reg_map),
 
         // ── Select (CSEL) ────────────────────────────────────────────
-        .select => |sel| try emitSelect(code, inst, sel, reg_map, fctx),
+        .select => |sel| if (inst.type == .v128)
+            try emitV128SelectInst(code, inst, sel, reg_map, v128_map, v128_cache, fctx)
+        else
+            try emitSelect(code, inst, sel, reg_map, fctx),
 
         // ── Branches ─────────────────────────────────────────────────
         .br => |target| try emitBr(code, patches, target, fctx.allocator),
@@ -6199,6 +6069,9 @@ fn prepareV128UnaryDest(
 ) !u5 {
     const dest = inst.dest orelse return src_reg;
     if (v128_map.reg(dest)) |dest_reg| return dest_reg;
+    if (!V128RegCache.isCacheReg(v128_map, src_reg)) {
+        return v128_cache.defineFresh(code, v128_map, dest, src_reg);
+    }
     try v128_cache.prepareOverwrite(code, v128_map, src_reg, isCurrentKill(fctx, src));
     try v128_cache.defineInReg(v128_map, dest, src_reg);
     return src_reg;
@@ -6217,12 +6090,16 @@ fn prepareV128BinaryDest(
 ) !u5 {
     const dest = inst.dest orelse return lhs_reg;
     if (v128_map.reg(dest)) |dest_reg| return dest_reg;
-    const dest_reg = if (isCurrentKill(fctx, lhs))
+    const lhs_cache = V128RegCache.isCacheReg(v128_map, lhs_reg);
+    const rhs_cache = V128RegCache.isCacheReg(v128_map, rhs_reg);
+    const dest_reg: u5 = if (lhs_cache and isCurrentKill(fctx, lhs))
         lhs_reg
-    else if (isCurrentKill(fctx, rhs))
+    else if (rhs_cache and isCurrentKill(fctx, rhs))
         rhs_reg
+    else if (lhs_cache)
+        lhs_reg
     else
-        lhs_reg;
+        return v128_cache.defineFreshAvoiding(code, v128_map, dest, lhs_reg, rhs_reg);
     const drop_existing = (dest_reg == lhs_reg and isCurrentKill(fctx, lhs)) or
         (dest_reg == rhs_reg and isCurrentKill(fctx, rhs));
     try v128_cache.prepareOverwrite(code, v128_map, dest_reg, drop_existing);
@@ -6377,7 +6254,7 @@ fn emitV128LoadLane(
     const dest_reg = if (v128_map.reg(dest)) |allocated| blk: {
         if (allocated != vector_reg) try code.bitwise16b(.orr, allocated, vector_reg, vector_reg);
         break :blk allocated;
-    } else if (isCurrentKill(fctx, ld.vector)) blk: {
+    } else if (isCurrentKill(fctx, ld.vector) and V128RegCache.isCacheReg(v128_map, vector_reg)) blk: {
         try v128_cache.prepareOverwrite(code, v128_map, vector_reg, true);
         try v128_cache.defineInReg(v128_map, dest, vector_reg);
         break :blk vector_reg;
@@ -6503,7 +6380,7 @@ fn emitV128Bitselect(
     const dest_reg = if (v128_map.reg(dest)) |allocated| blk: {
         if (allocated != mask_reg) try code.bitwise16b(.orr, allocated, mask_reg, mask_reg);
         break :blk allocated;
-    } else if (isCurrentKill(fctx, sel.mask)) blk: {
+    } else if (isCurrentKill(fctx, sel.mask) and V128RegCache.isCacheReg(v128_map, mask_reg)) blk: {
         try v128_cache.prepareOverwrite(code, v128_map, mask_reg, true);
         try v128_cache.defineInReg(v128_map, dest, mask_reg);
         break :blk mask_reg;
@@ -7177,8 +7054,8 @@ fn emitI8x16NarrowI16x8(
     // dest has been written, so dest_reg must NOT alias rhs_reg.
     const dest_reg = if (v128_map.reg(dest)) |allocated|
         allocated
-    else if (op.rhs == op.lhs)
-        try v128_cache.defineFresh(code, v128_map, dest, lhs_reg)
+    else if (op.rhs == op.lhs or !V128RegCache.isCacheReg(v128_map, lhs_reg))
+        try v128_cache.defineFreshAvoiding(code, v128_map, dest, lhs_reg, rhs_reg)
     else blk: {
         try v128_cache.prepareOverwrite(code, v128_map, lhs_reg, isCurrentKill(fctx, op.lhs));
         try v128_cache.defineInReg(v128_map, dest, lhs_reg);
@@ -7212,8 +7089,8 @@ fn emitI16x8NarrowI32x4(
     const dest = inst.dest orelse return;
     const dest_reg = if (v128_map.reg(dest)) |allocated|
         allocated
-    else if (op.rhs == op.lhs)
-        try v128_cache.defineFresh(code, v128_map, dest, lhs_reg)
+    else if (op.rhs == op.lhs or !V128RegCache.isCacheReg(v128_map, lhs_reg))
+        try v128_cache.defineFreshAvoiding(code, v128_map, dest, lhs_reg, rhs_reg)
     else blk: {
         try v128_cache.prepareOverwrite(code, v128_map, lhs_reg, isCurrentKill(fctx, op.lhs));
         try v128_cache.defineInReg(v128_map, dest, lhs_reg);
@@ -7705,6 +7582,7 @@ fn emitI64x2BinOp(
     switch (bin.op) {
         .add => try code.i64x2Op(.add, dest_reg, lhs_reg, rhs_reg),
         .sub => try code.i64x2Op(.sub, dest_reg, lhs_reg, rhs_reg),
+        .mul => try simd_extra.emitI64x2Mul(code, dest_reg, lhs_reg, rhs_reg, RegMap.tmp0, RegMap.tmp1),
         .eq => try code.i64x2Op(.cmeq, dest_reg, lhs_reg, rhs_reg),
         .ne => {
             try code.i64x2Op(.cmeq, dest_reg, lhs_reg, rhs_reg);
@@ -7715,6 +7593,80 @@ fn emitI64x2BinOp(
         .lt_s => try code.i64x2Op(.cmgt, dest_reg, rhs_reg, lhs_reg),
         .le_s => try code.i64x2Op(.cmge, dest_reg, rhs_reg, lhs_reg),
     }
+}
+
+fn emitV128SelectInst(
+    code: *emit.CodeBuffer,
+    inst: ir.Inst,
+    sel: @TypeOf(@as(ir.Inst.Op, undefined).select),
+    reg_map: *RegMap,
+    v128_map: *V128StackMap,
+    v128_cache: *V128RegCache,
+    fctx: *const FuncCompileCtx,
+) !void {
+    const dest = inst.dest orelse return;
+    const fused_cc: ?emit.Cond = if (fctx.fused_cmp_cond) |m| m.get(sel.cond) else null;
+    if (fused_cc == null) {
+        const cond_r = try useInto(code, reg_map, sel.cond, RegMap.tmp0);
+        try code.cmpImm32(cond_r, 0);
+    }
+    try simd_extra.emitV128SelectMask(code, fused_cc orelse .ne, RegMap.tmp0);
+    const true_reg = try v128_cache.ensure(code, v128_map, sel.if_true, null);
+    const false_reg = if (sel.if_false == sel.if_true)
+        true_reg
+    else
+        try v128_cache.ensure(code, v128_map, sel.if_false, true_reg);
+    const dest_reg = try prepareV128BinaryDest(code, inst, sel.if_true, true_reg, sel.if_false, false_reg, v128_map, v128_cache, fctx);
+    try simd_extra.emitV128SelectFinish(code, dest_reg, true_reg, false_reg);
+    _ = dest;
+}
+
+fn emitSimdRelaxedUnaryInst(
+    code: *emit.CodeBuffer,
+    inst: ir.Inst,
+    op: ir.Inst.SimdRelaxedUnary,
+    v128_map: *V128StackMap,
+    v128_cache: *V128RegCache,
+    fctx: *const FuncCompileCtx,
+) !void {
+    const src_reg = try v128_cache.ensure(code, v128_map, op.vector, null);
+    const dest_reg = try prepareV128UnaryDest(code, inst, op.vector, src_reg, v128_map, v128_cache, fctx);
+    try simd_extra.emitSimdRelaxedUnary(code, op.op, dest_reg, src_reg);
+}
+
+fn emitSimdRelaxedBinaryInst(
+    code: *emit.CodeBuffer,
+    inst: ir.Inst,
+    op: ir.Inst.SimdRelaxedBinary,
+    v128_map: *V128StackMap,
+    v128_cache: *V128RegCache,
+    fctx: *const FuncCompileCtx,
+) !void {
+    const lhs_reg = try v128_cache.ensure(code, v128_map, op.lhs, null);
+    const rhs_reg = if (op.rhs == op.lhs) lhs_reg else try v128_cache.ensure(code, v128_map, op.rhs, lhs_reg);
+    const dest_reg = try prepareV128BinaryDest(code, inst, op.lhs, lhs_reg, op.rhs, rhs_reg, v128_map, v128_cache, fctx);
+    try simd_extra.emitSimdRelaxedBinary(code, op.op, dest_reg, lhs_reg, rhs_reg);
+}
+
+fn emitSimdRelaxedTernaryInst(
+    code: *emit.CodeBuffer,
+    inst: ir.Inst,
+    op: ir.Inst.SimdRelaxedTernary,
+    v128_map: *V128StackMap,
+    v128_cache: *V128RegCache,
+    fctx: *const FuncCompileCtx,
+) !void {
+    _ = fctx;
+    const dest = inst.dest orelse return;
+    const a_src = try v128_cache.ensure(code, v128_map, op.a, null);
+    try code.bitwise16b(.orr, simd_extra.v128_tmp2, a_src, a_src);
+    const b_reg = if (op.b == op.a) simd_extra.v128_tmp2 else try v128_cache.ensure(code, v128_map, op.b, null);
+    const c_reg = if (op.c == op.a) simd_extra.v128_tmp2 else if (op.c == op.b) b_reg else try v128_cache.ensure(code, v128_map, op.c, b_reg);
+    const dest_reg = if (v128_map.reg(dest)) |allocated|
+        allocated
+    else
+        try v128_cache.defineFreshAvoiding(code, v128_map, dest, b_reg, c_reg);
+    try simd_extra.emitSimdRelaxedTernary(code, op.op, dest_reg, simd_extra.v128_tmp2, b_reg, c_reg);
 }
 
 fn emitSimdFma(
@@ -8119,7 +8071,7 @@ fn cmpOpToCond(op: ir.Inst.Op) ?emit.Cond {
 }
 
 fn invertCond(cond: emit.Cond) emit.Cond {
-    return @enumFromInt(@backingInt(cond) ^ 1);
+    return @fromBackingInt(@intCast(@backingInt(cond) ^ 1));
 }
 
 fn encodeCmpImm(value: i64) ?u12 {
@@ -12624,24 +12576,21 @@ fn aarch64_alloc_idx(reg: emit.Reg) ?u8 {
     return null;
 }
 
-/// Conservative SIMD allocator pool: v3-v7 plus v16-v31. v0-v2 remain
-/// non-allocatable codegen temporaries used by complex NEON sequences. v8-v15
-/// are excluded because AAPCS64 only preserves their low 64 bits; using them
-/// would require full-width prologue/epilogue save/restore wiring, deferred.
+/// SIMD linear-scan pool: v3-v7 plus v16-v27 (17 regs). v0-v2 are codegen
+/// temporaries, v28-v31 are dedicated to V128RegCache spill reloads so spills
+/// never collide with live allocated V-regs, and v8-v15 are callee-saved.
 pub const aarch64_v_alloc_regs = [_]regalloc.PhysReg{
     3,  4,  5,  6,  7,
     16, 17, 18, 19, 20,
     21, 22, 23, 24, 25,
-    26, 27, 28, 29, 30,
-    31,
+    26, 27,
 };
 
 pub const aarch64_v_caller_saved_indices = [_]u8{
     0,  1,  2,  3,  4,
     5,  6,  7,  8,  9,
     10, 11, 12, 13, 14,
-    15, 16, 17, 18, 19,
-    20,
+    15, 16,
 };
 
 pub const aarch64_v_callee_saved_indices = [_]u8{};
@@ -21322,3 +21271,6 @@ test "emitTableGrow (#1145): staging init into x1 does not clobber delta in para
     try std.testing.expect(!testCodeContainsWord(code, 0xAA01_03E2));
 }
 
+test {
+    _ = simd_extra;
+}

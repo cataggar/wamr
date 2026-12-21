@@ -784,7 +784,7 @@ fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
             list.append(bin.rhs);
         },
 
-        .v128_bitwise => |bin| {
+        inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |bin| {
             list.append(bin.lhs);
             list.append(bin.rhs);
         },
@@ -793,16 +793,12 @@ fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
             list.append(sel.b);
             list.append(sel.mask);
         },
-        .i32x4_binop => |bin| {
-            list.append(bin.lhs);
-            list.append(bin.rhs);
+        .simd_relaxed_ternary => |t| {
+            list.append(t.a);
+            list.append(t.b);
+            list.append(t.c);
         },
-        .i32x4_unop => |un| list.append(un.vector),
-        .i32x4_extadd_pairwise_i16x8 => |op| list.append(op.vector),
-        .i32x4_dot_i16x8_s => |bin| {
-            list.append(bin.lhs);
-            list.append(bin.rhs);
-        },
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8, .simd_relaxed_unary => |op| list.append(op.vector),
         .i32x4_extend_i16x8 => |op| list.append(op.vector),
         .f32x4_binop => |bin| {
             list.append(bin.lhs);
@@ -1374,7 +1370,7 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
             if (bin.rhs == old) bin.rhs = new;
         },
 
-        .v128_bitwise => |*bin| {
+        inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |*bin| {
             if (bin.lhs == old) bin.lhs = new;
             if (bin.rhs == old) bin.rhs = new;
         },
@@ -1383,19 +1379,13 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
             if (sel.b == old) sel.b = new;
             if (sel.mask == old) sel.mask = new;
         },
-        .i32x4_binop => |*bin| {
-            if (bin.lhs == old) bin.lhs = new;
-            if (bin.rhs == old) bin.rhs = new;
+        .simd_relaxed_ternary => |*t| {
+            if (t.a == old) t.a = new;
+            if (t.b == old) t.b = new;
+            if (t.c == old) t.c = new;
         },
-        .i32x4_unop => |*un| if (un.vector == old) {
-            un.vector = new;
-        },
-        .i32x4_extadd_pairwise_i16x8 => |*op| if (op.vector == old) {
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8, .simd_relaxed_unary => |*op| if (op.vector == old) {
             op.vector = new;
-        },
-        .i32x4_dot_i16x8_s => |*bin| {
-            if (bin.lhs == old) bin.lhs = new;
-            if (bin.rhs == old) bin.rhs = new;
         },
         .i32x4_extend_i16x8 => |*op| if (op.vector == old) {
             op.vector = new;
@@ -1851,7 +1841,7 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     const cond = constants.get(sel.cond) orelse continue;
                     const pick = if (cond != 0) sel.if_true else sel.if_false;
                     replaceVReg(func, dest, pick);
-                    inst.op = .{ .iconst_32 = 0 };
+                    inst.op = if (inst.type == .v128) .{ .v128_const = 0 } else .{ .iconst_32 = 0 };
                     changed = true;
                 },
                 else => {},
@@ -3226,6 +3216,9 @@ fn isPure(inst: ir.Inst) bool {
         .simd_bitmask,
         .v128_bitwise,
         .v128_bitselect,
+        .simd_relaxed_unary,
+        .simd_relaxed_binary,
+        .simd_relaxed_ternary,
         .i32x4_binop,
         .i32x4_unop,
         .i32x4_extadd_pairwise_i16x8,
@@ -3371,6 +3364,9 @@ fn sameOp(a: ir.Inst, b: ir.Inst) bool {
         .simd_bitmask => |op| op.width == b.op.simd_bitmask.width and op.vector == b.op.simd_bitmask.vector,
         .v128_bitwise => |bin| bin.op == b.op.v128_bitwise.op and bin.lhs == b.op.v128_bitwise.lhs and bin.rhs == b.op.v128_bitwise.rhs,
         .v128_bitselect => |sel| sel.a == b.op.v128_bitselect.a and sel.b == b.op.v128_bitselect.b and sel.mask == b.op.v128_bitselect.mask,
+        .simd_relaxed_unary => |u| u.op == b.op.simd_relaxed_unary.op and u.vector == b.op.simd_relaxed_unary.vector,
+        .simd_relaxed_binary => |bn| bn.op == b.op.simd_relaxed_binary.op and bn.lhs == b.op.simd_relaxed_binary.lhs and bn.rhs == b.op.simd_relaxed_binary.rhs,
+        .simd_relaxed_ternary => |t| t.op == b.op.simd_relaxed_ternary.op and t.a == b.op.simd_relaxed_ternary.a and t.b == b.op.simd_relaxed_ternary.b and t.c == b.op.simd_relaxed_ternary.c,
         .i32x4_binop => |bin| bin.op == b.op.i32x4_binop.op and bin.lhs == b.op.i32x4_binop.lhs and bin.rhs == b.op.i32x4_binop.rhs,
         .i32x4_unop => |un| un.op == b.op.i32x4_unop.op and un.vector == b.op.i32x4_unop.vector,
         .i32x4_extadd_pairwise_i16x8 => |op| op.sign == b.op.i32x4_extadd_pairwise_i16x8.sign and op.vector == b.op.i32x4_extadd_pairwise_i16x8.vector,
@@ -6804,7 +6800,7 @@ fn shiftVRegsInInst(inst: *ir.Inst, offset: ir.VReg) void {
             bin.rhs += offset;
         },
 
-        .v128_bitwise => |*bin| {
+        inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |*bin| {
             bin.lhs += offset;
             bin.rhs += offset;
         },
@@ -6813,16 +6809,12 @@ fn shiftVRegsInInst(inst: *ir.Inst, offset: ir.VReg) void {
             sel.b += offset;
             sel.mask += offset;
         },
-        .i32x4_binop => |*bin| {
-            bin.lhs += offset;
-            bin.rhs += offset;
+        .simd_relaxed_ternary => |*t| {
+            t.a += offset;
+            t.b += offset;
+            t.c += offset;
         },
-        .i32x4_unop => |*un| un.vector += offset,
-        .i32x4_extadd_pairwise_i16x8 => |*op| op.vector += offset,
-        .i32x4_dot_i16x8_s => |*bin| {
-            bin.lhs += offset;
-            bin.rhs += offset;
-        },
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8, .simd_relaxed_unary => |*op| op.vector += offset,
         .i32x4_extend_i16x8 => |*op| op.vector += offset,
         .f32x4_unop => |*un| un.vector += offset,
         .f32x4_convert_i32x4 => |*op| op.vector += offset,
@@ -8109,6 +8101,8 @@ pub fn lowerPhisToLocals(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
     var changed = false;
     const original_local_count = func.local_count;
     var next_synth_local = func.local_count;
+    var synth_types: std.ArrayList(ir.IrType) = .empty;
+    defer synth_types.deinit(allocator);
 
     for (func.blocks.items) |*block| {
         var i: usize = 0;
@@ -8126,6 +8120,7 @@ pub fn lowerPhisToLocals(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
             const phi_type = block.instructions.items[i].type;
             const synth_idx = next_synth_local;
             next_synth_local += 1;
+            try synth_types.append(allocator, phi_type);
 
             // Insert local_set in each predecessor before its terminator.
             // NOTE: when a predecessor is this block (self-loop), the insert
@@ -8153,16 +8148,18 @@ pub fn lowerPhisToLocals(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
         }
     }
 
-    // Update local_count to include synthetic locals.
     if (next_synth_local > func.local_count) {
-        func.local_count = next_synth_local;
-        // Record the synthetic-local range so
-        // `coalescePhiLocalsToParallelCopy` can identify them
-        // even if a downstream pass (e.g. `inductionVariableSimplification`)
-        // bumps `local_count` further afterwards.
-        if (func.phi_synth_local_start == null) {
-            func.phi_synth_local_start = original_local_count;
+        if (func.local_types) |old_lt| {
+            const new_lt = try func.allocator.alloc(ir.IrType, next_synth_local);
+            @memset(new_lt, .i64);
+            const copy_len = @min(old_lt.len, new_lt.len);
+            @memcpy(new_lt[0..copy_len], old_lt[0..copy_len]);
+            for (synth_types.items, 0..) |st, si| new_lt[original_local_count + si] = st;
+            func.allocator.free(old_lt);
+            func.local_types = new_lt;
         }
+        func.local_count = next_synth_local;
+        if (func.phi_synth_local_start == null) func.phi_synth_local_start = original_local_count;
         func.phi_synth_local_end = next_synth_local;
     }
 
