@@ -1,0 +1,44 @@
+# Pre-existing legacy cross-layer import edges allowed under the layer ratchet.
+# Format: <kind>\t<from_path>\t<to_path>
+#
+# Kinds:
+# - layer: exempts a pre-existing legacy direct layer edge only. Non-test edges
+#   still participate in transitive AOT compiler-isolation reachability.
+# - test-layer: exempts a pre-existing legacy direct layer edge ONLY inside a
+#   `test` declaration (`test { ... }` / `test "..." { ... }`). Moving the
+#   import to top-level production code fails immediately.
+# - aot-isolation: narrowly exempts a pre-existing non-test edge from the
+#   transitive AOT compiler-isolation BFS check (must correspond to an active
+#   non-test edge that would otherwise allow an AOT-runtime path to reach a
+#   compiler layer).
+#
+# Rules:
+# - Do not add new entries; refactor imports so they respect layer boundaries.
+# - Removing an existing legacy edge from src/ must also remove its line here
+#   (scripts/layer_check.zig fails on stale or redundant allowlist entries).
+
+# runtime/common -> wasi: legacy ThreadManager pointer accessors and field
+layer	src/runtime/common/exec_env.zig	src/wasi/thread_manager.zig
+layer	src/runtime/common/types.zig	src/wasi/thread_manager.zig
+
+# runtime/interpreter -> wasi: legacy WASI host auto-resolution at instantiation
+layer	src/runtime/interpreter/instance.zig	src/wasi/host_functions.zig
+
+# runtime/aot -> wasi: legacy AOT host bridge and thread manager coupling
+layer	src/runtime/aot/host_bridge.zig	src/wasi/host_functions.zig
+layer	src/runtime/aot/host_bridge.zig	src/wasi/wasi.zig
+layer	src/runtime/aot/host_bridge.zig	src/wasi/wasi_core.zig
+layer	src/runtime/aot/runtime.zig	src/wasi/thread_manager.zig
+
+# runtime/aot -> tests: unit-test discovery anchor inside a test block only
+test-layer	src/runtime/aot/host_bridge.zig	src/tests/aot_host_trampolines_test.zig
+
+# wasi -> component: WASI Preview 2 -> Preview 3 stream polyfill over AsyncStream
+layer	src/wasi/preview3/p2_to_p3_io_polyfill.zig	src/component/async.zig
+
+# component -> component/aot_compile: lazy PrecompileOptions type-alias re-export
+layer	src/component/aot.zig	src/component/aot_compile.zig
+aot-isolation	src/component/aot.zig	src/component/aot_compile.zig
+
+# root -> tests: legacy public re-export of spec_runner
+layer	src/root.zig	src/tests/spec_runner.zig

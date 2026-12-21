@@ -1,0 +1,33 @@
+# File-size growth ratchet baseline for src/**/*.zig (hard ceiling for new files: 2000 lines).
+# Format: <path>\t<max_lines> (sorted lexicographically by path).
+# Line count counts '\n' bytes (+1 for a non-empty file without a trailing '\n').
+# Refresh after shrinking, splitting, or renaming a file with:
+#   zig run scripts/file_size_ratchet.zig -- --update [--rename <old> <new>]...
+#   zig build update-file-sizes
+src/compiler/codegen/aarch64/compile.zig	21257
+src/compiler/codegen/aarch64/emit.zig	5260
+src/compiler/codegen/x86_64/compile.zig	11796
+src/compiler/codegen/x86_64/emit.zig	2340
+src/compiler/frontend.zig	8096
+src/compiler/ir/analysis.zig	4161
+src/compiler/ir/passes.zig	19595
+src/compiler/ir/regalloc.zig	2769
+src/compiler/ir/verifier.zig	2707
+src/compiler/main.zig	2159
+src/component/async.zig	2038
+src/component/canon_comptime.zig	4256
+src/component/canonical_abi.zig	2632
+src/component/executor.zig	15361
+src/component/instance.zig	7164
+src/component/loader.zig	3174
+src/component/wasi_cli_adapter.zig	65349
+src/main.zig	2501
+src/runtime/aot/runtime.zig	6640
+src/runtime/common/types.zig	2024
+src/runtime/interpreter/interp.zig	5488
+src/runtime/interpreter/loader.zig	4888
+src/tests/differential.zig	5041
+src/tests/simd_bench_runner.zig	5288
+src/tests/spec_json_runner.zig	2303
+src/wasi/host_functions.zig	7056
+src/wasi/thread_manager.zig	3914

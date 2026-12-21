@@ -90,6 +90,13 @@ jobs:
           zig test .github/scripts/fetch_and_compare_version.zig
           zig run scripts/automation_policy.zig
 
+      - name: Check architectural guardrails
+        run: |
+          zig test scripts/layer_check.zig
+          zig test scripts/file_size_ratchet.zig
+          zig run scripts/layer_check.zig
+          zig run scripts/file_size_ratchet.zig
+
       - name: Check formatting
         run: |
           find src/ -name '*.zig' | head -1 > /dev/null 2>&1 && echo "Zig sources found" || true

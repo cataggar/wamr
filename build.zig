@@ -1564,6 +1564,74 @@ pub fn build(b: *std.Build) void {
     );
     check_automation_policy_step.dependOn(&automation_policy_tests.step);
     check_automation_policy_step.dependOn(&run_automation_policy.step);
+    const layer_check_test_exe = b.addTest(.{
+        .name = "layer-check-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/layer_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const layer_check_tests = b.addRunArtifact(layer_check_test_exe);
+    const test_layer_check_step = b.step(
+        "test-layer-check",
+        "Run module layer dependency checker unit tests",
+    );
+    test_layer_check_step.dependOn(&layer_check_tests.step);
+    const layer_check_exe = b.addExecutable(.{
+        .name = "layer-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/layer_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_layer_check = b.addRunArtifact(layer_check_exe);
+    run_layer_check.setCwd(b.path("."));
+    const check_layers_step = b.step(
+        "check-layers",
+        "Verify src/ module layer dependency boundaries",
+    );
+    check_layers_step.dependOn(&layer_check_tests.step);
+    check_layers_step.dependOn(&run_layer_check.step);
+    const file_size_ratchet_test_exe = b.addTest(.{
+        .name = "file-size-ratchet-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/file_size_ratchet.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const file_size_ratchet_tests = b.addRunArtifact(file_size_ratchet_test_exe);
+    const test_file_size_ratchet_step = b.step(
+        "test-file-size-ratchet",
+        "Run file-size growth ratchet unit tests",
+    );
+    test_file_size_ratchet_step.dependOn(&file_size_ratchet_tests.step);
+    const file_size_ratchet_exe = b.addExecutable(.{
+        .name = "file-size-ratchet",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/file_size_ratchet.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_file_size_ratchet = b.addRunArtifact(file_size_ratchet_exe);
+    run_file_size_ratchet.setCwd(b.path("."));
+    const check_file_sizes_step = b.step(
+        "check-file-sizes",
+        "Verify src/ file-size growth ratchet baseline",
+    );
+    check_file_sizes_step.dependOn(&file_size_ratchet_tests.step);
+    check_file_sizes_step.dependOn(&run_file_size_ratchet.step);
+    const run_update_file_sizes = b.addRunArtifact(file_size_ratchet_exe);
+    run_update_file_sizes.addArg("--update");
+    run_update_file_sizes.setCwd(b.path("."));
+    const update_file_sizes_step = b.step(
+        "update-file-sizes",
+        "Ratchet down src/ file-size growth baseline after shrinking or splitting files",
+    );
+    update_file_sizes_step.dependOn(&run_update_file_sizes.step);
     const leaf_cancel_cost_harness_test_exe = b.addTest(.{
         .name = "leaf-cancel-cost-harness-tests",
         .root_module = b.createModule(.{
