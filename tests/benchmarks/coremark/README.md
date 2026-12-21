@@ -99,9 +99,12 @@ binary; the report keeps the two versions in distinct rows. Automatic download
 supports Linux x86_64 and aarch64; other hosts can pass an explicit 44.0.1
 binary.
 
-PR CI deliberately uses `--profile ci` (zero warmups, three measured runs) to
-keep the regression gate affordable. Use the default `--profile authoritative`
-for publishable cross-engine numbers.
+On-demand CI comparisons via `benchmarks.yml` (`suite=coremark`) and
+`coremark-x86_64.yml` use `--profile ci` (zero warmups, three measured runs) to
+keep ad-hoc comparisons affordable, while `Zig CI` runs a fast 1,000-iteration
+CoreMark AOT CRC smoke check on every PR (see issue #1148). Use the default
+`--profile authoritative` (or `coremark-aarch64.yml` with `mode=benchmark`) for
+publishable cross-engine numbers.
 
 The AArch64 workflow also exposes a manual `profile` mode. For the requested
 `profile_ref` (or `target` when `profile_ref` is empty), it first resolves an

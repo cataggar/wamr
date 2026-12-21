@@ -38,3 +38,37 @@ behavior are validated. SIGINT and SIGTERM cleanup has been exercised with
 mock builds, and interrupted Git checkout cleanup with a small real repository,
 on Linux. Execution on macOS remains unverified; check for leftover worktrees
 after interruption.
+
+## On-demand CI
+
+Heavy timed benchmark suites do not run automatically on pull requests and are
+not required status checks on `main` (see issue #1148). Instead, run them on
+demand through the unified workflow
+[`.github/workflows/benchmarks.yml`](../../.github/workflows/benchmarks.yml):
+
+```sh
+# Run PR #1147's pure-Zig compute suite on x86_64 + aarch64 (default suite;
+# measures a single target ref across wamr AOT/JIT and Wasmtime). Passing
+# `-f pr_number=<pr>` from `main` automatically resolves `refs/pull/<pr>/head`:
+gh workflow run benchmarks.yml -f suite=compute -f pr_number=<pr>
+
+# Or target any branch/commit explicitly (works even for branches created before
+# benchmarks.yml merged):
+gh workflow run benchmarks.yml --ref main -f suite=coremark -f target=<branch> -f pr_number=<pr>
+
+# Run all fast/medium suites (compute, coremark, coldstart, codegen, wasi-microbench):
+gh workflow run benchmarks.yml -f suite=all -f pr_number=<pr>
+
+# Run the ~60 min paired WASI thread benchmark on demand (PR comments via benchmarks.yml):
+gh workflow run benchmarks.yml -f suite=wasi-threads -f pr_number=<pr>
+```
+
+Each specialized workflow (`coremark-x86_64.yml`, `coremark-aarch64.yml`,
+`coldstart-aarch64.yml`, `bench.yml`, `wasi-microbench.yml`, and
+`wasi-thread-bench.yml`) also remains directly dispatchable via
+`workflow_dispatch` for specialized modes (such as `coremark-aarch64.yml`
+`profile` / `paired-profile` and `wasi-thread-bench.yml` authoritative cohort
+runs). Fast correctness checks stay in required PR CI: `Zig CI` runs a
+1,000-iteration CoreMark AOT CRC smoke check on Linux x86_64 and AArch64, and
+`Coding Guidelines` builds and unit-tests all benchmark harnesses including
+`test-bench-compute` / `build-bench-compute`.

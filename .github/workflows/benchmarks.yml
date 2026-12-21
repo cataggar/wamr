@@ -1,0 +1,370 @@
+name: Benchmarks (on-demand)
+
+# Unified on-demand benchmark entry point.
+#
+# Runs PR #1147's pure-Zig compute/cold-start/bulk-memory/SIMD harness directly
+# on Linux x86_64 and AArch64, and orchestrates the specialized benchmark
+# workflows (`coremark-x86_64.yml`, `coremark-aarch64.yml`,
+# `coldstart-aarch64.yml`, `bench.yml`, `wasi-microbench.yml`, and
+# `wasi-thread-bench.yml`) via `workflow_call`.
+#
+# None of these heavy timed benchmarks run automatically on pull requests;
+# pass `pr_number` to post comparison reports back to a PR on demand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite to run"
+        required: true
+        type: choice
+        default: "compute"
+        options:
+          - compute
+          - coremark
+          - coldstart
+          - codegen
+          - wasi-microbench
+          - wasi-threads
+          - all
+      baseline:
+        description: "Baseline git ref for paired comparisons (coremark, coldstart, codegen, wasi-threads)"
+        required: false
+        type: string
+        default: "origin/main"
+      target:
+        description: "Target git ref to benchmark"
+        required: false
+        type: string
+        default: "HEAD"
+      pr_number:
+        description: "Optional PR number to comment benchmark reports on"
+        required: false
+        type: string
+        default: ""
+      samples:
+        description: "Timed samples per measurement for the pure-Zig compute suite"
+        required: false
+        type: string
+        default: "5"
+      warmup:
+        description: "Discarded warmup runs for the pure-Zig compute suite"
+        required: false
+        type: string
+        default: "1"
+      filter:
+        description: "Optional comma-separated fixture filter for the compute suite (e.g. memmove,base64)"
+        required: false
+        type: string
+        default: ""
+      include_simd:
+        description: "Include opt-in SIMD-128 fixture (simd_vec) in the compute suite"
+        required: false
+        type: boolean
+        default: false
+      include_wasi_threads:
+        description: "When suite=all, also run the ~60 min paired WASI thread benchmark"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: benchmarks-on-demand-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+  attestations: read
+  pull-requests: write
+
+jobs:
+  compute:
+    name: Compute benchmark (${{ matrix.platform }})
+    if: inputs.suite == 'compute' || inputs.suite == 'all'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-26.04
+          - platform: linux-aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      attestations: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out requested target ref
+        id: target
+        env:
+          TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          if [ "$effective_target" != "HEAD" ]; then
+            target_sha="$(resolve_ref "$effective_target")"
+            git checkout --quiet --detach "$target_sha"
+          else
+            target_sha="$(git rev-parse HEAD)"
+          fi
+          echo "sha=$target_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Install Zig 0.17.1 and wasmtime v51.0.2
+        uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          ghr-version: v0.10.5
+          tools: |
+            cataggar/zig@v0.17.1 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+            bytecodealliance/wasmtime@v51.0.2
+
+      - name: Configure Zig caches
+        uses: ./.github/actions/zig-cache
+
+      - name: Run pure-Zig compute benchmark harness
+        env:
+          SAMPLES: ${{ inputs.samples || '5' }}
+          WARMUP: ${{ inputs.warmup || '1' }}
+          FILTER: ${{ inputs.filter }}
+          INCLUDE_SIMD: ${{ inputs.include_simd }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! zig build -l | grep -Eq '^[[:space:]]+bench-compute([[:space:]]|$)'; then
+            echo "::error::Target commit ${TARGET_SHA:0:12} does not define the bench-compute build step (introduced in #1147)."
+            exit 1
+          fi
+          mkdir -p bench-compute-out
+          args=(
+            --samples "$SAMPLES"
+            --warmup "$WARMUP"
+            --wasmtime-path "$(command -v wasmtime)"
+            --out bench-compute-out/report.md
+            --json bench-compute-out/report.json
+          )
+          if [ -n "$FILTER" ]; then
+            args+=(--filter "$FILTER")
+          fi
+          if [ "$INCLUDE_SIMD" = "true" ]; then
+            args+=(--include-simd)
+          fi
+          zig build -Djit=true -Doptimize=fast bench-compute -- "${args[@]}"
+          {
+            echo "## Pure-Zig compute benchmark (${PLATFORM}, \`${TARGET_SHA:0:12}\`)"
+            echo
+            cat bench-compute-out/report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compute benchmark report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-compute-${{ matrix.platform }}-${{ github.run_id }}
+          path: |
+            bench-compute-out/report.md
+            bench-compute-out/report.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 90
+
+      - name: Comment on PR
+        if: always() && inputs.pr_number != ''
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+            const prRaw = (process.env.PR_NUMBER || '').trim();
+            if (!/^[1-9][0-9]*$/.test(prRaw)) {
+              core.setFailed(`Invalid pr_number: ${prRaw}`);
+              return;
+            }
+            const reportPath = 'bench-compute-out/report.md';
+            if (!fs.existsSync(reportPath)) {
+              core.warning('bench-compute-out/report.md was not produced');
+              return;
+            }
+            const platform = process.env.PLATFORM;
+            const sha = (process.env.TARGET_SHA || '').slice(0, 12);
+            const marker = `<!-- bench-compute-${platform} -->`;
+            const body = [
+              marker,
+              `## ⚡ Pure-Zig Compute Benchmark (${platform}, \`${sha}\`)`,
+              '',
+              fs.readFileSync(reportPath, 'utf8'),
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = Number(prRaw);
+            const existing = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 },
+            );
+            const prior = existing.find(
+              (c) => c.user && c.user.type === 'Bot' && c.body && c.body.startsWith(marker),
+            );
+            if (prior) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: prior.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+  coremark-x86_64:
+    if: inputs.suite == 'coremark' || inputs.suite == 'all'
+    permissions:
+      contents: read
+      attestations: read
+      pull-requests: write
+    uses: ./.github/workflows/coremark-x86_64.yml
+    with:
+      baseline: ${{ inputs.baseline }}
+      target: ${{ inputs.target }}
+      pr_number: ${{ inputs.pr_number }}
+
+  coremark-aarch64:
+    if: inputs.suite == 'coremark' || inputs.suite == 'all'
+    permissions:
+      contents: read
+      attestations: read
+      pull-requests: write
+    uses: ./.github/workflows/coremark-aarch64.yml
+    with:
+      mode: ci
+      baseline: ${{ inputs.baseline }}
+      target: ${{ inputs.target }}
+      pr_number: ${{ inputs.pr_number }}
+
+  coldstart-aarch64:
+    if: inputs.suite == 'coldstart' || inputs.suite == 'all'
+    permissions:
+      contents: read
+      attestations: read
+      pull-requests: write
+    uses: ./.github/workflows/coldstart-aarch64.yml
+    with:
+      baseline: ${{ inputs.baseline }}
+      target: ${{ inputs.target }}
+      pr_number: ${{ inputs.pr_number }}
+
+  codegen:
+    if: inputs.suite == 'codegen' || inputs.suite == 'all'
+    permissions:
+      contents: read
+      attestations: read
+      pull-requests: write
+    uses: ./.github/workflows/bench.yml
+    with:
+      baseline: ${{ inputs.baseline }}
+      target: ${{ inputs.target }}
+      pr_number: ${{ inputs.pr_number }}
+
+  wasi-microbench:
+    if: inputs.suite == 'wasi-microbench' || inputs.suite == 'all'
+    permissions:
+      contents: read
+      attestations: read
+      pull-requests: write
+    uses: ./.github/workflows/wasi-microbench.yml
+    with:
+      target: ${{ inputs.target }}
+      pr_number: ${{ inputs.pr_number }}
+
+  resolve-wasi-thread-shas:
+    if: inputs.suite == 'wasi-threads' || (inputs.suite == 'all' && inputs.include_wasi_threads)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      baseline_sha: ${{ steps.resolve.outputs.baseline_sha }}
+      candidate_sha: ${{ steps.resolve.outputs.candidate_sha }}
+      purpose: ${{ steps.resolve.outputs.purpose }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve immutable baseline and candidate SHAs
+        id: resolve
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          baseline_sha="$(resolve_ref "${BASELINE:-origin/main}")"
+          candidate_sha="$(resolve_ref "$effective_target")"
+          purpose="candidate-evaluation"
+          if [ "$baseline_sha" = "$candidate_sha" ]; then
+            purpose="noise-calibration"
+          fi
+          {
+            echo "baseline_sha=$baseline_sha"
+            echo "candidate_sha=$candidate_sha"
+            echo "purpose=$purpose"
+          } >> "$GITHUB_OUTPUT"
+
+  wasi-threads:
+    needs: resolve-wasi-thread-shas
+    if: inputs.suite == 'wasi-threads' || (inputs.suite == 'all' && inputs.include_wasi_threads)
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+      pull-requests: write
+    uses: ./.github/workflows/wasi-thread-bench.yml
+    with:
+      baseline_sha: ${{ needs.resolve-wasi-thread-shas.outputs.baseline_sha }}
+      candidate_sha: ${{ needs.resolve-wasi-thread-shas.outputs.candidate_sha }}
+      purpose: ${{ needs.resolve-wasi-thread-shas.outputs.purpose }}
+      profile: smoke
+      warmups: "1"
+      samples: "4"
+      pr_number: ${{ inputs.pr_number }}

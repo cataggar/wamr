@@ -110,8 +110,36 @@ jobs:
           zig build test-wasi-threads -Dlib_wasi_threads=true -Daot=false
 
       - name: Build (ReleaseSafe)
-        continue-on-error: true
         run: zig build -Doptimize=safe
+
+      - name: CoreMark AOT CRC smoke check
+        # Fast (~50 ms) 1,000-iteration AOT correctness check preserving the
+        # CoreMark CRC miscompile coverage (#1120) now that paired CoreMark
+        # throughput benchmarks run on demand via benchmarks.yml.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cwasm="$RUNNER_TEMP/coremark-smoke.cwasm"
+          trap 'rm -f "$cwasm"' EXIT
+          ./zig-out/bin/wamrc compile tests/benchmarks/coremark/coremark_wasi.wasm -o "$cwasm"
+          out="$(./zig-out/bin/wamr run "$cwasm" 0 0 0 1000 0 2>&1)" || {
+            printf '%s\n' "$out"
+            exit 1
+          }
+          printf '%s\n' "$out"
+          for expected in \
+            "seedcrc          : 0xe9f5" \
+            "[0]crclist       : 0xe714" \
+            "[0]crcmatrix     : 0x1fd7" \
+            "[0]crcstate      : 0x8e3a" \
+            "[0]crcfinal      : 0xd340"
+          do
+            printf '%s\n' "$out" | grep -Fq "$expected" || {
+              echo "::error::CoreMark AOT CRC smoke check missing expected line: $expected"
+              exit 1
+            }
+          done
 
       - name: SIMD NaN conformance (ReleaseSafe)
         # Both hosts cover the interpreter and class predicates; SIMD AOT is

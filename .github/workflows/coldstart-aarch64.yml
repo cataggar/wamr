@@ -1,15 +1,15 @@
 name: Cold-start (aarch64)
 
-# Per-PR cold-start latency comparison on a hosted aarch64 runner.
-# Runs `scripts/bench_coldstart.zig` against the PR base, posts a sticky
-# delta table, and fails the job if the wamr CLI's median cold-start time
-# regresses by more than --regression-ratio (default 1.5×).
+# On-demand cold-start latency comparison on a hosted aarch64 runner.
+# Runs `scripts/bench_coldstart.zig` against the requested baseline, writes a
+# delta table to the job summary (and optionally a sticky PR comment when
+# `pr_number` is supplied), and fails the job if the wamr CLI's median
+# cold-start time regresses by more than --regression-ratio (default 1.5×).
+# Trigger directly via `workflow_dispatch` or through `benchmarks.yml`
+# (`suite=coldstart`).
 #
 # Cold-start is one of WAMR's strongest selling points (~50× faster than
-# Wasmtime for a noop module — see issue #394). None of the existing
-# benches (codegen cycles/op, in-process CoreMark iter/s, spec tests)
-# observe CLI startup, so a PR adding eager init could 5–10× cold-start
-# with zero CI signal. This workflow guards against that.
+# Wasmtime for a noop module — see issue #394).
 #
 # Reference baseline (issue #394, AArch64 D16pds_v6 commit ab887c59):
 #   wamr `noop.cwasm` median 0.78 ms (range 0.72–0.84)
@@ -26,41 +26,69 @@ on:
       baseline:
         description: "Baseline git ref"
         required: false
+        type: string
         default: "origin/main"
       target:
         description: "Target git ref"
         required: false
+        type: string
         default: "HEAD"
       samples:
         description: "Timed invocations per (engine, module, variant)"
         required: false
+        type: string
         default: "50"
       warmup:
         description: "Warmup invocations discarded before timing"
         required: false
+        type: string
         default: "5"
       regression_ratio:
         description: "Fail if target_median / baseline_median exceeds this"
         required: false
+        type: string
         default: "1.5"
-  pull_request:
-    paths:
-      - src/main.zig
-      - src/runtime/**
-      - src/component/**
-      - src/wasi/**
-      - src/compiler/**
-      - build.zig
-      - build.zig.zon
-      - tests/coldstart/**
-      - scripts/bench_coldstart.zig
-      - .github/workflows/coldstart-aarch64.yml
+      pr_number:
+        description: "Optional PR number to post sticky comment on"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      baseline:
+        description: "Baseline git ref"
+        required: false
+        type: string
+        default: "origin/main"
+      target:
+        description: "Target git ref"
+        required: false
+        type: string
+        default: "HEAD"
+      samples:
+        description: "Timed invocations per (engine, module, variant)"
+        required: false
+        type: string
+        default: "50"
+      warmup:
+        description: "Warmup invocations discarded before timing"
+        required: false
+        type: string
+        default: "5"
+      regression_ratio:
+        description: "Fail if target_median / baseline_median exceeds this"
+        required: false
+        type: string
+        default: "1.5"
+      pr_number:
+        description: "Optional PR number to post sticky comment on"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
-  # Per-ref so successive pushes to the same PR cancel earlier runs while
-  # unrelated hosted-runner comparisons can proceed independently.
-  group: coldstart-aarch64-${{ github.ref }}
-  cancel-in-progress: true
+  group: coldstart-aarch64-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -76,6 +104,7 @@ jobs:
         with:
           # Need the base commit to compare against, so deepen the checkout.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
         uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
@@ -93,19 +122,32 @@ jobs:
       - name: Resolve refs
         id: refs
         env:
-          EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          INPUT_BASELINE: ${{ github.event.inputs.baseline }}
-          INPUT_TARGET: ${{ github.event.inputs.target }}
+          INPUT_BASELINE: ${{ inputs.baseline }}
+          INPUT_TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
-          if [ "$EVENT" = "pull_request" ]; then
-            echo "baseline=$BASE_SHA" >> "$GITHUB_OUTPUT"
-            echo "target=$HEAD_SHA"   >> "$GITHUB_OUTPUT"
-          else
-            echo "baseline=${INPUT_BASELINE:-origin/main}" >> "$GITHUB_OUTPUT"
-            echo "target=${INPUT_TARGET:-HEAD}"            >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${INPUT_TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
           fi
+          baseline_sha="$(resolve_ref "${INPUT_BASELINE:-origin/main}")"
+          target_sha="$(resolve_ref "$effective_target")"
+          echo "baseline=$baseline_sha" >> "$GITHUB_OUTPUT"
+          echo "target=$target_sha"     >> "$GITHUB_OUTPUT"
 
       - name: Run cold-start comparison
         id: bench
@@ -113,9 +155,9 @@ jobs:
         env:
           BASELINE: ${{ steps.refs.outputs.baseline }}
           TARGET: ${{ steps.refs.outputs.target }}
-          SAMPLES: ${{ github.event.inputs.samples || '50' }}
-          WARMUP: ${{ github.event.inputs.warmup || '5' }}
-          REGRESSION_RATIO: ${{ github.event.inputs.regression_ratio || '1.5' }}
+          SAMPLES: ${{ inputs.samples || '50' }}
+          WARMUP: ${{ inputs.warmup || '5' }}
+          REGRESSION_RATIO: ${{ inputs.regression_ratio || '1.5' }}
         run: |
           zig build build-bench-coldstart
           ./zig-out/bin/bench-coldstart \
@@ -137,17 +179,32 @@ jobs:
             coldstart-table.md
             coldstart.json
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 90
 
       - name: Sticky comment on PR
-        if: always() && github.event_name == 'pull_request'
+        if: always() && inputs.pr_number != ''
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BENCH_STATUS: ${{ steps.bench.outcome }}
+          REGRESSION_RATIO: ${{ inputs.regression_ratio || '1.5' }}
+          BASELINE_SHA: ${{ steps.refs.outputs.baseline }}
+          TARGET_SHA: ${{ steps.refs.outputs.target }}
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
             const fs = require('fs');
+            const prRaw = (process.env.PR_NUMBER || '').trim();
+            if (!/^[1-9][0-9]*$/.test(prRaw)) {
+              core.setFailed(`Invalid pr_number: ${prRaw}`);
+              return;
+            }
             const marker = '<!-- coldstart-aarch64 -->';
             const tablePath = 'coldstart-table.md';
-            const status = '${{ steps.bench.outcome }}';
+            const jsonPath = 'coldstart.json';
+            const status = process.env.BENCH_STATUS;
+            const baseSha = (process.env.BASELINE_SHA || '').slice(0, 12);
+            const targetSha = (process.env.TARGET_SHA || '').slice(0, 12);
 
             let table = '';
             if (fs.existsSync(tablePath)) {
@@ -157,25 +214,48 @@ jobs:
               table = '_No comparison table was produced._';
             }
 
-            const verdict = status === 'success'
-              ? '✅ Cold-start within 1.5× of baseline.'
-              : '❌ Cold-start regressed beyond the 1.5× threshold — see job logs.';
+            let ratio = process.env.REGRESSION_RATIO || '1.5';
+            let hasReport = false;
+            let regressed = false;
+            if (fs.existsSync(jsonPath)) {
+              try {
+                const report = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+                hasReport = true;
+                if (report && report.regression_ratio !== undefined) {
+                  ratio = String(report.regression_ratio);
+                }
+                if (report && Array.isArray(report.regressions) && report.regressions.length > 0) {
+                  regressed = true;
+                }
+              } catch (err) {
+                core.warning(`Could not parse coldstart.json: ${err.message}`);
+              }
+            }
+
+            let verdict;
+            if (status === 'success') {
+              verdict = `✅ Cold-start within ${ratio}× of baseline.`;
+            } else if (hasReport && regressed) {
+              verdict = `❌ Cold-start regressed beyond the ${ratio}× threshold — see job logs.`;
+            } else {
+              verdict = '❌ Cold-start benchmark failed before producing a valid comparison — see job logs.';
+            }
 
             const body = [
               marker,
-              '## ❄️ Cold-start (aarch64)',
+              `## ❄️ Cold-start (aarch64, \`${baseSha}\` → \`${targetSha}\`)`,
               '',
               verdict,
               '',
               table,
               '',
-              '<sub>Self-hosted aarch64 runner. ' +
+              '<sub>GitHub-hosted aarch64 runner (`ubuntu-26.04-arm`). ' +
                 'See [`scripts/bench_coldstart.zig`](../tree/main/scripts/bench_coldstart.zig) ' +
                 'and issue #394 for context.</sub>',
             ].join('\n');
 
             const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
+            const issue_number = Number(prRaw);
 
             const existing = await github.paginate(
               github.rest.issues.listComments,

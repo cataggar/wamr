@@ -4,9 +4,9 @@ name: Perf Investigate
 #
 # Picks an optimization idea inspired by wasmtime/Cranelift, LLVM, and
 # other runtimes, collects the current benchmark baseline, and opens a
-# GitHub issue for the Copilot coding agent to attempt.  The existing
-# bench.yml workflow runs automatically on any resulting PR, providing
-# a before/after comparison.
+# GitHub issue for the Copilot coding agent to attempt.  Use the on-demand
+# `benchmarks.yml` workflow (with `pr_number`) to collect a before/after
+# comparison on any resulting PR.
 #
 # Two-layer de-duplication so a completed idea is never re-filed:
 #   1. Back-pressure (this file, "Check for active investigation"): skips
