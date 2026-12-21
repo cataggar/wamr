@@ -39,6 +39,7 @@ const codegen_cache = @import("../compiler/codegen_cache.zig");
 const control = @import("../compiler/control.zig");
 const native_profile = @import("../compiler/native_profile.zig");
 const jit_tiering = @import("jit_tiering.zig");
+const cwasm_cache = @import("cwasm_cache.zig");
 
 // Re-export the on-disk JSON schema from `aot.zig` so `precompileComponent`
 // and `loadManifest` agree on layout without duplicating the schema.
@@ -1230,6 +1231,9 @@ pub const InMemoryPrecompiled = struct {
     tiered_enabled: bool = false,
     tiered_lazy_indices: [][]u32 = &.{},
     tier1_threshold: i32 = 64,
+    /// Per-core `cwasm_cache` outcomes from `precompileComponentInMemoryCached`
+    /// (all zero when no cache was supplied).
+    cache_stats: cwasm_cache.Stats = .{},
     /// Ready to pass as `Options.precompiled_cores`. Borrows from
     /// `cwasm_buffers` (bytes) and the caller's `component_bytes`
     /// (`core_wasm`); valid for the lifetime of this struct.
@@ -1373,6 +1377,19 @@ pub fn precompileComponentInMemory(
     component_bytes: []const u8,
     opts: PrecompileOptions,
 ) PrecompileError!InMemoryPrecompiled {
+    return precompileComponentInMemoryCached(allocator, component_bytes, opts, null);
+}
+
+/// `precompileComponentInMemory` with an optional on-disk `.cwasm` cache
+/// (#1141): each core is looked up by content key before compiling and
+/// published after a miss. Lazy-JIT cores bypass the cache because their
+/// retained IR sidecar cannot be persisted.
+pub fn precompileComponentInMemoryCached(
+    allocator: std.mem.Allocator,
+    component_bytes: []const u8,
+    opts: PrecompileOptions,
+    cache: ?*const cwasm_cache.Cache,
+) PrecompileError!InMemoryPrecompiled {
     // Same recursive walk as `precompileComponent`'s `Walker` — visits
     // every leaf core module anywhere in the (possibly composed,
     // #676) component tree.
@@ -1437,6 +1454,7 @@ pub fn precompileComponentInMemory(
     }
     if (tiered_lazy_indices.len > 0) @memset(tiered_lazy_indices, &.{});
 
+    var cache_stats: cwasm_cache.Stats = .{};
     for (core_data_list.items, 0..) |core_ref, idx| {
         // Override opts.module_idx per core so `:mod=N` bisect
         // filters resolve correctly, matching `precompileComponent`.
@@ -1445,15 +1463,20 @@ pub fn precompileComponentInMemory(
 
         var lazy_out: LazyJitOut = .{};
         const cwasm = blk: {
-            const compiled = if (opts.lazy_jit)
-                compileCoreWasmCached(
+            const compiled: PrecompileError![]u8 = if (opts.lazy_jit) lazy: {
+                if (cache != null) cache_stats.record(.bypassed);
+                break :lazy compileCoreWasmCached(
                     allocator,
                     core_ref.data,
                     per_core_opts,
                     .{ .lazy_jit_out = &lazy_out },
-                )
-            else
-                compileCoreWasm(allocator, core_ref.data, per_core_opts);
+                );
+            } else cached: {
+                const result = cwasm_cache.compileCoreWasm(allocator, cache, core_ref.data, per_core_opts) catch |err|
+                    break :cached err;
+                cache_stats.record(result.outcome);
+                break :cached result.cwasm;
+            };
             break :blk compiled catch |err| {
                 std.log.err("precompileComponentInMemory: core {d} compile failed: {s}", .{ idx, @errorName(err) });
                 return err;
@@ -1490,6 +1513,7 @@ pub fn precompileComponentInMemory(
         .tiered_enabled = want_tiered,
         .tiered_lazy_indices = tiered_lazy_indices,
         .tier1_threshold = opts.tier1_threshold,
+        .cache_stats = cache_stats,
         .pcs = pcs,
         .allocator = allocator,
     };

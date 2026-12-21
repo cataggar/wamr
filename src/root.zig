@@ -176,6 +176,10 @@ pub const component_instance = @import("component/instance.zig");
 pub const component_core_backend = @import("component/core_backend.zig");
 pub const component_aot = @import("component/aot.zig");
 pub const component_aot_compile = @import("component/aot_compile.zig");
+/// Content-keyed on-disk `.cwasm` compilation cache for in-process JIT
+/// compiles (#1141). Embedders opt in by passing a `cwasm_cache.Cache` to
+/// `cwasm_cache.compileCoreWasm` / `precompileComponentInMemoryCached`.
+pub const cwasm_cache = @import("component/cwasm_cache.zig");
 /// Two-tier JIT driver bridging Tier-0 baseline and Tier-1 SSA.
 pub const component_jit_tiering = @import("component/jit_tiering.zig");
 

@@ -58,6 +58,37 @@ low compile latency rather than peak steady-state throughput (set
 for measured cold-start and throughput numbers across every mode
 (two-step AOT, `wamrc run`, both JIT presets, and wasmtime).
 
+### Compile cache
+
+Pass `--cache` to `wamr run` / `wamr serve` (JIT builds) to keep the
+compiled `.cwasm` code in a content-keyed on-disk cache, so repeated
+runs of the same module skip compilation:
+
+```console
+$ wamr run --cache foo.wasm            # default directory
+$ wamr run --cache=/tmp/wamr foo.wasm  # explicit directory
+$ wamr run --cache-clear               # delete cached entries and exit
+```
+
+Entries are keyed by a SHA-256 over the exact input bytes (each core
+module of a component is cached separately), the compiler build (version
+plus the `wamr` executable's size/mtime/inode, so a rebuild invalidates
+everything) and every option that changes emitted code (target, pass
+preset, JIT tier, `--fuel` / `--timeout` instrumentation). The default
+directory is `$XDG_CACHE_HOME/wamr/cwasm`, else
+`~/Library/Caches/wamr/cwasm` on macOS, `~/.cache/wamr/cwasm` elsewhere,
+or `%LOCALAPPDATA%\wamr\cwasm` on Windows; only `--cache=DIR` (not
+`--cache DIR`) selects another. Entries are written atomically
+(temp file + rename) and verified on load (header, key, length,
+SHA-256); a corrupt or stale entry, or an unwritable directory, falls
+back to a normal compile instead of failing the run. Set
+`WAMR_AOT_DEBUG=1` to log hits and misses to stderr. Lazy-JIT cores and
+diagnostic compile options are never cached. The integrity check
+detects corruption, not tampering: keep the cache directory writable
+only by you (the default one is created `0700`). Embedders can use the
+same cache through `wamr.cwasm_cache` (`Cache`, `compileCoreWasm`) and
+`component_aot_compile.precompileComponentInMemoryCached`.
+
 ## Building
 
 Requires [Zig](https://ziglang.org/) 0.17.1. No other dependencies.

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const wamr = @import("wamr");
 const cli_sandbox = @import("cli/sandbox.zig");
 const cli_invoke = @import("cli/invoke.zig");
+const cli_cache = @import("cli/cache.zig");
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
 // CLI threshold at info prevents in-process JIT optimization messages from
@@ -206,6 +207,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     var stack_size = default_interpreter_stack_size;
     var sandbox: cli_sandbox.SandboxFlags = .{};
     var invoke_spec: ?cli_invoke.InvokeSpec = null;
+    var cache_flags: cli_cache.CacheFlags = .{};
     // `--config-store=<path>` (#583 B6): path to a JSON file whose flat
     // `{ "key": "value", ... }` object becomes the `wasi:config/store`
     // layer-1 backing. Combined with the `WAMR_CONFIG_*` env vars (layer
@@ -249,6 +251,11 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 .not_matched => {},
             }
             switch (cli_invoke.tryParseArg(&invoke_spec, run_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
+            switch (cli_cache.tryParseArg(&cache_flags, run_args, &i)) {
                 .matched => continue,
                 .err => |rc| return rc,
                 .not_matched => {},
@@ -419,6 +426,15 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         }
     }
 
+    // #1141: `--cache-clear` runs before anything is compiled; with no
+    // input file it is the whole command.
+    var cache_session = cli_cache.Session.init(allocator, init.io, init.environ_map, cache_flags);
+    defer cache_session.deinit();
+    if (cache_flags.clear) {
+        const cleared = cache_session.runClear(wasm_path == null);
+        if (wasm_path == null) return if (cleared) 0 else 1;
+    }
+
     const path = wasm_path orelse {
         std.debug.print("error: missing wasm/cwasm file — usage: wamr run <file> [args...]\n", .{});
         return 2;
@@ -527,7 +543,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             // slice handed to the instance loader.
             var loaded_manifest: ?ComponentCoresSource = null;
             defer if (loaded_manifest) |*lm| lm.deinit();
-            const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, precompiled_manifest, sandbox, &loaded_manifest);
+            const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
             if (manifest_rc != 0) return manifest_rc;
             var component_core_opts = loaded_manifest.?.instantiationOptions();
             component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
@@ -568,7 +584,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         }
         const requested_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map);
         const tier: wamr.component_aot_compile.JitTier = if (sandbox.fuel != null) .ssa else requested_tier;
-        const cwasm = wamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{
+        const compiled = wamr.cwasm_cache.compileCoreWasm(allocator, cache_session.handle(), wasm_data, .{
             .pass_preset = jitPassPresetFromEnv(init.environ_map),
             .fuel_points = sandbox.fuel != null,
             .cancel_points = sandbox.timeout_ms != null,
@@ -578,7 +594,9 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             std.debug.print("Error: JIT compile of {s} failed: {s}\n", .{ path, @errorName(err) });
             return 1;
         };
+        const cwasm = compiled.cwasm;
         defer allocator.free(cwasm);
+        cache_session.reportCore(path, compiled);
         return runAot(
             init.io,
             allocator,
@@ -650,6 +668,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     var log_format: ?wamr.wasi_cli_adapter.WasiLogFormat = null;
     var precompiled_manifest: ?[]const u8 = null;
     var sandbox: cli_sandbox.SandboxFlags = .{};
+    var cache_flags: cli_cache.CacheFlags = .{};
     var past_options = false;
 
     var i: usize = 0;
@@ -657,6 +676,11 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
         const arg = serve_args[i];
         if (!past_options and arg.len > 0 and arg[0] == '-') {
             switch (cli_sandbox.tryParseArg(&sandbox, serve_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
+            switch (cli_cache.tryParseArg(&cache_flags, serve_args, &i)) {
                 .matched => continue,
                 .err => |rc| return rc,
                 .not_matched => {},
@@ -822,6 +846,13 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
         }
     }
 
+    var cache_session = cli_cache.Session.init(allocator, init.io, init.environ_map, cache_flags);
+    defer cache_session.deinit();
+    if (cache_flags.clear) {
+        const cleared = cache_session.runClear(wasm_path == null);
+        if (wasm_path == null) return if (cleared) 0 else 1;
+    }
+
     const path = wasm_path orelse {
         std.debug.print("error: missing component file — usage: wamr serve [options] <component.wasm>\n", .{});
         return 2;
@@ -904,7 +935,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     };
     var loaded_manifest: ?ComponentCoresSource = null;
     defer if (loaded_manifest) |*lm| lm.deinit();
-    const manifest_rc = loadComponentManifestOrPrint(init, allocator, "serve", path, wasm_data, precompiled_manifest, sandbox, &loaded_manifest);
+    const manifest_rc = loadComponentManifestOrPrint(init, allocator, "serve", path, wasm_data, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
     if (manifest_rc != 0) return manifest_rc;
     var component_core_opts = loaded_manifest.?.instantiationOptions();
     component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
@@ -1041,6 +1072,7 @@ fn loadComponentManifestOrPrint(
     wasm_data: []const u8,
     precompiled_manifest: ?[]const u8,
     sandbox: cli_sandbox.SandboxFlags,
+    cache_session: *const cli_cache.Session,
     out_source: *?ComponentCoresSource,
 ) u8 {
     if (precompiled_manifest) |mp| {
@@ -1067,18 +1099,19 @@ fn loadComponentManifestOrPrint(
         };
         if (!exists) {
             if (comptime wamr.config.jit) {
-                const in_mem = wamr.component_aot_compile.precompileComponentInMemory(allocator, wasm_data, .{
+                const in_mem = wamr.component_aot_compile.precompileComponentInMemoryCached(allocator, wasm_data, .{
                     .pass_preset = jitPassPresetFromEnv(init.environ_map),
                     .jit_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map),
                     .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
                     .lazy_jit = comptime wamr.config.lazy_jit and builtin.cpu.arch == .x86_64,
                     .fuel_points = sandbox.fuel != null,
                     .cancel_points = sandbox.timeout_ms != null,
-                }) catch |err| {
+                }, cache_session.handle()) catch |err| {
                     std.debug.print("Error: JIT compile of component '{s}' failed: {s}\n", .{ path, @errorName(err) });
                     return 1;
                 };
                 out_source.* = .{ .in_memory = in_mem };
+                cache_session.reportComponent(path, in_mem.cache_stats);
                 const n = out_source.*.?.precompiledCores().len;
                 if (wamr.component_core_backend.debugAotEnabled())
                     std.debug.print("wamr: JIT-compiled {d} core{s} for {s} (in-process, no disk artifact)\n", .{ n, if (n == 1) @as([]const u8, "") else "s", path });
@@ -2218,7 +2251,7 @@ const top_usage =
 
 const run_usage_options =
     \\Options:
-++ cli_sandbox.usage_options ++
+++ cli_sandbox.usage_options ++ cli_cache.usage_options ++
     \\  --invoke <fn>[=a,b,...]  Invoke a named exported core function with
     \\                           typed scalar args (i32/i64/f32/f64) and
     \\                           print typed results to stdout (one per line).
@@ -2333,7 +2366,7 @@ else
 
 const serve_usage_options =
     \\Options:
-++ cli_sandbox.usage_options ++
+++ cli_sandbox.usage_options ++ cli_cache.usage_options ++
     \\  --addr <ip:port>         Bind address (an IP literal + port, no
     \\                           hostname resolution). Default 127.0.0.1:8080.
     \\                           Use `0.0.0.0:<port>` / `[::1]:<port>` for
@@ -2445,6 +2478,7 @@ test "config.jit gates in-process compiler reachability from main.zig (#852)" {
 test {
     std.testing.refAllDecls(cli_sandbox);
     std.testing.refAllDecls(cli_invoke);
+    std.testing.refAllDecls(cli_cache);
 }
 
 test "subcommand parsing" {

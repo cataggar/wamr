@@ -1817,6 +1817,11 @@ pub fn build(b: *std.Build) void {
     );
     test_lazy_jit_step.dependOn(&run_exe_unit_tests.step);
 
+    const test_cwasm_cache_step = b.step(
+        "test-cwasm-cache",
+        "Run the content-keyed .cwasm compile cache tests (#1141; CLI checks need -Djit=true)",
+    );
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(minimal_wasi_test_step);
     test_step.dependOn(&run_lib_unit_tests.step);
@@ -1934,6 +1939,26 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&jit_hello_smoke.step);
         test_jit_step.dependOn(&jit_hello_smoke.step);
         test_lazy_jit_step.dependOn(&jit_hello_smoke.step);
+
+        // #1141: `wamr run --cache[=DIR]` / `--cache-clear` end to end
+        // (miss → store → hit, option-sensitive keys, corrupt-entry
+        // recovery, unusable cache dir fallback, clear-only invocation).
+        const cwasm_cache_driver = b.addExecutable(.{
+            .name = "cwasm-cache-driver",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/cwasm-cache/driver.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+            }),
+        });
+        const run_cwasm_cache_cli = b.addRunArtifact(cwasm_cache_driver);
+        run_cwasm_cache_cli.addFileArg(exe.getEmittedBin());
+        run_cwasm_cache_cli.addFileArg(b.path("tests/coldstart/hello_stdout.wasm"));
+        _ = run_cwasm_cache_cli.addOutputDirectoryArg("cwasm-cache-scratch");
+        run_cwasm_cache_cli.expectExitCode(0);
+        test_step.dependOn(&run_cwasm_cache_cli.step);
+        test_jit_step.dependOn(&run_cwasm_cache_cli.step);
+        test_cwasm_cache_step.dependOn(&run_cwasm_cache_cli.step);
     }
 
     // #854: in-process JIT smoke test for components. Only meaningful
@@ -2447,6 +2472,22 @@ pub fn build(b: *std.Build) void {
     const run_component_precompile_nested_tests = b.addRunArtifact(component_precompile_nested_tests);
     test_step.dependOn(&run_component_precompile_nested_tests.step);
     test_lazy_jit_step.dependOn(&run_component_precompile_nested_tests.step);
+
+    // #1141: content-keyed `.cwasm` compile cache (key derivation,
+    // integrity checks, atomic publish, clear, cache-aware compiles).
+    const cwasm_cache_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cwasm_cache_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cwasm_cache_module.addImport("wamr", lib_module);
+    const cwasm_cache_tests = b.addTest(.{
+        .root_module = cwasm_cache_module,
+    });
+    const run_cwasm_cache_tests = b.addRunArtifact(cwasm_cache_tests);
+    test_step.dependOn(&run_cwasm_cache_tests.step);
+    test_jit_step.dependOn(&run_cwasm_cache_tests.step);
+    test_cwasm_cache_step.dependOn(&run_cwasm_cache_tests.step);
 
     // Phase 3: canon.lift dispatches onto AOT cores (#625).
     const component_aot_canonlift_module = b.createModule(.{
