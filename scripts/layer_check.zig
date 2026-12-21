@@ -79,16 +79,41 @@ pub const layers = [_]Layer{
     .{ .name = "tests", .paths = &.{"src/tests/"}, .deps = &.{"entry"} },
 };
 
-/// Named build modules (`b.addModule`/`addImport`) rooted in `src/`. Other
-/// named imports are external packages or generated files and are ignored.
-pub const named_modules = [_]struct { name: []const u8, path: []const u8 }{
-    .{ .name = "wamr", .path = "src/root.zig" },
-    .{ .name = "wamr-aot", .path = "src/aot_native.zig" },
-    .{ .name = "wamr-jit", .path = "src/jit_native.zig" },
-    .{ .name = "wamr-jit-aot-sample", .path = "src/jit_compare_native.zig" },
-    .{ .name = "minimal-wasi", .path = "src/wasi/minimal.zig" },
-    .{ .name = "native-wasi", .path = "src/wasi/native_aot.zig" },
-    .{ .name = "aot_harness", .path = "src/tests/aot_harness.zig" },
+/// Check every possible source root, including both bindings of `guest`
+/// in build/native_jit.zig, regardless of the active build profile.
+pub const named_modules = [_]struct { name: []const u8, paths: []const []const u8 }{
+    .{ .name = "wamr", .paths = &.{"src/root.zig"} },
+    .{ .name = "wamr-aot", .paths = &.{"src/aot_native.zig"} },
+    .{ .name = "wamr-jit", .paths = &.{"src/jit_native.zig"} },
+    .{ .name = "wamr-jit-aot-sample", .paths = &.{"src/jit_compare_native.zig"} },
+    .{ .name = "guest", .paths = &.{ "src/jit_native.zig", "src/jit_compare_native.zig" } },
+    .{ .name = "minimal-wasi", .paths = &.{"src/wasi/minimal.zig"} },
+    .{ .name = "native-wasi", .paths = &.{"src/wasi/native_aot.zig"} },
+    .{ .name = "aot_harness", .paths = &.{"src/tests/aot_harness.zig"} },
+};
+
+/// Only explicitly known imports outside src/ may be omitted from the graph.
+const non_source_modules = [_][]const u8{
+    "std",
+    "builtin",
+    "tls",
+    "toml",
+    "wabt",
+    // Helpers in scripts/.
+    "process_control",
+    "temp_root",
+    // Generated options and fixtures.
+    "config",
+    "coldstart_options",
+    "compiler_ir_suite",
+    "differential_options",
+    "guest_audit_options",
+    "ir_property_options",
+    "fixtures",
+    "jit_bench_fixture",
+    "jit_fixture",
+    "native_fixture",
+    "wamr-jit-workload",
 };
 
 pub const ClosureRule = struct {
@@ -271,13 +296,18 @@ pub fn extractImports(allocator: Allocator, source: [:0]const u8) ![]Import {
     return imports.items;
 }
 
-/// Resolves an import specifier to a repository-relative path. Returns null
-/// for external or generated modules and for paths that escape the root.
-pub fn resolve(allocator: Allocator, importer: []const u8, spec: []const u8) !?[]const u8 {
+/// An unrecognized name could be a new build alias into any layer.
+fn resolveNamedModule(spec: []const u8) error{UnregisteredModule}![]const []const u8 {
     for (named_modules) |module| {
-        if (std.mem.eql(u8, module.name, spec)) return module.path;
+        if (std.mem.eql(u8, module.name, spec)) return module.paths;
     }
-    if (!std.mem.endsWith(u8, spec, ".zig")) return null;
+    for (non_source_modules) |name| {
+        if (std.mem.eql(u8, name, spec)) return &.{};
+    }
+    return error.UnregisteredModule;
+}
+
+fn resolvePath(allocator: Allocator, importer: []const u8, spec: []const u8) !?[]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     defer parts.deinit(allocator);
     const dir = importer[0 .. std.mem.lastIndexOfScalar(u8, importer, '/') orelse 0];
@@ -374,11 +404,11 @@ pub fn main(init: std.process.Init) !void {
     var present: std.StringHashMapUnmanaged(void) = .empty;
     for (files) |path| try present.put(allocator, path, {});
     var ok = true;
-    for (named_modules) |module| {
-        if (present.contains(module.path)) continue;
-        std.debug.print("named module '{s}' maps to missing {s}; update named_modules in scripts/layer_check.zig\n", .{ module.name, module.path });
+    for (named_modules) |module| for (module.paths) |path| {
+        if (present.contains(path)) continue;
+        std.debug.print("named module '{s}' maps to missing {s}; update named_modules in scripts/layer_check.zig\n", .{ module.name, path });
         ok = false;
-    }
+    };
 
     const Violation = struct {
         key: []const u8,
@@ -402,23 +432,37 @@ pub fn main(init: std.process.Init) !void {
         if (!edges.found_existing) edges.value_ptr.* = .empty;
         for (try extractImports(allocator, source)) |import| {
             if (import.test_only) continue;
-            const target = (try resolve(allocator, path, import.spec)) orelse continue;
-            if (!std.mem.startsWith(u8, target, "src/")) continue;
-            import_count += 1;
-            try edges.value_ptr.append(allocator, target);
-            const to = policy.classify(target) orelse {
-                std.debug.print("{s}:{d}: imports {s}, which is not owned by any layer\n", .{ path, import.line, target });
-                ok = false;
-                continue;
-            };
-            if (policy.mayImport(from, to)) continue;
-            const key = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ path, target });
-            if ((try seen.getOrPut(allocator, key)).found_existing) continue;
-            try violations.append(allocator, .{ .key = key, .message = try std.fmt.allocPrint(
-                allocator,
-                "{s}:{d}: layer '{s}' may not import layer '{s}' ({s})",
-                .{ path, import.line, policy.name(from), policy.name(to), target },
-            ) });
+            const targets: []const []const u8 = if (std.mem.endsWith(u8, import.spec, ".zig"))
+                &.{(try resolvePath(allocator, path, import.spec)) orelse continue}
+            else
+                resolveNamedModule(import.spec) catch {
+                    std.debug.print("{s}:{d}: unregistered module '{s}'; register its src/ roots in named_modules or classify it in non_source_modules in scripts/layer_check.zig\n", .{ path, import.line, import.spec });
+                    ok = false;
+                    continue;
+                };
+            for (targets) |target| {
+                if (!std.mem.startsWith(u8, target, "src/")) continue;
+                if (!present.contains(target)) {
+                    std.debug.print("{s}:{d}: import '{s}' resolves to missing source {s}\n", .{ path, import.line, import.spec, target });
+                    ok = false;
+                    continue;
+                }
+                import_count += 1;
+                try edges.value_ptr.append(allocator, target);
+                const to = policy.classify(target) orelse {
+                    std.debug.print("{s}:{d}: imports {s}, which is not owned by any layer\n", .{ path, import.line, target });
+                    ok = false;
+                    continue;
+                };
+                if (policy.mayImport(from, to)) continue;
+                const key = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ path, target });
+                if ((try seen.getOrPut(allocator, key)).found_existing) continue;
+                try violations.append(allocator, .{ .key = key, .message = try std.fmt.allocPrint(
+                    allocator,
+                    "{s}:{d}: layer '{s}' may not import layer '{s}' ({s})",
+                    .{ path, import.line, policy.name(from), policy.name(to), target },
+                ) });
+            }
         }
     }
 
@@ -438,6 +482,7 @@ pub fn main(init: std.process.Init) !void {
     const keys = try allocator.alloc([]const u8, violations.items.len);
     for (violations.items, keys) |violation, *key| key.* = violation.key;
     if (write_baseline) {
+        if (!ok) std.process.exit(1);
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(allocator, baseline_header);
         for (keys) |key| {
@@ -446,7 +491,6 @@ pub fn main(init: std.process.Init) !void {
         }
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = baseline_path, .data = out.items });
         std.debug.print("wrote {d} baselined layer violations to {s}\n", .{ keys.len, baseline_path });
-        if (!ok) std.process.exit(1);
         return;
     }
 
@@ -582,17 +626,26 @@ test "extract imports ignores comments and strings and marks test blocks" {
     }
 }
 
-test "resolve normalizes relative paths and maps named modules" {
+test "resolve normalizes relative paths" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    try std.testing.expectEqualStrings("src/wasi/thread_manager.zig", (try resolve(allocator, "src/runtime/common/types.zig", "../../wasi/thread_manager.zig")).?);
-    try std.testing.expectEqualStrings("src/runtime/aot/loader.zig", (try resolve(allocator, "src/runtime/aot/runtime.zig", "./loader.zig")).?);
-    try std.testing.expectEqualStrings("src/config.zig", (try resolve(allocator, "src/main.zig", "config.zig")).?);
-    try std.testing.expectEqualStrings("src/root.zig", (try resolve(allocator, "src/cli/invoke.zig", "wamr")).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), try resolve(allocator, "src/main.zig", "std"));
-    try std.testing.expectEqual(@as(?[]const u8, null), try resolve(allocator, "src/main.zig", "config"));
-    try std.testing.expectEqual(@as(?[]const u8, null), try resolve(allocator, "src/main.zig", "../../escape.zig"));
+    try std.testing.expectEqualStrings("src/wasi/thread_manager.zig", (try resolvePath(allocator, "src/runtime/common/types.zig", "../../wasi/thread_manager.zig")).?);
+    try std.testing.expectEqualStrings("src/runtime/aot/loader.zig", (try resolvePath(allocator, "src/runtime/aot/runtime.zig", "./loader.zig")).?);
+    try std.testing.expectEqualStrings("src/config.zig", (try resolvePath(allocator, "src/main.zig", "config.zig")).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try resolvePath(allocator, "src/main.zig", "../../escape.zig"));
+}
+
+test "unregistered build aliases cannot silently hide source dependencies" {
+    try std.testing.expectError(error.UnregisteredModule, resolveNamedModule("compiler-alias"));
+    for ([_][]const u8{ "std", "config", "tls", "temp_root", "native_fixture" }) |name| {
+        try std.testing.expectEqual(0, (try resolveNamedModule(name)).len);
+    }
+    try std.testing.expectEqualStrings("src/root.zig", (try resolveNamedModule("wamr"))[0]);
+    const guest = try resolveNamedModule("guest");
+    try std.testing.expectEqual(2, guest.len);
+    try std.testing.expectEqualStrings("src/jit_native.zig", guest[0]);
+    try std.testing.expectEqualStrings("src/jit_compare_native.zig", guest[1]);
 }
 
 test "closure search reports the import chain to a forbidden file" {

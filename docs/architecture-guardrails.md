@@ -10,7 +10,9 @@ They are inspired by [zwasm](https://github.com/zwasm/zwasm)'s `zone_check` and 
 
 ## Module layer dependency checker
 
-[`scripts/layer_check.zig`](../scripts/layer_check.zig) tokenizes every `src/**/*.zig` file with `std.zig.Tokenizer`, so imports in comments and string literals are ignored, and resolves each `@import` to a repository path. Named build modules rooted in `src/` (`wamr`, `wamr-aot`, `wamr-jit`, `minimal-wasi`, ...) are mapped through the `named_modules` table; external packages and generated modules are ignored.
+[`scripts/layer_check.zig`](../scripts/layer_check.zig) tokenizes every `src/**/*.zig` file with `std.zig.Tokenizer`, so imports in comments and string literals are ignored. It resolves relative file imports and checks named imports against an explicit registry. An unregistered name fails the check rather than silently hiding a dependency.
+
+When adding a build alias, list all its possible `src/` roots in `named_modules`, including bindings used by other build profiles (for example, `guest` can refer to either native JIT or its AOT comparator). Only names known to point outside `src/`, such as standard modules, external packages, generated options and fixtures, or helpers in `scripts/`, belong in `non_source_modules`.
 
 Every `src/` file must belong to exactly one layer of the `layers` table; the most specific path pattern wins. A file may import its own layer and any layer reachable through its declared `deps`. Siblings and higher layers are forbidden. The policy itself is validated: unknown dependencies, patterns owned by two layers, and dependency cycles are errors.
 
