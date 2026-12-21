@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
+const isValidSimdSubopcode = @import("opcode.zig").isValidSimdSubopcode;
 
 pub const LoadError = error{
     InvalidMagic,
@@ -2347,9 +2348,9 @@ fn validateFunctionBody(
 
             // FD prefix (SIMD) — skip sub-opcode and immediates
             0xFD => {
-                const sr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += sr.bytes_read;
-                switch (sr.value) {
+                const sub = try readU32LebStrict(code, &i);
+                if (!isValidSimdSubopcode(sub)) return error.IllegalOpcode;
+                switch (sub) {
                     // v128.load/store variants: memarg (align + offset)
                     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B => {
                         const a1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
@@ -4331,6 +4332,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
             0xFD => {
                 const total_memories: u32 = module.import_memory_count + @as(u32, @intCast(module.memories.len));
                 const sub = try readU32LebStrict(code, &i);
+                if (!isValidSimdSubopcode(sub)) return error.IllegalOpcode;
                 switch (sub) {
                     0x00...0x0A => {
                         const mem_idx = try skipSimdMemImm(code, &i);
@@ -4965,4 +4967,51 @@ test "load: SIMD vector operand type mismatch rejected" {
         0x4D, 0x1A, 0x0B,
     };
     try testing.expectError(error.TypeMismatch, load(&data, arena.allocator()));
+}
+
+test "load: reserved SIMD subopcode rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00, 0x0A, 0x07,
+        0x01, 0x05, 0x00, 0xFD, 0x9A, 0x01,
+        0x0B,
+    };
+    try testing.expectError(error.IllegalOpcode, load(&data, arena.allocator()));
+}
+
+test "load: out-of-range SIMD subopcode rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00, 0x0A, 0x07,
+        0x01, 0x05, 0x00, 0xFD, 0x94, 0x02,
+        0x0B,
+    };
+    try testing.expectError(error.IllegalOpcode, load(&data, arena.allocator()));
+}
+
+test "validateFunctionTypes: unknown SIMD subopcodes rejected" {
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const cases = [_][]const u8{
+        &.{ 0xFD, 0x9A, 0x01, 0x0B },
+        &.{ 0xFD, 0x94, 0x02, 0x0B },
+    };
+    for (cases) |code| {
+        const func = types.WasmFunction{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = code,
+        };
+        const module = types.WasmModule{
+            .types = &.{func_type},
+            .functions = &.{func},
+        };
+        var saw_gc_op = false;
+        try testing.expectError(error.IllegalOpcode, validateFunctionTypes(&module, &func, &saw_gc_op));
+    }
 }

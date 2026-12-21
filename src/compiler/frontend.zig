@@ -2057,7 +2057,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 }
             },
             .simd_prefix => {
-                try frontend_simd.lowerSimd(&ir_func, current_block, &vreg_stack, code, &ip, allocator);
+                try frontend_simd.lowerSimd(&ir_func, current_block, &vreg_stack, wasm_module, code, &ip, allocator);
             },
             // ── Sign-extension ops ─────────────────────────────────────
             .i32_extend8_s,
@@ -3053,6 +3053,47 @@ test "lower rejects non-vector SIMD operand" {
     };
 
     try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
+}
+
+test "lower rejects invalid SIMD operand types across handler families" {
+    const allocator = std.testing.allocator;
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const cases = [_][]const u8{
+        // bitmask
+        &.{ 0x41, 0x00, 0xFD, 0x64, 0x1A, 0x0B },
+        // shuffle
+        &.{
+            0x41, 0x00, 0x41, 0x00, 0xFD, 0x0D,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x1A, 0x0B,
+        },
+        // arithmetic
+        &.{ 0x41, 0x00, 0x41, 0x00, 0xFD, 0x6E, 0x1A, 0x0B },
+        // shift: vector operand is i32 instead of v128
+        &.{ 0x41, 0x00, 0x41, 0x01, 0xFD, 0x6B, 0x1A, 0x0B },
+        // lane extract
+        &.{ 0x41, 0x00, 0xFD, 0x15, 0x00, 0x1A, 0x0B },
+        // memory32 address is i64 instead of i32
+        &.{ 0x42, 0x00, 0xFD, 0x00, 0x00, 0x00, 0x1A, 0x0B },
+        // relaxed unary
+        &.{ 0x41, 0x00, 0xFD, 0x81, 0x02, 0x1A, 0x0B },
+    };
+
+    for (cases) |code| {
+        const func = types.WasmFunction{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = code,
+        };
+        const wasm_module = types.WasmModule{
+            .types = &.{func_type},
+            .functions = &.{func},
+        };
+        try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
+    }
 }
 
 test "lower selected SIMD first-family opcodes" {

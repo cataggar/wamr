@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const ir = @import("ir/ir.zig");
+const types = @import("../runtime/common/types.zig");
 const SimdOpcode = @import("../runtime/interpreter/opcode.zig").SimdOpcode;
+const isValidSimdSubopcode = @import("../runtime/interpreter/opcode.zig").isValidSimdSubopcode;
 const leb128 = @import("../shared/utils/leb128.zig");
 const control = @import("control.zig");
 
@@ -16,6 +18,7 @@ pub const LowerError = control.Error || error{
 const MemArg = struct {
     alignment: u32,
     offset: u32,
+    memory_idx: u32,
 };
 
 fn readU32(code: []const u8, ip_ptr: *usize) LowerError!u32 {
@@ -27,12 +30,13 @@ fn readU32(code: []const u8, ip_ptr: *usize) LowerError!u32 {
 
 fn readMemArg(code: []const u8, ip_ptr: *usize) LowerError!MemArg {
     const raw_align = try readU32(code, ip_ptr);
+    var mem_idx: u32 = 0;
     if ((raw_align & 0x40) != 0) {
-        const mem_idx = try readU32(code, ip_ptr);
+        mem_idx = try readU32(code, ip_ptr);
         if (mem_idx != 0) return error.UnsupportedOpcode;
     }
     const offset = try readU32(code, ip_ptr);
-    return .{ .alignment = raw_align & 0x3F, .offset = offset };
+    return .{ .alignment = raw_align & 0x3F, .offset = offset, .memory_idx = mem_idx };
 }
 
 fn skipMemArg(code: []const u8, ip_ptr: *usize) LowerError!void {
@@ -55,8 +59,8 @@ fn readV128(code: []const u8, ip_ptr: *usize) LowerError!u128 {
     return val;
 }
 
-fn safePop(stack: *std.ArrayList(ir.VReg)) ir.VReg {
-    return if (stack.items.len > 0) stack.pop().? else 0;
+fn popValidated(stack: *std.ArrayList(ir.VReg)) ir.VReg {
+    return stack.pop() orelse unreachable;
 }
 
 fn lookupVRegType(ir_func: *const ir.IrFunction, hint_block: ir.BlockId, vreg: ir.VReg) ?ir.IrType {
@@ -93,15 +97,94 @@ fn popExpect(
     return vreg;
 }
 
+fn expectOperands(
+    ir_func: *const ir.IrFunction,
+    current_block: ir.BlockId,
+    stack: *const std.ArrayList(ir.VReg),
+    sub: u32,
+) LowerError!void {
+    const v1 = &[_]ir.IrType{.v128};
+    const v2 = &[_]ir.IrType{ .v128, .v128 };
+    const v3 = &[_]ir.IrType{ .v128, .v128, .v128 };
+    const i32_v = &[_]ir.IrType{ .i32, .v128 };
+    const expected: []const ir.IrType = switch (sub) {
+        // Memory operands are checked after decoding the selected memory index.
+        0x00...0x0C, 0x54...0x5D => return,
+        0x0D, 0x0E => v2,
+        0x0F...0x11 => &.{.i32},
+        0x12 => &.{.i64},
+        0x13 => &.{.f32},
+        0x14 => &.{.f64},
+        0x15, 0x16, 0x18, 0x19, 0x1B, 0x1D, 0x1F, 0x21 => v1,
+        0x17, 0x1A, 0x1C => &.{ .i32, .v128 },
+        0x1E => &.{ .i64, .v128 },
+        0x20 => &.{ .f32, .v128 },
+        0x22 => &.{ .f64, .v128 },
+        0x23...0x4C, 0x4E...0x51 => v2,
+        0x4D, 0x53 => v1,
+        0x52 => v3,
+        0x6B...0x6D, 0x8B...0x8D, 0xAB...0xAD, 0xCB...0xCD => i32_v,
+        0x63, 0x64, 0x83, 0x84, 0xA3, 0xA4, 0xC3, 0xC4 => v1,
+        0x5E...0x62,
+        0x67...0x6A,
+        0x74,
+        0x75,
+        0x7A,
+        0x7C...0x81,
+        0x87...0x8A,
+        0x94,
+        0xA0,
+        0xA1,
+        0xA7...0xAA,
+        0xC0,
+        0xC1,
+        0xC7...0xCA,
+        0xE0,
+        0xE1,
+        0xE3,
+        0xEC,
+        0xED,
+        0xEF,
+        0xF8...0xFF,
+        0x101...0x104,
+        => v1,
+        0x105...0x10C, 0x113 => v3,
+        else => v2,
+    };
+    if (stack.items.len < expected.len) return error.InvalidBytecode;
+    for (expected, 0..) |ty, idx| {
+        const vreg = stack.items[stack.items.len - 1 - idx];
+        if (lookupVRegType(ir_func, current_block, vreg) != ty) return error.InvalidBytecode;
+    }
+}
+
+fn memoryAddressType(wasm_module: *const types.WasmModule, idx: u32) ir.IrType {
+    if (idx < wasm_module.import_memory_count) {
+        var memory_idx: u32 = 0;
+        for (wasm_module.imports) |imp| {
+            if (imp.kind != .memory) continue;
+            if (memory_idx == idx) return if (imp.memory_type) |mt| (if (mt.is_memory64) .i64 else .i32) else .i32;
+            memory_idx += 1;
+        }
+        return .i32;
+    }
+    const local_idx = idx - wasm_module.import_memory_count;
+    if (local_idx < wasm_module.memories.len and wasm_module.memories[local_idx].is_memory64) return .i64;
+    return .i32;
+}
+
 pub fn lowerSimd(
     ir_func: *ir.IrFunction,
     current_block: ir.BlockId,
     vreg_stack: *std.ArrayList(ir.VReg),
+    wasm_module: *const types.WasmModule,
     code: []const u8,
     ip: *usize,
     allocator: std.mem.Allocator,
 ) LowerError!void {
     const sub = try readU32(code, ip);
+    if (!isValidSimdSubopcode(sub)) return error.InvalidBytecode;
+    try expectOperands(ir_func, current_block, vreg_stack, sub);
     const simd_op: SimdOpcode = @fromBackingInt(@intCast(sub));
     switch (simd_op) {
         .v128_bitselect => {
@@ -152,7 +235,7 @@ pub fn lowerSimd(
         .i32x4_bitmask,
         .i64x2_bitmask,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const width: ir.Inst.SimdBitmaskWidth = switch (simd_op) {
                 .i8x16_bitmask => .i8x16,
@@ -182,7 +265,7 @@ pub fn lowerSimd(
             const memarg = try readMemArg(code, ip);
             const alignment = memarg.alignment;
             const offset = memarg.offset;
-            const base = safePop(vreg_stack);
+            const base = try popExpect(ir_func, current_block, vreg_stack, memoryAddressType(wasm_module, memarg.memory_idx));
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_load = .{
@@ -205,7 +288,7 @@ pub fn lowerSimd(
             const memarg = try readMemArg(code, ip);
             const alignment = memarg.alignment;
             const offset = memarg.offset;
-            const base = safePop(vreg_stack);
+            const base = try popExpect(ir_func, current_block, vreg_stack, memoryAddressType(wasm_module, memarg.memory_idx));
             const dest = ir_func.newVReg();
             const src_width: ir.Inst.V128LoadExtendWidth = switch (simd_op) {
                 .v128_load8x8_s, .v128_load8x8_u => .i8x8,
@@ -245,7 +328,7 @@ pub fn lowerSimd(
             const memarg = try readMemArg(code, ip);
             const alignment = memarg.alignment;
             const offset = memarg.offset;
-            const base = safePop(vreg_stack);
+            const base = try popExpect(ir_func, current_block, vreg_stack, memoryAddressType(wasm_module, memarg.memory_idx));
             const dest = ir_func.newVReg();
             const width: ir.Inst.V128LoadSplatWidth = switch (simd_op) {
                 .v128_load8_splat => .i8x16,
@@ -272,7 +355,7 @@ pub fn lowerSimd(
             const memarg = try readMemArg(code, ip);
             const alignment = memarg.alignment;
             const offset = memarg.offset;
-            const base = safePop(vreg_stack);
+            const base = try popExpect(ir_func, current_block, vreg_stack, memoryAddressType(wasm_module, memarg.memory_idx));
             const dest = ir_func.newVReg();
             const width: ir.Inst.V128LoadZeroWidth = switch (simd_op) {
                 .v128_load32_zero => .i32,
@@ -308,8 +391,8 @@ pub fn lowerSimd(
                 else => unreachable,
             };
             if (lane >= width.laneCount()) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
-            const base = safePop(vreg_stack);
+            const vector = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const base = try popExpect(ir_func, current_block, vreg_stack, memoryAddressType(wasm_module, memarg.memory_idx));
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_load_lane = .{
@@ -329,8 +412,8 @@ pub fn lowerSimd(
             const memarg = try readMemArg(code, ip);
             const alignment = memarg.alignment;
             const offset = memarg.offset;
-            const val = safePop(vreg_stack);
-            const base = safePop(vreg_stack);
+            const val = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const base = try popExpect(ir_func, current_block, vreg_stack, memoryAddressType(wasm_module, memarg.memory_idx));
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_store = .{
                     .base = base,
@@ -357,8 +440,8 @@ pub fn lowerSimd(
                 else => unreachable,
             };
             if (lane >= width.laneCount()) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
-            const base = safePop(vreg_stack);
+            const vector = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const base = try popExpect(ir_func, current_block, vreg_stack, memoryAddressType(wasm_module, memarg.memory_idx));
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_store_lane = .{
                     .width = width,
@@ -412,8 +495,8 @@ pub fn lowerSimd(
             var lanes: [16]u8 = undefined;
             @memcpy(&lanes, code[ip.*..][0..16]);
             ip.* += 16;
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i8x16_shuffle = .{
@@ -427,8 +510,8 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .i8x16_swizzle => {
-            const indices = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const indices = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i8x16_swizzle = .{
@@ -450,7 +533,7 @@ pub fn lowerSimd(
         .i64x2_abs,
         .i64x2_neg,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const unary = ir.Inst.SimdUnary{
                 .op = switch (simd_op) {
@@ -491,7 +574,7 @@ pub fn lowerSimd(
         .f32x4_trunc,
         .f32x4_nearest,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const unary = ir.Inst.F32x4UnOp{
                 .op = switch (simd_op) {
@@ -521,7 +604,7 @@ pub fn lowerSimd(
         .f64x2_trunc,
         .f64x2_nearest,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const unary = ir.Inst.F64x2UnOp{
                 .op = switch (simd_op) {
@@ -548,7 +631,7 @@ pub fn lowerSimd(
         .i32x4_extadd_pairwise_i16x8_s,
         .i32x4_extadd_pairwise_i16x8_u,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const extadd = ir.Inst.SimdExtAddPairwise{
                 .sign = switch (simd_op) {
@@ -591,7 +674,7 @@ pub fn lowerSimd(
         .i64x2_extend_low_i32x4_u,
         .i64x2_extend_high_i32x4_u,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const sign: ir.Inst.SimdExtendSign = switch (simd_op) {
                 .i16x8_extend_low_i8x16_s,
@@ -662,7 +745,7 @@ pub fn lowerSimd(
         .i32x4_trunc_sat_f64x2_s_zero,
         .i32x4_trunc_sat_f64x2_u_zero,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const trunc = ir.Inst.SimdFloatToIntTruncSat{
                 .src_width = switch (simd_op) {
@@ -695,7 +778,7 @@ pub fn lowerSimd(
         .f32x4_demote_f64x2_zero,
         .f64x2_promote_low_f32x4_zero,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const convert = ir.Inst.SimdFloatPrecisionConvert{ .vector = vector };
             const inst_op: ir.Inst.Op = switch (simd_op) {
@@ -715,7 +798,7 @@ pub fn lowerSimd(
         .f64x2_convert_low_i32x4_s,
         .f64x2_convert_low_i32x4_u,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const convert = ir.Inst.SimdIntToFloatConvert{
                 .sign = switch (simd_op) {
@@ -758,8 +841,8 @@ pub fn lowerSimd(
         .i64x2_extmul_low_i32x4_u,
         .i64x2_extmul_high_i32x4_u,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const sign: ir.Inst.SimdExtendSign = switch (simd_op) {
                 .i16x8_extmul_low_i8x16_s,
@@ -831,8 +914,8 @@ pub fn lowerSimd(
         .i16x8_narrow_i32x4_s,
         .i16x8_narrow_i32x4_u,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const sign: ir.Inst.SimdNarrowSign = switch (simd_op) {
                 .i8x16_narrow_i16x8_s, .i16x8_narrow_i32x4_s => .signed,
@@ -861,8 +944,8 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .i32x4_dot_i16x8_s => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i32x4_dot_i16x8_s = .{
@@ -892,8 +975,8 @@ pub fn lowerSimd(
         .i32x4_max_s,
         .i32x4_max_u,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const lane_op: ir.Inst.I32x4Op = switch (simd_op) {
                 .i32x4_add => .add,
@@ -948,8 +1031,8 @@ pub fn lowerSimd(
         .i8x16_max_u,
         .i8x16_avgr_u,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const lane_op: ir.Inst.I8x16Op = switch (simd_op) {
                 .i8x16_add => .add,
@@ -1010,8 +1093,8 @@ pub fn lowerSimd(
         .i16x8_max_u,
         .i16x8_avgr_u,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const lane_op: ir.Inst.I16x8Op = switch (simd_op) {
                 .i16x8_add => .add,
@@ -1060,8 +1143,8 @@ pub fn lowerSimd(
         .i64x2_le_s,
         .i64x2_ge_s,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const lane_op: ir.Inst.I64x2Op = switch (simd_op) {
                 .i64x2_add => .add,
@@ -1101,8 +1184,8 @@ pub fn lowerSimd(
         .f32x4_le,
         .f32x4_ge,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const lane_op: ir.Inst.F32x4Op = switch (simd_op) {
                 .f32x4_add => .add,
@@ -1147,8 +1230,8 @@ pub fn lowerSimd(
         .f64x2_le,
         .f64x2_ge,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const lane_op: ir.Inst.F64x2Op = switch (simd_op) {
                 .f64x2_add => .add,
@@ -1182,8 +1265,8 @@ pub fn lowerSimd(
         .i32x4_shr_s,
         .i32x4_shr_u,
         => {
-            const count = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const shift_op: ir.Inst.I32x4ShiftOp = switch (simd_op) {
                 .i32x4_shl => .shl,
@@ -1206,8 +1289,8 @@ pub fn lowerSimd(
         .i16x8_shr_s,
         .i16x8_shr_u,
         => {
-            const count = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const shift_op: ir.Inst.I16x8ShiftOp = switch (simd_op) {
                 .i16x8_shl => .shl,
@@ -1230,8 +1313,8 @@ pub fn lowerSimd(
         .i8x16_shr_s,
         .i8x16_shr_u,
         => {
-            const count = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const shift_op: ir.Inst.I8x16ShiftOp = switch (simd_op) {
                 .i8x16_shl => .shl,
@@ -1254,8 +1337,8 @@ pub fn lowerSimd(
         .i64x2_shr_s,
         .i64x2_shr_u,
         => {
-            const count = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const shift_op: ir.Inst.I64x2ShiftOp = switch (simd_op) {
                 .i64x2_shl => .shl,
@@ -1275,7 +1358,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .i32x4_splat => {
-            const val = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i32x4_splat = val },
@@ -1287,7 +1370,7 @@ pub fn lowerSimd(
         .i32x4_extract_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 4) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i32x4_extract_lane = .{
@@ -1302,8 +1385,8 @@ pub fn lowerSimd(
         .i32x4_replace_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 4) return error.InvalidBytecode;
-            const val = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i32x4_replace_lane = .{
@@ -1317,7 +1400,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .f32x4_splat => {
-            const val = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .f32x4_splat = val },
@@ -1329,7 +1412,7 @@ pub fn lowerSimd(
         .f32x4_extract_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 4) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .f32x4_extract_lane = .{
@@ -1344,8 +1427,8 @@ pub fn lowerSimd(
         .f32x4_replace_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 4) return error.InvalidBytecode;
-            const val = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .f32x4_replace_lane = .{
@@ -1359,7 +1442,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .f64x2_splat => {
-            const val = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .f64x2_splat = val },
@@ -1371,7 +1454,7 @@ pub fn lowerSimd(
         .f64x2_extract_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 2) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .f64x2_extract_lane = .{
@@ -1386,8 +1469,8 @@ pub fn lowerSimd(
         .f64x2_replace_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 2) return error.InvalidBytecode;
-            const val = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .f64x2_replace_lane = .{
@@ -1401,7 +1484,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .i8x16_splat => {
-            const val = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i8x16_splat = val },
@@ -1415,7 +1498,7 @@ pub fn lowerSimd(
         => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 16) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const sign: ir.Inst.I8x16LaneSign = switch (simd_op) {
                 .i8x16_extract_lane_s => .signed,
@@ -1436,8 +1519,8 @@ pub fn lowerSimd(
         .i8x16_replace_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 16) return error.InvalidBytecode;
-            const val = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i8x16_replace_lane = .{
@@ -1451,7 +1534,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .i16x8_splat => {
-            const val = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i16x8_splat = val },
@@ -1465,7 +1548,7 @@ pub fn lowerSimd(
         => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 8) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const sign: ir.Inst.I16x8LaneSign = switch (simd_op) {
                 .i16x8_extract_lane_s => .signed,
@@ -1486,8 +1569,8 @@ pub fn lowerSimd(
         .i16x8_replace_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 8) return error.InvalidBytecode;
-            const val = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i16x8_replace_lane = .{
@@ -1501,7 +1584,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .i64x2_splat => {
-            const val = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i64x2_splat = val },
@@ -1513,7 +1596,7 @@ pub fn lowerSimd(
         .i64x2_extract_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 2) return error.InvalidBytecode;
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i64x2_extract_lane = .{
@@ -1528,8 +1611,8 @@ pub fn lowerSimd(
         .i64x2_replace_lane => {
             const lane_raw = try readByte(code, ip);
             if (lane_raw >= 2) return error.InvalidBytecode;
-            const val = safePop(vreg_stack);
-            const vector = safePop(vreg_stack);
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .i64x2_replace_lane = .{
@@ -1547,7 +1630,7 @@ pub fn lowerSimd(
         .i32x4_relaxed_trunc_f64x2_s_zero,
         .i32x4_relaxed_trunc_f64x2_u_zero,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const r_op: ir.Inst.SimdRelaxedUnaryOp = switch (simd_op) {
                 .i32x4_relaxed_trunc_f32x4_s => .i32x4_trunc_f32x4_s,
@@ -1571,8 +1654,8 @@ pub fn lowerSimd(
         .i16x8_relaxed_q15mulr_s,
         .i16x8_relaxed_dot_i8x16_i7x16_s,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const r_op: ir.Inst.SimdRelaxedBinaryOp = switch (simd_op) {
                 .i8x16_relaxed_swizzle => .i8x16_swizzle,
@@ -1601,9 +1684,9 @@ pub fn lowerSimd(
         .i64x2_relaxed_laneselect,
         .i32x4_relaxed_dot_i8x16_i7x16_add_s,
         => {
-            const c = safePop(vreg_stack);
-            const b = safePop(vreg_stack);
-            const a = safePop(vreg_stack);
+            const c = popValidated(vreg_stack);
+            const b = popValidated(vreg_stack);
+            const a = popValidated(vreg_stack);
             const dest = ir_func.newVReg();
             const r_op: ir.Inst.SimdRelaxedTernaryOp = switch (simd_op) {
                 .f32x4_relaxed_madd => .f32x4_madd,

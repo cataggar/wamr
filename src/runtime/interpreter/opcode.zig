@@ -938,6 +938,42 @@ pub const SimdOpcode = enum(u32) {
     _,
 };
 
+pub fn isValidSimdSubopcode(sub: u32) bool {
+    return switch (sub) {
+        0x00...0x99,
+        0x9B...0xA1,
+        0xA3,
+        0xA4,
+        0xA7...0xAE,
+        0xB1,
+        0xB5...0xBA,
+        0xBC...0xC1,
+        0xC3,
+        0xC4,
+        0xC7...0xCE,
+        0xD1,
+        0xD5...0xE1,
+        0xE3...0xED,
+        0xEF...0x113,
+        => true,
+        else => false,
+    };
+}
+
+test "SIMD subopcode validation matches declared and reserved values" {
+    inline for (@typeInfo(SimdOpcode).@"enum".field_values) |value| {
+        try std.testing.expect(isValidSimdSubopcode(value));
+    }
+    const reserved = [_]u32{
+        0x9A,  0xA2, 0xA5, 0xA6, 0xAF, 0xB0, 0xB2, 0xB3, 0xB4, 0xBB,
+        0xC2,  0xC5, 0xC6, 0xCF, 0xD0, 0xD2, 0xD3, 0xD4, 0xE2, 0xEE,
+        0x114,
+    };
+    for (reserved) |sub| {
+        try std.testing.expect(!isValidSimdSubopcode(sub));
+    }
+}
+
 /// Extended opcodes after the 0xFE prefix byte (threads / atomics).
 pub const AtomicOpcode = enum(u32) {
     // ──── Wait / notify ────
