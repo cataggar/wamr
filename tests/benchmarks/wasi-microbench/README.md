@@ -59,11 +59,10 @@ When an intentional perf change lands, follow the recipe under
 ## CI
 
 [`.github/workflows/wasi-microbench.yml`](../../../.github/workflows/wasi-microbench.yml)
-runs on pushes to main and PRs that touch `src/{component,runtime,wasi}/`,
-`build.zig`, `build.zig.zon`, this directory, or the workflow itself;
-it can also be dispatched manually.
-The benchmark no longer uses `continue-on-error`: a regression fails
-the workflow job whenever this path-filtered workflow runs, while the
-report artifact is still uploaded. Branch protection does not currently
-require this workflow context, so its failure does not by itself block
-every PR from merging.
+runs on pushes to `main` that touch `src/{component,runtime,wasi}/`,
+`build.zig`, `build.zig.zon`, this directory, or the workflow itself, and on
+demand via `workflow_dispatch` or `benchmarks.yml` (`suite=wasi-microbench`).
+It does not run automatically on pull requests (see issue #1148).
+The benchmark fails the workflow job when a regression exceeds the budget
+threshold, while still uploading the report artifact. Branch protection does
+not require this workflow context.

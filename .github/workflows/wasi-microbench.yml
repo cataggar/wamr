@@ -1,6 +1,6 @@
 name: WASI micro-bench
 
-# Per-PR + push-to-main host-path regression detector (#583, W11-6).
+# Post-merge (`main`) and on-demand host-path regression detector (#583, W11-6).
 #
 # Runs `zig build wasi-microbench` — drives executor →
 # `dispatchCanonBuiltin` → AsyncStream → host_driver across four hot
@@ -8,8 +8,9 @@ name: WASI micro-bench
 # via-stream) and compares medians against
 # `tests/benchmarks/wasi-microbench/budget.json`.
 #
-# The benchmark step is blocking whenever this path-filtered workflow
-# runs; branch protection does not currently require the context.
+# Triggered automatically on pushes to `main` touching WASI/component/runtime
+# paths, and on demand via `workflow_dispatch` or `benchmarks.yml`
+# (`suite=wasi-microbench`). Pass `pr_number` to post a report comment on a PR.
 # Calibrated from retained GitHub-hosted x86_64 reports on 2026-07-15.
 # See `docs/wasi.md` § "Updating the wasi-microbench budget".
 
@@ -24,33 +25,64 @@ on:
       - build.zig.zon
       - tests/benchmarks/wasi-microbench/**
       - .github/workflows/wasi-microbench.yml
-  pull_request:
-    paths:
-      - src/component/**
-      - src/runtime/**
-      - src/wasi/**
-      - build.zig
-      - build.zig.zon
-      - tests/benchmarks/wasi-microbench/**
-      - .github/workflows/wasi-microbench.yml
   workflow_dispatch:
     inputs:
+      target:
+        description: "Target git ref to benchmark"
+        required: false
+        type: string
+        default: "HEAD"
       samples:
         description: "Samples per scenario"
         required: false
+        type: string
         default: "10"
       warmup:
         description: "Discarded warmup samples per scenario"
         required: false
+        type: string
         default: "2"
       threshold_pct:
         description: "Regression threshold in % over budget median"
         required: false
+        type: string
         default: "10"
+      pr_number:
+        description: "Optional PR number to post report comment on"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      target:
+        description: "Target git ref to benchmark"
+        required: false
+        type: string
+        default: "HEAD"
+      samples:
+        description: "Samples per scenario"
+        required: false
+        type: string
+        default: "10"
+      warmup:
+        description: "Discarded warmup samples per scenario"
+        required: false
+        type: string
+        default: "2"
+      threshold_pct:
+        description: "Regression threshold in % over budget median"
+        required: false
+        type: string
+        default: "10"
+      pr_number:
+        description: "Optional PR number to post report comment on"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
-  group: wasi-microbench-${{ github.ref }}
-  cancel-in-progress: true
+  group: wasi-microbench-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -63,6 +95,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 1 || 0 }}
+
+      - name: Check out requested target ref
+        if: inputs.target != '' && inputs.target != 'HEAD'
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          target_sha="$(git rev-parse --verify --end-of-options "${TARGET}^{commit}")"
+          git checkout --quiet --detach "$target_sha"
 
       - name: Install Zig 0.17.1
         uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
@@ -80,9 +123,9 @@ jobs:
       - name: Run wasi-microbench
         id: bench
         env:
-          SAMPLES: ${{ github.event.inputs.samples || '10' }}
-          WARMUP: ${{ github.event.inputs.warmup || '2' }}
-          THRESHOLD: ${{ github.event.inputs.threshold_pct || '10' }}
+          SAMPLES: ${{ inputs.samples || '10' }}
+          WARMUP: ${{ inputs.warmup || '2' }}
+          THRESHOLD: ${{ inputs.threshold_pct || '10' }}
         run: |
           mkdir -p wasi-microbench-out
           zig build wasi-microbench -- \
@@ -92,6 +135,19 @@ jobs:
             --json    wasi-microbench-out/report.json \
             | tee wasi-microbench-out/report.txt
 
+      - name: Append report to job summary
+        if: always()
+        run: |
+          if [ -f wasi-microbench-out/report.txt ]; then
+            {
+              echo "## WASI micro-bench"
+              echo
+              echo '```'
+              cat wasi-microbench-out/report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -100,6 +156,38 @@ jobs:
           path: wasi-microbench-out/
           if-no-files-found: ignore
           retention-days: 90
+
+      - name: Comment on PR
+        if: always() && inputs.pr_number != ''
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+            const prRaw = (process.env.PR_NUMBER || '').trim();
+            if (!/^[1-9][0-9]*$/.test(prRaw)) {
+              core.setFailed(`Invalid pr_number: ${prRaw}`);
+              return;
+            }
+            const reportPath = 'wasi-microbench-out/report.txt';
+            if (!fs.existsSync(reportPath)) {
+              core.warning('wasi-microbench report was not produced');
+              return;
+            }
+            const body = [
+              '## ⚡ WASI micro-bench',
+              '',
+              '```',
+              fs.readFileSync(reportPath, 'utf8').trimEnd(),
+              '```',
+            ].join('\n');
+            await github.rest.issues.createComment({
+              issue_number: Number(prRaw),
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
 
       - name: Annotate regression
         if: failure() && steps.bench.outcome == 'failure'

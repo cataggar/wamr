@@ -1,31 +1,11 @@
 name: WASI thread benchmark
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' &&
-      format('WASI thread cohort-{0}-{1}-{2}',
-        inputs.cohort_id, inputs.cohort_sequence, inputs.cohort_partition) ||
-      format('WASI thread {0}', github.event_name) }}
+  ${{ format('WASI thread cohort-{0}-{1}-{2}',
+        inputs.cohort_id || 'manual',
+        inputs.cohort_sequence || '0',
+        inputs.cohort_partition || 'unsplit') }}
 
 on:
-  pull_request:
-  push:
-    branches: [main]
-    paths: &benchmark-paths
-      - build.zig
-      - src/main.zig
-      - src/compiler/**
-      - src/platform/**
-      - src/runtime/**
-      - src/wasi/**
-      - scripts/benchmark_schema.zig
-      - scripts/benchmark_stats.zig
-      - scripts/bench_wasi_threads.zig
-      - scripts/wasi_thread_bench_spec.zig
-      - scripts/wasi_thread_bench_sizing.zig
-      - scripts/wasi_thread_bench_runner.zig
-      - scripts/wasi_thread_bench_report.zig
-      - scripts/wasi_thread_cohort.zig
-      - tests/benchmarks/wasi-threads/**
-      - .github/workflows/wasi-thread-bench.yml
   workflow_dispatch:
     inputs:
       baseline_sha:
@@ -64,16 +44,48 @@ on:
       cohort_partition:
         description: "Predeclared training/holdout partition, or unsplit"
         default: unsplit
+  workflow_call:
+    inputs:
+      baseline_sha:
+        description: "Immutable 40-character lowercase baseline commit SHA"
+        required: true
+        type: string
+      candidate_sha:
+        description: "Immutable 40-character lowercase candidate commit SHA"
+        required: true
+        type: string
+      purpose:
+        description: "Explicit paired comparison purpose (noise-calibration or candidate-evaluation)"
+        required: false
+        type: string
+        default: candidate-evaluation
+      profile:
+        description: "Measurement profile (authoritative or smoke)"
+        required: false
+        type: string
+        default: smoke
+      warmups:
+        description: "Discarded paired warmups"
+        required: false
+        type: string
+        default: "1"
+      samples:
+        description: "Measured paired samples (must be positive and divisible by 4)"
+        required: false
+        type: string
+        default: "4"
+      pr_number:
+        description: "Optional PR number to post report comment on"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: >-
-    ${{ github.event_name == 'workflow_dispatch' &&
-        inputs.runner_target == 'trusted-calibration' &&
+    ${{ inputs.runner_target == 'trusted-calibration' &&
         format('wasi-thread-temp-runner-{0}-{1}', inputs.cohort_id || github.run_id, inputs.cohort_sequence || github.run_attempt) ||
-        github.event_name == 'workflow_dispatch' &&
-        format('wasi-thread-authoritative-{0}', github.run_id) ||
-        format('wasi-thread-bench-{0}', github.ref) }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+        format('wasi-thread-authoritative-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -85,7 +97,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      pull-requests: read
     outputs:
       should_run: ${{ steps.revisions.outputs.should_run }}
       baseline_sha: ${{ steps.revisions.outputs.baseline_sha }}
@@ -109,61 +120,26 @@ jobs:
         id: revisions
         env:
           EVENT: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           REF: ${{ github.ref }}
           CURRENT_SHA: ${{ github.sha }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
           INPUT_BASELINE_SHA: ${{ inputs.baseline_sha }}
           INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           INPUT_PURPOSE: ${{ inputs.purpose }}
           INPUT_PROFILE: ${{ inputs.profile }}
           INPUT_WARMUPS: ${{ inputs.warmups }}
           INPUT_SAMPLES: ${{ inputs.samples }}
-          INPUT_RUNNER_TARGET: ${{ inputs.runner_target }}
+          INPUT_RUNNER_TARGET: ${{ inputs.runner_target || 'github-hosted' }}
         run: |
           set -euo pipefail
           SHOULD_RUN=true
           case "$EVENT" in
-            workflow_dispatch)
+            workflow_dispatch|workflow_call)
               BASELINE_SHA="$INPUT_BASELINE_SHA"
               CANDIDATE_SHA="$INPUT_CANDIDATE_SHA"
               PURPOSE="$INPUT_PURPOSE"
               PROFILE="$INPUT_PROFILE"
               WARMUPS="$INPUT_WARMUPS"
               SAMPLES="$INPUT_SAMPLES"
-              ;;
-            pull_request)
-              SHOULD_RUN=false
-              while IFS= read -r FILE; do
-                case "$FILE" in
-                  build.zig|src/main.zig|src/compiler/*|src/platform/*|src/runtime/*|src/wasi/*|scripts/benchmark_schema.zig|scripts/benchmark_stats.zig|scripts/bench_wasi_threads.zig|scripts/wasi_thread_bench_*.zig|scripts/wasi_thread_cohort.zig|tests/benchmarks/wasi-threads/*|.github/workflows/wasi-thread-bench.yml)
-                    SHOULD_RUN=true
-                    break
-                    ;;
-                esac
-              done < <(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --paginate --jq '.[].filename')
-              BASELINE_SHA="$PR_BASE_SHA"
-              CANDIDATE_SHA="$CURRENT_SHA"
-              PURPOSE=candidate-evaluation
-              PROFILE=smoke
-              WARMUPS=1
-              SAMPLES=4
-              ;;
-            push)
-              CANDIDATE_SHA="$CURRENT_SHA"
-              if [[ "$PUSH_BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-                 [ "$PUSH_BEFORE_SHA" != 0000000000000000000000000000000000000000 ]; then
-                BASELINE_SHA="$PUSH_BEFORE_SHA"
-                PURPOSE=candidate-evaluation
-              else
-                BASELINE_SHA="$CURRENT_SHA"
-                PURPOSE=noise-calibration
-              fi
-              PROFILE=smoke
-              WARMUPS=1
-              SAMPLES=4
               ;;
             *)
               echo "unsupported event: $EVENT" >&2
@@ -249,8 +225,7 @@ jobs:
   benchmark:
     if: >-
       needs.prepare.outputs.should_run == 'true' &&
-      (github.event_name != 'workflow_dispatch' ||
-       inputs.runner_target == 'github-hosted')
+      inputs.runner_target != 'trusted-calibration'
     needs: prepare
     timeout-minutes: 330
     permissions:
@@ -707,7 +682,7 @@ jobs:
           rm -rf -- "$EXPECTED_ROOT" || { sleep 1; rm -rf -- "$EXPECTED_ROOT"; }
 
   comment:
-    if: always() && github.event_name == 'pull_request'
+    if: always() && inputs.pr_number != ''
     needs: benchmark
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -724,45 +699,29 @@ jobs:
           path: retained-report
 
       - name: Comment with paired smoke report
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
             const fs = require('fs');
+            const prRaw = (process.env.PR_NUMBER || '').trim();
+            if (!/^[1-9][0-9]*$/.test(prRaw)) {
+              core.setFailed(`Invalid pr_number: ${prRaw}`);
+              return;
+            }
             const path = 'retained-report/report.md';
             if (!fs.existsSync(path)) {
               core.warning('thread benchmark report was not produced');
               return;
             }
             await github.rest.issues.createComment({
-              issue_number: context.issue.number,
+              issue_number: Number(prRaw),
               owner: context.repo.owner,
               repo: context.repo.repo,
               body: [
-                '> **PR smoke report:** calibrated v34 budgets are enforced in `tests/benchmarks/wasi-threads/budget.json` (`calibrated: true, enforcement: true`) for authoritative `candidate-evaluation` runs.',
+                '> **On-demand WASI thread benchmark report:** calibrated v34 budgets are enforced in `tests/benchmarks/wasi-threads/budget.json` (`calibrated: true, enforcement: true`) for authoritative `candidate-evaluation` runs.',
                 '',
                 fs.readFileSync(path, 'utf8'),
               ].join('\n'),
             });
-
-  wasi-thread-bench-gate:
-    name: WASI thread benchmark
-    if: always() && !cancelled() && github.event_name != 'workflow_dispatch'
-    needs: [prepare, benchmark]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    steps:
-      - name: Check WASI thread benchmark gate
-        run: |
-          if [ "${{ needs.prepare.result }}" != "success" ]; then
-            echo "::error::WASI thread benchmark preparation failed (${{ needs.prepare.result }})"
-            exit 1
-          fi
-          if [ "${{ needs.prepare.outputs.should_run }}" = "true" ] && [ "${{ needs.benchmark.result }}" != "success" ]; then
-            echo "::error::WASI thread benchmark failed (${{ needs.benchmark.result }})"
-            exit 1
-          fi
-          if [ "${{ needs.prepare.outputs.should_run }}" != "true" ] && [ "${{ needs.benchmark.result }}" != "skipped" ]; then
-            echo "::error::Unexpected WASI thread benchmark state (${{ needs.benchmark.result }})"
-            exit 1
-          fi
-          echo "WASI thread benchmark gate satisfied"

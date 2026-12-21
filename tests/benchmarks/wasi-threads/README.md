@@ -708,7 +708,9 @@ zig run scripts/bench_wasi_threads.zig -- \
 
 ## Hosted calibration, dispatch security, and cohorts
 
-The workflow is path-filtered/manual: PR and `main` push smoke runs and
+The workflow is manual / on-demand (dispatched directly via `workflow_dispatch`
+or through `benchmarks.yml` with `suite=wasi-threads`; it no longer runs
+automatically on PRs or `main` pushes — see issue #1148). Smoke runs and
 `noise-calibration` runs use `--no-budget`, whereas authoritative
 `candidate-evaluation` runs enforce `tests/benchmarks/wasi-threads/budget.json`
 (`"calibrated": true, "enforcement": true`), and the unit test suite verifies
@@ -716,14 +718,11 @@ the enforced budget against passing candidate reports, deliberate regressions,
 and uncalibrated CPU models on every run.
 
 A successful hosted smoke run validates only smoke coverage; it does not
-validate the 88-pilot authoritative profile. This change requires a full
-hosted authoritative run before merge.
+validate the 88-pilot authoritative profile. Authoritative candidate evaluation
+requires a full hosted authoritative run.
 
-Pull requests and `main` pushes use GitHub-hosted x86_64 and AArch64 runners
-only. A PR compares its trustworthy base commit with the tested merge commit. A
-push compares the valid `before` commit with the current commit; branch creation
-or another all-zero/invalid `before` value safely becomes an explicit same-SHA
-`noise-calibration`. Both revisions are checked out into distinct directories,
+On-demand hosted runs use GitHub-hosted x86_64 and AArch64 runners only and
+compare explicit immutable baseline and candidate SHAs. Both revisions are checked out into distinct directories,
 even for same-SHA calibration, and each checked-out commit is verified before
 any benchmark code runs. Benchmark output, SDK files, and caches live in an
 explicit run/attempt/platform directory under `RUNNER_TEMP`; reports upload

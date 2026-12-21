@@ -655,12 +655,11 @@ read/write-via-stream — and fails when the median sample exceeds the
 per-scenario budget in
 [`tests/benchmarks/wasi-microbench/budget.json`](../tests/benchmarks/wasi-microbench/budget.json)
 by more than the regression threshold (default +10 %). CI lives at
-[`.github/workflows/wasi-microbench.yml`](../.github/workflows/wasi-microbench.yml)
-and the benchmark is blocking within that job whenever the
-path-filtered workflow runs. Its report artifact is uploaded even when
-the benchmark fails. Branch protection does not currently require this
-workflow context, so the failure does not by itself prevent every PR
-from merging.
+[`.github/workflows/wasi-microbench.yml`](../.github/workflows/wasi-microbench.yml),
+runs on pushes to `main` (path-filtered) and on demand via `workflow_dispatch`
+or `benchmarks.yml`, and is blocking within that job whenever it runs. Its
+report artifact is uploaded even when the benchmark fails. Branch protection
+does not require this workflow context.
 
 The current baseline was calibrated on 2026-07-15 from all 98 retained
 successful `ubuntu-22.04` x86_64 workflow artifact reports in the latest
@@ -717,12 +716,12 @@ guest-monotonic, barrier-corrected kernel intervals; host process wall time is
 diagnostic only, and spawn/join is a separately labelled lifecycle metric.
 The original #979 whole-process measurements are not valid throughput or
 cancel-poll evidence.
-The path-filtered/manual
+The on-demand
 [`wasi-thread-bench` workflow](../.github/workflows/wasi-thread-bench.yml)
-retains raw JSON reports. Its budget remains explicitly uncalibrated until the
-corrected harness passes independent review and the immutable hosted x86_64 and
-AArch64 cohort described in the benchmark README exists; the workflow must
-continue passing `--no-budget` until then.
+(also callable via `benchmarks.yml` with `suite=wasi-threads`)
+retains raw JSON reports. Smoke and noise-calibration runs pass `--no-budget`,
+while authoritative `candidate-evaluation` runs enforce
+`tests/benchmarks/wasi-threads/budget.json`.
 
 ## Roadmap
 

@@ -1,7 +1,10 @@
 name: CoreMark (x86_64)
 
-# Per-PR CoreMark comparison on a GitHub-hosted x86_64 runner.
-# Runs `scripts/bench_coremark.zig` against the PR base, posts a delta table.
+# On-demand CoreMark and loop-pass comparison on a GitHub-hosted x86_64 runner.
+# Runs `scripts/bench_coremark.zig` and `scripts/bench_loop_passes.zig` against
+# the requested baseline ref. Trigger directly via `workflow_dispatch` or
+# through `benchmarks.yml` (`suite=coremark`). Pass `pr_number` to comment the
+# delta table on a pull request.
 
 on:
   workflow_dispatch:
@@ -9,26 +12,61 @@ on:
       baseline:
         description: "CoreMark baseline git ref"
         required: false
+        type: string
         default: "origin/main"
       loop_baseline:
         description: "Loop-pass baseline git ref"
         required: false
+        type: string
         default: "02276b06fb2ee10ba65c274ec8ac55734eb6404f"
       target:
         description: "Target git ref"
         required: false
+        type: string
         default: "HEAD"
       runs:
         description: "Runs per ref"
         required: false
+        type: string
         default: "3"
-  pull_request:
+      pr_number:
+        description: "Optional PR number to post comparison comment on"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      baseline:
+        description: "CoreMark baseline git ref"
+        required: false
+        type: string
+        default: "origin/main"
+      loop_baseline:
+        description: "Loop-pass baseline git ref"
+        required: false
+        type: string
+        default: "02276b06fb2ee10ba65c274ec8ac55734eb6404f"
+      target:
+        description: "Target git ref"
+        required: false
+        type: string
+        default: "HEAD"
+      runs:
+        description: "Runs per ref"
+        required: false
+        type: string
+        default: "3"
+      pr_number:
+        description: "Optional PR number to post comparison comment on"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   # Serialize per branch: parallel CoreMark invocations on the same runner
   # would contend on cores and skew results.
-  group: coremark-x86_64-${{ github.ref }}
-  cancel-in-progress: true
+  group: coremark-x86_64-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,39 +74,8 @@ permissions:
   pull-requests: write
 
 jobs:
-  changes:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    outputs:
-      should_run: ${{ steps.filter.outputs.should_run }}
-    steps:
-      - name: Check whether CoreMark x86_64 paths changed
-        id: filter
-        env:
-          EVENT: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT" != "pull_request" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          SHOULD_RUN=false
-          while IFS= read -r FILE; do
-            case "$FILE" in
-              src/compiler/*|src/runtime/*|tests/benchmarks/coremark/*|tests/benchmarks/loop-passes/*|scripts/bench_coremark.zig|scripts/bench_loop*.zig|.github/workflows/coremark-x86_64.yml)
-                SHOULD_RUN=true
-                break
-                ;;
-            esac
-          done < <(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --paginate --jq '.[].filename')
-          echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
-
   benchmark:
     name: CoreMark benchmark (x86_64)
-    needs: changes
-    if: needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -101,22 +108,17 @@ jobs:
       - name: Resolve refs
         id: refs
         env:
-          EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          INPUT_BASELINE: ${{ github.event.inputs.baseline }}
-          INPUT_LOOP_BASELINE: ${{ github.event.inputs.loop_baseline }}
-          INPUT_TARGET: ${{ github.event.inputs.target }}
+          INPUT_BASELINE: ${{ inputs.baseline }}
+          INPUT_LOOP_BASELINE: ${{ inputs.loop_baseline }}
+          INPUT_TARGET: ${{ inputs.target }}
         run: |
-          if [ "$EVENT" = "pull_request" ]; then
-            echo "baseline=$BASE_SHA" >> "$GITHUB_OUTPUT"
-            echo "loop_baseline=02276b06fb2ee10ba65c274ec8ac55734eb6404f" >> "$GITHUB_OUTPUT"
-            echo "target=$HEAD_SHA"   >> "$GITHUB_OUTPUT"
-          else
-            echo "baseline=${INPUT_BASELINE:-origin/main}" >> "$GITHUB_OUTPUT"
-            echo "loop_baseline=${INPUT_LOOP_BASELINE:-02276b06fb2ee10ba65c274ec8ac55734eb6404f}" >> "$GITHUB_OUTPUT"
-            echo "target=${INPUT_TARGET:-HEAD}"            >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          baseline_sha="$(git rev-parse --verify --end-of-options "${INPUT_BASELINE:-origin/main}^{commit}")"
+          loop_baseline_sha="$(git rev-parse --verify --end-of-options "${INPUT_LOOP_BASELINE:-02276b06fb2ee10ba65c274ec8ac55734eb6404f}^{commit}")"
+          target_sha="$(git rev-parse --verify --end-of-options "${INPUT_TARGET:-HEAD}^{commit}")"
+          echo "baseline=$baseline_sha"           >> "$GITHUB_OUTPUT"
+          echo "loop_baseline=$loop_baseline_sha" >> "$GITHUB_OUTPUT"
+          echo "target=$target_sha"               >> "$GITHUB_OUTPUT"
 
       - name: Run CoreMark comparison
         id: bench
@@ -124,7 +126,7 @@ jobs:
         env:
           BASELINE: ${{ steps.refs.outputs.baseline }}
           TARGET: ${{ steps.refs.outputs.target }}
-          RUNS: ${{ github.event.inputs.runs || '3' }}
+          RUNS: ${{ inputs.runs || '3' }}
         run: |
           # Match the aarch64 gate's tolerance band; CoreMark variance on
           # GitHub-hosted runners is comfortably wider than 0%.
@@ -155,6 +157,16 @@ jobs:
             --out      loop-passes-table.md \
             --emit     github
 
+      - name: Append reports to job summary
+        if: always()
+        run: |
+          for file in coremark-table.md loop-passes-table.md; do
+            if [ -f "$file" ]; then
+              cat "$file" >> "$GITHUB_STEP_SUMMARY"
+              echo >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
       - name: Upload table
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -167,11 +179,18 @@ jobs:
           retention-days: 90
 
       - name: Comment on PR
-        if: always() && github.event_name == 'pull_request'
+        if: always() && inputs.pr_number != ''
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
             const fs = require('fs');
+            const prRaw = (process.env.PR_NUMBER || '').trim();
+            if (!/^[1-9][0-9]*$/.test(prRaw)) {
+              core.setFailed(`Invalid pr_number: ${prRaw}`);
+              return;
+            }
             const reports = ['coremark-table.md', 'loop-passes-table.md']
               .filter(file => fs.existsSync(file))
               .map(file => fs.readFileSync(file, 'utf8'));
@@ -181,7 +200,7 @@ jobs:
             }
             const body = reports.join('\n\n');
             await github.rest.issues.createComment({
-              issue_number: context.issue.number,
+              issue_number: Number(prRaw),
               owner: context.repo.owner,
               repo: context.repo.repo,
               body,
@@ -190,24 +209,3 @@ jobs:
       - name: Fail on benchmark regression
         if: steps.bench.outcome == 'failure' || steps.loop_bench.outcome == 'failure'
         run: exit 1
-
-  coremark:
-    runs-on: ubuntu-26.04
-    needs: [changes, benchmark]
-    if: always() && !cancelled()
-    steps:
-      - name: Check CoreMark (x86_64) gate
-        run: |
-          if [ "${{ needs.changes.result }}" != "success" ]; then
-            echo "::error::CoreMark x86_64 path filter failed"
-            exit 1
-          fi
-          if [ "${{ needs.changes.outputs.should_run }}" = "true" ] && [ "${{ needs.benchmark.result }}" != "success" ]; then
-            echo "::error::CoreMark (x86_64) benchmark failed (${{ needs.benchmark.result }})"
-            exit 1
-          fi
-          if [ "${{ needs.changes.outputs.should_run }}" != "true" ] && [ "${{ needs.benchmark.result }}" != "skipped" ]; then
-            echo "::error::Unexpected CoreMark (x86_64) benchmark state (${{ needs.benchmark.result }})"
-            exit 1
-          fi
-          echo "CoreMark (x86_64) gate satisfied"
