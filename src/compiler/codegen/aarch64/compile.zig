@@ -2135,6 +2135,24 @@ pub fn compileFunctionImpl(
                     // void; retain their real value type for ABI validation.
                     .iconst_32 => .i32,
                     .iconst_64 => .i64,
+                    .eq,
+                    .ne,
+                    .lt_s,
+                    .lt_u,
+                    .gt_s,
+                    .gt_u,
+                    .le_s,
+                    .le_u,
+                    .ge_s,
+                    .ge_u,
+                    .eqz,
+                    .f_eq,
+                    .f_ne,
+                    .f_lt,
+                    .f_gt,
+                    .f_le,
+                    .f_ge,
+                    => .i32,
                     else => inst.type,
                 };
                 try vreg_types.put(dest, ty);
@@ -15309,6 +15327,31 @@ test "compileFunction: ret_multi validates declared result types" {
             .result_types = &.{ .i32, .i64 },
         }, allocator),
     );
+}
+
+test "compileFunction: float comparison return is typed i32" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+
+    const b = try func.newBlock();
+    const lhs = func.newVReg();
+    const rhs = func.newVReg();
+    const cmp = func.newVReg();
+    try func.getBlock(b).append(.{ .op = .{ .fconst_32 = 1.0 }, .dest = lhs, .type = .f32 });
+    try func.getBlock(b).append(.{ .op = .{ .fconst_32 = 2.0 }, .dest = rhs, .type = .f32 });
+    try func.getBlock(b).append(.{
+        .op = .{ .f_lt = .{ .lhs = lhs, .rhs = rhs } },
+        .dest = cmp,
+        .type = .f32,
+    });
+    try func.getBlock(b).append(.{ .op = .{ .ret = cmp } });
+
+    const code = try compileFunctionImpl(&func, .{
+        .allocator = allocator,
+        .result_types = &.{.i32},
+    }, allocator);
+    defer allocator.free(code);
 }
 
 test "compileFunction: call_result validates declared result type" {

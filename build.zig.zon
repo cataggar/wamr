@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .wabt = .{
-            .url = "git+https://github.com/cataggar/wabt.git#840ea5be8eaf17935bc901a265feae62aad2fa8d",
-            .hash = "wabt-3.0.0-eK3F5tYkMgAVdG2-Yz4L4HheKI2mnzqSv4KvbJSRROUQ",
+            .url = "git+https://github.com/cataggar/wabt.git#18ecfceaf089653590ceeae2f0fe3adb5c627190",
+            .hash = "wabt-3.0.0-eK3F5gvyZwAlh0Zasv3GUtHpoCaRsXFqQyzcHNfi-Ul0",
         },
         .tls = .{
             .url = "https://github.com/cataggar/tls.zig/archive/481b2a677244b994d216eb02a73bad89623610a9.tar.gz",
