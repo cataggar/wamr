@@ -407,3 +407,62 @@ test "native C ABI executes exact typed result and retains copied artifact owner
     c_api.wamr_aot_destroy(handle.?);
     try equal(@as(usize, 0), state.pages.live);
 }
+test "native AOT real API: bulk memory.copy and memory.fill overlap, boundaries, and wraparound traps" {
+    var pages: Pages = .{};
+    const inst = try create(std.testing.allocator, &pages);
+    defer inst.deinit();
+    const mem = inst.memory();
+    const mem_len: u32 = @intCast(mem.len);
+
+    const seed = struct {
+        fn fill(buf: []u8) void {
+            for (buf, 0..) |*slot, i| {
+                slot.* = @truncate((i *% 29 +% 7) & 0xFF);
+            }
+        }
+    }.fill;
+
+    // Forward overlapping copy (dst < src < dst + len).
+    seed(mem);
+    var expected = try std.testing.allocator.dupe(u8, mem);
+    defer std.testing.allocator.free(expected);
+    for (0..4096) |i| expected[2048 + i] = mem[2065 + i];
+    try equal(@as(usize, 0), (try inst.call("mem_copy", &.{ .{ .i32 = 2048 }, .{ .i32 = 2065 }, .{ .i32 = 4096 } }, &.{})).returned);
+    try std.testing.expectEqualSlices(u8, expected, mem);
+
+    // Backward overlapping copy (src < dst < src + len).
+    seed(mem);
+    @memcpy(expected, mem);
+    var bi: usize = 4096;
+    while (bi > 0) {
+        bi -= 1;
+        expected[2065 + bi] = mem[2048 + bi];
+    }
+    try equal(@as(usize, 0), (try inst.call("mem_copy", &.{ .{ .i32 = 2065 }, .{ .i32 = 2048 }, .{ .i32 = 4096 } }, &.{})).returned);
+    try std.testing.expectEqualSlices(u8, expected, mem);
+
+    // Non-overlapping copy and dynamic large fill.
+    seed(mem);
+    @memcpy(expected, mem);
+    @memcpy(expected[16384..][0..4096], mem[4096..][0..4096]);
+    try equal(@as(usize, 0), (try inst.call("mem_copy", &.{ .{ .i32 = 16384 }, .{ .i32 = 4096 }, .{ .i32 = 4096 } }, &.{})).returned);
+    try std.testing.expectEqualSlices(u8, expected, mem);
+
+    try equal(@as(usize, 0), (try inst.call("mem_fill", &.{ .{ .i32 = 8192 }, .{ .i32 = 0x5C }, .{ .i32 = 4096 } }, &.{})).returned);
+    for (mem[8192 .. 8192 + 4096]) |b| try equal(@as(u8, 0x5C), b);
+
+    // Self-copy in-bounds and exact-end copies succeed; OOB and u32 wraparound trap.
+    seed(mem);
+    @memcpy(expected, mem);
+    try equal(@as(usize, 0), (try inst.call("mem_copy", &.{ .{ .i32 = 4096 }, .{ .i32 = 4096 }, .{ .i32 = 4096 } }, &.{})).returned);
+    try std.testing.expectEqualSlices(u8, expected, mem);
+    try equal(@as(usize, 0), (try inst.call("mem_copy", &.{ .{ .i32 = @bitCast(mem_len) }, .{ .i32 = @bitCast(mem_len) }, .{ .i32 = 0 } }, &.{})).returned);
+    try equal(@as(usize, 0), (try inst.call("mem_fill", &.{ .{ .i32 = @bitCast(mem_len) }, .{ .i32 = 0xAA }, .{ .i32 = 0 } }, &.{})).returned);
+
+    try equal(api.Trap.out_of_bounds_memory, (try inst.call("mem_copy", &.{ .{ .i32 = @bitCast(mem_len) }, .{ .i32 = 0 }, .{ .i32 = 1 } }, &.{})).trap);
+    try equal(api.Trap.out_of_bounds_memory, (try inst.call("mem_copy", &.{ .{ .i32 = 0 }, .{ .i32 = @bitCast(mem_len) }, .{ .i32 = 1 } }, &.{})).trap);
+    try equal(api.Trap.out_of_bounds_memory, (try inst.call("mem_copy", &.{ .{ .i32 = @bitCast(@as(u32, 0xFFFF_FFF0)) }, .{ .i32 = 0 }, .{ .i32 = 0x20 } }, &.{})).trap);
+    try equal(api.Trap.out_of_bounds_memory, (try inst.call("mem_copy", &.{ .{ .i32 = 0 }, .{ .i32 = @bitCast(@as(u32, 0xFFFF_FFF0)) }, .{ .i32 = 0x20 } }, &.{})).trap);
+    try equal(api.Trap.out_of_bounds_memory, (try inst.call("mem_fill", &.{ .{ .i32 = @bitCast(mem_len) }, .{ .i32 = 0xAA }, .{ .i32 = 1 } }, &.{})).trap);
+    try equal(api.Trap.out_of_bounds_memory, (try inst.call("mem_fill", &.{ .{ .i32 = @bitCast(@as(u32, 0xFFFF_FFF0)) }, .{ .i32 = 0xAA }, .{ .i32 = 0x20 } }, &.{})).trap);
+}

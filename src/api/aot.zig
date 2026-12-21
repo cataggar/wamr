@@ -514,12 +514,14 @@ fn memoryGrow(ctx: *abi.VmCtx, delta: i32) callconv(.c) i32 {
 }
 fn memoryFill(ctx: *abi.VmCtx, dst: u32, val: u32, len: u32) callconv(.c) void {
     if (!inBounds(dst, len, ctx.memory_size)) trapOutOfBounds(ctx);
+    if (len == 0) return;
     @memset(owner(ctx).memory()[dst..][0..len], @truncate(val));
 }
 fn memoryCopy(ctx: *abi.VmCtx, dst: u32, src: u32, len: u32) callconv(.c) void {
     if (!inBounds(dst, len, ctx.memory_size) or !inBounds(src, len, ctx.memory_size)) trapOutOfBounds(ctx);
+    if (len == 0 or dst == src) return;
     const mem = owner(ctx).memory();
-    if (dst <= src) std.mem.copyForwards(u8, mem[dst..][0..len], mem[src..][0..len]) else std.mem.copyBackwards(u8, mem[dst..][0..len], mem[src..][0..len]);
+    @memmove(mem[dst..][0..len], mem[src..][0..len]);
 }
 fn memoryInit(ctx: *abi.VmCtx, segment_memory: u64, dst_src: u64, len: u32) callconv(.c) void {
     const self = owner(ctx);

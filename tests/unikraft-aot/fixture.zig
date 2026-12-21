@@ -70,3 +70,12 @@ export fn fail() void {
     host_fail();
     @as(*allowzero align(1) u32, @ptrFromInt(64)).* = 0xbad;
 }
+export fn mem_copy(dst: u32, src: u32, len: u32) void {
+    const d: [*]allowzero u8 = @ptrFromInt(dst);
+    const s: [*]allowzero const u8 = @ptrFromInt(src);
+    @memmove(d[0..len], s[0..len]);
+}
+export fn mem_fill(dst: u32, val: u8, len: u32) void {
+    const d: [*]allowzero u8 = @ptrFromInt(dst);
+    @memset(d[0..len], val);
+}

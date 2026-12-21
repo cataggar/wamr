@@ -6833,18 +6833,19 @@ fn compileInstRA(
             // REP STOSB: rdi=dst, al=val, rcx=len
             //
             // Bounds check semantics (wasm spec): trap if dst + len > mem_size.
+            // Stage all three operands into non-allocatable scratch registers
+            // (rcx=len, rax=dst, r10=val) before writing rdi so a fill value
+            // whose live range ends at this op in rdi cannot be clobbered by dst.
             const len_reg = try useVReg(code, alloc_result, mf.len, .rcx);
             try code.movRegReg32(.rcx, len_reg); // wasm lengths are u32
-            const dst_reg = try useVReg(code, alloc_result, mf.dst, .rdi);
-            try code.movRegReg32(.rdi, dst_reg); // wasm addresses are i32
-            // Bounds-check dst+len: uses rax for address and clobbers r11.
-            try code.movRegReg(.rax, .rdi);
+            const dst_reg = try useVReg(code, alloc_result, mf.dst, .rax);
+            try code.movRegReg32(.rax, dst_reg); // wasm addresses are u32
+            const val_reg = try useVReg(code, alloc_result, mf.val, .r10);
+            if (val_reg != .r10) try code.movRegReg32(.r10, val_reg);
+            // Bounds-check dst+len: uses rax + rcx, preserves rax/rcx/r10, clobbers r11.
             try emitMemBoundsCheckDynamic(code);
-            // Load fill value AFTER bounds check (emitMemBoundsCheckDynamic
-            // clobbers r11, so we can't stash the value there).
-            const val_reg = try useVReg(code, alloc_result, mf.val, .rax);
-            if (val_reg != .rax) try code.movRegReg(.rax, val_reg);
-            try code.addRegReg(.rdi, .r15); // rdi = mem_base + dst (r15 is pinned memory_base)
+            try code.leaRegBaseIndex64(.rdi, .r15, .rax); // rdi = mem_base + dst
+            try code.movRegReg32(.rax, .r10);
             try code.emitSlice(&.{ 0xF3, 0xAA }); // REP STOSB
         },
 
@@ -9406,6 +9407,33 @@ test "compileFunctionRA: large memory_fill emits REP STOSB" {
 
     // Should contain REP STOSB (F3 AA)
     try std.testing.expect(containsBytes(code, &.{ 0xF3, 0xAA }));
+}
+
+test "compileFunctionRA: dynamic memory_fill stages val before writing rdi" {
+    const allocator = std.testing.allocator;
+    // Params: dst (v0), val (v1), len (v2); return dst so dst stays live past
+    // memory_fill while val ends at memory_fill (and may live in rdi).
+    var func = ir.IrFunction.init(allocator, 3, 1, 3);
+    defer func.deinit();
+
+    const block_id = try func.newBlock();
+    const block = func.getBlock(block_id);
+    const dst = func.newVReg();
+    const val = func.newVReg();
+    const len = func.newVReg();
+    try block.append(.{ .op = .{ .local_get = 0 }, .dest = dst });
+    try block.append(.{ .op = .{ .local_get = 1 }, .dest = val });
+    try block.append(.{ .op = .{ .local_get = 2 }, .dest = len });
+    try block.append(.{ .op = .{ .memory_fill = .{ .dst = dst, .val = val, .len = len } } });
+    try block.append(.{ .op = .{ .ret = dst } });
+
+    const compile_result = try compileFunctionRA(&func, 0, allocator);
+    const code = compile_result.code;
+    defer allocator.free(compile_result.call_patches);
+    defer allocator.free(code);
+
+    // Must emit LEA rdi, [r15 + rax] (49 8D 3C 07) followed by MOV eax, r10d (44 89 D0) and REP STOSB (F3 AA).
+    try std.testing.expect(containsBytes(code, &.{ 0x49, 0x8D, 0x3C, 0x07, 0x44, 0x89, 0xD0, 0xF3, 0xAA }));
 }
 
 test "x86_64 clobber mask for REP STOSB tracks rdi alloc index" {

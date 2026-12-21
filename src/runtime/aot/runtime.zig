@@ -1617,15 +1617,11 @@ pub fn memCopyHelper(vmctx: *VmCtx, dst: u32, src: u32, len: u32) callconv(.c) v
             @ptrFromInt(vmctx.trap_oob_fn);
         trap_fn(vmctx);
     }
-    if (len == 0) return;
+    if (len == 0 or dst == src) return;
     const base: [*]u8 = @ptrFromInt(vmctx.memory_base);
     const d_slice = base[dst..@intCast(d_end)];
     const s_slice = base[src..@intCast(s_end)];
-    if (dst <= src) {
-        std.mem.copyForwards(u8, d_slice, s_slice);
-    } else {
-        std.mem.copyBackwards(u8, d_slice, s_slice);
-    }
+    @memmove(d_slice, s_slice);
 }
 
 /// AOT host helper for table.grow.
@@ -6637,4 +6633,155 @@ test "JitCodeCache: tracked eager mapping rejects a configured budget overrun" {
     // instance's code_base stays unset so `destroy` above is a clean no-op
     // on the code-mapping front.
     try std.testing.expectEqual(@as(?[*]const u8, null), inst.code_base);
+}
+
+test "memCopyHelper: overlapping, non-overlapping, zero-len boundary, and u32 wraparound traps" {
+    const TestTrap = struct {
+        threadlocal var jmp_buf: if (posix_trap_supported) trap_jmp.JmpBuf else void = undefined;
+        fn trapFn(_: *VmCtx) callconv(.c) noreturn {
+            if (comptime posix_trap_supported) {
+                trap_jmp.restore(&jmp_buf, 1);
+            }
+            @trap();
+        }
+        fn expectTrap(vmctx: *VmCtx, dst: u32, src: u32, len: u32) !void {
+            if (comptime !posix_trap_supported) return;
+            if (trap_jmp.capture(&jmp_buf) == 0) {
+                memCopyHelper(vmctx, dst, src, len);
+                return error.TestExpectedTrap;
+            }
+        }
+    };
+
+    var mem: [16384]u8 = undefined;
+    var vmctx: VmCtx = .{
+        .memory_base = @intFromPtr(&mem),
+        .memory_size = mem.len,
+        .trap_oob_fn = @intFromPtr(&TestTrap.trapFn),
+    };
+
+    const seedPattern = struct {
+        fn fill(buf: []u8) void {
+            for (buf, 0..) |*slot, i| {
+                slot.* = @truncate((i *% 37 +% 11) & 0xFF);
+            }
+        }
+    }.fill;
+
+    // 1. Forward overlapping copy (dst < src < dst + len): small (32 B) and multi-KB (8192 B).
+    for ([_]struct { dst: u32, src: u32, len: u32 }{
+        .{ .dst = 100, .src = 105, .len = 32 },
+        .{ .dst = 64, .src = 81, .len = 8192 },
+    }) |tc| {
+        seedPattern(&mem);
+        var expected: [16384]u8 = mem;
+        for (0..tc.len) |i| {
+            expected[tc.dst + i] = mem[tc.src + i];
+        }
+        memCopyHelper(&vmctx, tc.dst, tc.src, tc.len);
+        try std.testing.expectEqualSlices(u8, &expected, &mem);
+    }
+
+    // 2. Backward overlapping copy (src < dst < src + len): small (32 B) and multi-KB (8192 B).
+    for ([_]struct { dst: u32, src: u32, len: u32 }{
+        .{ .dst = 105, .src = 100, .len = 32 },
+        .{ .dst = 81, .src = 64, .len = 8192 },
+    }) |tc| {
+        seedPattern(&mem);
+        var expected: [16384]u8 = mem;
+        var i: usize = tc.len;
+        while (i > 0) {
+            i -= 1;
+            expected[tc.dst + i] = mem[tc.src + i];
+        }
+        memCopyHelper(&vmctx, tc.dst, tc.src, tc.len);
+        try std.testing.expectEqualSlices(u8, &expected, &mem);
+    }
+
+    // 3. Non-overlapping copy: small (13 B), medium (256 B), large (6144 B).
+    for ([_]struct { dst: u32, src: u32, len: u32 }{
+        .{ .dst = 200, .src = 10, .len = 13 },
+        .{ .dst = 1024, .src = 2048, .len = 256 },
+        .{ .dst = 9000, .src = 512, .len = 6144 },
+    }) |tc| {
+        seedPattern(&mem);
+        var expected: [16384]u8 = mem;
+        @memcpy(expected[tc.dst..][0..tc.len], mem[tc.src..][0..tc.len]);
+        memCopyHelper(&vmctx, tc.dst, tc.src, tc.len);
+        try std.testing.expectEqualSlices(u8, &expected, &mem);
+    }
+
+    // 4. Self-copy (dst == src) in-bounds is a no-op; zero-len at exact memory_size succeeds.
+    seedPattern(&mem);
+    const snapshot: [16384]u8 = mem;
+    memCopyHelper(&vmctx, 128, 128, 4096);
+    memCopyHelper(&vmctx, mem.len, mem.len, 0);
+    memCopyHelper(&vmctx, mem.len, 0, 0);
+    memCopyHelper(&vmctx, 0, mem.len, 0);
+    try std.testing.expectEqualSlices(u8, &snapshot, &mem);
+
+    // Zero-size memory with null base and len == 0 must succeed without dereferencing base.
+    var empty_vmctx: VmCtx = .{
+        .memory_base = 0,
+        .memory_size = 0,
+        .trap_oob_fn = @intFromPtr(&TestTrap.trapFn),
+    };
+    memCopyHelper(&empty_vmctx, 0, 0, 0);
+
+    // 5. Spec trap semantics: len == 0 past memory_size, OOB self-copy, and u32 wraparound.
+    try TestTrap.expectTrap(&vmctx, mem.len + 1, 0, 0);
+    try TestTrap.expectTrap(&vmctx, 0, mem.len + 1, 0);
+    try TestTrap.expectTrap(&vmctx, mem.len + 1, mem.len + 1, 0);
+    try TestTrap.expectTrap(&vmctx, mem.len - 4, mem.len - 4, 8);
+    try TestTrap.expectTrap(&vmctx, 0xFFFF_FFF0, 0, 0x20);
+    try TestTrap.expectTrap(&vmctx, 0, 0xFFFF_FFF0, 0x20);
+    try TestTrap.expectTrap(&vmctx, 0xFFFF_FFFF, 0, 0xFFFF_FFFF);
+    try TestTrap.expectTrap(&empty_vmctx, 1, 0, 0);
+}
+
+test "memFillHelper: dynamic large fill, zero-len boundary, and u32 wraparound traps" {
+    const TestTrap = struct {
+        threadlocal var jmp_buf: if (posix_trap_supported) trap_jmp.JmpBuf else void = undefined;
+        fn trapFn(_: *VmCtx) callconv(.c) noreturn {
+            if (comptime posix_trap_supported) {
+                trap_jmp.restore(&jmp_buf, 1);
+            }
+            @trap();
+        }
+        fn expectTrap(vmctx: *VmCtx, dst: u32, val: u32, len: u32) !void {
+            if (comptime !posix_trap_supported) return;
+            if (trap_jmp.capture(&jmp_buf) == 0) {
+                memFillHelper(vmctx, dst, val, len);
+                return error.TestExpectedTrap;
+            }
+        }
+    };
+
+    var mem: [16384]u8 = @splat(0x33);
+    var vmctx: VmCtx = .{
+        .memory_base = @intFromPtr(&mem),
+        .memory_size = mem.len,
+        .trap_oob_fn = @intFromPtr(&TestTrap.trapFn),
+    };
+
+    // Dynamic large fill with high bits set in val (must truncate to low byte 0xAB).
+    memFillHelper(&vmctx, 512, 0x1234_56AB, 8192);
+    for (mem[0..512]) |b| try std.testing.expectEqual(@as(u8, 0x33), b);
+    for (mem[512 .. 512 + 8192]) |b| try std.testing.expectEqual(@as(u8, 0xAB), b);
+    for (mem[512 + 8192 ..]) |b| try std.testing.expectEqual(@as(u8, 0x33), b);
+
+    // len == 0 at exact memory_size succeeds; empty memory at 0 succeeds.
+    memFillHelper(&vmctx, mem.len, 0xFF, 0);
+    var empty_vmctx: VmCtx = .{
+        .memory_base = 0,
+        .memory_size = 0,
+        .trap_oob_fn = @intFromPtr(&TestTrap.trapFn),
+    };
+    memFillHelper(&empty_vmctx, 0, 0xFF, 0);
+
+    // len == 0 past memory_size and u32 wraparound must trap.
+    try TestTrap.expectTrap(&vmctx, mem.len + 1, 0xFF, 0);
+    try TestTrap.expectTrap(&vmctx, 0xFFFF_FFF0, 0xFF, 0x20);
+    try TestTrap.expectTrap(&vmctx, 0xFFFF_FFFF, 0xFF, 0xFFFF_FFFF);
+    try TestTrap.expectTrap(&empty_vmctx, 1, 0xFF, 0);
 }
