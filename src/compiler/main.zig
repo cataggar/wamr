@@ -379,15 +379,14 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         }
     }
 
-    // #540: Route phi-resolution through register MOV instead of frame
-    // round-trip on aarch64. The IR op `parallel_copy`, codegen emitter
-    // (general parallel-copy sequentializer, #817), the loop-carried
-    // live-range fix (#818), and lowering pass
+    // #540/#798/#1112: Route scalar phi-resolution through register MOVs
+    // instead of frame round-trips on both aarch64 and x86_64. The IR op
+    // `parallel_copy`, per-backend parallel-copy sequentializers (#817,
+    // #1112), the loop-carried live-range fix (#818), and lowering pass
     // `coalescePhiLocalsToParallelCopy` (with the #820 lost-copy guard) are
-    // all implemented and unit-tested. x86_64 is out of scope and keeps the
-    // existing frameStore/frameLoad lowering. Shared with the in-process AOT
-    // harness via `passes.applyPostOptCodegenLowering` so the two paths
-    // can't drift (#808).
+    // shared with the component/JIT compile pipeline (`aot_compile.zig`) and
+    // the in-process AOT harness via `passes.applyPostOptCodegenLowering` so
+    // all codegen paths stay aligned (#808, #1144).
     passes.applyPostOptCodegenLowering(&ir_module, target_arch, allocator) catch |err| {
         std.debug.print("Error lowering phi parallel-copies: {}\n", .{err});
         std.process.exit(1);

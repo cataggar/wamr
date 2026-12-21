@@ -355,11 +355,12 @@ pub fn compileCoreWasmCached(
         lazy_entry_stubs = eligibility.needs_stub;
     }
 
+    const target_arch = if (config.unikraft_jit) passes.TargetArch.x86_64 else opts.target_arch;
+    const pass_lazy_skip: []const bool = if (opts.lazy_jit and opts.lazy_defer_passes) lazy_skip else &.{};
     if (opts.optimize) {
-        const pass_lazy_skip = if (opts.lazy_jit and opts.lazy_defer_passes) lazy_skip else &.{};
         _ = passes.runPassesWithOptions(
             &ir_module,
-            passes.passesForPreset(opts.target_arch, opts.pass_preset),
+            passes.passesForPreset(target_arch, opts.pass_preset),
             allocator,
             .{
                 // The default `opts.verify_mode` matches single-module
@@ -407,6 +408,17 @@ pub fn compileCoreWasmCached(
             return error.CoreCompileFailed;
         };
     }
+    // #540/#1144: Apply the same post-optimization codegen lowering
+    // (`coalescePhiLocalsToParallelCopy` on both aarch64 and x86_64) that
+    // `wamrc compile` runs, skipping deferred lazy-JIT functions whose
+    // per-function pipeline runs on first call in `LazyCompileDriver`.
+    try passes.applyPostOptCodegenLoweringWithSkipControlled(
+        &ir_module,
+        target_arch,
+        pass_lazy_skip,
+        opts.control,
+        allocator,
+    );
     try finishPhase(opts, &phase_start, "optimize_ns");
 
     // #761 Phase 2: drive codegen through the cache-aware path so a
@@ -447,7 +459,7 @@ pub fn compileCoreWasmCached(
         builtin.os.tag != .windows and
         builtin.os.tag != .wasi and
         builtin.os.tag != .freestanding;
-    const compiled: codegen_cache.CompileResultCached = switch (if (config.unikraft_jit) passes.TargetArch.x86_64 else opts.target_arch) {
+    const compiled: codegen_cache.CompileResultCached = switch (target_arch) {
         .aarch64 => aarch64_compile.compileModuleCachedWithOptions(&ir_module, cache_ctx.reuse, allocator, .{
             .codegen_timing = opts.codegen_timing,
             .spill_metric = opts.spill_metric,
@@ -821,28 +833,87 @@ fn finishPhase(opts: PrecompileOptions, start: *u64, comptime name: []const u8) 
 /// may call back into this driver — via `inst.lazy_jit.compile_fn` —
 /// any time up until `destroy()`).
 pub const LazyCompileDriver = struct {
+    pub const FuncPrepState = enum(u8) {
+        unstarted,
+        prepared,
+        poisoned,
+    };
+
     lazy_out: LazyJitOut,
     allocator: std.mem.Allocator,
+    /// Per-local-function IR preparation state (indexed by `local_idx`).
+    /// Prevents a retry after a post-IR failure (e.g. `error.CodeBudgetExceeded`
+    /// in `mapTrackedExecutableCode` or codegen OOM) from re-running IR passes
+    /// and post-opt lowering on IR already containing `parallel_copy`, and
+    /// rejects retries on half-mutated IR if a pass or lowering failed mid-way.
+    func_prep_states: []FuncPrepState,
 
-    fn compileFn(ctx_opaque: *anyopaque, local_idx: u32) aot_runtime.RuntimeError!aot_runtime.LazyCompiledFunc {
-        const self: *LazyCompileDriver = @ptrCast(@alignCast(ctx_opaque));
-        if (local_idx >= self.lazy_out.ir_module.functions.items.len) return error.CodeMappingFailed;
-        const func = &self.lazy_out.ir_module.functions.items[local_idx];
-        if (self.lazy_out.optimize and !self.lazy_out.eager_passes_ran_for_lazy) {
-            _ = passes.runFunctionPassesWithOptions(
-                func,
-                local_idx,
-                self.lazy_out.ir_module.import_count,
-                passes.passesForPreset(self.lazy_out.target_arch, self.lazy_out.pass_preset),
-                self.allocator,
-                self.lazy_out.pass_run_options,
-            ) catch |err| {
-                logVerifierFailure(err);
-                std.log.err("lazy-JIT: deferred pass pipeline for function {d} failed: {s}", .{ local_idx, @errorName(err) });
-                return error.CodeMappingFailed;
-            };
+    /// Heap-allocate a `LazyCompileDriver` owning `lazy_out` with per-function
+    /// preparation states initialized for every local function in `lazy_out`.
+    /// On error, `lazy_out` is NOT freed by this function (caller retains
+    /// ownership).
+    pub fn init(lazy_out: LazyJitOut, allocator: std.mem.Allocator) !*LazyCompileDriver {
+        const func_count = lazy_out.ir_module.functions.items.len;
+        const prep_states = try allocator.alloc(FuncPrepState, func_count);
+        errdefer allocator.free(prep_states);
+        @memset(prep_states, if (lazy_out.eager_passes_ran_for_lazy) .prepared else .unstarted);
+
+        const driver = try allocator.create(LazyCompileDriver);
+        driver.* = .{
+            .lazy_out = lazy_out,
+            .allocator = allocator,
+            .func_prep_states = prep_states,
+        };
+        return driver;
+    }
+
+    /// Run any deferred per-function passes + post-opt codegen lowering (once
+    /// per function) and emit native bytes for `local_idx` without mapping
+    /// them executable. Caller owns the returned slice (free with
+    /// `self.allocator`).
+    pub fn compileFunctionBytes(self: *LazyCompileDriver, local_idx: u32) aot_runtime.RuntimeError![]u8 {
+        if (local_idx >= self.lazy_out.ir_module.functions.items.len or
+            local_idx >= self.func_prep_states.len)
+        {
+            return error.CodeMappingFailed;
         }
-        const code = switch (self.lazy_out.target_arch) {
+        const func = &self.lazy_out.ir_module.functions.items[local_idx];
+        const prep_state = &self.func_prep_states[local_idx];
+        switch (prep_state.*) {
+            .poisoned => return error.CodeMappingFailed,
+            .prepared => {},
+            .unstarted => {
+                // Mark poisoned before mutating IR in place so a mid-pass or
+                // mid-lowering failure can never be retried on half-mutated IR.
+                prep_state.* = .poisoned;
+                if (self.lazy_out.optimize and !self.lazy_out.eager_passes_ran_for_lazy) {
+                    _ = passes.runFunctionPassesWithOptions(
+                        func,
+                        local_idx,
+                        self.lazy_out.ir_module.import_count,
+                        passes.passesForPreset(self.lazy_out.target_arch, self.lazy_out.pass_preset),
+                        self.allocator,
+                        self.lazy_out.pass_run_options,
+                    ) catch |err| {
+                        logVerifierFailure(err);
+                        std.log.err("lazy-JIT: deferred pass pipeline for function {d} failed: {s}", .{ local_idx, @errorName(err) });
+                        return error.CodeMappingFailed;
+                    };
+                }
+                if (!self.lazy_out.eager_passes_ran_for_lazy) {
+                    passes.applyFunctionPostOptCodegenLowering(
+                        func,
+                        self.lazy_out.target_arch,
+                        self.allocator,
+                    ) catch |err| {
+                        std.log.err("lazy-JIT: post-opt codegen lowering for function {d} failed: {s}", .{ local_idx, @errorName(err) });
+                        return error.CodeMappingFailed;
+                    };
+                }
+                prep_state.* = .prepared;
+            },
+        }
+        return switch (self.lazy_out.target_arch) {
             .x86_64 => blk: {
                 // Real regalloc-based per-function codegen — the SAME entry point
                 // `compileModuleCachedWithOptions`'s per-function loop uses, not the
@@ -900,6 +971,11 @@ pub const LazyCompileDriver = struct {
                 return error.CodeMappingFailed;
             },
         };
+    }
+
+    fn compileFn(ctx_opaque: *anyopaque, local_idx: u32) aot_runtime.RuntimeError!aot_runtime.LazyCompiledFunc {
+        const self: *LazyCompileDriver = @ptrCast(@alignCast(ctx_opaque));
+        const code = try self.compileFunctionBytes(local_idx);
         defer self.allocator.free(code);
         return aot_runtime.mapTrackedExecutableCode(code) catch |err| {
             if (err != error.CodeBudgetExceeded) {
@@ -921,6 +997,7 @@ pub const LazyCompileDriver = struct {
         // `LazyJitOut.compile_allocator`'s doc comment.
         out.compile_allocator.free(out.lazy_local_indices);
         if (out.needs_trampoline.len > 0) out.compile_allocator.free(out.needs_trampoline);
+        self.allocator.free(self.func_prep_states);
         self.allocator.destroy(self);
     }
 };
@@ -965,8 +1042,7 @@ pub fn setupLazyJit(
     var driver_owns_lazy_out = false;
     errdefer if (!driver_owns_lazy_out) deinitLazyJitOut(lazy_out);
 
-    const driver = try allocator.create(LazyCompileDriver);
-    driver.* = .{ .lazy_out = lazy_out, .allocator = allocator };
+    const driver = try LazyCompileDriver.init(lazy_out, allocator);
     driver_owns_lazy_out = true;
     errdefer {
         driver.deinit();

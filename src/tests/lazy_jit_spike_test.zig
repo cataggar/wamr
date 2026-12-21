@@ -1277,3 +1277,289 @@ test "#892 lazy-JIT: skipping passes plus codegen beats codegen-only lazy compil
     // x86_64 and ARM64 results are tens of times faster than this bound.
     try std.testing.expect(@as(u128, lazy_skip_passes.ns) <= max_skip_passes_ns);
 }
+
+// Loop + diamond-phi leaf fixture whose loop-carried phis cannot be eliminated
+// by tail duplication, so `coalescePhiLocalsToParallelCopy` always emits
+// `parallel_copy` instructions on both x86_64 and aarch64.
+const lazy_phi_loop_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00, 0x07, 0x0c, 0x01, 0x08,
+    's',  'u',  'm',  '_',  'l',  'o',  'o',  'p',
+    0x00, 0x00, 0x0a, 0x3b, 0x01, 0x39, 0x01, 0x02,
+    0x7f, 0x02, 0x40, 0x03, 0x40, 0x20, 0x01, 0x20,
+    0x00, 0x4e, 0x0d, 0x01, 0x20, 0x01, 0x41, 0x01,
+    0x71, 0x04, 0x40, 0x20, 0x02, 0x20, 0x01, 0x41,
+    0x03, 0x6c, 0x6a, 0x21, 0x02, 0x05, 0x20, 0x02,
+    0x20, 0x01, 0x41, 0x07, 0x6a, 0x73, 0x21, 0x02,
+    0x0b, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01,
+    0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x02, 0x0b,
+};
+
+fn referenceSumLoop1144(n: i32) i32 {
+    var i: i32 = 0;
+    var acc: i32 = 0;
+    while (i < n) : (i +%= 1) {
+        if ((i & 1) != 0) {
+            acc = acc +% (i *% 3);
+        } else {
+            acc = acc ^ (i +% 7);
+        }
+    }
+    return acc;
+}
+
+fn irFuncHasParallelCopy1144(func: *const wamr.ir.IrFunction) bool {
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |inst| {
+            if (inst.op == .parallel_copy) return true;
+        }
+    }
+    return false;
+}
+
+test "#1144 lazy-JIT: deferred loop/phi function receives applyPostOptCodegenLowering on first call" {
+    if (comptime !config.lazy_jit) return error.SkipZigTest;
+    if (comptime !can_exec_aot) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+
+    var lazy_out: component_aot_compile.LazyJitOut = .{};
+    const cwasm = try component_aot_compile.compileCoreWasmCached(
+        gpa,
+        &lazy_phi_loop_wasm,
+        .{
+            .pass_preset = .full,
+            .lazy_jit = true,
+            .lazy_defer_passes = true,
+        },
+        .{ .lazy_jit_out = &lazy_out },
+    );
+    defer gpa.free(cwasm);
+    var lazy_out_owned_by_driver = false;
+    defer if (!lazy_out_owned_by_driver) deinitLazyOut892(gpa, &lazy_out);
+
+    try std.testing.expect(!lazy_out.eager_passes_ran_for_lazy);
+    try std.testing.expectEqual(@as(usize, 1), lazy_out.lazy_local_indices.len);
+    try std.testing.expect(!irFuncHasParallelCopy1144(&lazy_out.ir_module.functions.items[0]));
+
+    var module = try aot_loader_mod.load(cwasm, gpa);
+    defer aot_loader_mod.unload(&module, gpa);
+
+    const inst = try aot_runtime_mod.instantiate(&module, gpa);
+    defer aot_runtime_mod.destroy(inst);
+    try aot_runtime_mod.mapCodeExecutable(inst);
+
+    const driver = try component_aot_compile.setupLazyJit(inst, lazy_out, gpa);
+    lazy_out_owned_by_driver = true;
+    defer driver.deinit();
+
+    const sum_loop_idx = aot_runtime_mod.findExportFunc(inst, "sum_loop") orelse return error.ExportNotFound;
+    var results_buf: [1]aot_runtime_mod.ScalarResult = undefined;
+    const res1 = try aot_runtime_mod.callFuncScalar(
+        inst,
+        sum_loop_idx,
+        &.{.i32},
+        &.{.i32},
+        &.{.{ .i32 = 100 }},
+        &results_buf,
+    );
+    try std.testing.expectEqual(referenceSumLoop1144(100), res1[0].i32);
+    try std.testing.expect(irFuncHasParallelCopy1144(&driver.lazy_out.ir_module.functions.items[0]));
+
+    const res2 = try aot_runtime_mod.callFuncScalar(
+        inst,
+        sum_loop_idx,
+        &.{.i32},
+        &.{.i32},
+        &.{.{ .i32 = 25 }},
+        &results_buf,
+    );
+    try std.testing.expectEqual(referenceSumLoop1144(25), res2[0].i32);
+}
+
+// Loop fixture with BOTH a coalesced scalar loop phi (`i`) and an uncoalesced
+// loop phi (`acc`, rejected by the #820 lost-copy guard because the header's
+// pre-overwrite `acc` remains live on the operand stack across the latch write
+// and is returned at loop exit):
+//   (module
+//     (func $mixed_phi_loop (export "mixed_phi_loop") (param $n i32) (result i32)
+//       (local $i i32) (local $acc i32)
+//       (loop $next (result i32)
+//         local.get 2
+//         (if (i32.and (local.get 1) (i32.const 1))
+//           (then (local.set 2 (i32.add (local.get 2) (i32.mul (local.get 1) (i32.const 3)))))
+//           (else (local.set 2 (i32.xor (local.get 2) (i32.add (local.get 1) (i32.const 7))))))
+//         (local.set 1 (i32.add (local.get 1) (i32.const 1)))
+//         (br_if $next (i32.lt_s (local.get 1) (local.get 0))))))
+const lazy_mixed_phi_loop_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00, 0x07, 0x12, 0x01, 0x0e,
+    'm',  'i',  'x',  'e',  'd',  '_',  'p',  'h',
+    'i',  '_',  'l',  'o',  'o',  'p',  0x00, 0x00,
+    0x0a, 0x36, 0x01, 0x34, 0x01, 0x02, 0x7f, 0x03,
+    0x7f, 0x20, 0x02, 0x20, 0x01, 0x41, 0x01, 0x71,
+    0x04, 0x40, 0x20, 0x02, 0x20, 0x01, 0x41, 0x03,
+    0x6c, 0x6a, 0x21, 0x02, 0x05, 0x20, 0x02, 0x20,
+    0x01, 0x41, 0x07, 0x6a, 0x73, 0x21, 0x02, 0x0b,
+    0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01, 0x20,
+    0x01, 0x20, 0x00, 0x48, 0x0d, 0x00, 0x0b, 0x0b,
+};
+
+fn referenceMixedPhiLoop1144(n: i32) i32 {
+    var i: i32 = 0;
+    var acc: i32 = 0;
+    while (true) {
+        const prev_acc = acc;
+        if ((i & 1) != 0) {
+            acc = acc +% (i *% 3);
+        } else {
+            acc = acc ^ (i +% 7);
+        }
+        i +%= 1;
+        if (!(i < n)) return prev_acc;
+    }
+}
+
+fn irFuncHasLocalGet1144(func: *const wamr.ir.IrFunction) bool {
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |inst| {
+            if (inst.op == .local_get) return true;
+        }
+    }
+    return false;
+}
+
+test "#1144 lazy-JIT: compileFunctionBytes retry skips re-running passes on lowered parallel_copy IR (x86_64 and aarch64)" {
+    const gpa = std.testing.allocator;
+
+    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
+        var lazy_out: component_aot_compile.LazyJitOut = .{};
+        const cwasm = try component_aot_compile.compileCoreWasmCached(
+            gpa,
+            &lazy_mixed_phi_loop_wasm,
+            .{
+                .target_arch = target_arch,
+                .pass_preset = .full,
+                .verify_mode = .after_each_pass,
+                .lazy_jit = true,
+                .lazy_defer_passes = true,
+            },
+            .{ .lazy_jit_out = &lazy_out },
+        );
+        defer gpa.free(cwasm);
+
+        const driver = try component_aot_compile.LazyCompileDriver.init(lazy_out, gpa);
+        defer driver.deinit();
+
+        try std.testing.expectEqual(
+            component_aot_compile.LazyCompileDriver.FuncPrepState.unstarted,
+            driver.func_prep_states[0],
+        );
+
+        const first_code = try driver.compileFunctionBytes(0);
+        defer gpa.free(first_code);
+
+        // Confirm the lowered IR contains BOTH a coalesced parallel_copy AND a
+        // remaining local_get (so re-running promoteLocalsToSSA + verifier on
+        // retry would fail with VRegDefinedTwice or corrupt IR).
+        try std.testing.expectEqual(
+            component_aot_compile.LazyCompileDriver.FuncPrepState.prepared,
+            driver.func_prep_states[0],
+        );
+        try std.testing.expect(irFuncHasParallelCopy1144(&driver.lazy_out.ir_module.functions.items[0]));
+        try std.testing.expect(irFuncHasLocalGet1144(&driver.lazy_out.ir_module.functions.items[0]));
+
+        // Second call simulates a retry after a post-IR failure (e.g.
+        // CodeBudgetExceeded in mapTrackedExecutableCode): must succeed with
+        // verifier enabled and emit byte-identical native code.
+        const second_code = try driver.compileFunctionBytes(0);
+        defer gpa.free(second_code);
+        try std.testing.expectEqualSlices(u8, first_code, second_code);
+
+        // A poisoned function (mid-pass/lowering failure) must reject retries.
+        driver.func_prep_states[0] = .poisoned;
+        try std.testing.expectError(error.CodeMappingFailed, driver.compileFunctionBytes(0));
+    }
+}
+
+test "#1144 lazy-JIT: CodeBudgetExceeded retry compiles prepared loop/phi function cleanly" {
+    if (comptime !config.lazy_jit) return error.SkipZigTest;
+    if (comptime !can_exec_aot) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const previous_budget = aot_runtime_mod.JitCodeCache.budget_bytes;
+    const baseline_bytes = aot_runtime_mod.JitCodeCache.residentBytes();
+    const baseline_count = aot_runtime_mod.JitCodeCache.mappingCount();
+
+    var lazy_out: component_aot_compile.LazyJitOut = .{};
+    const cwasm = try component_aot_compile.compileCoreWasmCached(
+        gpa,
+        &lazy_mixed_phi_loop_wasm,
+        .{
+            .pass_preset = .full,
+            .verify_mode = .after_each_pass,
+            .lazy_jit = true,
+            .lazy_defer_passes = true,
+        },
+        .{ .lazy_jit_out = &lazy_out },
+    );
+    defer gpa.free(cwasm);
+    var lazy_out_owned_by_driver = false;
+    defer if (!lazy_out_owned_by_driver) deinitLazyOut892(gpa, &lazy_out);
+
+    var module = try aot_loader_mod.load(cwasm, gpa);
+    defer aot_loader_mod.unload(&module, gpa);
+
+    const inst = try aot_runtime_mod.instantiate(&module, gpa);
+    defer aot_runtime_mod.destroy(inst);
+    try aot_runtime_mod.mapCodeExecutable(inst);
+
+    const driver = try component_aot_compile.setupLazyJit(inst, lazy_out, gpa);
+    lazy_out_owned_by_driver = true;
+    defer driver.deinit();
+
+    const fn_idx = aot_runtime_mod.findExportFunc(inst, "mixed_phi_loop") orelse return error.ExportNotFound;
+    var results_buf: [1]aot_runtime_mod.ScalarResult = undefined;
+
+    // Force mapTrackedExecutableCode to fail with CodeBudgetExceeded after
+    // IR passes + applyFunctionPostOptCodegenLowering + codegen succeed.
+    aot_runtime_mod.JitCodeCache.budget_bytes = baseline_bytes + 1;
+    defer aot_runtime_mod.JitCodeCache.budget_bytes = previous_budget;
+
+    try std.testing.expectError(
+        error.CodeBudgetExceeded,
+        aot_runtime_mod.callFuncScalar(
+            inst,
+            fn_idx,
+            &.{.i32},
+            &.{.i32},
+            &.{.{ .i32 = 100 }},
+            &results_buf,
+        ),
+    );
+    try std.testing.expectEqual(aot_runtime_mod.LazyJitState.SlotState.pending, inst.lazy_jit.slotState(0));
+    try std.testing.expectEqual(baseline_count, aot_runtime_mod.JitCodeCache.mappingCount());
+    try std.testing.expectEqual(baseline_bytes, aot_runtime_mod.JitCodeCache.residentBytes());
+    try std.testing.expectEqual(
+        component_aot_compile.LazyCompileDriver.FuncPrepState.prepared,
+        driver.func_prep_states[0],
+    );
+    try std.testing.expect(irFuncHasParallelCopy1144(&driver.lazy_out.ir_module.functions.items[0]));
+    try std.testing.expect(irFuncHasLocalGet1144(&driver.lazy_out.ir_module.functions.items[0]));
+
+    // Raise the budget and retry: must skip re-running IR passes and execute
+    // with the exact expected result.
+    aot_runtime_mod.JitCodeCache.budget_bytes = previous_budget;
+    const retried = try aot_runtime_mod.callFuncScalar(
+        inst,
+        fn_idx,
+        &.{.i32},
+        &.{.i32},
+        &.{.{ .i32 = 100 }},
+        &results_buf,
+    );
+    try std.testing.expectEqual(referenceMixedPhiLoop1144(100), retried[0].i32);
+    try std.testing.expectEqual(aot_runtime_mod.LazyJitState.SlotState.ready, inst.lazy_jit.slotState(0));
+}

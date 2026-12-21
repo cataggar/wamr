@@ -1050,9 +1050,10 @@ fn compileToAot(
         .{ .verify_mode = if (verify_ir) .after_each_pass else .off },
     );
 
-    // #540: apply the same aarch64 phi-residency lowering the standalone
-    // `wamrc` driver does (`main.zig`), so this in-process harness compiles
-    // production codegen rather than the pre-#540 frame round-trip (#808).
+    // #540/#1144: apply the same phi-residency lowering (aarch64 and x86_64)
+    // the standalone `wamrc` driver (`main.zig`) and component/JIT pipeline
+    // (`aot_compile.zig`) run, so this in-process harness compiles production
+    // codegen rather than the pre-#540 frame round-trip (#808).
     try passes.applyPostOptCodegenLowering(&ir_module, target, a);
 
     const code: []const u8, const offsets: []const u32 = switch (builtin.cpu.arch) {
