@@ -4673,7 +4673,9 @@ fn noteTypedExtraResults(layout: *CallResultScratchLayout, extra_types: []const 
 
 fn validatePrimaryCallResult(inst: ir.Inst, results: []const ir.IrType) !void {
     if (results.len == 0) {
-        if (inst.dest != null or inst.type != .void) return error.InvalidCallResultType;
+        const canonical_void = inst.dest == null and inst.type == .void;
+        const frontend_void_placeholder = inst.dest != null and inst.type == .i32;
+        if (!canonical_void and !frontend_void_placeholder) return error.InvalidCallResultType;
         return;
     }
     if (inst.dest == null or inst.type != results[0]) return error.InvalidCallResultType;
@@ -15380,6 +15382,47 @@ test "compileFunction: call validates declared primary result type" {
             .func_type_indices = &func_type_indices,
         }, allocator),
     );
+}
+
+test "compileModule: frontend void call placeholder passes result validation" {
+    const frontend = @import("../../frontend.zig");
+    const wasm = @import("../../../runtime/common/types.zig");
+    const allocator = std.testing.allocator;
+
+    const void_type = wasm.FuncType{ .params = &.{}, .results = &.{} };
+    const functions = [_]wasm.WasmFunction{
+        .{
+            .type_idx = 0,
+            .func_type = void_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = &.{0x0B},
+        },
+        .{
+            .type_idx = 0,
+            .func_type = void_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = &.{ 0x10, 0x00, 0x0B },
+        },
+    };
+    const wasm_module = wasm.WasmModule{
+        .types = &.{void_type},
+        .functions = &functions,
+    };
+
+    var module = try frontend.lowerModule(&wasm_module, allocator);
+    defer module.deinit();
+
+    const call_inst = module.functions.items[1].blocks.items[0].instructions.items[0];
+    try std.testing.expect(call_inst.op == .call);
+    try std.testing.expect(call_inst.dest != null);
+    try std.testing.expectEqual(ir.IrType.i32, call_inst.type);
+
+    const result = try compileModule(&module, allocator);
+    defer allocator.free(result.code);
+    defer allocator.free(result.offsets);
+    try std.testing.expect(result.code.len > 0);
 }
 
 // ── New handler tests (Phase 1a) ─────────────────────────────────────────────
