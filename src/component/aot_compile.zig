@@ -789,16 +789,26 @@ pub const LazyCompileDriver = struct {
             // `via_funcptrs`-style indirect local-call lowering yet, so
             // `compileFunctionWithGlobalOffsetsPublic` never needs to
             // handle call patches here.
-            .aarch64 => aarch64_compile.compileFunctionWithSandboxOptionsPublic(
-                func,
-                self.lazy_out.ir_module.import_count,
-                self.lazy_out.ir_module.global_offsets orelse &.{},
-                self.lazy_out.ir_module.has_memory64,
-                self.lazy_out.ir_module.has_shared_memory,
-                self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
-                self.lazy_out.fuel_points,
-                self.allocator,
-            ) catch |err| {
+            .aarch64 => blk: {
+                const flat_func_idx = @as(usize, self.lazy_out.ir_module.import_count) + local_idx;
+                if (flat_func_idx >= self.lazy_out.ir_module.func_type_indices.items.len)
+                    return error.CodeMappingFailed;
+                const type_idx: usize = @intCast(self.lazy_out.ir_module.func_type_indices.items[flat_func_idx]);
+                if (type_idx >= self.lazy_out.ir_module.func_types.items.len)
+                    return error.CodeMappingFailed;
+                break :blk aarch64_compile.compileFunctionWithSandboxOptionsPublic(
+                    func,
+                    self.lazy_out.ir_module.import_count,
+                    self.lazy_out.ir_module.global_types,
+                    self.lazy_out.ir_module.global_offsets,
+                    self.lazy_out.ir_module.func_types.items[type_idx].results,
+                    self.lazy_out.ir_module.has_memory64,
+                    self.lazy_out.ir_module.has_shared_memory,
+                    self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
+                    self.lazy_out.fuel_points,
+                    self.allocator,
+                );
+            } catch |err| {
                 std.log.err("lazy-JIT spike: compiling deferred aarch64 function {d} failed: {s}", .{ local_idx, @errorName(err) });
                 return error.CodeMappingFailed;
             },

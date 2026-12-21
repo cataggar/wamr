@@ -367,6 +367,12 @@ const V128RegCache = struct {
         return null;
     }
 
+    fn residentReg(self: *const V128RegCache, v128_map: *const V128StackMap, vreg: ir.VReg) ?u5 {
+        if (v128_map.reg(vreg)) |reg| return reg;
+        if (self.find(vreg)) |idx| return regForSlot(idx);
+        return null;
+    }
+
     fn evictSlot(
         self: *V128RegCache,
         code: *emit.CodeBuffer,
@@ -405,10 +411,21 @@ const V128RegCache = struct {
         vreg: ir.VReg,
         excluded_reg: ?u5,
     ) !u5 {
+        return self.ensure2(code, v128_map, vreg, excluded_reg, null);
+    }
+
+    fn ensure2(
+        self: *V128RegCache,
+        code: *emit.CodeBuffer,
+        v128_map: *V128StackMap,
+        vreg: ir.VReg,
+        excluded_reg0: ?u5,
+        excluded_reg1: ?u5,
+    ) !u5 {
         if (v128_map.reg(vreg)) |reg| return reg;
         if (self.find(vreg)) |idx| return regForSlot(idx);
 
-        const idx = try self.allocSlot(code, v128_map, excluded_reg);
+        const idx = try self.allocSlot2(code, v128_map, excluded_reg0, excluded_reg1);
         const off = try v128_map.get(vreg);
         try frameAddr(code, RegMap.tmp0, off);
         try code.ldrQ(regForSlot(idx), RegMap.tmp0);
@@ -664,15 +681,18 @@ const FuncCompileCtx = struct {
     /// scalar 8-byte slots for compatibility with hand-built IR tests.
     local_types: []const ir.IrType = &.{},
     /// Wasm-flat global types and byte offsets (imports first, then locals).
-    /// Missing entries fall back to the legacy 8-byte-per-index layout used by
-    /// older hand-built IR tests.
-    global_types: []const ir.IrType = &.{},
-    global_offsets: []const u32 = &.{},
+    /// `null` retains the legacy hand-built IR fallback; a present slice,
+    /// including an empty one, is authoritative and bounds-checked.
+    global_types: ?[]const ir.IrType = null,
+    global_offsets: ?[]const u32 = null,
     /// Wasm function type table and module funcidx → typeidx map. Missing
     /// entries are tolerated for hand-built IR tests; call lowering then falls
     /// back to per-vreg definition types.
     func_types: []const ir.IrFuncType = &.{},
     func_type_indices: []const u32 = &.{},
+    /// Declared result types for the function being compiled. Module and lazy
+    /// compilation always provide this; hand-built function tests may omit it.
+    result_types: ?[]const ir.IrType = null,
     vreg_types: ?*const std.AutoHashMap(ir.VReg, ir.IrType) = null,
     /// FP-relative byte offset of the call-save region where caller-save
     /// physregs (x0..x15) are spilled around BL instructions.
@@ -884,19 +904,34 @@ pub fn compileFunctionWithOptions(
 pub fn compileFunctionWithGlobalOffsetsPublic(
     func: *const ir.IrFunction,
     import_count: u32,
-    global_offsets: []const u32,
+    global_types: ?[]const ir.IrType,
+    global_offsets: ?[]const u32,
+    result_types: []const ir.IrType,
     has_memory64: bool,
     has_shared_memory: bool,
     cancel_points: bool,
     allocator: std.mem.Allocator,
 ) ![]u8 {
-    return compileFunctionWithSandboxOptionsPublic(func, import_count, global_offsets, has_memory64, has_shared_memory, cancel_points, false, allocator);
+    return compileFunctionWithSandboxOptionsPublic(
+        func,
+        import_count,
+        global_types,
+        global_offsets,
+        result_types,
+        has_memory64,
+        has_shared_memory,
+        cancel_points,
+        false,
+        allocator,
+    );
 }
 
 pub fn compileFunctionWithSandboxOptionsPublic(
     func: *const ir.IrFunction,
     import_count: u32,
-    global_offsets: []const u32,
+    global_types: ?[]const ir.IrType,
+    global_offsets: ?[]const u32,
+    result_types: []const ir.IrType,
     has_memory64: bool,
     has_shared_memory: bool,
     cancel_points: bool,
@@ -905,7 +940,9 @@ pub fn compileFunctionWithSandboxOptionsPublic(
 ) ![]u8 {
     return compileFunctionImpl(func, .{
         .import_count = import_count,
+        .global_types = global_types,
         .global_offsets = global_offsets,
+        .result_types = result_types,
         .has_memory64 = has_memory64,
         .has_shared_memory = has_shared_memory,
         .options = .{
@@ -2092,7 +2129,16 @@ pub fn compileFunctionImpl(
     defer vreg_types.deinit();
     for (0..func.blocks.items.len) |bid| {
         for (scheduled.instructions(@intCast(bid))) |inst| {
-            if (inst.dest) |dest| try vreg_types.put(dest, inst.type);
+            if (inst.dest) |dest| {
+                const ty: ir.IrType = switch (inst.op) {
+                    // Range splitting temporarily marks integer constants
+                    // void; retain their real value type for ABI validation.
+                    .iconst_32 => .i32,
+                    .iconst_64 => .i64,
+                    else => inst.type,
+                };
+                try vreg_types.put(dest, ty);
+            }
         }
     }
     fctx.vreg_types = &vreg_types;
@@ -4542,18 +4588,34 @@ fn indexedParamTypes(fctx: *const FuncCompileCtx, type_idx: u32) []const ir.IrTy
 }
 
 fn funcResultTypes(fctx: *const FuncCompileCtx, func_idx: u32) []const ir.IrType {
+    return funcResultTypesOptional(fctx, func_idx) orelse &.{};
+}
+
+fn funcResultTypesOptional(fctx: *const FuncCompileCtx, func_idx: u32) ?[]const ir.IrType {
     const idx: usize = @intCast(func_idx);
-    if (idx >= fctx.func_type_indices.len) return &.{};
+    if (idx >= fctx.func_type_indices.len) return null;
     const type_idx = fctx.func_type_indices[idx];
     const ti: usize = @intCast(type_idx);
-    if (ti >= fctx.func_types.len) return &.{};
+    if (ti >= fctx.func_types.len) return null;
     return fctx.func_types[ti].results;
 }
 
 fn indexedResultTypes(fctx: *const FuncCompileCtx, type_idx: u32) []const ir.IrType {
+    return indexedResultTypesOptional(fctx, type_idx) orelse &.{};
+}
+
+fn indexedResultTypesOptional(fctx: *const FuncCompileCtx, type_idx: u32) ?[]const ir.IrType {
     const ti: usize = @intCast(type_idx);
-    if (ti >= fctx.func_types.len) return &.{};
+    if (ti >= fctx.func_types.len) return null;
     return fctx.func_types[ti].results;
+}
+
+fn moduleLocalResultTypes(ir_module: *const ir.IrModule, local_func_idx: usize) ?[]const ir.IrType {
+    const flat_func_idx = @as(usize, ir_module.import_count) + local_func_idx;
+    if (flat_func_idx >= ir_module.func_type_indices.items.len) return null;
+    const type_idx: usize = @intCast(ir_module.func_type_indices.items[flat_func_idx]);
+    if (type_idx >= ir_module.func_types.items.len) return null;
+    return ir_module.func_types.items[type_idx].results;
 }
 
 fn resultSlotAlignment(ty: ir.IrType) u32 {
@@ -4609,6 +4671,14 @@ fn noteTypedExtraResults(layout: *CallResultScratchLayout, extra_types: []const 
     if (extraResultAreaNeeds16(extra_types)) layout.needs_16_align = true;
 }
 
+fn validatePrimaryCallResult(inst: ir.Inst, results: []const ir.IrType) !void {
+    if (results.len == 0) {
+        if (inst.dest != null or inst.type != .void) return error.InvalidCallResultType;
+        return;
+    }
+    if (inst.dest == null or inst.type != results[0]) return error.InvalidCallResultType;
+}
+
 fn collectCallResultOffsets(
     scheduled: *const schedule.FunctionSchedule,
     fctx: *const FuncCompileCtx,
@@ -4616,6 +4686,7 @@ fn collectCallResultOffsets(
 ) !CallResultScratchLayout {
     var layout = CallResultScratchLayout{};
     var pending_extra_types: []const ir.IrType = &.{};
+    var pending_typed = false;
     var fallback_next_idx: u32 = 0;
     var fallback_next_off: u32 = 0;
 
@@ -4623,33 +4694,54 @@ fn collectCallResultOffsets(
         for (scheduled.instructions(@intCast(bid))) |inst| {
             switch (inst.op) {
                 .call => |cl| {
-                    const results = funcResultTypes(fctx, cl.func_idx);
-                    pending_extra_types = if (results.len > 1) results[1..] else &.{};
+                    const results = funcResultTypesOptional(fctx, cl.func_idx);
+                    pending_typed = results != null;
+                    pending_extra_types = if (results) |typed|
+                        if (typed.len > 1) typed[1..] else &.{}
+                    else
+                        &.{};
                     fallback_next_idx = 0;
                     fallback_next_off = 0;
-                    if (pending_extra_types.len > 0) {
+                    if (results) |typed| if (!cl.tail) try validatePrimaryCallResult(inst, typed);
+                    if (pending_typed and cl.extra_results != pending_extra_types.len)
+                        return error.InvalidCallResultLayout;
+                    if (pending_typed) {
                         noteTypedExtraResults(&layout, pending_extra_types);
                     } else if (cl.extra_results > 0) {
                         layout.size = @max(layout.size, @as(u32, cl.extra_results) * 8);
                     }
                 },
                 .call_indirect => |ci| {
-                    const results = indexedResultTypes(fctx, ci.type_idx);
-                    pending_extra_types = if (results.len > 1) results[1..] else &.{};
+                    const results = indexedResultTypesOptional(fctx, ci.type_idx);
+                    pending_typed = results != null;
+                    pending_extra_types = if (results) |typed|
+                        if (typed.len > 1) typed[1..] else &.{}
+                    else
+                        &.{};
                     fallback_next_idx = 0;
                     fallback_next_off = 0;
-                    if (pending_extra_types.len > 0) {
+                    if (results) |typed| if (!ci.tail) try validatePrimaryCallResult(inst, typed);
+                    if (pending_typed and ci.extra_results != pending_extra_types.len)
+                        return error.InvalidCallResultLayout;
+                    if (pending_typed) {
                         noteTypedExtraResults(&layout, pending_extra_types);
                     } else if (ci.extra_results > 0) {
                         layout.size = @max(layout.size, @as(u32, ci.extra_results) * 8);
                     }
                 },
                 .call_ref => |cr| {
-                    const results = indexedResultTypes(fctx, cr.type_idx);
-                    pending_extra_types = if (results.len > 1) results[1..] else &.{};
+                    const results = indexedResultTypesOptional(fctx, cr.type_idx);
+                    pending_typed = results != null;
+                    pending_extra_types = if (results) |typed|
+                        if (typed.len > 1) typed[1..] else &.{}
+                    else
+                        &.{};
                     fallback_next_idx = 0;
                     fallback_next_off = 0;
-                    if (pending_extra_types.len > 0) {
+                    if (results) |typed| if (!cr.tail) try validatePrimaryCallResult(inst, typed);
+                    if (pending_typed and cr.extra_results != pending_extra_types.len)
+                        return error.InvalidCallResultLayout;
+                    if (pending_typed) {
                         noteTypedExtraResults(&layout, pending_extra_types);
                     } else if (cr.extra_results > 0) {
                         layout.size = @max(layout.size, @as(u32, cr.extra_results) * 8);
@@ -4657,6 +4749,10 @@ fn collectCallResultOffsets(
                 },
                 .call_result => |idx| {
                     const dest = inst.dest orelse continue;
+                    if (pending_typed) {
+                        if (idx >= pending_extra_types.len) return error.InvalidCallResultLayout;
+                        if (inst.type != pending_extra_types[idx]) return error.InvalidCallResultType;
+                    }
                     const off: u32 = if (idx < pending_extra_types.len)
                         extraResultAreaOffset(pending_extra_types, idx)
                     else blk: {
@@ -5724,8 +5820,23 @@ fn compileInst(
         .store => |st| try emitStore(code, st, reg_map, fctx),
 
         .ret => |maybe_val| {
+            if (fctx.result_types) |declared| {
+                if (declared.len > 1) return error.InvalidMultiValueReturnLayout;
+                if (declared.len == 0) {
+                    if (maybe_val != null) return error.InvalidMultiValueReturnLayout;
+                } else {
+                    const val = maybe_val orelse return error.InvalidMultiValueReturnLayout;
+                    if (vregTypeKnown(fctx, val)) |actual| {
+                        if (actual != declared[0]) return error.InvalidMultiValueReturnType;
+                    }
+                }
+            }
             if (maybe_val) |val| {
-                try emitPrimaryReturnValue(code, val, reg_map, v128_map, v128_cache, fctx);
+                const declared_type = if (fctx.result_types) |declared|
+                    if (declared.len == 1) declared[0] else null
+                else
+                    null;
+                try emitPrimaryReturnValue(code, val, declared_type, reg_map, v128_map, v128_cache, fctx);
             }
             if (fctx.saved_mem_base_reg) |save_reg| {
                 try code.movRegReg(.x20, save_reg);
@@ -5934,10 +6045,14 @@ fn storeV128SlotAbs(
 }
 
 fn vregType(fctx: *const FuncCompileCtx, vreg: ir.VReg) ir.IrType {
+    return vregTypeKnown(fctx, vreg) orelse .i64;
+}
+
+fn vregTypeKnown(fctx: *const FuncCompileCtx, vreg: ir.VReg) ?ir.IrType {
     if (fctx.vreg_types) |vts| {
         if (vts.get(vreg)) |ty| return ty;
     }
-    return .i64;
+    return null;
 }
 
 fn addrFromBaseOffset(
@@ -5998,12 +6113,13 @@ fn isSingleInsnImm(val: i64, ty: ir.IrType) bool {
 fn emitPrimaryReturnValue(
     code: *emit.CodeBuffer,
     val: ir.VReg,
+    declared_type: ?ir.IrType,
     reg_map: *RegMap,
     v128_map: *V128StackMap,
     v128_cache: *V128RegCache,
     fctx: *const FuncCompileCtx,
 ) !void {
-    const rty = vregType(fctx, val);
+    const rty = declared_type orelse vregType(fctx, val);
     if (rty == .v128) {
         const vt = try v128_cache.ensure(code, v128_map, val, null);
         if (vt != v128_return_reg) try code.bitwise16b(.orr, v128_return_reg, vt, vt);
@@ -6375,7 +6491,12 @@ fn emitV128Bitselect(
     v128_cache: *V128RegCache,
     fctx: *const FuncCompileCtx,
 ) !void {
-    const mask_reg = try v128_cache.ensure(code, v128_map, sel.mask, null);
+    const a_resident = v128_cache.residentReg(v128_map, sel.a);
+    const b_resident = if (sel.b == sel.a)
+        a_resident
+    else
+        v128_cache.residentReg(v128_map, sel.b);
+    const mask_reg = try v128_cache.ensure2(code, v128_map, sel.mask, a_resident, b_resident);
     const dest = inst.dest orelse return;
     const dest_reg = if (v128_map.reg(dest)) |allocated| blk: {
         if (allocated != mask_reg) try code.bitwise16b(.orr, allocated, mask_reg, mask_reg);
@@ -6393,13 +6514,19 @@ fn emitV128Bitselect(
     const a_reg = if (sel.a == sel.mask)
         dest_reg
     else
-        try v128_cache.ensure(code, v128_map, sel.a, dest_reg);
+        try v128_cache.ensure2(
+            code,
+            v128_map,
+            sel.a,
+            dest_reg,
+            if (sel.b == sel.a or sel.b == sel.mask) null else v128_cache.residentReg(v128_map, sel.b),
+        );
     const b_reg = if (sel.b == sel.mask)
         dest_reg
     else if (sel.b == sel.a)
         a_reg
     else
-        try v128_cache.ensure(code, v128_map, sel.b, dest_reg);
+        try v128_cache.ensure2(code, v128_map, sel.b, dest_reg, a_reg);
 
     try code.bsl16b(dest_reg, a_reg, b_reg);
 }
@@ -7678,15 +7805,36 @@ fn emitSimdFma(
     v128_cache: *V128RegCache,
     fctx: *const FuncCompileCtx,
 ) !void {
-    const addend_reg = try v128_cache.ensure(code, v128_map, info.addend, null);
+    const lhs_resident = if (info.mul_lhs == info.addend)
+        null
+    else
+        v128_cache.residentReg(v128_map, info.mul_lhs);
+    const rhs_resident = if (info.mul_rhs == info.mul_lhs)
+        lhs_resident
+    else if (info.mul_rhs == info.addend)
+        null
+    else
+        v128_cache.residentReg(v128_map, info.mul_rhs);
+    const addend_reg = try v128_cache.ensure2(code, v128_map, info.addend, lhs_resident, rhs_resident);
     const dest_reg = try prepareV128UnaryDest(code, inst, info.addend, addend_reg, v128_map, v128_cache, fctx);
     if (dest_reg != addend_reg) try code.bitwise16b(.orr, dest_reg, addend_reg, addend_reg);
 
-    const lhs_reg = try v128_cache.ensure(code, v128_map, info.mul_lhs, dest_reg);
+    const lhs_reg = if (info.mul_lhs == info.addend)
+        dest_reg
+    else
+        try v128_cache.ensure2(
+            code,
+            v128_map,
+            info.mul_lhs,
+            dest_reg,
+            if (info.mul_rhs == info.mul_lhs or info.mul_rhs == info.addend) null else v128_cache.residentReg(v128_map, info.mul_rhs),
+        );
     const rhs_reg = if (info.mul_rhs == info.mul_lhs)
         lhs_reg
+    else if (info.mul_rhs == info.addend)
+        dest_reg
     else
-        try v128_cache.ensure(code, v128_map, info.mul_rhs, dest_reg);
+        try v128_cache.ensure2(code, v128_map, info.mul_rhs, dest_reg, lhs_reg);
 
     if (is_f32x4) {
         try code.fmla4s(info.is_sub, dest_reg, lhs_reg, rhs_reg);
@@ -10009,15 +10157,27 @@ const table_info_ptr_off: u32 = 0;
 const table_info_len_off: u32 = 8;
 const table_info_type_backing_off: u32 = 16;
 
-fn globalTypeAt(fctx: *const FuncCompileCtx, idx: u32, fallback: ir.IrType) ir.IrType {
+fn globalTypeAt(fctx: *const FuncCompileCtx, idx: u32, fallback: ir.IrType) !ir.IrType {
     const i: usize = @intCast(idx);
-    if (i < fctx.global_types.len) return fctx.global_types[i];
+    if ((fctx.global_types == null) != (fctx.global_offsets == null))
+        return error.InvalidGlobalMetadata;
+    if (fctx.global_types) |types| {
+        if (types.len != fctx.global_offsets.?.len) return error.InvalidGlobalMetadata;
+        if (i >= types.len) return error.GlobalIndexOutOfRange;
+        return types[i];
+    }
     return fallback;
 }
 
 fn globalByteOffset(fctx: *const FuncCompileCtx, idx: u32) !u32 {
     const i: usize = @intCast(idx);
-    if (i < fctx.global_offsets.len) return fctx.global_offsets[i];
+    if ((fctx.global_types == null) != (fctx.global_offsets == null))
+        return error.InvalidGlobalMetadata;
+    if (fctx.global_offsets) |offsets| {
+        if (offsets.len != fctx.global_types.?.len) return error.InvalidGlobalMetadata;
+        if (i >= offsets.len) return error.GlobalIndexOutOfRange;
+        return offsets[i];
+    }
     if (idx > std.math.maxInt(u32) / 8) return error.GlobalIndexOutOfRange;
     return idx * 8;
 }
@@ -10046,7 +10206,7 @@ fn emitGlobalGet(
     fctx: *const FuncCompileCtx,
 ) !void {
     const dest = inst.dest orelse return;
-    const ty = globalTypeAt(fctx, idx, inst.type);
+    const ty = try globalTypeAt(fctx, idx, inst.type);
     const byte_offset = try globalByteOffset(fctx, idx);
     if (ty == .v128) {
         const vt = try v128_cache.defineFresh(code, v128_map, dest, null);
@@ -10082,7 +10242,7 @@ fn emitGlobalSet(
     v128_cache: *V128RegCache,
     fctx: *const FuncCompileCtx,
 ) !void {
-    const ty = globalTypeAt(fctx, gs.idx, inst.type);
+    const ty = try globalTypeAt(fctx, gs.idx, inst.type);
     const byte_offset = try globalByteOffset(fctx, gs.idx);
     if (ty == .v128) {
         const vt = try v128_cache.ensure(code, v128_map, gs.val, null);
@@ -10723,7 +10883,7 @@ fn emitCallResult(
 ) !void {
     const dest = inst.dest orelse return;
     const rel_off: u32 = if (fctx.call_result_offsets) |offsets|
-        offsets.get(dest) orelse @as(u32, idx) * 8
+        offsets.get(dest) orelse return error.InvalidCallResultLayout
     else
         @as(u32, idx) * 8;
     const off: u32 = fctx.scratch_base + rel_off;
@@ -10750,6 +10910,14 @@ fn emitRetMulti(
     fctx: *FuncCompileCtx,
     frame_size: u32,
 ) !void {
+    if (fctx.result_types) |declared| {
+        if (declared.len != vregs.len) return error.InvalidMultiValueReturnLayout;
+        for (vregs, declared) |vreg, expected| {
+            if (vregTypeKnown(fctx, vreg)) |actual| {
+                if (actual != expected) return error.InvalidMultiValueReturnType;
+            }
+        }
+    }
     if (vregs.len == 0) {
         if (fctx.saved_mem_base_reg) |save_reg| {
             try code.movRegReg(.x20, save_reg);
@@ -10764,7 +10932,8 @@ fn emitRetMulti(
     }
 
     // First result → x0/q0.
-    try emitPrimaryReturnValue(code, vregs[0], reg_map, v128_map, v128_cache, fctx);
+    const declared_primary = if (fctx.result_types) |declared| declared[0] else null;
+    try emitPrimaryReturnValue(code, vregs[0], declared_primary, reg_map, v128_map, v128_cache, fctx);
 
     if (vregs.len > 1) {
         // Load HRP into tmp0 (non-allocatable, stable across arg reads).
@@ -10773,7 +10942,7 @@ fn emitRetMulti(
         var extra_off: u32 = 0;
         var i: u32 = 1;
         while (i < vregs.len) : (i += 1) {
-            const ty = vregType(fctx, vregs[i]);
+            const ty = if (fctx.result_types) |declared| declared[i] else vregType(fctx, vregs[i]);
             extra_off = alignForwardU32(extra_off, resultSlotAlignment(ty));
             const off = extra_off;
             if (ty == .v128) {
@@ -12141,10 +12310,11 @@ pub fn compileModuleWithOptions(
             .has_memory64 = ir_module.has_memory64,
             .has_shared_memory = ir_module.has_shared_memory,
             .call_patches = &func_patches,
-            .global_types = ir_module.global_types orelse &.{},
-            .global_offsets = ir_module.global_offsets orelse &.{},
+            .global_types = ir_module.global_types,
+            .global_offsets = ir_module.global_offsets,
             .func_types = ir_module.func_types.items,
             .func_type_indices = ir_module.func_type_indices.items,
+            .result_types = moduleLocalResultTypes(ir_module, func_idx),
             .options = blk: {
                 var per_func = options;
                 per_func.cancel_points =
@@ -12356,10 +12526,11 @@ pub fn compileModuleCachedWithOptions(
                 .has_memory64 = ir_module.has_memory64,
                 .has_shared_memory = ir_module.has_shared_memory,
                 .call_patches = &func_patches,
-                .global_types = ir_module.global_types orelse &.{},
-                .global_offsets = ir_module.global_offsets orelse &.{},
+                .global_types = ir_module.global_types,
+                .global_offsets = ir_module.global_offsets,
                 .func_types = ir_module.func_types.items,
                 .func_type_indices = ir_module.func_type_indices.items,
+                .result_types = moduleLocalResultTypes(ir_module, fi),
                 .options = blk: {
                     var per_func = options;
                     // Threaded modules need interruption points at function
@@ -14480,6 +14651,67 @@ test "compileFunction: v128 global_get/global_set emit Q loads and stores" {
     try std.testing.expect(saw_str_q);
 }
 
+test "compileFunction: present empty global metadata rejects global access" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+
+    const block_id = try func.newBlock();
+    const value = func.newVReg();
+    try func.getBlock(block_id).append(.{ .op = .{ .global_get = 0 }, .dest = value, .type = .i32 });
+    try func.getBlock(block_id).append(.{ .op = .{ .ret = value } });
+
+    try std.testing.expectError(
+        error.GlobalIndexOutOfRange,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .global_types = &.{},
+            .global_offsets = &.{},
+        }, allocator),
+    );
+}
+
+test "compileFunction: present global metadata rejects out-of-range set" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 0);
+    defer func.deinit();
+
+    const block_id = try func.newBlock();
+    const value = func.newVReg();
+    try func.getBlock(block_id).append(.{ .op = .{ .iconst_32 = 1 }, .dest = value, .type = .i32 });
+    try func.getBlock(block_id).append(.{ .op = .{ .global_set = .{ .idx = 1, .val = value } }, .type = .i32 });
+    try func.getBlock(block_id).append(.{ .op = .{ .ret = null } });
+
+    try std.testing.expectError(
+        error.GlobalIndexOutOfRange,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .global_types = &.{.i32},
+            .global_offsets = &.{0},
+        }, allocator),
+    );
+}
+
+test "compileFunction: partial global metadata is rejected" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+
+    const block_id = try func.newBlock();
+    const value = func.newVReg();
+    try func.getBlock(block_id).append(.{ .op = .{ .global_get = 0 }, .dest = value, .type = .i32 });
+    try func.getBlock(block_id).append(.{ .op = .{ .ret = value } });
+
+    try std.testing.expectError(
+        error.InvalidGlobalMetadata,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .global_types = &.{.i32},
+            .global_offsets = null,
+        }, allocator),
+    );
+}
+
 test "compileFunction: div_s by zero codegen produces trap path" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
@@ -15010,6 +15242,103 @@ test "compileModule: v128 primary and aligned v128 extra multi-result" {
     try std.testing.expect(testCodeContainsMasked(f1_code, 0xFFFFFFE0, 0x3DC00200)); // LDR Qn, [x16]
 }
 
+test "compileFunction: ret_multi validates declared result types" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 2, 0);
+    defer func.deinit();
+    const values = try allocator.alloc(ir.VReg, 2);
+
+    const b = try func.newBlock();
+    const scalar = func.newVReg();
+    const vector = func.newVReg();
+    try func.getBlock(b).append(.{ .op = .{ .iconst_32 = 1 }, .dest = scalar, .type = .i32 });
+    try func.getBlock(b).append(.{ .op = .{ .v128_const = 2 }, .dest = vector, .type = .v128 });
+    values[0] = scalar;
+    values[1] = vector;
+    try func.getBlock(b).append(.{ .op = .{ .ret_multi = values } });
+
+    try std.testing.expectError(
+        error.InvalidMultiValueReturnType,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .result_types = &.{ .i32, .i64 },
+        }, allocator),
+    );
+}
+
+test "compileFunction: call_result validates declared result type" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+
+    const b = try func.newBlock();
+    const primary = func.newVReg();
+    const extra = func.newVReg();
+    try func.getBlock(b).append(.{
+        .op = .{ .call = .{ .func_idx = 0, .extra_results = 1 } },
+        .dest = primary,
+        .type = .i32,
+    });
+    try func.getBlock(b).append(.{ .op = .{ .call_result = 0 }, .dest = extra, .type = .i64 });
+    try func.getBlock(b).append(.{ .op = .{ .ret = primary } });
+
+    const func_types = [_]ir.IrFuncType{.{ .params = &.{}, .results = &.{ .i32, .v128 } }};
+    const func_type_indices = [_]u32{0};
+    try std.testing.expectError(
+        error.InvalidCallResultType,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .func_types = &func_types,
+            .func_type_indices = &func_type_indices,
+        }, allocator),
+    );
+}
+
+test "compileFunction: ret rejects declared multi-value layout" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 2, 0);
+    defer func.deinit();
+
+    const b = try func.newBlock();
+    const value = func.newVReg();
+    try func.getBlock(b).append(.{ .op = .{ .iconst_32 = 1 }, .dest = value, .type = .i32 });
+    try func.getBlock(b).append(.{ .op = .{ .ret = value } });
+
+    try std.testing.expectError(
+        error.InvalidMultiValueReturnLayout,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .result_types = &.{ .i32, .i32 },
+        }, allocator),
+    );
+}
+
+test "compileFunction: call validates declared primary result type" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+
+    const b = try func.newBlock();
+    const primary = func.newVReg();
+    try func.getBlock(b).append(.{
+        .op = .{ .call = .{ .func_idx = 0 } },
+        .dest = primary,
+        .type = .i64,
+    });
+    try func.getBlock(b).append(.{ .op = .{ .ret = primary } });
+
+    const func_types = [_]ir.IrFuncType{.{ .params = &.{}, .results = &.{.v128} }};
+    const func_type_indices = [_]u32{0};
+    try std.testing.expectError(
+        error.InvalidCallResultType,
+        compileFunctionImpl(&func, .{
+            .allocator = allocator,
+            .func_types = &func_types,
+            .func_type_indices = &func_type_indices,
+        }, allocator),
+    );
+}
+
 // ── New handler tests (Phase 1a) ─────────────────────────────────────────────
 
 test "load i32: emits VMCtx load + LDR W with scaled offset" {
@@ -15175,6 +15504,205 @@ test "compile: v128 bitselect emits BSL and preserves live mask" {
         if ((w & 0xFFE0FC00) == 0x6E601C00) found_bsl = true;
     }
     try std.testing.expect(found_bsl);
+}
+
+test "compile: high-pressure bitselect keeps both data operands live" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+    const bid = try func.newBlock();
+
+    const a = func.newVReg();
+    const b = func.newVReg();
+    const mask = func.newVReg();
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x1111 }, .dest = a, .type = .v128 });
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x2222 }, .dest = b, .type = .v128 });
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0xFFFF }, .dest = mask, .type = .v128 });
+
+    var pressure: [16]ir.VReg = undefined;
+    for (&pressure, 0..) |*vreg, i| {
+        vreg.* = func.newVReg();
+        try func.getBlock(bid).append(.{
+            .op = .{ .v128_const = @as(u128, i + 1) << 64 },
+            .dest = vreg.*,
+            .type = .v128,
+        });
+    }
+
+    const selected = func.newVReg();
+    try func.getBlock(bid).append(.{
+        .op = .{ .v128_bitselect = .{ .a = a, .b = b, .mask = mask } },
+        .dest = selected,
+        .type = .v128,
+    });
+
+    var accumulated = selected;
+    for (pressure) |vreg| {
+        const next = func.newVReg();
+        try func.getBlock(bid).append(.{
+            .op = .{ .v128_bitwise = .{ .op = .xor, .lhs = accumulated, .rhs = vreg } },
+            .dest = next,
+            .type = .v128,
+        });
+        accumulated = next;
+    }
+    const lane = func.newVReg();
+    try func.getBlock(bid).append(.{ .op = .{ .i32x4_extract_lane = .{ .vector = accumulated, .lane = 0 } }, .dest = lane, .type = .i32 });
+    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
+
+    const code = try compileFunctionWithOptions(&func, allocator, .{
+        .enable_scheduler = false,
+        .enable_vreg_alloc = false,
+    });
+    defer allocator.free(code);
+
+    var found = false;
+    var i: usize = 0;
+    while (i + 4 <= code.len) : (i += 4) {
+        const word = std.mem.readInt(u32, code[i..][0..4], .little);
+        if ((word & 0xFFE0FC00) != 0x6E601C00) continue;
+        const true_reg: u5 = @truncate(word >> 5);
+        const false_reg: u5 = @truncate(word >> 16);
+        try std.testing.expect(true_reg != false_reg);
+        found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "compile: high-pressure SIMD FMA keeps both multiply operands live" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+    const bid = try func.newBlock();
+
+    const lhs = func.newVReg();
+    const rhs = func.newVReg();
+    const addend = func.newVReg();
+    const product = func.newVReg();
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3F80_0000 }, .dest = lhs, .type = .v128 });
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4000_0000 }, .dest = rhs, .type = .v128 });
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4040_0000 }, .dest = addend, .type = .v128 });
+    try func.getBlock(bid).append(.{
+        .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = lhs, .rhs = rhs } },
+        .dest = product,
+        .type = .v128,
+    });
+
+    var pressure: [16]ir.VReg = undefined;
+    for (&pressure, 0..) |*vreg, i| {
+        vreg.* = func.newVReg();
+        try func.getBlock(bid).append(.{
+            .op = .{ .v128_const = @as(u128, i + 1) << 64 },
+            .dest = vreg.*,
+            .type = .v128,
+        });
+    }
+
+    const fused = func.newVReg();
+    try func.getBlock(bid).append(.{
+        .op = .{ .f32x4_binop = .{ .op = .add, .lhs = product, .rhs = addend } },
+        .dest = fused,
+        .type = .v128,
+    });
+
+    var accumulated = fused;
+    for (pressure) |vreg| {
+        const next = func.newVReg();
+        try func.getBlock(bid).append(.{
+            .op = .{ .v128_bitwise = .{ .op = .xor, .lhs = accumulated, .rhs = vreg } },
+            .dest = next,
+            .type = .v128,
+        });
+        accumulated = next;
+    }
+    const lane = func.newVReg();
+    try func.getBlock(bid).append(.{ .op = .{ .i32x4_extract_lane = .{ .vector = accumulated, .lane = 0 } }, .dest = lane, .type = .i32 });
+    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
+
+    const code = try compileFunctionWithOptions(&func, allocator, .{
+        .enable_scheduler = false,
+        .enable_vreg_alloc = false,
+    });
+    defer allocator.free(code);
+
+    var found = false;
+    var i: usize = 0;
+    while (i + 4 <= code.len) : (i += 4) {
+        const word = std.mem.readInt(u32, code[i..][0..4], .little);
+        if ((word & 0xFFE0FC00) != 0x4E20CC00) continue;
+        const lhs_reg: u5 = @truncate(word >> 5);
+        const rhs_reg: u5 = @truncate(word >> 16);
+        try std.testing.expect(lhs_reg != rhs_reg);
+        found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "compile: SIMD FMA preserves addend aliased with multiply operand" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+    const bid = try func.newBlock();
+
+    const x = func.newVReg();
+    const y = func.newVReg();
+    const product = func.newVReg();
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3F80_0000 }, .dest = x, .type = .v128 });
+    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4000_0000 }, .dest = y, .type = .v128 });
+    try func.getBlock(bid).append(.{
+        .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = x, .rhs = y } },
+        .dest = product,
+        .type = .v128,
+    });
+
+    var pressure: [16]ir.VReg = undefined;
+    for (&pressure, 0..) |*vreg, i| {
+        vreg.* = func.newVReg();
+        try func.getBlock(bid).append(.{
+            .op = .{ .v128_const = @as(u128, i + 1) << 64 },
+            .dest = vreg.*,
+            .type = .v128,
+        });
+    }
+
+    const fused = func.newVReg();
+    try func.getBlock(bid).append(.{
+        .op = .{ .f32x4_binop = .{ .op = .add, .lhs = product, .rhs = x } },
+        .dest = fused,
+        .type = .v128,
+    });
+
+    var accumulated = fused;
+    for (pressure) |vreg| {
+        const next = func.newVReg();
+        try func.getBlock(bid).append(.{
+            .op = .{ .v128_bitwise = .{ .op = .xor, .lhs = accumulated, .rhs = vreg } },
+            .dest = next,
+            .type = .v128,
+        });
+        accumulated = next;
+    }
+    const lane = func.newVReg();
+    try func.getBlock(bid).append(.{ .op = .{ .i32x4_extract_lane = .{ .vector = accumulated, .lane = 0 } }, .dest = lane, .type = .i32 });
+    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
+
+    const code = try compileFunctionWithOptions(&func, allocator, .{
+        .enable_scheduler = false,
+        .enable_vreg_alloc = false,
+    });
+    defer allocator.free(code);
+
+    var found = false;
+    var i: usize = 0;
+    while (i + 4 <= code.len) : (i += 4) {
+        const word = std.mem.readInt(u32, code[i..][0..4], .little);
+        if ((word & 0xFFE0FC00) != 0x4E20CC00) continue;
+        const dest_reg: u5 = @truncate(word);
+        const lhs_reg: u5 = @truncate(word >> 5);
+        try std.testing.expectEqual(dest_reg, lhs_reg);
+        found = true;
+    }
+    try std.testing.expect(found);
 }
 
 test "compile: v128 any_true emits UMAXV and scalar bool" {

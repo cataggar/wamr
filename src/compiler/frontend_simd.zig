@@ -18,24 +18,27 @@ const MemArg = struct {
     offset: u32,
 };
 
-fn readU32(code: []const u8, ip_ptr: *usize) u32 {
-    return leb128.readUnsignedLossy(u32, code, ip_ptr);
+fn readU32(code: []const u8, ip_ptr: *usize) LowerError!u32 {
+    if (ip_ptr.* > code.len) return error.InvalidBytecode;
+    const result = leb128.readUnsigned(u32, code[ip_ptr.*..]) catch return error.InvalidBytecode;
+    ip_ptr.* += result.bytes_read;
+    return result.value;
 }
 
 fn readMemArg(code: []const u8, ip_ptr: *usize) LowerError!MemArg {
-    const raw_align = readU32(code, ip_ptr);
+    const raw_align = try readU32(code, ip_ptr);
     if ((raw_align & 0x40) != 0) {
-        const mem_idx = readU32(code, ip_ptr);
+        const mem_idx = try readU32(code, ip_ptr);
         if (mem_idx != 0) return error.UnsupportedOpcode;
     }
-    const offset = readU32(code, ip_ptr);
+    const offset = try readU32(code, ip_ptr);
     return .{ .alignment = raw_align & 0x3F, .offset = offset };
 }
 
-fn skipMemArg(code: []const u8, ip_ptr: *usize) void {
-    const raw_align = readU32(code, ip_ptr);
-    if ((raw_align & 0x40) != 0) _ = readU32(code, ip_ptr);
-    _ = readU32(code, ip_ptr);
+fn skipMemArg(code: []const u8, ip_ptr: *usize) LowerError!void {
+    const raw_align = try readU32(code, ip_ptr);
+    if ((raw_align & 0x40) != 0) _ = try readU32(code, ip_ptr);
+    _ = try readU32(code, ip_ptr);
 }
 
 fn readByte(code: []const u8, ip_ptr: *usize) LowerError!u8 {
@@ -64,7 +67,7 @@ pub fn lowerSimd(
     ip: *usize,
     allocator: std.mem.Allocator,
 ) LowerError!void {
-    const sub = readU32(code, ip);
+    const sub = try readU32(code, ip);
     const simd_op: SimdOpcode = @fromBackingInt(@intCast(sub));
     switch (simd_op) {
         .v128_bitselect => {
@@ -1594,8 +1597,8 @@ pub fn lowerSimd(
     }
 }
 
-pub fn skipSimdOperands(code: []const u8, ip: *usize) void {
-    const sub = readU32(code, ip);
+pub fn skipSimdOperands(code: []const u8, ip: *usize) LowerError!void {
+    const sub = try readU32(code, ip);
     const simd_op: SimdOpcode = @fromBackingInt(@intCast(sub));
     switch (simd_op) {
         .v128_load,
@@ -1613,7 +1616,7 @@ pub fn skipSimdOperands(code: []const u8, ip: *usize) void {
         .v128_load32_zero,
         .v128_load64_zero,
         => {
-            skipMemArg(code, ip);
+            try skipMemArg(code, ip);
         },
         .v128_const, .i8x16_shuffle => ip.* += @min(@as(usize, 16), code.len -| ip.*),
         .i8x16_extract_lane_s,
@@ -1642,7 +1645,7 @@ pub fn skipSimdOperands(code: []const u8, ip: *usize) void {
         .v128_store32_lane,
         .v128_store64_lane,
         => {
-            skipMemArg(code, ip);
+            try skipMemArg(code, ip);
             if (ip.* < code.len) ip.* += 1;
         },
         else => {},

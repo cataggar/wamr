@@ -260,24 +260,22 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     for (wasm_module.globals) |g| {
         try global_types.append(allocator, valTypeToIr(g.global_type.val_type));
     }
-    if (global_types.items.len > 0) {
-        const owned_types = try global_types.toOwnedSlice(allocator);
-        errdefer allocator.free(owned_types);
+    const owned_types = try global_types.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_types);
 
-        const offsets = try allocator.alloc(u32, owned_types.len);
-        errdefer allocator.free(offsets);
+    const offsets = try allocator.alloc(u32, owned_types.len);
+    errdefer allocator.free(offsets);
 
-        var next: u32 = 0;
-        for (owned_types, 0..) |ty, i| {
-            next = alignForwardU32(next, globalSlotAlignment(ty));
-            offsets[i] = next;
-            next += globalSlotSize(ty);
-        }
-
-        ir_module.global_types = owned_types;
-        ir_module.global_offsets = offsets;
-        ir_module.global_storage_size = next;
+    var next: u32 = 0;
+    for (owned_types, 0..) |ty, i| {
+        next = alignForwardU32(next, globalSlotAlignment(ty));
+        offsets[i] = next;
+        next += globalSlotSize(ty);
     }
+
+    ir_module.global_types = owned_types;
+    ir_module.global_offsets = offsets;
+    ir_module.global_storage_size = next;
 
     for (wasm_module.functions) |func| {
         const func_type = wasm_module.types[func.type_idx];
@@ -546,12 +544,12 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     continue;
                 },
                 .throw, .throw_ref => {
-                    skipOperands(code, &ip, op);
+                    try skipOperands(code, &ip, op);
                     continue;
                 },
                 else => {
                     // Skip operands for dead instructions
-                    skipOperands(code, &ip, op);
+                    try skipOperands(code, &ip, op);
                     continue;
                 },
             }
@@ -1201,7 +1199,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .global_get => {
                 const idx = readU32(code, &ip);
                 const dest = ir_func.newVReg();
-                const gt = globalValTypeByIdx(wasm_module, idx) orelse .i32;
+                const gt = globalValTypeByIdx(wasm_module, idx) orelse return error.InvalidBytecode;
                 const ir_ty = valTypeToIr(gt);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .global_get = idx }, .dest = dest, .type = ir_ty });
                 try vreg_stack.append(allocator, dest);
@@ -1209,7 +1207,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .global_set => {
                 const idx = readU32(code, &ip);
                 const val = safePop(&vreg_stack);
-                const gt = globalValTypeByIdx(wasm_module, idx) orelse .i32;
+                const gt = globalValTypeByIdx(wasm_module, idx) orelse return error.InvalidBytecode;
                 const ir_ty = valTypeToIr(gt);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .global_set = .{ .idx = idx, .val = val } }, .type = ir_ty });
             },
@@ -2475,7 +2473,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
 }
 
 /// Skip operands of a dead instruction to keep IP in sync.
-fn skipOperands(code: []const u8, ip: *usize, op: Opcode) void {
+fn skipOperands(code: []const u8, ip: *usize, op: Opcode) LowerError!void {
     switch (op) {
         // Fixed-width immediate operands
         .i32_const => _ = readI32(code, ip),
@@ -2532,7 +2530,7 @@ fn skipOperands(code: []const u8, ip: *usize, op: Opcode) void {
         },
         // Prefix opcodes
         .misc_prefix => _ = readU32(code, ip),
-        .simd_prefix => skipSimdOperands(code, ip),
+        .simd_prefix => try skipSimdOperands(code, ip),
         .atomic_prefix => {
             _ = readU32(code, ip); // sub-opcode
             _ = readU32(code, ip); // align
@@ -2582,8 +2580,8 @@ fn skipOperands(code: []const u8, ip: *usize, op: Opcode) void {
     }
 }
 
-fn skipSimdOperands(code: []const u8, ip: *usize) void {
-    frontend_simd.skipSimdOperands(code, ip);
+fn skipSimdOperands(code: []const u8, ip: *usize) LowerError!void {
+    try frontend_simd.skipSimdOperands(code, ip);
 }
 
 // ── LEB128 decoders ────────────────────────────────────────────────
@@ -3001,6 +2999,42 @@ test "lower v128 globals preserve types and aligned wasm-flat layout" {
     try std.testing.expectEqual(@as(u32, 1), insts[0].op.global_get);
     try std.testing.expectEqual(ir.IrType.v128, insts[3].type);
     try std.testing.expectEqual(@as(u32, 1), insts[3].op.global_set.idx);
+}
+
+test "lower rejects out-of-range global indices" {
+    const allocator = std.testing.allocator;
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{.i32} };
+    const func = types.WasmFunction{
+        .type_idx = 0,
+        .func_type = func_type,
+        .local_count = 0,
+        .locals = &.{},
+        .code = &.{ 0x23, 0x00, 0x0B },
+    };
+    const wasm_module = types.WasmModule{
+        .types = &.{func_type},
+        .functions = &.{func},
+    };
+
+    try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
+}
+
+test "lower rejects overflowing SIMD subopcode LEB" {
+    const allocator = std.testing.allocator;
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const func = types.WasmFunction{
+        .type_idx = 0,
+        .func_type = func_type,
+        .local_count = 0,
+        .locals = &.{},
+        .code = &.{ 0xFD, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0B },
+    };
+    const wasm_module = types.WasmModule{
+        .types = &.{func_type},
+        .functions = &.{func},
+    };
+
+    try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
 }
 
 test "lower selected SIMD first-family opcodes" {

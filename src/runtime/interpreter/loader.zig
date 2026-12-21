@@ -2708,6 +2708,16 @@ fn readU32Leb(code: []const u8, pos: *usize) u32 {
     return r.value;
 }
 
+fn readU32LebStrict(code: []const u8, pos: *usize) LoadError!u32 {
+    if (pos.* > code.len) return error.UnexpectedEnd;
+    const r = leb128_mod.readUnsigned(u32, code[pos.*..]) catch |err| switch (err) {
+        error.Overflow => return error.Overflow,
+        error.UnexpectedEnd => return error.UnexpectedEnd,
+    };
+    pos.* += r.bytes_read;
+    return r.value;
+}
+
 fn readI32Leb(code: []const u8, pos: *usize) i32 {
     const r = leb128_mod.readSigned(i32, code[pos.*..]) catch return 0;
     pos.* += r.bytes_read;
@@ -2724,6 +2734,13 @@ fn skipMemImm(code: []const u8, pos: *usize) u32 {
     const align_flags = readU32Leb(code, pos);
     const mem_idx: u32 = if (align_flags & 0x40 != 0) readU32Leb(code, pos) else 0;
     _ = readU32Leb(code, pos); // offset
+    return mem_idx;
+}
+
+fn skipSimdMemImm(code: []const u8, pos: *usize) LoadError!u32 {
+    const align_flags = try readU32LebStrict(code, pos);
+    const mem_idx: u32 = if (align_flags & 0x40 != 0) try readU32LebStrict(code, pos) else 0;
+    _ = try readU32LebStrict(code, pos);
     return mem_idx;
 }
 
@@ -4313,15 +4330,15 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
             // 0xFD prefix (SIMD opcodes)
             0xFD => {
                 const total_memories: u32 = module.import_memory_count + @as(u32, @intCast(module.memories.len));
-                const sub = readU32Leb(code, &i);
+                const sub = try readU32LebStrict(code, &i);
                 switch (sub) {
                     0x00...0x0A => {
-                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
+                        if (try skipSimdMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x0B => {
-                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
+                        if (try skipSimdMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                     },
@@ -4380,7 +4397,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x54...0x57 => {
-                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
+                        if (try skipSimdMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         if (i >= code.len or code[i] >= (@as(u8, 16) >> @intCast((sub - 0x54) & 3))) return error.IllegalOpcode;
                         i += 1;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
@@ -4388,14 +4405,14 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x58...0x5B => {
-                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
+                        if (try skipSimdMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         if (i >= code.len or code[i] >= (@as(u8, 16) >> @intCast((sub - 0x58) & 3))) return error.IllegalOpcode;
                         i += 1;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                     },
                     0x5C, 0x5D => {
-                        if (skipMemImm(code, &i) >= total_memories) return error.UnknownMemory;
+                        if (try skipSimdMemImm(code, &i) >= total_memories) return error.UnknownMemory;
                         _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
@@ -4864,4 +4881,16 @@ test "load: illegal opcode 0xFF rejected" {
         0x0A, 0x08, 0x01, 0x06, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x0B, // code with 0xFF
     };
     try testing.expectError(error.IllegalOpcode, load(&data, arena.allocator()));
+}
+
+test "load: overflowing SIMD subopcode LEB rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00, 0x0A, 0x0A,
+        0x01, 0x08, 0x00, 0xFD, 0x80, 0x80,
+        0x80, 0x80, 0x10, 0x0B,
+    };
+    try testing.expectError(error.Overflow, load(&data, arena.allocator()));
 }
