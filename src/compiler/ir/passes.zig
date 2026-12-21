@@ -8156,8 +8156,8 @@ pub fn lowerPhisToLocals(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
     // Update local_count to include synthetic locals.
     if (next_synth_local > func.local_count) {
         func.local_count = next_synth_local;
-        // Record the synthetic-local range so the aarch64
-        // `coalescePhiLocalsToParallelCopy` pass can identify them
+        // Record the synthetic-local range so
+        // `coalescePhiLocalsToParallelCopy` can identify them
         // even if a downstream pass (e.g. `inductionVariableSimplification`)
         // bumps `local_count` further afterwards.
         if (func.phi_synth_local_start == null) {
@@ -8300,36 +8300,82 @@ fn synthCoalesceLostCopyUnsafe(
     return false;
 }
 
-/// #540: Route phi-resolution through a register MOV instead of a frame
-/// round-trip on aarch64 by applying `coalescePhiLocalsToParallelCopy` to
-/// every function in the module. Shared by the standalone `wamrc` driver
-/// (`main.zig`) and the in-process AOT harness (`aot_harness.compileToAot`)
-/// so the two codegen paths never drift (#808). No-op unless
-/// `target == .aarch64`; x86_64 keeps the frameStore/frameLoad lowering.
+/// #540/#1144: Apply post-optimization codegen lowering to a single function.
+/// Routes scalar phi-resolution through register MOVs instead of frame
+/// round-trips on both `.aarch64` and `.x86_64` via
+/// `coalescePhiLocalsToParallelCopy`. Shared by
+/// `applyPostOptCodegenLoweringWithSkip` and lazy-JIT per-function
+/// compilation (`LazyCompileDriver.compileFunctionBytes`).
+pub fn applyFunctionPostOptCodegenLowering(
+    func: *ir.IrFunction,
+    target: TargetArch,
+    allocator: std.mem.Allocator,
+) !void {
+    if (target != .aarch64 and target != .x86_64) return;
+    _ = try coalescePhiLocalsToParallelCopy(func, allocator);
+}
+
+/// #540/#1144: Apply post-optimization codegen lowering to every function in
+/// `module` not marked skipped in `lazy_skip`.
+pub fn applyPostOptCodegenLoweringWithSkip(
+    module: *ir.IrModule,
+    target: TargetArch,
+    lazy_skip: []const bool,
+    allocator: std.mem.Allocator,
+) !void {
+    if (target != .aarch64 and target != .x86_64) return;
+    for (module.functions.items, 0..) |*f, fi| {
+        if (fi < lazy_skip.len and lazy_skip[fi]) continue;
+        try applyFunctionPostOptCodegenLowering(f, target, allocator);
+    }
+}
+
+/// #540/#1144: Apply post-optimization codegen lowering to every function in
+/// `module` not marked skipped in `lazy_skip`, enforcing cooperative
+/// compilation limits when `ctrl` is provided.
+pub fn applyPostOptCodegenLoweringWithSkipControlled(
+    module: *ir.IrModule,
+    target: TargetArch,
+    lazy_skip: []const bool,
+    ctrl: ?*@import("../control.zig").Control,
+    allocator: std.mem.Allocator,
+) !void {
+    const c = ctrl orelse return applyPostOptCodegenLoweringWithSkip(module, target, lazy_skip, allocator);
+    if (target != .aarch64 and target != .x86_64) return;
+    for (module.functions.items, 0..) |*f, fi| {
+        if (fi < lazy_skip.len and lazy_skip[fi]) continue;
+        try c.function(f);
+        try applyFunctionPostOptCodegenLowering(f, target, allocator);
+        try c.function(f);
+    }
+}
+
+/// #540/#1144: Route scalar phi-resolution through register MOVs instead of
+/// frame round-trips on both `.aarch64` and `.x86_64` by applying
+/// `coalescePhiLocalsToParallelCopy` to every function in `module`. Shared
+/// by the standalone `wamrc` driver (`main.zig`), the component / JIT
+/// compile pipeline (`aot_compile.zig`), and the in-process AOT harness
+/// (`aot_harness.compileToAot`) so all codegen paths stay aligned (#808).
 pub fn applyPostOptCodegenLowering(
     module: *ir.IrModule,
     target: TargetArch,
     allocator: std.mem.Allocator,
 ) !void {
-    if (target != .aarch64 and target != .x86_64) return;
-    for (module.functions.items) |*f| {
-        _ = try coalescePhiLocalsToParallelCopy(f, allocator);
-    }
+    return applyPostOptCodegenLoweringWithSkip(module, target, &.{}, allocator);
 }
 
 /// Phi-resolution: route through register MOV instead of frame round-trip
-/// (#540 / #386 follow-up). Coalesces the (`local_set` in each predecessor
-/// + `local_get` at the join) pair that `lowerPhisToLocals` emits per
-/// synthetic phi local into a single `parallel_copy` IR op at each
-/// predecessor's terminator. Every contributing `local_get` is removed
-/// and the join's phi-destination vreg is defined directly by the
-/// predecessors' parallel_copy, eliminating the per-arm `frameStore`/
-/// `frameLoad` round-trip on the aarch64 emit path.
+/// (#540 / #386 follow-up, enabled on x86_64 in #798 / #1112). Coalesces the
+/// (`local_set` in each predecessor + `local_get` at the join) pair that
+/// `lowerPhisToLocals` emits per synthetic phi local into a single
+/// `parallel_copy` IR op at each predecessor's terminator. Every contributing
+/// `local_get` is removed and the join's phi-destination vreg is defined
+/// directly by the predecessors' parallel_copy, eliminating the per-arm
+/// `frameStore`/`frameLoad` round-trip on the aarch64 and x86_64 emit paths.
 ///
-/// Cycle correctness (e.g. swap `a→b, b→a`) is the aarch64 emitter's
-/// responsibility — this pass produces an unordered batch and the
-/// codegen runs a 4-phase parallel-copy resolver over the physreg-assigned
-/// pairs.
+/// Cycle correctness (e.g. swap `a→b, b→a`) is the backend emitter's
+/// responsibility — this pass produces an unordered batch and each codegen
+/// runs a parallel-copy resolver over the physreg-assigned pairs.
 ///
 /// Scope: only scalar phis (i32/i64/f32/f64). v128 synth locals are left
 /// on the existing memory path — out of scope for #540's first cut.
@@ -14110,7 +14156,6 @@ test "elideRedundantBoundsChecks: preserves widened checked_end on dominating gu
     try std.testing.expect(insts[2].op.load.bounds_known);
 }
 
-
 test "inductionVariableSimplification: nested loops only transform innermost" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 0, 2);
@@ -19592,4 +19637,73 @@ test "sinkSingleUseAluToParallelCopy: sinks single-use pure ALU producer into si
     try std.testing.expect(func.getBlock(b_latch).instructions.items[2].op == .parallel_copy);
 }
 
+fn buildSynthPhiTestFunc(allocator: std.mem.Allocator) !ir.IrFunction {
+    var func = ir.IrFunction.init(allocator, 0, 1, 1);
+    errdefer func.deinit();
+    func.local_count = 2;
+    func.phi_synth_local_start = 1;
+    func.phi_synth_local_end = 2;
 
+    const b_entry = try func.newBlock();
+    const b_then = try func.newBlock();
+    const b_else = try func.newBlock();
+    const b_join = try func.newBlock();
+
+    const v_cond = func.newVReg();
+    const v_a = func.newVReg();
+    const v_b = func.newVReg();
+    const v_phi = func.newVReg();
+
+    try func.getBlock(b_entry).append(.{ .op = .{ .local_get = 0 }, .dest = v_cond, .type = .i32 });
+    try func.getBlock(b_entry).append(.{ .op = .{ .br_if = .{ .cond = v_cond, .then_block = b_then, .else_block = b_else } } });
+
+    try func.getBlock(b_then).append(.{ .op = .{ .iconst_32 = 11 }, .dest = v_a, .type = .i32 });
+    try func.getBlock(b_then).append(.{ .op = .{ .local_set = .{ .idx = 1, .val = v_a } } });
+    try func.getBlock(b_then).append(.{ .op = .{ .br = b_join } });
+
+    try func.getBlock(b_else).append(.{ .op = .{ .iconst_32 = 22 }, .dest = v_b, .type = .i32 });
+    try func.getBlock(b_else).append(.{ .op = .{ .local_set = .{ .idx = 1, .val = v_b } } });
+    try func.getBlock(b_else).append(.{ .op = .{ .br = b_join } });
+
+    try func.getBlock(b_join).append(.{ .op = .{ .local_get = 1 }, .dest = v_phi, .type = .i32 });
+    try func.getBlock(b_join).append(.{ .op = .{ .ret = v_phi } });
+    return func;
+}
+
+fn testFuncHasParallelCopy(func: *const ir.IrFunction) bool {
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |inst| {
+            if (inst.op == .parallel_copy) return true;
+        }
+    }
+    return false;
+}
+
+test "#1144: applyPostOptCodegenLoweringWithSkip and applyFunctionPostOptCodegenLowering on x86_64 and aarch64" {
+    const allocator = std.testing.allocator;
+    const control_mod = @import("../control.zig");
+
+    for ([_]TargetArch{ .x86_64, .aarch64 }) |target| {
+        var module = ir.IrModule.init(allocator);
+        defer module.deinit();
+        _ = try module.addFunction(try buildSynthPhiTestFunc(allocator));
+        _ = try module.addFunction(try buildSynthPhiTestFunc(allocator));
+
+        const skip_mask = [_]bool{ false, true };
+        try applyPostOptCodegenLoweringWithSkip(&module, target, &skip_mask, allocator);
+        try std.testing.expect(testFuncHasParallelCopy(&module.functions.items[0]));
+        try std.testing.expect(!testFuncHasParallelCopy(&module.functions.items[1]));
+
+        // Cooperative limit enforcement before lowering the remaining function.
+        var exhausted: control_mod.Control = .{ .remaining_polls = 0 };
+        try std.testing.expectError(
+            error.CompileLimitExceeded,
+            applyPostOptCodegenLoweringWithSkipControlled(&module, target, &.{ true, false }, &exhausted, allocator),
+        );
+        try std.testing.expect(!testFuncHasParallelCopy(&module.functions.items[1]));
+
+        // Deferred per-function lowering materializes parallel_copy on demand.
+        try applyFunctionPostOptCodegenLowering(&module.functions.items[1], target, allocator);
+        try std.testing.expect(testFuncHasParallelCopy(&module.functions.items[1]));
+    }
+}

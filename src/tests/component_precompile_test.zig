@@ -248,21 +248,21 @@ test "regression: a failing setupLazyJit still consumes the sidecar exactly once
     //
     // Drives `setupLazyJit`'s real allocator parameter through a
     // `std.testing.FailingAllocator` so every one of its allocations
-    // — `LazyCompileDriver` itself, then `slot_states`, `compiled`,
-    // and `trampolines` (`add42` is a leaf function needing no
-    // trampoline, so no trampoline-pool allocations follow) — fails
-    // in turn, covering both the pre-driver-creation and
-    // post-driver-creation ownership-handoff windows. The backing
-    // allocator is `std.testing.allocator` itself, whose safety
-    // checks abort the process on a double free, so this test would
-    // crash (not merely fail an assertion) if the ownership bug were
-    // reintroduced.
+    // — `func_prep_states` and `LazyCompileDriver` itself inside
+    // `LazyCompileDriver.init`, then `slot_states`, `compiled`, and
+    // `trampolines` (`add42` is a leaf function needing no trampoline,
+    // so no trampoline-pool allocations follow) — fails in turn,
+    // covering both the pre-driver-creation and post-driver-creation
+    // ownership-handoff windows. The backing allocator is
+    // `std.testing.allocator` itself, whose safety checks abort the
+    // process on a double free, so this test would crash (not merely
+    // fail an assertion) if the ownership bug were reintroduced.
     const gpa = std.testing.allocator;
     const component_bytes = try buildMinimalComponent(gpa);
     defer gpa.free(component_bytes);
 
     var fail_index: usize = 0;
-    while (fail_index <= 4) : (fail_index += 1) {
+    while (fail_index <= 5) : (fail_index += 1) {
         var in_mem = try component_aot_compile.precompileComponentInMemory(gpa, component_bytes, .{
             .lazy_jit = true,
         });
@@ -291,7 +291,7 @@ test "regression: a failing setupLazyJit still consumes the sidecar exactly once
         // lifetime, never `InMemoryPrecompiled.deinit()`.
         try std.testing.expect(in_mem.lazy_sidecars[0] == null);
 
-        if (fail_index < 4) {
+        if (fail_index < 5) {
             try std.testing.expectError(error.OutOfMemory, result);
         } else {
             const handle = (try result) orelse return error.TestFailed;
