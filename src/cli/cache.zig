@@ -95,6 +95,11 @@ pub const Session = struct {
             };
         if (!flags.enabled) return self;
         const dir = self.dir_path orelse return self;
+        if (comptime !cwasm_cache.supported) {
+            if (debugEnabled())
+                std.debug.print("wamr: cwasm cache disabled: cache file ownership cannot be verified on this platform\n", .{});
+            return self;
+        }
         var buf: [cwasm_cache.identity_buf_len]u8 = undefined;
         const identity = cwasm_cache.hostIdentity(io, &buf) orelse {
             if (debugEnabled())
@@ -145,7 +150,7 @@ pub const Session = struct {
         const dir = if (self.cache) |c| c.dir_path else return;
         switch (compiled.outcome) {
             .disabled => {},
-            .bypassed => std.debug.print("wamr: cwasm cache bypassed for {s} (compile options are not cacheable)\n", .{path}),
+            .bypassed => std.debug.print("wamr: cwasm cache bypassed for {s} (compile not cacheable)\n", .{path}),
             .hit => std.debug.print("wamr: cwasm cache hit for {s} ({s})\n", .{ path, dir }),
             .stored => std.debug.print("wamr: cwasm cache miss for {s}; stored in {s}\n", .{ path, dir }),
             .store_failed => std.debug.print("wamr: cwasm cache miss for {s}; store in {s} failed: {s}\n", .{
@@ -171,8 +176,12 @@ pub const usage_options = if (wamr.config.jit)
     \\                           $XDG_CACHE_HOME/wamr/cwasm, else
     \\                           ~/Library/Caches/wamr/cwasm (macOS),
     \\                           ~/.cache/wamr/cwasm, or %LOCALAPPDATA%\wamr\cwasm.
-    \\                           Corrupt or stale entries and cache I/O errors
-    \\                           fall back to a normal compile. Use the
+    \\                           DIR must be owned by you, not group/other-
+    \\                           writable, and reached without symlinks, or
+    \\                           the cache is skipped; on Windows (ACLs are not
+    \\                           verified) it is always skipped. Corrupt or
+    \\                           stale entries and cache I/O errors fall back
+    \\                           to a normal compile. Use the
     \\                           `--cache=DIR` form: an argument after a bare
     \\                           `--cache` is taken as the input file.
     \\  --cache-clear            Delete cached `.cwasm` files from the cache

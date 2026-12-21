@@ -66,27 +66,33 @@ runs of the same module skip compilation:
 
 ```console
 $ wamr run --cache foo.wasm            # default directory
-$ wamr run --cache=/tmp/wamr foo.wasm  # explicit directory
+$ wamr run --cache=./cwasm foo.wasm    # explicit directory
 $ wamr run --cache-clear               # delete cached entries and exit
 ```
 
 Entries are keyed by a SHA-256 over the exact input bytes (each core
-module of a component is cached separately), the compiler build (version
-plus the `wamr` executable's size/mtime/inode, so a rebuild invalidates
+module of a component is cached separately), the compiler build (a
+build-time digest of the wamr sources and build options, plus the `wamr`
+executable's size/mtime/inode, so any rebuild or upgrade invalidates
 everything) and every option that changes emitted code (target, pass
 preset, JIT tier, `--fuel` / `--timeout` instrumentation). The default
 directory is `$XDG_CACHE_HOME/wamr/cwasm`, else
-`~/Library/Caches/wamr/cwasm` on macOS, `~/.cache/wamr/cwasm` elsewhere,
-or `%LOCALAPPDATA%\wamr\cwasm` on Windows; only `--cache=DIR` (not
-`--cache DIR`) selects another. Entries are written atomically
-(temp file + rename) and verified on load (header, key, length,
-SHA-256); a corrupt or stale entry, or an unwritable directory, falls
-back to a normal compile instead of failing the run. Set
-`WAMR_AOT_DEBUG=1` to log hits and misses to stderr. Lazy-JIT cores and
-diagnostic compile options are never cached. The integrity check
-detects corruption, not tampering: keep the cache directory writable
-only by you (the default one is created `0700`). Embedders can use the
-same cache through `wamr.cwasm_cache` (`Cache`, `compileCoreWasm`) and
+`~/Library/Caches/wamr/cwasm` on macOS or `~/.cache/wamr/cwasm`
+elsewhere; only `--cache=DIR` (not `--cache DIR`) selects another.
+Entries are written atomically (temp file + rename) and verified on load
+(header, key, length, SHA-256); a corrupt or stale entry, or an unusable
+directory, falls back to a normal compile instead of failing the run.
+Set `WAMR_AOT_DEBUG=1` to log hits and misses to stderr. Lazy-JIT cores
+and diagnostic compile options are never cached.
+
+Because cached code is executed, the cache only trusts files nobody else
+could have planted: the directory must be reached without symlinks, be
+owned by you and not be group/other-writable, and entries must be
+regular files with the same owner and mode rules (new directories are
+created `0700`, entries `0600`). Anything else is ignored. These checks
+use POSIX ownership and mode bits, so on Windows (where ACLs are not
+verified) the cache is always skipped. Embedders can use the same cache
+through `wamr.cwasm_cache` (`Cache`, `compileCoreWasm`) and
 `component_aot_compile.precompileComponentInMemoryCached`.
 
 ## Building

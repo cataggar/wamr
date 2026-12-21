@@ -8,9 +8,14 @@
 //! ## Key
 //!
 //! `cacheKey` is a SHA-256 over:
-//!   * the caller-supplied compiler identity (`hostIdentity` for the CLI:
+//!   * `compiler_build_id`: a build-time digest of the wamr sources
+//!     (`build.zig` hashes `src/`, `build.zig` and `build.zig.zon`) plus
+//!     every build option, baked into whatever binary or library links the
+//!     compiler, so upgrading or rebuilding wamr under an unchanged host
+//!     application still invalidates the cache;
+//!   * the caller-supplied identity (`hostIdentity` for the CLI:
 //!     `config.version` plus the running executable's size, mtime and
-//!     inode, so any rebuild of the compiler invalidates the cache);
+//!     inode);
 //!   * built-in identity: `config.version`, `emit_aot.aot_version`, the Zig
 //!     version, optimize mode, host target triple and CPU model;
 //!   * every `PrecompileOptions` field that can change the emitted bytes
@@ -40,9 +45,23 @@
 //! writes `<key>.cwasm.tmp-<random>` and renames it over the final name, so
 //! readers only ever observe complete entries.
 //!
-//! The integrity digest detects corruption, not tampering: the cache
-//! directory must only be writable by the user running `wamr` (the default
-//! directory is created with mode 0700 and entries with mode 0600).
+//! ## Trust
+//!
+//! The integrity digest detects corruption, not tampering, so the cache only
+//! trusts files that nobody else could have planted. Every operation opens
+//! the cache directory one path component at a time without following
+//! symlinks (a symlinked component is rejected) and requires the directory
+//! itself to be owned by the effective user and not group/other-writable;
+//! entries are opened without following symlinks and must be regular files
+//! with the same owner and mode rules. Missing directories are created with
+//! mode 0700 and entries with mode 0600. An untrusted directory makes
+//! `lookup` miss and `store` fail with `error.InsecureCacheDir`.
+//!
+//! Ownership and mode bits are only checked where they are the whole access
+//! story (`supported`: Linux and Darwin). Elsewhere — notably Windows, whose
+//! ACLs are not inspected — the cache fails closed: `lookup` always misses,
+//! `store` returns `error.Unsupported`, and `compileCoreWasm` compiles
+//! without caching.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -77,6 +96,18 @@ const temp_name_len = entry_name_len + temp_infix.len + temp_suffix_hex_len;
 
 /// Recommended buffer size for `hostIdentity`.
 pub const identity_buf_len = 256;
+
+/// True where ownership and permissions of cache files can be verified (see
+/// "Trust" above). On other targets the cache fails closed.
+pub const supported = builtin.os.tag == .linux or builtin.os.tag.isDarwin();
+
+/// Identity of the compiler code linked into this binary or library. Empty
+/// when wamr was built without its `build.zig` (no source digest), which
+/// disables caching unless the embedder sets `Cache.compiler_id`.
+pub const compiler_build_id: []const u8 = if (config.compiler_source_digest.len == 0)
+    ""
+else
+    "src=" ++ config.compiler_source_digest ++ ";options=" ++ config.build_options_fingerprint;
 
 const Permissions = std.Io.File.Permissions;
 const dir_permissions: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
@@ -149,13 +180,16 @@ const KeyHasher = struct {
     }
 };
 
-/// Content key for compiling `wasm_bytes` with `opts` under compiler
-/// `identity`, or null when `opts` is not cacheable (see `isCacheable`).
-pub fn cacheKey(identity: []const u8, wasm_bytes: []const u8, opts: PrecompileOptions) ?Key {
-    if (!isCacheable(opts)) return null;
+/// Content key for compiling `wasm_bytes` with `opts` under compiler build
+/// `compiler_id` (normally `compiler_build_id`) and caller `identity`, or
+/// null when `opts` is not cacheable (see `isCacheable`) or `compiler_id`
+/// is empty.
+pub fn cacheKey(compiler_id: []const u8, identity: []const u8, wasm_bytes: []const u8, opts: PrecompileOptions) ?Key {
+    if (compiler_id.len == 0 or !isCacheable(opts)) return null;
     var k: KeyHasher = .{ .h = Sha256.init(.{}) };
     k.h.update("wamr-cwasm-cache\x00");
     k.int(u32, format_version);
+    k.bytes(compiler_id);
     k.bytes(identity);
     k.bytes(config.version);
     k.int(u32, emit_aot.aot_version);
@@ -290,7 +324,7 @@ fn decodeHeader(h: *const [header_len]u8, key: Key) ?DecodedHeader {
     return .{ .payload_len = payload_len, .digest = h[off..][0..key_len].* };
 }
 
-pub const StoreError = error{ PayloadTooLarge, CacheDirUnavailable, WriteFailed, RenameFailed };
+pub const StoreError = error{ PayloadTooLarge, Unsupported, InsecureCacheDir, CacheDirUnavailable, WriteFailed, RenameFailed };
 
 pub const ClearResult = struct {
     removed: usize = 0,
@@ -299,30 +333,128 @@ pub const ClearResult = struct {
 
 pub const ClearError = error{CacheDirUnavailable};
 
-/// A cache directory plus the compiler identity mixed into every key.
-/// Both slices are borrowed and must outlive the `Cache`.
+pub const OpenDirError = error{ Unsupported, NotFound, InsecureCacheDir, CacheDirUnavailable };
+
+const s_ifmt: u32 = 0o170000;
+const s_ifdir: u32 = 0o040000;
+const s_ifreg: u32 = 0o100000;
+const group_other_write: u32 = 0o022;
+
+const Owner = struct { uid: u32, mode: u32 };
+
+fn fdOwner(fd: std.posix.fd_t) ?Owner {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var sx: linux.Statx = undefined;
+        const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true }, &sx);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return .{ .uid = sx.uid, .mode = sx.mode };
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return null;
+        return .{ .uid = st.uid, .mode = st.mode };
+    } else return null; // not `supported`: never trusted
+}
+
+fn effectiveUid() u32 {
+    if (comptime builtin.os.tag == .linux) return std.os.linux.geteuid();
+    if (comptime builtin.os.tag.isDarwin()) return std.c.geteuid();
+    return 0;
+}
+
+/// Owned by the effective user, of file type `kind`, and not writable by
+/// group or others.
+fn isTrusted(fd: std.posix.fd_t, kind: u32) bool {
+    const o = fdOwner(fd) orelse return false;
+    return o.mode & s_ifmt == kind and o.uid == effectiveUid() and o.mode & group_other_write == 0;
+}
+
+/// Open one path component under `parent` without following a symlink.
+fn openComponent(io: std.Io, parent: std.Io.Dir, name: []const u8, create: bool) OpenDirError!std.Io.Dir {
+    const opts: std.Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    const child = parent.openDir(io, name, opts) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            if (!create) return error.NotFound;
+            parent.createDir(io, name, dir_permissions) catch |e| switch (e) {
+                error.PathAlreadyExists => {},
+                else => return error.CacheDirUnavailable,
+            };
+            break :blk parent.openDir(io, name, opts) catch return error.CacheDirUnavailable;
+        },
+        error.SymLinkLoop, error.NotDir => {
+            const st = parent.statFile(io, name, .{ .follow_symlinks = false }) catch return error.CacheDirUnavailable;
+            return if (st.kind == .sym_link) error.InsecureCacheDir else error.CacheDirUnavailable;
+        },
+        else => return error.CacheDirUnavailable,
+    };
+    // Linux opens a symlink itself under O_PATH|O_NOFOLLOW; reject anything
+    // that is not a real directory.
+    const o = fdOwner(child.handle) orelse {
+        child.close(io);
+        return error.CacheDirUnavailable;
+    };
+    if (o.mode & s_ifmt != s_ifdir) {
+        child.close(io);
+        return error.InsecureCacheDir;
+    }
+    return child;
+}
+
+/// Open `dir_path` (creating missing components with mode 0700 when
+/// `create`) without following symlinks in any component, and require the
+/// directory to be owned by the effective user and not group/other-writable.
+pub fn openTrustedDir(io: std.Io, dir_path: []const u8, create: bool) OpenDirError!std.Io.Dir {
+    if (comptime !supported) return error.Unsupported;
+    if (dir_path.len == 0) return error.CacheDirUnavailable;
+    var dir = if (std.fs.path.isAbsolute(dir_path))
+        std.Io.Dir.openDirAbsolute(io, "/", .{}) catch return error.CacheDirUnavailable
+    else
+        std.Io.Dir.cwd().openDir(io, ".", .{}) catch return error.CacheDirUnavailable;
+    errdefer dir.close(io);
+    var it = std.fs.path.componentIterator(dir_path);
+    while (it.next()) |component| {
+        const next = try openComponent(io, dir, component.name, create);
+        dir.close(io);
+        dir = next;
+    }
+    if (!isTrusted(dir.handle, s_ifdir)) return error.InsecureCacheDir;
+    return dir;
+}
+
+/// A cache directory plus the identities mixed into every key.
+/// Slices are borrowed and must outlive the `Cache`.
 pub const Cache = struct {
     io: std.Io,
     dir_path: []const u8,
+    /// Caller identity (e.g. `hostIdentity`).
     identity: []const u8,
+    /// Compiler build identity; override only when wamr is built without
+    /// its `build.zig` or to model a different compiler build.
+    compiler_id: []const u8 = compiler_build_id,
+
+    pub fn key(self: *const Cache, wasm_bytes: []const u8, opts: PrecompileOptions) ?Key {
+        return cacheKey(self.compiler_id, self.identity, wasm_bytes, opts);
+    }
 
     /// Returns the verified `.cwasm` payload for `key` (owned by
-    /// `allocator`), or null on a miss. Every failure mode — missing
-    /// directory or file, I/O error, OOM, size cap, bad header, key or
-    /// digest mismatch, non-`.cwasm` payload — is reported as a miss.
-    pub fn lookup(self: *const Cache, allocator: std.mem.Allocator, key: Key) ?[]u8 {
+    /// `allocator`), or null on a miss. Every failure mode — unsupported
+    /// platform, untrusted or missing directory, symlinked or non-regular or
+    /// untrusted entry, I/O error, OOM, size cap, bad header, key or digest
+    /// mismatch, non-`.cwasm` payload — is reported as a miss.
+    pub fn lookup(self: *const Cache, allocator: std.mem.Allocator, entry_key: Key) ?[]u8 {
         var name_buf: [entry_name_len]u8 = undefined;
-        const name = entryName(key, &name_buf);
-        var dir = std.Io.Dir.cwd().openDir(self.io, self.dir_path, .{}) catch return null;
+        const name = entryName(entry_key, &name_buf);
+        var dir = openTrustedDir(self.io, self.dir_path, false) catch return null;
         defer dir.close(self.io);
-        const file = dir.openFile(self.io, name, .{ .allow_directory = false }) catch return null;
+        const file = dir.openFile(self.io, name, .{ .follow_symlinks = false, .allow_directory = false }) catch return null;
         defer file.close(self.io);
+        if (!isTrusted(file.handle, s_ifreg)) return null;
         const file_len = file.length(self.io) catch return null;
         if (file_len < header_len or file_len - header_len > max_entry_bytes) return null;
         var header: [header_len]u8 = undefined;
         const got_header = file.readPositionalAll(self.io, &header, 0) catch return null;
         if (got_header != header_len) return null;
-        const decoded = decodeHeader(&header, key) orelse return null;
+        const decoded = decodeHeader(&header, entry_key) orelse return null;
         if (decoded.payload_len != file_len - header_len) return null;
         const payload = allocator.alloc(u8, @intCast(decoded.payload_len)) catch return null;
         const got_payload = file.readPositionalAll(self.io, payload, header_len) catch {
@@ -341,15 +473,17 @@ pub const Cache = struct {
     /// Atomically publish `cwasm` under `key`, creating the directory if
     /// needed. Concurrent writers of the same key are safe: each writes a
     /// private temp file and the last rename wins with a complete entry.
-    pub fn store(self: *const Cache, key: Key, cwasm: []const u8) StoreError!void {
+    pub fn store(self: *const Cache, entry_key: Key, cwasm: []const u8) StoreError!void {
         if (cwasm.len > max_entry_bytes) return error.PayloadTooLarge;
-        const cwd = std.Io.Dir.cwd();
-        _ = cwd.createDirPathStatus(self.io, self.dir_path, dir_permissions) catch return error.CacheDirUnavailable;
-        var dir = cwd.openDir(self.io, self.dir_path, .{}) catch return error.CacheDirUnavailable;
+        var dir = openTrustedDir(self.io, self.dir_path, true) catch |err| return switch (err) {
+            error.Unsupported => error.Unsupported,
+            error.InsecureCacheDir => error.InsecureCacheDir,
+            error.NotFound, error.CacheDirUnavailable => error.CacheDirUnavailable,
+        };
         defer dir.close(self.io);
 
         var name_buf: [entry_name_len]u8 = undefined;
-        const name = entryName(key, &name_buf);
+        const name = entryName(entry_key, &name_buf);
         var random: [temp_suffix_hex_len / 2]u8 = undefined;
         self.io.random(&random);
         var temp_buf: [temp_name_len]u8 = undefined;
@@ -358,6 +492,7 @@ pub const Cache = struct {
         @memcpy(temp_buf[entry_name_len + temp_infix.len ..], &std.fmt.bytesToHex(random, .lower));
         const temp_name: []const u8 = &temp_buf;
 
+        // O_CREAT|O_EXCL never follows a symlink at `temp_name`.
         const file = dir.createFile(self.io, temp_name, .{ .exclusive = true, .permissions = file_permissions }) catch
             return error.WriteFailed;
         var file_open = true;
@@ -366,11 +501,13 @@ pub const Cache = struct {
             if (file_open) file.close(self.io);
             if (!published) dir.deleteFile(self.io, temp_name) catch {};
         }
-        const header = encodeHeader(key, cwasm);
+        const header = encodeHeader(entry_key, cwasm);
         file.writePositionalAll(self.io, &header, 0) catch return error.WriteFailed;
         file.writePositionalAll(self.io, cwasm, header_len) catch return error.WriteFailed;
         file.close(self.io);
         file_open = false;
+        // rename(2) replaces whatever is at `name` (even a symlink) without
+        // following it.
         dir.rename(temp_name, dir, name, self.io) catch return error.RenameFailed;
         published = true;
     }
@@ -413,7 +550,8 @@ pub fn clear(io: std.Io, dir_path: []const u8) ClearError!ClearResult {
 pub const Outcome = enum {
     /// No cache was supplied.
     disabled,
-    /// A cache was supplied but `opts` are not cacheable.
+    /// A cache was supplied but `opts` are not cacheable, the compiler build
+    /// identity is unknown, or the platform is not `supported`.
     bypassed,
     hit,
     /// Miss; the fresh compile was published.
@@ -461,12 +599,12 @@ pub fn compileCoreWasm(
         .cwasm = try aot_compile.compileCoreWasm(allocator, wasm_bytes, opts),
         .outcome = .disabled,
     };
-    const key = cacheKey(c.identity, wasm_bytes, opts) orelse return .{
+    const entry_key = (if (comptime supported) c.key(wasm_bytes, opts) else null) orelse return .{
         .cwasm = try aot_compile.compileCoreWasm(allocator, wasm_bytes, opts),
         .outcome = .bypassed,
     };
-    if (c.lookup(allocator, key)) |cwasm| return .{ .cwasm = cwasm, .outcome = .hit };
+    if (c.lookup(allocator, entry_key)) |cwasm| return .{ .cwasm = cwasm, .outcome = .hit };
     const cwasm = try aot_compile.compileCoreWasm(allocator, wasm_bytes, opts);
-    c.store(key, cwasm) catch |err| return .{ .cwasm = cwasm, .outcome = .store_failed, .store_error = err };
+    c.store(entry_key, cwasm) catch |err| return .{ .cwasm = cwasm, .outcome = .store_failed, .store_error = err };
     return .{ .cwasm = cwasm, .outcome = .stored };
 }

@@ -283,6 +283,7 @@ pub fn build(b: *std.Build) void {
     // ── Feature flags ──────────────────────────────────────────────────
     const options = b.addOptions();
     options.addOption([]const u8, "version", version_string);
+    options.addOption([]const u8, "compiler_source_digest", compilerSourceDigest(b));
     options.addOption(u32, "benchmark_interp_fuel", benchmark_interp_fuel);
 
     const interp = b.option(bool, "interp", "Enable interpreter") orelse true;
@@ -1961,6 +1962,24 @@ pub fn build(b: *std.Build) void {
         test_cwasm_cache_step.dependOn(&run_cwasm_cache_cli.step);
     }
 
+    // #1141: AOT-only builds never compile in-process, so the cache flags
+    // must be rejected rather than silently ignored.
+    if (!jit) {
+        for ([_][]const []const u8{
+            &.{ "run", "--cache", "tests/coldstart/noop.wasm" },
+            &.{ "run", "--cache-clear" },
+            &.{ "serve", "--cache=cwasm-cache", "component.wasm" },
+            &.{ "serve", "--cache-clear" },
+        }) |args| {
+            const reject = b.addRunArtifact(exe);
+            reject.addArgs(args);
+            reject.expectExitCode(2);
+            reject.expectStdErrMatch("requires a `-Djit=true` build");
+            test_step.dependOn(&reject.step);
+            test_cwasm_cache_step.dependOn(&reject.step);
+        }
+    }
+
     // #854: in-process JIT smoke test for components. Only meaningful
     // for a `-Djit=true` build — spawns the just-built `wamr` directly
     // against `stdio-echo.wasm` (the canonical end-to-end WASI-P2
@@ -3083,6 +3102,47 @@ fn compilerIrTestModule(
 /// without the Rust toolchain still builds the all-Zig examples.
 /// Developers with a non-rustup Rust install that has the target can
 /// force it on with `-Drust-examples=true`.
+/// #1141: hex SHA-256 over every file under `src/` plus `build.zig` and
+/// `build.zig.zon` (sorted paths and contents). Baked into the compiler as
+/// `config.compiler_source_digest` so the `.cwasm` cache never reuses code
+/// emitted by a different wamr build, even when `-Dversion` is unchanged.
+fn compilerSourceDigest(b: *std.Build) []const u8 {
+    const io = b.graph.io;
+    var root = b.root.root_dir.handle.openDir(io, if (b.root.sub_path.len == 0) "." else b.root.sub_path, .{}) catch |err|
+        std.debug.panic("compilerSourceDigest: cannot open build root: {t}", .{err});
+    defer root.close(io);
+    var paths: std.ArrayList([]const u8) = .empty;
+    paths.appendSlice(b.allocator, &.{ "build.zig", "build.zig.zon" }) catch @panic("OOM");
+    var src = root.openDir(io, "src", .{ .iterate = true }) catch |err|
+        std.debug.panic("compilerSourceDigest: cannot open src/: {t}", .{err});
+    defer src.close(io);
+    var walker = src.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    while (walker.next(io) catch |err| std.debug.panic("compilerSourceDigest: cannot walk src/: {t}", .{err})) |entry| {
+        if (entry.kind != .file) continue;
+        paths.append(b.allocator, b.pathJoin(&.{ "src", entry.path })) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.lessThan);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (paths.items) |path| {
+        const data = root.readFileAlloc(io, path, b.allocator, .unlimited) catch |err|
+            std.debug.panic("compilerSourceDigest: cannot read {s}: {t}", .{ path, err });
+        defer b.allocator.free(data);
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, path.len, .little);
+        hasher.update(&len);
+        hasher.update(path);
+        std.mem.writeInt(u64, &len, data.len, .little);
+        hasher.update(&len);
+        hasher.update(data);
+    }
+    return b.fmt("{x}", .{&hasher.finalResult()});
+}
+
 fn rustWasip1TargetAvailable(b: *std.Build) bool {
     var code: u8 = undefined;
     const stdout = b.runAllowFail(

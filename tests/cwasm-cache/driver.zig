@@ -8,8 +8,16 @@
 //!   * an unusable cache directory never fails the run;
 //!   * `--cache-clear` with no input clears only cache-owned files and exits;
 //!   * `--cache-clear` before a run forces a recompile;
-//!   * bare `--cache` uses `$XDG_CACHE_HOME/wamr/cwasm`
-//!     (`%LOCALAPPDATA%\wamr\cwasm` on Windows).
+//!   * bare `--cache` uses `$XDG_CACHE_HOME/wamr/cwasm`;
+//!   * a group/other-writable or symlinked cache directory is refused;
+//!   * `wamr serve` parses the same flags (`--cache-clear` with no
+//!     component clears and exits; `--cache=` is rejected).
+//! On Windows the cache fails closed (ACLs are not verified), so the driver
+//! only checks that `--cache` runs succeed without writing anything.
+//!
+//! Components (`wamr run`/`wamr serve` on a component) need the AOT
+//! trampoline pool, unavailable on Windows and macOS-aarch64, so per-core
+//! component caching is covered by `src/tests/cwasm_cache_test.zig`.
 //!
 //! Usage: `cwasm-cache-driver <wamr_exe> <hello_stdout.wasm> <scratch_dir>`
 //!
@@ -29,12 +37,16 @@ const Ctx = struct {
     env: std.process.Environ.Map,
 
     fn run(self: *Ctx, extra_env: []const [2][]const u8, args: []const []const u8) !std.process.RunResult {
+        return self.runSub("run", extra_env, args);
+    }
+
+    fn runSub(self: *Ctx, sub: []const u8, extra_env: []const [2][]const u8, args: []const []const u8) !std.process.RunResult {
         var env = try self.env.clone(self.allocator);
         defer env.deinit();
         for (extra_env) |kv| try env.put(kv[0], kv[1]);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.allocator);
-        try argv.appendSlice(self.allocator, &.{ self.wamr_exe, "run" });
+        try argv.appendSlice(self.allocator, &.{ self.wamr_exe, sub });
         try argv.appendSlice(self.allocator, args);
         return std.process.run(self.allocator, self.io, .{
             .argv = argv.items,
@@ -58,6 +70,20 @@ const Ctx = struct {
             (needle.len == 0 or std.mem.indexOf(u8, r.stderr, needle) != null);
         if (!ok) {
             std.debug.print("driver: FAIL [{s}]: term={any}\n  expected stderr to contain: {s}\n  stdout: {s}\n  stderr: {s}\n", .{ label, r.term, needle, r.stdout, r.stderr });
+            return error.TestFailed;
+        }
+    }
+
+    /// Run `wamr <sub> <args>`; require exit `code`, no stdout, and `needle`
+    /// in stderr.
+    fn expectExit(self: *Ctx, label: []const u8, sub: []const u8, args: []const []const u8, code: u8, needle: []const u8) !void {
+        const r = try self.runSub(sub, &.{}, args);
+        defer self.allocator.free(r.stdout);
+        defer self.allocator.free(r.stderr);
+        const ok = r.term == .exited and r.term.exited == code and r.stdout.len == 0 and
+            std.mem.indexOf(u8, r.stderr, needle) != null;
+        if (!ok) {
+            std.debug.print("driver: FAIL [{s}]: term={any} (expected exit {d})\n  expected stderr to contain: {s}\n  stdout: {s}\n  stderr: {s}\n", .{ label, r.term, code, needle, r.stdout, r.stderr });
             return error.TestFailed;
         }
     }
@@ -133,6 +159,13 @@ pub fn main(init: std.process.Init) !void {
         _ = ctx.env.swapRemove(k);
     try ctx.env.put("WAMR_AOT_DEBUG", "1");
 
+    if (builtin.os.tag == .windows) {
+        try ctx.expectRun("windows fails closed", &.{}, &.{cache_flag}, "cwasm cache disabled");
+        try ctx.expectRun("windows fails closed (repeat)", &.{}, &.{cache_flag}, "cwasm cache disabled");
+        try expectEntries(io, "windows fails closed", cache_dir, 0);
+        return;
+    }
+
     try ctx.expectRun("cold run stores", &.{}, &.{cache_flag}, "cwasm cache miss");
     try expectEntries(io, "cold run stores", cache_dir, 1);
     try ctx.expectRun("warm run hits", &.{}, &.{cache_flag}, "cwasm cache hit");
@@ -155,6 +188,22 @@ pub fn main(init: std.process.Init) !void {
     const bad_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{not_a_dir});
     try ctx.expectRun("unusable cache dir still runs", &.{}, &.{bad_flag}, "failed");
 
+    // Untrusted directories are refused: group/other-writable, or reached
+    // through a symlink. The run still succeeds without caching.
+    const shared = try std.fs.path.join(allocator, &.{ scratch, "shared" });
+    cwd.deleteTree(io, shared) catch {};
+    try cwd.createDirPath(io, shared);
+    try cwd.setFilePermissions(io, shared, .fromMode(0o777), .{});
+    const shared_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{shared});
+    try ctx.expectRun("world-writable dir refused", &.{}, &.{shared_flag}, "InsecureCacheDir");
+    try expectEntries(io, "world-writable dir refused", shared, 0);
+    const link = try std.fs.path.join(allocator, &.{ scratch, "cache-link" });
+    cwd.deleteFile(io, link) catch {};
+    try cwd.symLink(io, cache_dir, link, .{ .is_directory = true });
+    const link_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{link});
+    try ctx.expectRun("symlinked dir refused", &.{}, &.{link_flag}, "InsecureCacheDir");
+    try expectEntries(io, "symlinked dir refused", cache_dir, 3);
+
     // Clear-only invocation: removes entries, keeps unrelated files.
     const keep = try std.fs.path.join(allocator, &.{ cache_dir, "keep.txt" });
     try cwd.writeFile(io, .{ .sub_path = keep, .data = "user data" });
@@ -170,7 +219,15 @@ pub fn main(init: std.process.Init) !void {
     try expectEntries(io, "clear-only", cache_dir, 0);
     _ = try cwd.statFile(io, keep, .{});
 
+    // `wamr serve` shares the flags; a component cannot be served here, but
+    // clear-only and argument validation need none.
     try ctx.expectRun("repopulate", &.{}, &.{cache_flag}, "cwasm cache miss");
+    try ctx.expectExit("serve clear-only", "serve", &.{ cache_flag, "--cache-clear" }, 0, "removed 1 cached .cwasm file(s)");
+    try expectEntries(io, "serve clear-only", cache_dir, 0);
+    try ctx.expectExit("serve rejects --cache=", "serve", &.{ "--cache=", "component.wasm" }, 2, "--cache= requires a directory path");
+    try ctx.expectExit("serve --cache needs a component", "serve", &.{cache_flag}, 2, "missing component file");
+
+    try ctx.expectRun("repopulate after serve clear", &.{}, &.{cache_flag}, "cwasm cache miss");
     try ctx.expectRun("clear then run recompiles", &.{}, &.{ "--cache-clear", cache_flag }, "cwasm cache miss");
     try expectEntries(io, "clear then run recompiles", cache_dir, 1);
 

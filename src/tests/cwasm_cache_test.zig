@@ -31,6 +31,15 @@ const core_wasm = [_]u8{
 
 const test_identity = "cwasm-cache-test-identity";
 
+fn testKey(wasm: []const u8, opts: cwasm_cache.PrecompileOptions) ?cwasm_cache.Key {
+    return cwasm_cache.cacheKey(cwasm_cache.compiler_build_id, test_identity, wasm, opts);
+}
+
+fn effectiveUid() u32 {
+    if (comptime builtin.os.tag == .linux) return std.os.linux.geteuid();
+    return std.c.geteuid();
+}
+
 /// Fake but structurally valid payload (AOT magic + version prefix).
 fn fakeCwasm(comptime body: []const u8) [8 + body.len]u8 {
     var out: [8 + body.len]u8 = undefined;
@@ -44,7 +53,10 @@ const TmpCache = struct {
     tmp: testing.TmpDir,
     path: []u8,
 
+    /// Skips on targets where the cache fails closed (see
+    /// "cwasm_cache: unsupported platforms fail closed").
     fn init() !TmpCache {
+        if (comptime !cwasm_cache.supported) return error.SkipZigTest;
         var tmp = testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
         const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cache", .{tmp.sub_path});
@@ -53,6 +65,11 @@ const TmpCache = struct {
 
     fn cache(self: *const TmpCache) cwasm_cache.Cache {
         return .{ .io = testing.io, .dir_path = self.path, .identity = test_identity };
+    }
+
+    /// `.zig-cache/tmp/<sub>/<name>`, owned by the testing allocator.
+    fn sibling(self: *const TmpCache, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ self.tmp.sub_path, name });
     }
 
     fn entryCount(self: *const TmpCache) !usize {
@@ -82,8 +99,8 @@ const TmpCache = struct {
 
 test "cwasm_cache: key is stable and sensitive to identity, input, and codegen options" {
     const base: cwasm_cache.PrecompileOptions = .{ .pass_preset = .fast, .jit_tier = .ssa };
-    const k = cwasm_cache.cacheKey(test_identity, &core_wasm, base).?;
-    try testing.expectEqual(k, cwasm_cache.cacheKey(test_identity, &core_wasm, base).?);
+    const k = testKey(&core_wasm, base).?;
+    try testing.expectEqual(k, testKey(&core_wasm, base).?);
 
     var changed_input = core_wasm;
     changed_input[changed_input.len - 3] = 0x2b; // i32.const 43
@@ -105,16 +122,17 @@ test "cwasm_cache: key is stable and sensitive to identity, input, and codegen o
     tail_dup.tail_duplication.max_blocks += 1;
 
     const variants = [_]?cwasm_cache.Key{
-        cwasm_cache.cacheKey("other-compiler-build", &core_wasm, base),
-        cwasm_cache.cacheKey(test_identity, &changed_input, base),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, full),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, no_opt),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, tiered),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, fuel),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, cancel),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, verify),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, other_arch),
-        cwasm_cache.cacheKey(test_identity, &core_wasm, tail_dup),
+        cwasm_cache.cacheKey(cwasm_cache.compiler_build_id, "other-caller-identity", &core_wasm, base),
+        cwasm_cache.cacheKey("src=other-wamr-build;options=", test_identity, &core_wasm, base),
+        testKey(&changed_input, base),
+        testKey(&core_wasm, full),
+        testKey(&core_wasm, no_opt),
+        testKey(&core_wasm, tiered),
+        testKey(&core_wasm, fuel),
+        testKey(&core_wasm, cancel),
+        testKey(&core_wasm, verify),
+        testKey(&core_wasm, other_arch),
+        testKey(&core_wasm, tail_dup),
     };
     for (variants, 0..) |v, i| {
         try testing.expect(!std.mem.eql(u8, &k, &v.?));
@@ -126,7 +144,7 @@ test "cwasm_cache: key is stable and sensitive to identity, input, and codegen o
     var same = base;
     same.module_idx = 7;
     same.tier1_threshold = 1;
-    try testing.expectEqual(k, cwasm_cache.cacheKey(test_identity, &core_wasm, same).?);
+    try testing.expectEqual(k, testKey(&core_wasm, same).?);
 }
 
 test "cwasm_cache: options that cannot be replayed from an artifact bypass the cache" {
@@ -145,15 +163,15 @@ test "cwasm_cache: options that cannot be replayed from an artifact bypass the c
     lazy_skip.baseline_lazy_skip = &.{true};
     for ([_]cwasm_cache.PrecompileOptions{ metrics, lazy, timing, frames, tail_log, lazy_skip }) |opts| {
         try testing.expect(!cwasm_cache.isCacheable(opts));
-        try testing.expect(cwasm_cache.cacheKey(test_identity, &core_wasm, opts) == null);
+        try testing.expect(testKey(&core_wasm, opts) == null);
     }
 
     const saved = wamr.aot_bisect.global;
     defer wamr.aot_bisect.global = saved;
     wamr.aot_bisect.global = .{ .limit = .{ .n = 1 } };
-    try testing.expect(cwasm_cache.cacheKey(test_identity, &core_wasm, .{}) == null);
+    try testing.expect(testKey(&core_wasm, .{}) == null);
     wamr.aot_bisect.global = saved;
-    try testing.expect(cwasm_cache.cacheKey(test_identity, &core_wasm, .{}) != null);
+    try testing.expect(testKey(&core_wasm, .{}) != null);
 
     // A bypassed compile still succeeds and never touches the cache.
     var tc = try TmpCache.init();
@@ -169,7 +187,7 @@ test "cwasm_cache: store publishes atomically and lookup round-trips by key" {
     var tc = try TmpCache.init();
     defer tc.deinit();
     const c = tc.cache();
-    const key = cwasm_cache.cacheKey(test_identity, &core_wasm, .{}).?;
+    const key = testKey(&core_wasm, .{}).?;
     var other_key = key;
     other_key[0] ^= 0xff;
 
@@ -205,7 +223,7 @@ test "cwasm_cache: corrupt, truncated, misnamed, and non-cwasm entries degrade t
     var tc = try TmpCache.init();
     defer tc.deinit();
     const c = tc.cache();
-    const key = cwasm_cache.cacheKey(test_identity, &core_wasm, .{}).?;
+    const key = testKey(&core_wasm, .{}).?;
     const payload = fakeCwasm("payload-bytes");
     const entry = try tc.entryPath(key);
     defer testing.allocator.free(entry);
@@ -264,7 +282,7 @@ test "cwasm_cache: clear removes only cache-owned files" {
     const c = tc.cache();
     try testing.expectEqual(cwasm_cache.ClearResult{}, try cwasm_cache.clear(testing.io, tc.path));
 
-    const key = cwasm_cache.cacheKey(test_identity, &core_wasm, .{}).?;
+    const key = testKey(&core_wasm, .{}).?;
     var key2 = key;
     key2[5] ^= 0x10;
     const payload = fakeCwasm("x");
@@ -338,7 +356,7 @@ test "cwasm_cache: a corrupt entry is recompiled and replaced; an unwritable cac
     defer testing.allocator.free(first.cwasm);
     try testing.expectEqual(cwasm_cache.Outcome.stored, first.outcome);
 
-    const entry = try tc.entryPath(cwasm_cache.cacheKey(test_identity, &core_wasm, opts).?);
+    const entry = try tc.entryPath(testKey(&core_wasm, opts).?);
     defer testing.allocator.free(entry);
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = entry, .data = "garbage" });
     const repaired = try cwasm_cache.compileCoreWasm(testing.allocator, &c, &core_wasm, opts);
@@ -444,4 +462,166 @@ test "cwasm_cache: hostIdentity fingerprints the running executable" {
     try testing.expect(std.mem.indexOf(u8, id, "mtime=") != null);
     var buf2: [cwasm_cache.identity_buf_len]u8 = undefined;
     try testing.expectEqualStrings(id, cwasm_cache.hostIdentity(testing.io, &buf2).?);
+}
+
+test "cwasm_cache: a different compiler build identity misses" {
+    // build.zig bakes a digest of the wamr sources plus every build option
+    // into the compiler; an upgraded wamr library under an unchanged host
+    // executable therefore keys differently.
+    try testing.expect(std.mem.startsWith(u8, cwasm_cache.compiler_build_id, "src="));
+    try testing.expect(std.mem.indexOf(u8, cwasm_cache.compiler_build_id, "jit=") != null);
+    const upgraded = "src=upgraded-wamr-library;options=";
+    const k = testKey(&core_wasm, .{}).?;
+    try testing.expect(!std.mem.eql(u8, &k, &cwasm_cache.cacheKey(upgraded, test_identity, &core_wasm, .{}).?));
+    try testing.expect(cwasm_cache.cacheKey("", test_identity, &core_wasm, .{}) == null);
+
+    var tc = try TmpCache.init();
+    defer tc.deinit();
+    const c = tc.cache();
+    const first = try cwasm_cache.compileCoreWasm(testing.allocator, &c, &core_wasm, .{});
+    defer testing.allocator.free(first.cwasm);
+    try testing.expectEqual(cwasm_cache.Outcome.stored, first.outcome);
+
+    var newer = tc.cache();
+    newer.compiler_id = upgraded;
+    const after_upgrade = try cwasm_cache.compileCoreWasm(testing.allocator, &newer, &core_wasm, .{});
+    defer testing.allocator.free(after_upgrade.cwasm);
+    try testing.expectEqual(cwasm_cache.Outcome.stored, after_upgrade.outcome);
+    try testing.expectEqual(@as(usize, 2), try tc.entryCount());
+
+    var unknown = tc.cache();
+    unknown.compiler_id = "";
+    const unidentified = try cwasm_cache.compileCoreWasm(testing.allocator, &unknown, &core_wasm, .{});
+    defer testing.allocator.free(unidentified.cwasm);
+    try testing.expectEqual(cwasm_cache.Outcome.bypassed, unidentified.outcome);
+}
+
+test "cwasm_cache: symlinked cache directories and path components are rejected" {
+    var tc = try TmpCache.init();
+    defer tc.deinit();
+    const c = tc.cache();
+    const key = testKey(&core_wasm, .{}).?;
+    const payload = fakeCwasm("victim");
+    try c.store(key, &payload);
+    const real_hit = c.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    testing.allocator.free(real_hit);
+
+    // `<tmp>/link -> cache`: the same directory, reached through a symlink.
+    try tc.tmp.dir.symLink(testing.io, "cache", "link", .{ .is_directory = true });
+    const link_path = try tc.sibling("link");
+    defer testing.allocator.free(link_path);
+    const via_link: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = link_path, .identity = test_identity };
+    try testing.expect(via_link.lookup(testing.allocator, key) == null);
+    try testing.expectError(error.InsecureCacheDir, via_link.store(key, &payload));
+
+    // A symlink in an intermediate component: `<tmp>/link/sub`.
+    const sub_path = try std.fs.path.join(testing.allocator, &.{ tc.path, "sub" });
+    defer testing.allocator.free(sub_path);
+    const sub: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = sub_path, .identity = test_identity };
+    try sub.store(key, &payload);
+    const linked_sub_path = try std.fs.path.join(testing.allocator, &.{ link_path, "sub" });
+    defer testing.allocator.free(linked_sub_path);
+    const via_component: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = linked_sub_path, .identity = test_identity };
+    try testing.expect(via_component.lookup(testing.allocator, key) == null);
+    try testing.expectError(error.InsecureCacheDir, via_component.store(key, &payload));
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.openTrustedDir(testing.io, linked_sub_path, false));
+}
+
+test "cwasm_cache: symlinked and non-regular entries are rejected" {
+    var tc = try TmpCache.init();
+    defer tc.deinit();
+    const key = testKey(&core_wasm, .{}).?;
+    const payload = fakeCwasm("planted");
+
+    // A self-consistent entry outside the cache directory...
+    const outside_path = try tc.sibling("outside");
+    defer testing.allocator.free(outside_path);
+    const outside: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = outside_path, .identity = test_identity };
+    try outside.store(key, &payload);
+    const outside_hit = outside.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    testing.allocator.free(outside_hit);
+
+    // ...symlinked into it under the entry name must not be followed.
+    const c = tc.cache();
+    try std.Io.Dir.cwd().createDirPath(testing.io, tc.path);
+    var name_buf: [70]u8 = undefined;
+    const name = cwasm_cache.entryName(key, &name_buf);
+    const target = try std.fmt.allocPrint(testing.allocator, "../outside/{s}", .{name});
+    defer testing.allocator.free(target);
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, tc.path, .{});
+    defer dir.close(testing.io);
+    try dir.symLink(testing.io, target, name, .{});
+    try testing.expect(c.lookup(testing.allocator, key) == null);
+
+    // `store` replaces the symlink itself rather than writing through it.
+    const fresh = fakeCwasm("fresh");
+    try c.store(key, &fresh);
+    const got = c.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &fresh, got);
+    const still_outside = outside.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    defer testing.allocator.free(still_outside);
+    try testing.expectEqualSlices(u8, &payload, still_outside);
+
+    // A directory under the entry name is not a regular file.
+    var key2 = key;
+    key2[0] ^= 0xff;
+    var name2_buf: [70]u8 = undefined;
+    try dir.createDirPath(testing.io, cwasm_cache.entryName(key2, &name2_buf));
+    try testing.expect(c.lookup(testing.allocator, key2) == null);
+}
+
+test "cwasm_cache: group/other-writable directories and entries are rejected" {
+    var tc = try TmpCache.init();
+    defer tc.deinit();
+    const c = tc.cache();
+    const key = testKey(&core_wasm, .{}).?;
+    const payload = fakeCwasm("shared");
+    try c.store(key, &payload);
+    const cwd = std.Io.Dir.cwd();
+    const Permissions = std.Io.File.Permissions;
+
+    try cwd.setFilePermissions(testing.io, tc.path, Permissions.fromMode(0o777), .{});
+    try testing.expect(c.lookup(testing.allocator, key) == null);
+    try testing.expectError(error.InsecureCacheDir, c.store(key, &payload));
+    try cwd.setFilePermissions(testing.io, tc.path, Permissions.fromMode(0o1777), .{});
+    try testing.expect(c.lookup(testing.allocator, key) == null);
+    try cwd.setFilePermissions(testing.io, tc.path, Permissions.fromMode(0o755), .{});
+    const readable = c.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    testing.allocator.free(readable);
+
+    const entry = try tc.entryPath(key);
+    defer testing.allocator.free(entry);
+    try cwd.setFilePermissions(testing.io, entry, Permissions.fromMode(0o666), .{});
+    try testing.expect(c.lookup(testing.allocator, key) == null);
+    try cwd.setFilePermissions(testing.io, entry, Permissions.fromMode(0o620), .{});
+    try testing.expect(c.lookup(testing.allocator, key) == null);
+    try cwd.setFilePermissions(testing.io, entry, Permissions.fromMode(0o644), .{});
+    const restored = c.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    testing.allocator.free(restored);
+}
+
+test "cwasm_cache: directories owned by another user are rejected" {
+    if (comptime !cwasm_cache.supported) return error.SkipZigTest;
+    // `/` is root-owned; meaningless when the tests themselves run as root.
+    if (effectiveUid() == 0) return error.SkipZigTest;
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.openTrustedDir(testing.io, "/", false));
+    const root_cache: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = "/", .identity = test_identity };
+    try testing.expectError(error.InsecureCacheDir, root_cache.store(testKey(&core_wasm, .{}).?, &fakeCwasm("x")));
+}
+
+test "cwasm_cache: unsupported platforms fail closed" {
+    if (comptime cwasm_cache.supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cache", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+    const c: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = path, .identity = test_identity };
+    const key = testKey(&core_wasm, .{}).?;
+    try testing.expectError(error.Unsupported, c.store(key, &fakeCwasm("x")));
+    try testing.expect(c.lookup(testing.allocator, key) == null);
+    const compiled = try cwasm_cache.compileCoreWasm(testing.allocator, &c, &core_wasm, .{});
+    defer testing.allocator.free(compiled.cwasm);
+    try testing.expectEqual(cwasm_cache.Outcome.bypassed, compiled.outcome);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, path, .{}));
 }
