@@ -118,9 +118,10 @@ fn runAotAndCheck(wat: []const u8, export_name: []const u8, args: []const types.
     }
 }
 
-/// Compile a `.wasm` through the non-cached `x86_64_compile.compileModule` path
-/// and execute `export_name` natively via `aot_runtime` + `v128_call`.
-fn runNonCachedX86Aot(
+/// Compile a `.wasm` directly through either x86_64 module codegen path and
+/// execute `export_name` natively via `aot_runtime` + `v128_call`.
+fn runX86Aot(
+    cached: bool,
     wat: []const u8,
     export_name: []const u8,
     param_types: []const types.ValType,
@@ -140,9 +141,20 @@ fn runNonCachedX86Aot(
     _ = try wamr.passes.runPasses(&ir_mod, wamr.passes.default_passes, allocator);
     try wamr.passes.applyPostOptCodegenLowering(&ir_mod, .x86_64, allocator);
 
-    const compiled = try wamr.x86_64_compile.compileModule(&ir_mod, allocator);
-    defer allocator.free(compiled.code);
-    defer allocator.free(compiled.offsets);
+    const code, const offsets = if (cached) blk: {
+        const result = try wamr.x86_64_compile.compileModuleCachedWithOptions(&ir_mod, null, allocator, .{});
+        for (result.cache_functions) |cache_func| {
+            allocator.free(cache_func.code);
+            allocator.free(cache_func.call_patches);
+        }
+        allocator.free(result.cache_functions);
+        break :blk .{ result.code, result.offsets };
+    } else blk: {
+        const result = try wamr.x86_64_compile.compileModule(&ir_mod, allocator);
+        break :blk .{ result.code, result.offsets };
+    };
+    defer allocator.free(code);
+    defer allocator.free(offsets);
 
     var target_idx: ?u32 = null;
     for (wasm_mod.exports) |exp| {
@@ -156,8 +168,8 @@ fn runNonCachedX86Aot(
     const exp_entries = [_]wamr.emit_aot.ExportEntry{.{ .name = export_name, .kind = .function, .index = fidx }};
     const cwasm = try wamr.emit_aot.emit(
         allocator,
-        compiled.code,
-        compiled.offsets,
+        code,
+        offsets,
         &exp_entries,
         wamr.emit_aot.targetInfoOptions(if (builtin.os.tag == .windows) .x86_64_win64 else .x86_64_sysv),
         null,
@@ -464,10 +476,12 @@ test "native AOT SIMD-128: scalar callers dropping v128 multi-value results (DCE
     try runAotAndCheck(wat, "drop_10_v128", &.{}, &.{.{ .i32 = 77 }});
     try runAotAndCheck(wat, "drop_mid_v128", &.{}, &.{.{ .i64 = 0x123456789ABCDEF0 }});
 
-    // Also test through non-cached x86_64_compile.compileModule path.
+    // Directly cover both cached and non-cached x86_64 module codegen.
     if (comptime builtin.cpu.arch == .x86_64) {
-        try runNonCachedX86Aot(wat, "drop_10_v128", &.{}, &.{.i32}, &.{}, &.{.{ .i32 = 77 }});
-        try runNonCachedX86Aot(wat, "drop_mid_v128", &.{}, &.{.i64}, &.{}, &.{.{ .i64 = 0x123456789ABCDEF0 }});
+        inline for (.{ false, true }) |cached| {
+            try runX86Aot(cached, wat, "drop_10_v128", &.{}, &.{.i32}, &.{}, &.{.{ .i32 = 77 }});
+            try runX86Aot(cached, wat, "drop_mid_v128", &.{}, &.{.i64}, &.{}, &.{.{ .i64 = 0x123456789ABCDEF0 }});
+        }
     }
 }
 
@@ -488,6 +502,179 @@ test "native AOT SIMD-128: x86_64 global.set rejects v128 store into scalar glob
             .global_types = &global_types,
         }),
     );
+}
+
+test "native AOT SIMD-128: x86_64 present empty global metadata rejects access" {
+    const allocator = testing.allocator;
+    const empty_globals: []const ir.IrType = &.{};
+
+    {
+        var func = ir.IrFunction.init(allocator, 0, 0, 0);
+        defer func.deinit();
+        const b0 = try func.newBlock();
+        const value = func.newVReg();
+        try func.getBlock(b0).append(.{ .op = .{ .global_get = 0 }, .dest = value, .type = .v128 });
+        try func.getBlock(b0).append(.{ .op = .{ .ret = null } });
+        try testing.expectError(
+            error.GlobalIndexOutOfRange,
+            wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
+                .global_types = empty_globals,
+            }),
+        );
+    }
+
+    {
+        var func = ir.IrFunction.init(allocator, 0, 0, 0);
+        defer func.deinit();
+        const b0 = try func.newBlock();
+        const value = func.newVReg();
+        try func.getBlock(b0).append(.{ .op = .{ .v128_const = 1 }, .dest = value, .type = .v128 });
+        try func.getBlock(b0).append(.{ .op = .{ .global_set = .{ .idx = 0, .val = value } }, .type = .v128 });
+        try func.getBlock(b0).append(.{ .op = .{ .ret = null } });
+        try testing.expectError(
+            error.GlobalIndexOutOfRange,
+            wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
+                .global_types = empty_globals,
+            }),
+        );
+    }
+}
+
+test "native AOT SIMD-128: x86_64 rejects declared scalar return for vector value" {
+    const allocator = testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    defer func.deinit();
+    const block = try func.newBlock();
+    const value = func.newVReg();
+    try func.getBlock(block).append(.{ .op = .{ .v128_const = 1 }, .dest = value, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .ret = value } });
+
+    try testing.expectError(
+        error.ReturnTypeMismatch,
+        wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
+            .declared_results = &.{.i32},
+        }),
+    );
+}
+
+test "native AOT SIMD-128: tiered lazy entry stub preserves XMM arguments" {
+    const stub = try wamr.x86_64_compile.compileLazyEntryStub(0, true, testing.allocator);
+    defer testing.allocator.free(stub);
+    try testing.expect(std.mem.indexOf(u8, stub, &.{ 0xF3, 0x0F, 0x7F }) != null);
+    try testing.expect(std.mem.indexOf(u8, stub, &.{ 0xF3, 0x0F, 0x6F }) != null);
+}
+
+test "native AOT SIMD-128: overflowing memarg LEB is rejected by loader and frontend" {
+    const allocator = testing.allocator;
+    const malformed = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x0A,
+        0x0F, 0x01, 0x0D, 0x00, 0x41, 0x00, 0xFD, 0x00,
+        0xC5, 0xC5, 0xC5, 0xC5, 0x1A, 0x01, 0x1A, 0x0B,
+    };
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try testing.expectError(error.Overflow, wamr.loader.load(&malformed, arena.allocator()));
+
+    const valid_stub = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x0A,
+        0x04, 0x01, 0x02, 0x00, 0x0B,
+    };
+    var stub_module = try wamr.loader.load(&valid_stub, arena.allocator());
+    const bad_body = [_]u8{ 0x41, 0x00, 0xFD, 0x00, 0xC5, 0xC5, 0xC5, 0xC5, 0x1A, 0x01, 0x1A, 0x0B };
+    var bad_func = stub_module.functions[0];
+    bad_func.code = &bad_body;
+    const bad_functions = [_]types.WasmFunction{bad_func};
+    stub_module.functions = &bad_functions;
+    try testing.expectError(error.InvalidBytecode, wamr.frontend.lowerModule(&stub_module, allocator));
+}
+
+test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect and FMA operands" {
+    const allocator = testing.allocator;
+    var ir_mod = ir.IrModule.init(allocator);
+    defer ir_mod.deinit();
+    ir_mod.import_count = 1;
+
+    var func = ir.IrFunction.init(allocator, 0, 0, 1);
+    const local_types = try allocator.alloc(ir.IrType, 1);
+    local_types[0] = .v128;
+    func.local_types = local_types;
+    const block = try func.newBlock();
+
+    var inputs: [8]ir.VReg = undefined;
+    for (&inputs, 0..) |*vreg, idx| {
+        vreg.* = func.newVReg();
+        try func.getBlock(block).append(.{
+            .op = .{ .v128_const = @as(u128, idx + 1) * 0x0101_0101_0101_0101 },
+            .dest = vreg.*,
+            .type = .v128,
+        });
+    }
+    try func.getBlock(block).append(.{ .op = .{ .call = .{ .func_idx = 0 } }, .type = .void });
+
+    const dirty0 = func.newVReg();
+    const dirty1 = func.newVReg();
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = inputs[0], .rhs = inputs[0] } }, .dest = dirty0, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = inputs[1], .rhs = inputs[1] } }, .dest = dirty1, .type = .v128 });
+
+    const selected = func.newVReg();
+    try func.getBlock(block).append(.{
+        .op = .{ .v128_bitselect = .{ .a = inputs[3], .b = inputs[4], .mask = inputs[2] } },
+        .dest = selected,
+        .type = .v128,
+    });
+
+    const dirty2 = func.newVReg();
+    const dirty3 = func.newVReg();
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty0, .rhs = inputs[0] } }, .dest = dirty2, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty1, .rhs = inputs[1] } }, .dest = dirty3, .type = .v128 });
+    const product = func.newVReg();
+    const fused = func.newVReg();
+    try func.getBlock(block).append(.{ .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = inputs[6], .rhs = inputs[7] } }, .dest = product, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .f32x4_binop = .{ .op = .add, .lhs = inputs[5], .rhs = product } }, .dest = fused, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .call = .{ .func_idx = 0 } }, .type = .void });
+
+    const sum0 = func.newVReg();
+    const sum1 = func.newVReg();
+    const sum2 = func.newVReg();
+    const sum3 = func.newVReg();
+    const sum4 = func.newVReg();
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty0, .rhs = dirty1 } }, .dest = sum0, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty2, .rhs = dirty3 } }, .dest = sum1, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = sum0, .rhs = sum1 } }, .dest = sum2, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = selected, .rhs = fused } }, .dest = sum3, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = sum2, .rhs = sum3 } }, .dest = sum4, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = sum4 } }, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .ret = null } });
+    _ = try ir_mod.addFunction(func);
+
+    const compiled = try wamr.aarch64_compile.compileModule(&ir_mod, allocator);
+    defer allocator.free(compiled.code);
+    defer allocator.free(compiled.offsets);
+
+    var bitselect_count: usize = 0;
+    var fma_count: usize = 0;
+    var offset: usize = 0;
+    while (offset + 4 <= compiled.code.len) : (offset += 4) {
+        const word = std.mem.readInt(u32, compiled.code[offset..][0..4], .little);
+        const dest: u5 = @truncate(word);
+        const lhs: u5 = @truncate(word >> 5);
+        const rhs: u5 = @truncate(word >> 16);
+        if ((word & 0xFFE0_FC00) == 0x6E60_1C00) {
+            try testing.expect(dest != lhs and dest != rhs and lhs != rhs);
+            bitselect_count += 1;
+        }
+        if ((word & 0xFFE0_FC00) == 0x4E20_CC00) {
+            try testing.expect(dest != lhs and dest != rhs and lhs != rhs);
+            fma_count += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), bitselect_count);
+    try testing.expectEqual(@as(usize, 1), fma_count);
 }
 
 test "native AOT SIMD-128: AArch64 relaxed ternary a==b==c with spilled dest and disjoint v28-v31 spill cache" {

@@ -56,11 +56,12 @@ fn readUnsignedMulti(comptime T: type, bytes: []const u8) Error!Result(T) {
         if ((byte & 0x80) == 0) break;
     }
 
-    // Overflow check for u32: if we consumed enough bytes that shift >= 32,
-    // the last byte must not have bits set above the valid range.
-    if (T == u32 and shift >= maxbits) {
+    // If the final byte extends beyond the destination width, its unused bits
+    // must be zero (bits 4..7 for u32, bits 1..7 for u64).
+    if (shift >= maxbits) {
         const last_byte: u8 = bytes[byte_count - 1];
-        if ((last_byte & 0xf0) != 0) return Error.Overflow;
+        const unused_mask: u8 = if (T == u32) 0xf0 else 0xfe;
+        if ((last_byte & unused_mask) != 0) return Error.Overflow;
     }
 
     return .{ .value = @truncate(result), .bytes_read = byte_count };
@@ -316,6 +317,11 @@ test "u64: max value" {
 
 test "u64: overflow (11 bytes)" {
     const result = readUnsigned(u64, &.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 });
+    try testing.expectError(Error.Overflow, result);
+}
+
+test "u64: overflow (high bits in 10th byte)" {
+    const result = readUnsigned(u64, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x03 });
     try testing.expectError(Error.Overflow, result);
 }
 

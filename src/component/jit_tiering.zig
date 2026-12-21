@@ -13,6 +13,7 @@ const aot_runtime = @import("../runtime/aot/runtime.zig");
 const baseline_x86_64 = @import("../compiler/baseline/x86_64.zig");
 const control = @import("../compiler/control.zig");
 const frontend = @import("../compiler/frontend.zig");
+const ir = @import("../compiler/ir/ir.zig");
 const passes = @import("../compiler/ir/passes.zig");
 const verifier = @import("../compiler/ir/verifier.zig");
 const x86_64_compile = @import("../compiler/codegen/x86_64/compile.zig");
@@ -123,6 +124,86 @@ const GlobalCallPatch = struct {
     target_func_idx: u32,
 };
 
+const SsaCompileMetadata = struct {
+    func_types: []ir.IrFuncType,
+    params: []ir.IrType,
+    results: []ir.IrType,
+    func_type_indices: []u32,
+    global_types: []ir.IrType,
+
+    fn init(module: *const core_types.WasmModule, allocator: std.mem.Allocator) !SsaCompileMetadata {
+        var param_count: usize = 0;
+        var result_count: usize = 0;
+        for (module.types) |func_type| {
+            param_count += func_type.params.len;
+            result_count += func_type.results.len;
+        }
+
+        const func_types = try allocator.alloc(ir.IrFuncType, module.types.len);
+        errdefer allocator.free(func_types);
+        const params = try allocator.alloc(ir.IrType, param_count);
+        errdefer allocator.free(params);
+        const results = try allocator.alloc(ir.IrType, result_count);
+        errdefer allocator.free(results);
+
+        var param_offset: usize = 0;
+        var result_offset: usize = 0;
+        for (module.types, func_types) |func_type, *out| {
+            const out_params = params[param_offset..][0..func_type.params.len];
+            const out_results = results[result_offset..][0..func_type.results.len];
+            for (func_type.params, out_params) |ty, *dest| dest.* = frontend.valTypeToIr(ty);
+            for (func_type.results, out_results) |ty, *dest| dest.* = frontend.valTypeToIr(ty);
+            out.* = .{ .params = out_params, .results = out_results };
+            param_offset += out_params.len;
+            result_offset += out_results.len;
+        }
+
+        const type_indices = try allocator.alloc(u32, module.import_function_count + module.functions.len);
+        errdefer allocator.free(type_indices);
+        var type_index: usize = 0;
+        for (module.imports) |import| {
+            if (import.kind != .function) continue;
+            type_indices[type_index] = import.func_type_idx orelse return error.InvalidFuncType;
+            type_index += 1;
+        }
+        for (module.functions) |func| {
+            type_indices[type_index] = func.type_idx;
+            type_index += 1;
+        }
+
+        const global_count = module.import_global_count + module.globals.len;
+        const global_types = try allocator.alloc(ir.IrType, global_count);
+        errdefer allocator.free(global_types);
+        var global_index: usize = 0;
+        for (module.imports) |import| {
+            if (import.kind != .global) continue;
+            const global_type = import.global_type orelse return error.InvalidGlobalType;
+            global_types[global_index] = frontend.valTypeToIr(global_type.val_type);
+            global_index += 1;
+        }
+        for (module.globals) |global| {
+            global_types[global_index] = frontend.valTypeToIr(global.global_type.val_type);
+            global_index += 1;
+        }
+
+        return .{
+            .func_types = func_types,
+            .params = params,
+            .results = results,
+            .func_type_indices = type_indices,
+            .global_types = global_types,
+        };
+    }
+
+    fn deinit(self: *SsaCompileMetadata, allocator: std.mem.Allocator) void {
+        allocator.free(self.func_types);
+        allocator.free(self.params);
+        allocator.free(self.results);
+        allocator.free(self.func_type_indices);
+        allocator.free(self.global_types);
+    }
+};
+
 fn compileSingleFunctionSsa(
     module: *const core_types.WasmModule,
     local_idx: u32,
@@ -157,6 +238,10 @@ fn compileSingleFunctionSsa(
     try passes.applyFunctionPostOptCodegenLowering(&ir_func, .x86_64, allocator);
     if (ctrl) |c| try c.poll();
 
+    var metadata = try SsaCompileMetadata.init(module, allocator);
+    defer metadata.deinit(allocator);
+    if (func.type_idx >= metadata.func_types.len) return error.InvalidFuncType;
+
     return x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(
         &ir_func,
         module.import_function_count,
@@ -166,6 +251,10 @@ fn compileSingleFunctionSsa(
             .local_call_lowering = local_call_lowering,
             .cancel_points = cancel_points,
             .guard_page_bounds_elision = guard_page,
+            .func_types = metadata.func_types,
+            .func_type_indices = metadata.func_type_indices,
+            .global_types = metadata.global_types,
+            .declared_results = metadata.func_types[func.type_idx].results,
         },
     );
 }
@@ -204,7 +293,12 @@ pub fn compileModuleBaseline(
         // Every deferred function always receives its own entry stub so
         // `code_base + offsets[fi]` is unique and never aliases the next function.
         if (fi < opts.lazy_skip.len and opts.lazy_skip[fi]) {
-            const stub = try baseline_x86_64.compileLazyEntryStub(@intCast(fi), allocator);
+            const func = &module.functions[fi];
+            if (func.type_idx >= module.types.len) return error.InvalidFuncType;
+            const signature = module.types[func.type_idx];
+            var uses_v128 = false;
+            for (signature.params) |ty| uses_v128 = uses_v128 or ty == .v128;
+            const stub = try x86_64_compile.compileLazyEntryStub(@intCast(fi), uses_v128, allocator);
             defer allocator.free(stub);
             try all_code.appendSlice(allocator, stub);
             continue;

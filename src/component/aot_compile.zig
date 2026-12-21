@@ -761,7 +761,16 @@ pub const LazyCompileDriver = struct {
                         .fuel_points = self.lazy_out.fuel_points,
                         .func_types = self.lazy_out.ir_module.func_types.items,
                         .func_type_indices = self.lazy_out.ir_module.func_type_indices.items,
-                        .global_types = self.lazy_out.ir_module.global_types orelse &.{},
+                        .global_types = self.lazy_out.ir_module.global_types,
+                        .declared_results = result_types: {
+                            const func_idx = self.lazy_out.ir_module.import_count + @as(u32, @intCast(local_idx));
+                            const type_indices = self.lazy_out.ir_module.func_type_indices.items;
+                            const func_types = self.lazy_out.ir_module.func_types.items;
+                            if (func_idx >= type_indices.len) break :result_types null;
+                            const type_idx = type_indices[@intCast(func_idx)];
+                            if (type_idx >= func_types.len) break :result_types null;
+                            break :result_types func_types[@intCast(type_idx)].results;
+                        },
                         .guard_page_bounds_elision = !self.lazy_out.ir_module.has_memory64 and
                             !self.lazy_out.ir_module.has_shared_memory and
                             @sizeOf(usize) == 8 and

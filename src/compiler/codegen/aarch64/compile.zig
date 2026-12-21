@@ -467,7 +467,7 @@ const V128RegCache = struct {
 
     fn chooseEvictionSlot(self: *const V128RegCache, start: usize, ex0: ?u5, ex1: ?u5) ?usize {
         var best_idx: ?usize = null;
-        var best_category: u2 = 3;
+        var best_category: u3 = 4;
         var best_next: usize = 0;
 
         for (self.slots[start..], start..) |slot, idx| {
@@ -476,8 +476,10 @@ const V128RegCache = struct {
             const vreg = slot.vreg orelse continue;
             const maybe_next = self.nextUseIndex(vreg);
             const next = maybe_next orelse std.math.maxInt(usize);
-            const category: u2 = if (maybe_next == null)
+            const category: u3 = if (maybe_next == null)
                 0
+            else if (maybe_next.? == self.current_inst_index)
+                3
             else if (!slot.dirty)
                 1
             else

@@ -36,7 +36,7 @@ const ONE_F32: []const ir.IrType = &[_]ir.IrType{.f32};
 const ONE_F64: []const ir.IrType = &[_]ir.IrType{.f64};
 const ONE_V128: []const ir.IrType = &[_]ir.IrType{.v128};
 
-fn valTypeToIr(vt: types.ValType) ir.IrType {
+pub fn valTypeToIr(vt: types.ValType) ir.IrType {
     return switch (vt) {
         .i32 => .i32,
         .i64 => .i64,

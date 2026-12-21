@@ -1542,7 +1542,7 @@ pub fn compileModule(ir_module: *const ir.IrModule, allocator: std.mem.Allocator
     var global_call_patches: std.ArrayList(GlobalCallPatch) = .empty;
     defer global_call_patches.deinit(allocator);
 
-    for (ir_module.functions.items) |func| {
+    for (ir_module.functions.items, 0..) |func, fi| {
         const func_start = all_code.items.len;
         try offsets.append(allocator, @intCast(func_start));
 
@@ -1556,7 +1556,12 @@ pub fn compileModule(ir_module: *const ir.IrModule, allocator: std.mem.Allocator
                 .cancel_points = ir_module.spawns_threads,
                 .func_types = ir_module.func_types.items,
                 .func_type_indices = ir_module.func_type_indices.items,
-                .global_types = ir_module.global_types orelse &.{},
+                .global_types = ir_module.global_types,
+                .declared_results = simd_abi.funcResultTypesOpt(
+                    ir_module.func_types.items,
+                    ir_module.func_type_indices.items,
+                    ir_module.import_count + @as(u32, @intCast(fi)),
+                ),
             },
         );
         defer allocator.free(result.code);
@@ -1651,7 +1656,7 @@ pub const CompileOptions = struct {
     guard_page_bounds_elision: bool = false,
 };
 
-fn compileLazyEntryStub(local_idx: u32, uses_v128: bool, allocator: std.mem.Allocator) ![]u8 {
+pub fn compileLazyEntryStub(local_idx: u32, uses_v128: bool, allocator: std.mem.Allocator) ![]u8 {
     var code = emit.CodeBuffer.init(allocator);
     errdefer code.deinit();
 
@@ -1861,7 +1866,12 @@ pub fn compileModuleCachedWithOptions(
                     .guard_page_bounds_elision = options.guard_page_bounds_elision,
                     .func_types = ir_module.func_types.items,
                     .func_type_indices = ir_module.func_type_indices.items,
-                    .global_types = ir_module.global_types orelse &.{},
+                    .global_types = ir_module.global_types,
+                    .declared_results = simd_abi.funcResultTypesOpt(
+                        ir_module.func_types.items,
+                        ir_module.func_type_indices.items,
+                        ir_module.import_count + @as(u32, @intCast(fi)),
+                    ),
                 },
             );
             errdefer allocator.free(result.code);
@@ -2837,7 +2847,8 @@ pub const FunctionCompileOptions = struct {
     guard_page_bounds_elision: bool = false,
     func_types: []const ir.IrFuncType = &.{},
     func_type_indices: []const u32 = &.{},
-    global_types: []const ir.IrType = &.{},
+    global_types: ?[]const ir.IrType = null,
+    declared_results: ?[]const ir.IrType = null,
 };
 
 const vmctx_cancel_flag_field: i32 = 432; // VmCtx.cancel_flag offset (u32)
@@ -4149,7 +4160,12 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     frame_attr_ctx: ?FrameAttributionCtx,
     options: FunctionCompileOptions,
 ) !FuncCompileResult {
-    const has_v128 = simd_abi.functionNeedsTypedAbi(func_in, options.func_types, options.func_type_indices);
+    const has_v128 = simd_abi.functionNeedsTypedAbi(
+        func_in,
+        options.func_types,
+        options.func_type_indices,
+        options.declared_results,
+    );
 
     // Setup span: block ordering + const-fold table + clobber/hint walk.
     if (timer) |t| t.begin();
@@ -4771,8 +4787,16 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     const vmctx_reg = param_regs[0]; // rcx on Win64, rdi on SysV
 
     if (has_v128) {
-        try simd_abi.emitWin64XmmSave(&code, win64_xmm_save_off, win64_used_xmms);
-        try simd_abi.emitTypedPrologueParamsAndLocals(&code, func, &local_layout_opt.?, needs_init, allocator);
+        try simd_abi.emitV128FunctionPrologue(
+            builtin.os.tag == .windows,
+            &code,
+            func,
+            &local_layout_opt.?,
+            needs_init,
+            win64_xmm_save_off,
+            win64_used_xmms,
+            allocator,
+        );
     } else if (!frameless) {
         for (0..spill_count) |i| {
             if (param_direct_reg[i] != null or param_unused[i]) continue;
@@ -6048,7 +6072,12 @@ fn compileInstRA(
         // ── Return ────────────────────────────────────────────────────
         .ret => |maybe_val| {
             if (maybe_val) |val| {
-                if (simd_ctx != null and (simd_ctx.?.vreg_types.get(val) orelse .i64) == .v128) {
+                const val_is_v128 = simd_ctx != null and (simd_ctx.?.vreg_types.get(val) orelse .i64) == .v128;
+                if (options.declared_results) |declared| {
+                    if (declared.len != 1 or (declared[0] == .v128) != val_is_v128)
+                        return error.ReturnTypeMismatch;
+                }
+                if (val_is_v128) {
                     const vx = try simd_abi.useV128(code, simd_ctx.?.v128_alloc, val, simd_abi.v128_ret_reg);
                     try simd_emit.movdqa(code, simd_abi.v128_ret_reg, vx);
                 } else {
@@ -6085,9 +6114,22 @@ fn compileInstRA(
         },
         .ret_multi => |vregs| {
             if (simd_ctx) |sc| {
-                try simd_abi.emitTypedRetMulti(code, vregs, alloc_result, sc.v128_alloc, sc.vreg_types, const_vals, sc.local_layout.hrp_save_off);
+                try simd_abi.emitTypedRetMulti(
+                    code,
+                    vregs,
+                    options.declared_results,
+                    alloc_result,
+                    sc.v128_alloc,
+                    sc.vreg_types,
+                    const_vals,
+                    sc.local_layout.hrp_save_off,
+                );
                 try simd_abi.emitWin64XmmRestore(code, sc.win64_xmm_save_off, sc.win64_used_xmms);
             } else {
+                if (options.declared_results) |declared| {
+                    if (declared.len != vregs.len) return error.ReturnTypeMismatch;
+                    for (declared) |ty| if (ty == .v128) return error.ReturnTypeMismatch;
+                }
                 if (vregs.len > 0) {
                     const first_reg = try useVReg(code, alloc_result, vregs[0], .rax);
                     if (first_reg != .rax) try code.movRegReg(.rax, first_reg);
@@ -7396,9 +7438,9 @@ fn compileInstRA(
 
         .global_get => |idx| {
             const dest = inst.dest orelse return;
-            if (options.global_types.len > 0) {
-                if (idx >= options.global_types.len) return error.GlobalIndexOutOfRange;
-                if ((options.global_types[idx] == .v128) != (inst.type == .v128)) return error.GlobalTypeMismatch;
+            if (options.global_types) |global_types| {
+                if (idx >= global_types.len) return error.GlobalIndexOutOfRange;
+                if ((global_types[idx] == .v128) != (inst.type == .v128)) return error.GlobalTypeMismatch;
             }
             try code.movRegMem(.r10, .rbx, vmctx_globals_field);
             const goff = try globalByteOffset(global_offsets, idx);
@@ -7415,9 +7457,9 @@ fn compileInstRA(
         },
         .global_set => |gs| {
             const val_is_v128 = simd_ctx != null and (simd_ctx.?.vreg_types.get(gs.val) orelse .i64) == .v128;
-            const is_v128 = if (options.global_types.len > 0) blk: {
-                if (gs.idx >= options.global_types.len) return error.GlobalIndexOutOfRange;
-                const decl_is_v128 = options.global_types[gs.idx] == .v128;
+            const is_v128 = if (options.global_types) |global_types| blk: {
+                if (gs.idx >= global_types.len) return error.GlobalIndexOutOfRange;
+                const decl_is_v128 = global_types[gs.idx] == .v128;
                 if (decl_is_v128 != val_is_v128) return error.GlobalTypeMismatch;
                 break :blk decl_is_v128;
             } else val_is_v128;

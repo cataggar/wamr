@@ -186,8 +186,12 @@ pub fn functionNeedsTypedAbi(
     func: *const ir.IrFunction,
     func_types: []const ir.IrFuncType,
     func_type_indices: []const u32,
+    declared_results: ?[]const ir.IrType,
 ) bool {
     if (functionUsesV128(func)) return true;
+    if (declared_results) |results| {
+        if (results.len > 17 or sliceHasV128(results)) return true;
+    }
     for (func.blocks.items) |block| {
         for (block.instructions.items) |inst| {
             switch (inst.op) {
@@ -665,15 +669,23 @@ pub fn indexedParamTypes(func_types: []const ir.IrFuncType, type_idx: u32) []con
     return func_types[@intCast(type_idx)].params;
 }
 
+pub fn funcResultTypesOpt(
+    func_types: []const ir.IrFuncType,
+    func_type_indices: []const u32,
+    func_idx: u32,
+) ?[]const ir.IrType {
+    if (func_idx >= func_type_indices.len) return null;
+    const ti = func_type_indices[@intCast(func_idx)];
+    if (ti >= func_types.len) return null;
+    return func_types[@intCast(ti)].results;
+}
+
 pub fn funcResultTypes(
     func_types: []const ir.IrFuncType,
     func_type_indices: []const u32,
     func_idx: u32,
 ) []const ir.IrType {
-    if (func_idx >= func_type_indices.len) return &.{};
-    const ti = func_type_indices[@intCast(func_idx)];
-    if (ti >= func_types.len) return &.{};
-    return func_types[@intCast(ti)].results;
+    return funcResultTypesOpt(func_types, func_type_indices, func_idx) orelse &.{};
 }
 
 pub fn indexedResultTypes(func_types: []const ir.IrFuncType, type_idx: u32) []const ir.IrType {
@@ -974,6 +986,22 @@ pub fn emitWin64XmmRestore(code: *emit.CodeBuffer, save_base_off: i32, used: [wi
         try se.movdquLoad(code, xmm, .rbp, off);
         off += 16;
     }
+}
+
+pub fn emitV128FunctionPrologue(
+    comptime is_windows: bool,
+    code: *emit.CodeBuffer,
+    func: *const ir.IrFunction,
+    local_layout: *const LocalFrameLayout,
+    needs_init: []const bool,
+    win64_xmm_save_off: i32,
+    win64_used_xmms: [win64_callee_saved_xmms.len]bool,
+    allocator: std.mem.Allocator,
+) !void {
+    if (comptime is_windows) {
+        try emitWin64XmmSaveForced(code, win64_xmm_save_off, win64_used_xmms);
+    }
+    try emitTypedPrologueParamsAndLocals(code, func, local_layout, needs_init, allocator);
 }
 
 /// Emit prologue parameter spills, non-param local zero-init, and HRP save
@@ -1300,14 +1328,23 @@ pub fn emitTypedCallHrp(
 pub fn emitTypedRetMulti(
     code: *emit.CodeBuffer,
     vregs: []const ir.VReg,
+    declared_results: ?[]const ir.IrType,
     scalar_alloc: *const regalloc.AllocResult,
     v128_alloc: *const regalloc.AllocResult,
     vreg_types: *const std.AutoHashMap(ir.VReg, ir.IrType),
     const_vals: *const std.AutoHashMap(ir.VReg, i64),
     hrp_save_off: i32,
 ) !void {
+    if (declared_results) |results| {
+        if (results.len != vregs.len) return error.ReturnTypeMismatch;
+    }
     if (vregs.len > 0) {
-        const ty0 = vreg_types.get(vregs[0]) orelse .i64;
+        const ty0 = if (declared_results) |results| blk: {
+            const actual = vreg_types.get(vregs[0]) orelse results[0];
+            if ((actual == .v128) != (results[0] == .v128))
+                return error.ReturnTypeMismatch;
+            break :blk results[0];
+        } else (vreg_types.get(vregs[0]) orelse .i64);
         if (ty0 == .v128) {
             const vx = try useV128(code, v128_alloc, vregs[0], v128_ret_reg);
             try se.movdqa(code, v128_ret_reg, vx);
@@ -1319,8 +1356,13 @@ pub fn emitTypedRetMulti(
     if (vregs.len > 1) {
         try code.movRegMem(.r11, .rbp, hrp_save_off);
         var off: u32 = 0;
-        for (vregs[1..]) |vr| {
-            const ty = vreg_types.get(vr) orelse .i64;
+        for (vregs[1..], 1..) |vr, idx| {
+            const ty = if (declared_results) |results| blk: {
+                const actual = vreg_types.get(vr) orelse results[idx];
+                if ((actual == .v128) != (results[idx] == .v128))
+                    return error.ReturnTypeMismatch;
+                break :blk results[idx];
+            } else (vreg_types.get(vr) orelse .i64);
             off = alignForwardU32(off, resultSlotAlignment(ty));
             if (ty == .v128) {
                 const vx = try useV128(code, v128_alloc, vr, v128_tmp0);
@@ -1414,9 +1456,7 @@ test "simd_abi: Win64 xmm13 save precedes prologue local zero-init pxor xmm13" {
 
     var code = emit.CodeBuffer.init(allocator);
     defer code.deinit();
-    try emitWin64XmmSaveForced(&code, -64, used);
-    const after_save = code.len();
-    try emitTypedPrologueParamsAndLocals(&code, &func, &local_layout, &needs_init, allocator);
+    try emitV128FunctionPrologue(true, &code, &func, &local_layout, &needs_init, -64, used, allocator);
 
     // movdqu [rbp - 64], xmm13 -> F3 44 0F 7F 6D C0
     const save_pat = [_]u8{ 0xF3, 0x44, 0x0F, 0x7F, 0x6D, 0xC0 };
@@ -1424,7 +1464,6 @@ test "simd_abi: Win64 xmm13 save precedes prologue local zero-init pxor xmm13" {
     const pxor_pat = [_]u8{ 0x66, 0x45, 0x0F, 0xEF, 0xED };
     const save_pos = std.mem.indexOf(u8, code.bytes.items, &save_pat) orelse return error.TestUnexpectedResult;
     const pxor_pos = std.mem.indexOf(u8, code.bytes.items, &pxor_pat) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(save_pos < after_save);
     try std.testing.expect(save_pos < pxor_pos);
 }
 
