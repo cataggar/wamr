@@ -1,0 +1,11 @@
+# Pre-existing src/ layer violations (importer<TAB>imported), see scripts/layer_check.zig.
+# Remove entries as the dependencies are untangled; never add new ones by hand.
+src/root.zig	src/tests/spec_runner.zig
+src/runtime/aot/host_bridge.zig	src/wasi/host_functions.zig
+src/runtime/aot/host_bridge.zig	src/wasi/wasi.zig
+src/runtime/aot/host_bridge.zig	src/wasi/wasi_core.zig
+src/runtime/aot/runtime.zig	src/wasi/thread_manager.zig
+src/runtime/common/exec_env.zig	src/wasi/thread_manager.zig
+src/runtime/common/types.zig	src/wasi/thread_manager.zig
+src/runtime/interpreter/instance.zig	src/wasi/host_functions.zig
+src/wasi/preview3/p2_to_p3_io_polyfill.zig	src/component/async.zig

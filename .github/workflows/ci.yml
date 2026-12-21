@@ -64,6 +64,10 @@ jobs:
           zig test scripts/release_manifest.zig
           zig test scripts/release_manifest_test.zig
 
+      - name: Architecture guardrails (module layers, file-size ratchet)
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: zig build check-architecture --summary all
+
       - name: WASI fixture configuration tests
         if: runner.os == 'Linux' && runner.arch == 'X64'
         run: zig test src/tests/wasi_fixture_runtime.zig

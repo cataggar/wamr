@@ -104,6 +104,13 @@ Unit tests:
 $ zig build test
 ```
 
+Architecture guardrails (module layer imports and the file-size growth
+ratchet, see [`docs/architecture-guardrails.md`](docs/architecture-guardrails.md)):
+
+```console
+$ zig build check-architecture
+```
+
 Spec tests:
 
 ```console
