@@ -170,6 +170,8 @@ pub const ExecEnv = struct {
     /// Surfaces in `callComponentFunc` so a `TrapInCoreFunction` is no longer
     /// an opaque "Unreachable" — see issue #308.
     host_trap: ?HostTrapInfo = null,
+    /// Active cooperative cancellation flag bound for the current execution call.
+    cancel_flag: ?*const std.atomic.Value(u32) = null,
 
     /// Create a new execution environment.
     pub fn create(

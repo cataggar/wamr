@@ -45,7 +45,7 @@ const BlockingWait = enum { ready, timed_out, terminated, failed };
 const PosixPollFd = if (builtin.os.tag == .windows) struct {} else std.posix.pollfd;
 
 fn activeExecutionTerminating(ctx: *wasi.WasiCtx) bool {
-    if (ctx.isTerminating()) return true;
+    if (ctx.isTerminating() or ctx.isSandboxCancelled()) return true;
     if (execution_context.current()) |thread_ctx| {
         if (thread_ctx.threadGroup(thread_manager.ThreadManager)) |manager| {
             return manager.isTerminatingForContext(thread_ctx);
@@ -76,17 +76,21 @@ fn waitForReadiness(
     timeout_ms: i32,
 ) BlockingWait {
     if (comptime builtin.os.tag == .windows) unreachable;
+    const has_sandbox_cancel = ctx.sandbox_cancel_flag != null;
     if (comptime !config.lib_wasi_threads) {
-        const ready = std.posix.poll(fds, timeout_ms) catch 0;
-        return if (ready > 0) .ready else .timed_out;
+        if (!has_sandbox_cancel) {
+            const ready = std.posix.poll(fds, timeout_ms) catch 0;
+            return if (ready > 0) .ready else .timed_out;
+        }
     }
+    const slice_cap: i32 = if (has_sandbox_cancel) 10 else blocking_slice_ms;
     var remaining_ms: i64 = timeout_ms;
     while (true) {
         if (activeExecutionTerminating(ctx)) return .terminated;
         const slice: i32 = if (remaining_ms < 0)
-            blocking_slice_ms
+            slice_cap
         else
-            @intCast(@min(remaining_ms, @as(i64, blocking_slice_ms)));
+            @intCast(@min(remaining_ms, @as(i64, slice_cap)));
         const ready = std.posix.poll(fds, slice) catch 0;
         if (ready > 0) return .ready;
         if (remaining_ms >= 0) {
@@ -103,21 +107,24 @@ fn waitForWindowsReadiness(
 ) BlockingWait {
     if (comptime builtin.os.tag != .windows) unreachable;
     const cancel_handle = activeWindowsCancelHandle(ctx);
+    const has_sandbox_cancel = ctx.sandbox_cancel_flag != null;
     if (comptime !config.lib_wasi_threads) {
-        return switch (windows_poll.waitForReadiness(
-            ctx.allocator,
-            cancel_handle,
-            inputs,
-            timeout_ms,
-        )) {
-            .ready => .ready,
-            .timed_out => .timed_out,
-            .cancelled => .terminated,
-            .failed => .failed,
-        };
+        if (!has_sandbox_cancel) {
+            return switch (windows_poll.waitForReadiness(
+                ctx.allocator,
+                cancel_handle,
+                inputs,
+                timeout_ms,
+            )) {
+                .ready => .ready,
+                .timed_out => .timed_out,
+                .cancelled => .terminated,
+                .failed => .failed,
+            };
+        }
     }
     if (activeExecutionTerminating(ctx)) return .terminated;
-    if (cancel_handle != null) {
+    if (cancel_handle != null and !has_sandbox_cancel) {
         return switch (windows_poll.waitForReadiness(
             ctx.allocator,
             cancel_handle,
@@ -134,13 +141,14 @@ fn waitForWindowsReadiness(
     // Thread-enabled embedders that provide no manager event retain the
     // bounded state-polling fallback. Real thread groups bind either the
     // permanent process event or a task-epoch event and take the path above.
+    const win_slice_cap: i32 = if (has_sandbox_cancel) 10 else blocking_slice_ms;
     var remaining_ms: i64 = timeout_ms;
     while (true) {
         if (activeExecutionTerminating(ctx)) return .terminated;
         const slice: i32 = if (remaining_ms < 0)
-            blocking_slice_ms
+            win_slice_cap
         else
-            @intCast(@min(remaining_ms, @as(i64, blocking_slice_ms)));
+            @intCast(@min(remaining_ms, @as(i64, win_slice_cap)));
         switch (windows_poll.waitForReadiness(
             ctx.allocator,
             activeWindowsCancelHandle(ctx),
@@ -1441,34 +1449,39 @@ fn doRead(ctx: *wasi.WasiCtx, lease: *wasi.FdTable.Lease, data: []u8) !usize {
                 std.Io.File{ .handle = host_fd, .flags = .{ .nonblocking = false } }
             else
                 std.Io.File.stdin();
-            if (comptime builtin.os.tag == .windows and config.lib_wasi_threads) {
-                if (activeExecutionTerminating(ctx)) return error.Terminated;
-                if (activeWindowsCancelHandle(ctx)) |cancel_handle| {
-                    return windows_poll.readCancellable(
-                        ctx.allocator,
-                        cancel_handle,
-                        file.handle,
-                        data,
-                    ) catch |err| switch (err) {
-                        error.Cancelled => error.Terminated,
-                        error.BadHandle => error.BadFd,
-                        else => error.IoError,
-                    };
-                }
-            } else if (comptime config.lib_wasi_threads) {
-                {
-                    var fds = [_]std.posix.pollfd{.{
-                        .fd = entry.host_fd orelse std.posix.STDIN_FILENO,
-                        .events = std.posix.POLL.IN,
-                        .revents = 0,
-                    }};
-                    if (waitForReadiness(ctx, &fds, -1) == .terminated)
+            if (comptime builtin.os.tag == .windows) {
+                if (config.lib_wasi_threads and ctx.sandbox_cancel_flag == null) {
+                    if (activeExecutionTerminating(ctx)) return error.Terminated;
+                    if (activeWindowsCancelHandle(ctx)) |cancel_handle| {
+                        return windows_poll.readCancellable(
+                            ctx.allocator,
+                            cancel_handle,
+                            file.handle,
+                            data,
+                        ) catch |err| switch (err) {
+                            error.Cancelled => error.Terminated,
+                            error.BadHandle => error.BadFd,
+                            else => error.IoError,
+                        };
+                    }
+                } else if (ctx.sandbox_cancel_flag != null) {
+                    var inputs = [_]windows_poll.ReadInput{.{ .handle = file.handle }};
+                    if (waitForWindowsReadiness(ctx, &inputs, -1) == .terminated)
                         return error.Terminated;
                 }
+            } else if (config.lib_wasi_threads or ctx.sandbox_cancel_flag != null) {
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = entry.host_fd orelse std.posix.STDIN_FILENO,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                if (waitForReadiness(ctx, &fds, -1) == .terminated)
+                    return error.Terminated;
             }
-            var buf: [4096]u8 = undefined;
-            var r = file.reader(ctx.io, &buf);
-            const n = r.interface.readSliceShort(data) catch return error.IoError;
+            const n = file.readStreaming(ctx.io, &.{data}) catch |err| switch (err) {
+                error.EndOfStream => 0,
+                else => return error.IoError,
+            };
             return n;
         },
         .regular_file => {

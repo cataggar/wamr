@@ -426,6 +426,12 @@ pub const ParkingLot = struct {
         return total;
     }
 
+    /// Clear the sticky `cancelled` flag after an interrupted run finishes so a
+    /// long-lived host instance (e.g. `wamr serve`) can serve subsequent requests.
+    pub fn resetCancel(self: *ParkingLot) void {
+        self.cancelled.store(0, .release);
+    }
+
     /// Cancel waiters that entered under exactly `ticket`.
     ///
     /// Publication precedes the sweep. Under each bucket lock a waiter either

@@ -155,6 +155,10 @@ pub const PrecompileOptions = struct {
     /// codegen. Defaults to true for the new full-lazy behavior. Tests can
     /// set it false to reproduce the previous "codegen-only lazy" baseline.
     lazy_defer_passes: bool = true,
+    /// Emit cooperative VmCtx.cancel_flag polls at function entry and loop headers.
+    cancel_points: bool = false,
+    /// Emit deterministic fuel-decrement polls on VmCtx.cancel_flag.
+    fuel_points: bool = false,
 };
 
 /// #862 lazy-JIT design-spike: retained state a caller needs to compile
@@ -230,6 +234,8 @@ pub const LazyJitOut = struct {
     /// replay the deferred pipeline on first call. `lazy_skip` is always
     /// reset to empty here because the single-function helper ignores it.
     pass_run_options: passes.RunOptions = .{},
+    cancel_points: bool = false,
+    fuel_points: bool = false,
 };
 
 /// Frees an unconsumed `LazyJitOut` sidecar (never attached to an
@@ -460,7 +466,9 @@ pub fn compileCoreWasmCached(
         builtin.os.tag != .wasi and
         builtin.os.tag != .freestanding;
     const compiled: codegen_cache.CompileResultCached = switch (target_arch) {
-        .aarch64 => aarch64_compile.compileModuleCachedWithOptions(&ir_module, cache_ctx.reuse, allocator, .{
+        .aarch64 => aarch64_compile.compileModuleCachedWithOptions(&ir_module, if (opts.fuel_points or opts.cancel_points) null else cache_ctx.reuse, allocator, .{
+            .cancel_points = opts.cancel_points,
+            .fuel_points = opts.fuel_points,
             .codegen_timing = opts.codegen_timing,
             .spill_metric = opts.spill_metric,
             .frame_attribution = frame_attribution_opts,
@@ -469,9 +477,11 @@ pub fn compileCoreWasmCached(
             .guard_page_bounds_elision = guard_page_bounds_elision,
         }) catch
             return error.CoreCompileFailed,
-        .x86_64 => x86_64_compile.compileModuleCachedWithOptions(&ir_module, cache_ctx.reuse, allocator, .{
+        .x86_64 => x86_64_compile.compileModuleCachedWithOptions(&ir_module, if (opts.fuel_points or opts.cancel_points) null else cache_ctx.reuse, allocator, .{
             .control = opts.control,
             .native_fuel = config.unikraft_jit,
+            .fuel_points = !config.unikraft_jit and opts.fuel_points,
+            .cancel_points = !config.unikraft_jit and opts.cancel_points,
             .codegen_timing = opts.codegen_timing,
             .spill_metric = opts.spill_metric,
             .frame_attribution = frame_attribution_opts,
@@ -729,16 +739,24 @@ pub fn compileCoreWasmCached(
         break :blk entries;
     };
 
+    const target_info_opts: emit_aot.AotEmitOptions = if (config.unikraft_jit)
+        emit_aot.nativeFuelTargetInfoOptions()
+    else blk: {
+        var ti = emit_aot.targetInfoOptions(switch (target_abi) {
+            .x86_64_sysv => .x86_64_sysv,
+            .x86_64_win64 => .x86_64_win64,
+            .aarch64_aapcs => .aarch64_aapcs64,
+        });
+        if (opts.fuel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_fuel_metered;
+        if (opts.cancel_points or ir_module.spawns_threads) ti.e_flags |= emit_aot.native_abi.hosted_flag_cancel_points;
+        break :blk ti;
+    };
     const cwasm = emit_aot.emit(
         allocator,
         code,
         offsets,
         exports.items,
-        if (config.unikraft_jit) emit_aot.nativeFuelTargetInfoOptions() else emit_aot.targetInfoOptions(switch (target_abi) {
-            .x86_64_sysv => .x86_64_sysv,
-            .x86_64_win64 => .x86_64_win64,
-            .aarch64_aapcs => .aarch64_aapcs64,
-        }),
+        target_info_opts,
         if (data_segs.items.len > 0) data_segs.items else null,
         if (imports.items.len > 0) imports.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,
@@ -798,6 +816,8 @@ pub fn compileCoreWasmCached(
                 .analysis_timing = opts.analysis_timing,
                 .tail_duplication = opts.tail_duplication,
             },
+            .cancel_points = opts.cancel_points,
+            .fuel_points = opts.fuel_points,
         };
         keep_ir_module_for_lazy_jit = true;
     }
@@ -930,7 +950,8 @@ pub const LazyCompileDriver = struct {
                         // #616/#963: lazily compiled bodies of a threaded
                         // module need the same entry and loop interruption
                         // points.
-                        .cancel_points = self.lazy_out.ir_module.spawns_threads,
+                        .cancel_points = self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
+                        .fuel_points = self.lazy_out.fuel_points,
                         .guard_page_bounds_elision = !self.lazy_out.ir_module.has_memory64 and
                             !self.lazy_out.ir_module.has_shared_memory and
                             @sizeOf(usize) == 8 and
@@ -958,13 +979,14 @@ pub const LazyCompileDriver = struct {
             // `via_funcptrs`-style indirect local-call lowering yet, so
             // `compileFunctionWithGlobalOffsetsPublic` never needs to
             // handle call patches here.
-            .aarch64 => aarch64_compile.compileFunctionWithGlobalOffsetsPublic(
+            .aarch64 => aarch64_compile.compileFunctionWithSandboxOptionsPublic(
                 func,
                 self.lazy_out.ir_module.import_count,
                 self.lazy_out.ir_module.global_offsets orelse &.{},
                 self.lazy_out.ir_module.has_memory64,
                 self.lazy_out.ir_module.has_shared_memory,
-                self.lazy_out.ir_module.spawns_threads,
+                self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
+                self.lazy_out.fuel_points,
                 self.allocator,
             ) catch |err| {
                 std.log.err("lazy-JIT spike: compiling deferred aarch64 function {d} failed: {s}", .{ local_idx, @errorName(err) });

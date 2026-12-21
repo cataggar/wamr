@@ -166,6 +166,7 @@ pub const ExecutionError = error{
     LiftError,
     LowerError,
     Trap,
+    ExecutionTimedOut,
     ThreadCancellationUnavailable,
     /// AOT-backed core hit a canon-ABI shape this PR doesn't yet
     /// support — only scalar primitive params and a single scalar
@@ -5188,6 +5189,9 @@ fn spawnComponentThreadTarget(
         return new_idx;
     }
 
+    if (comp_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
+    if (comp_inst.isSandboxTimeoutActive()) return error.ThreadCancellationUnavailable;
+
     const cancel_group = comp_inst.thread_manager.acquireComponentThreadSlot() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Trap,
@@ -6398,6 +6402,7 @@ fn driveAsyncLiftCallbacks(
 
     var status = initial_status;
     while (task_manager.getState(task_handle) == .started) {
+        if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
         const event: AsyncLiftCallbackEvent = switch (try decodeAsyncLiftCallbackStatus(status)) {
             .exit => return,
             .yield => blk: {
@@ -6414,6 +6419,7 @@ fn driveAsyncLiftCallbacks(
             .wait => |waitable_set_handle| blk: {
                 const mutable_inst = @constCast(owner_inst);
                 while (true) {
+                    if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
                     var waitable_lease = mutable_inst.waitable_sets.acquire(
                         waitable_set_handle,
                     ) orelse return error.TrapInCoreFunction;
@@ -6434,6 +6440,7 @@ fn driveAsyncLiftCallbacks(
                         10 * std.time.ns_per_ms,
                         allocator,
                     );
+                    if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
                 }
             },
         };

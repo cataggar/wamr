@@ -232,6 +232,14 @@ pub const Options = struct {
     /// embedders) leave it `false` to keep the legacy "best effort,
     /// fall back to interp" behaviour. See issue #644.
     aot_only: bool = false,
+    /// Optional sandbox cap on linear memory pages (64 KiB each) per core.
+    max_memory_pages: ?u32 = null,
+    /// Optional sandbox cap on table elements per core.
+    max_table_elements: ?u32 = null,
+    /// Optional sandbox fuel budget for component execution (AOT fuel-metered cores).
+    fuel: ?u32 = null,
+    /// Optional cooperative wall-clock timeout in milliseconds.
+    timeout_ms: ?u64 = null,
 
     /// Find a precompiled artifact for a given core-module slot.
     /// `core_wasm` is the raw module bytes from

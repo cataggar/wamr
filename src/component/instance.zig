@@ -623,6 +623,10 @@ pub const ComponentInstance = struct {
     }) = .empty,
     /// Whether the start function has been executed.
     started: bool = false,
+    /// True while a cooperative `--timeout` watchdog is armed for this component tree.
+    sandbox_timeout_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by cooperative `--timeout` watchdogs so P3 async wait loops abort promptly.
+    sandbox_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Caller-supplied instantiation options (e.g. precompiled-core
     /// artifacts). Captured at instantiate-time and consulted by the
     /// section-aware loop when it reaches each `.instantiate` expr
@@ -1231,6 +1235,129 @@ pub const ComponentInstance = struct {
     };
 
     /// Look up an exported function by name.
+    /// True if every instantiated AOT core (recursively) carries fuel metering.
+    pub fn allAotCoresFuelMetered(self: *const ComponentInstance) bool {
+        for (self.core_instances) |entry| {
+            if (entry.aot_inst) |ai| {
+                if (!ai.fuel_metered) return false;
+            }
+        }
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| {
+                if (!sub.allAotCoresFuelMetered()) return false;
+            }
+        }
+        return true;
+    }
+
+    /// True if every instantiated AOT core (recursively) carries cooperative cancel or fuel polls.
+    pub fn allAotCoresHaveCancelPoints(self: *const ComponentInstance) bool {
+        for (self.core_instances) |entry| {
+            if (entry.aot_inst) |ai| {
+                if (!ai.module.hasCancelPoints()) return false;
+            }
+        }
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| {
+                if (!sub.allAotCoresHaveCancelPoints()) return false;
+            }
+        }
+        return true;
+    }
+
+    /// True if any instantiated AOT core (recursively) carries fuel metering.
+    pub fn anyAotCoreFuelMetered(self: *const ComponentInstance) bool {
+        for (self.core_instances) |entry| {
+            if (entry.aot_inst) |ai| {
+                if (ai.fuel_metered) return true;
+            }
+        }
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| {
+                if (sub.anyAotCoreFuelMetered()) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isSandboxTimeoutActive(self: *const ComponentInstance) bool {
+        return self.sandbox_timeout_active.load(.acquire);
+    }
+
+    pub fn setSandboxTimeoutActive(self: *ComponentInstance, active: bool) void {
+        self.sandbox_timeout_active.store(active, .release);
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| sub.setSandboxTimeoutActive(active);
+        }
+    }
+
+    pub fn isSandboxCancelled(self: *const ComponentInstance) bool {
+        return self.sandbox_cancelled.load(.acquire);
+    }
+
+    /// Reset cancellation and apply an optional per-run fuel budget across all AOT cores.
+    pub fn prepareSandboxRun(self: *ComponentInstance, fuel: ?u32) void {
+        self.sandbox_cancelled.store(false, .release);
+        for (self.core_instances) |entry| {
+            if (entry.aot_inst) |ai| {
+                ai.clearCancel();
+                ai.setFuel(fuel);
+            }
+        }
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| sub.prepareSandboxRun(fuel);
+        }
+    }
+
+    /// Signal cooperative cancellation to all AOT cores in this component tree.
+    /// Does not call `thread_manager.signalTrap()` because that permanently
+    /// poisons long-lived `wamr serve` instances for subsequent requests.
+    pub fn requestSandboxCancel(self: *ComponentInstance) void {
+        self.sandbox_cancelled.store(true, .release);
+        for (self.core_instances) |entry| {
+            if (entry.aot_inst) |ai| ai.requestCancel();
+        }
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| sub.requestSandboxCancel();
+        }
+    }
+
+    /// Clear cooperative cancellation across all AOT cores (e.g. between HTTP requests).
+    pub fn clearSandboxCancel(self: *ComponentInstance) void {
+        self.sandbox_cancelled.store(false, .release);
+        self.sandbox_timeout_active.store(false, .release);
+        for (self.core_instances) |entry| {
+            if (entry.aot_inst) |ai| ai.clearCancel();
+        }
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| sub.clearSandboxCancel();
+        }
+    }
+
+    /// Return the first sandbox trap reason (.timed_out / .fuel_exhausted) observed on any AOT core.
+    pub fn lastSandboxTrapReason(self: *const ComponentInstance) aot_runtime.TrapReason {
+        var saw_fuel = false;
+        for (self.core_instances) |entry| {
+            if (entry.aot_inst) |ai| {
+                switch (aot_runtime.lastTrapReason(ai)) {
+                    .timed_out => return .timed_out,
+                    .fuel_exhausted => saw_fuel = true,
+                    else => {},
+                }
+            }
+        }
+        for (self.sub_instances) |sub_opt| {
+            if (sub_opt) |sub| {
+                switch (sub.lastSandboxTrapReason()) {
+                    .timed_out => return .timed_out,
+                    .fuel_exhausted => saw_fuel = true,
+                    else => {},
+                }
+            }
+        }
+        return if (saw_fuel) .fuel_exhausted else .unknown;
+    }
+
     pub fn getExport(self: *const ComponentInstance, name: []const u8) ?ExportedFunc {
         return self.exported_funcs.get(name);
     }
@@ -2556,6 +2683,8 @@ pub const InstantiationError = error{
     /// that don't set `aot_only` keep the silent interp fallback.
     /// See issue #644.
     AotImportUnresolvable,
+    MemoryLimitExceeded,
+    TableLimitExceeded,
     /// An in-memory precompiled core needed a lazy-JIT sidecar attach
     /// during AOT instantiation (#889), but the sidecar was missing or
     /// otherwise could not be attached.
@@ -2931,7 +3060,12 @@ pub fn instantiateWithOptions(
                             };
                             defer if (imported_tag_overrides.len > 0) allocator.free(imported_tag_overrides);
 
-                            const aot_inst_ptr = aot_runtime.instantiateWithOverrides(aot_module_ptr, inst.allocator, imported_table_overrides, imported_memory_overrides, imported_global_overrides, imported_function_overrides, imported_tag_overrides) catch |err| {
+                            const aot_inst_ptr = aot_runtime.instantiateWithOverridesAndLimits(aot_module_ptr, inst.allocator, imported_table_overrides, imported_memory_overrides, imported_global_overrides, imported_function_overrides, imported_tag_overrides, .{
+                                .max_memory_pages = inst.options.max_memory_pages,
+                                .max_table_elements = inst.options.max_table_elements,
+                            }) catch |err| {
+                                if (err == error.MemoryLimitExceeded) return error.MemoryLimitExceeded;
+                                if (err == error.TableLimitExceeded) return error.TableLimitExceeded;
                                 std.log.warn("aot core instantiate failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
                                 if (aot_only) return error.AotImportUnresolvable;
                                 break :aot_blk;
@@ -3420,7 +3554,18 @@ pub fn instantiateWithOptions(
                             break :blk inst_mod.instantiateWithOptions(module_ptr, allocator, .{
                                 .import_ctx = ctx,
                                 .defer_start = true,
-                            }) catch {
+                                .max_memory_pages = inst.options.max_memory_pages,
+                                .max_table_elements = inst.options.max_table_elements,
+                            }) catch |err| {
+                                if (err == error.MemoryLimitExceeded or err == error.TableLimitExceeded) {
+                                    if (entries.len > 0) allocator.free(entries);
+                                    if (imps_buf.len > 0) allocator.free(imps_buf);
+                                    if (is_cross.len > 0) allocator.free(is_cross);
+                                    if (mems_buf.len > 0) allocator.free(mems_buf);
+                                    if (tbls_buf.len > 0) allocator.free(tbls_buf);
+                                    if (globs_buf.len > 0) allocator.free(globs_buf);
+                                    return if (err == error.MemoryLimitExceeded) error.MemoryLimitExceeded else error.TableLimitExceeded;
+                                }
                                 if (entries.len > 0) allocator.free(entries);
                                 if (imps_buf.len > 0) allocator.free(imps_buf);
                                 if (is_cross.len > 0) allocator.free(is_cross);
@@ -3432,7 +3577,18 @@ pub fn instantiateWithOptions(
                         }
                         break :blk inst_mod.instantiateWithOptions(module_ptr, allocator, .{
                             .defer_start = true,
-                        }) catch {
+                            .max_memory_pages = inst.options.max_memory_pages,
+                            .max_table_elements = inst.options.max_table_elements,
+                        }) catch |err| {
+                            if (err == error.MemoryLimitExceeded or err == error.TableLimitExceeded) {
+                                if (entries.len > 0) allocator.free(entries);
+                                if (imps_buf.len > 0) allocator.free(imps_buf);
+                                if (is_cross.len > 0) allocator.free(is_cross);
+                                if (mems_buf.len > 0) allocator.free(mems_buf);
+                                if (tbls_buf.len > 0) allocator.free(tbls_buf);
+                                if (globs_buf.len > 0) allocator.free(globs_buf);
+                                return if (err == error.MemoryLimitExceeded) error.MemoryLimitExceeded else error.TableLimitExceeded;
+                            }
                             if (entries.len > 0) allocator.free(entries);
                             if (imps_buf.len > 0) allocator.free(imps_buf);
                             if (is_cross.len > 0) allocator.free(is_cross);

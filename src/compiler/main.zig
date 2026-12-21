@@ -107,6 +107,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     var enable_aarch64_scheduler = true;
     var enable_aarch64_xreg_alloc = true;
     var benchmark_disable_cancel_points = false;
+    var fuel_points = false;
+    var cancel_points = false;
     var native_profile = false;
     var target_arch: TargetArch = switch (builtin.cpu.arch) {
         .aarch64 => .aarch64,
@@ -172,6 +174,10 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             enable_aarch64_xreg_alloc = false;
         } else if (std.mem.eql(u8, a, "--benchmark-disable-cancel-points")) {
             benchmark_disable_cancel_points = true;
+        } else if (std.mem.eql(u8, a, "--fuel-points")) {
+            fuel_points = true;
+        } else if (std.mem.eql(u8, a, "--cancel-points")) {
+            cancel_points = true;
         } else if (std.mem.startsWith(u8, a, "--dump-ir-after=")) {
             try dump_pass_names.append(dump_alloc, a["--dump-ir-after=".len..]);
         } else if (std.mem.startsWith(u8, a, "--dump-ir-functions=")) {
@@ -445,7 +451,11 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             .func_count = @intCast(ir_module.functions.items.len),
         });
     }
-    const reuse_ptr: ?*const codegen_cache.Cache = if (loaded_cache) |*c| c else null;
+    if (native_profile and (fuel_points or cancel_points)) {
+        std.debug.print("error: --fuel-points/--cancel-points cannot be combined with --profile=unikraft-x86_64\n", .{});
+        std.process.exit(1);
+    }
+    const reuse_ptr: ?*const codegen_cache.Cache = if (fuel_points or cancel_points) null else if (loaded_cache) |*c| c else null;
 
     const codegen_timing = passes.codegenTimingOptionsFromEnv(init.environ_map);
     var frame_attribution = passes.frameAttributionOptionsFromEnv(init.environ_map);
@@ -462,6 +472,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         builtin.os.tag != .freestanding;
     const compiled: codegen_cache.CompileResultCached = switch (target_arch) {
         .x86_64 => x86_64_compile.compileModuleCachedWithOptions(&ir_module, reuse_ptr, allocator, .{
+            .fuel_points = fuel_points,
+            .cancel_points = cancel_points,
             .codegen_timing = codegen_timing,
             .spill_metric = passes.spillMetricOptionsFromEnv(init.environ_map),
             .frame_attribution = frame_attribution,
@@ -471,6 +483,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             std.process.exit(1);
         },
         .aarch64 => aarch64_compile.compileModuleCachedWithOptions(&ir_module, reuse_ptr, allocator, .{
+            .cancel_points = cancel_points,
+            .fuel_points = fuel_points,
             .enable_scheduler = enable_aarch64_scheduler,
             .enable_xreg_alloc = enable_aarch64_xreg_alloc,
             .codegen_timing = codegen_timing,
@@ -749,11 +763,16 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         compiled.code,
         compiled.offsets,
         exports.items,
-        if (native_profile) emit_aot.nativeTargetInfoOptions() else emit_aot.targetInfoOptions(switch (target_abi) {
-            .x86_64_sysv => .x86_64_sysv,
-            .x86_64_win64 => .x86_64_win64,
-            .aarch64_aapcs => .aarch64_aapcs64,
-        }),
+        if (native_profile) emit_aot.nativeTargetInfoOptions() else blk: {
+            var ti = emit_aot.targetInfoOptions(switch (target_abi) {
+                .x86_64_sysv => .x86_64_sysv,
+                .x86_64_win64 => .x86_64_win64,
+                .aarch64_aapcs => .aarch64_aapcs64,
+            });
+            if (fuel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_fuel_metered;
+            if (cancel_points or ir_module.spawns_threads) ti.e_flags |= emit_aot.native_abi.hosted_flag_cancel_points;
+            break :blk ti;
+        },
         if (data_segs.items.len > 0) data_segs.items else null,
         if (import_entries.items.len > 0) import_entries.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,
@@ -926,6 +945,8 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
     // #761 Phase 2: per-core codegen cache directory.
     var cache_dir: ?[]const u8 = null;
     var verify_mode = verifyModeFromEnvOrDefault(init.environ_map);
+    var fuel_points = false;
+    var cancel_points = false;
 
     var i: usize = 0;
     while (i < sub_args.len) : (i += 1) {
@@ -939,6 +960,10 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
             output_manifest = sub_args[i];
         } else if (std.mem.eql(u8, a, "-O0")) {
             optimize = false;
+        } else if (std.mem.eql(u8, a, "--fuel-points")) {
+            fuel_points = true;
+        } else if (std.mem.eql(u8, a, "--cancel-points")) {
+            cancel_points = true;
         } else if (std.mem.eql(u8, a, "--verify-ir")) {
             verify_mode = .after_each_pass;
         } else if (std.mem.startsWith(u8, a, "--verify-ir=")) {
@@ -1008,6 +1033,8 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
         .frame_attribution = passes.frameAttributionOptionsFromEnv(init.environ_map),
         .tail_duplication = passes.tailDuplicationOptionsFromEnv(init.environ_map),
         .verify_mode = verify_mode,
+        .fuel_points = fuel_points,
+        .cancel_points = cancel_points,
     }) catch |err| {
         std.debug.print("error: precompile failed: {s}\n", .{@errorName(err)});
         std.process.exit(1);
@@ -1661,6 +1688,8 @@ const compile_usage =
     \\  --target=<x86_64|aarch64>     Target architecture (default: host)
     \\  --profile=unikraft-x86_64    Validate and emit the native embedding contract
     \\  -O0                           Disable IR optimizations
+    \\  --fuel-points                 Emit deterministic fuel polls (for `wamr run --fuel` / `--timeout`)
+    \\  --cancel-points               Emit cooperative cancel polls (for `wamr run --timeout`)
     \\  --aarch64-no-scheduler        Disable AArch64 instruction scheduler
     \\  --aarch64-no-xreg-alloc       Disable AArch64 X-register allocator
     \\  --benchmark-disable-cancel-points
@@ -1754,6 +1783,8 @@ const compile_component_usage =
     \\  -o <manifest.json>            Manifest path (default: <input>.cwasm.json)
     \\  --target=<x86_64|aarch64>     Target architecture (default: host)
     \\  -O0                           Disable IR optimizations (every core)
+    \\  --fuel-points                 Emit deterministic fuel polls in every core
+    \\  --cancel-points               Emit cooperative cancel polls in every core
     \\  --verify-ir[=<mode>]          Run the IR verifier after optimized IR
     \\                                 passes. Modes: off, after-each-pass,
     \\                                 load-forwarding, paranoid, default.

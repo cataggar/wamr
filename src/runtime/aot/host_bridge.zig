@@ -81,7 +81,7 @@ pub fn aotFdRead(vmctx: *VmCtx, fd: i32, iovs_ptr: i32, iovs_len: i32, nread_ptr
     // Parity with the interpreter: a read interrupted by the group's
     // terminal outcome unwinds this thread instead of returning an errno.
     if (result == host_functions.terminated_result)
-        aot_runtime.terminateAotThread(vmctx);
+        aot_runtime.aotCancelPoint(vmctx);
     return result;
 }
 
@@ -511,7 +511,7 @@ pub fn aotPollOneoff(vmctx: *VmCtx, in_ptr: i32, out_ptr: i32, nsubs: i32, ret_p
     const mem = getMemoryFromCtx(vmctx) orelse return wasi_core.WASI_EINVAL;
     const result = host_functions.ctxPollOneoffCore(ctx, mem, in_ptr, out_ptr, nsubs, ret_ptr);
     if (result == host_functions.terminated_result)
-        aot_runtime.terminateAotThread(vmctx);
+        aot_runtime.aotCancelPoint(vmctx);
     return result;
 }
 

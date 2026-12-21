@@ -1,0 +1,889 @@
+//! End-to-end runtime and CLI integration tests for issue #1145:
+//!   * `--fuel`, `--timeout`, `--max-memory`, `--max-table-elements`
+//!   * `--invoke <export>[=arg1,arg2,...]` (i32/i64/f32/f64/void/multi-value)
+//!   * `--heap-size` rejection and `--stack-size` mode handling
+//!   * AOT/JIT fuel metering, unmetered fuel-points safety, component `(start)`
+//!     fuel enforcement, HTTP/2 per-request sandboxing, `memory.atomic.wait32`
+//!     timeout interruption, `wamrc --fuel-points` / `--cancel-points`, and
+//!     fail-closed rejection of uninstrumented `.cwasm`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const wamr = @import("wamr");
+
+const can_exec_aot = switch (builtin.cpu.arch) {
+    .x86_64, .aarch64 => true,
+    else => false,
+};
+
+// ── Minimal self-sizing Wasm binary builder (no manual section-size math) ──
+
+fn appendUleb(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, value: u32) !void {
+    var v = value;
+    while (true) {
+        var b: u8 = @truncate(v & 0x7F);
+        v >>= 7;
+        if (v != 0) b |= 0x80;
+        try list.append(allocator, b);
+        if (v == 0) break;
+    }
+}
+
+fn appendSection(wasm: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, id: u8, payload: []const u8) !void {
+    try wasm.append(allocator, id);
+    try appendUleb(wasm, allocator, @intCast(payload.len));
+    try wasm.appendSlice(allocator, payload);
+}
+
+fn appendFuncBody(code: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, locals: []const u8, body: []const u8) !void {
+    const total: u32 = @intCast(locals.len + body.len);
+    try appendUleb(code, allocator, total);
+    try code.appendSlice(allocator, locals);
+    try code.appendSlice(allocator, body);
+}
+
+/// Build a core wasm module exporting:
+///   0: add(i32, i32) -> i32
+///   1: add64(i64, i64) -> i64
+///   2: addf32(f32, f32) -> f32
+///   3: addf64(f64, f64) -> f64
+///   4: noop() -> ()
+///   5: swap(i32, i64) -> (i64, i32)
+///   6: spin() -> ()                  (infinite loop)
+///   7: count(i32) -> i32             (loops N times, returns N)
+///   8: grow_mem(i32) -> i32          (memory.grow on (memory 1))
+///   9: grow_tbl(i32) -> i32          (table.grow on (table 2 funcref))
+fn buildTestModule(allocator: std.mem.Allocator) ![]u8 {
+    var wasm: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer wasm.deinit(allocator);
+    try wasm.appendSlice(allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+
+    const type_sec = [_]u8{
+        7,
+        0x60,
+        2,
+        0x7F,
+        0x7F,
+        1,
+        0x7F,
+        0x60,
+        2,
+        0x7E,
+        0x7E,
+        1,
+        0x7E,
+        0x60,
+        2,
+        0x7D,
+        0x7D,
+        1,
+        0x7D,
+        0x60,
+        2,
+        0x7C,
+        0x7C,
+        1,
+        0x7C,
+        0x60,
+        0,
+        0,
+        0x60,
+        2,
+        0x7F,
+        0x7E,
+        2,
+        0x7E,
+        0x7F,
+        0x60,
+        1,
+        0x7F,
+        1,
+        0x7F,
+    };
+    try appendSection(&wasm, allocator, 1, &type_sec);
+
+    const func_sec = [_]u8{ 10, 0, 1, 2, 3, 4, 5, 4, 6, 6, 6 };
+    try appendSection(&wasm, allocator, 3, &func_sec);
+
+    const tbl_sec = [_]u8{ 1, 0x70, 0x00, 0x02 };
+    try appendSection(&wasm, allocator, 4, &tbl_sec);
+
+    const mem_sec = [_]u8{ 1, 0x00, 0x01 };
+    try appendSection(&wasm, allocator, 5, &mem_sec);
+
+    const export_names = [_][]const u8{
+        "add",  "add64", "addf32", "addf64",   "noop",
+        "swap", "spin",  "count",  "grow_mem", "grow_tbl",
+    };
+    var exp_sec: std.ArrayListUnmanaged(u8) = .empty;
+    defer exp_sec.deinit(allocator);
+    try appendUleb(&exp_sec, allocator, export_names.len);
+    for (export_names, 0..) |name, idx| {
+        try appendUleb(&exp_sec, allocator, @intCast(name.len));
+        try exp_sec.appendSlice(allocator, name);
+        try exp_sec.append(allocator, 0x00);
+        try appendUleb(&exp_sec, allocator, @intCast(idx));
+    }
+    try appendSection(&wasm, allocator, 7, exp_sec.items);
+
+    var code_sec: std.ArrayListUnmanaged(u8) = .empty;
+    defer code_sec.deinit(allocator);
+    try appendUleb(&code_sec, allocator, 10);
+
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0x20, 0, 0x20, 1, 0x6A, 0x0B });
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0x20, 0, 0x20, 1, 0x7C, 0x0B });
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0x20, 0, 0x20, 1, 0x92, 0x0B });
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0x20, 0, 0x20, 1, 0xA0, 0x0B });
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{0x0B});
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0x20, 1, 0x20, 0, 0x0B });
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x0B });
+    try appendFuncBody(
+        &code_sec,
+        allocator,
+        &.{ 1, 1, 0x7F },
+        &.{
+            0x03, 0x40,
+            0x20, 0x01,
+            0x20, 0x00,
+            0x48, 0x04,
+            0x40, 0x20,
+            0x01, 0x41,
+            0x01, 0x6A,
+            0x21, 0x01,
+            0x0C, 0x01,
+            0x0B, 0x0B,
+            0x20, 0x01,
+            0x0B,
+        },
+    );
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0x20, 0, 0x40, 0x00, 0x0B });
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0xD0, 0x70, 0x20, 0, 0xFC, 0x0F, 0x00, 0x0B });
+
+    try appendSection(&wasm, allocator, 10, code_sec.items);
+    return wasm.toOwnedSlice(allocator);
+}
+
+/// Build a module with a v128 parameter export "simd_fn" to test unsupported param rejection.
+fn buildV128ParamModule(allocator: std.mem.Allocator) ![]u8 {
+    var wasm: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer wasm.deinit(allocator);
+    try wasm.appendSlice(allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+    try appendSection(&wasm, allocator, 1, &.{ 1, 0x60, 1, 0x7B, 0 });
+    try appendSection(&wasm, allocator, 3, &.{ 1, 0 });
+    try appendSection(&wasm, allocator, 7, &.{ 1, 7, 's', 'i', 'm', 'd', '_', 'f', 'n', 0x00, 0 });
+    var code_sec: std.ArrayListUnmanaged(u8) = .empty;
+    defer code_sec.deinit(allocator);
+    try appendUleb(&code_sec, allocator, 1);
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{0x0B});
+    try appendSection(&wasm, allocator, 10, code_sec.items);
+    return wasm.toOwnedSlice(allocator);
+}
+
+/// Build a module with `(memory 1 1 shared)` and `park() -> i32` executing
+/// `memory.atomic.wait32(addr=0, expected=0, timeout=-1)` (blocks indefinitely).
+fn buildAtomicWaitModule(allocator: std.mem.Allocator) ![]u8 {
+    var wasm: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer wasm.deinit(allocator);
+    try wasm.appendSlice(allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+    try appendSection(&wasm, allocator, 1, &.{ 1, 0x60, 0, 1, 0x7F }); // () -> i32
+    try appendSection(&wasm, allocator, 3, &.{ 1, 0 });
+    // Shared memory: flags=0x03 (has_max | is_shared), min=1, max=1
+    try appendSection(&wasm, allocator, 5, &.{ 1, 0x03, 0x01, 0x01 });
+    try appendSection(&wasm, allocator, 7, &.{ 1, 4, 'p', 'a', 'r', 'k', 0x00, 0 });
+    var code_sec: std.ArrayListUnmanaged(u8) = .empty;
+    defer code_sec.deinit(allocator);
+    try appendUleb(&code_sec, allocator, 1);
+    // i32.const 0; i32.const 0; i64.const -1 (0x7F); memory.atomic.wait32 align=2 offset=0; end
+    try appendFuncBody(&code_sec, allocator, &.{0}, &.{
+        0x41, 0x00,
+        0x41, 0x00,
+        0x42, 0x7F,
+        0xFE, 0x01,
+        0x02, 0x00,
+        0x0B,
+    });
+    try appendSection(&wasm, allocator, 10, code_sec.items);
+    return wasm.toOwnedSlice(allocator);
+}
+
+/// Build a module whose `(start)` burns 40 loop iterations and exports `run() -> i32`
+/// burning another 40 loop iterations (for verifying shared fuel across start + export).
+fn buildStartAndRunModule(allocator: std.mem.Allocator) ![]u8 {
+    var wasm: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer wasm.deinit(allocator);
+    try wasm.appendSlice(allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+    try appendSection(&wasm, allocator, 1, &.{
+        2,
+        0x60, 0, 0, // type 0: () -> ()
+        0x60, 0, 1, 0x7F, // type 1: () -> i32
+    });
+    try appendSection(&wasm, allocator, 3, &.{ 2, 0, 1 });
+    try appendSection(&wasm, allocator, 7, &.{ 1, 3, 'r', 'u', 'n', 0x00, 1 });
+    try appendSection(&wasm, allocator, 8, &.{0}); // start func = 0
+    var code_sec: std.ArrayListUnmanaged(u8) = .empty;
+    defer code_sec.deinit(allocator);
+    try appendUleb(&code_sec, allocator, 2);
+    // func 0 (start): loop 40 times
+    try appendFuncBody(&code_sec, allocator, &.{ 1, 1, 0x7F }, &.{
+        0x03, 0x40,
+        0x20, 0x00,
+        0x41, 40,
+        0x48, 0x04,
+        0x40, 0x20,
+        0x00, 0x41,
+        0x01, 0x6A,
+        0x21, 0x00,
+        0x0C, 0x01,
+        0x0B, 0x0B,
+        0x0B,
+    });
+    // func 1 (run): loop 40 times, return 42
+    try appendFuncBody(&code_sec, allocator, &.{ 1, 1, 0x7F }, &.{
+        0x03, 0x40,
+        0x20, 0x00,
+        0x41, 40,
+        0x48, 0x04,
+        0x40, 0x20,
+        0x00, 0x41,
+        0x01, 0x6A,
+        0x21, 0x00,
+        0x0C, 0x01,
+        0x0B, 0x0B,
+        0x41, 42,
+        0x0B,
+    });
+    try appendSection(&wasm, allocator, 10, code_sec.items);
+    return wasm.toOwnedSlice(allocator);
+}
+
+// ── Part A: Programmatic AOT/JIT runtime sandbox tests ──────────────────────
+
+const testing = std.testing;
+
+test "aot sandbox: deterministic fuel exhaustion, callFunc start fuel, and unmetered safety" {
+    if (comptime !can_exec_aot) return error.SkipZigTest;
+    const wasm = try buildTestModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+
+    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+        .pass_preset = .fast,
+        .fuel_points = true,
+    });
+    defer testing.allocator.free(cwasm);
+
+    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
+    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+    try testing.expect(aot_mod.isFuelMetered());
+    try testing.expect(aot_mod.hasCancelPoints());
+
+    const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+    defer wamr.aot_runtime.destroy(inst);
+    try wamr.aot_runtime.mapCodeExecutable(inst);
+
+    // 1. Infinite loop exhausts fuel deterministically via callFuncScalar AND callFunc (component start path!)
+    inst.setFuel(500);
+    const spin_idx = wamr.aot_runtime.findExportFunc(inst, "spin").?;
+    var no_res: [0]wamr.aot_runtime.ScalarResult = .{};
+    try testing.expectError(
+        error.WasmTrap,
+        wamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
+    );
+    try testing.expectEqual(wamr.aot_runtime.TrapReason.fuel_exhausted, wamr.aot_runtime.lastTrapReason(inst));
+
+    inst.setFuel(250);
+    try testing.expectError(
+        error.WasmTrap,
+        wamr.aot_runtime.callFunc(inst, spin_idx, void),
+    );
+    try testing.expectEqual(wamr.aot_runtime.TrapReason.fuel_exhausted, wamr.aot_runtime.lastTrapReason(inst));
+
+    // 2. Unmetered execution on a fuel-points artifact (setFuel(null)):
+    //    zero-safe fuel poll leaves cancel_flag at 0 (no wraparound / false trap).
+    inst.setFuel(null);
+    const count_idx = wamr.aot_runtime.findExportFunc(inst, "count").?;
+    var one_res: [1]wamr.aot_runtime.ScalarResult = undefined;
+    const unmetered_ok = try wamr.aot_runtime.callFuncScalar(
+        inst,
+        count_idx,
+        &.{.i32},
+        &.{.i32},
+        &.{.{ .i32 = 1000 }},
+        &one_res,
+    );
+    try testing.expectEqual(@as(i32, 1000), unmetered_ok[0].i32);
+    try testing.expectEqual(@as(u32, 0), @atomicLoad(u32, &inst.vmctx.cancel_flag, .acquire));
+
+    // 3. Finite loop succeeds with enough fuel and fails with too little
+    inst.setFuel(500);
+    const ok = try wamr.aot_runtime.callFuncScalar(
+        inst,
+        count_idx,
+        &.{.i32},
+        &.{.i32},
+        &.{.{ .i32 = 50 }},
+        &one_res,
+    );
+    try testing.expectEqual(@as(i32, 50), ok[0].i32);
+
+    inst.setFuel(10);
+    try testing.expectError(
+        error.WasmTrap,
+        wamr.aot_runtime.callFuncScalar(
+            inst,
+            count_idx,
+            &.{.i32},
+            &.{.i32},
+            &.{.{ .i32 = 100 }},
+            &one_res,
+        ),
+    );
+    try testing.expectEqual(wamr.aot_runtime.TrapReason.fuel_exhausted, wamr.aot_runtime.lastTrapReason(inst));
+}
+
+test "aot sandbox: cooperative timeout stops infinite loop and does not delay fast exit" {
+    if (comptime !can_exec_aot or builtin.single_threaded) return error.SkipZigTest;
+    const wasm = try buildTestModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+
+    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+        .pass_preset = .fast,
+        .cancel_points = true,
+    });
+    defer testing.allocator.free(cwasm);
+
+    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
+    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+    try testing.expect(!aot_mod.isFuelMetered());
+    try testing.expect(aot_mod.hasCancelPoints());
+
+    const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+    defer wamr.aot_runtime.destroy(inst);
+    try wamr.aot_runtime.mapCodeExecutable(inst);
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // Fast run with huge timeout finishes immediately
+    const add_idx = wamr.aot_runtime.findExportFunc(inst, "add").?;
+    var one_res: [1]wamr.aot_runtime.ScalarResult = undefined;
+    {
+        var wd = wamr.timeout_watchdog.Watchdog.init(io);
+        const t0 = std.Io.Clock.Timestamp.now(io, .awake);
+        try wd.start(30_000, struct {
+            fn cb(ctx: ?*anyopaque) void {
+                const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+                ai.requestCancel();
+            }
+        }.cb, @ptrCast(inst), true);
+        defer wd.stop();
+        const res = try wamr.aot_runtime.callFuncScalar(
+            inst,
+            add_idx,
+            &.{ .i32, .i32 },
+            &.{.i32},
+            &.{ .{ .i32 = 20 }, .{ .i32 = 22 } },
+            &one_res,
+        );
+        wd.stop();
+        const elapsed_ms = t0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
+        try testing.expectEqual(@as(i32, 42), res[0].i32);
+        try testing.expect(!wd.didTimeout());
+        try testing.expect(elapsed_ms < 2_000);
+    }
+
+    // Infinite loop stopped cleanly by 40ms timeout
+    const spin_idx = wamr.aot_runtime.findExportFunc(inst, "spin").?;
+    var no_res: [0]wamr.aot_runtime.ScalarResult = .{};
+    {
+        var wd = wamr.timeout_watchdog.Watchdog.init(io);
+        try wd.start(40, struct {
+            fn cb(ctx: ?*anyopaque) void {
+                const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+                ai.requestCancel();
+            }
+        }.cb, @ptrCast(inst), true);
+        defer wd.stop();
+        try testing.expectError(
+            error.WasmTrap,
+            wamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
+        );
+        wd.stop();
+        try testing.expect(wd.didTimeout());
+        try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+    }
+}
+
+test "aot sandbox: combined fuel + timeout stops on timeout before huge fuel expires" {
+    if (comptime !can_exec_aot or builtin.single_threaded) return error.SkipZigTest;
+    const wasm = try buildTestModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+
+    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+        .pass_preset = .fast,
+        .fuel_points = true,
+        .cancel_points = true,
+    });
+    defer testing.allocator.free(cwasm);
+
+    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
+    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+    const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+    defer wamr.aot_runtime.destroy(inst);
+    try wamr.aot_runtime.mapCodeExecutable(inst);
+
+    inst.setFuel(std.math.maxInt(u32));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var wd = wamr.timeout_watchdog.Watchdog.init(io);
+    try wd.start(40, struct {
+        fn cb(ctx: ?*anyopaque) void {
+            const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+            ai.requestCancel();
+        }
+    }.cb, @ptrCast(inst), true);
+    defer wd.stop();
+
+    const spin_idx = wamr.aot_runtime.findExportFunc(inst, "spin").?;
+    var no_res: [0]wamr.aot_runtime.ScalarResult = .{};
+    try testing.expectError(
+        error.WasmTrap,
+        wamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
+    );
+    wd.stop();
+    try testing.expect(wd.didTimeout());
+    try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+}
+
+test "sandbox: timeout interrupts blocking memory.atomic.wait32 in interpreter and AOT" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const wasm = try buildAtomicWaitModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+
+    // 1. Interpreter via wamr.SandboxOptions.timeout_ms
+    {
+        var rt = wamr.wamr.Runtime.init(testing.allocator);
+        defer rt.deinit();
+        var mod = try rt.loadModule(wasm);
+        defer mod.deinit();
+        var inst = try mod.instantiateWithSandbox(.{ .timeout_ms = 40 });
+        defer inst.deinit();
+        try testing.expectError(error.ExecutionTimedOut, inst.callI32("park", &.{}));
+    }
+
+    // 2. AOT/JIT
+    if (comptime can_exec_aot) {
+        const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+            .pass_preset = .fast,
+            .cancel_points = true,
+        });
+        defer testing.allocator.free(cwasm);
+        const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
+        defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+        const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+        defer wamr.aot_runtime.destroy(inst);
+        try wamr.aot_runtime.mapCodeExecutable(inst);
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var wd = wamr.timeout_watchdog.Watchdog.init(io);
+        try wd.start(40, struct {
+            fn cb(ctx: ?*anyopaque) void {
+                const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+                ai.requestCancel();
+            }
+        }.cb, @ptrCast(inst), true);
+        defer wd.stop();
+
+        const park_idx = wamr.aot_runtime.findExportFunc(inst, "park").?;
+        var res_buf: [1]wamr.aot_runtime.ScalarResult = undefined;
+        try testing.expectError(
+            error.WasmTrap,
+            wamr.aot_runtime.callFuncScalar(inst, park_idx, &.{}, &.{.i32}, &.{}, &res_buf),
+        );
+        wd.stop();
+        try testing.expect(wd.didTimeout());
+        try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+    }
+}
+
+test "aot sandbox: max-memory and max-table-elements enforce initial and grow caps" {
+    if (comptime !can_exec_aot) return error.SkipZigTest;
+    const wasm = try buildTestModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+
+    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+        .pass_preset = .fast,
+    });
+    defer testing.allocator.free(cwasm);
+
+    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
+    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+
+    try testing.expectError(
+        error.MemoryLimitExceeded,
+        wamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{ .max_memory_pages = 0 }),
+    );
+    try testing.expectError(
+        error.TableLimitExceeded,
+        wamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{ .max_table_elements = 1 }),
+    );
+
+    const inst = try wamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{
+        .max_memory_pages = 2,
+        .max_table_elements = 4,
+    });
+    defer wamr.aot_runtime.destroy(inst);
+    try wamr.aot_runtime.mapCodeExecutable(inst);
+
+    const grow_mem_idx = wamr.aot_runtime.findExportFunc(inst, "grow_mem").?;
+    const grow_tbl_idx = wamr.aot_runtime.findExportFunc(inst, "grow_tbl").?;
+    var res_buf: [1]wamr.aot_runtime.ScalarResult = undefined;
+
+    const m1 = try wamr.aot_runtime.callFuncScalar(inst, grow_mem_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
+    try testing.expectEqual(@as(i32, 1), m1[0].i32);
+    const m2 = try wamr.aot_runtime.callFuncScalar(inst, grow_mem_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
+    try testing.expectEqual(@as(i32, -1), m2[0].i32);
+
+    const t1 = try wamr.aot_runtime.callFuncScalar(inst, grow_tbl_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 2 }}, &res_buf);
+    try testing.expectEqual(@as(i32, 2), t1[0].i32);
+    const t2 = try wamr.aot_runtime.callFuncScalar(inst, grow_tbl_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
+    try testing.expectEqual(@as(i32, -1), t2[0].i32);
+}
+
+test "aarch64 codegen: fuel_points and cancel_points emit valid metered cwasm headers" {
+    const wasm = try buildTestModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+
+    const fuel_cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+        .target_arch = .aarch64,
+        .pass_preset = .fast,
+        .fuel_points = true,
+    });
+    defer testing.allocator.free(fuel_cwasm);
+    const fuel_mod = try wamr.aot_loader.load(fuel_cwasm, testing.allocator);
+    defer wamr.aot_loader.unload(&fuel_mod, testing.allocator);
+    try testing.expect(fuel_mod.isFuelMetered());
+    try testing.expect(fuel_mod.hasCancelPoints());
+
+    const cancel_cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+        .target_arch = .aarch64,
+        .pass_preset = .fast,
+        .cancel_points = true,
+    });
+    defer testing.allocator.free(cancel_cwasm);
+    const cancel_mod = try wamr.aot_loader.load(cancel_cwasm, testing.allocator);
+    defer wamr.aot_loader.unload(&cancel_mod, testing.allocator);
+    try testing.expect(!cancel_mod.isFuelMetered());
+    try testing.expect(cancel_mod.hasCancelPoints());
+}
+
+// ── Part B: End-to-end CLI subprocess tests against built wamr/wamrc ────────
+
+const CliResult = struct {
+    exit_code: u8,
+    stdout: []u8,
+    stderr: []u8,
+
+    fn deinit(self: CliResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
+};
+
+fn runBin(allocator: std.mem.Allocator, io: std.Io, bin: []const u8, args: []const []const u8) !CliResult {
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, bin);
+    try argv.appendSlice(allocator, args);
+    const res = try std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    const code: u8 = switch (res.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    return .{ .exit_code = code, .stdout = res.stdout, .stderr = res.stderr };
+}
+
+test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, and atomic.wait timeout" {
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    {
+        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        f.close(io);
+    }
+
+    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const wasm_bytes = try buildTestModule(testing.allocator);
+    defer testing.allocator.free(wasm_bytes);
+    const simd_bytes = try buildV128ParamModule(testing.allocator);
+    defer testing.allocator.free(simd_bytes);
+    const wait_bytes = try buildAtomicWaitModule(testing.allocator);
+    defer testing.allocator.free(wait_bytes);
+    const start_bytes = try buildStartAndRunModule(testing.allocator);
+    defer testing.allocator.free(start_bytes);
+
+    const wasm_name = "cli-sandbox-1145-test.wasm";
+    const simd_name = "cli-sandbox-1145-simd.wasm";
+    const wait_name = "cli-sandbox-1145-wait.wasm";
+    const start_name = "cli-sandbox-1145-start.wasm";
+    const cwasm_unmetered_name = "cli-sandbox-1145-unmetered.cwasm";
+    const cwasm_metered_name = "cli-sandbox-1145-metered.cwasm";
+    const cwasm_cancel_name = "cli-sandbox-1145-cancel.cwasm";
+    const wasm_path = ".zig-cache/" ++ wasm_name;
+    const simd_path = ".zig-cache/" ++ simd_name;
+    const wait_path = ".zig-cache/" ++ wait_name;
+    const start_path = ".zig-cache/" ++ start_name;
+    const cwasm_unmetered_path = ".zig-cache/" ++ cwasm_unmetered_name;
+    const cwasm_metered_path = ".zig-cache/" ++ cwasm_metered_name;
+    const cwasm_cancel_path = ".zig-cache/" ++ cwasm_cancel_name;
+
+    try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm_bytes });
+    defer cache_dir.deleteFile(io, wasm_name) catch {};
+    try cache_dir.writeFile(io, .{ .sub_path = simd_name, .data = simd_bytes });
+    defer cache_dir.deleteFile(io, simd_name) catch {};
+    try cache_dir.writeFile(io, .{ .sub_path = wait_name, .data = wait_bytes });
+    defer cache_dir.deleteFile(io, wait_name) catch {};
+    try cache_dir.writeFile(io, .{ .sub_path = start_name, .data = start_bytes });
+    defer cache_dir.deleteFile(io, start_name) catch {};
+
+    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
+
+    if (has_aot) {
+        // Produce precompiled artifacts via real `wamrc compile` CLI (testing --fuel-points & --cancel-points!)
+        const r_unm = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_unmetered_path });
+        defer r_unm.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_unm.exit_code);
+
+        const r_fuel = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--fuel-points", wasm_path, "-o", cwasm_metered_path });
+        defer r_fuel.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_fuel.exit_code);
+
+        const r_canc = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_cancel_path });
+        defer r_canc.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_canc.exit_code);
+    }
+    defer if (has_aot) {
+        cache_dir.deleteFile(io, cwasm_unmetered_name) catch {};
+        cache_dir.deleteFile(io, cwasm_metered_name) catch {};
+        cache_dir.deleteFile(io, cwasm_cancel_name) catch {};
+    };
+
+    // 1. Help text includes new flags on both `run` and `serve`
+    {
+        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "help" });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--fuel") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--timeout") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--max-memory") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--max-table-elements") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--invoke") != null);
+    }
+    {
+        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "serve", "help" });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--fuel") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--timeout") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--max-memory") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "--max-table-elements") != null);
+    }
+
+    // 2. Legacy --heap-size rejected with exit code 2
+    {
+        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--heap-size=65536", wasm_path });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), r.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "--max-memory") != null);
+    }
+    {
+        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "serve", "--fuel=0", wasm_path });
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), r.exit_code);
+    }
+
+    // 3. Unmetered .cwasm fails closed for BOTH --fuel AND --timeout; wamrc --fuel-points / --cancel-points succeed!
+    if (has_aot) {
+        const r_no_fuel = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", "1000", "--invoke", "spin", cwasm_unmetered_path });
+        defer r_no_fuel.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), r_no_fuel.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_no_fuel.stderr, "--fuel-points") != null);
+
+        const r_no_to = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout", "50", "--invoke", "spin", cwasm_unmetered_path });
+        defer r_no_to.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), r_no_to.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_no_to.stderr, "--cancel-points") != null);
+
+        // Precompiled .cwasm with --invoke works
+        const r_inv = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--invoke=add=19,23", cwasm_unmetered_path });
+        defer r_inv.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_inv.exit_code);
+        try testing.expectEqualStrings("42\n", r_inv.stdout);
+
+        // `wamrc compile --fuel-points` enforces --fuel AND works unmetered without --fuel
+        const r_m_fuel = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel=200", "--invoke", "spin", cwasm_metered_path });
+        defer r_m_fuel.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), r_m_fuel.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_m_fuel.stderr, "fuel exhausted") != null);
+
+        const r_m_unm = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--invoke", "count=200", cwasm_metered_path });
+        defer r_m_unm.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_m_unm.exit_code);
+        try testing.expectEqualStrings("200\n", r_m_unm.stdout);
+
+        // `wamrc compile --cancel-points` enforces --timeout
+        const r_c_to = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=40", "--invoke", "spin", cwasm_cancel_path });
+        defer r_c_to.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), r_c_to.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_c_to.stderr, "timed out") != null);
+    }
+
+    // 4. Full core .wasm test matrix (JIT build or interpreter-only build)
+    const target_artifact = if (can_run_core_wasm) wasm_path else if (has_aot) cwasm_metered_path else return;
+
+    // 4a. --invoke: i32, i64, f32, f64, nan/inf, void, multi-value
+    {
+        const cases = [_]struct { args: []const []const u8, expected: []const u8 }{
+            .{ .args = &.{ "run", "--invoke", "add=17,25", target_artifact }, .expected = "42\n" },
+            .{ .args = &.{ "run", "--invoke=add=-10,0x20", target_artifact }, .expected = "22\n" },
+            .{ .args = &.{ "run", "--invoke", "add64=1000000000000,234567890123", target_artifact }, .expected = "1234567890123\n" },
+            .{ .args = &.{ "run", "--invoke", "addf32=1.5,2.25", target_artifact }, .expected = "3.75\n" },
+            .{ .args = &.{ "run", "--invoke", "addf64=1.25,2.5", target_artifact }, .expected = "3.75\n" },
+            .{ .args = &.{ "run", "--invoke", "addf64=nan,1.0", target_artifact }, .expected = "nan\n" },
+            .{ .args = &.{ "run", "--invoke", "addf64=inf,1.0", target_artifact }, .expected = "inf\n" },
+            .{ .args = &.{ "run", "--invoke", "noop", target_artifact }, .expected = "" },
+            .{ .args = &.{ "run", "--invoke", "swap=10,20", target_artifact }, .expected = "20\n10\n" },
+        };
+        for (cases) |c| {
+            const r = try runBin(testing.allocator, io, wamr_bin, c.args);
+            defer r.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 0), r.exit_code);
+            try testing.expectEqualStrings(c.expected, r.stdout);
+        }
+    }
+
+    // 4b. --invoke validation errors -> exit code 2
+    {
+        const bad_invokes = [_][]const []const u8{
+            &.{ "run", "--invoke", "does_not_exist", target_artifact },
+            &.{ "run", "--invoke", "add=1", target_artifact },
+            &.{ "run", "--invoke", "add=1,notanint", target_artifact },
+        };
+        for (bad_invokes) |args| {
+            const r = try runBin(testing.allocator, io, wamr_bin, args);
+            defer r.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 2), r.exit_code);
+        }
+        if (can_run_core_wasm) {
+            const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--invoke", "simd_fn=0", simd_path });
+            defer r.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 2), r.exit_code);
+        }
+    }
+
+    // 4c. --fuel exhaustion on infinite loop, success on bounded loop, shared budget across (start)+export
+    {
+        const r_fail = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", "500", "--invoke", "spin", target_artifact });
+        defer r_fail.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), r_fail.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_fail.stderr, "fuel exhausted") != null);
+
+        const r_ok = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel=5000", "--invoke", "count=20", target_artifact });
+        defer r_ok.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_ok.exit_code);
+        try testing.expectEqualStrings("20\n", r_ok.stdout);
+
+        if (can_run_core_wasm) {
+            // (start) burns ~40 ticks (AOT) / ~500 ops (interp); run() burns another ~40 / ~500.
+            // A budget that fits one half but not both must exhaust fuel!
+            const half_budget: []const u8 = if (wamr.config.jit) "60" else "650";
+            const full_budget: []const u8 = if (wamr.config.jit) "200" else "5000";
+            const r_half = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", half_budget, "--invoke", "run", start_path });
+            defer r_half.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 1), r_half.exit_code);
+            try testing.expect(std.mem.indexOf(u8, r_half.stderr, "fuel exhausted") != null);
+
+            const r_full = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", full_budget, "--invoke", "run", start_path });
+            defer r_full.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 0), r_full.exit_code);
+            try testing.expectEqualStrings("42\n", r_full.stdout);
+        }
+    }
+
+    // 4d. --timeout stops infinite loop and blocking atomic.wait32, and does not delay fast exit
+    {
+        const t0 = std.Io.Clock.Timestamp.now(io, .awake);
+        const r_fast = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout", "30000", "--invoke", "add=3,4", target_artifact });
+        defer r_fast.deinit(testing.allocator);
+        const fast_ms = t0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
+        try testing.expectEqual(@as(u8, 0), r_fast.exit_code);
+        try testing.expectEqualStrings("7\n", r_fast.stdout);
+        try testing.expect(fast_ms < 5_000);
+
+        const r_to = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=50", "--invoke", "spin", target_artifact });
+        defer r_to.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), r_to.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_to.stderr, "timed out") != null);
+
+        if (can_run_core_wasm) {
+            const r_wait = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=50", "--invoke", "park", wait_path });
+            defer r_wait.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 1), r_wait.exit_code);
+            try testing.expect(std.mem.indexOf(u8, r_wait.stderr, "timed out") != null);
+        }
+    }
+
+    // 4e. --max-memory caps memory.grow and rejects oversized initial memory
+    {
+        const r_grow_ok = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-memory", "131072", "--invoke", "grow_mem=1", target_artifact });
+        defer r_grow_ok.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_grow_ok.exit_code);
+        try testing.expectEqualStrings("1\n", r_grow_ok.stdout);
+
+        const r_grow_cap = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-memory=131072", "--invoke", "grow_mem=2", target_artifact });
+        defer r_grow_cap.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_grow_cap.exit_code);
+        try testing.expectEqualStrings("-1\n", r_grow_cap.stdout);
+
+        const r_init_fail = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-memory=32768", "--invoke", "noop", target_artifact });
+        defer r_init_fail.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), r_init_fail.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_init_fail.stderr, "memory limit exceeded") != null);
+    }
+
+    // 4f. --max-table-elements caps table.grow and rejects oversized initial table
+    {
+        const r_tbl_ok = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-table-elements", "4", "--invoke", "grow_tbl=2", target_artifact });
+        defer r_tbl_ok.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_tbl_ok.exit_code);
+        try testing.expectEqualStrings("2\n", r_tbl_ok.stdout);
+
+        const r_tbl_cap = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-table-elements=4", "--invoke", "grow_tbl=3", target_artifact });
+        defer r_tbl_cap.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), r_tbl_cap.exit_code);
+        try testing.expectEqualStrings("-1\n", r_tbl_cap.stdout);
+
+        const r_tbl_init = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-table-elements=1", "--invoke", "noop", target_artifact });
+        defer r_tbl_init.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), r_tbl_init.exit_code);
+        try testing.expect(std.mem.indexOf(u8, r_tbl_init.stderr, "table element limit exceeded") != null);
+    }
+
+    // 4g. --stack-size works in interpreter-only builds and is rejected in AOT/JIT builds
+    {
+        const r_stack = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--stack-size=1024", "--invoke", "add=5,6", target_artifact });
+        defer r_stack.deinit(testing.allocator);
+        if (comptime wamr.config.interp and !wamr.config.aot) {
+            try testing.expectEqual(@as(u8, 0), r_stack.exit_code);
+            try testing.expectEqualStrings("11\n", r_stack.stdout);
+        } else {
+            try testing.expectEqual(@as(u8, 2), r_stack.exit_code);
+            try testing.expect(std.mem.indexOf(u8, r_stack.stderr, "--stack-size") != null);
+        }
+    }
+}

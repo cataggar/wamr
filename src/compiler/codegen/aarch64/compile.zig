@@ -540,6 +540,8 @@ pub const CompileOptions = struct {
     /// modules that import `wasi.thread-spawn`, so other artifacts are
     /// byte-identical.
     cancel_points: bool = false,
+    /// Hosted CLI/JIT deterministic fuel metering via VmCtx.cancel_flag.
+    fuel_points: bool = false,
     enable_scheduler: bool = true,
     enable_peephole: bool = true,
     /// Use the Stage-A scalar X-register linear-scan allocator.
@@ -857,6 +859,19 @@ pub fn compileFunctionWithGlobalOffsetsPublic(
     cancel_points: bool,
     allocator: std.mem.Allocator,
 ) ![]u8 {
+    return compileFunctionWithSandboxOptionsPublic(func, import_count, global_offsets, has_memory64, has_shared_memory, cancel_points, false, allocator);
+}
+
+pub fn compileFunctionWithSandboxOptionsPublic(
+    func: *const ir.IrFunction,
+    import_count: u32,
+    global_offsets: []const u32,
+    has_memory64: bool,
+    has_shared_memory: bool,
+    cancel_points: bool,
+    fuel_points: bool,
+    allocator: std.mem.Allocator,
+) ![]u8 {
     return compileFunctionImpl(func, .{
         .import_count = import_count,
         .global_offsets = global_offsets,
@@ -864,6 +879,7 @@ pub fn compileFunctionWithGlobalOffsetsPublic(
         .has_shared_memory = has_shared_memory,
         .options = .{
             .cancel_points = cancel_points,
+            .fuel_points = fuel_points,
             .guard_page_bounds_elision = !has_memory64 and !has_shared_memory and @sizeOf(usize) == 8 and builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding,
         },
         .allocator = allocator,
@@ -3725,7 +3741,7 @@ pub fn compileFunctionImpl(
     var patches: std.ArrayListUnmanaged(BranchPatch) = .empty;
     defer patches.deinit(allocator);
 
-    const cancel_polls: ?[]bool = if (ctx.options.cancel_points)
+    const cancel_polls: ?[]bool = if (ctx.options.cancel_points or ctx.options.fuel_points)
         try markCancelPollBlocks(func, block_order, allocator)
     else
         null;
@@ -3789,7 +3805,11 @@ pub fn compileFunctionImpl(
         // every back-edge cross it.
         if (cancel_polls) |polls| {
             if (polls[bi]) {
-                try emitCancelPoint(&code);
+                if (ctx.options.fuel_points) {
+                    try emitFuelPoint(&code);
+                } else {
+                    try emitCancelPoint(&code);
+                }
                 code.peepholeBarrier();
             }
         }
@@ -5215,7 +5235,7 @@ fn funcUsesMemoryBase(func: *const ir.IrFunction) bool {
 }
 
 fn funcUsesVmctx(func: *const ir.IrFunction, fctx: *const FuncCompileCtx) bool {
-    if (fctx.options.cancel_points or fctx.has_memory64 or fctx.has_shared_memory) return true;
+    if (fctx.options.cancel_points or fctx.options.fuel_points or fctx.has_memory64 or fctx.has_shared_memory) return true;
     for (func.blocks.items) |blk| {
         for (blk.instructions.items) |inst| {
             switch (inst.op) {
@@ -10003,6 +10023,19 @@ fn emitCancelPoint(code: *emit.CodeBuffer) !void {
     try code.blr(RegMap.tmp0);
 }
 
+/// Emit a zero-safe hosted fuel-decrement poll on `VmCtx.cancel_flag` using `tmp0` (x16).
+/// `cancel_flag == 0` means unmetered (skip without decrementing); `1` traps on the next poll.
+fn emitFuelPoint(code: *emit.CodeBuffer) !void {
+    try code.ldrImm32(RegMap.tmp0, .x19, vmctx_cancel_flag_slot);
+    try code.cbz32(RegMap.tmp0, 7);
+    try code.subImm(RegMap.tmp0, RegMap.tmp0, 1);
+    try code.strImm32(RegMap.tmp0, .x19, vmctx_cancel_flag_slot);
+    try code.cbnz32(RegMap.tmp0, 4);
+    try code.movRegReg(.x0, .x19);
+    try code.ldrImm(RegMap.tmp0, .x19, vmctx_cancel_point_fn_slot);
+    try code.blr(RegMap.tmp0);
+}
+
 const vmctx_cancel_flag_slot: u12 = 108; // byte 432, scale 4 (u32 load)
 const vmctx_cancel_point_fn_slot: u12 = 55; // byte 440, scale 8
 const vmctx_memory_init_fn_slot: u12 = 56; // byte 448, scale 8
@@ -10276,9 +10309,12 @@ fn emitTableSet(
     try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ ts.idx, ts.val });
 
     // x1 = table_idx, x2 = idx, x3 = val, x0 = vmctx.
+    var clobbered: u16 = 0;
     try code.movImm32(.x1, @intCast(ts.table_idx));
-    try stageArgFromSaved(code, reg_map, fctx, .x2, ts.idx, 0);
-    try stageArgFromSaved(code, reg_map, fctx, .x3, ts.val, 0);
+    clobbered |= @as(u16, 1) << 1;
+    try stageArgFromSaved(code, reg_map, fctx, .x2, ts.idx, clobbered);
+    clobbered |= @as(u16, 1) << 2;
+    try stageArgFromSaved(code, reg_map, fctx, .x3, ts.val, clobbered);
     try code.movRegReg(.x0, .x19);
     try code.ldrImm(RegMap.tmp0, .x0, vmctx_table_set_fn_slot);
     try code.blr(RegMap.tmp0);
@@ -10446,8 +10482,10 @@ fn emitTableGrow(
     try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ tg.init, tg.delta });
 
     // x1 = init, x2 = delta, x3 = table_idx, x0 = vmctx.
-    try stageArgFromSaved(code, reg_map, fctx, .x1, tg.init, 0);
-    try stageArgFromSaved(code, reg_map, fctx, .x2, tg.delta, 0);
+    var clobbered: u16 = 0;
+    try stageArgFromSaved(code, reg_map, fctx, .x1, tg.init, clobbered);
+    clobbered |= @as(u16, 1) << 1;
+    try stageArgFromSaved(code, reg_map, fctx, .x2, tg.delta, clobbered);
     try code.movImm32(.x3, @intCast(tg.table_idx));
     try code.movRegReg(.x0, .x19);
     try code.ldrImm(RegMap.tmp0, .x0, vmctx_table_grow_fn_slot);
@@ -11592,14 +11630,16 @@ fn emitAtomicNotify(
     try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ an.base, an.count });
 
     // x1 = zext32(base) + offset
-    try stageArgFromSaved(code, reg_map, fctx, .x1, an.base, 0);
+    var clobbered: u16 = 0;
+    try stageArgFromSaved(code, reg_map, fctx, .x1, an.base, clobbered);
+    clobbered |= @as(u16, 1) << 1;
     try code.uxtw(.x1, .x1);
     if (an.offset > 0) {
         try code.movImm32(RegMap.tmp0, @intCast(an.offset));
         try code.addRegReg(.x1, .x1, RegMap.tmp0);
     }
     // x2 = count
-    try stageArgFromSaved(code, reg_map, fctx, .x2, an.count, 0);
+    try stageArgFromSaved(code, reg_map, fctx, .x2, an.count, clobbered);
     // x0 = vmctx, tmp0 = helper, BLR.
     try code.movRegReg(.x0, .x19);
     try code.ldrImm(RegMap.tmp0, .x0, vmctx_futex_notify_fn_slot);
@@ -11644,7 +11684,9 @@ fn emitAtomicWait(
     try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ aw.base, aw.expected, aw.timeout });
 
     // x1 = zext32(base) + offset
-    try stageArgFromSaved(code, reg_map, fctx, .x1, aw.base, 0);
+    var clobbered: u16 = 0;
+    try stageArgFromSaved(code, reg_map, fctx, .x1, aw.base, clobbered);
+    clobbered |= @as(u16, 1) << 1;
     try code.uxtw(.x1, .x1);
     if (aw.offset > 0) {
         try code.movImm32(RegMap.tmp0, @intCast(aw.offset));
@@ -11653,10 +11695,11 @@ fn emitAtomicWait(
 
     if (aw.size == 4) {
         // x2 = expected (u32, zero-extended from low 32)
-        try stageArgFromSaved(code, reg_map, fctx, .x2, aw.expected, 0);
+        try stageArgFromSaved(code, reg_map, fctx, .x2, aw.expected, clobbered);
+        clobbered |= @as(u16, 1) << 2;
         try code.uxtw(.x2, .x2);
         // x3 = timeout_lo, x4 = timeout_hi (timeout is i64).
-        try stageArgFromSaved(code, reg_map, fctx, .x3, aw.timeout, 0);
+        try stageArgFromSaved(code, reg_map, fctx, .x3, aw.timeout, clobbered);
         try code.movRegReg(.x4, .x3);
         try code.lsrImm(.x4, .x4, 32);
         try code.uxtw(.x3, .x3);
@@ -11664,12 +11707,13 @@ fn emitAtomicWait(
         try code.ldrImm(RegMap.tmp0, .x0, vmctx_futex_wait32_fn_slot);
     } else {
         // wait64: expected is i64 → exp_lo (x2) / exp_hi (x3).
-        try stageArgFromSaved(code, reg_map, fctx, .x2, aw.expected, 0);
+        try stageArgFromSaved(code, reg_map, fctx, .x2, aw.expected, clobbered);
+        clobbered |= (@as(u16, 1) << 2) | (@as(u16, 1) << 3);
         try code.movRegReg(.x3, .x2);
         try code.lsrImm(.x3, .x3, 32);
         try code.uxtw(.x2, .x2);
         // timeout → timeout_lo (x4) / timeout_hi (x5).
-        try stageArgFromSaved(code, reg_map, fctx, .x4, aw.timeout, 0);
+        try stageArgFromSaved(code, reg_map, fctx, .x4, aw.timeout, clobbered);
         try code.movRegReg(.x5, .x4);
         try code.lsrImm(.x5, .x5, 32);
         try code.uxtw(.x4, .x4);
@@ -21253,5 +21297,28 @@ test "wave11 (#949): frameless leaf elides prologue/epilogue and preserves x20 i
     defer allocator.free(loop_code);
     try std.testing.expect(!testCodeContainsWord(loop_code, 0xAA00_03F3));
     try std.testing.expect(!testCodeContainsMasked(loop_code, 0xFFC0_7FFF, 0xA980_7BFD));
+}
+
+test "emitTableGrow (#1145): staging init into x1 does not clobber delta in param 0 (x1)" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 1, 1, 1);
+    defer func.deinit();
+    const b0 = try func.newBlock();
+    const v_delta = func.newVReg();
+    const v_init = func.newVReg();
+    const v_res = func.newVReg();
+    try func.getBlock(b0).append(.{ .op = .{ .local_get = 0 }, .dest = v_delta, .type = .i32 });
+    try func.getBlock(b0).append(.{ .op = .{ .iconst_64 = 0 }, .dest = v_init, .type = .i64 });
+    try func.getBlock(b0).append(.{
+        .op = .{ .table_grow = .{ .table_idx = 0, .init = v_init, .delta = v_delta } },
+        .dest = v_res,
+        .type = .i32,
+    });
+    try func.getBlock(b0).append(.{ .op = .{ .ret = v_res } });
+
+    const code = try compileFunctionWithOptions(&func, allocator, .{});
+    defer allocator.free(code);
+    // Must NOT copy clobbered x1 into x2 (`mov x2, x1` == 0xAA01_03E2).
+    try std.testing.expect(!testCodeContainsWord(code, 0xAA01_03E2));
 }
 

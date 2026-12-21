@@ -92,11 +92,18 @@ pub const TrapError = error{
 pub const default_fuel: u32 = config.benchmark_interp_fuel;
 
 pub const ExecuteOptions = struct {
-    fuel: u32 = default_fuel,
+    fuel: u64 = default_fuel,
+    /// Optional cooperative cancellation flag checked periodically during
+    /// dispatch (active even when `lib_wasi_threads` is disabled).
+    cancel_flag: ?*const std.atomic.Value(u32) = null,
+    /// Optional output receiving remaining fuel after execution (for sharing
+    /// one fuel budget across `(start)` and entrypoint/export calls).
+    remaining_fuel_out: ?*u64 = null,
 };
 
 const FuelBudget = struct {
-    remaining: u32,
+    remaining: u64,
+    cancel_flag: ?*const std.atomic.Value(u32) = null,
 
     fn consume(self: *FuelBudget) TrapError!void {
         if (self.remaining == 0) return error.OutOfFuel;
@@ -880,7 +887,16 @@ pub fn executeFunction(env: *ExecEnv, func_idx: u32) TrapError!void {
 pub fn executeFunctionWithOptions(env: *ExecEnv, func_idx: u32, options: ExecuteOptions) TrapError!void {
     var context_scope = env.thread_context.enter();
     defer context_scope.deinit();
-    var fuel = FuelBudget{ .remaining = options.fuel };
+    const prev_cancel = env.cancel_flag;
+    env.cancel_flag = options.cancel_flag;
+    defer env.cancel_flag = prev_cancel;
+    if (options.cancel_flag) |flag| {
+        if (flag.load(.acquire) != 0) return error.ThreadCancelled;
+    }
+    var fuel = FuelBudget{ .remaining = options.fuel, .cancel_flag = options.cancel_flag };
+    defer if (options.remaining_fuel_out) |out| {
+        out.* = fuel.remaining;
+    };
     return executeFunctionWithFuel(env, func_idx, &fuel) catch |err| {
         env.thread_context.markTrap();
         return err;
@@ -1760,8 +1776,11 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
 
     while (ip < code.len) {
         try fuel.consume();
-        // Check for cross-thread trap (every 4096 iterations to minimize overhead)
-        if (fuel.remaining % 4096 == 0) {
+        // Check for cooperative timeout/cancellation or cross-thread trap (every 4096 ops)
+        if (fuel.remaining & 4095 == 0) {
+            if (fuel.cancel_flag) |flag| {
+                if (flag.load(.acquire) != 0) return error.ThreadCancelled;
+            }
             if (env.threadManager()) |tm| {
                 if (tm.isTaskCancelledForContext(&env.thread_context))
                     return error.ThreadCancelled;
@@ -3506,11 +3525,9 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
                 if (table.table_type.is_table64) try env.pushI64(-1) else try env.pushI32(-1);
                 return ip;
             }
-            if (table.table_type.limits.max) |max| {
-                if (new_size > max) {
-                    if (table.table_type.is_table64) try env.pushI64(-1) else try env.pushI32(-1);
-                    return ip;
-                }
+            if (new_size > table.effectiveMaxElements()) {
+                if (table.table_type.is_table64) try env.pushI64(-1) else try env.pushI32(-1);
+                return ip;
             }
             const new_elems = env.module_inst.allocator.realloc(table.elements, @intCast(new_size)) catch {
                 if (table.table_type.is_table64) try env.pushI64(-1) else try env.pushI32(-1);
@@ -3824,6 +3841,9 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
             if (effective_addr & 3 != 0) return error.UnalignedAtomicAccess;
             const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
             if (!memInBounds(effective_addr, 4, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
+            if (env.cancel_flag) |flag| {
+                if (flag.load(.acquire) != 0) return error.ThreadCancelled;
+            }
             if (env.threadManager()) |tm| {
                 if (tm.isTerminating()) return error.ThreadCancelled;
             }
@@ -3860,6 +3880,9 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
             if (effective_addr & 7 != 0) return error.UnalignedAtomicAccess;
             const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
             if (!memInBounds(effective_addr, 8, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
+            if (env.cancel_flag) |flag| {
+                if (flag.load(.acquire) != 0) return error.ThreadCancelled;
+            }
             if (env.threadManager()) |tm| {
                 if (tm.isTerminating()) return error.ThreadCancelled;
             }

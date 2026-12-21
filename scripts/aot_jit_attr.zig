@@ -398,7 +398,9 @@ fn parseTargetInfo(allocator: Allocator, path: []const u8, payload: []const u8) 
         return fail("{s}: unsupported target-info architecture/format {s}/{d}", .{ path, architecture, bin_type });
     }
 
-    if (abi_type != 0 or e_type != 1 or e_machine != expected_machine or e_flags != 0) {
+    // Hosted sandbox/threading e_flags bits: 0x1 = fuel_metered, 0x2 = cancel_points.
+    const hosted_sandbox_flags_mask: u32 = 0x0000_0003;
+    if (abi_type != 0 or e_type != 1 or e_machine != expected_machine or (e_flags & ~hosted_sandbox_flags_mask) != 0) {
         return fail(
             "{s}: inconsistent target-info for {s}/{s} (abi_type={d}, e_type={d}, e_machine=0x{x}, e_flags=0x{x})",
             .{ path, architecture, target_format, abi_type, e_type, e_machine, e_flags },
@@ -5268,6 +5270,18 @@ test "FrameAttributionUnitTests.test_cwasm_target_info_is_unique_and_architectur
     const t_inconsistent = makeTestTargetInfo("aarch64", 2, 1, 0x3E, 0);
     try std.testing.expectError(error.AttributionFailed, parseCwasmBytes(alloc, "bad.cwasm", try Builder.build(alloc, &.{&t_inconsistent}, &text, &func_sec)));
     try std.testing.expect(std.mem.indexOf(u8, lastError(), "inconsistent target-info") != null);
+
+    // Hosted sandbox/threading e_flags bits (0x1 fuel_metered, 0x2 cancel_points, 0x3 both) are accepted.
+    for ([_]u32{ 0x1, 0x2, 0x3 }) |flags| {
+        var t_flagged = makeTestTargetInfo("x86_64", 2, 1, 0x3E, 0);
+        std.mem.writeInt(u32, t_flagged[8..12], flags, .little);
+        const flagged_info = try parseCwasmBytes(alloc, "flagged.cwasm", try Builder.build(alloc, &.{&t_flagged}, &text, &func_sec));
+        try std.testing.expect(flagged_info.target_verified);
+    }
+    // Unknown e_flags bits remain rejected.
+    var t_bad_flags = makeTestTargetInfo("x86_64", 2, 1, 0x3E, 0);
+    std.mem.writeInt(u32, t_bad_flags[8..12], 0x4, .little);
+    try std.testing.expectError(error.AttributionFailed, parseCwasmBytes(alloc, "bad-flags.cwasm", try Builder.build(alloc, &.{&t_bad_flags}, &text, &func_sec)));
 }
 
 test "FrameAttributionUnitTests.test_exact_page_rounded_jit_mapping_is_required" {

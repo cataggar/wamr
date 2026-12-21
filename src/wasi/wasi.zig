@@ -998,6 +998,9 @@ pub const WasiProcessState = struct {
     fd_table: FdTable,
     /// First-wins terminal result for the whole thread group.
     termination: termination.State = .{},
+    /// Optional cooperative cancellation flag polled by blocking WASI syscalls
+    /// (e.g. `poll_oneoff`, `fd_read`) when `--timeout` is active.
+    sandbox_cancel_flag: ?*const std.atomic.Value(u32) = null,
 
     pub fn init(allocator: std.mem.Allocator, io: Io) !*WasiProcessState {
         const ctx = try allocator.create(WasiProcessState);
@@ -1158,6 +1161,15 @@ pub const WasiProcessState = struct {
 
     /// True once any thread claimed the terminal outcome. Blocking host
     /// operations poll this to unwind instead of waiting for completion.
+    pub fn setSandboxCancelFlag(self: *WasiProcessState, flag: ?*const std.atomic.Value(u32)) void {
+        self.sandbox_cancel_flag = flag;
+    }
+
+    pub fn isSandboxCancelled(self: *const WasiProcessState) bool {
+        if (self.sandbox_cancel_flag) |flag| return flag.load(.acquire) != 0;
+        return false;
+    }
+
     pub fn isTerminating(self: *const WasiProcessState) bool {
         return self.termination.isTerminating();
     }

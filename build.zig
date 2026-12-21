@@ -628,7 +628,8 @@ pub fn build(b: *std.Build) void {
         .root_module = wamrc_module,
     });
     @import("build/native_jit.zig").addTests(b, wamrc, optimize);
-    b.installArtifact(wamrc);
+    const install_wamrc = b.addInstallArtifact(wamrc, .{});
+    b.getInstallStep().dependOn(&install_wamrc.step);
 
     // ── Spec test runner ─────────────────────────────────────────────
     // wabt v3.0.0-dev.4 ships both a library and a CLI exe both named "wabt",
@@ -2293,6 +2294,44 @@ pub fn build(b: *std.Build) void {
     const run_jit_fast_preset_tests = b.addRunArtifact(jit_fast_preset_tests);
     test_step.dependOn(&run_jit_fast_preset_tests.step);
     test_jit_step.dependOn(&run_jit_fast_preset_tests.step);
+
+    // #1145: CLI sandboxing limits (--fuel, --timeout, --max-memory,
+    // --max-table-elements) and --invoke end-to-end runtime + CLI tests.
+    const cli_sandbox_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cli_sandbox_invoke_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_sandbox_module.addImport("wamr", lib_module);
+    const cli_sandbox_tests = b.addTest(.{
+        .root_module = cli_sandbox_module,
+    });
+    const run_cli_sandbox_tests = b.addRunArtifact(cli_sandbox_tests);
+    @import("build/environment.zig").setPath(run_cli_sandbox_tests, "WAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_sandbox_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    const test_cli_sandbox_step = b.step(
+        "test-cli-sandbox",
+        "Run CLI sandboxing limits and --invoke integration tests (#1145)",
+    );
+    const cli_sandbox_blocking_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cli_sandbox_blocking_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_sandbox_blocking_module.addImport("wamr", lib_module);
+    const cli_sandbox_blocking_tests = b.addTest(.{
+        .root_module = cli_sandbox_blocking_module,
+    });
+    const run_cli_sandbox_blocking_tests = b.addRunArtifact(cli_sandbox_blocking_tests);
+    @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "WAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    test_cli_sandbox_step.dependOn(&run_cli_sandbox_tests.step);
+    test_cli_sandbox_step.dependOn(&run_cli_sandbox_blocking_tests.step);
+    test_step.dependOn(&run_cli_sandbox_tests.step);
+    test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
+    test_jit_step.dependOn(&run_cli_sandbox_tests.step);
+    test_jit_step.dependOn(&run_cli_sandbox_blocking_tests.step);
+    wasi_threads_test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
 
     // #862/#890: lazy-JIT design-spike prototype (leaf functions only,
     // x86_64/aarch64). Self-skips via `config.lazy_jit`/arch checks when
