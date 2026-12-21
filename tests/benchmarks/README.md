@@ -47,17 +47,20 @@ demand through the unified workflow
 [`.github/workflows/benchmarks.yml`](../../.github/workflows/benchmarks.yml):
 
 ```sh
-# Run PR #1147's pure-Zig compute suite on x86_64 + aarch64 (default suite):
-gh workflow run benchmarks.yml --ref <branch> -f suite=compute -f pr_number=<pr>
+# Run PR #1147's pure-Zig compute suite on x86_64 + aarch64 (default suite;
+# measures a single target ref across wamr AOT/JIT and Wasmtime). Passing
+# `-f pr_number=<pr>` from `main` automatically resolves `refs/pull/<pr>/head`:
+gh workflow run benchmarks.yml -f suite=compute -f pr_number=<pr>
 
-# Run CoreMark (x86_64 + aarch64) against origin/main and comment on a PR:
-gh workflow run benchmarks.yml --ref <branch> -f suite=coremark -f pr_number=<pr>
+# Or target any branch/commit explicitly (works even for branches created before
+# benchmarks.yml merged):
+gh workflow run benchmarks.yml --ref main -f suite=coremark -f target=<branch> -f pr_number=<pr>
 
 # Run all fast/medium suites (compute, coremark, coldstart, codegen, wasi-microbench):
-gh workflow run benchmarks.yml --ref <branch> -f suite=all -f pr_number=<pr>
+gh workflow run benchmarks.yml -f suite=all -f pr_number=<pr>
 
-# Run the ~60 min paired WASI thread benchmark on demand:
-gh workflow run benchmarks.yml --ref <branch> -f suite=wasi-threads -f pr_number=<pr>
+# Run the ~60 min paired WASI thread benchmark on demand (PR comments via benchmarks.yml):
+gh workflow run benchmarks.yml -f suite=wasi-threads -f pr_number=<pr>
 ```
 
 Each specialized workflow (`coremark-x86_64.yml`, `coremark-aarch64.yml`,

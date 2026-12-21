@@ -69,10 +69,11 @@ on:
         default: false
 
 concurrency:
-  group: benchmarks-on-demand-${{ github.ref }}-${{ inputs.suite }}
+  group: benchmarks-on-demand-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: read
   attestations: read
   pull-requests: write
@@ -99,15 +100,34 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check out requested target ref
         id: target
         env:
           TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          if [ -n "$TARGET" ] && [ "$TARGET" != "HEAD" ]; then
-            target_sha="$(git rev-parse --verify --end-of-options "${TARGET}^{commit}")"
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          if [ "$effective_target" != "HEAD" ]; then
+            target_sha="$(resolve_ref "$effective_target")"
             git checkout --quiet --detach "$target_sha"
           else
             target_sha="$(git rev-parse HEAD)"
@@ -137,6 +157,10 @@ jobs:
           TARGET_SHA: ${{ steps.target.outputs.sha }}
         run: |
           set -euo pipefail
+          if ! zig build -l | grep -Eq '^[[:space:]]+bench-compute([[:space:]]|$)'; then
+            echo "::error::Target commit ${TARGET_SHA:0:12} does not define the bench-compute build step (introduced in #1147)."
+            exit 1
+          fi
           mkdir -p bench-compute-out
           args=(
             --samples "$SAMPLES"
@@ -167,6 +191,7 @@ jobs:
             bench-compute-out/report.md
             bench-compute-out/report.json
           if-no-files-found: warn
+          overwrite: true
           retention-days: 90
 
       - name: Comment on PR
@@ -287,16 +312,35 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve immutable baseline and candidate SHAs
         id: resolve
         env:
           BASELINE: ${{ inputs.baseline }}
           TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          baseline_sha="$(git rev-parse --verify --end-of-options "${BASELINE:-origin/main}^{commit}")"
-          candidate_sha="$(git rev-parse --verify --end-of-options "${TARGET:-HEAD}^{commit}")"
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          baseline_sha="$(resolve_ref "${BASELINE:-origin/main}")"
+          candidate_sha="$(resolve_ref "$effective_target")"
           purpose="candidate-evaluation"
           if [ "$baseline_sha" = "$candidate_sha" ]; then
             purpose="noise-calibration"
@@ -311,6 +355,7 @@ jobs:
     needs: resolve-wasi-thread-shas
     if: inputs.suite == 'wasi-threads' || (inputs.suite == 'all' && inputs.include_wasi_threads)
     permissions:
+      actions: read
       contents: read
       attestations: read
       pull-requests: write

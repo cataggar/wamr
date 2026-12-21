@@ -110,7 +110,6 @@ jobs:
           zig build test-wasi-threads -Dlib_wasi_threads=true -Daot=false
 
       - name: Build (ReleaseSafe)
-        continue-on-error: true
         run: zig build -Doptimize=safe
 
       - name: CoreMark AOT CRC smoke check
@@ -122,9 +121,12 @@ jobs:
         run: |
           set -euo pipefail
           cwasm="$RUNNER_TEMP/coremark-smoke.cwasm"
+          trap 'rm -f "$cwasm"' EXIT
           ./zig-out/bin/wamrc compile tests/benchmarks/coremark/coremark_wasi.wasm -o "$cwasm"
-          out="$(./zig-out/bin/wamr run "$cwasm" 0 0 0 1000 0)"
-          rm -f "$cwasm"
+          out="$(./zig-out/bin/wamr run "$cwasm" 0 0 0 1000 0 2>&1)" || {
+            printf '%s\n' "$out"
+            exit 1
+          }
           printf '%s\n' "$out"
           for expected in \
             "seedcrc          : 0xe9f5" \

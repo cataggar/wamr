@@ -40,7 +40,7 @@ on:
         default: ""
 
 concurrency:
-  group: bench-${{ github.event_name }}-${{ github.ref }}
+  group: bench-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -56,6 +56,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
         uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
@@ -75,21 +76,48 @@ jobs:
         env:
           INPUT_BASELINE: ${{ inputs.baseline }}
           INPUT_TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          baseline_sha="$(git rev-parse --verify --end-of-options "${INPUT_BASELINE:-origin/main}^{commit}")"
-          target_sha="$(git rev-parse --verify --end-of-options "${INPUT_TARGET:-HEAD}^{commit}")"
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${INPUT_TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          baseline_sha="$(resolve_ref "${INPUT_BASELINE:-origin/main}")"
+          target_sha="$(resolve_ref "$effective_target")"
           echo "baseline=$baseline_sha" >> "$GITHUB_OUTPUT"
           echo "target=$target_sha"     >> "$GITHUB_OUTPUT"
 
       - name: Baseline bench
+        id: base_bench
+        continue-on-error: true
+        shell: bash
         env:
           BASELINE: ${{ steps.refs.outputs.baseline }}
-          TARGET: ${{ steps.refs.outputs.target }}
         run: |
           set -euo pipefail
           git checkout --quiet --detach "$BASELINE"
-          zig build bench 2>&1 | tee bench-base.txt || true
+          zig build bench 2>&1 | tee bench-base.txt
+
+      - name: Check out target ref
+        if: always()
+        env:
+          TARGET: ${{ steps.refs.outputs.target }}
+        run: |
+          set -euo pipefail
           git checkout --quiet --detach "$TARGET"
 
       # ── Target / HEAD bench ─────────────────────────────────────
@@ -97,12 +125,19 @@ jobs:
         run: zig build -Doptimize=fast
 
       - name: Codegen micro-bench
-        run: zig build bench 2>&1 | tee bench.txt
+        id: head_bench
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build bench 2>&1 | tee bench.txt
 
       - name: Spec-tests pass rate (AOT)
         continue-on-error: true
+        shell: bash
         run: |
-          zig build spec-tests-aot 2>&1 | tail -6 | tee spec-aot.txt
+          set -euo pipefail
+          zig build spec-tests-aot 2>&1 | tail -8 | tee spec-aot.txt
 
       - name: CoreMark (if available)
         continue-on-error: true
@@ -112,54 +147,91 @@ jobs:
           fi
 
       - name: Render comparison report
+        if: always()
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
+          BASELINE_SHA: ${{ steps.refs.outputs.baseline }}
+          TARGET_SHA: ${{ steps.refs.outputs.target }}
+          BASE_OUTCOME: ${{ steps.base_bench.outcome }}
+          HEAD_OUTCOME: ${{ steps.head_bench.outcome }}
         with:
           script: |
             const fs = require('fs');
             const read = f => { try { return fs.readFileSync(f,'utf8'); } catch { return null; } };
 
-            // Parse bench output into { name → { cycles, bytes } }
+            // Parse both 2-column codegen rows (`name  ticks  bytes`) and
+            // 4-column AArch64 scheduler rows (`name  off  on  off_bytes  on_bytes`).
             function parseBench(text) {
               const map = {};
               if (!text) return map;
               for (const line of text.split('\n')) {
-                //  name                       123456        78
-                const m = line.match(/^\s{2}(\S.*\S)\s{2,}(\d+)\s+(\d+)\s*$/);
-                if (m) map[m[1]] = { cycles: Number(m[2]), bytes: Number(m[3]) };
+                const m4 = line.match(/^\s{2}(\S.*?\S)\s{2,}(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/);
+                if (m4) {
+                  map[`${m4[1]} (sched off)`] = { cycles: Number(m4[2]), bytes: Number(m4[4]) };
+                  map[`${m4[1]} (sched on)`] = { cycles: Number(m4[3]), bytes: Number(m4[5]) };
+                  continue;
+                }
+                const m2 = line.match(/^\s{2}(\S.*?\S)\s{2,}(\d+)\s+(\d+)\s*$/);
+                if (m2) map[m2[1]] = { cycles: Number(m2[2]), bytes: Number(m2[3]) };
               }
               return map;
             }
 
-            const head = parseBench(read('bench.txt'));
-            const base = parseBench(read('bench-base.txt'));
+            const baseOk = process.env.BASE_OUTCOME === 'success';
+            const headOk = process.env.HEAD_OUTCOME === 'success';
+            const base = baseOk ? parseBench(read('bench-base.txt')) : {};
+            const head = headOk ? parseBench(read('bench.txt')) : {};
+            const baseSha = (process.env.BASELINE_SHA || '').slice(0, 12);
+            const targetSha = (process.env.TARGET_SHA || '').slice(0, 12);
+
             const specRaw = read('spec-aot.txt') || '';
-            const specOk = !specRaw.includes('failed');
-
-            const names = [...new Set([...Object.keys(base), ...Object.keys(head)])];
-
-            let rows = '';
-            for (const n of names) {
-              const h = head[n];
-              const b = base[n];
-              if (!h) { rows += `| ${n} | ${b.bytes} | — | *(removed)* |\n`; continue; }
-              if (!b) { rows += `| ${n} | — | ${h.bytes} | 🆕 new |\n`; continue; }
-              const diff = h.bytes - b.bytes;
-              let delta = '✅ no change';
-              if (diff < 0) delta = `✅ **${diff}** bytes`;
-              else if (diff > 0) delta = `⚠️ +${diff} bytes`;
-              rows += `| ${n} | ${b.bytes} | ${h.bytes} | ${delta} |\n`;
+            const failedMatch = specRaw.match(/Failed:\s+(\d+)/);
+            let specLine = 'ℹ️ Spec-tests (AOT): summary unavailable';
+            if (failedMatch) {
+              const failedCount = Number(failedMatch[1]);
+              specLine = failedCount === 0
+                ? '✅ Spec-tests (AOT): passed (0 failed)'
+                : `⚠️ Spec-tests (AOT): ${failedCount} failed`;
             }
 
-            const specLine = specOk ? '✅ Spec-tests (AOT): passed' : '⚠️ Spec-tests (AOT): pre-existing failure (unchanged)';
-
-            const body = [
-              '## ⚡ Benchmark comparison',
+            const sections = [
+              `## ⚡ Benchmark comparison (\`${baseSha}\` → \`${targetSha}\`)`,
               '',
-              '| Benchmark | Base (bytes) | Target (bytes) | Δ |',
-              '|-----------|:---:|:---:|---|',
-              rows.trimEnd(),
+            ];
+
+            if (!baseOk || !headOk) {
+              const failedSides = [
+                !baseOk ? `baseline (\`${baseSha}\`)` : null,
+                !headOk ? `target (\`${targetSha}\`)` : null,
+              ].filter(Boolean).join(' and ');
+              sections.push(`❌ Codegen micro-benchmark failed for ${failedSides} — see job logs.`);
+            } else {
+              const names = [...new Set([...Object.keys(base), ...Object.keys(head)])];
+              if (names.length === 0) {
+                sections.push('⚠️ No codegen benchmark rows were parsed from output.');
+              } else {
+                let rows = '';
+                for (const n of names) {
+                  const h = head[n];
+                  const b = base[n];
+                  if (!h) { rows += `| ${n} | ${b.bytes} | — | *(removed)* |\n`; continue; }
+                  if (!b) { rows += `| ${n} | — | ${h.bytes} | 🆕 new |\n`; continue; }
+                  const diff = h.bytes - b.bytes;
+                  let delta = '✅ no change';
+                  if (diff < 0) delta = `✅ **${diff}** bytes`;
+                  else if (diff > 0) delta = `⚠️ +${diff} bytes`;
+                  rows += `| ${n} | ${b.bytes} | ${h.bytes} | ${delta} |\n`;
+                }
+                sections.push(
+                  '| Benchmark | Base (bytes) | Target (bytes) | Δ |',
+                  '|-----------|:---:|:---:|---|',
+                  rows.trimEnd(),
+                );
+              }
+            }
+
+            sections.push(
               '',
               specLine,
               '',
@@ -170,7 +242,8 @@ jobs:
               '```',
               '',
               '</details>',
-            ].join('\n');
+            );
+            const body = sections.join('\n');
 
             fs.writeFileSync('bench-comparison.md', body + '\n');
             if (process.env.GITHUB_STEP_SUMMARY) {
@@ -203,4 +276,9 @@ jobs:
             spec-aot.txt
             coremark.txt
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 90
+
+      - name: Fail if codegen benchmark failed
+        if: steps.base_bench.outcome == 'failure' || steps.head_bench.outcome == 'failure'
+        run: exit 1

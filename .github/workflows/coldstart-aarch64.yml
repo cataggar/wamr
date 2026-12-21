@@ -87,7 +87,7 @@ on:
         default: ""
 
 concurrency:
-  group: coldstart-aarch64-${{ github.event_name }}-${{ github.ref }}
+  group: coldstart-aarch64-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -104,6 +104,7 @@ jobs:
         with:
           # Need the base commit to compare against, so deepen the checkout.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
         uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
@@ -123,10 +124,28 @@ jobs:
         env:
           INPUT_BASELINE: ${{ inputs.baseline }}
           INPUT_TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          baseline_sha="$(git rev-parse --verify --end-of-options "${INPUT_BASELINE:-origin/main}^{commit}")"
-          target_sha="$(git rev-parse --verify --end-of-options "${INPUT_TARGET:-HEAD}^{commit}")"
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${INPUT_TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          baseline_sha="$(resolve_ref "${INPUT_BASELINE:-origin/main}")"
+          target_sha="$(resolve_ref "$effective_target")"
           echo "baseline=$baseline_sha" >> "$GITHUB_OUTPUT"
           echo "target=$target_sha"     >> "$GITHUB_OUTPUT"
 
@@ -151,13 +170,6 @@ jobs:
             --json             coldstart.json \
             --emit             github
 
-      - name: Append report to job summary
-        if: always()
-        run: |
-          if [ -f coldstart-table.md ]; then
-            cat coldstart-table.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -167,6 +179,7 @@ jobs:
             coldstart-table.md
             coldstart.json
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 90
 
       - name: Sticky comment on PR
@@ -174,6 +187,9 @@ jobs:
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
           BENCH_STATUS: ${{ steps.bench.outcome }}
+          REGRESSION_RATIO: ${{ inputs.regression_ratio || '1.5' }}
+          BASELINE_SHA: ${{ steps.refs.outputs.baseline }}
+          TARGET_SHA: ${{ steps.refs.outputs.target }}
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
@@ -185,7 +201,10 @@ jobs:
             }
             const marker = '<!-- coldstart-aarch64 -->';
             const tablePath = 'coldstart-table.md';
+            const jsonPath = 'coldstart.json';
             const status = process.env.BENCH_STATUS;
+            const baseSha = (process.env.BASELINE_SHA || '').slice(0, 12);
+            const targetSha = (process.env.TARGET_SHA || '').slice(0, 12);
 
             let table = '';
             if (fs.existsSync(tablePath)) {
@@ -195,13 +214,36 @@ jobs:
               table = '_No comparison table was produced._';
             }
 
-            const verdict = status === 'success'
-              ? '✅ Cold-start within 1.5× of baseline.'
-              : '❌ Cold-start regressed beyond the 1.5× threshold — see job logs.';
+            let ratio = process.env.REGRESSION_RATIO || '1.5';
+            let hasReport = false;
+            let regressed = false;
+            if (fs.existsSync(jsonPath)) {
+              try {
+                const report = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+                hasReport = true;
+                if (report && report.regression_ratio !== undefined) {
+                  ratio = String(report.regression_ratio);
+                }
+                if (report && Array.isArray(report.regressions) && report.regressions.length > 0) {
+                  regressed = true;
+                }
+              } catch (err) {
+                core.warning(`Could not parse coldstart.json: ${err.message}`);
+              }
+            }
+
+            let verdict;
+            if (status === 'success') {
+              verdict = `✅ Cold-start within ${ratio}× of baseline.`;
+            } else if (hasReport && regressed) {
+              verdict = `❌ Cold-start regressed beyond the ${ratio}× threshold — see job logs.`;
+            } else {
+              verdict = '❌ Cold-start benchmark failed before producing a valid comparison — see job logs.';
+            }
 
             const body = [
               marker,
-              '## ❄️ Cold-start (aarch64)',
+              `## ❄️ Cold-start (aarch64, \`${baseSha}\` → \`${targetSha}\`)`,
               '',
               verdict,
               '',

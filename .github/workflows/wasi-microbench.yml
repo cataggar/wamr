@@ -81,7 +81,7 @@ on:
         default: ""
 
 concurrency:
-  group: wasi-microbench-${{ github.event_name }}-${{ github.ref }}
+  group: wasi-microbench-${{ github.event_name == 'push' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
@@ -97,15 +97,40 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: ${{ github.event_name == 'push' && 1 || 0 }}
+          persist-credentials: false
 
       - name: Check out requested target ref
-        if: inputs.target != '' && inputs.target != 'HEAD'
+        id: target
         env:
           TARGET: ${{ inputs.target }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          EVENT: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          target_sha="$(git rev-parse --verify --end-of-options "${TARGET}^{commit}")"
-          git checkout --quiet --detach "$target_sha"
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${TARGET:-HEAD}"
+          if [ "$EVENT" != "push" ] && [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          if [ "$EVENT" != "push" ] && [ "$effective_target" != "HEAD" ]; then
+            target_sha="$(resolve_ref "$effective_target")"
+            git checkout --quiet --detach "$target_sha"
+          else
+            target_sha="$(git rev-parse HEAD)"
+          fi
+          echo "sha=$target_sha" >> "$GITHUB_OUTPUT"
 
       - name: Install Zig 0.17.1
         uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
@@ -122,25 +147,29 @@ jobs:
 
       - name: Run wasi-microbench
         id: bench
+        shell: bash
         env:
           SAMPLES: ${{ inputs.samples || '10' }}
           WARMUP: ${{ inputs.warmup || '2' }}
           THRESHOLD: ${{ inputs.threshold_pct || '10' }}
         run: |
+          set -euo pipefail
           mkdir -p wasi-microbench-out
           zig build wasi-microbench -- \
             --samples "$SAMPLES" \
             --warmup  "$WARMUP" \
             --threshold-pct "$THRESHOLD" \
             --json    wasi-microbench-out/report.json \
-            | tee wasi-microbench-out/report.txt
+            2>&1 | tee wasi-microbench-out/report.txt
 
       - name: Append report to job summary
         if: always()
+        env:
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
         run: |
-          if [ -f wasi-microbench-out/report.txt ]; then
+          if [ -s wasi-microbench-out/report.txt ]; then
             {
-              echo "## WASI micro-bench"
+              echo "## WASI micro-bench (\`${TARGET_SHA:0:12}\`)"
               echo
               echo '```'
               cat wasi-microbench-out/report.txt
@@ -155,12 +184,15 @@ jobs:
           name: wasi-microbench-${{ github.sha }}
           path: wasi-microbench-out/
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 90
 
       - name: Comment on PR
         if: always() && inputs.pr_number != ''
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+          BENCH_OUTCOME: ${{ steps.bench.outcome }}
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
@@ -171,12 +203,18 @@ jobs:
               return;
             }
             const reportPath = 'wasi-microbench-out/report.txt';
-            if (!fs.existsSync(reportPath)) {
+            if (!fs.existsSync(reportPath) || fs.statSync(reportPath).size === 0) {
               core.warning('wasi-microbench report was not produced');
               return;
             }
+            const sha = (process.env.TARGET_SHA || '').slice(0, 12);
+            const verdict = process.env.BENCH_OUTCOME === 'success'
+              ? '✅ Within budget.'
+              : '❌ Regression or benchmark failure — see job logs.';
             const body = [
-              '## ⚡ WASI micro-bench',
+              `## ⚡ WASI micro-bench (\`${sha}\`)`,
+              '',
+              verdict,
               '',
               '```',
               fs.readFileSync(reportPath, 'utf8').trimEnd(),

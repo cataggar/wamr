@@ -96,6 +96,7 @@ jobs:
         with:
           # Need the base commit to compare against, so deepen the checkout.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
         uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
@@ -127,17 +128,38 @@ jobs:
           INPUT_TARGET: ${{ inputs.target }}
           INPUT_PROFILE_REF: ${{ inputs.profile_ref }}
           INPUT_MODE: ${{ inputs.mode || 'benchmark' }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           case "$INPUT_MODE" in
             benchmark|ci|profile|paired-profile) ;;
             *) echo "Unsupported mode: $INPUT_MODE" >&2; exit 1 ;;
           esac
-          baseline_sha="$(git rev-parse --verify --end-of-options "${INPUT_BASELINE:-origin/main}^{commit}")"
-          target_sha="$(git rev-parse --verify --end-of-options "${INPUT_TARGET:-HEAD}^{commit}")"
+          resolve_ref() {
+            local ref="$1"
+            if git rev-parse --verify --quiet --end-of-options "${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/${ref}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            git fetch --no-tags origin "$ref"
+            git rev-parse --verify --end-of-options "FETCH_HEAD^{commit}"
+          }
+          effective_target="${INPUT_TARGET:-HEAD}"
+          if [ -n "$PR_NUMBER" ] && [ "$effective_target" = "HEAD" ] && [ "$WORKFLOW_REF" = "refs/heads/main" ]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid pr_number: $PR_NUMBER" >&2; exit 2; }
+            effective_target="refs/pull/${PR_NUMBER}/head"
+          fi
+          baseline_sha="$(resolve_ref "${INPUT_BASELINE:-origin/main}")"
+          target_sha="$(resolve_ref "$effective_target")"
           echo "baseline=$baseline_sha" >> "$GITHUB_OUTPUT"
           echo "target=$target_sha"     >> "$GITHUB_OUTPUT"
-          profile_ref="${INPUT_PROFILE_REF:-${INPUT_TARGET:-HEAD}}"
+          profile_ref="${INPUT_PROFILE_REF:-$target_sha}"
+          if ! git rev-parse --verify --quiet --end-of-options "${profile_ref}^{commit}" >/dev/null 2>&1; then
+            profile_ref="$(resolve_ref "$profile_ref")"
+          fi
           profile_sha="$(git rev-parse --verify --end-of-options "${profile_ref}^{commit}")"
           echo "profile=$profile_sha" >> "$GITHUB_OUTPUT"
 
@@ -351,13 +373,6 @@ jobs:
             --classify 3 \
             --frame-func "${FRAME_FUNC:-10}"
 
-      - name: Append benchmark table to job summary
-        if: always()
-        run: |
-          if [ -f coremark-table.md ]; then
-            cat coremark-table.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Upload benchmark table
         if: >-
           always() &&
@@ -369,6 +384,7 @@ jobs:
             coremark-table.md
             coremark-report.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
 
       - name: Upload profiling reports and diagnostics
@@ -392,6 +408,7 @@ jobs:
             coremark-profile/*.dump.gz
             coremark-profile/*.cwasm.gz
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
 
       - name: Upload paired profile evidence
@@ -418,6 +435,7 @@ jobs:
             coremark-paired-profile/target-profile/*.dump.gz
             coremark-paired-profile/target-profile/*.cwasm.gz
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
 
       - name: Retain paired baseline tools
@@ -431,6 +449,7 @@ jobs:
           path: coremark-paired-profile/baseline-artifacts/
           if-no-files-found: error
           compression-level: 9
+          overwrite: true
           retention-days: 90
 
       - name: Retain paired target tools
@@ -444,12 +463,17 @@ jobs:
           path: coremark-paired-profile/target-artifacts/
           if-no-files-found: error
           compression-level: 9
+          overwrite: true
           retention-days: 90
 
       - name: Comment on PR
         if: always() && inputs.pr_number != ''
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
+          MODE: ${{ inputs.mode || 'benchmark' }}
+          BASELINE_SHA: ${{ steps.refs.outputs.baseline }}
+          TARGET_SHA: ${{ steps.refs.outputs.target }}
+          PROFILE_SHA: ${{ steps.refs.outputs.profile }}
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
@@ -459,11 +483,24 @@ jobs:
               core.setFailed(`Invalid pr_number: ${prRaw}`);
               return;
             }
-            if (!fs.existsSync('coremark-table.md')) {
-              core.warning('coremark-table.md was not produced');
+            const mode = process.env.MODE || 'benchmark';
+            let tablePath = 'coremark-table.md';
+            if (mode === 'profile') {
+              tablePath = 'coremark-profile/benchmark-table.md';
+            } else if (mode === 'paired-profile') {
+              tablePath = 'coremark-paired-profile/benchmark-table.md';
+            }
+            if (!fs.existsSync(tablePath)) {
+              core.warning(`${tablePath} was not produced`);
               return;
             }
-            const body = fs.readFileSync('coremark-table.md', 'utf8');
+            const baseSha = (process.env.BASELINE_SHA || '').slice(0, 12);
+            const targetSha = (process.env.TARGET_SHA || '').slice(0, 12);
+            const profileSha = (process.env.PROFILE_SHA || '').slice(0, 12);
+            const header = mode === 'profile'
+              ? `> CoreMark (aarch64, \`profile\`): \`${profileSha}\``
+              : `> CoreMark (aarch64, \`${mode}\`): \`${baseSha}\` → \`${targetSha}\``;
+            const body = [header, '', fs.readFileSync(tablePath, 'utf8')].join('\n');
             await github.rest.issues.createComment({
               issue_number: Number(prRaw),
               owner: context.repo.owner,
