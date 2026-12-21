@@ -263,7 +263,7 @@ pub fn useV128(
     vreg: ir.VReg,
     scratch: Xmm,
 ) !Xmm {
-    const loc = v128_alloc.get(vreg) orelse return scratch;
+    const loc = v128_alloc.get(vreg) orelse return error.MissingV128Allocation;
     return switch (loc) {
         .reg => |preg| @fromBackingInt(@intCast(preg)),
         .stack => |off| {
@@ -1380,6 +1380,20 @@ test "simd_abi: alignDownNeg16 and spill base disjointness" {
     // Scalar spills occupy [sb - 16, sb + 8); v128 slot 0 occupies [vb, vb + 16).
     try std.testing.expect(vb + 16 <= sb - 16);
     try std.testing.expectEqual(@as(i32, 0), @mod(-vb, 16));
+}
+
+test "simd_abi: useV128 rejects missing vector allocation" {
+    const allocator = std.testing.allocator;
+    var alloc = regalloc.AllocResult{
+        .assignments = std.AutoHashMap(ir.VReg, regalloc.Allocation).init(allocator),
+        .remat = std.AutoHashMap(ir.VReg, regalloc.RematDef).init(allocator),
+        .spill_count = 0,
+    };
+    defer alloc.deinit();
+
+    var code = emit.CodeBuffer.init(allocator);
+    defer code.deinit();
+    try std.testing.expectError(error.MissingV128Allocation, useV128(&code, &alloc, 7, v128_tmp0));
 }
 
 test "simd_abi: Win64 xmm13 save precedes prologue local zero-init pxor xmm13" {

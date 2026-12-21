@@ -3037,6 +3037,24 @@ test "lower rejects overflowing SIMD subopcode LEB" {
     try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
 }
 
+test "lower rejects non-vector SIMD operand" {
+    const allocator = std.testing.allocator;
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const func = types.WasmFunction{
+        .type_idx = 0,
+        .func_type = func_type,
+        .local_count = 0,
+        .locals = &.{},
+        .code = &.{ 0x41, 0x00, 0xFD, 0x4D, 0x1A, 0x0B },
+    };
+    const wasm_module = types.WasmModule{
+        .types = &.{func_type},
+        .functions = &.{func},
+    };
+
+    try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
+}
+
 test "lower selected SIMD first-family opcodes" {
     const allocator = std.testing.allocator;
 

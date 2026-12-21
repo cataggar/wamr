@@ -59,6 +59,40 @@ fn safePop(stack: *std.ArrayList(ir.VReg)) ir.VReg {
     return if (stack.items.len > 0) stack.pop().? else 0;
 }
 
+fn lookupVRegType(ir_func: *const ir.IrFunction, hint_block: ir.BlockId, vreg: ir.VReg) ?ir.IrType {
+    if (hint_block < ir_func.blocks.items.len) {
+        const insts = ir_func.blocks.items[hint_block].instructions.items;
+        var i = insts.len;
+        while (i > 0) {
+            i -= 1;
+            if (insts[i].dest == vreg) return insts[i].type;
+        }
+    }
+    var bi = ir_func.blocks.items.len;
+    while (bi > 0) {
+        bi -= 1;
+        if (bi == hint_block) continue;
+        const insts = ir_func.blocks.items[bi].instructions.items;
+        var i = insts.len;
+        while (i > 0) {
+            i -= 1;
+            if (insts[i].dest == vreg) return insts[i].type;
+        }
+    }
+    return null;
+}
+
+fn popExpect(
+    ir_func: *const ir.IrFunction,
+    current_block: ir.BlockId,
+    stack: *std.ArrayList(ir.VReg),
+    expected: ir.IrType,
+) LowerError!ir.VReg {
+    const vreg = stack.pop() orelse return error.InvalidBytecode;
+    if (lookupVRegType(ir_func, current_block, vreg) != expected) return error.InvalidBytecode;
+    return vreg;
+}
+
 pub fn lowerSimd(
     ir_func: *ir.IrFunction,
     current_block: ir.BlockId,
@@ -71,9 +105,9 @@ pub fn lowerSimd(
     const simd_op: SimdOpcode = @fromBackingInt(@intCast(sub));
     switch (simd_op) {
         .v128_bitselect => {
-            const mask = safePop(vreg_stack);
-            const b = safePop(vreg_stack);
-            const a = safePop(vreg_stack);
+            const mask = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const b = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const a = try popExpect(ir_func, current_block, vreg_stack, .v128);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_bitselect = .{ .a = a, .b = b, .mask = mask } },
@@ -83,7 +117,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         .v128_any_true => {
-            const vector = safePop(vreg_stack);
+            const vector = try popExpect(ir_func, current_block, vreg_stack, .v128);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_any_true = vector },
@@ -97,7 +131,7 @@ pub fn lowerSimd(
         .i32x4_all_true,
         .i64x2_all_true,
         => {
-            const vector = safePop(vreg_stack);
+            const vector = try popExpect(ir_func, current_block, vreg_stack, .v128);
             const dest = ir_func.newVReg();
             const width: ir.Inst.SimdAllTrueWidth = switch (simd_op) {
                 .i8x16_all_true => .i8x16,
@@ -338,7 +372,7 @@ pub fn lowerSimd(
             });
         },
         .v128_not => {
-            const src = safePop(vreg_stack);
+            const src = try popExpect(ir_func, current_block, vreg_stack, .v128);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_not = src },
@@ -352,8 +386,8 @@ pub fn lowerSimd(
         .v128_or,
         .v128_xor,
         => {
-            const rhs = safePop(vreg_stack);
-            const lhs = safePop(vreg_stack);
+            const rhs = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const lhs = try popExpect(ir_func, current_block, vreg_stack, .v128);
             const dest = ir_func.newVReg();
             const bit_op: ir.Inst.V128BitwiseOp = switch (simd_op) {
                 .v128_and => .@"and",
