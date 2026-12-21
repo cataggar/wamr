@@ -332,7 +332,7 @@ pub const ClearResult = struct {
     failed: usize = 0,
 };
 
-pub const ClearError = error{CacheDirUnavailable};
+pub const ClearError = error{ Unsupported, InsecureCacheDir, CacheDirUnavailable };
 
 pub const OpenDirError = error{ Unsupported, NotFound, InsecureCacheDir, CacheDirUnavailable };
 
@@ -371,8 +371,8 @@ fn isTrusted(fd: std.posix.fd_t, kind: u32) bool {
 }
 
 /// Open one path component under `parent` without following a symlink.
-fn openComponent(io: std.Io, parent: std.Io.Dir, name: []const u8, create: bool) OpenDirError!std.Io.Dir {
-    const opts: std.Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+fn openComponent(io: std.Io, parent: std.Io.Dir, name: []const u8, create: bool, iterate: bool) OpenDirError!std.Io.Dir {
+    const opts: std.Io.Dir.OpenOptions = .{ .follow_symlinks = false, .iterate = iterate };
     const child = parent.openDir(io, name, opts) catch |err| switch (err) {
         error.FileNotFound => blk: {
             if (!create) return error.NotFound;
@@ -424,20 +424,30 @@ fn openEntry(dir: std.Io.Dir, name: []const u8) ?std.Io.File {
     return .{ .handle = fd, .flags = .{ .nonblocking = true } };
 }
 
-/// Open `dir_path` (creating missing components with mode 0700 when
-/// `create`) without following symlinks in any component, and require the
-/// directory to be owned by the effective user and not group/other-writable.
-pub fn openTrustedDir(io: std.Io, dir_path: []const u8, create: bool) OpenDirError!std.Io.Dir {
+pub const TrustedDirOptions = struct {
+    /// Create missing components with mode 0700.
+    create: bool = false,
+    /// Open the final directory for iteration (see `clear`).
+    iterate: bool = false,
+};
+
+/// Open `dir_path` without following symlinks in any component, and require
+/// the directory to be owned by the effective user and not
+/// group/other-writable. The returned descriptor is the one that was
+/// checked; callers must not reopen `dir_path` by name.
+pub fn openTrustedDir(io: std.Io, dir_path: []const u8, options: TrustedDirOptions) OpenDirError!std.Io.Dir {
     if (comptime !supported) return error.Unsupported;
     if (dir_path.len == 0) return error.CacheDirUnavailable;
-    var dir = if (std.fs.path.isAbsolute(dir_path))
-        std.Io.Dir.openDirAbsolute(io, "/", .{}) catch return error.CacheDirUnavailable
-    else
-        std.Io.Dir.cwd().openDir(io, ".", .{}) catch return error.CacheDirUnavailable;
-    errdefer dir.close(io);
     var it = std.fs.path.componentIterator(dir_path);
+    const start: std.Io.Dir.OpenOptions = .{ .iterate = options.iterate and it.peekNext() == null };
+    var dir = if (std.fs.path.isAbsolute(dir_path))
+        std.Io.Dir.openDirAbsolute(io, "/", start) catch return error.CacheDirUnavailable
+    else
+        std.Io.Dir.cwd().openDir(io, ".", start) catch return error.CacheDirUnavailable;
+    errdefer dir.close(io);
     while (it.next()) |component| {
-        const next = try openComponent(io, dir, component.name, create);
+        const last = it.peekNext() == null;
+        const next = try openComponent(io, dir, component.name, options.create, options.iterate and last);
         dir.close(io);
         dir = next;
     }
@@ -468,7 +478,7 @@ pub const Cache = struct {
     pub fn lookup(self: *const Cache, allocator: std.mem.Allocator, entry_key: Key) ?[]u8 {
         var name_buf: [entry_name_len]u8 = undefined;
         const name = entryName(entry_key, &name_buf);
-        var dir = openTrustedDir(self.io, self.dir_path, false) catch return null;
+        var dir = openTrustedDir(self.io, self.dir_path, .{}) catch return null;
         defer dir.close(self.io);
         const file = openEntry(dir, name) orelse return null;
         defer file.close(self.io);
@@ -499,7 +509,7 @@ pub const Cache = struct {
     /// private temp file and the last rename wins with a complete entry.
     pub fn store(self: *const Cache, entry_key: Key, cwasm: []const u8) StoreError!void {
         if (cwasm.len > max_entry_bytes) return error.PayloadTooLarge;
-        var dir = openTrustedDir(self.io, self.dir_path, true) catch |err| return switch (err) {
+        var dir = openTrustedDir(self.io, self.dir_path, .{ .create = true }) catch |err| return switch (err) {
             error.Unsupported => error.Unsupported,
             error.InsecureCacheDir => error.InsecureCacheDir,
             error.NotFound, error.CacheDirUnavailable => error.CacheDirUnavailable,
@@ -538,13 +548,17 @@ pub const Cache = struct {
 };
 
 /// Delete every cache-owned file (see `isCacheFileName`) in `dir_path`.
-/// A missing directory is an empty cache. Other files and subdirectories
-/// are left untouched, so pointing `--cache=DIR` at a shared directory is
-/// safe to clear.
+/// A missing directory is an empty cache. The directory must pass the same
+/// trust checks as `lookup`/`store` (no symlinked component, owned by the
+/// effective user, not group/other-writable) and is iterated through the
+/// checked descriptor, so a symlink can never redirect deletion elsewhere.
+/// Other files and subdirectories are left untouched.
 pub fn clear(io: std.Io, dir_path: []const u8) ClearError!ClearResult {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return .{},
-        else => return error.CacheDirUnavailable,
+    var dir = openTrustedDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.NotFound => return .{},
+        error.Unsupported => return error.Unsupported,
+        error.InsecureCacheDir => return error.InsecureCacheDir,
+        error.CacheDirUnavailable => return error.CacheDirUnavailable,
     };
     defer dir.close(io);
     var result: ClearResult = .{};

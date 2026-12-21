@@ -89,9 +89,10 @@ Because cached code is executed, the cache only trusts files nobody else
 could have planted: the directory must be reached without symlinks, be
 owned by you and not be group/other-writable, and entries must be
 regular files with the same owner and mode rules (new directories are
-created `0700`, entries `0600`). Anything else is ignored. These checks
+created `0700`, entries `0600`). Anything else is ignored, and
+`--cache-clear` refuses to clear such a directory. These checks
 use POSIX ownership and mode bits, so on Windows (where ACLs are not
-verified) the cache is always skipped. Embedders can use the same cache
+verified) the cache is always skipped and `--cache-clear` fails. Embedders can use the same cache
 through `wamr.cwasm_cache` (`Cache`, `compileCoreWasm`) and
 `component_aot_compile.precompileComponentInMemoryCached`.
 

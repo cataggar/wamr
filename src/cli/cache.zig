@@ -144,8 +144,12 @@ pub const Session = struct {
                 std.debug.print("error: --cache-clear: no cache directory (set HOME or XDG_CACHE_HOME, or pass --cache=DIR)\n", .{});
             return false;
         };
-        const result = cwasm_cache.clear(self.io, dir) catch {
-            if (verbose) std.debug.print("error: --cache-clear: cannot open cache directory '{s}'\n", .{dir});
+        const result = cwasm_cache.clear(self.io, dir) catch |err| {
+            if (verbose) switch (err) {
+                error.InsecureCacheDir => std.debug.print("error: --cache-clear: refusing to clear '{s}': it must be owned by you, not group/other-writable, and reached without symlinks\n", .{dir}),
+                error.Unsupported => std.debug.print("error: --cache-clear: the cwasm cache is not supported on this platform\n", .{}),
+                error.CacheDirUnavailable => std.debug.print("error: --cache-clear: cannot open cache directory '{s}'\n", .{dir}),
+            };
             return false;
         };
         if (verbose) std.debug.print("wamr: removed {d} cached .cwasm file(s) from {s}\n", .{ result.removed, dir });
@@ -197,8 +201,10 @@ pub const usage_options = if (wamr.config.jit)
     \\                           `--cache` is taken as the input file.
     \\  --cache-clear            Delete cached `.cwasm` files from the cache
     \\                           directory (--cache=DIR when given, else the
-    \\                           default) before running. With no input file,
-    \\                           clear and exit.
+    \\                           default) before running; the same ownership
+    \\                           and symlink rules apply, so an untrusted
+    \\                           directory is never cleared. With no input
+    \\                           file, clear and exit.
     \\
 else
     "";

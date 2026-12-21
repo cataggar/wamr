@@ -9,11 +9,14 @@
 //!   * `--cache-clear` with no input clears only cache-owned files and exits;
 //!   * `--cache-clear` before a run forces a recompile;
 //!   * bare `--cache` uses `$XDG_CACHE_HOME/wamr/cwasm`;
-//!   * a group/other-writable or symlinked cache directory is refused;
+//!   * a group/other-writable or symlinked cache directory is refused, and
+//!     `--cache-clear` deletes nothing through it (final or intermediate
+//!     symlink);
 //!   * `wamr serve` parses the same flags (`--cache-clear` with no
 //!     component clears and exits; `--cache=` is rejected).
 //! On Windows the cache fails closed (ACLs are not verified), so the driver
-//! only checks that `--cache` runs succeed without writing anything.
+//! only checks that `--cache` runs succeed without writing anything and that
+//! `--cache-clear` fails.
 //!
 //! Components (`wamr run`/`wamr serve` on a component) need the AOT
 //! trampoline pool, unavailable on Windows and macOS-aarch64, so per-core
@@ -163,6 +166,7 @@ pub fn main(init: std.process.Init) !void {
         try ctx.expectRun("windows fails closed", &.{}, &.{cache_flag}, "cwasm cache disabled");
         try ctx.expectRun("windows fails closed (repeat)", &.{}, &.{cache_flag}, "cwasm cache disabled");
         try expectEntries(io, "windows fails closed", cache_dir, 0);
+        try ctx.expectExit("windows clear fails closed", "run", &.{ cache_flag, "--cache-clear" }, 1, "not supported on this platform");
         return;
     }
 
@@ -203,6 +207,21 @@ pub fn main(init: std.process.Init) !void {
     const link_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{link});
     try ctx.expectRun("symlinked dir refused", &.{}, &.{link_flag}, "InsecureCacheDir");
     try expectEntries(io, "symlinked dir refused", cache_dir, 3);
+
+    // `--cache-clear` applies the same checks: nothing is deleted through a
+    // final or intermediate symlink, or in a shared directory.
+    try ctx.expectExit("clear refuses symlinked dir", "run", &.{ link_flag, "--cache-clear" }, 1, "refusing to clear");
+    const scratch_link = try std.fs.path.join(allocator, &.{ scratch, "scratch-link" });
+    cwd.deleteFile(io, scratch_link) catch {};
+    try cwd.symLink(io, scratch, scratch_link, .{ .is_directory = true });
+    const via_parent = try std.fs.path.join(allocator, &.{ scratch_link, "cache" });
+    const via_parent_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{via_parent});
+    try ctx.expectExit("clear refuses intermediate symlink", "run", &.{ via_parent_flag, "--cache-clear" }, 1, "refusing to clear");
+    try expectEntries(io, "clear refuses symlinks", cache_dir, 3);
+    const planted = try std.fs.path.join(allocator, &.{ shared, "0000000000000000000000000000000000000000000000000000000000000000.cwasm" });
+    try cwd.writeFile(io, .{ .sub_path = planted, .data = "not yours" });
+    try ctx.expectExit("clear refuses shared dir", "run", &.{ shared_flag, "--cache-clear" }, 1, "refusing to clear");
+    try expectEntries(io, "clear refuses shared dir", shared, 1);
 
     // Clear-only invocation: removes entries, keeps unrelated files.
     const keep = try std.fs.path.join(allocator, &.{ cache_dir, "keep.txt" });

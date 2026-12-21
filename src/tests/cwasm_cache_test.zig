@@ -537,7 +537,18 @@ test "cwasm_cache: symlinked cache directories and path components are rejected"
     const via_component: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = linked_sub_path, .identity = test_identity };
     try testing.expect(via_component.lookup(testing.allocator, key) == null);
     try testing.expectError(error.InsecureCacheDir, via_component.store(key, &payload));
-    try testing.expectError(error.InsecureCacheDir, cwasm_cache.openTrustedDir(testing.io, linked_sub_path, false));
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.openTrustedDir(testing.io, linked_sub_path, .{}));
+
+    // `clear` refuses both spellings and deletes nothing behind them.
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.clear(testing.io, link_path));
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.clear(testing.io, linked_sub_path));
+    const kept = c.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    testing.allocator.free(kept);
+    const kept_sub = sub.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
+    testing.allocator.free(kept_sub);
+    // The real paths still clear (`sub/` itself is not a cache file).
+    try testing.expectEqual(cwasm_cache.ClearResult{ .removed = 1 }, try cwasm_cache.clear(testing.io, tc.path));
+    try testing.expectEqual(cwasm_cache.ClearResult{ .removed = 1 }, try cwasm_cache.clear(testing.io, sub_path));
 }
 
 test "cwasm_cache: symlinked and non-regular entries are rejected" {
@@ -617,6 +628,7 @@ test "cwasm_cache: group/other-writable directories and entries are rejected" {
     try setMode(tc.path, 0o777);
     try testing.expect(c.lookup(testing.allocator, key) == null);
     try testing.expectError(error.InsecureCacheDir, c.store(key, &payload));
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.clear(testing.io, tc.path));
     try setMode(tc.path, 0o1777);
     try testing.expect(c.lookup(testing.allocator, key) == null);
     try setMode(tc.path, 0o755);
@@ -638,7 +650,8 @@ test "cwasm_cache: directories owned by another user are rejected" {
     if (comptime !cwasm_cache.supported) return error.SkipZigTest;
     // `/` is root-owned; meaningless when the tests themselves run as root.
     if (effectiveUid() == 0) return error.SkipZigTest;
-    try testing.expectError(error.InsecureCacheDir, cwasm_cache.openTrustedDir(testing.io, "/", false));
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.openTrustedDir(testing.io, "/", .{}));
+    try testing.expectError(error.InsecureCacheDir, cwasm_cache.clear(testing.io, "/"));
     const root_cache: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = "/", .identity = test_identity };
     try testing.expectError(error.InsecureCacheDir, root_cache.store(testKey(&core_wasm, .{}).?, &fakeCwasm("x")));
 }
@@ -652,6 +665,7 @@ test "cwasm_cache: unsupported platforms fail closed" {
     const c: cwasm_cache.Cache = .{ .io = testing.io, .dir_path = path, .identity = test_identity };
     const key = testKey(&core_wasm, .{}).?;
     try testing.expectError(error.Unsupported, c.store(key, &fakeCwasm("x")));
+    try testing.expectError(error.Unsupported, cwasm_cache.clear(testing.io, path));
     try testing.expect(c.lookup(testing.allocator, key) == null);
     const compiled = try cwasm_cache.compileCoreWasm(testing.allocator, &c, &core_wasm, .{});
     defer testing.allocator.free(compiled.cwasm);
