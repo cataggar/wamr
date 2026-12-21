@@ -3096,6 +3096,91 @@ test "lower rejects invalid SIMD operand types across handler families" {
     }
 }
 
+test "lower unreachable code rejects malformed SIMD immediates" {
+    const allocator = std.testing.allocator;
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const cases = [_][]const u8{
+        // Reserved subopcode.
+        &.{ 0x00, 0xFD, 0x9A, 0x01, 0x0B },
+        // Shuffle lane must select one of the 32 input lanes.
+        &.{
+            0x00, 0xFD, 0x0D, 0x20, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x0B,
+        },
+        // i8x16 lane indexes are limited to 0..15.
+        &.{ 0x00, 0xFD, 0x15, 0x10, 0x0B },
+        // v128.load/store cannot exceed their natural alignment of 2^4.
+        &.{ 0x00, 0xFD, 0x00, 0x05, 0x00, 0x0B },
+        &.{ 0x00, 0xFD, 0x0B, 0x05, 0x00, 0x0B },
+        // Unknown memarg flag bits are invalid.
+        &.{ 0x00, 0xFD, 0x00, 0x80, 0x01, 0x00, 0x0B },
+        // v128.load8_lane cannot exceed its natural alignment of 2^0.
+        &.{ 0x00, 0xFD, 0x54, 0x01, 0x00, 0x00, 0x0B },
+    };
+
+    for (cases) |code| {
+        const func = types.WasmFunction{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = code,
+        };
+        const wasm_module = types.WasmModule{
+            .types = &.{func_type},
+            .functions = &.{func},
+        };
+        try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
+    }
+}
+
+test "lower reachable code rejects malformed SIMD immediates" {
+    const allocator = std.testing.allocator;
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const cases = [_][]const u8{
+        // Reachable v128.load exercises readMemArg rather than skipMemArg.
+        &.{ 0x41, 0x00, 0xFD, 0x00, 0x05, 0x00, 0x1A, 0x0B },
+        &.{ 0x41, 0x00, 0xFD, 0x00, 0x80, 0x01, 0x00, 0x1A, 0x0B },
+        // Reachable scalar lane validation.
+        &.{
+            0xFD, 0x0C, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xFD, 0x15, 0x10, 0x1A, 0x0B,
+        },
+        // Reachable shuffle validates every lane before lowering.
+        &.{
+            0xFD, 0x0C, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xFD, 0x0C, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xFD, 0x0D, 0x20, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x1A, 0x0B,
+        },
+    };
+
+    for (cases) |code| {
+        const func = types.WasmFunction{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = code,
+        };
+        const wasm_module = types.WasmModule{
+            .types = &.{func_type},
+            .functions = &.{func},
+        };
+        try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
+    }
+}
+
 test "lower selected SIMD first-family opcodes" {
     const allocator = std.testing.allocator;
 

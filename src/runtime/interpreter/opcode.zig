@@ -960,6 +960,28 @@ pub fn isValidSimdSubopcode(sub: u32) bool {
     };
 }
 
+pub fn simdMemoryNaturalAlignment(sub: u32) ?u32 {
+    return switch (sub) {
+        0x00, 0x0B => 4,
+        0x01...0x06 => 3,
+        0x07, 0x54, 0x58 => 0,
+        0x08, 0x55, 0x59 => 1,
+        0x09, 0x56, 0x5A, 0x5C => 2,
+        0x0A, 0x57, 0x5B, 0x5D => 3,
+        else => null,
+    };
+}
+
+pub fn simdLaneCount(sub: u32) ?u8 {
+    return switch (sub) {
+        0x15...0x17, 0x54, 0x58 => 16,
+        0x18...0x1A, 0x55, 0x59 => 8,
+        0x1B, 0x1C, 0x1F, 0x20, 0x56, 0x5A => 4,
+        0x1D, 0x1E, 0x21, 0x22, 0x57, 0x5B => 2,
+        else => null,
+    };
+}
+
 test "SIMD subopcode validation matches declared and reserved values" {
     inline for (@typeInfo(SimdOpcode).@"enum".field_values) |value| {
         try std.testing.expect(isValidSimdSubopcode(value));

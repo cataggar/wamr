@@ -7,6 +7,8 @@ const std = @import("std");
 const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
 const isValidSimdSubopcode = @import("opcode.zig").isValidSimdSubopcode;
+const simdLaneCount = @import("opcode.zig").simdLaneCount;
+const simdMemoryNaturalAlignment = @import("opcode.zig").simdMemoryNaturalAlignment;
 
 pub const LoadError = error{
     InvalidMagic,
@@ -2353,42 +2355,23 @@ fn validateFunctionBody(
                 switch (sub) {
                     // v128.load/store variants: memarg (align + offset)
                     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B => {
-                        const a1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a1.bytes_read;
-                        // multi-memory: bit 6 of align signals memory index follows
-                        if (a1.value & 0x40 != 0) {
-                            const m = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                            i += m.bytes_read;
-                        }
-                        const o1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += o1.bytes_read;
+                        _ = try skipSimdMemImm(code, &i, sub);
                     },
-                    0x0C => i += 16, // v128.const: 16 bytes
-                    0x0D => i += 16, // i8x16.shuffle: 16 lane bytes
+                    0x0C => {
+                        if (code.len -| i < 16) return error.UnexpectedEnd;
+                        i += 16;
+                    },
+                    0x0D => try skipSimdShuffleImmediate(code, &i),
                     // extract_lane / replace_lane: 1 byte lane index
-                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22 => i += 1,
+                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22 => try skipSimdLaneImmediate(code, &i, sub),
                     // load/store lane: memarg + 1 byte lane
                     0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B => {
-                        const a2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a2.bytes_read;
-                        if (a2.value & 0x40 != 0) {
-                            const m2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                            i += m2.bytes_read;
-                        }
-                        const o2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += o2.bytes_read;
-                        i += 1; // lane byte
+                        _ = try skipSimdMemImm(code, &i, sub);
+                        try skipSimdLaneImmediate(code, &i, sub);
                     },
                     // load_zero: memarg
                     0x5C, 0x5D => {
-                        const a3 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a3.bytes_read;
-                        if (a3.value & 0x40 != 0) {
-                            const m3 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                            i += m3.bytes_read;
-                        }
-                        const o3 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += o3.bytes_read;
+                        _ = try skipSimdMemImm(code, &i, sub);
                     },
                     // All other SIMD ops have no immediates
                     else => {},
@@ -2738,11 +2721,28 @@ fn skipMemImm(code: []const u8, pos: *usize) u32 {
     return mem_idx;
 }
 
-fn skipSimdMemImm(code: []const u8, pos: *usize) LoadError!u32 {
+fn skipSimdMemImm(code: []const u8, pos: *usize, sub: u32) LoadError!u32 {
     const align_flags = try readU32LebStrict(code, pos);
+    if (align_flags & ~@as(u32, 0x7F) != 0) return error.IllegalOpcode;
+    const alignment = align_flags & 0x3F;
+    if (alignment > (simdMemoryNaturalAlignment(sub) orelse return error.IllegalOpcode))
+        return error.IllegalOpcode;
     const mem_idx: u32 = if (align_flags & 0x40 != 0) try readU32LebStrict(code, pos) else 0;
     _ = try readU32LebStrict(code, pos);
     return mem_idx;
+}
+
+fn skipSimdShuffleImmediate(code: []const u8, pos: *usize) LoadError!void {
+    if (code.len -| pos.* < 16) return error.UnexpectedEnd;
+    for (code[pos.*..][0..16]) |lane| if (lane >= 32) return error.IllegalOpcode;
+    pos.* += 16;
+}
+
+fn skipSimdLaneImmediate(code: []const u8, pos: *usize, sub: u32) LoadError!void {
+    if (pos.* >= code.len) return error.UnexpectedEnd;
+    if (code[pos.*] >= (simdLaneCount(sub) orelse return error.IllegalOpcode))
+        return error.IllegalOpcode;
+    pos.* += 1;
 }
 
 fn pushType(stack: []VT, sp: *u32, t: VT, tidx: []u32) void {
@@ -4335,7 +4335,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                 if (!isValidSimdSubopcode(sub)) return error.IllegalOpcode;
                 switch (sub) {
                     0x00...0x0A => {
-                        const mem_idx = try skipSimdMemImm(code, &i);
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
                         if (!popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
@@ -4343,7 +4343,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x0B => {
-                        const mem_idx = try skipSimdMemImm(code, &i);
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
@@ -4351,11 +4351,12 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                             return error.TypeMismatch;
                     },
                     0x0C => {
+                        if (code.len -| i < 16) return error.UnexpectedEnd;
                         i += 16;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     }, // v128.const
                     0x0D => { // i8x16.shuffle
-                        i += 16;
+                        try skipSimdShuffleImmediate(code, &i);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
@@ -4389,25 +4390,25 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     0x19, // i16x8 extract_lane_s/u
                     0x1B, // i32x4 extract_lane
                     => {
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .i32, &stack_tidx);
                     },
                     0x1D => {
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .i64, &stack_tidx);
                     }, // i64x2.extract_lane
                     0x1F => {
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .f32, &stack_tidx);
                     }, // f32x4.extract_lane
                     0x21 => {
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .f64, &stack_tidx);
@@ -4417,14 +4418,14 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     0x1A, // i16x8 replace_lane
                     0x1C, // i32x4 replace_lane
                     => {
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x1E, 0x20, 0x22 => {
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         const scalar_ty: VT = switch (sub) {
                             0x1E => .i64,
                             0x20 => .f32,
@@ -4437,28 +4438,26 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x54...0x57 => {
-                        const mem_idx = try skipSimdMemImm(code, &i);
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
-                        if (i >= code.len or code[i] >= (@as(u8, 16) >> @intCast((sub - 0x54) & 3))) return error.IllegalOpcode;
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x58...0x5B => {
-                        const mem_idx = try skipSimdMemImm(code, &i);
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
-                        if (i >= code.len or code[i] >= (@as(u8, 16) >> @intCast((sub - 0x58) & 3))) return error.IllegalOpcode;
-                        i += 1;
+                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                     },
                     0x5C, 0x5D => {
-                        const mem_idx = try skipSimdMemImm(code, &i);
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
                         if (!popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
@@ -5000,6 +4999,55 @@ test "validateFunctionTypes: unknown SIMD subopcodes rejected" {
         &.{ 0xFD, 0x94, 0x02, 0x0B },
     };
     for (cases) |code| {
+        const func = types.WasmFunction{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = code,
+        };
+        const module = types.WasmModule{
+            .types = &.{func_type},
+            .functions = &.{func},
+        };
+        var saw_gc_op = false;
+        try testing.expectError(error.IllegalOpcode, validateFunctionTypes(&module, &func, &saw_gc_op));
+    }
+}
+
+test "SIMD immediates reject invalid lanes and excessive alignment" {
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const cases = [_][]const u8{
+        // Shuffle lane must select one of the 32 input lanes.
+        &.{
+            0xFD, 0x0D, 0x20, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x0B,
+        },
+        // i8x16 lane indexes are limited to 0..15.
+        &.{ 0xFD, 0x15, 0x10, 0x0B },
+        // v128.load/store cannot exceed their natural alignment of 2^4.
+        &.{ 0xFD, 0x00, 0x05, 0x00, 0x0B },
+        &.{ 0xFD, 0x0B, 0x05, 0x00, 0x0B },
+        // Unknown memarg flag bits are invalid.
+        &.{ 0xFD, 0x00, 0x80, 0x01, 0x00, 0x0B },
+        // v128.load8_lane cannot exceed its natural alignment of 2^0.
+        &.{ 0xFD, 0x54, 0x01, 0x00, 0x00, 0x0B },
+    };
+    for (cases) |code| {
+        try testing.expectError(error.IllegalOpcode, validateFunctionBody(
+            code,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            false,
+            false,
+        ));
+
         const func = types.WasmFunction{
             .type_idx = 0,
             .func_type = func_type,
