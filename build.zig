@@ -2657,6 +2657,111 @@ pub fn build(b: *std.Build) void {
     run_wasi_microbench.addPassthruArgs();
     wasi_microbench_step.dependOn(&run_wasi_microbench.step);
 
+    // ── Pure-Zig compute, cold-start, bulk-memory, and SIMD benchmarks ──
+    // Compiles all pure-Zig `wasm32-wasi` guest fixtures under
+    // `tests/benchmarks/compute/` directly via `build.zig` (zero external
+    // toolchains) and wires `build-bench-compute`, `bench-compute`, and
+    // `test-bench-compute`.
+    {
+        const bench_compute_module = b.createModule(.{
+            .root_source_file = b.path("scripts/bench_compute.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+            .link_libc = if (b.graph.host.result.os.tag != .windows) true else null,
+        });
+        const bench_compute_exe = b.addExecutable(.{
+            .name = "bench-compute",
+            .root_module = bench_compute_module,
+        });
+        const install_bench_compute = b.addInstallArtifact(bench_compute_exe, .{});
+
+        const build_bench_compute_step = b.step(
+            "build-bench-compute",
+            "Build pure-Zig wasm32-wasi compute benchmark fixtures and bench-compute runner",
+        );
+        build_bench_compute_step.dependOn(&install_bench_compute.step);
+
+        const wasm_wasi_generic = b.resolveTargetQuery(.{
+            .cpu_arch = .wasm32,
+            .os_tag = .wasi,
+            .cpu_model = .{ .explicit = &std.Target.wasm.cpu.generic },
+        });
+        const wasm_wasi_simd = b.resolveTargetQuery(.{
+            .cpu_arch = .wasm32,
+            .os_tag = .wasi,
+            .cpu_model = .{ .explicit = &std.Target.wasm.cpu.generic },
+            .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
+        });
+
+        const compute_fixtures = [_]struct {
+            name: []const u8,
+            opt: std.builtin.OptimizeMode,
+            simd: bool,
+        }{
+            .{ .name = "small_fib", .opt = .small, .simd = false },
+            .{ .name = "fib_rec", .opt = .fast, .simd = false },
+            .{ .name = "sieve", .opt = .fast, .simd = false },
+            .{ .name = "matrix", .opt = .fast, .simd = false },
+            .{ .name = "heapsort", .opt = .fast, .simd = false },
+            .{ .name = "base64", .opt = .fast, .simd = false },
+            .{ .name = "chacha20", .opt = .fast, .simd = false },
+            .{ .name = "keccak", .opt = .fast, .simd = false },
+            .{ .name = "nqueens", .opt = .fast, .simd = false },
+            .{ .name = "memmove", .opt = .fast, .simd = false },
+            .{ .name = "simd_vec", .opt = .fast, .simd = true },
+        };
+
+        const fixtures_bundle = b.addWriteFiles();
+        for (compute_fixtures) |fix| {
+            const fix_mod = b.createModule(.{
+                .root_source_file = b.path(b.fmt("tests/benchmarks/compute/{s}.zig", .{fix.name})),
+                .target = if (fix.simd) wasm_wasi_simd else wasm_wasi_generic,
+                .optimize = fix.opt,
+                .strip = true,
+            });
+            const fix_exe = b.addExecutable(.{
+                .name = fix.name,
+                .root_module = fix_mod,
+            });
+            fix_exe.entry = .disabled;
+            fix_exe.rdynamic = true;
+            _ = fixtures_bundle.addCopyFile(
+                fix_exe.getEmittedBin(),
+                b.fmt("{s}.wasm", .{fix.name}),
+            );
+            const install_fix = b.addInstallFileWithDir(
+                fix_exe.getEmittedBin(),
+                .{ .custom = "bench-compute" },
+                b.fmt("{s}.wasm", .{fix.name}),
+            );
+            build_bench_compute_step.dependOn(&install_fix.step);
+        }
+
+        const bench_compute_tests = b.addTest(.{
+            .name = "bench-compute-tests",
+            .root_module = bench_compute_module,
+        });
+        b.step("test-bench-compute", "Run pure-Zig compute benchmark harness unit tests")
+            .dependOn(&b.addRunArtifact(bench_compute_tests).step);
+
+        const run_bench_compute = b.addRunArtifact(bench_compute_exe);
+        run_bench_compute.step.dependOn(build_bench_compute_step);
+        run_bench_compute.addArg("--repo-root");
+        run_bench_compute.addDirectoryArg(b.path("."));
+        run_bench_compute.addArg("--fixtures-dir");
+        run_bench_compute.addDirectoryArg(fixtures_bundle.getDirectory());
+        if (jit and optimize == .fast) {
+            run_bench_compute.addArg("--skip-build");
+            run_bench_compute.addArg("--wamr-path");
+            run_bench_compute.addFileArg(exe.getEmittedBin());
+            run_bench_compute.addArg("--wamrc-path");
+            run_bench_compute.addFileArg(wamrc.getEmittedBin());
+        }
+        run_bench_compute.addPassthruArgs();
+        b.step("bench-compute", "Run the pure-Zig compute, cold-start, bulk-memory, and SIMD benchmark harness")
+            .dependOn(&run_bench_compute.step);
+    }
+
     const fuzz_step = b.step("fuzz", "Build fuzz harnesses (loader, component-loader, interp, aot, diff, canon, wasi)");
     inline for (.{
         .{ .name = "loader", .file = "loader.zig", .needs_aot = false },

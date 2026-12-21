@@ -5212,41 +5212,64 @@ pub fn inductionVariableSimplification(func: *ir.IrFunction, allocator: std.mem.
         var ptr_order: std.ArrayList(struct { base: ir.VReg, local: u32 }) = .empty;
         defer ptr_order.deinit(allocator);
 
+        // Collect rewrites in a read-only pass before mutating any block's
+        // instruction array: `defs` stores instruction indices, so inserting
+        // `local_get` mid-scan would shift later indices and cause dependent
+        // loads (`table[src[i]]`) to misread an earlier `add` as their base.
+        const Rewrite = struct {
+            bid: ir.BlockId,
+            inst_idx: usize,
+            base: ir.VReg,
+        };
+        var rewrites: std.ArrayList(Rewrite) = .empty;
+        defer rewrites.deinit(allocator);
+
         for (loop.blocks) |bid| {
-            var block = &func.blocks.items[bid];
-            var i: usize = 0;
-            while (i < block.instructions.items.len) : (i += 1) {
-                const maybe_base: ?ir.VReg = switch (block.instructions.items[i].op) {
+            const block = &func.blocks.items[bid];
+            for (block.instructions.items, 0..) |inst, inst_idx| {
+                const maybe_base: ?ir.VReg = switch (inst.op) {
                     .load => |ld| invariantAddressBase(func, loop, &defs, ld.base, ind.local_idx),
                     .store => |st| invariantAddressBase(func, loop, &defs, st.base, ind.local_idx),
                     else => null,
                 };
-                const base = maybe_base orelse continue;
-
-                const gop = try ptr_locals.getOrPut(base);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = func.local_count;
-                    func.local_count += 1;
-                    try ptr_order.append(allocator, .{ .base = base, .local = gop.value_ptr.* });
+                if (maybe_base) |base| {
+                    try rewrites.append(allocator, .{ .bid = bid, .inst_idx = inst_idx, .base = base });
                 }
-                const p_local = gop.value_ptr.*;
-                const p_vreg = func.newVReg();
-                try block.instructions.insert(func.allocator, i, .{
-                    .op = .{ .local_get = p_local },
-                    .dest = p_vreg,
-                    .type = .i32,
-                });
-                i += 1;
-                switch (block.instructions.items[i].op) {
-                    .load => |*ld| ld.base = p_vreg,
-                    .store => |*st| st.base = p_vreg,
-                    else => unreachable,
-                }
-                changed = true;
             }
         }
 
-        if (ptr_order.items.len == 0) continue;
+        if (rewrites.items.len == 0) continue;
+
+        var prev_bid: ?ir.BlockId = null;
+        var inserted_in_block: usize = 0;
+        for (rewrites.items) |rw| {
+            if (prev_bid == null or prev_bid.? != rw.bid) {
+                prev_bid = rw.bid;
+                inserted_in_block = 0;
+            }
+            const gop = try ptr_locals.getOrPut(rw.base);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = func.local_count;
+                func.local_count += 1;
+                try ptr_order.append(allocator, .{ .base = rw.base, .local = gop.value_ptr.* });
+            }
+            const p_local = gop.value_ptr.*;
+            const p_vreg = func.newVReg();
+            const insert_pos = rw.inst_idx + inserted_in_block;
+            var block = &func.blocks.items[rw.bid];
+            try block.instructions.insert(func.allocator, insert_pos, .{
+                .op = .{ .local_get = p_local },
+                .dest = p_vreg,
+                .type = .i32,
+            });
+            inserted_in_block += 1;
+            switch (block.instructions.items[insert_pos + 1].op) {
+                .load => |*ld| ld.base = p_vreg,
+                .store => |*st| st.base = p_vreg,
+                else => unreachable,
+            }
+            changed = true;
+        }
 
         var ph_block = &func.blocks.items[ph];
         var insert_at = ph_block.instructions.items.len - 1;
@@ -13965,6 +13988,62 @@ test "inductionVariableSimplification: aliased base pointers share synthetic loc
 
     try std.testing.expect(try inductionVariableSimplification(&func, allocator));
     try std.testing.expectEqual(@as(u32, 2), func.local_count);
+}
+
+test "inductionVariableSimplification: dependent lookup load is not rewritten via stale DefSite" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 1);
+    defer func.deinit();
+    const b0 = try func.newBlock();
+    const b1 = try func.newBlock();
+    const b2 = try func.newBlock();
+
+    const v_base = func.newVReg();
+    const v_zero = func.newVReg();
+    const v_step = func.newVReg();
+    const v_limit = func.newVReg();
+    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 100 }, .dest = v_base });
+    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 0 }, .dest = v_zero });
+    try func.getBlock(b0).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = v_zero } } });
+    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 1 }, .dest = v_step });
+    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 4 }, .dest = v_limit });
+    try func.getBlock(b0).append(.{ .op = .{ .br = b1 } });
+
+    const v_i = func.newVReg();
+    const v_addr1 = func.newVReg();
+    const v_byte1 = func.newVReg();
+    const v_addr2 = func.newVReg();
+    const v_byte2 = func.newVReg();
+    const v_lut = func.newVReg();
+    const v_i_up = func.newVReg();
+    const v_next = func.newVReg();
+    const v_i_cmp = func.newVReg();
+    const v_cond = func.newVReg();
+    try func.getBlock(b1).append(.{ .op = .{ .local_get = 0 }, .dest = v_i });
+    try func.getBlock(b1).append(.{ .op = .{ .add = .{ .lhs = v_base, .rhs = v_i } }, .dest = v_addr1 });
+    try func.getBlock(b1).append(.{ .op = .{ .load = .{ .base = v_addr1, .offset = 0, .size = 1 } }, .dest = v_byte1 });
+    try func.getBlock(b1).append(.{ .op = .{ .add = .{ .lhs = v_base, .rhs = v_i } }, .dest = v_addr2 });
+    try func.getBlock(b1).append(.{ .op = .{ .load = .{ .base = v_addr2, .offset = 1, .size = 1 } }, .dest = v_byte2 });
+    // Dependent table lookup indexed by the loaded byte `v_byte2`, NOT by `base + i`.
+    try func.getBlock(b1).append(.{ .op = .{ .load = .{ .base = v_byte2, .offset = 4096, .size = 1 } }, .dest = v_lut });
+    try func.getBlock(b1).append(.{ .op = .{ .local_get = 0 }, .dest = v_i_up });
+    try func.getBlock(b1).append(.{ .op = .{ .add = .{ .lhs = v_i_up, .rhs = v_step } }, .dest = v_next });
+    try func.getBlock(b1).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = v_next } } });
+    try func.getBlock(b1).append(.{ .op = .{ .local_get = 0 }, .dest = v_i_cmp });
+    try func.getBlock(b1).append(.{ .op = .{ .lt_s = .{ .lhs = v_i_cmp, .rhs = v_limit } }, .dest = v_cond });
+    try func.getBlock(b1).append(.{ .op = .{ .br_if = .{ .cond = v_cond, .then_block = b1, .else_block = b2 } } });
+    try func.getBlock(b2).append(.{ .op = .{ .ret = null } });
+
+    try std.testing.expect(try inductionVariableSimplification(&func, allocator));
+    // Locate the lookup-table load (`dest == v_lut`) and ensure its base is still `v_byte2`.
+    var found_lut = false;
+    for (func.getBlock(b1).instructions.items) |inst| {
+        if (inst.dest == v_lut) {
+            try std.testing.expectEqual(v_byte2, inst.op.load.base);
+            found_lut = true;
+        }
+    }
+    try std.testing.expect(found_lut);
 }
 
 test "sinkSingleUseAluToParallelCopy: preserves icmp + br_if adjacency across parallel_copy" {

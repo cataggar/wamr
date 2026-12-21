@@ -4,6 +4,21 @@ Benchmark inputs and harnesses for wamr.
 
 ## Layout
 
+- [`compute/`](compute/) — pure-Zig `wasm32-wasi` compute, cold-start,
+  bulk-memory (`memory.copy` / `memory.fill`, tracking #1139), and opt-in
+  SIMD-128 (`v128`, tracking #1143) benchmark suite compiled directly by
+  `build.zig` with zero external toolchains. Driven by
+  `scripts/bench_compute.zig`:
+  - `zig build build-bench-compute` — compile all guest `.wasm` fixtures
+    into `zig-out/bench-compute/` and build `zig-out/bin/bench-compute`.
+  - `zig build bench-compute` — run compile-latency, cold-start (wall time +
+    peak RSS), and steady-state compute comparisons across `wamr` AOT, `wamr`
+    JIT `.fast`, `wamr` JIT `.full` (`WAMR_JIT_FULL_OPT=1`), optional
+    `wasmtime` AOT/JIT, and optional `zwasm` AOT/JIT with deterministic
+    checksum verification. Forward runner flags after `--`, e.g.
+    `zig build bench-compute -- --samples 5 --warmup 1 --filter memmove --include-simd --out report.md --json report.json`.
+  - `zig build test-bench-compute` — unit tests for option parsing,
+    statistics/geomean, checksum verification, and Markdown/JSON rendering.
 - [`coremark/`](coremark/) — EEMBC CoreMark via `zig build` (native, wasm,
   AOT). See [`coremark/README.md`](coremark/README.md) and the
   `coremark-aot` step exposed by the repo's root `build.zig`.
