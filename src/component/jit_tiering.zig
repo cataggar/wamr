@@ -1,0 +1,536 @@
+//! Compiler-side two-tier JIT driver bridging `AotInstance` / `tiering.zig`
+//! to Tier-0 single-pass baseline compilation (`compiler/baseline/x86_64.zig`)
+//! and background Tier-1 SSA `.full` recompilation.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const config = @import("../config.zig");
+const platform = @import("../platform/platform.zig");
+const threads_feature = @import("../threads_feature.zig");
+const core_types = @import("../runtime/common/types.zig");
+const core_loader = @import("../runtime/interpreter/loader.zig");
+const aot_runtime = @import("../runtime/aot/runtime.zig");
+const baseline_x86_64 = @import("../compiler/baseline/x86_64.zig");
+const control = @import("../compiler/control.zig");
+const frontend = @import("../compiler/frontend.zig");
+const passes = @import("../compiler/ir/passes.zig");
+const verifier = @import("../compiler/ir/verifier.zig");
+const x86_64_compile = @import("../compiler/codegen/x86_64/compile.zig");
+
+pub const JitTier = enum {
+    ssa,
+    baseline,
+    tiered,
+};
+
+pub fn jitTierFromEnv(env: *const std.process.Environ.Map) JitTier {
+    if (env.get("WAMR_JIT_FULL_OPT")) |v| {
+        const on = !(v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false"));
+        if (on) return .ssa;
+    }
+    if (env.get("WAMR_JIT_TIER")) |v| {
+        if (std.mem.eql(u8, v, "ssa")) return .ssa;
+        if (std.mem.eql(u8, v, "baseline")) {
+            return if (comptime builtin.cpu.arch == .x86_64) .baseline else .ssa;
+        }
+        if (std.mem.eql(u8, v, "tiered")) {
+            return if (comptime builtin.cpu.arch == .x86_64) .tiered else .ssa;
+        }
+    }
+    return if (comptime builtin.cpu.arch == .x86_64) .tiered else .ssa;
+}
+
+pub fn tier1ThresholdFromEnv(env: *const std.process.Environ.Map) i32 {
+    const raw = env.get("WAMR_JIT_TIER1_THRESHOLD") orelse return 64;
+    const parsed = std.fmt.parseInt(i32, raw, 10) catch return 64;
+    return if (parsed > 0) parsed else 64;
+}
+
+pub fn moduleUsesThreads(module: *const core_types.WasmModule) bool {
+    for (module.imports) |imp| {
+        if (imp.kind == .function and threads_feature.isThreadSpawnImport(imp.module_name, imp.field_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true if the module imports or exports any table (meaning its
+/// functions may be invoked through a shared table with a foreign `VmCtx`).
+/// Such modules compile with direct rel32 calls and no hotness probes so
+/// they never resolve nested local calls or counters via a foreign `VmCtx`.
+pub fn moduleHasSharedTable(module: *const core_types.WasmModule) bool {
+    for (module.imports) |imp| {
+        if (imp.kind == .table) return true;
+    }
+    for (module.exports) |exp| {
+        if (exp.kind == .table) return true;
+    }
+    return false;
+}
+
+pub fn moduleHasMemory64OrShared(module: *const core_types.WasmModule) bool {
+    for (module.imports) |imp| {
+        if (imp.kind == .memory) {
+            if (imp.memory_type) |mt| {
+                if (mt.is_memory64 or mt.is_shared) return true;
+            }
+        }
+    }
+    for (module.memories) |mt| {
+        if (mt.is_memory64 or mt.is_shared) return true;
+    }
+    return false;
+}
+
+pub fn hostGuardPageBoundsElision(module: *const core_types.WasmModule) bool {
+    return !config.unikraft_jit and
+        !moduleHasMemory64OrShared(module) and
+        @sizeOf(usize) == 8 and
+        builtin.os.tag != .windows and
+        builtin.os.tag != .wasi and
+        builtin.os.tag != .freestanding;
+}
+
+pub const BaselineCompileOptions = struct {
+    jit_tier: JitTier = .baseline,
+    fallback_preset: passes.PassPreset = .fast,
+    verify_mode: verifier.VerifyMode = if (std.debug.runtime_safety) .after_each_pass else .off,
+    guard_page_bounds_elision: bool = false,
+    cancel_points: bool = false,
+    /// Optional per-local mask of functions to defer lazily behind unique entry
+    /// stubs (every deferred function receives its own stub so offsets never alias).
+    lazy_skip: []const bool = &.{},
+    lazy_entry_stubs: []const bool = &.{},
+};
+
+pub const BaselineModuleResult = struct {
+    code: []u8,
+    offsets: []u32,
+    fell_back_to_ssa: []bool,
+    baseline_compiled: u32,
+    ssa_fallback_count: u32,
+
+    pub fn deinit(self: *BaselineModuleResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.code);
+        allocator.free(self.offsets);
+        allocator.free(self.fell_back_to_ssa);
+    }
+};
+
+const GlobalCallPatch = struct {
+    patch_offset: usize,
+    target_func_idx: u32,
+};
+
+fn compileSingleFunctionSsa(
+    module: *const core_types.WasmModule,
+    local_idx: u32,
+    global_offsets: []const u32,
+    preset: passes.PassPreset,
+    verify_mode: verifier.VerifyMode,
+    local_call_lowering: x86_64_compile.LocalCallLowering,
+    cancel_points: bool,
+    guard_page: bool,
+    ctrl: ?*control.Control,
+    allocator: std.mem.Allocator,
+) !x86_64_compile.FuncCompileResult {
+    if (ctrl) |c| try c.poll();
+    const func = &module.functions[local_idx];
+    const func_type = &module.types[func.type_idx];
+    var ir_func = try frontend.lowerFunction(func, func_type, module, allocator);
+    defer ir_func.deinit();
+
+    if (ctrl) |c| try c.poll();
+    _ = try passes.runFunctionPassesWithOptions(
+        &ir_func,
+        local_idx,
+        module.import_function_count,
+        passes.passesForPreset(.x86_64, preset),
+        allocator,
+        .{
+            .verify_mode = verify_mode,
+            .control = ctrl,
+        },
+    );
+    if (ctrl) |c| try c.poll();
+    try passes.applyFunctionPostOptCodegenLowering(&ir_func, .x86_64, allocator);
+    if (ctrl) |c| try c.poll();
+
+    return x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(
+        &ir_func,
+        module.import_function_count,
+        global_offsets,
+        allocator,
+        .{
+            .local_call_lowering = local_call_lowering,
+            .cancel_points = cancel_points,
+            .guard_page_bounds_elision = guard_page,
+        },
+    );
+}
+
+pub fn compileModuleBaseline(
+    allocator: std.mem.Allocator,
+    module: *const core_types.WasmModule,
+    opts: BaselineCompileOptions,
+) !BaselineModuleResult {
+    const global_offsets = try baseline_x86_64.computeGlobalOffsets(module, allocator);
+    defer if (global_offsets.len > 0) allocator.free(global_offsets);
+
+    const func_count = module.functions.len;
+    var all_code: std.ArrayList(u8) = .empty;
+    errdefer all_code.deinit(allocator);
+    const offsets = try allocator.alloc(u32, func_count);
+    errdefer allocator.free(offsets);
+    const fell_back = try allocator.alloc(bool, func_count);
+    errdefer allocator.free(fell_back);
+    @memset(fell_back, false);
+
+    var global_patches: std.ArrayList(GlobalCallPatch) = .empty;
+    defer global_patches.deinit(allocator);
+
+    const is_tiered = (opts.jit_tier == .tiered) and !moduleHasSharedTable(module);
+    const call_lowering: baseline_x86_64.LocalCallLowering = if (is_tiered) .via_funcptrs else .direct_rel32;
+    const ssa_call_lowering: x86_64_compile.LocalCallLowering = if (is_tiered) .via_funcptrs else .direct;
+
+    var baseline_count: u32 = 0;
+    var fallback_count: u32 = 0;
+
+    for (0..func_count) |fi| {
+        const func_start: u32 = @intCast(all_code.items.len);
+        offsets[fi] = func_start;
+
+        // Every deferred function always receives its own entry stub so
+        // `code_base + offsets[fi]` is unique and never aliases the next function.
+        if (fi < opts.lazy_skip.len and opts.lazy_skip[fi]) {
+            const stub = try baseline_x86_64.compileLazyEntryStub(@intCast(fi), allocator);
+            defer allocator.free(stub);
+            try all_code.appendSlice(allocator, stub);
+            continue;
+        }
+
+        if (baseline_x86_64.compileFunction(module, @intCast(fi), global_offsets, allocator, .{
+            .local_call_lowering = call_lowering,
+            .guard_page_bounds_elision = opts.guard_page_bounds_elision,
+            .cancel_points = opts.cancel_points,
+            .hotness_tracking = is_tiered,
+        })) |res| {
+            defer allocator.free(res.code);
+            defer allocator.free(res.call_patches);
+            for (res.call_patches) |p| {
+                try global_patches.append(allocator, .{
+                    .patch_offset = func_start + p.patch_offset,
+                    .target_func_idx = p.target_func_idx,
+                });
+            }
+            try all_code.appendSlice(allocator, res.code);
+            baseline_count += 1;
+        } else |err| switch (err) {
+            error.BaselineUnsupported => {
+                const ssa_res = try compileSingleFunctionSsa(
+                    module,
+                    @intCast(fi),
+                    global_offsets,
+                    opts.fallback_preset,
+                    opts.verify_mode,
+                    ssa_call_lowering,
+                    opts.cancel_points,
+                    opts.guard_page_bounds_elision,
+                    null,
+                    allocator,
+                );
+                defer allocator.free(ssa_res.code);
+                defer allocator.free(ssa_res.call_patches);
+                for (ssa_res.call_patches) |p| {
+                    try global_patches.append(allocator, .{
+                        .patch_offset = func_start + p.patch_offset,
+                        .target_func_idx = p.target_func_idx,
+                    });
+                }
+                try all_code.appendSlice(allocator, ssa_res.code);
+                fell_back[fi] = true;
+                fallback_count += 1;
+            },
+            else => return err,
+        }
+    }
+
+    for (global_patches.items) |p| {
+        if (p.target_func_idx < offsets.len) {
+            const target_off = offsets[p.target_func_idx];
+            const rel: i32 = @intCast(@as(i64, @intCast(target_off)) - @as(i64, @intCast(p.patch_offset + 4)));
+            std.mem.writeInt(i32, all_code.items[p.patch_offset..][0..4], rel, .little);
+        }
+    }
+
+    return .{
+        .code = try all_code.toOwnedSlice(allocator),
+        .offsets = offsets,
+        .fell_back_to_ssa = fell_back,
+        .baseline_compiled = baseline_count,
+        .ssa_fallback_count = fallback_count,
+    };
+}
+
+// ── Per-Instance Background Tiering Driver ──────────────────────────────────
+
+pub const TieringAttachOptions = struct {
+    tier1_threshold: i32 = 64,
+    lazy_local_indices: []const u32 = &.{},
+    skip_tier1_for: []const bool = &.{},
+    enable_tier1: bool = true,
+    verify_mode: verifier.VerifyMode = if (std.debug.runtime_safety) .after_each_pass else .off,
+    /// Optional non-arena backing allocator for per-job Tier-0/Tier-1 compile
+    /// scratch arenas (prevents long-lived component arenas in `wamr serve`
+    /// from retaining temporary IR/pass memory across promotions). Defaults to
+    /// the `allocator` parameter when null.
+    scratch_allocator: ?std.mem.Allocator = null,
+};
+
+pub const TieringDriver = struct {
+    allocator: std.mem.Allocator,
+    scratch_allocator: std.mem.Allocator,
+    wasm_bytes: []u8,
+    verify_mode: verifier.VerifyMode,
+    enable_tier1: bool,
+    shutting_down: *const std.atomic.Value(bool),
+
+    tier0_mutex: platform.Mutex = .init,
+    tier0_arena: ?std.heap.ArenaAllocator = null,
+    tier0_module: ?core_types.WasmModule = null,
+    tier0_global_offsets: []u32 = &.{},
+    tier0_guard_page: bool = false,
+    tier0_cancel_points: bool = false,
+
+    worker_arena: ?std.heap.ArenaAllocator = null,
+    worker_module: ?core_types.WasmModule = null,
+    worker_global_offsets: []u32 = &.{},
+    worker_guard_page: bool = false,
+    worker_cancel_points: bool = false,
+
+    inline fn isShuttingDown(self: *const TieringDriver) bool {
+        return self.shutting_down.load(.acquire);
+    }
+
+    fn isCancelledOpaque(ctx: ?*anyopaque) bool {
+        const ptr = ctx orelse return false;
+        const self: *const TieringDriver = @ptrCast(@alignCast(ptr));
+        return self.isShuttingDown();
+    }
+
+    fn ensureTier0ParsedLocked(self: *TieringDriver) aot_runtime.TierCompileError!void {
+        if (self.tier0_module != null) return;
+        var arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
+        errdefer arena.deinit();
+        const mod = core_loader.load(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
+        const goffs = baseline_x86_64.computeGlobalOffsets(&mod, self.scratch_allocator) catch return error.OutOfMemory;
+        self.tier0_arena = arena;
+        self.tier0_module = mod;
+        self.tier0_global_offsets = goffs;
+        self.tier0_guard_page = hostGuardPageBoundsElision(&mod);
+        self.tier0_cancel_points = moduleUsesThreads(&mod);
+    }
+
+    fn ensureWorkerParsed(self: *TieringDriver) aot_runtime.TierCompileError!void {
+        if (self.isShuttingDown()) return error.CodeMappingFailed;
+        if (self.worker_module != null) return;
+        var arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
+        errdefer arena.deinit();
+        const mod = core_loader.load(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
+        if (self.isShuttingDown()) return error.CodeMappingFailed;
+        const goffs = baseline_x86_64.computeGlobalOffsets(&mod, self.scratch_allocator) catch return error.OutOfMemory;
+        self.worker_arena = arena;
+        self.worker_module = mod;
+        self.worker_global_offsets = goffs;
+        self.worker_guard_page = hostGuardPageBoundsElision(&mod);
+        self.worker_cancel_points = moduleUsesThreads(&mod);
+    }
+
+    fn compileTier0Fn(ctx_opaque: *anyopaque, local_idx: u32) aot_runtime.TierCompileError!aot_runtime.LazyCompiledFunc {
+        const self: *TieringDriver = @ptrCast(@alignCast(ctx_opaque));
+        self.tier0_mutex.lock();
+        defer self.tier0_mutex.unlock();
+
+        try self.ensureTier0ParsedLocked();
+        const mod = &self.tier0_module.?;
+        if (local_idx >= mod.functions.len) return error.CodeMappingFailed;
+
+        // Per-job arena freed immediately after mapping executable code.
+        var job_arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
+        defer job_arena.deinit();
+        const ja = job_arena.allocator();
+
+        const code_bytes: []u8 = blk: {
+            if (baseline_x86_64.compileFunction(mod, local_idx, self.tier0_global_offsets, ja, .{
+                .local_call_lowering = .via_funcptrs,
+                .guard_page_bounds_elision = self.tier0_guard_page,
+                .cancel_points = self.tier0_cancel_points,
+                .hotness_tracking = self.enable_tier1,
+            })) |res| {
+                break :blk res.code;
+            } else |err| switch (err) {
+                error.BaselineUnsupported => {
+                    const ssa_res = compileSingleFunctionSsa(
+                        mod,
+                        local_idx,
+                        self.tier0_global_offsets,
+                        .fast,
+                        self.verify_mode,
+                        .via_funcptrs,
+                        self.tier0_cancel_points,
+                        self.tier0_guard_page,
+                        null,
+                        ja,
+                    ) catch |se| return if (se == error.OutOfMemory) error.OutOfMemory else error.CodeMappingFailed;
+                    break :blk ssa_res.code;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CodeMappingFailed,
+            }
+        };
+
+        return aot_runtime.mapTrackedExecutableCode(code_bytes) catch |err| switch (err) {
+            error.CodeBudgetExceeded => error.CodeBudgetExceeded,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CodeMappingFailed,
+        };
+    }
+
+    fn compileTier1Fn(ctx_opaque: *anyopaque, local_idx: u32) aot_runtime.TierCompileError!aot_runtime.LazyCompiledFunc {
+        const self: *TieringDriver = @ptrCast(@alignCast(ctx_opaque));
+        if (self.isShuttingDown()) return error.CodeMappingFailed;
+
+        try self.ensureWorkerParsed();
+        const mod = &self.worker_module.?;
+        if (local_idx >= mod.functions.len) return error.CodeMappingFailed;
+
+        // Per-job scratch arena backed by non-arena allocator; all IR/pass/regalloc
+        // temporaries are reclaimed immediately when this function finishes.
+        var job_arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
+        defer job_arena.deinit();
+
+        var ctrl = control.Control{
+            .context = self,
+            .cancelled = &TieringDriver.isCancelledOpaque,
+            .remaining_polls = std.math.maxInt(u64),
+            .max_blocks_per_function = std.math.maxInt(usize),
+            .max_instructions_per_function = std.math.maxInt(usize),
+            .max_functions = std.math.maxInt(usize),
+            .max_function_bytes = std.math.maxInt(usize),
+            .max_locals = std.math.maxInt(usize),
+            .max_code_bytes = std.math.maxInt(usize),
+        };
+
+        const ssa_res = compileSingleFunctionSsa(
+            mod,
+            local_idx,
+            self.worker_global_offsets,
+            .full,
+            self.verify_mode,
+            .via_funcptrs,
+            self.worker_cancel_points,
+            self.worker_guard_page,
+            &ctrl,
+            job_arena.allocator(),
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CodeMappingFailed;
+
+        if (self.isShuttingDown()) return error.CodeMappingFailed;
+
+        return aot_runtime.mapTrackedExecutableCode(ssa_res.code) catch |err| switch (err) {
+            error.CodeBudgetExceeded => error.CodeBudgetExceeded,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CodeMappingFailed,
+        };
+    }
+
+    fn destroyCtxFn(ctx_opaque: *anyopaque) void {
+        const self: *TieringDriver = @ptrCast(@alignCast(ctx_opaque));
+        if (self.tier0_global_offsets.len > 0) self.scratch_allocator.free(self.tier0_global_offsets);
+        if (self.tier0_arena) |*a| a.deinit();
+        if (self.worker_global_offsets.len > 0) self.scratch_allocator.free(self.worker_global_offsets);
+        if (self.worker_arena) |*a| a.deinit();
+        self.allocator.free(self.wasm_bytes);
+        self.allocator.destroy(self);
+    }
+};
+
+pub const AttachError = error{ OutOfMemory, UnsupportedOptions };
+
+pub fn attachTiering(
+    inst: *aot_runtime.AotInstance,
+    wasm_bytes: []const u8,
+    opts: TieringAttachOptions,
+    allocator: std.mem.Allocator,
+) AttachError!void {
+    if (comptime config.unikraft_jit or builtin.cpu.arch != .x86_64) {
+        if (opts.lazy_local_indices.len > 0) return error.UnsupportedOptions;
+        return;
+    }
+    const func_count = inst.module.func_count;
+    if (func_count == 0) return;
+    const has_shared_table = inst.module.imported_tables.len > 0 or blk: {
+        for (inst.module.exports) |e| if (e.kind == .table) break :blk true;
+        break :blk false;
+    };
+    if (has_shared_table) {
+        if (opts.lazy_local_indices.len > 0) return error.UnsupportedOptions;
+        return;
+    }
+    const allow_tier1 = opts.enable_tier1 and core_types.table_mutex_enabled;
+
+    const scratch_alloc = opts.scratch_allocator orelse allocator;
+
+    const bytes_copy = try allocator.dupe(u8, wasm_bytes);
+    errdefer allocator.free(bytes_copy);
+
+    const driver = try allocator.create(TieringDriver);
+    errdefer allocator.destroy(driver);
+    driver.* = .{
+        .allocator = allocator,
+        .scratch_allocator = scratch_alloc,
+        .wasm_bytes = bytes_copy,
+        .verify_mode = opts.verify_mode,
+        .enable_tier1 = allow_tier1,
+        .shutting_down = &inst.tiering.shutting_down,
+    };
+
+    const slots = try allocator.alloc(aot_runtime.TierSlot, func_count);
+    errdefer allocator.free(slots);
+    const counters = try allocator.alloc(i32, func_count);
+    errdefer allocator.free(counters);
+
+    const import_count = inst.module.import_function_count;
+    for (0..func_count) |fi| {
+        const func_idx = import_count + fi;
+        const eager_addr: usize = if (func_idx < inst.funcptrs.len) inst.funcptrs[func_idx] else 0;
+        const skip_t1 = fi < opts.skip_tier1_for.len and opts.skip_tier1_for[fi];
+        slots[fi] = .{
+            .state = if (skip_t1 or !allow_tier1) .tier1_ready else .tier0_ready,
+            .active_addr = .init(eager_addr),
+            .initial_addr = .init(eager_addr),
+        };
+        counters[fi] = if (skip_t1 or !allow_tier1) std.math.maxInt(i32) else opts.tier1_threshold;
+    }
+
+    for (opts.lazy_local_indices) |lidx| {
+        if (lidx < func_count) {
+            slots[lidx].state = .pending;
+            slots[lidx].active_addr.store(0, .monotonic);
+            counters[lidx] = if (allow_tier1) opts.tier1_threshold else std.math.maxInt(i32);
+        }
+    }
+
+    inst.tiering = .{
+        .slots = slots,
+        .hot_counters = counters,
+        .tier1_threshold = opts.tier1_threshold,
+        .allocator = allocator,
+        .compile_ctx = driver,
+        .compile_tier0_fn = &TieringDriver.compileTier0Fn,
+        .compile_tier1_fn = if (allow_tier1) &TieringDriver.compileTier1Fn else null,
+        .destroy_ctx_fn = &TieringDriver.destroyCtxFn,
+        .publish_ctx = inst,
+        .publish_fn = &aot_runtime.publishTieredAddr,
+    };
+}

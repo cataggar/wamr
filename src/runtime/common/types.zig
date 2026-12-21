@@ -1023,6 +1023,7 @@ const StableAotTableBacking = if (config.lib_wasi_threads) struct {
 } else void;
 
 /// Runtime table instance (refcounted for cross-module sharing)
+pub const table_mutex_enabled = config.lib_wasi_threads or (!@import("builtin").single_threaded and (config.jit or @import("builtin").is_test));
 pub const TableInstance = struct {
     table_type: TableType,
     elements: []TableElement,
@@ -1030,12 +1031,8 @@ pub const TableInstance = struct {
     host_max_elements: ?u32 = null,
     ref_count: stable_resource.ConditionalLifetimeRefCount =
         stable_resource.ConditionalLifetimeRefCount.init(1),
-    mutex: stable_resource.ConditionalMutex(stable_resource.LockRank.core_table) = .init,
-    /// AOT-only: native code-pointer backing used by call_indirect / call_ref
-    /// / table.init / table.set. Owned by this TableInstance and freed on
-    /// final release. When a table is imported by another module the
-    /// importer aliases this slice so that cross-module mutations (e.g.
-    /// active elem segments or table.init in a start function) are visible
+    mutex: stable_resource.ConditionalMutexFor(table_mutex_enabled, stable_resource.LockRank.core_table) = .init,
+    /// AOT-only: native code-pointer backing (owned; aliased by importers).
     /// to the exporter's compiled code.
     native_backing: []usize = &.{},
     /// AOT-only: parallel to `native_backing`, one canonical sig_id per

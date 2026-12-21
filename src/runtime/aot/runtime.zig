@@ -19,6 +19,7 @@ const thread_manager = @import("../../wasi/thread_manager.zig");
 const parking_lot = @import("../../platform/parking_lot.zig");
 const termination = @import("../common/termination.zig");
 const task_cancellation = @import("../common/task_cancellation.zig");
+const tiering_mod = @import("tiering.zig");
 
 // ─── Windows crash handler (debug only) ─────────────────────────────────────
 const windows = std.os.windows;
@@ -39,51 +40,7 @@ const windows = std.os.windows;
 /// inspection and by the stress test in `runtime_test.zig` — this
 /// struct just lets that be observed and bounded in aggregate across
 /// every live executable mapping in the process.
-pub const JitCodeCache = struct {
-    /// Total resident bytes across every currently-mapped executable
-    /// region tracked through this registry (whole-module text blobs
-    /// and lazily-compiled per-function mappings). Default `0` =
-    /// unlimited (existing behavior unchanged). Opt in via
-    /// `WAMR_JIT_CODE_BUDGET_BYTES` (see `main.zig`) or set directly
-    /// before compiling.
-    pub var budget_bytes: usize = 0;
-
-    var resident_bytes: usize = 0;
-    var mapping_count: usize = 0;
-
-    /// Currently resident JIT/AOT executable code, summed across every
-    /// live tracked executable mapping in this process.
-    pub fn residentBytes() usize {
-        return @atomicLoad(usize, &resident_bytes, .monotonic);
-    }
-
-    /// Number of currently-live tracked executable mappings in this
-    /// process.
-    pub fn mappingCount() usize {
-        return @atomicLoad(usize, &mapping_count, .monotonic);
-    }
-
-    fn register(size: usize) void {
-        _ = @atomicRmw(usize, &resident_bytes, .Add, size, .monotonic);
-        _ = @atomicRmw(usize, &mapping_count, .Add, 1, .monotonic);
-    }
-
-    fn unregister(size: usize) void {
-        _ = @atomicRmw(usize, &resident_bytes, .Sub, size, .monotonic);
-        _ = @atomicRmw(usize, &mapping_count, .Sub, 1, .monotonic);
-    }
-
-    /// Returns `error.CodeBudgetExceeded` if mapping `additional_bytes`
-    /// more code would push `residentBytes()` past `budget_bytes`, when
-    /// a nonzero budget is configured. Called before the `mmap`, so a
-    /// caller gets a clear typed error instead of the process
-    /// eventually running out of memory from unbounded JIT growth.
-    fn checkBudget(additional_bytes: usize) error{CodeBudgetExceeded}!void {
-        const budget = @atomicLoad(usize, &budget_bytes, .monotonic);
-        if (budget == 0) return;
-        if (residentBytes() +| additional_bytes > budget) return error.CodeBudgetExceeded;
-    }
-};
+pub const JitCodeCache = tiering_mod.JitCodeCache;
 
 // ── Trap-as-error plumbing (Windows x86_64 only) ─────────────────────
 //
@@ -841,6 +798,10 @@ pub const VmCtx = extern struct {
     /// for table 0) so `call_indirect` on table 0 can load the signature ID
     /// directly from `VmCtx` without chasing `tables_info_ptr`.
     func_table_type_backing_ptr: usize = 0,
+    tier_counters_ptr: usize = 0,
+    tier_trigger_fn: usize = 0,
+    tier_counters_len: u32 = 0,
+    _pad_tier: u32 = 0,
 };
 
 pub const vmctx_func_table_type_backing_ptr_offset: u32 = @offsetOf(VmCtx, "func_table_type_backing_ptr");
@@ -1806,7 +1767,7 @@ pub fn tableInitHelper(
         const addr: usize = if (fi == std.math.maxInt(u32) or fi >= inst.funcptrs.len)
             0
         else
-            inst.funcptrs[fi];
+            @atomicLoad(usize, &inst.funcptrs[fi], .acquire);
         backing[dst + i] = addr;
         // Mirror canonical sig_id into type_backing so a subsequent
         // call_indirect on this slot sees the correct sig (or 0 for null).
@@ -1928,10 +1889,19 @@ pub fn tableSetHelper(vmctx: *VmCtx, table_idx: u32, elem_idx: u32, value: usize
                 hi = mid;
             }
         }
-        break :blk if (lo < entries.len and entries[lo].ptr == needle)
-            entries[lo].sig_id
-        else
-            0;
+        if (lo < entries.len and entries[lo].ptr == needle) break :blk entries[lo].sig_id;
+        for (inst.funcptrs, 0..) |*slot_ptr, fi| {
+            if (@atomicLoad(usize, slot_ptr, .acquire) == value and fi < inst.func_sig_ids.len) {
+                break :blk inst.func_sig_ids[fi];
+            }
+        }
+        if (comptime !config.unikraft_jit) {
+            if (inst.tiering.findLocalByAddr(value)) |lidx| {
+                const fi = inst.module.import_function_count + lidx;
+                if (fi < inst.func_sig_ids.len) break :blk inst.func_sig_ids[fi];
+            }
+        }
+        break :blk 0;
     };
 
     // Write sig_id into type_backing.
@@ -1948,10 +1918,17 @@ pub fn tableSetHelper(vmctx: *VmCtx, table_idx: u32, elem_idx: u32, value: usize
             } else {
                 // Derive funcidx from funcptrs.
                 var funcidx: ?u32 = null;
-                for (inst.funcptrs, 0..) |p, fi| {
-                    if (p == value) {
+                for (inst.funcptrs, 0..) |*p, fi| {
+                    if (@atomicLoad(usize, p, .acquire) == value) {
                         funcidx = @intCast(fi);
                         break;
+                    }
+                }
+                if (comptime !config.unikraft_jit) {
+                    if (funcidx == null) {
+                        if (inst.tiering.findLocalByAddr(value)) |lidx| {
+                            funcidx = inst.module.import_function_count + lidx;
+                        }
                     }
                 }
                 shared.elements[elem_idx] = .{ .value = .{ .funcref = funcidx }, .aot_inst = if (funcidx != null) @ptrCast(inst) else null };
@@ -1975,172 +1952,67 @@ const can_execute_native = native_arch != .unsupported;
 /// function gets its own small mapping, separate from the instance's
 /// main `code_base` blob — see the design doc's "Deferred to
 /// follow-up" section on batching these).
-pub const LazyCompiledFunc = struct {
-    addr: [*]const u8,
-    size: usize,
-};
+pub const LazyCompiledFunc = tiering_mod.LazyCompiledFunc;
+pub const LazyJitState = tiering_mod.LazyJitStateType(RuntimeError);
+pub const TierState = tiering_mod.TierState;
+pub const TierSlot = tiering_mod.TierSlot;
+pub const TieringState = tiering_mod.TieringState;
+pub const TierCompileError = tiering_mod.TierCompileError;
 
-const LazySlotStateAtomic = std.atomic.Value(u8);
-
-/// Lazy-JIT per-instance state. Only ever populated (non-empty) when
-/// `config.lazy_jit` is true AND the instance was produced by the
-/// lazy-JIT-aware compile path (`component_aot_compile.compileCoreWasmCached`
-/// with `opts.lazy_jit = true`). Deferred locals resolve through either a
-/// #887 text-section entry stub (direct-call-graph functions) or a #888
-/// per-instance native trampoline (table/`ref.func`/`call_indirect`-reachable
-/// leaf functions) whose stable pointer is published in `funcptrs` / tables
-/// for the lifetime of the instance. Comptime-gated to a zero-cost `void`
-/// field on `AotInstance` for every other build — see that field's doc
-/// comment.
-///
-/// `AotInstance`/`runtime.zig` must not depend on compiler types
-/// directly (the AOT-only `wamr` binary links no compiler at all,
-/// #695), so the actual "compile function N now" logic is a
-/// type-erased callback supplied by the JIT-side driver in
-/// `aot_compile.zig`, mirroring the existing `TrampolinePool.ctx:
-/// *anyopaque` pattern in `host_trampolines.zig`.
-pub const LazyJitState = struct {
-    pub const SlotState = enum(u8) {
-        /// Not lazy-eligible; resolve through the instance's eagerly
-        /// mapped `code_base` as normal.
-        inactive = 0,
-        /// Lazy-eligible but not yet compiled.
-        pending = 1,
-        /// One thread won the right to compile this local now.
-        compiling = 2,
-        /// The lazily compiled mapping in `compiled[local_idx]` has
-        /// been fully published and can be reused by all callers.
-        ready = 3,
-    };
-
-    /// LOCAL function idx → per-slot lazy state. Only lazy-eligible
-    /// locals ever leave `inactive`; they transition
-    /// `pending -> compiling -> ready`. A failed compile stores
-    /// `pending` again so a later caller can retry.
-    slot_states: []LazySlotStateAtomic = &.{},
-    /// LOCAL function idx → compiled code once resolved. Parallel to
-    /// `slot_states`; entries only meaningful where
-    /// `slot_states[i] == .ready`. Published before the corresponding
-    /// `.ready` release-store and read after an acquire-load of that
-    /// state, so waiters never observe a torn/half-written
-    /// `LazyCompiledFunc`. Freed (munmapped) by `AotInstance.destroy()`.
-    compiled: []?LazyCompiledFunc = &.{},
-    /// Per-instance pool owning the executable trampoline stubs
-    /// published for deferred locals. Freed on `AotInstance.destroy()`.
-    trampoline_pool: ?*host_trampolines.TrampolinePool = null,
-    /// LOCAL function idx → stable trampoline pointer published into
-    /// `funcptrs` / tables for still-pending lazy locals.
-    trampolines: []const usize = &.{},
-    /// Opaque context for `compile_fn`, owned by whoever set up this
-    /// `LazyJitState` (the JIT driver in `aot_compile.zig`). Freed by
-    /// that same driver, not by `AotInstance.destroy()` — see
-    /// `docs/design/lazy-jit-spike.md`.
-    compile_ctx: ?*anyopaque = null,
-    /// Compile local function `local_idx` now; returns its
-    /// mapped-executable native code (address + byte size, so
-    /// `destroy()` can `munmap` + unregister it later). Preserves
-    /// `error.CodeBudgetExceeded` (and any other `RuntimeError`) from
-    /// the tracked mapping path, so callers can distinguish "budget
-    /// exceeded, retryable" from a hard mapping failure. Same-slot
-    /// contenders are serialized by `slot_states`; at most one thread
-    /// enters `compile_fn` for a given `local_idx` at a time, while
-    /// different lazy locals may still compile independently. Any
-    /// error resets the slot back to `pending` so a later caller can
-    /// retry.
-    compile_fn: ?*const fn (ctx: *anyopaque, local_idx: u32) RuntimeError!LazyCompiledFunc = null,
-
-    pub fn slotState(self: *const LazyJitState, local_idx: usize) SlotState {
-        if (local_idx >= self.slot_states.len) return .inactive;
-        const state: SlotState = @fromBackingInt(@intCast(self.slot_states[local_idx].load(.acquire)));
-        return state;
-    }
-
-    fn resolveLocalAddr(self: *LazyJitState, local_idx: usize) RuntimeError!?[*]const u8 {
-        if (local_idx >= self.slot_states.len) return null;
-
-        const slot = &self.slot_states[local_idx];
-        var spins: u32 = 0;
-        while (true) {
-            const state: SlotState = @fromBackingInt(@intCast(slot.load(.acquire)));
-            switch (state) {
-                .inactive => return null,
-                .ready => {
-                    const compiled = self.compiled[local_idx] orelse return error.CodeMappingFailed;
-                    return compiled.addr;
-                },
-                .pending => {
-                    if (slot.cmpxchgWeak(
-                        @backingInt(SlotState.pending),
-                        @backingInt(SlotState.compiling),
-                        .acquire,
-                        .acquire,
-                    ) != null) continue;
-
-                    const compile_ctx = self.compile_ctx orelse {
-                        slot.store(@backingInt(SlotState.pending), .release);
-                        return error.CodeMappingFailed;
-                    };
-                    const compile_fn = self.compile_fn orelse {
-                        slot.store(@backingInt(SlotState.pending), .release);
-                        return error.CodeMappingFailed;
-                    };
-                    const compiled = compile_fn(compile_ctx, @intCast(local_idx)) catch |err| {
-                        slot.store(@backingInt(SlotState.pending), .release);
-                        return err;
-                    };
-                    self.compiled[local_idx] = compiled;
-                    slot.store(@backingInt(SlotState.ready), .release);
-                    return compiled.addr;
-                },
-                .compiling => {
-                    if (spins < 1024) {
-                        spins += 1;
-                        std.atomic.spinLoopHint();
-                    } else {
-                        spins = 0;
-                        std.Thread.yield() catch {};
-                    }
-                },
-            }
-        }
-    }
-
-    fn free(self: *LazyJitState, allocator: std.mem.Allocator) void {
-        for (self.compiled) |maybe| {
-            if (maybe) |c| {
-                platform.munmap(@constCast(c.addr), c.size);
-                JitCodeCache.unregister(c.size);
-            }
-        }
-        if (self.trampoline_pool) |pool| {
-            pool.deinit(allocator);
-            allocator.destroy(pool);
-        }
-        allocator.free(self.slot_states);
-        allocator.free(self.compiled);
-        if (self.trampolines.len > 0) allocator.free(self.trampolines);
-    }
-};
-
-fn resolveLazyCompiledAddr(inst: *AotInstance, local_idx: u32) ?[*]const u8 {
-    if (comptime !config.lazy_jit) return null;
-    if (local_idx >= inst.module.func_count) return null;
-
-    const addr = (inst.lazy_jit.resolveLocalAddr(local_idx) catch return null) orelse return null;
-
+/// Atomically publish a newly compiled (Tier-0 or Tier-1) local function
+/// address into `inst.funcptrs` and any matching table backing entries.
+pub fn publishTieredAddr(ctx_opaque: *anyopaque, local_idx: u32, new_addr: usize) void {
+    const inst: *AotInstance = @ptrCast(@alignCast(ctx_opaque));
     const func_idx = inst.module.import_function_count + local_idx;
     if (func_idx < inst.funcptrs.len) {
-        inst.funcptrs[func_idx] = @intFromPtr(addr);
+        @atomicStore(usize, &inst.funcptrs[func_idx], new_addr, .release);
     }
+    for (inst.tables) |tbl| {
+        tbl.lock();
+        defer tbl.unlock();
+        const n = @min(tbl.native_backing.len, tbl.elements.len);
+        for (0..n) |k| {
+            const elem = tbl.elements[k];
+            if (elem.aot_inst == @as(?*anyopaque, @ptrCast(inst)) and
+                elem.value == .funcref and elem.value.funcref == func_idx)
+            {
+                @atomicStore(usize, &tbl.native_backing[k], new_addr, .release);
+            }
+        }
+    }
+}
 
-    return addr;
+pub fn tierTriggerHelper(vmctx: *VmCtx, local_idx: u32) callconv(.c) void {
+    if (comptime config.unikraft_jit) return;
+    if (vmctx.instance_ptr == 0) return;
+    const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
+    inst.tiering.enqueueTier1(local_idx);
+}
+
+fn resolveDynamicLocalAddr(inst: *AotInstance, func_idx: u32) RuntimeError!?[*]const u8 {
+    const import_count = inst.module.import_function_count;
+    if (func_idx < import_count) return null;
+    const local_idx: usize = @intCast(func_idx - import_count);
+    if (comptime !config.unikraft_jit) {
+        if (inst.tiering.isActive()) {
+            if (try inst.tiering.resolveLocalAddr(local_idx)) |addr| return addr;
+        }
+    }
+    if (comptime config.lazy_jit) {
+        if (try inst.lazy_jit.resolveLocalAddr(local_idx)) |addr| {
+            if (func_idx < inst.funcptrs.len) @atomicStore(usize, &inst.funcptrs[func_idx], @intFromPtr(addr), .release);
+            return addr;
+        }
+    }
+    return null;
 }
 
 pub fn lazyCompileHelper(vmctx: *VmCtx, local_idx: u32) callconv(.c) usize {
-    if (comptime !config.lazy_jit) return 0;
     if (vmctx.instance_ptr == 0) return 0;
     const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
-    const addr = resolveLazyCompiledAddr(inst, local_idx) orelse return 0;
+    if (local_idx >= inst.module.func_count) return 0;
+    const func_idx = inst.module.import_function_count + local_idx;
+    const addr = (resolveDynamicLocalAddr(inst, func_idx) catch return 0) orelse return 0;
     return @intFromPtr(addr);
 }
 
@@ -2177,6 +2049,7 @@ pub const AotInstance = struct {
     /// comment). `void` (zero size, zero cost) in every build except
     /// `-Dlazy_jit=true`.
     lazy_jit: if (config.lazy_jit) LazyJitState else void = if (config.lazy_jit) .{} else {},
+    tiering: if (!config.unikraft_jit) TieringState else void = if (!config.unikraft_jit) .{} else {},
     /// True when the matching `memories[i]` entry was allocated by this
     /// instance. Borrowed imported-memory overrides leave this false, but are
     /// still retain()'d on borrow and release()'d on destroy.
@@ -2952,6 +2825,9 @@ pub fn cloneForThread(
 /// Destroy an AOT instance, freeing all allocated resources.
 pub fn destroy(inst: *AotInstance) void {
     const allocator = inst.allocator;
+    if (comptime !config.unikraft_jit) {
+        inst.tiering.deinit(allocator);
+    }
     if (comptime config.lib_wasi_threads) {
         if (inst.code_mapping) |mapping| mapping.release();
     } else if (inst.code_base) |base| {
@@ -3071,7 +2947,21 @@ fn refreshVmCtxForInstance(inst: *AotInstance, globals_buf: ?[]u8) void {
         vmctx.ptr_to_sig_ptr = 0;
         vmctx.ptr_to_sig_len = 0;
     }
-    vmctx.lazy_compile_fn = if (comptime config.lazy_jit) @intFromPtr(&lazyCompileHelper) else 0;
+    vmctx.lazy_compile_fn = if (comptime !config.unikraft_jit)
+        (if (config.lazy_jit or inst.tiering.isActive()) @intFromPtr(&lazyCompileHelper) else 0)
+    else
+        0;
+    if (comptime !config.unikraft_jit) {
+        if (inst.tiering.hot_counters.len > 0) {
+            vmctx.tier_counters_ptr = @intFromPtr(inst.tiering.hot_counters.ptr);
+            vmctx.tier_trigger_fn = @intFromPtr(&tierTriggerHelper);
+            vmctx.tier_counters_len = @intCast(inst.tiering.hot_counters.len);
+        } else {
+            vmctx.tier_counters_ptr = 0;
+            vmctx.tier_trigger_fn = 0;
+            vmctx.tier_counters_len = 0;
+        }
+    }
     vmctx.cancel_point_fn = @intFromPtr(&aotCancelPoint);
     vmctx.memory_init_fn = @intFromPtr(&memoryInitHelper);
     vmctx.data_drop_fn = @intFromPtr(&dataDropHelper);
@@ -4047,18 +3937,7 @@ fn getCallableAddr(inst: *const AotInstance, func_idx: u32) ?[*]const u8 {
 /// resident-byte accounting cover both eager module text blobs and
 /// deferred lazy-JIT function bodies.
 pub fn mapTrackedExecutableCode(code: []const u8) RuntimeError!LazyCompiledFunc {
-    try JitCodeCache.checkBudget(code.len);
-
-    // #858: `platform.mapExecutableCode` owns the W^X mapping strategy
-    // (plain RW→RX `mprotect` on most targets; `MAP_JIT` +
-    // per-thread `pthread_jit_write_protect_np` toggling on macOS
-    // aarch64, where a post-hoc `mprotect` can't re-grant exec on a
-    // MAP_JIT region) and flushes the instruction cache internally, so
-    // callers no longer need an arch-specific `icacheFlush` branch of
-    // their own.
-    const mapped = platform.mapExecutableCode(code) orelse return error.CodeMappingFailed;
-    JitCodeCache.register(code.len);
-    return .{ .addr = mapped, .size = code.len };
+    return tiering_mod.mapTrackedExecutableCode(code);
 }
 
 /// Map the module's native code into executable memory.
@@ -4306,17 +4185,7 @@ pub fn callFunc(inst: *AotInstance, func_idx: u32, comptime Result: type) Runtim
     // `callFuncScalar`'s matching logic and `LazyJitState.resolveLocalAddr`'s
     // doc comment) before falling back to the instance's already-published
     // callable-pointer table.
-    var lazy_resolved_addr: ?[*]const u8 = null;
-    if (comptime config.lazy_jit) {
-        const import_count = inst.module.import_function_count;
-        if (func_idx >= import_count) {
-            const local_idx: usize = @intCast(func_idx - import_count);
-            lazy_resolved_addr = try inst.lazy_jit.resolveLocalAddr(local_idx);
-            if (lazy_resolved_addr) |addr| {
-                if (func_idx < inst.funcptrs.len) inst.funcptrs[func_idx] = @intFromPtr(addr);
-            }
-        }
-    }
+    const lazy_resolved_addr = try resolveDynamicLocalAddr(inst, func_idx);
 
     const addr = lazy_resolved_addr orelse (getCallableAddr(inst, func_idx) orelse {
         if (inst.code_base == null) return error.CodeMappingFailed;
@@ -4729,7 +4598,7 @@ pub fn globalValueToI64(inst: *const AotInstance, v: types.Value) i64 {
         .funcref, .nonfuncref => |maybe| blk: {
             const idx = maybe orelse break :blk 0;
             if (idx >= inst.funcptrs.len) break :blk 0;
-            break :blk @as(i64, @bitCast(@as(u64, inst.funcptrs[idx])));
+            break :blk @as(i64, @bitCast(@as(u64, @atomicLoad(usize, &inst.funcptrs[idx], .acquire))));
         },
         // externref values are opaque host-supplied integer tags. The
         // wasm-spec test suite uses `(ref.extern 0)` as a non-null handle,
@@ -4788,17 +4657,17 @@ fn valueToRawBits(inst: *const AotInstance, pt: types.ValType, v: types.Value) S
         },
         // funcref in AOT is the native code pointer, not the wasm func
         // index. Translate the test-harness `.funcref = <idx>` form to
-        // `inst.funcptrs[idx]` so the callee can `call r11` it directly.
+        // `@atomicLoad(usize, &inst.funcptrs[idx], .acquire)` so the callee can `call r11` it directly.
         .funcref => switch (v) {
             .funcref => |maybe| blk: {
                 const idx = maybe orelse break :blk 0;
                 if (idx >= inst.funcptrs.len) return error.InvalidArgType;
-                break :blk @as(u64, inst.funcptrs[idx]);
+                break :blk @as(u64, @atomicLoad(usize, &inst.funcptrs[idx], .acquire));
             },
             .nonfuncref => |maybe| blk: {
                 const idx = maybe orelse break :blk 0;
                 if (idx >= inst.funcptrs.len) return error.InvalidArgType;
-                break :blk @as(u64, inst.funcptrs[idx]);
+                break :blk @as(u64, @atomicLoad(usize, &inst.funcptrs[idx], .acquire));
             },
             else => error.InvalidArgType,
         },
@@ -4820,8 +4689,13 @@ fn valueToRawBits(inst: *const AotInstance, pt: types.ValType, v: types.Value) S
 /// when no matching function exists (will compare unequal to any index).
 fn funcPtrToIndex(inst: *const AotInstance, ptr: u64) ?u64 {
     if (ptr == 0) return null;
-    for (inst.funcptrs, 0..) |fp, i| {
-        if (@as(u64, fp) == ptr) return @as(u64, @intCast(i));
+    for (inst.funcptrs, 0..) |*fp, i| {
+        if (@as(u64, @atomicLoad(usize, fp, .acquire)) == ptr) return @as(u64, @intCast(i));
+    }
+    if (comptime !config.unikraft_jit) {
+        if (inst.tiering.findLocalByAddr(@intCast(ptr))) |lidx| {
+            return @as(u64, inst.module.import_function_count + lidx);
+        }
     }
     return ptr;
 }
@@ -4877,17 +4751,7 @@ pub fn callFuncScalar(
     // function is lazy-eligible (e.g. this spike's own test fixture) never
     // maps any code up front, so `code_base` legitimately stays null until
     // the first lazy compile publishes a `ready` slot.
-    var lazy_resolved_addr: ?[*]const u8 = null;
-    if (comptime config.lazy_jit) {
-        const import_count = inst.module.import_function_count;
-        if (func_idx >= import_count) {
-            const local_idx: usize = @intCast(func_idx - import_count);
-            lazy_resolved_addr = try inst.lazy_jit.resolveLocalAddr(local_idx);
-            if (lazy_resolved_addr) |addr| {
-                if (func_idx < inst.funcptrs.len) inst.funcptrs[func_idx] = @intFromPtr(addr);
-            }
-        }
-    }
+    const lazy_resolved_addr = try resolveDynamicLocalAddr(inst, func_idx);
 
     const addr = lazy_resolved_addr orelse (getCallableAddr(inst, func_idx) orelse {
         if (inst.code_base == null) return error.CodeMappingFailed;
@@ -6211,7 +6075,10 @@ test "VmCtx layout: fields at expected offsets" {
     try std.testing.expectEqual(@as(usize, 456), @offsetOf(VmCtx, "data_drop_fn"));
     try std.testing.expectEqual(@as(usize, 464), @offsetOf(VmCtx, "cancel_group_token"));
     try std.testing.expectEqual(@as(usize, 472), @offsetOf(VmCtx, "func_table_type_backing_ptr"));
-    try std.testing.expectEqual(@as(usize, 480), @sizeOf(VmCtx));
+    try std.testing.expectEqual(@as(usize, 480), @offsetOf(VmCtx, "tier_counters_ptr"));
+    try std.testing.expectEqual(@as(usize, 488), @offsetOf(VmCtx, "tier_trigger_fn"));
+    try std.testing.expectEqual(@as(usize, 496), @offsetOf(VmCtx, "tier_counters_len"));
+    try std.testing.expectEqual(@as(usize, 504), @sizeOf(VmCtx));
 }
 
 test "VmCtx layout: AotInstance.vmctx is 4096-byte page-aligned" {

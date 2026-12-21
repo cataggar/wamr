@@ -2333,6 +2333,26 @@ pub fn build(b: *std.Build) void {
     test_jit_step.dependOn(&run_cli_sandbox_blocking_tests.step);
     wasi_threads_test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
 
+    // #1138: single-pass x86-64 baseline JIT (Tier 0) & background SSA
+    // tiering (Tier 1) unit, differential, trap, concurrency, and latency tests.
+    const baseline_jit_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/baseline_jit_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    baseline_jit_module.addImport("wamr", lib_module);
+    baseline_jit_module.addAnonymousImport("coremark_wasm", .{
+        .root_source_file = b.path("tests/benchmarks/coremark/coremark_wasi.wasm"),
+    });
+    const baseline_jit_tests = b.addTest(.{
+        .root_module = baseline_jit_module,
+    });
+    const run_baseline_jit_tests = b.addRunArtifact(baseline_jit_tests);
+    test_step.dependOn(&run_baseline_jit_tests.step);
+    test_jit_step.dependOn(&run_baseline_jit_tests.step);
+    test_lazy_jit_step.dependOn(&run_baseline_jit_tests.step);
+    b.step("test-baseline-jit", "Run Tier-0 baseline & Tier-1 tiering JIT tests").dependOn(&run_baseline_jit_tests.step);
+
     // #862/#890: lazy-JIT design-spike prototype (leaf functions only,
     // x86_64/aarch64). Self-skips via `config.lazy_jit`/arch checks when
     // not built with `-Djit=true -Dlazy_jit=true`.

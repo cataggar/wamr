@@ -210,6 +210,15 @@ pub fn getSavedInitialAffinity() ?LinuxInitialAffinity {
     return saved_initial_affinity;
 }
 
+/// Restore the initial process CPU affinity mask on the calling thread
+/// (e.g. a background JIT worker spawned after `pinProcessToPrimaryCpu`).
+pub fn restoreInitialAffinityForCurrentThread() void {
+    if (comptime builtin.os.tag != .linux) return;
+    const aff = getSavedInitialAffinity() orelse return;
+    if (aff.count <= 1) return;
+    std.os.linux.sched_setaffinity(0, &aff.set) catch {};
+}
+
 pub fn pinProcessToPrimaryCpu() void {
     if (comptime builtin.os.tag != .linux) return;
     const aff = captureInitialAffinity() orelse return;

@@ -264,7 +264,7 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
 }
 
 /// Lower a single Wasm function into IR.
-fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.FuncType, wasm_module: *const types.WasmModule, allocator: std.mem.Allocator) LowerError!ir.IrFunction {
+pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.FuncType, wasm_module: *const types.WasmModule, allocator: std.mem.Allocator) LowerError!ir.IrFunction {
     const param_count: u32 = @intCast(func_type.params.len);
     const result_count: u32 = @intCast(func_type.results.len);
 
@@ -3607,8 +3607,7 @@ fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.FuncTy
                 // `ref.null <reftype>`. Reftype byte is skipped — a null
                 // reference is represented as an i64 zero regardless of the
                 // specific reference flavor (funcref vs externref).
-                _ = code[ip];
-                ip += 1;
+                _ = readI64(code, &ip);
                 const dest = ir_func.newVReg();
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .iconst_64 = 0 }, .dest = dest, .type = .i64 });
                 try vreg_stack.append(allocator, dest);
@@ -3931,7 +3930,7 @@ fn skipOperands(code: []const u8, ip: *usize, op: Opcode) void {
             _ = readU32(code, ip); // offset
         },
         // Reference-type ops with immediates
-        .ref_null => ip.* += 1, // one reftype byte
+        .ref_null => _ = readI64(code, ip),
         .ref_func => _ = readU32(code, ip),
         .select_t => {
             const cnt = readU32(code, ip);

@@ -176,19 +176,7 @@ fn runVersion(io: std.Io, args: []const []const u8) !u8 {
     return 0;
 }
 
-/// #860: default optimization-pass preset for the in-process JIT compile
-/// path (`wamr run`/`wamr serve` under `-Djit=true`). The JIT compiles
-/// synchronously on every invocation — compile latency is part of the
-/// user-visible cold start — unlike `wamrc compile`, whose `.cwasm` is
-/// written once and reused across many runs. Default to `.fast` (skips
-/// the passes that mainly pay off on long-running steady-state code:
-/// global value numbering, loop-invariant hoisting, dominator-based
-/// redundant-load forwarding, tail duplication, loop-bounds-check
-/// hoisting/elision — see `passes.jit_fast_passes` for the full
-/// rationale). Set `WAMR_JIT_FULL_OPT` to a non-empty / non-`0` /
-/// non-`false` value to opt back into the full pipeline (better
-/// steady-state throughput, higher compile latency) for both call
-/// sites below.
+/// Optimization-pass preset for in-process JIT (`WAMR_JIT_FULL_OPT=1` selects `.full`).
 fn jitPassPresetFromEnv(env: *const std.process.Environ.Map) wamr.passes.PassPreset {
     const v = env.get("WAMR_JIT_FULL_OPT") orelse return .fast;
     const on = !(v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false"));
@@ -462,6 +450,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             benchmark_wasi_thread_manager_enabled,
             sandbox,
             invoke_spec,
+            null,
         );
     }
 
@@ -577,12 +566,16 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             const rc = cli_invoke.validateCoreWasm(allocator, wasm_data, spec);
             if (rc != 0) return rc;
         }
+        const requested_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map);
+        const tier: wamr.component_aot_compile.JitTier = if (sandbox.fuel != null) .ssa else requested_tier;
         const cwasm = wamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{
             .pass_preset = jitPassPresetFromEnv(init.environ_map),
             .fuel_points = sandbox.fuel != null,
             .cancel_points = sandbox.timeout_ms != null,
+            .jit_tier = tier,
+            .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
         }) catch |err| {
-            std.debug.print("Error: JIT compile of '{s}' failed: {s}\n", .{ path, @errorName(err) });
+            std.debug.print("Error: JIT compile of {s} failed: {s}\n", .{ path, @errorName(err) });
             return 1;
         };
         defer allocator.free(cwasm);
@@ -597,6 +590,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             benchmark_wasi_thread_manager_enabled,
             sandbox,
             invoke_spec,
+            if (tier == .tiered) wasm_data else null,
         );
     }
 
@@ -1073,14 +1067,10 @@ fn loadComponentManifestOrPrint(
         };
         if (!exists) {
             if (comptime wamr.config.jit) {
-                // #854: in-process JIT. Compile every core module of
-                // the component in memory and instantiate directly —
-                // no manifest, no `.cwasm` files written to disk.
-                // #860: default to the fast/baseline compile preset
-                // (see `jitPassPresetFromEnv`) rather than `wamrc
-                // compile`'s steady-state-optimized default.
                 const in_mem = wamr.component_aot_compile.precompileComponentInMemory(allocator, wasm_data, .{
                     .pass_preset = jitPassPresetFromEnv(init.environ_map),
+                    .jit_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map),
+                    .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
                     .lazy_jit = comptime wamr.config.lazy_jit and builtin.cpu.arch == .x86_64,
                     .fuel_points = sandbox.fuel != null,
                     .cancel_points = sandbox.timeout_ms != null,
@@ -1892,6 +1882,7 @@ fn runAot(
     benchmark_wasi_thread_manager_enabled: bool,
     sandbox: cli_sandbox.SandboxFlags,
     invoke_spec: ?cli_invoke.InvokeSpec,
+    jit_tier_wasm: ?[]const u8,
 ) u8 {
     wamr.shared_memory.pinProcessToPrimaryCpu();
     if (comptime aot_supported) {
@@ -1906,6 +1897,7 @@ fn runAot(
             benchmark_wasi_thread_manager_enabled,
             sandbox,
             invoke_spec,
+            jit_tier_wasm,
         );
     } else {
         std.debug.print("Error: AOT execution not supported on this architecture\n", .{});
@@ -1924,6 +1916,7 @@ fn runAotReal(
     benchmark_wasi_thread_manager_enabled: bool,
     sandbox: cli_sandbox.SandboxFlags,
     invoke_spec: ?cli_invoke.InvokeSpec,
+    jit_tier_wasm: ?[]const u8,
 ) u8 {
     const aot_loader = wamr.aot_loader;
     const aot_runtime = wamr.aot_runtime;
@@ -2023,6 +2016,16 @@ fn runAotReal(
         std.debug.print("Error: failed to map code as executable: {}\n", .{err});
         return 1;
     };
+    if (comptime wamr.config.jit) {
+        if (jit_tier_wasm) |raw_wasm| {
+            wamr.component_jit_tiering.attachTiering(aot_inst, raw_wasm, .{
+                .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(environ_map),
+            }, allocator) catch |err| {
+                std.debug.print("Error: failed to attach tiered JIT: {s}\n", .{@errorName(err)});
+                return 1;
+            };
+        }
+    }
 
     // 3. Retain the process-scoped WASI state on the AOT execution context.
     aot_inst.attachProcessState(ctx.processStateRef());
