@@ -16,6 +16,7 @@ const loader_mod = @import("../runtime/interpreter/loader.zig");
 const instance_mod = @import("../runtime/interpreter/instance.zig");
 const interp = @import("../runtime/interpreter/interp.zig");
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
+const timeout_watchdog = @import("../runtime/common/timeout_watchdog.zig");
 const comp_types = @import("../component/types.zig");
 const comp_loader = @import("../component/loader.zig");
 const comp_instance = @import("../component/instance.zig");
@@ -36,6 +37,48 @@ pub const ImportProvider = struct {
 pub const host = @import("host.zig");
 pub const HostContext = host.HostContext;
 pub const HostImports = host.HostImports;
+
+/// Sandboxing resource limits for embedding untrusted WebAssembly modules.
+///
+/// Use `SandboxOptions.safe_default` for finite fuel, linear memory, and table
+/// bounds suitable for untrusted guest execution, or `SandboxOptions.unmetered`
+/// to explicitly opt out of host-imposed resource caps.
+pub const SandboxOptions = struct {
+    /// Deterministic instruction fuel budget (`null` = unmetered).
+    fuel: ?u64 = null,
+    /// Optional cooperative wall-clock timeout in milliseconds (`null` = none).
+    timeout_ms: ?u64 = null,
+    /// Maximum linear memory size in bytes (`null` = module/spec default).
+    max_memory_bytes: ?u64 = null,
+    /// Maximum table element count (`null` = module/spec default).
+    max_table_elements: ?u32 = null,
+
+    /// Bounded-by-default preset for untrusted guest modules:
+    ///   * 10,000,000 instructions of fuel
+    ///   * 16 MiB maximum linear memory (256 Wasm pages)
+    ///   * 10,000 maximum table elements
+    pub const safe_default: SandboxOptions = .{
+        .fuel = 10_000_000,
+        .timeout_ms = null,
+        .max_memory_bytes = 16 * 1024 * 1024,
+        .max_table_elements = 10_000,
+    };
+
+    /// Explicit opt-out: no host-imposed fuel, timeout, memory, or table caps.
+    pub const unmetered: SandboxOptions = .{
+        .fuel = null,
+        .timeout_ms = null,
+        .max_memory_bytes = null,
+        .max_table_elements = null,
+    };
+
+    /// Convert `max_memory_bytes` to whole 64 KiB Wasm pages without overflow.
+    pub fn maxMemoryPages(self: SandboxOptions) ?u32 {
+        const bytes = self.max_memory_bytes orelse return null;
+        const pages = bytes / types.MemoryInstance.page_size;
+        return @intCast(@min(pages, @as(u64, std.math.maxInt(u32))));
+    }
+};
 
 /// The WAMR runtime — manages the lifecycle of modules and instances.
 pub const Runtime = struct {
@@ -82,6 +125,22 @@ pub const Module = struct {
     pub fn instantiate(self: *Module) !Instance {
         const inst = try instance_mod.instantiate(&self.inner, self.allocator);
         return .{ .inner = inst, .allocator = self.allocator };
+    }
+
+    /// Instantiate this module with sandboxing limits (fuel, timeout, linear
+    /// memory cap, and table element cap). Prefer `SandboxOptions.safe_default`
+    /// for untrusted modules or `SandboxOptions.unmetered` to opt out.
+    pub fn instantiateWithSandbox(self: *Module, sandbox: SandboxOptions) !Instance {
+        const inst = try instance_mod.instantiateWithOptions(&self.inner, self.allocator, .{
+            .defer_start = true,
+            .max_memory_pages = sandbox.maxMemoryPages(),
+            .max_table_elements = sandbox.max_table_elements,
+        });
+        errdefer instance_mod.destroy(inst);
+        if (self.inner.start_function != null) {
+            try executeStartWithSandbox(inst, sandbox);
+        }
+        return .{ .inner = inst, .allocator = self.allocator, .sandbox = sandbox };
     }
 
     /// Instantiate with pre-resolved imports.
@@ -195,10 +254,62 @@ pub const ComponentInstance = struct {
     }
 };
 
+const SandboxCancelTarget = struct {
+    flag: *std.atomic.Value(u32),
+    inst: *types.ModuleInstance,
+
+    fn trigger(ctx: ?*anyopaque) void {
+        const self: *SandboxCancelTarget = @ptrCast(@alignCast(ctx.?));
+        self.flag.store(1, .release);
+        for (self.inst.memories) |mem| _ = mem.cancelWaiters() catch {};
+    }
+};
+
+fn executeStartWithSandbox(inst: *types.ModuleInstance, sandbox: SandboxOptions) !void {
+    var cancel_flag = std.atomic.Value(u32).init(0);
+    var target = SandboxCancelTarget{ .flag = &cancel_flag, .inst = inst };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var wd = timeout_watchdog.Watchdog.init(io);
+    try wd.start(sandbox.timeout_ms, SandboxCancelTarget.trigger, @ptrCast(&target), true);
+    defer {
+        wd.stop();
+        for (inst.memories) |mem| mem.resetWaiterCancel();
+    }
+    instance_mod.runStartFunctionWithOptions(inst, .{
+        .fuel = sandbox.fuel orelse std.math.maxInt(u64),
+        .cancel_flag = if (sandbox.timeout_ms != null) &cancel_flag else null,
+    }) catch |err| {
+        wd.stop();
+        if (wd.didTimeout()) return error.ExecutionTimedOut;
+        return err;
+    };
+}
+
+fn executeFuncWithSandbox(env: *ExecEnv, func_idx: u32, sandbox: SandboxOptions) !void {
+    var cancel_flag = std.atomic.Value(u32).init(0);
+    var target = SandboxCancelTarget{ .flag = &cancel_flag, .inst = env.module_inst };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var wd = timeout_watchdog.Watchdog.init(io);
+    try wd.start(sandbox.timeout_ms, SandboxCancelTarget.trigger, @ptrCast(&target), true);
+    defer {
+        wd.stop();
+        for (env.module_inst.memories) |mem| mem.resetWaiterCancel();
+    }
+    interp.executeFunctionWithOptions(env, func_idx, .{
+        .fuel = sandbox.fuel orelse std.math.maxInt(u64),
+        .cancel_flag = if (sandbox.timeout_ms != null) &cancel_flag else null,
+    }) catch |err| {
+        wd.stop();
+        if (wd.didTimeout()) return error.ExecutionTimedOut;
+        return err;
+    };
+}
+
 /// A running WebAssembly module instance.
 pub const Instance = struct {
     inner: *types.ModuleInstance,
     allocator: std.mem.Allocator,
+    sandbox: ?SandboxOptions = null,
 
     pub fn deinit(self: *Instance) void {
         instance_mod.destroy(self.inner);
@@ -207,6 +318,7 @@ pub const Instance = struct {
     /// Call an exported function with typed arguments, returning typed results.
     /// Caller owns the returned slice and must free it with `self.allocator`.
     pub fn call(self: *Instance, name: []const u8, args: []const types.Value) ![]types.Value {
+        if (self.sandbox) |sb| return self.callWithSandbox(name, args, sb);
         const exp = self.inner.module.findExport(name, .function) orelse return error.FunctionNotFound;
         const func_idx = exp.index;
 
@@ -218,6 +330,42 @@ pub const Instance = struct {
         }
 
         try interp.executeFunction(env, func_idx);
+
+        const module = self.inner.module;
+        const func_type = module.getFuncType(func_idx) orelse return error.FunctionNotFound;
+        const result_count = func_type.results.len;
+
+        var results = try self.allocator.alloc(types.Value, result_count);
+        errdefer self.allocator.free(results);
+
+        var i: usize = result_count;
+        while (i > 0) {
+            i -= 1;
+            results[i] = try env.pop();
+        }
+
+        return results;
+    }
+
+    /// Call an exported function with explicit sandboxing limits (`fuel`, `timeout_ms`).
+    /// Caller owns the returned slice and must free it with `self.allocator`.
+    pub fn callWithSandbox(
+        self: *Instance,
+        name: []const u8,
+        args: []const types.Value,
+        sandbox: SandboxOptions,
+    ) ![]types.Value {
+        const exp = self.inner.module.findExport(name, .function) orelse return error.FunctionNotFound;
+        const func_idx = exp.index;
+
+        var env = try ExecEnv.create(self.inner, 4096, self.allocator);
+        defer env.destroy();
+
+        for (args) |arg| {
+            try env.push(arg);
+        }
+
+        try executeFuncWithSandbox(env, func_idx, sandbox);
 
         const module = self.inner.module;
         const func_type = module.getFuncType(func_idx) orelse return error.FunctionNotFound;
@@ -253,7 +401,11 @@ pub const Instance = struct {
             try env.pushI32(arg);
         }
 
-        try interp.executeFunction(env, func_idx);
+        if (self.sandbox) |sb| {
+            try executeFuncWithSandbox(env, func_idx, sb);
+        } else {
+            try interp.executeFunction(env, func_idx);
+        }
 
         return env.popI32();
     }
@@ -593,4 +745,92 @@ test "wamr: ComponentInstance callTyped and linkImports via canon.makeHostFunc" 
 
     const out2 = try inst.callTypedWithOptions(fn (i32, i32) i32, .{ .arch = .wasm32 }, "calc", .{ 8, 9 });
     try testing.expectEqual(@as(i32, 77), out2);
+}
+
+test "wamr: SandboxOptions.safe_default vs unmetered enforces fuel, memory, and table limits" {
+    try testing.expect(SandboxOptions.safe_default.fuel != null);
+    try testing.expect(SandboxOptions.safe_default.max_memory_bytes != null);
+    try testing.expect(SandboxOptions.safe_default.max_table_elements != null);
+    try testing.expectEqual(@as(?u64, null), SandboxOptions.unmetered.fuel);
+    try testing.expectEqual(@as(?u64, null), SandboxOptions.unmetered.max_memory_bytes);
+    try testing.expectEqual(@as(?u32, null), SandboxOptions.unmetered.max_table_elements);
+    try testing.expectEqual(@as(?u32, 256), SandboxOptions.safe_default.maxMemoryPages());
+
+    // Module with infinite loop export "spin", memory(1) + "grow_mem", table(1) + "grow_tbl"
+    const loop_wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // type section: () -> ()
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        // func section: 1 func (type 0)
+        0x03, 0x02,
+        0x01, 0x00,
+        // export section: "spin" -> func 0
+        0x07, 0x08, 0x01, 0x04, 's',  'p',
+        'i',  'n',  0x00, 0x00,
+        // code section: loop br 0 end end
+        0x0A, 0x09, 0x01, 0x07,
+        0x00, 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x0B,
+    };
+    var runtime = Runtime.init(testing.allocator);
+    defer runtime.deinit();
+    var loop_mod = try runtime.loadModule(&loop_wasm);
+    defer loop_mod.deinit();
+
+    // safe_default stops infinite loop via finite fuel
+    var safe_inst = try loop_mod.instantiateWithSandbox(.{
+        .fuel = 1000,
+        .max_memory_bytes = SandboxOptions.safe_default.max_memory_bytes,
+        .max_table_elements = SandboxOptions.safe_default.max_table_elements,
+    });
+    defer safe_inst.deinit();
+    try testing.expectError(error.OutOfFuel, safe_inst.callVoid("spin", &.{}));
+
+    // callWithSandbox enforces timeout cleanly
+    var unmetered_inst = try loop_mod.instantiateWithSandbox(.unmetered);
+    defer unmetered_inst.deinit();
+    try testing.expectError(error.ExecutionTimedOut, unmetered_inst.callWithSandbox("spin", &.{}, .{ .timeout_ms = 30 }));
+
+    // Module with (memory 1), (table 2 funcref), grow_mem(i32)->i32, grow_tbl(i32)->i32
+    const res_wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // type section: (i32) -> (i32)
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7F,
+        // func section: 2 funcs (type 0, type 0)
+        0x03, 0x03, 0x02, 0x00, 0x00,
+        // table section: 1 funcref table min=2 no max
+        0x04, 0x04, 0x01,
+        0x70, 0x00, 0x02,
+        // memory section: 1 memory min=1 no max
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        // export section: "grow_mem" -> 0, "grow_tbl" -> 1
+        0x07, 0x17, 0x02, 0x08, 'g',  'r',  'o',  'w',
+        '_',  'm',  'e',  'm',  0x00, 0x00, 0x08, 'g',
+        'r',  'o',  'w',  '_',  't',  'b',  'l',  0x00,
+        0x01,
+        // code section:
+        // func 0: local.get 0; memory.grow 0; end
+        // func 1: ref.null func; local.get 0; table.grow 0; end
+        0x0A, 0x12, 0x02, 0x06, 0x00, 0x20, 0x00,
+        0x40, 0x00, 0x0B, 0x09, 0x00, 0xD0, 0x70, 0x20,
+        0x00, 0xFC, 0x0F, 0x00, 0x0B,
+    };
+    var res_mod = try runtime.loadModule(&res_wasm);
+    defer res_mod.deinit();
+
+    // Initial memory > cap is rejected
+    try testing.expectError(error.MemoryLimitExceeded, res_mod.instantiateWithSandbox(.{ .max_memory_bytes = 32768 }));
+    // Initial table > cap is rejected
+    try testing.expectError(error.TableLimitExceeded, res_mod.instantiateWithSandbox(.{ .max_table_elements = 1 }));
+
+    // Growth capped at 2 pages (128 KiB) and 4 table elements
+    var capped = try res_mod.instantiateWithSandbox(.{
+        .fuel = 100_000,
+        .max_memory_bytes = 2 * 65536,
+        .max_table_elements = 4,
+    });
+    defer capped.deinit();
+    try testing.expectEqual(@as(i32, 1), try capped.callI32("grow_mem", &.{1}));
+    try testing.expectEqual(@as(i32, -1), try capped.callI32("grow_mem", &.{1}));
+    try testing.expectEqual(@as(i32, 2), try capped.callI32("grow_tbl", &.{2}));
+    try testing.expectEqual(@as(i32, -1), try capped.callI32("grow_tbl", &.{1}));
 }

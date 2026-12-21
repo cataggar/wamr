@@ -710,6 +710,7 @@ pub const MemoryInstance = struct {
         }
         const old_pages = self.current_pages;
         const new_pages = std.math.add(u32, old_pages, delta) catch return error.MemoryGrowFailed;
+        if (new_pages > self.max_pages) return error.MemoryGrowFailed;
         if (self.memory_type.limits.max) |max| {
             if (new_pages > max) return error.MemoryGrowFailed;
         }
@@ -784,6 +785,10 @@ pub const MemoryInstance = struct {
     pub fn cancelWaiters(self: *MemoryInstance) parking_lot.BackendError!u32 {
         const control = self.shared_control orelse return 0;
         return control.cancelAll();
+    }
+
+    pub fn resetWaiterCancel(self: *MemoryInstance) void {
+        if (self.shared_control) |control| control.resetCancel();
     }
 
     pub fn cancelWaitersForEpoch(
@@ -1021,6 +1026,8 @@ const StableAotTableBacking = if (config.lib_wasi_threads) struct {
 pub const TableInstance = struct {
     table_type: TableType,
     elements: []TableElement,
+    /// Optional host-imposed cap on table element count (sandbox --max-table-elements).
+    host_max_elements: ?u32 = null,
     ref_count: stable_resource.ConditionalLifetimeRefCount =
         stable_resource.ConditionalLifetimeRefCount.init(1),
     mutex: stable_resource.ConditionalMutex(stable_resource.LockRank.core_table) = .init,
@@ -1054,6 +1061,14 @@ pub const TableInstance = struct {
         platform.Mutex
     else
         void = if (config.lib_wasi_threads) .init else {},
+
+    /// Effective upper bound on element count, combining declared Wasm max
+    /// with any host-imposed sandbox cap.
+    pub fn effectiveMaxElements(self: *const TableInstance) u64 {
+        const declared = self.table_type.limits.max orelse @as(u64, std.math.maxInt(u32));
+        if (self.host_max_elements) |cap| return @min(declared, @as(u64, cap));
+        return declared;
+    }
 
     pub fn retain(self: *TableInstance) void {
         self.ref_count.retain();

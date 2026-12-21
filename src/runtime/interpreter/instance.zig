@@ -15,6 +15,8 @@ pub const InstantiationError = error{
     OutOfMemory,
     MemoryAllocationFailed,
     TableAllocationFailed,
+    MemoryLimitExceeded,
+    TableLimitExceeded,
     InvalidInitExpr,
     DataSegmentOutOfBounds,
     ElemSegmentOutOfBounds,
@@ -58,6 +60,10 @@ pub const InstantiateOptions = struct {
     /// trampoline `host_funcs` can be wired by `linkImports` BEFORE any
     /// core `(start ...)` directive fires (issue #308).
     defer_start: bool = false,
+    /// Optional host-imposed cap on linear memory size in 64 KiB pages.
+    max_memory_pages: ?u32 = null,
+    /// Optional host-imposed cap on table element count.
+    max_table_elements: ?u32 = null,
 };
 
 /// Instantiate a module, producing a runnable ModuleInstance.
@@ -72,7 +78,7 @@ pub fn instantiateWithImports(
     allocator: std.mem.Allocator,
     import_ctx: ?ImportContext,
 ) InstantiationError!*types.ModuleInstance {
-    return instantiateImpl(module, allocator, import_ctx, null, false);
+    return instantiateImpl(module, allocator, import_ctx, null, false, null, null);
 }
 
 /// Instantiate a module with the given options. Currently the only
@@ -82,7 +88,7 @@ pub fn instantiateWithOptions(
     allocator: std.mem.Allocator,
     options: InstantiateOptions,
 ) InstantiationError!*types.ModuleInstance {
-    return instantiateImpl(module, allocator, options.import_ctx, null, options.defer_start);
+    return instantiateImpl(module, allocator, options.import_ctx, null, options.defer_start, options.max_memory_pages, options.max_table_elements);
 }
 
 /// Run the module's `start` function if one is defined. Used by callers
@@ -101,6 +107,19 @@ pub fn runStartFunction(inst: *types.ModuleInstance) InstantiationError!void {
     interp.executeFunction(env, start_idx) catch return error.StartFunctionFailed;
 }
 
+/// Run the module start function with explicit interpreter execution options
+/// (e.g. fuel budget and cooperative timeout cancellation).
+pub fn runStartFunctionWithOptions(
+    inst: *types.ModuleInstance,
+    options: interp.ExecuteOptions,
+) (interp.TrapError || error{OutOfMemory})!void {
+    const module = inst.module;
+    const start_idx = module.start_function orelse return;
+    const env = try ExecEnv.create(inst, 4096, inst.allocator);
+    defer env.destroy();
+    try interp.executeFunctionWithOptions(env, start_idx, options);
+}
+
 /// Instantiate a module with host (native) functions from a comptime HostImports table.
 /// Custom host functions take priority; unmatched imports fall back to WASI.
 pub fn instantiateWithHosts(
@@ -108,7 +127,7 @@ pub fn instantiateWithHosts(
     allocator: std.mem.Allocator,
     comptime HostImportsT: type,
 ) InstantiationError!*types.ModuleInstance {
-    return instantiateImpl(module, allocator, null, HostImportsT, false);
+    return instantiateImpl(module, allocator, null, HostImportsT, false, null, null);
 }
 
 fn instantiateImpl(
@@ -117,6 +136,8 @@ fn instantiateImpl(
     import_ctx: ?ImportContext,
     comptime HostImportsT: ?type,
     defer_start: bool,
+    max_memory_pages: ?u32,
+    max_table_elements: ?u32,
 ) InstantiationError!*types.ModuleInstance {
     if (comptime config.lib_wasi_threads) try validateWasiThreadModule(module);
 
@@ -143,10 +164,10 @@ fn instantiateImpl(
     };
     errdefer freeGcObjects(inst, allocator);
 
-    inst.memories = try allocateMemories(module, allocator, import_ctx);
+    inst.memories = try allocateMemories(module, allocator, import_ctx, max_memory_pages);
     errdefer freeMemories(inst.memories, allocator);
 
-    inst.tables = try allocateTables(module, allocator, import_ctx);
+    inst.tables = try allocateTables(module, allocator, import_ctx, max_table_elements);
     errdefer freeTables(inst.tables, allocator);
 
     inst.globals = try initializeGlobals(module, allocator, import_ctx, inst);
@@ -398,7 +419,7 @@ pub fn destroy(inst: *types.ModuleInstance) void {
 
 // ─── Allocation helpers ─────────────────────────────────────────────────────
 
-fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext) InstantiationError![]*types.MemoryInstance {
+fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext, max_memory_pages: ?u32) InstantiationError![]*types.MemoryInstance {
     const import_count = module.import_memory_count;
     const total_count = import_count + @as(u32, @intCast(module.memories.len));
     if (total_count == 0) return &.{};
@@ -416,6 +437,9 @@ fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocato
             if (ctx.memories.len >= import_count) {
                 for (0..import_count) |i| {
                     const m = ctx.memories[i];
+                    if (max_memory_pages) |cap| {
+                        if (m.pageCount() > cap) return error.MemoryLimitExceeded;
+                    }
                     @constCast(m).retain();
                     mems[i] = @constCast(m);
                     initialized += 1;
@@ -431,18 +455,32 @@ fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocato
     // Heap-allocate local memories
     for (module.memories, 0..) |mem_type, i| {
         if (mem_type.is_shared) {
-            mems[import_count + i] = types.MemoryInstance.createShared(mem_type, allocator) catch
+            var effective_type = mem_type;
+            if (max_memory_pages) |cap| {
+                if (effective_type.limits.min > cap) return error.MemoryLimitExceeded;
+                if (effective_type.limits.max) |m| {
+                    effective_type.limits.max = @min(m, @as(u64, cap));
+                }
+            }
+            mems[import_count + i] = types.MemoryInstance.createShared(effective_type, allocator) catch
                 return error.MemoryAllocationFailed;
             initialized += 1;
             continue;
         }
 
+        if (max_memory_pages) |cap| {
+            if (mem_type.limits.min > cap) return error.MemoryLimitExceeded;
+        }
         if (mem_type.limits.min > types.MemoryInstance.max_addressable_pages)
             return error.MemoryAllocationFailed;
         const min_pages: u32 = @intCast(mem_type.limits.min);
+        const host_cap: u64 = if (max_memory_pages) |cap|
+            @min(@as(u64, cap), types.MemoryInstance.max_addressable_pages)
+        else
+            types.MemoryInstance.max_addressable_pages;
         const max_pages: u32 = @intCast(@min(
             mem_type.limits.max orelse 65536,
-            types.MemoryInstance.max_addressable_pages,
+            host_cap,
         ));
         if (types.MemoryInstance.createReserved(mem_type, min_pages, max_pages, allocator)) |mem| {
             mems[import_count + i] = mem;
@@ -473,7 +511,7 @@ fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocato
     return mems;
 }
 
-fn allocateTables(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext) InstantiationError![]*types.TableInstance {
+fn allocateTables(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext, max_table_elements: ?u32) InstantiationError![]*types.TableInstance {
     const import_count = module.import_table_count;
     const total_count = import_count + @as(u32, @intCast(module.tables.len));
     if (total_count == 0) return &.{};
@@ -491,6 +529,9 @@ fn allocateTables(module: *const types.WasmModule, allocator: std.mem.Allocator,
             if (ctx.tables.len >= import_count) {
                 for (0..import_count) |i| {
                     const t = ctx.tables[i];
+                    if (max_table_elements) |cap| {
+                        if (t.elements.len > cap) return error.TableLimitExceeded;
+                    }
                     @constCast(t).retain();
                     tables[i] = @constCast(t);
                     initialized += 1;
@@ -505,6 +546,9 @@ fn allocateTables(module: *const types.WasmModule, allocator: std.mem.Allocator,
 
     // Heap-allocate local tables
     for (module.tables, 0..) |table_type, i| {
+        if (max_table_elements) |cap| {
+            if (table_type.limits.min > cap) return error.TableLimitExceeded;
+        }
         const min_elems: usize = @intCast(@min(table_type.limits.min, std.math.maxInt(usize)));
         const elems = allocator.alloc(types.TableElement, min_elems) catch
             return error.TableAllocationFailed;
@@ -514,7 +558,7 @@ fn allocateTables(module: *const types.WasmModule, allocator: std.mem.Allocator,
             allocator.free(elems);
             return error.TableAllocationFailed;
         };
-        tbl.* = .{ .table_type = table_type, .elements = elems };
+        tbl.* = .{ .table_type = table_type, .elements = elems, .host_max_elements = max_table_elements };
         tables[import_count + i] = tbl;
         initialized += 1;
     }
@@ -1116,7 +1160,7 @@ test "core resource import allocation rollback releases retained owners" {
     var fail_memory = testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
     try testing.expectError(
         error.MemoryAllocationFailed,
-        allocateMemories(&memory_module, fail_memory.allocator(), import_ctx),
+        allocateMemories(&memory_module, fail_memory.allocator(), import_ctx, null),
     );
     try testing.expectEqual(@as(usize, 1), imported_memory.referenceCount());
 
@@ -1131,7 +1175,7 @@ test "core resource import allocation rollback releases retained owners" {
     var fail_table = testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
     try testing.expectError(
         error.TableAllocationFailed,
-        allocateTables(&table_module, fail_table.allocator(), import_ctx),
+        allocateTables(&table_module, fail_table.allocator(), import_ctx, null),
     );
     try testing.expectEqual(@as(usize, 1), imported_table.referenceCount());
 

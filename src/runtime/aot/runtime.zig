@@ -886,6 +886,8 @@ pub const TrapReason = enum(u8) {
     unknown,
     out_of_bounds_memory,
     unaligned_atomic,
+    fuel_exhausted,
+    timed_out,
 };
 
 /// Per-native-call AOT bookkeeping. A stack-local instance is bound to the
@@ -941,15 +943,55 @@ fn publishCancellationContextLocked(
 ) void {
     vmctx.thread_context = context_ptr;
     vmctx.wasi_ctx = wasi_ctx;
-    if (comptime !config.lib_wasi_threads) return;
-    // The instance lock makes selecting a token and publishing its flag one
-    // transaction with scope neutralization, clearing, and republishing.
+    const ext_cancel = inst.cancel_requested.load(.acquire);
+    if (inst.fuel_metered) {
+        if (comptime config.lib_wasi_threads) @atomicStore(u32, &vmctx.cancel_group_token, token, .release);
+        if (ext_cancel or contextTerminating(inst, context_ptr)) @atomicStore(u32, &vmctx.cancel_flag, 1, .release);
+        return;
+    }
+    if (comptime !config.lib_wasi_threads) {
+        @atomicStore(u32, &vmctx.cancel_flag, if (ext_cancel) 1 else 0, .release);
+        return;
+    }
     @atomicStore(u32, &vmctx.cancel_group_token, 0, .release);
-    @atomicStore(u32, &vmctx.cancel_flag, 0, .release);
+    @atomicStore(u32, &vmctx.cancel_flag, if (ext_cancel) 1 else 0, .release);
     @atomicStore(u32, &vmctx.cancel_group_token, token, .release);
     if (contextTerminating(inst, context_ptr))
         @atomicStore(u32, &vmctx.cancel_flag, 1, .release);
 }
+
+const FuelCallScope = struct {
+    inst: *AotInstance,
+    vmctx: *VmCtx,
+    active: bool,
+
+    fn enter(inst: *AotInstance, vmctx: *VmCtx) RuntimeError!FuelCallScope {
+        const active = inst.fuel_metered and inst.globals_active_calls == 1;
+        if (active) {
+            if (inst.cancel_requested.load(.acquire)) {
+                inst.last_trap_reason.store(@backingInt(TrapReason.timed_out), .release);
+                return error.WasmTrap;
+            }
+            if (inst.sandbox_fuel) |fuel| {
+                if (fuel == 0) {
+                    inst.last_trap_reason.store(@backingInt(TrapReason.fuel_exhausted), .release);
+                    return error.WasmTrap;
+                }
+                @atomicStore(u32, &vmctx.cancel_flag, fuel, .release);
+            } else {
+                // 0 = unmetered in zero-safe hosted fuel polls.
+                @atomicStore(u32, &vmctx.cancel_flag, 0, .release);
+            }
+        }
+        return .{ .inst = inst, .vmctx = vmctx, .active = active };
+    }
+
+    fn deinit(self: FuelCallScope) void {
+        if (self.active and self.inst.sandbox_fuel != null) {
+            self.inst.sandbox_fuel = @atomicLoad(u32, &self.vmctx.cancel_flag, .acquire);
+        }
+    }
+};
 
 const VmCtxExecutionScope = struct {
     inst: *AotInstance,
@@ -1419,8 +1461,16 @@ pub fn terminateAotThread(vmctx: *VmCtx) noreturn {
 /// Host helper for `memory.atomic.wait32`.
 /// Blocks the calling thread if `mem[addr] == expected`.
 /// Returns: 0 = woken by notify, 1 = not-equal, 2 = timed-out.
+fn checkSandboxCancel(vmctx: *VmCtx) void {
+    if (vmctx.instance_ptr != 0) {
+        const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
+        if (inst.cancel_requested.load(.acquire)) aotCancelPoint(vmctx);
+    }
+}
+
 pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u32, expected: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
     const timeout_ns: i64 = @bitCast(@as(u64, timeout_hi) << 32 | @as(u64, timeout_lo));
+    checkSandboxCancel(vmctx);
     if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
     const mem = aotWaitMemory(vmctx, addr, 4);
     const result = mem.wait32Cancellable(
@@ -1456,6 +1506,7 @@ pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u32, expected: u32, timeout_lo: u32,
             break :timed_out @intCast(@backingInt(result));
         },
         .cancelled, .closed => |outcome| {
+            checkSandboxCancel(vmctx);
             if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
             std.debug.print(
                 "wamr-aot-atomic-wait32 outcome={s} terminating=false timeout_ns={d}\n",
@@ -1470,6 +1521,7 @@ pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u32, expected: u32, timeout_lo: u32,
 pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u32, exp_lo: u32, exp_hi: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
     const expected: u64 = @as(u64, exp_hi) << 32 | @as(u64, exp_lo);
     const timeout_ns: i64 = @bitCast(@as(u64, timeout_hi) << 32 | @as(u64, timeout_lo));
+    checkSandboxCancel(vmctx);
     if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
     const mem = aotWaitMemory(vmctx, addr, 8);
     const result = mem.wait64Cancellable(
@@ -1505,6 +1557,7 @@ pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u32, exp_lo: u32, exp_hi: u32, timeo
             break :timed_out @intCast(@backingInt(result));
         },
         .cancelled, .closed => |outcome| {
+            checkSandboxCancel(vmctx);
             if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
             std.debug.print(
                 "wamr-aot-atomic-wait64 outcome={s} terminating=false timeout_ns={d}\n",
@@ -1646,8 +1699,7 @@ pub fn tableGrowHelper(vmctx: *VmCtx, init_val: i64, delta: i32, table_idx: u32)
     if (old_size > std.math.maxInt(u32)) return -1;
     if (delta_u == 0) return @intCast(old_size);
     const new_size_u64 = @as(u64, old_size) + @as(u64, delta_u);
-    const max_cap = shared.table_type.limits.max orelse
-        @as(u64, std.math.maxInt(u32));
+    const max_cap = shared.effectiveMaxElements();
     if (new_size_u64 > max_cap or new_size_u64 > std.math.maxInt(usize))
         return -1;
     const new_size: usize = @intCast(new_size_u64);
@@ -2170,6 +2222,9 @@ pub const AotInstance = struct {
     /// may inspect this for diagnostic parity with the interpreter.
     last_trap_reason: std.atomic.Value(u8) =
         std.atomic.Value(u8).init(@backingInt(TrapReason.unknown)),
+    fuel_metered: bool = false,
+    sandbox_fuel: ?u32 = null,
+    cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Base address of the mapped executable code (null if not yet mapped).
     code_base: ?[*]const u8 = null,
     /// Size of the mapped executable region (for cleanup).
@@ -2247,6 +2302,26 @@ pub const AotInstance = struct {
         self.cancellation_context_mutex.unlock();
     }
 
+    pub fn setFuel(self: *AotInstance, fuel: ?u32) void {
+        self.sandbox_fuel = fuel;
+    }
+
+    pub fn requestCancel(self: *AotInstance) void {
+        self.lockCancellationContext();
+        defer self.unlockCancellationContext();
+        self.cancel_requested.store(true, .release);
+        @atomicStore(u32, &self.vmctx.cancel_flag, 1, .release);
+        for (self.memories) |mem| _ = mem.cancelWaiters() catch {};
+    }
+
+    pub fn clearCancel(self: *AotInstance) void {
+        self.lockCancellationContext();
+        defer self.unlockCancellationContext();
+        self.cancel_requested.store(false, .release);
+        if (!self.fuel_metered or self.sandbox_fuel == null) @atomicStore(u32, &self.vmctx.cancel_flag, 0, .release);
+        for (self.memories) |mem| mem.resetWaiterCancel();
+    }
+
     pub fn attachProcessState(
         self: *AotInstance,
         process_state: execution_context.ProcessStateRef,
@@ -2316,6 +2391,8 @@ pub const RuntimeError = error{
     FunctionNotFound,
     ExecutionFailed,
     TableAllocationFailed,
+    MemoryLimitExceeded,
+    TableLimitExceeded,
     DataSegmentOutOfBounds,
     WasmTrap,
     ThreadCancelled,
@@ -2337,8 +2414,17 @@ pub const RuntimeError = error{
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 /// Instantiate an AOT module, producing a runnable AotInstance.
+pub const ResourceLimits = struct {
+    max_memory_pages: ?u32 = null,
+    max_table_elements: ?u32 = null,
+};
+
 pub fn instantiate(module: *const aot_loader.AotModule, allocator: std.mem.Allocator) RuntimeError!*AotInstance {
-    return instantiateWithOverrides(module, allocator, &.{}, &.{}, &.{}, &.{}, &.{});
+    return instantiateWithLimits(module, allocator, .{});
+}
+
+pub fn instantiateWithLimits(module: *const aot_loader.AotModule, allocator: std.mem.Allocator, limits: ResourceLimits) RuntimeError!*AotInstance {
+    return instantiateWithOverridesAndLimits(module, allocator, &.{}, &.{}, &.{}, &.{}, &.{}, limits);
 }
 
 /// Instantiate an AOT module, optionally borrowing `TableInstance`s,
@@ -2362,6 +2448,19 @@ pub fn instantiateWithOverrides(
     imported_global_overrides: []const ?*types.GlobalInstance,
     imported_function_overrides: []const ?*const anyopaque,
     imported_tag_overrides: []const ?*types.TagInstance,
+) RuntimeError!*AotInstance {
+    return instantiateWithOverridesAndLimits(module, allocator, imported_table_overrides, imported_memory_overrides, imported_global_overrides, imported_function_overrides, imported_tag_overrides, .{});
+}
+
+pub fn instantiateWithOverridesAndLimits(
+    module: *const aot_loader.AotModule,
+    allocator: std.mem.Allocator,
+    imported_table_overrides: []const ?*types.TableInstance,
+    imported_memory_overrides: []const ?*types.MemoryInstance,
+    imported_global_overrides: []const ?*types.GlobalInstance,
+    imported_function_overrides: []const ?*const anyopaque,
+    imported_tag_overrides: []const ?*types.TagInstance,
+    limits: ResourceLimits,
 ) RuntimeError!*AotInstance {
     if (comptime config.lib_wasi_threads and !config.wasi_threads.implementation.aot_thread_spawning) {
         for (module.imports) |imp| {
@@ -2391,6 +2490,7 @@ pub fn instantiateWithOverrides(
         .tags_owned = &.{},
         .allocator = allocator,
         .module_ref = module,
+        .fuel_metered = module.isFuelMetered(),
     };
 
     // Per-segment drop flag. Active segments are marked dropped immediately
@@ -2422,7 +2522,7 @@ pub fn instantiateWithOverrides(
     inst.globals_owned = global_alloc.owned;
     errdefer freeGlobals(inst.globals, inst.globals_owned, allocator);
 
-    const mem_alloc = try allocateMemories(module, allocator, imported_memory_overrides);
+    const mem_alloc = try allocateMemories(module, allocator, imported_memory_overrides, limits.max_memory_pages);
     inst.memories = mem_alloc.memories;
     inst.memories_owned = mem_alloc.owned;
     errdefer freeMemories(inst.memories, inst.memories_owned, allocator);
@@ -2451,7 +2551,7 @@ pub fn instantiateWithOverrides(
         @memcpy(mem.data[offset..][0..seg.data.len], seg.data);
     }
 
-    const table_alloc = try allocateTables(module, allocator, imported_table_overrides);
+    const table_alloc = try allocateTables(module, allocator, imported_table_overrides, limits.max_table_elements);
     inst.tables = table_alloc.tables;
     inst.tables_owned = table_alloc.owned;
     errdefer freeTables(inst.tables, inst.tables_owned, allocator);
@@ -2465,6 +2565,9 @@ pub fn instantiateWithOverrides(
             if (end > max_size) max_size = end;
         }
         if (max_size > 0) {
+            if (limits.max_table_elements) |cap| {
+                if (max_size > cap) return error.TableLimitExceeded;
+            }
             const fallback = blk: {
                 const tables = allocator.alloc(*types.TableInstance, 1) catch return error.OutOfMemory;
                 errdefer allocator.free(tables);
@@ -2478,6 +2581,7 @@ pub fn instantiateWithOverrides(
                 tbl.* = .{
                     .table_type = .{ .elem_type = .funcref, .limits = .{ .min = max_size, .max = max_size } },
                     .elements = elements,
+                    .host_max_elements = limits.max_table_elements,
                 };
                 tables[0] = tbl;
                 owned[0] = true;
@@ -2615,6 +2719,7 @@ pub fn cloneForThread(
     if (comptime !config.lib_wasi_threads)
         return error.WasiThreadsAotNotImplemented;
     if (comptime config.lazy_jit) return error.WasiThreadsAotNotImplemented;
+    if (parent.sandbox_fuel != null) return error.WasiThreadsAotNotImplemented;
     if (parent.code_base != null and parent.code_mapping == null)
         return error.CodeMappingFailed;
 
@@ -2831,6 +2936,9 @@ pub fn cloneForThread(
         .func_sig_ids = func_sig_ids,
         .ptr_to_sig = ptr_to_sig,
         .thread_context = child_thread_context,
+        .fuel_metered = parent.fuel_metered,
+        .sandbox_fuel = parent.sandbox_fuel,
+        .cancel_requested = std.atomic.Value(bool).init(parent.cancel_requested.load(.acquire)),
     };
     refreshVmCtxForInstance(child, null);
     installDefaultVmCtxExecutionContext(child);
@@ -2991,6 +3099,18 @@ fn installDefaultVmCtxExecutionContext(inst: *AotInstance) void {
 /// the thread unwinds through the trap path exactly like the interpreter's
 /// cross-thread interrupt does.
 pub fn aotCancelPoint(vmctx: *VmCtx) callconv(.c) noreturn {
+    if (vmctx.instance_ptr != 0) {
+        const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
+        if (inst.cancel_requested.load(.acquire)) {
+            noteTrapReason(.timed_out);
+            aotTrapHost(vmctx, 1);
+        }
+        if (inst.fuel_metered and inst.sandbox_fuel != null) {
+            inst.sandbox_fuel = 0;
+            noteTrapReason(.fuel_exhausted);
+            aotTrapHost(vmctx, 1);
+        }
+    }
     terminateAotThread(vmctx);
 }
 
@@ -3664,6 +3784,10 @@ pub fn lastTrapReason(inst: *const AotInstance) TrapReason {
     return @fromBackingInt(@intCast(inst.last_trap_reason.load(.acquire)));
 }
 
+pub fn findExportFuncType(inst: *const AotInstance, func_idx: u32) ?*const aot_loader.AotFuncType {
+    return functionTypeForIndex(inst.module, func_idx);
+}
+
 fn functionTypeForIndex(
     module: *const aot_loader.AotModule,
     func_idx: u32,
@@ -4207,6 +4331,8 @@ pub fn callFunc(inst: *AotInstance, func_idx: u32, comptime Result: type) Runtim
     // access globals across non-LIFO cooperative thread switches.
     refreshVmCtxForInstance(inst, globals_buf);
     const vmctx: *VmCtx = @ptrFromInt(vmctx_storage_addr);
+    const fuel_scope = try FuelCallScope.enter(inst, vmctx);
+    defer fuel_scope.deinit();
     const vmctx_scope = VmCtxExecutionScope.enter(inst, call_thread_context);
     defer vmctx_scope.deinit();
 
@@ -4774,6 +4900,8 @@ pub fn callFuncScalar(
 
     refreshVmCtxForInstance(inst, globals_buf);
     const vmctx: *VmCtx = @ptrFromInt(vmctx_storage_addr);
+    const fuel_scope = try FuelCallScope.enter(inst, vmctx);
+    defer fuel_scope.deinit();
     const vmctx_scope = VmCtxExecutionScope.enter(inst, call_thread_context);
     defer vmctx_scope.deinit();
 
@@ -5068,6 +5196,7 @@ fn allocateMemories(
     module: *const aot_loader.AotModule,
     allocator: std.mem.Allocator,
     imported_memory_overrides: []const ?*types.MemoryInstance,
+    max_memory_pages: ?u32,
 ) RuntimeError!MemoriesAllocation {
     const imported = module.importedMemories();
     const total_count = imported.len + module.memories.len;
@@ -5087,6 +5216,9 @@ fn allocateMemories(
     for (imported, 0..) |desc, i| {
         if (i < imported_memory_overrides.len) {
             if (imported_memory_overrides[i]) |override| {
+                if (max_memory_pages) |cap| {
+                    if (override.pageCount() > cap) return error.MemoryLimitExceeded;
+                }
                 @constCast(override).retain();
                 memories[i] = override;
                 initialized += 1;
@@ -5101,14 +5233,14 @@ fn allocateMemories(
             .is_memory64 = desc.is64,
             .is_shared = desc.is_shared,
         };
-        memories[i] = try allocateOneMemory(mem_type, allocator);
+        memories[i] = try allocateOneMemory(mem_type, allocator, max_memory_pages);
         owned[i] = true;
         initialized += 1;
     }
 
     for (module.memories, 0..) |mem_type, local_i| {
         const i = imported.len + local_i;
-        memories[i] = try allocateOneMemory(mem_type, allocator);
+        memories[i] = try allocateOneMemory(mem_type, allocator, max_memory_pages);
         owned[i] = true;
         initialized += 1;
     }
@@ -5116,16 +5248,23 @@ fn allocateMemories(
     return .{ .memories = memories, .owned = owned };
 }
 
-fn allocateOneMemory(mem_type: types.MemoryType, allocator: std.mem.Allocator) RuntimeError!*types.MemoryInstance {
+fn allocateOneMemory(mem_type: types.MemoryType, allocator: std.mem.Allocator, max_memory_pages: ?u32) RuntimeError!*types.MemoryInstance {
     if (mem_type.is_shared) {
-        // Shared memories must never fall back to allocator.realloc: every
-        // owner and parked address depends on an immutable base.
-        return types.MemoryInstance.createShared(mem_type, allocator) catch
+        var effective_type = mem_type;
+        if (max_memory_pages) |cap| {
+            if (effective_type.limits.min > cap) return error.MemoryLimitExceeded;
+            if (effective_type.limits.max) |m| effective_type.limits.max = @min(m, @as(u64, cap));
+        }
+        return types.MemoryInstance.createShared(effective_type, allocator) catch
             return error.OutOfMemory;
     }
 
-    const initial_pages: u32 = @intCast(@min(mem_type.limits.min, 65536));
-    const max_pages: u32 = @intCast(@min(mem_type.limits.max orelse 65536, 65536));
+    if (max_memory_pages) |cap| {
+        if (mem_type.limits.min > cap) return error.MemoryLimitExceeded;
+    }
+    const page_cap: u64 = if (max_memory_pages) |cap| @min(@as(u64, cap), 65536) else 65536;
+    const initial_pages: u32 = @intCast(@min(mem_type.limits.min, page_cap));
+    const max_pages: u32 = @intCast(@min(mem_type.limits.max orelse 65536, page_cap));
 
     // Prefer stable-address backing on platforms that support it (#752).
     // Reserving `max_pages * 64 KiB` of virtual address space up front
@@ -5172,6 +5311,7 @@ fn allocateTables(
     module: *const aot_loader.AotModule,
     allocator: std.mem.Allocator,
     imported_table_overrides: []const ?*types.TableInstance,
+    max_table_elements: ?u32,
 ) RuntimeError!TablesAllocation {
     const imported = module.importedTables();
     const total_count = imported.len + module.tables.len;
@@ -5191,6 +5331,9 @@ fn allocateTables(
     for (imported, 0..) |desc, i| {
         if (i < imported_table_overrides.len) {
             if (imported_table_overrides[i]) |override| {
+                if (max_table_elements) |cap| {
+                    if (override.elements.len > cap) return error.TableLimitExceeded;
+                }
                 @constCast(override).retain();
                 tables[i] = override;
                 initialized += 1;
@@ -5205,13 +5348,16 @@ fn allocateTables(
                 .max = if (desc.max) |max| @as(u64, max) else null,
             },
         };
+        if (max_table_elements) |cap| {
+            if (table_type.limits.min > cap) return error.TableLimitExceeded;
+        }
         const elements = allocator.alloc(types.TableElement, table_type.limits.min) catch return error.TableAllocationFailed;
         for (elements) |*e| e.* = types.TableElement.nullForType(table_type.elem_type);
         const tbl = allocator.create(types.TableInstance) catch {
             allocator.free(elements);
             return error.TableAllocationFailed;
         };
-        tbl.* = .{ .table_type = table_type, .elements = elements };
+        tbl.* = .{ .table_type = table_type, .elements = elements, .host_max_elements = max_table_elements };
         tables[i] = tbl;
         owned[i] = true;
         initialized += 1;
@@ -5219,13 +5365,16 @@ fn allocateTables(
 
     for (module.tables, 0..) |table_type, local_i| {
         const i = imported.len + local_i;
+        if (max_table_elements) |cap| {
+            if (table_type.limits.min > cap) return error.TableLimitExceeded;
+        }
         const elements = allocator.alloc(types.TableElement, table_type.limits.min) catch return error.TableAllocationFailed;
         for (elements) |*e| e.* = types.TableElement.nullForType(table_type.elem_type);
         const tbl = allocator.create(types.TableInstance) catch {
             allocator.free(elements);
             return error.TableAllocationFailed;
         };
-        tbl.* = .{ .table_type = table_type, .elements = elements };
+        tbl.* = .{ .table_type = table_type, .elements = elements, .host_max_elements = max_table_elements };
         tables[i] = tbl;
         owned[i] = true;
         initialized += 1;

@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const types = @import("../common/types.zig");
+const native_abi = @import("native_abi.zig");
 
 // ─── AOT section types ──────────────────────────────────────────────────────
 
@@ -196,6 +197,29 @@ pub const AotModule = struct {
 
     pub fn importedTags(self: *const AotModule) []const ImportedTagDesc {
         return self.imported_tags;
+    }
+
+    /// True if this AOT image was compiled with fuel metering at function entries
+    /// and loop back-edges (either hosted CLI fuel or Unikraft fuel profile).
+    pub fn isFuelMetered(self: *const AotModule) bool {
+        const info = self.target_info orelse return false;
+        if (info.e_flags == native_abi.fuel_profile_flag) return true;
+        if (info.e_flags == native_abi.profile_flag) return false;
+        return (info.e_flags & native_abi.hosted_flag_fuel_metered) != 0;
+    }
+
+    /// True if this image uses the Unikraft native fuel profile (requires explicit fuel).
+    pub fn isNativeFuelProfile(self: *const AotModule) bool {
+        const info = self.target_info orelse return false;
+        return info.e_flags == native_abi.fuel_profile_flag;
+    }
+
+    /// True if this AOT image carries cooperative entry/loop cancel or fuel polls.
+    pub fn hasCancelPoints(self: *const AotModule) bool {
+        const info = self.target_info orelse return false;
+        if (info.e_flags == native_abi.fuel_profile_flag) return true;
+        if (info.e_flags == native_abi.profile_flag) return false;
+        return (info.e_flags & (native_abi.hosted_flag_cancel_points | native_abi.hosted_flag_fuel_metered)) != 0;
     }
 };
 

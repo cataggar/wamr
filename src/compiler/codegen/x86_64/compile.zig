@@ -1679,6 +1679,10 @@ pub const CompileOptions = struct {
     control: ?*@import("../../control.zig").Control = null,
     /// Native single-threaded fuel; distinct from hosted thread cancellation.
     native_fuel: bool = false,
+    /// Hosted CLI/JIT deterministic fuel metering (no Unikraft frame-size cap).
+    fuel_points: bool = false,
+    /// Emit VmCtx.cancel_flag polls at function entry and loop headers (e.g. --timeout).
+    cancel_points: bool = false,
     codegen_timing: passes.CodegenTimingOptions = .{},
     /// #808 Lever 1: per-function spill-cost diagnostics. Off unless
     /// `WAMR_AOT_SPILL_METRIC` is set.
@@ -1751,7 +1755,7 @@ pub fn compileModuleCachedWithOptions(
     allocator: std.mem.Allocator,
     options: CompileOptions,
 ) !codegen_cache.CompileResultCached {
-    if (options.native_fuel and reuse != null) return error.UnsupportedOptions;
+    if ((options.native_fuel or options.fuel_points or options.cancel_points) and reuse != null) return error.UnsupportedOptions;
     var all_code: std.ArrayList(u8) = .empty;
     errdefer all_code.deinit(allocator);
     var offsets: std.ArrayList(u32) = .empty;
@@ -1906,8 +1910,9 @@ pub fn compileModuleCachedWithOptions(
                     .compiler_build_id = options.frame_attribution.compiler_build_id,
                 } else null,
                 .{
-                    .cancel_points = ir_module.spawns_threads,
+                    .cancel_points = options.cancel_points or ir_module.spawns_threads,
                     .native_fuel = options.native_fuel,
+                    .fuel_points = options.fuel_points,
                     .guard_page_bounds_elision = options.guard_page_bounds_elision,
                 },
             );
@@ -2955,6 +2960,7 @@ pub const LocalCallLowering = enum {
 
 pub const FunctionCompileOptions = struct {
     native_fuel: bool = false,
+    fuel_points: bool = false,
     local_call_lowering: LocalCallLowering = .direct,
     /// #616/#963: emit a `VmCtx.cancel_flag` poll at function entry and every
     /// loop header so recursive and iterative guest work both have an
@@ -3002,6 +3008,27 @@ fn emitFuelPoint(code: *emit.CodeBuffer) !void {
     code.bytes.items[jnz_disp] = @intCast(code.len() - trap_start);
 }
 
+/// Zero-safe hosted fuel poll: `cancel_flag == 0` is unmetered (skipped without
+/// decrementing or wrapping); `1` decrements to `0` and traps via `cancel_point_fn`.
+fn emitHostedFuelPoint(code: *emit.CodeBuffer) !void {
+    try code.cmpMem32Imm8(.rbx, vmctx_cancel_flag_field, 0);
+    try code.emitByte(0x74); // JE rel8
+    const je_disp = code.len();
+    try code.emitByte(0);
+    const after_je = code.len();
+    try code.emitSlice(&.{ 0x83, 0xab });
+    try code.emitI32(vmctx_cancel_flag_field);
+    try code.emitByte(1);
+    try code.emitByte(0x75); // JNZ rel8
+    const jnz_disp = code.len();
+    try code.emitByte(0);
+    const trap_start = code.len();
+    try emitTrapHelperCall(code, vmctx_cancel_point_fn_field);
+    const cont = code.len();
+    code.bytes.items[jnz_disp] = @intCast(cont - trap_start);
+    code.bytes.items[je_disp] = @intCast(cont - after_je);
+}
+
 /// Returns true if `func` contains any instruction that accesses linear memory
 /// or requires the pinned `memory_base` register (`r15`). Non-memory functions
 /// skip loading `r15` from `[rbx + vmctx_membase_field]` in the prologue and
@@ -3039,7 +3066,7 @@ fn funcUsesMemoryBase(func: *const ir.IrFunction) bool {
 }
 
 fn funcUsesVmctx(func: *const ir.IrFunction, options: FunctionCompileOptions) bool {
-    if (options.cancel_points or options.native_fuel) return true;
+    if (options.cancel_points or options.native_fuel or options.fuel_points) return true;
     for (func.blocks.items) |block| {
         for (block.instructions.items) |inst| {
             switch (inst.op) {
@@ -4945,7 +4972,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
 
     // block_order and suppress_iconst already computed above — reuse for emission.
 
-    const cancel_headers: ?[]bool = if (options.cancel_points or options.native_fuel)
+    const cancel_headers: ?[]bool = if (options.cancel_points or options.native_fuel or options.fuel_points)
         try markLoopHeaders(func, block_order, allocator)
     else
         null;
@@ -4960,7 +4987,12 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         // every back-edge cross it.
         if (cancel_headers) |headers| {
             if (headers[block_id]) {
-                if (options.native_fuel) try emitFuelPoint(&code) else try emitCancelPoint(&code);
+                if (options.native_fuel)
+                    try emitFuelPoint(&code)
+                else if (options.fuel_points)
+                    try emitHostedFuelPoint(&code)
+                else
+                    try emitCancelPoint(&code);
             }
         }
         const next_block_id: ?ir.BlockId = if (order_idx + 1 < block_order.len) block_order[order_idx + 1] else null;

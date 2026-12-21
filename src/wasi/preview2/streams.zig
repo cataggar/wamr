@@ -13,6 +13,9 @@ const net_io = @import("../net_io.zig");
 /// An input stream resource — a readable byte source.
 pub const InputStream = struct {
     source: Source,
+    /// Optional cooperative cancellation flag polled in <= 10 ms slices before
+    /// blocking `.fd` / `.tcp_stream` reads (e.g. under `--timeout`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 
     pub const Source = union(enum) {
         /// Backed by a fixed buffer (e.g., stdin capture).
@@ -45,8 +48,27 @@ pub const InputStream = struct {
         offset: u64 = 0,
     };
 
+    fn waitFdReadableOrCancelled(fd: std.posix.fd_t, cancel_flag: *const std.atomic.Value(bool)) bool {
+        if (comptime builtin.os.tag == .windows) {
+            return !cancel_flag.load(.acquire);
+        }
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (true) {
+            if (cancel_flag.load(.acquire)) return false;
+            const n = std.posix.poll(&pfd, 10) catch return true;
+            if (n > 0) return true;
+        }
+    }
+
     /// Read up to `len` bytes. Returns the bytes read (may be fewer than len).
     pub fn read(self: *InputStream, buf: []u8) StreamResult {
+        return self.readCancellable(buf, self.cancel_flag);
+    }
+
+    /// Read up to `len` bytes, polling in <= 10 ms slices when `cancel_flag` is set
+    /// so blocking `.fd` / `.tcp_stream` reads abort promptly on timeout.
+    pub fn readCancellable(self: *InputStream, buf: []u8, cancel_flag: ?*const std.atomic.Value(bool)) StreamResult {
+        const active_cancel = cancel_flag orelse self.cancel_flag;
         switch (self.source) {
             .buffer => |*b| {
                 const avail = b.data.len - b.pos;
@@ -57,11 +79,9 @@ pub const InputStream = struct {
                 return .{ .ok = n };
             },
             .fd => |fd| {
-                // Raw fd source for live host stdio (#474). Uses
-                // `std.Io.File.readStreaming` (the cross-platform
-                // streaming reader), matching the symmetric `.fd`
-                // write path. A zero-byte read surfaces as
-                // `error.EndOfStream` and maps to `.closed`.
+                if (active_cancel) |flag| {
+                    if (!waitFdReadableOrCancelled(fd, flag)) return .{ .err = .cancelled };
+                }
                 const io = std.Io.Threaded.global_single_threaded.io();
                 const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
                 const bufs = [_][]u8{buf};
@@ -83,6 +103,9 @@ pub const InputStream = struct {
                 return .{ .ok = n };
             },
             .tcp_stream => |fd| {
+                if (active_cancel) |flag| {
+                    if (!waitFdReadableOrCancelled(fd, flag)) return .{ .err = .cancelled };
+                }
                 const io = std.Io.Threaded.global_single_threaded.io();
                 var iovecs = [_][]u8{buf};
                 const n = net_io.read(io, fd, &iovecs) catch
@@ -396,6 +419,7 @@ pub const StreamError = enum {
     would_block,
     broken_pipe,
     io_error,
+    cancelled,
 };
 
 /// Result of attempting the Linux zero-copy stream transfer. `unsupported`
@@ -867,4 +891,31 @@ test "poll: returns ready indices" {
     try std.testing.expectEqual(@as(u32, 2), count);
     try std.testing.expectEqual(@as(u32, 0), out[0]);
     try std.testing.expectEqual(@as(u32, 2), out[1]);
+}
+
+test "InputStream.readCancellable: cancels blocking idle pipe" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var fds: [2]std.posix.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const Ctx = struct {
+        flag: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            const io = std.testing.io;
+            io.sleep(.fromMilliseconds(40), .awake) catch {};
+            ctx.flag.store(true, .release);
+        }
+    };
+    var ctx = Ctx{ .flag = &cancel_flag };
+    const t = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    defer t.join();
+
+    var stream = InputStream.fromFd(fds[0]);
+    var buf: [16]u8 = undefined;
+    const res = stream.readCancellable(&buf, &cancel_flag);
+    try std.testing.expectEqual(StreamResult{ .err = .cancelled }, res);
 }

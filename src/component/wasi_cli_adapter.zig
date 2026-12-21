@@ -48,6 +48,7 @@ const debugAotEnabled = core_backend.debugAotEnabled;
 const adapter_resource = @import("../shared/adapter_resource.zig");
 const stable_resource = @import("../shared/stable_resource.zig");
 const execution_context = @import("../runtime/common/execution_context.zig");
+const timeout_watchdog = @import("../runtime/common/timeout_watchdog.zig");
 const task_cancellation = @import("../runtime/common/task_cancellation.zig");
 const platform = @import("../platform/platform.zig");
 const parking_lot = @import("../platform/parking_lot.zig");
@@ -7179,7 +7180,10 @@ const InboundHttpResponseSession = struct {
         var progress = self.completionProgress();
         var deadline = httpLiveMonotonicNs() +| self.completion_timeout_ns;
         while (self.currentTerminal() == .running) {
-            if (http_shutdown_requested.load(.acquire)) {
+            if (http_shutdown_requested.load(.acquire) or
+                self.adapter.isSandboxCancelled() or
+                self.ci.isSandboxCancelled())
+            {
                 self.cancelForShutdown();
             }
             if (!self.p2_mode) {
@@ -8663,6 +8667,14 @@ pub const WasiCliAdapter = struct {
     /// field to translate the trap into a normal `RunOutcome`.
     exit_code: ?u32 = null,
     exit_state_claim: stable_resource.ConditionalOperationClaim = .init,
+    /// Per-request sandbox fuel budget for `wamr serve` (null = unmetered).
+    http_request_fuel: ?u32 = null,
+    /// Per-request cooperative timeout in ms for `wamr serve` (null = none).
+    http_request_timeout_ms: ?u64 = null,
+    /// True while a cooperative `--timeout` watchdog is armed for this adapter.
+    sandbox_timeout_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by the cooperative `--timeout` watchdog to interrupt blocking component waits.
+    sandbox_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     /// argv passed to the component via `wasi:cli/environment.get-arguments`.
     /// Borrowed — caller keeps slice alive for the run. Default empty.
@@ -10231,7 +10243,8 @@ pub const WasiCliAdapter = struct {
     /// error.
     fn readViaStreamOnRead(ctx_opaque: ?*anyopaque, dst: []u8) i32 {
         const c: *ReadViaStreamCtx = @ptrCast(@alignCast(ctx_opaque.?));
-        switch (c.adapter.stdin.read(dst)) {
+        const cf: ?*const std.atomic.Value(bool) = if (c.adapter.sandbox_timeout_active.load(.acquire)) &c.adapter.sandbox_cancelled else null;
+        switch (c.adapter.stdin.readCancellable(dst, cf)) {
             .ok => |n| return @intCast(n),
             .closed => return 0,
             .err => return -1,
@@ -10246,7 +10259,8 @@ pub const WasiCliAdapter = struct {
         dst: []u8,
     ) async_mod.HostStreamReadInto {
         const c: *ReadViaStreamCtx = @ptrCast(@alignCast(ctx_opaque.?));
-        switch (c.adapter.stdin.read(dst)) {
+        const cf: ?*const std.atomic.Value(bool) = if (c.adapter.sandbox_timeout_active.load(.acquire)) &c.adapter.sandbox_cancelled else null;
+        switch (c.adapter.stdin.readCancellable(dst, cf)) {
             .ok => |n| return if (n == 0)
                 .{ .action = .eof, .bytes_written = 0 }
             else
@@ -10837,8 +10851,16 @@ pub const WasiCliAdapter = struct {
         return true;
     }
 
+    pub fn isSandboxCancelled(self: *const WasiCliAdapter) bool {
+        return self.sandbox_cancelled.load(.acquire);
+    }
+
     fn blockUntilAnyReady(self: *WasiCliAdapter, handles: []const u32) !void {
+        const max_slice_ms: i32 = 10;
+        const max_slice_ns: u64 = 10 * std.time.ns_per_ms;
+        const has_timeout = self.sandbox_timeout_active.load(.acquire);
         while (!try self.anyPollableReady(handles)) {
+            if (self.isSandboxCancelled()) return error.ExecutionTimedOut;
             const earliest = try self.earliestTimerDeadline(handles);
             if (self.monotonic_clock_override != null) {
                 if (earliest) |deadline| {
@@ -10850,15 +10872,21 @@ pub const WasiCliAdapter = struct {
                 return;
             }
 
-            const timeout_ms: i32 = if (earliest) |deadline| self.timeoutMsUntil(deadline) else -1;
+            var timeout_ms: i32 = if (earliest) |deadline| self.timeoutMsUntil(deadline) else -1;
+            if (has_timeout) {
+                timeout_ms = if (timeout_ms < 0) max_slice_ms else @min(timeout_ms, max_slice_ms);
+            }
             const used_backend = try self.waitForBackendEvents(handles, timeout_ms);
+            if (self.isSandboxCancelled()) return error.ExecutionTimedOut;
             if (!used_backend) {
                 if (earliest) |deadline| {
                     const now = self.monotonicNs();
                     if (deadline > now) {
+                        const remaining_ns = deadline - now;
+                        const sleep_ns = if (has_timeout) @min(remaining_ns, max_slice_ns) else remaining_ns;
                         const io = std.Io.Threaded.global_single_threaded.io();
                         const duration: std.Io.Clock.Duration = .{
-                            .raw = .{ .nanoseconds = deadline - now },
+                            .raw = .{ .nanoseconds = @intCast(@min(sleep_ns, @as(u64, std.math.maxInt(i64)))) },
                             .clock = .awake,
                         };
                         duration.sleep(io) catch {};
@@ -13691,6 +13719,7 @@ pub const WasiCliAdapter = struct {
         allocator: Allocator,
     ) bool {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
+        if (self.isSandboxCancelled() or ci.isSandboxCancelled()) return false;
         const live_response = self.activeInboundHttpResponse(ci);
 
         // Drain anything already due first — the common case for
@@ -13790,7 +13819,10 @@ pub const WasiCliAdapter = struct {
         // waker-poll lives in `parkOnHttpWakers` so the `std.posix`
         // poll machinery is never referenced on Windows (which has no
         // `pollfd` type), matching the `waitForBackendEvents` guard.
+        if (self.isSandboxCancelled() or ci.isSandboxCancelled()) return false;
+        if (self.sandbox_timeout_active.load(.acquire)) cap_ns = @min(cap_ns, 10 * std.time.ns_per_ms);
         const parked = self.parkOnHttpWakers(ci, &cap_ns, http_repoll_ns);
+        if (self.isSandboxCancelled() or ci.isSandboxCancelled()) return false;
         if (!parked) {
             if (cap_ns == 0 and soonest == std.math.maxInt(u64) and !have_udp_pending and !have_http_pending) return false;
             if (cap_ns > 0) {
@@ -14787,7 +14819,10 @@ pub const WasiCliAdapter = struct {
         const buf = try allocator.alloc(u8, capped);
         defer allocator.free(buf);
 
-        switch (stream.read(buf)) {
+        const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
+        const read_res = stream.readCancellable(buf, cancel_flag);
+        if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
+        switch (read_res) {
             .ok => |n| {
                 const guest_ptr = ci.hostAllocAndWrite(buf[0..n], 1) orelse return error.IoError;
                 const list_val = try allocator.create(InterfaceValue);
@@ -14870,7 +14905,10 @@ pub const WasiCliAdapter = struct {
         const buf = try allocator.alloc(u8, capped);
         defer allocator.free(buf);
 
-        switch (stream.read(buf)) {
+        const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
+        const read_res = stream.readCancellable(buf, cancel_flag);
+        if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
+        switch (read_res) {
             .ok => |n| {
                 const payload = try allocator.create(InterfaceValue);
                 payload.* = .{ .u64 = @intCast(n) };
@@ -15072,8 +15110,13 @@ pub const WasiCliAdapter = struct {
 
             const want: usize = @min(want_u64, std.math.maxInt(usize));
             const capped: usize = @min(want, STREAM_SCRATCH_CAP);
+            const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
 
-            break :blk switch (streams.splice(src, dst, capped, mode)) {
+            const splice_res: streams.SpliceResult = if (cancel_flag == null)
+                streams.splice(src, dst, capped, mode)
+            else
+                .unsupported;
+            break :blk switch (splice_res) {
                 .ok => |n| n,
                 .closed => {
                     results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
@@ -15084,7 +15127,9 @@ pub const WasiCliAdapter = struct {
                     const buf = try allocator.alloc(u8, capped);
                     defer allocator.free(buf);
 
-                    const n = switch (src.read(buf)) {
+                    const read_res = src.readCancellable(buf, cancel_flag);
+                    if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
+                    const n = switch (read_res) {
                         .ok => |read_n| read_n,
                         .closed => {
                             results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
@@ -27524,8 +27569,20 @@ pub const WasiCliAdapter = struct {
                 return error.HttpResponseIncomplete;
             }
 
+            if (self.isSandboxCancelled() or ci.isSandboxCancelled()) {
+                try retireP3FallbackBodyStream(
+                    ci,
+                    handle,
+                    true,
+                    cancellation_ticket,
+                );
+                return error.HttpResponseIncomplete;
+            }
             _ = driveAsyncEvents(self, ci, null, self.allocator);
-            if (p3FallbackSettlementCancelled(cancellation_ticket)) {
+            if (p3FallbackSettlementCancelled(cancellation_ticket) or
+                self.isSandboxCancelled() or
+                ci.isSandboxCancelled())
+            {
                 try retireP3FallbackBodyStream(
                     ci,
                     handle,
@@ -29720,7 +29777,9 @@ pub const WasiCliAdapter = struct {
             )) {
                 .pending => {
                     if (http_shutdown_requested.load(.acquire) or
-                        cancellation_ticket.isCancelled())
+                        cancellation_ticket.isCancelled() or
+                        self.isSandboxCancelled() or
+                        ci.isSandboxCancelled())
                     {
                         return error.HttpTrailersFailed;
                     }
@@ -29963,6 +30022,18 @@ pub const WasiCliAdapter = struct {
             );
             defer fallback_ticket.release(ci);
 
+            var sb_scope: HttpRequestSandboxScope = undefined;
+            sb_scope.enter(self, ci) catch {
+                if (live_response) |session| {
+                    session.handlerFailed();
+                    session.waitAndJoin();
+                    session.destroy();
+                }
+                self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", parsed.request_method) catch {};
+                self.cleanupHttpResourcesAllVersions();
+                return;
+            };
+            defer sb_scope.finish();
             const outcome = self.dispatchHttpHandlerP3WithLiveResponse(
                 ci,
                 handler_name,
@@ -29971,8 +30042,7 @@ pub const WasiCliAdapter = struct {
                 &fallback_ticket,
                 self.allocator,
             ) catch {
-                // Dispatch trapped — graceful 503 instead of
-                // propagating up to the accept loop (#583 A5).
+                const trap_resp = sb_scope.classifyTrap(503, "service unavailable\n");
                 var output_started = false;
                 var terminal: HttpLiveTerminal = .handler_error;
                 if (live_response) |session| {
@@ -29988,8 +30058,8 @@ pub const WasiCliAdapter = struct {
                 {
                     self.writeHttpSimpleResponseForMethod(
                         output,
-                        503,
-                        "service unavailable\n",
+                        trap_resp.status,
+                        trap_resp.body,
                         parsed.request_method,
                     ) catch {};
                 }
@@ -30944,6 +31014,12 @@ pub const WasiCliAdapter = struct {
             );
             defer fallback_ticket.release(ci);
 
+            var sb_scope: HttpRequestSandboxScope = undefined;
+            sb_scope.enter(self, ci) catch {
+                self.writeHttp2SimpleResponseForMethod(output, hpack_encoder, stream.stream_id, peer_max_frame_size, 503, "service unavailable\n", parsed.request_method) catch {};
+                return;
+            };
+            defer sb_scope.finish();
             const outcome = self.dispatchHttpHandlerP3WithLiveResponse(
                 ci,
                 handler_name,
@@ -30952,13 +31028,14 @@ pub const WasiCliAdapter = struct {
                 &fallback_ticket,
                 self.allocator,
             ) catch {
+                const trap_resp = sb_scope.classifyTrap(503, "service unavailable\n");
                 self.writeHttp2SimpleResponseForMethod(
                     output,
                     hpack_encoder,
                     stream.stream_id,
                     peer_max_frame_size,
-                    503,
-                    "service unavailable\n",
+                    trap_resp.status,
+                    trap_resp.body,
                     parsed.request_method,
                 ) catch {};
                 cancelAllPendingAsyncOps(self, ci, null, self.allocator);
@@ -31051,6 +31128,12 @@ pub const WasiCliAdapter = struct {
                 .{ .handle = outparam_handle },
             };
             var results: [0]abi_root.InterfaceValue = .{};
+            var sb_scope: HttpRequestSandboxScope = undefined;
+            sb_scope.enter(self, ci) catch {
+                self.writeHttp2SimpleResponseForMethod(output, hpack_encoder, stream.stream_id, peer_max_frame_size, 503, "service unavailable\n", created.request_method) catch {};
+                return;
+            };
+            defer sb_scope.finish();
             executor_root.callComponentFuncWithHostTaskContext(
                 ci,
                 handler_name,
@@ -31059,13 +31142,14 @@ pub const WasiCliAdapter = struct {
                 null,
                 self.allocator,
             ) catch {
+                const trap_resp = sb_scope.classifyTrap(500, "handler trapped\n");
                 self.writeHttp2SimpleResponseForMethod(
                     output,
                     hpack_encoder,
                     stream.stream_id,
                     peer_max_frame_size,
-                    500,
-                    "handler trapped\n",
+                    trap_resp.status,
+                    trap_resp.body,
                     created.request_method,
                 ) catch {};
                 cancelAllPendingAsyncOps(self, ci, null, self.allocator);
@@ -31637,6 +31721,17 @@ pub const WasiCliAdapter = struct {
             break :live session;
         };
 
+        var sb_scope: HttpRequestSandboxScope = undefined;
+        sb_scope.enter(self, inst) catch {
+            if (live_response) |session| {
+                session.handlerFailed();
+                session.waitAndJoin();
+                session.destroy();
+            }
+            self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", request_method) catch {};
+            return;
+        };
+        defer sb_scope.finish();
         executor_root.callComponentFuncWithHostTaskContext(
             inst,
             handler_name,
@@ -31645,6 +31740,7 @@ pub const WasiCliAdapter = struct {
             if (live_response) |session| @ptrCast(session) else null,
             self.allocator,
         ) catch {
+            const trap_resp = sb_scope.classifyTrap(500, "handler trapped\n");
             var output_started = false;
             var terminal: HttpLiveTerminal = .handler_error;
             if (live_response) |session| {
@@ -31660,8 +31756,8 @@ pub const WasiCliAdapter = struct {
             {
                 self.writeHttpSimpleResponseForMethod(
                     output,
-                    500,
-                    "handler trapped\n",
+                    trap_resp.status,
+                    trap_resp.body,
                     request_method,
                 ) catch {};
             }
@@ -35285,6 +35381,12 @@ pub const RunComponentError = error{
     StartTrapped,
     NoRunExport,
     Trap,
+    FuelExhausted,
+    ExecutionTimedOut,
+    UnsupportedFuelArtifact,
+    UnsupportedTimeoutArtifact,
+    MemoryLimitExceeded,
+    TableLimitExceeded,
     OutOfMemory,
 };
 
@@ -36105,6 +36207,58 @@ pub fn populateWasiProviders(
 /// `opts.aot_only = true` (set by `wamr run`) turns the legacy silent
 /// interp fallback into a typed `error.AotImportUnresolvable` instead
 /// (see issue #644).
+const ComponentWatchdogTarget = struct {
+    ci: *ComponentInstance,
+    adapter: *WasiCliAdapter,
+
+    fn trigger(ctx: ?*anyopaque) void {
+        const self: *ComponentWatchdogTarget = @ptrCast(@alignCast(ctx.?));
+        self.adapter.sandbox_cancelled.store(true, .release);
+        self.ci.requestSandboxCancel();
+    }
+};
+
+/// Per-request sandbox guard shared by HTTP/1.1 and HTTP/2 (P2 & P3) handlers.
+/// Fails closed if the watchdog thread cannot be spawned.
+const HttpRequestSandboxScope = struct {
+    target: ComponentWatchdogTarget,
+    wd: timeout_watchdog.Watchdog,
+
+    fn enter(self: *HttpRequestSandboxScope, adapter: *WasiCliAdapter, ci: *ComponentInstance) !void {
+        ci.prepareSandboxRun(adapter.http_request_fuel);
+        adapter.sandbox_cancelled.store(false, .release);
+        adapter.sandbox_timeout_active.store(adapter.http_request_timeout_ms != null, .release);
+        ci.setSandboxTimeoutActive(adapter.http_request_timeout_ms != null);
+        self.* = .{
+            .target = .{ .ci = ci, .adapter = adapter },
+            .wd = timeout_watchdog.Watchdog.init(std.Io.Threaded.global_single_threaded.io()),
+        };
+        self.wd.start(adapter.http_request_timeout_ms, ComponentWatchdogTarget.trigger, @ptrCast(&self.target), true) catch |err| {
+            adapter.sandbox_timeout_active.store(false, .release);
+            ci.setSandboxTimeoutActive(false);
+            return err;
+        };
+    }
+
+    fn finish(self: *HttpRequestSandboxScope) void {
+        self.wd.stop();
+        self.target.adapter.sandbox_timeout_active.store(false, .release);
+        self.target.adapter.sandbox_cancelled.store(false, .release);
+        self.target.ci.clearSandboxCancel();
+    }
+
+    const TrapResponse = struct { status: u16, body: []const u8 };
+
+    fn classifyTrap(self: *HttpRequestSandboxScope, default_status: u16, default_body: []const u8) TrapResponse {
+        self.wd.stop();
+        if (self.wd.didTimeout() or self.target.adapter.isSandboxCancelled() or self.target.ci.lastSandboxTrapReason() == .timed_out)
+            return .{ .status = 504, .body = "request timed out\n" };
+        if (self.target.ci.lastSandboxTrapReason() == .fuel_exhausted)
+            return .{ .status = 503, .body = "fuel exhausted\n" };
+        return .{ .status = default_status, .body = default_body };
+    }
+};
+
 pub fn runLoadedComponent(
     component: *const ctypes_root.Component,
     allocator: Allocator,
@@ -36117,24 +36271,43 @@ pub fn runLoadedComponent(
         opts,
     ) catch |err| switch (err) {
         error.AotImportUnresolvable => return error.AotImportUnresolvable,
+        error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
+        error.TableLimitExceeded => return error.TableLimitExceeded,
         else => return error.InstantiateFailed,
     };
     defer inst.deinit();
 
+    if (opts.fuel != null and !inst.allAotCoresFuelMetered()) return error.UnsupportedFuelArtifact;
+    if (opts.timeout_ms != null and !inst.allAotCoresHaveCancelPoints()) return error.UnsupportedTimeoutArtifact;
+    inst.prepareSandboxRun(opts.fuel);
+    adapter.sandbox_cancelled.store(false, .release);
+    adapter.sandbox_timeout_active.store(opts.timeout_ms != null, .release);
+    inst.setSandboxTimeoutActive(opts.timeout_ms != null);
+    var wd_target = ComponentWatchdogTarget{ .ci = inst, .adapter = adapter };
+    var wd = timeout_watchdog.Watchdog.init(std.Io.Threaded.global_single_threaded.io());
+    wd.start(opts.timeout_ms, ComponentWatchdogTarget.trigger, @ptrCast(&wd_target), true) catch {
+        adapter.sandbox_timeout_active.store(false, .release);
+        inst.setSandboxTimeoutActive(false);
+        return error.OutOfMemory;
+    };
+    defer {
+        wd.stop();
+        adapter.sandbox_timeout_active.store(false, .release);
+        adapter.sandbox_cancelled.store(false, .release);
+        inst.setSandboxTimeoutActive(false);
+    }
+
     var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
-    // The provider populators allocate hashmap entries via `self.allocator`
-    // (the adapter's allocator) — keep the deinit consistent with that so
-    // hand-rolled callers like `runComponentBytes` (which pass an arena)
-    // don't leak the underlying hashmap storage.
     defer providers.deinit(adapter.allocator);
 
     populateWasiProviders(adapter, component, &providers) catch return error.OutOfMemory;
     inst.linkImports(providers) catch |err| switch (err) {
-        // Distinguish a deferred-start trap from a true import-wiring
-        // failure so the CLI can produce a clearer diagnostic. The
-        // `[component init trap] ...` line was already printed from
-        // `runDeferredCoreStarts` before we got here.
-        error.StartFunctionFailed => return error.StartTrapped,
+        error.StartFunctionFailed => {
+            wd.stop();
+            if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
+            if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
+            return error.StartTrapped;
+        },
         else => return error.LinkFailed,
     };
 
@@ -36149,11 +36322,10 @@ pub fn runLoadedComponent(
             else => true,
         } };
     } else |err| {
-        // `wasi:cli/exit.{exit, exit-with-code}` traps after stashing
-        // a code on the adapter; translate that into a normal outcome
-        // that carries the numeric exit code so the CLI can mirror it
-        // into the host process exit code (see issue #436).
+        wd.stop();
         if (adapter.exit_code) |code| return .{ .is_ok = code == 0, .exit_code = code };
+        if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
+        if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
         if (debugAotEnabled()) {
             std.debug.print("[aot-debug] runComponent_2 trap from callComponentFunc(\"run\"): {s}\n", .{@errorName(err)});
         }
@@ -36269,15 +36441,42 @@ pub fn runLoadedComponentP3(
         opts,
     ) catch |err| switch (err) {
         error.AotImportUnresolvable => return error.AotImportUnresolvable,
+        error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
+        error.TableLimitExceeded => return error.TableLimitExceeded,
         else => return error.InstantiateFailed,
     };
     defer inst.deinit();
+
+    if (opts.fuel != null and !inst.allAotCoresFuelMetered()) return error.UnsupportedFuelArtifact;
+    if (opts.timeout_ms != null and !inst.allAotCoresHaveCancelPoints()) return error.UnsupportedTimeoutArtifact;
+    inst.prepareSandboxRun(opts.fuel);
+    adapter.sandbox_cancelled.store(false, .release);
+    adapter.sandbox_timeout_active.store(opts.timeout_ms != null, .release);
+    inst.setSandboxTimeoutActive(opts.timeout_ms != null);
+    var wd_target = ComponentWatchdogTarget{ .ci = inst, .adapter = adapter };
+    var wd = timeout_watchdog.Watchdog.init(std.Io.Threaded.global_single_threaded.io());
+    wd.start(opts.timeout_ms, ComponentWatchdogTarget.trigger, @ptrCast(&wd_target), true) catch {
+        adapter.sandbox_timeout_active.store(false, .release);
+        inst.setSandboxTimeoutActive(false);
+        return error.OutOfMemory;
+    };
+    defer {
+        wd.stop();
+        adapter.sandbox_timeout_active.store(false, .release);
+        adapter.sandbox_cancelled.store(false, .release);
+        inst.setSandboxTimeoutActive(false);
+    }
 
     var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
     defer providers.deinit(adapter.allocator);
     populateWasiProviders(adapter, component, &providers) catch return error.OutOfMemory;
     inst.linkImports(providers) catch |err| switch (err) {
-        error.StartFunctionFailed => return error.StartTrapped,
+        error.StartFunctionFailed => {
+            wd.stop();
+            if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
+            if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
+            return error.StartTrapped;
+        },
         else => return error.LinkFailed,
     };
 
@@ -36314,7 +36513,10 @@ pub fn runLoadedComponentP3(
     ) catch |e| {
         // Translate exit-trap into a normal outcome so the CLI can
         // mirror it into the host process exit code.
+        wd.stop();
         if (adapter.exit_code) |code| return .{ .is_ok = code == 0, .exit_code = code };
+        if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
+        if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
         return switch (e) {
             error.FunctionNotFound => error.NoRunExport,
             error.OutOfMemory => error.OutOfMemory,
@@ -36363,6 +36565,10 @@ pub const ServeHttpOptions = struct {
     /// null (default), the listener serves plaintext HTTP/1.1 — byte-for-byte
     /// the PR #580 + #595 path.
     tls_config: ?*HttpsTlsConfig = null,
+    /// Per-request fuel budget for incoming HTTP requests (null = unmetered).
+    request_fuel: ?u32 = null,
+    /// Per-request cooperative timeout in milliseconds (null = none).
+    request_timeout_ms: ?u64 = null,
 };
 
 /// HTTPS termination configuration for the `wasi:http/handler@0.3.0`
@@ -36704,18 +36910,49 @@ pub fn serveLoadedHttpComponent(
         opts,
     ) catch |err| switch (err) {
         error.AotImportUnresolvable => return error.AotImportUnresolvable,
+        error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
+        error.TableLimitExceeded => return error.TableLimitExceeded,
         else => return error.InstantiateFailed,
     };
     defer inst.deinit();
+
+    if (options.request_fuel != null and !inst.allAotCoresFuelMetered()) return error.UnsupportedFuelArtifact;
+    if (options.request_timeout_ms != null and !inst.allAotCoresHaveCancelPoints()) return error.UnsupportedTimeoutArtifact;
+    adapter.http_request_fuel = options.request_fuel;
+    adapter.http_request_timeout_ms = options.request_timeout_ms;
+    inst.prepareSandboxRun(options.request_fuel);
 
     var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
     defer providers.deinit(adapter.allocator);
 
     populateWasiProviders(adapter, component, &providers) catch return error.OutOfMemory;
-    inst.linkImports(providers) catch |err| switch (err) {
-        error.StartFunctionFailed => return error.StartTrapped,
-        else => return error.LinkFailed,
-    };
+    {
+        adapter.sandbox_cancelled.store(false, .release);
+        adapter.sandbox_timeout_active.store(options.request_timeout_ms != null, .release);
+        inst.setSandboxTimeoutActive(options.request_timeout_ms != null);
+        var init_target = ComponentWatchdogTarget{ .ci = inst, .adapter = adapter };
+        var init_wd = timeout_watchdog.Watchdog.init(std.Io.Threaded.global_single_threaded.io());
+        init_wd.start(options.request_timeout_ms, ComponentWatchdogTarget.trigger, @ptrCast(&init_target), true) catch {
+            adapter.sandbox_timeout_active.store(false, .release);
+            inst.setSandboxTimeoutActive(false);
+            return error.OutOfMemory;
+        };
+        defer {
+            init_wd.stop();
+            adapter.sandbox_timeout_active.store(false, .release);
+            adapter.sandbox_cancelled.store(false, .release);
+            inst.clearSandboxCancel();
+        }
+        inst.linkImports(providers) catch |err| switch (err) {
+            error.StartFunctionFailed => {
+                init_wd.stop();
+                if (init_wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
+                if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
+                return error.StartTrapped;
+            },
+            else => return error.LinkFailed,
+        };
+    }
 
     // Mirror the P3 cli/run path so `incoming-handler.handle` can use
     // `wasi:clocks` timers / cancel propagation while servicing a

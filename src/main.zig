@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
+const cli_sandbox = @import("cli/sandbox.zig");
+const cli_invoke = @import("cli/invoke.zig");
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
 // CLI threshold at info prevents in-process JIT optimization messages from
@@ -214,6 +216,8 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     var allow_net: std.ArrayListUnmanaged([]const u8) = .empty;
     defer allow_net.deinit(allocator);
     var stack_size = default_interpreter_stack_size;
+    var sandbox: cli_sandbox.SandboxFlags = .{};
+    var invoke_spec: ?cli_invoke.InvokeSpec = null;
     // `--config-store=<path>` (#583 B6): path to a JSON file whose flat
     // `{ "key": "value", ... }` object becomes the `wasi:config/store`
     // layer-1 backing. Combined with the `WAMR_CONFIG_*` env vars (layer
@@ -246,25 +250,22 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     while (i < run_args.len) : (i += 1) {
         const arg = run_args[i];
         if (!past_options and arg.len > 0 and arg[0] == '-') {
-            if (std.mem.startsWith(u8, arg, "--stack-size=")) {
-                if (comptime wamr.config.interp and !wamr.config.aot) {
-                    const value = arg["--stack-size=".len..];
-                    stack_size = std.fmt.parseInt(u32, value, 10) catch {
-                        std.debug.print("error: invalid --stack-size value '{s}'\n", .{value});
-                        return 2;
-                    };
-                    if (stack_size == 0) {
-                        std.debug.print("error: --stack-size must be greater than zero\n", .{});
-                        return 2;
-                    }
-                } else {
-                    // #644: the interpreter stack-size knob remains a no-op
-                    // for AOT/JIT builds.
-                    std.debug.print("warning: --stack-size is ignored under the AOT-only CLI (issue #644)\n", .{});
-                }
-            } else if (std.mem.startsWith(u8, arg, "--heap-size=")) {
-                // Reserved for future WASI heap allocation
-            } else if (std.mem.eql(u8, arg, "--env") or std.mem.startsWith(u8, arg, "--env=")) {
+            switch (cli_sandbox.tryParseStackSize(&stack_size, run_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
+            switch (cli_sandbox.tryParseArg(&sandbox, run_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
+            switch (cli_invoke.tryParseArg(&invoke_spec, run_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
+            if (std.mem.eql(u8, arg, "--env") or std.mem.startsWith(u8, arg, "--env=")) {
                 const spec = if (std.mem.eql(u8, arg, "--env")) blk: {
                     i += 1;
                     if (i >= run_args.len) {
@@ -459,6 +460,8 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             init.environ_map,
             map_dirs.items,
             benchmark_wasi_thread_manager_enabled,
+            sandbox,
+            invoke_spec,
         );
     }
 
@@ -467,6 +470,14 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     if (wasm_data.len >= 8 and std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.wasm_magic) {
         const version = std.mem.readInt(u32, wasm_data[4..8], .little);
         if (version == wamr.types.component_version) {
+            if (invoke_spec != null) {
+                std.debug.print("error: --invoke is only supported for core WebAssembly modules and .cwasm files, not components\n", .{});
+                return 2;
+            }
+            const comp_fuel = sandbox.aotFuelBudget() catch {
+                std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
+                return 2;
+            };
             // For components: prefer explicit --env entries; otherwise inherit
             // the host environment. EnvVar slices borrow from the existing
             // environ_map (lifetime: the entire process).
@@ -527,9 +538,13 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             // slice handed to the instance loader.
             var loaded_manifest: ?ComponentCoresSource = null;
             defer if (loaded_manifest) |*lm| lm.deinit();
-            const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, precompiled_manifest, &loaded_manifest);
+            const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, precompiled_manifest, sandbox, &loaded_manifest);
             if (manifest_rc != 0) return manifest_rc;
-            const component_core_opts = loaded_manifest.?.instantiationOptions();
+            var component_core_opts = loaded_manifest.?.instantiationOptions();
+            component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
+            component_core_opts.max_table_elements = sandbox.max_table_elements;
+            component_core_opts.fuel = comp_fuel;
+            component_core_opts.timeout_ms = sandbox.timeout_ms;
 
             return runComponent(wasm_data, allocator, path, wasm_args.items, env_list.items, map_dirs.items, allow_net.items, effective_log_level, effective_log_format, cfg_entries, keyvalue_store_path, component_core_opts);
         }
@@ -547,23 +562,25 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             map_dirs.items,
             stack_size,
             benchmark_wasi_thread_manager_enabled,
+            sandbox,
+            invoke_spec,
         );
     }
 
     // Plain core wasm.
     if (comptime wamr.config.jit) {
-        // #853: in-process JIT. Compile in memory and execute in this
-        // same process — no `.cwasm` written to disk, no `wamr`/`wamrc`
-        // subprocess spawn (contrast with `wamrc run`, which does both
-        // of those). `runAot` doesn't care whether `data` came from a
-        // file or was just produced by the compiler above; it's the
-        // same load/instantiate/execute path a precompiled `.cwasm`
-        // takes today.
-        // #860: default to the fast/baseline compile preset (see
-        // `jitPassPresetFromEnv`) rather than `wamrc compile`'s
-        // steady-state-optimized default.
+        _ = sandbox.aotFuelBudget() catch {
+            std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
+            return 2;
+        };
+        if (invoke_spec) |spec| {
+            const rc = cli_invoke.validateCoreWasm(allocator, wasm_data, spec);
+            if (rc != 0) return rc;
+        }
         const cwasm = wamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{
             .pass_preset = jitPassPresetFromEnv(init.environ_map),
+            .fuel_points = sandbox.fuel != null,
+            .cancel_points = sandbox.timeout_ms != null,
         }) catch |err| {
             std.debug.print("Error: JIT compile of '{s}' failed: {s}\n", .{ path, @errorName(err) });
             return 1;
@@ -578,6 +595,8 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             init.environ_map,
             map_dirs.items,
             benchmark_wasi_thread_manager_enabled,
+            sandbox,
+            invoke_spec,
         );
     }
 
@@ -636,12 +655,18 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     var log_level: ?wamr.wasi_cli_adapter.WasiLogLevel = null;
     var log_format: ?wamr.wasi_cli_adapter.WasiLogFormat = null;
     var precompiled_manifest: ?[]const u8 = null;
+    var sandbox: cli_sandbox.SandboxFlags = .{};
     var past_options = false;
 
     var i: usize = 0;
     while (i < serve_args.len) : (i += 1) {
         const arg = serve_args[i];
         if (!past_options and arg.len > 0 and arg[0] == '-') {
+            switch (cli_sandbox.tryParseArg(&sandbox, serve_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
             if (std.mem.eql(u8, arg, "--addr") or std.mem.startsWith(u8, arg, "--addr=")) {
                 if (addr != null) {
                     std.debug.print("error: --addr specified more than once\n", .{});
@@ -879,11 +904,17 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
         return 1;
     };
 
+    const serve_fuel = sandbox.aotFuelBudget() catch {
+        std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
+        return 2;
+    };
     var loaded_manifest: ?ComponentCoresSource = null;
     defer if (loaded_manifest) |*lm| lm.deinit();
-    const manifest_rc = loadComponentManifestOrPrint(init, allocator, "serve", path, wasm_data, precompiled_manifest, &loaded_manifest);
+    const manifest_rc = loadComponentManifestOrPrint(init, allocator, "serve", path, wasm_data, precompiled_manifest, sandbox, &loaded_manifest);
     if (manifest_rc != 0) return manifest_rc;
-    const component_core_opts = loaded_manifest.?.instantiationOptions();
+    var component_core_opts = loaded_manifest.?.instantiationOptions();
+    component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
+    component_core_opts.max_table_elements = sandbox.max_table_elements;
 
     // Load + parse the TLS cert + key at startup, so a missing file /
     // malformed PEM surfaces before `bind`.
@@ -904,7 +935,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     // Default to wasmtime's `127.0.0.1:8080` when `--addr` is omitted.
     const bind_addr = addr orelse (std.Io.net.IpAddress.parse("127.0.0.1", 8080) catch unreachable);
-    return runHttpComponent(wasm_data, allocator, path, wasm_args.items, env_list.items, allow_net.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts);
+    return runHttpComponent(wasm_data, allocator, path, wasm_args.items, env_list.items, allow_net.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts, serve_fuel, sandbox.timeout_ms);
 }
 
 fn parseMapDir(spec: []const u8) !MapDir {
@@ -1015,6 +1046,7 @@ fn loadComponentManifestOrPrint(
     path: []const u8,
     wasm_data: []const u8,
     precompiled_manifest: ?[]const u8,
+    sandbox: cli_sandbox.SandboxFlags,
     out_source: *?ComponentCoresSource,
 ) u8 {
     if (precompiled_manifest) |mp| {
@@ -1050,6 +1082,8 @@ fn loadComponentManifestOrPrint(
                 const in_mem = wamr.component_aot_compile.precompileComponentInMemory(allocator, wasm_data, .{
                     .pass_preset = jitPassPresetFromEnv(init.environ_map),
                     .lazy_jit = comptime wamr.config.lazy_jit and builtin.cpu.arch == .x86_64,
+                    .fuel_points = sandbox.fuel != null,
+                    .cancel_points = sandbox.timeout_ms != null,
                 }) catch |err| {
                     std.debug.print("Error: JIT compile of component '{s}' failed: {s}\n", .{ path, @errorName(err) });
                     return 1;
@@ -1345,6 +1379,18 @@ fn runComponent(
                 "Error: component trapped during initialization (a core (start ...) directive — typically `_initialize` — failed; see [component init trap] line above for details)\n",
                 .{},
             ),
+            error.FuelExhausted => std.debug.print("error: fuel exhausted\n", .{}),
+            error.ExecutionTimedOut => std.debug.print("error: execution timed out\n", .{}),
+            error.UnsupportedFuelArtifact => {
+                std.debug.print("error: --fuel requires JIT mode or a bundle compiled with `wamrc compile-component --fuel-points`\n", .{});
+                return 2;
+            },
+            error.UnsupportedTimeoutArtifact => {
+                std.debug.print("error: --timeout requires JIT mode or a bundle compiled with `wamrc compile-component --cancel-points`\n", .{});
+                return 2;
+            },
+            error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
+            error.TableLimitExceeded => std.debug.print("error: table element limit exceeded\n", .{}),
             error.Trap => std.debug.print("Error: component trapped during run\n", .{}),
             else => std.debug.print("Error: component run failed: {}\n", .{err}),
         }
@@ -1375,6 +1421,8 @@ fn runHttpComponent(
     log_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
     tls_config: ?*wamr.wasi_cli_adapter.HttpsTlsConfig,
     component_core_opts: wamr.component_core_backend.Options,
+    request_fuel: ?u32,
+    request_timeout_ms: ?u64,
 ) u8 {
     const adapter_mod = wamr.wasi_cli_adapter;
     var adapter = adapter_mod.WasiCliAdapter.init(allocator);
@@ -1410,6 +1458,8 @@ fn runHttpComponent(
         .listen_address = listen_address,
         .announce_listening = listen_address.getPort() == 0,
         .tls_config = tls_config,
+        .request_fuel = request_fuel,
+        .request_timeout_ms = request_timeout_ms,
     }, instantiation_opts) catch |err| {
         switch (err) {
             error.NoIncomingHandlerExport => std.debug.print(
@@ -1436,6 +1486,18 @@ fn runHttpComponent(
                     "Use the library API directly to run on the interpreter (issue #644).\n",
                 .{},
             ),
+            error.UnsupportedFuelArtifact => {
+                std.debug.print("error: --fuel requires JIT mode or a bundle compiled with `wamrc compile-component --fuel-points`\n", .{});
+                return 2;
+            },
+            error.UnsupportedTimeoutArtifact => {
+                std.debug.print("error: --timeout requires JIT mode or a bundle compiled with `wamrc compile-component --cancel-points`\n", .{});
+                return 2;
+            },
+            error.FuelExhausted => std.debug.print("error: fuel exhausted\n", .{}),
+            error.ExecutionTimedOut => std.debug.print("error: execution timed out\n", .{}),
+            error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
+            error.TableLimitExceeded => std.debug.print("error: table element limit exceeded\n", .{}),
             error.InstantiateFailed => std.debug.print("Error: failed to instantiate component\n", .{}),
             else => std.debug.print("Error: HTTP server failed: {}\n", .{err}),
         }
@@ -1474,6 +1536,7 @@ fn importsWasiThreadSpawn(module: *const wamr.types.WasmModule) bool {
 fn createInterpreterMemoryImports(
     module: *const wamr.types.WasmModule,
     allocator: std.mem.Allocator,
+    max_memory_pages: ?u32,
 ) !InterpreterImportOwner {
     var owner = InterpreterImportOwner{ .allocator = allocator };
     if (module.import_memory_count == 0) return owner;
@@ -1493,8 +1556,13 @@ fn createInterpreterMemoryImports(
         const memory_type = import.memory_type orelse
             return error.InvalidMemoryImport;
         if (!memory_type.is_shared) return error.ThreadMemoryImportMustBeShared;
+        var effective_type = memory_type;
+        if (max_memory_pages) |cap| {
+            if (effective_type.limits.min > cap) return error.MemoryLimitExceeded;
+            if (effective_type.limits.max) |max| effective_type.limits.max = @min(max, @as(u64, cap));
+        }
         owner.memories[initialized] = try wamr.types.MemoryInstance.createShared(
-            memory_type,
+            effective_type,
             allocator,
         );
         initialized += 1;
@@ -1555,6 +1623,8 @@ fn runInterpreterCore(
     map_dirs: []const MapDir,
     stack_size: u32,
     benchmark_wasi_thread_manager_enabled: bool,
+    sandbox: cli_sandbox.SandboxFlags,
+    invoke_spec: ?cli_invoke.InvokeSpec,
 ) u8 {
     wamr.shared_memory.pinProcessToPrimaryCpu();
     var module_arena = std.heap.ArenaAllocator.init(allocator);
@@ -1565,9 +1635,13 @@ fn runInterpreterCore(
         return 1;
     };
     const uses_wasi_threads = importsWasiThreadSpawn(&module);
+    if (sandbox.fuel != null and uses_wasi_threads) {
+        std.debug.print("error: --fuel is not supported for modules using wasi:threads (use --timeout instead)\n", .{});
+        return 2;
+    }
 
     var memory_imports = if (uses_wasi_threads)
-        createInterpreterMemoryImports(&module, allocator) catch |err| {
+        createInterpreterMemoryImports(&module, allocator, sandbox.maxMemoryPages()) catch |err| {
             std.debug.print(
                 "Error: failed to create WASI thread memory imports: {s}\n",
                 .{@errorName(err)},
@@ -1631,8 +1705,14 @@ fn runInterpreterCore(
     const module_inst = wamr.instance.instantiateWithOptions(&module, allocator, .{
         .import_ctx = import_ctx,
         .defer_start = true,
+        .max_memory_pages = sandbox.maxMemoryPages(),
+        .max_table_elements = sandbox.max_table_elements,
     }) catch |err| {
-        std.debug.print("Error: failed to instantiate core module: {s}\n", .{@errorName(err)});
+        switch (err) {
+            error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
+            error.TableLimitExceeded => std.debug.print("error: table element limit exceeded\n", .{}),
+            else => std.debug.print("Error: failed to instantiate core module: {s}\n", .{@errorName(err)}),
+        }
         return 1;
     };
     defer wamr.instance.destroy(module_inst);
@@ -1661,15 +1741,58 @@ fn runInterpreterCore(
         };
     }
 
-    wamr.instance.runStartFunction(module_inst) catch |err| {
-        if (manager_enabled) {
-            manager.signalTrap();
-            _ = endThreadGroup(&manager, wasi_ctx);
-        }
-        if (wasi_ctx.getExitCode()) |code| return @truncate(code);
-        std.debug.print("Error: core module start function trapped: {s}\n", .{@errorName(err)});
+    const active_manager: ?*wamr.thread_manager.ThreadManager = if (manager_enabled) &manager else null;
+    var cancel_flag = std.atomic.Value(u32).init(0);
+    var remaining_fuel: u64 = sandbox.interpFuelBudget();
+    const cancel_ptr: ?*const std.atomic.Value(u32) = if (sandbox.timeout_ms != null) &cancel_flag else null;
+    wasi_ctx.setSandboxCancelFlag(cancel_ptr);
+    defer wasi_ctx.setSandboxCancelFlag(null);
+    if (active_manager) |tm| tm.setSandboxLimits(remaining_fuel, cancel_ptr);
+    defer if (active_manager) |tm| tm.clearSandboxLimits();
+    var wd_target = cli_sandbox.InterpWatchdogTarget{ .flag = &cancel_flag, .inst = module_inst, .manager = active_manager };
+    var wd = cli_sandbox.Watchdog.init(io);
+    cli_sandbox.startInterpWatchdog(&wd, sandbox.timeout_ms, &wd_target) catch |err| {
+        if (manager_enabled) _ = manager.shutdownWithSummary();
+        std.debug.print("error: failed to start timeout watchdog: {s}\n", .{@errorName(err)});
         return 1;
     };
+    defer wd.stop();
+    var thread_group_ended = false;
+    defer if (manager_enabled and !thread_group_ended) {
+        thread_group_ended = true;
+        _ = endThreadGroup(&manager, wasi_ctx);
+    };
+
+    if (invoke_spec) |spec| {
+        const rc = cli_invoke.executeInterpreter(io, allocator, &module, module_inst, wasi_ctx, active_manager, &wd, cancel_ptr, &remaining_fuel, stack_size, spec);
+        if (manager_enabled) {
+            thread_group_ended = true;
+            _ = endThreadGroup(&manager, wasi_ctx);
+        }
+        wd.stop();
+        if (rc == 0 and wd.didTimeout()) {
+            std.debug.print("error: execution timed out\n", .{});
+            return 1;
+        }
+        return rc;
+    }
+
+    wamr.instance.runStartFunctionWithOptions(module_inst, .{
+        .fuel = remaining_fuel,
+        .cancel_flag = cancel_ptr,
+        .remaining_fuel_out = &remaining_fuel,
+    }) catch |err| {
+        if (manager_enabled) {
+            manager.signalTrap();
+            thread_group_ended = true;
+            _ = endThreadGroup(&manager, wasi_ctx);
+        }
+        wd.stop();
+        if (wasi_ctx.getExitCode()) |code| return @truncate(code);
+        cli_sandbox.printInterpTrapError(err, wd.didTimeout());
+        return 1;
+    };
+    if (active_manager) |tm| tm.setSandboxLimits(remaining_fuel, cancel_ptr);
 
     const wasi_start = module.findExport("_start", .function);
     const start_func = wasi_start orelse module.findExport("main", .function) orelse {
@@ -1705,14 +1828,19 @@ fn runInterpreterCore(
     defer env.destroy();
 
     var execution_error: ?anyerror = null;
-    wamr.interp.executeFunction(env, start_func.index) catch |err| {
+    wamr.interp.executeFunctionWithOptions(env, start_func.index, .{
+        .fuel = remaining_fuel,
+        .cancel_flag = cancel_ptr,
+        .remaining_fuel_out = &remaining_fuel,
+    }) catch |err| {
         execution_error = err;
         if (manager_enabled) manager.signalTrap();
     };
-    const summary = if (manager_enabled)
-        endThreadGroup(&manager, wasi_ctx)
-    else
-        ThreadGroupEnd{};
+    const summary = if (manager_enabled) blk_end: {
+        thread_group_ended = true;
+        break :blk_end endThreadGroup(&manager, wasi_ctx);
+    } else ThreadGroupEnd{};
+    wd.stop();
 
     // The first thread to exit or trap owns the process result, so a racing
     // `proc_exit(0)` can never mask a trap and vice versa.
@@ -1720,8 +1848,10 @@ fn runInterpreterCore(
         switch (winner.kind) {
             .exit => return @truncate(winner.code),
             .trap => {
-                if (execution_error) |err| {
-                    std.debug.print("Error: execution trapped: {s}\n", .{@errorName(err)});
+                if (wd.didTimeout()) {
+                    std.debug.print("error: execution timed out\n", .{});
+                } else if (execution_error) |err| {
+                    cli_sandbox.printInterpTrapError(err, false);
                 } else {
                     std.debug.print("Error: a WASI thread trapped\n", .{});
                 }
@@ -1729,8 +1859,12 @@ fn runInterpreterCore(
             },
         }
     }
+    if (wd.didTimeout()) {
+        std.debug.print("error: execution timed out\n", .{});
+        return 1;
+    }
     if (execution_error) |err| {
-        std.debug.print("Error: execution trapped: {s}\n", .{@errorName(err)});
+        cli_sandbox.printInterpTrapError(err, wd.didTimeout());
         return 1;
     }
     if (summary.trapped != 0) {
@@ -1756,6 +1890,8 @@ fn runAot(
     environ_map: *const std.process.Environ.Map,
     map_dirs: []const MapDir,
     benchmark_wasi_thread_manager_enabled: bool,
+    sandbox: cli_sandbox.SandboxFlags,
+    invoke_spec: ?cli_invoke.InvokeSpec,
 ) u8 {
     wamr.shared_memory.pinProcessToPrimaryCpu();
     if (comptime aot_supported) {
@@ -1768,37 +1904,13 @@ fn runAot(
             environ_map,
             map_dirs,
             benchmark_wasi_thread_manager_enabled,
+            sandbox,
+            invoke_spec,
         );
     } else {
         std.debug.print("Error: AOT execution not supported on this architecture\n", .{});
         return 1;
     }
-}
-
-fn printAotExecutionError(
-    inst: *wamr.aot_runtime.AotInstance,
-    err: wamr.aot_runtime.ScalarCallError,
-) void {
-    if (err == error.WasmTrap) {
-        switch (wamr.aot_runtime.lastTrapReason(inst)) {
-            .unaligned_atomic => {
-                std.debug.print(
-                    "Error: AOT execution failed: UnalignedAtomicAccess\n",
-                    .{},
-                );
-                return;
-            },
-            .out_of_bounds_memory => {
-                std.debug.print(
-                    "Error: AOT execution failed: OutOfBoundsMemoryAccess\n",
-                    .{},
-                );
-                return;
-            },
-            .unknown => {},
-        }
-    }
-    std.debug.print("Error: AOT execution failed: {}\n", .{err});
 }
 
 fn runAotReal(
@@ -1810,6 +1922,8 @@ fn runAotReal(
     environ_map: *const std.process.Environ.Map,
     map_dirs: []const MapDir,
     benchmark_wasi_thread_manager_enabled: bool,
+    sandbox: cli_sandbox.SandboxFlags,
+    invoke_spec: ?cli_invoke.InvokeSpec,
 ) u8 {
     const aot_loader = wamr.aot_loader;
     const aot_runtime = wamr.aot_runtime;
@@ -1870,10 +1984,39 @@ fn runAotReal(
     // leak (DebugAllocator prints to stderr on exit).
     defer aot_loader.unload(&aot_module, allocator);
 
-    const aot_inst = aot_runtime.instantiate(&aot_module, allocator) catch |err| {
-        std.debug.print("Error: failed to instantiate AOT module: {}\n", .{err});
+    const aot_fuel = sandbox.aotFuelBudget() catch {
+        std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
+        return 2;
+    };
+    if (aot_fuel != null and aot_runtime.usesWasiThreads(&aot_module)) {
+        std.debug.print("error: --fuel is not supported for modules using wasi:threads (use --timeout instead)\n", .{});
+        return 2;
+    }
+    if (aot_fuel != null and !aot_module.isFuelMetered()) {
+        std.debug.print("error: --fuel requires JIT mode, interpreter mode, or a .cwasm compiled with `wamrc compile --fuel-points`\n", .{});
+        return 2;
+    }
+    if (aot_fuel == null and aot_module.isNativeFuelProfile()) {
+        std.debug.print("error: native fuel-profile .cwasm requires --fuel <N>\n", .{});
+        return 2;
+    }
+    if (sandbox.timeout_ms != null and !aot_module.hasCancelPoints()) {
+        std.debug.print("error: --timeout requires JIT mode, interpreter mode, or a .cwasm compiled with `wamrc compile --cancel-points`\n", .{});
+        return 2;
+    }
+
+    const aot_inst = aot_runtime.instantiateWithLimits(&aot_module, allocator, .{
+        .max_memory_pages = sandbox.maxMemoryPages(),
+        .max_table_elements = sandbox.max_table_elements,
+    }) catch |err| {
+        switch (err) {
+            error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
+            error.TableLimitExceeded => std.debug.print("error: table element limit exceeded\n", .{}),
+            else => std.debug.print("Error: failed to instantiate AOT module: {}\n", .{err}),
+        }
         return 1;
     };
+    aot_inst.setFuel(aot_fuel);
     defer aot_runtime.destroy(aot_inst);
 
     aot_runtime.mapCodeExecutable(aot_inst) catch |err| {
@@ -1906,6 +2049,39 @@ fn runAotReal(
         };
     }
 
+    const active_manager: ?*wamr.thread_manager.ThreadManager = if (manager_enabled) &manager else null;
+    var aot_cancel_flag = std.atomic.Value(u32).init(0);
+    const aot_cancel_ptr: ?*const std.atomic.Value(u32) = if (sandbox.timeout_ms != null) &aot_cancel_flag else null;
+    ctx.setSandboxCancelFlag(aot_cancel_ptr);
+    defer ctx.setSandboxCancelFlag(null);
+    var wd_target = cli_sandbox.AotWatchdogTarget{ .flag = &aot_cancel_flag, .inst = aot_inst, .manager = active_manager };
+    var wd = cli_sandbox.Watchdog.init(io);
+    cli_sandbox.startAotWatchdog(&wd, sandbox.timeout_ms, &wd_target) catch |err| {
+        if (manager_enabled) _ = manager.shutdownWithSummary();
+        std.debug.print("error: failed to start timeout watchdog: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer wd.stop();
+    var thread_group_ended = false;
+    defer if (manager_enabled and !thread_group_ended) {
+        thread_group_ended = true;
+        _ = endThreadGroup(&manager, ctx);
+    };
+
+    if (invoke_spec) |spec| {
+        const rc = cli_invoke.executeAot(io, allocator, &aot_module, aot_inst, ctx, active_manager, &wd, spec);
+        if (manager_enabled) {
+            thread_group_ended = true;
+            _ = endThreadGroup(&manager, ctx);
+        }
+        wd.stop();
+        if (rc == 0 and wd.didTimeout()) {
+            std.debug.print("error: execution timed out\n", .{});
+            return 1;
+        }
+        return rc;
+    }
+
     if (aot_module.start_function) |start_idx| {
         var start_results: [0]aot_runtime.ScalarResult = .{};
         _ = aot_runtime.callFuncScalar(
@@ -1916,8 +2092,13 @@ fn runAotReal(
             &.{},
             &start_results,
         ) catch |err| {
-            printAotExecutionError(aot_inst, err);
-            if (manager_enabled) manager.signalTrap();
+            if (manager_enabled) {
+                manager.signalTrap();
+                thread_group_ended = true;
+                _ = endThreadGroup(&manager, ctx);
+            }
+            wd.stop();
+            cli_sandbox.printAotTrapError(aot_inst, err, wd.didTimeout());
             return 1;
         };
     }
@@ -1928,10 +2109,6 @@ fn runAotReal(
         return 1;
     };
 
-    // `_start` / `main` take no params and return no values for the
-    // wasi-libc CRT shape; route through `callFuncScalar` with empty
-    // slices. Any guest call to `proc_exit` short-circuits via
-    // the host bridge's trap-as-error path so owned child threads can join.
     var results_buf: [0]wamr.aot_runtime.ScalarResult = .{};
     var call_error: ?aot_runtime.ScalarCallError = null;
     _ = aot_runtime.callFuncScalar(
@@ -1944,20 +2121,21 @@ fn runAotReal(
     ) catch |err| {
         call_error = err;
     };
-
     if (call_error != null and manager_enabled) manager.signalTrap();
-    const thread_summary = if (manager_enabled)
-        endThreadGroup(&manager, ctx)
-    else
-        ThreadGroupEnd{};
+    const thread_summary = if (manager_enabled) blk_end: {
+        thread_group_ended = true;
+        break :blk_end endThreadGroup(&manager, ctx);
+    } else ThreadGroupEnd{};
+    wd.stop();
 
-    // Same first-wins contract as the interpreter path (#616).
     if (ctx.terminalOutcome()) |winner| {
         switch (winner.kind) {
             .exit => return @intCast(winner.code & 0xFF),
             .trap => {
-                if (call_error) |err| {
-                    printAotExecutionError(aot_inst, err);
+                if (wd.didTimeout()) {
+                    std.debug.print("error: execution timed out\n", .{});
+                } else if (call_error) |err| {
+                    cli_sandbox.printAotTrapError(aot_inst, err, false);
                 } else {
                     std.debug.print("Error: an AOT WASI thread trapped\n", .{});
                 }
@@ -1965,8 +2143,12 @@ fn runAotReal(
             },
         }
     }
+    if (wd.didTimeout()) {
+        std.debug.print("error: execution timed out\n", .{});
+        return 1;
+    }
     if (call_error) |err| {
-        printAotExecutionError(aot_inst, err);
+        cli_sandbox.printAotTrapError(aot_inst, err, wd.didTimeout());
         return 1;
     }
     if (thread_summary.trapped != 0) {
@@ -2033,9 +2215,12 @@ const top_usage =
 
 const run_usage_options =
     \\Options:
-    \\  --stack-size=<bytes>     Interpreter operand-stack slots; ignored by
-    \\                           AOT/JIT builds
-    \\  --heap-size=<bytes>      Reserved (currently ignored)
+++ cli_sandbox.usage_options ++
+    \\  --invoke <fn>[=a,b,...]  Invoke a named exported core function with
+    \\                           typed scalar args (i32/i64/f32/f64) and
+    \\                           print typed results to stdout (one per line).
+    \\  --stack-size=<slots>     Interpreter operand-stack slots (interpreter
+    \\                           builds only; rejected in AOT/JIT builds).
     \\  --env KEY=VALUE          Set a WASI environment variable (repeatable)
     \\  --map-dir HOST::GUEST    Pre-open `HOST` host directory as `GUEST`
     \\                           inside the guest WASI sandbox (repeatable)
@@ -2145,6 +2330,7 @@ else
 
 const serve_usage_options =
     \\Options:
+++ cli_sandbox.usage_options ++
     \\  --addr <ip:port>         Bind address (an IP literal + port, no
     \\                           hostname resolution). Default 127.0.0.1:8080.
     \\                           Use `0.0.0.0:<port>` / `[::1]:<port>` for
@@ -2251,6 +2437,11 @@ test "config.jit gates in-process compiler reachability from main.zig (#852)" {
     defer std.testing.allocator.free(cwasm);
     try std.testing.expect(cwasm.len >= 8);
     try std.testing.expectEqual(@as(u32, wamr.emit_aot.aot_magic), std.mem.readInt(u32, cwasm[0..4], .little));
+}
+
+test {
+    std.testing.refAllDecls(cli_sandbox);
+    std.testing.refAllDecls(cli_invoke);
 }
 
 test "subcommand parsing" {

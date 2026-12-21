@@ -486,7 +486,11 @@ fn configureInterpThreadContext(
 fn runInterpThreadContext(child_opaque: *anyopaque) ThreadOutcome {
     const child: *InterpThreadContext = @ptrCast(@alignCast(child_opaque));
     const interp = @import("../runtime/interpreter/interp.zig");
-    interp.executeFunction(child.env, child.func_idx) catch |err| {
+    const exec_opts: interp.ExecuteOptions = if (child.env.threadManager()) |tm| .{
+        .fuel = tm.sandbox_fuel orelse interp.default_fuel,
+        .cancel_flag = tm.sandbox_cancel_flag,
+    } else .{};
+    interp.executeFunctionWithOptions(child.env, child.func_idx, exec_opts) catch |err| {
         if (err == error.ThreadCancelled) {
             if (child.env.threadManager()) |manager| {
                 if (manager.isTaskCancelledForContext(&child.env.thread_context))
@@ -683,6 +687,9 @@ pub const ThreadManager = struct {
     first_free_slot_hint: usize = 0,
     mutex: Mutex = .init,
     trap_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Optional sandbox fuel and cancel flag inherited by spawned interpreter workers.
+    sandbox_fuel: ?u64 = null,
+    sandbox_cancel_flag: ?*const std.atomic.Value(u32) = null,
     allocator: std.mem.Allocator,
     aux_stack_pool: AuxStackPool = .{},
     cpu_affinity: LinuxCpuAffinity = .{},
@@ -1127,6 +1134,17 @@ pub const ThreadManager = struct {
     ///
     /// The first terminating thread also publishes a trap as the group's
     /// terminal outcome; a `proc_exit` that already won keeps its status.
+    /// Configure optional sandbox fuel and cooperative cancel flag for spawned worker threads.
+    pub fn setSandboxLimits(self: *ThreadManager, fuel: ?u64, cancel_flag: ?*const std.atomic.Value(u32)) void {
+        self.sandbox_fuel = fuel;
+        self.sandbox_cancel_flag = cancel_flag;
+    }
+
+    pub fn clearSandboxLimits(self: *ThreadManager) void {
+        self.sandbox_fuel = null;
+        self.sandbox_cancel_flag = null;
+    }
+
     pub fn signalTrap(self: *ThreadManager) void {
         if (self.termination) |state|
             _ = state.claimTrap(termination.generic_trap_code);

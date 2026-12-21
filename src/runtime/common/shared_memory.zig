@@ -568,6 +568,10 @@ pub const Control = struct {
         return self.parking_lot.cancelAll();
     }
 
+    pub fn resetCancel(self: *Control) void {
+        self.parking_lot.resetCancel();
+    }
+
     pub fn cancelEpoch(
         self: *Control,
         ticket: parking.CancellationEpoch.Ticket,

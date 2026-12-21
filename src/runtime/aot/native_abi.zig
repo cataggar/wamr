@@ -6,6 +6,9 @@ pub const contract_version: u32 = 1;
 pub const profile_flag: u32 = 0x554b0001;
 /// Same ABI, with mandatory single-threaded fuel at entry/back-edge targets.
 pub const fuel_profile_flag: u32 = 0x554b0002;
+/// Hosted .cwasm e_flags bits (distinct from Unikraft profile_flag / fuel_profile_flag).
+pub const hosted_flag_fuel_metered: u32 = 0x0000_0001;
+pub const hosted_flag_cancel_points: u32 = 0x0000_0002;
 pub const max_fuel_call_depth: usize = 32;
 pub const max_fuel_frame_bytes: usize = 8192;
 // Conservative requirements of the x86 backend, including scalar bit counts
