@@ -1565,6 +1565,33 @@ pub fn build(b: *std.Build) void {
     );
     check_automation_policy_step.dependOn(&automation_policy_tests.step);
     check_automation_policy_step.dependOn(&run_automation_policy.step);
+    const check_architecture_step = b.step(
+        "check-architecture",
+        "Verify src/ module layer imports and the file-size growth ratchet",
+    );
+    inline for (.{
+        .{ "layer-check", "scripts/layer_check.zig", "check-layers", "Verify src/ module layer import policy" },
+        .{ "file-size-ratchet", "scripts/file_size_ratchet.zig", "check-file-sizes", "Verify src/ Zig files stay within the file-size growth ratchet" },
+    }) |guardrail| {
+        const guardrail_module = b.createModule(.{
+            .root_source_file = b.path(guardrail[1]),
+            .target = b.graph.host,
+            .optimize = optimize,
+        });
+        const guardrail_tests = b.addRunArtifact(b.addTest(.{
+            .name = guardrail[0] ++ "-tests",
+            .root_module = guardrail_module,
+        }));
+        const run_guardrail = b.addRunArtifact(b.addExecutable(.{
+            .name = guardrail[0],
+            .root_module = guardrail_module,
+        }));
+        run_guardrail.setCwd(b.path("."));
+        const guardrail_step = b.step(guardrail[2], guardrail[3]);
+        guardrail_step.dependOn(&guardrail_tests.step);
+        guardrail_step.dependOn(&run_guardrail.step);
+        check_architecture_step.dependOn(guardrail_step);
+    }
     const leaf_cancel_cost_harness_test_exe = b.addTest(.{
         .name = "leaf-cancel-cost-harness-tests",
         .root_module = b.createModule(.{
