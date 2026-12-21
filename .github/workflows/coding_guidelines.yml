@@ -63,6 +63,7 @@ jobs:
           zig build build-bench-simd
           SIMD_BENCH="$PWD/zig-out/bin/bench-simd" zig test scripts/bench_simd_cli_test.zig -lc
           zig build test-bench-coldstart build-bench-coldstart
+          zig build test-bench-codegen-report build-bench-codegen-report
           zig build test-bench-compute build-bench-compute
           zig build test-frame-attribution build-aot-jit-attr
           zig build test-keyvault-harness build-bench-keyvault

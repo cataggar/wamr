@@ -2498,6 +2498,28 @@ pub fn build(b: *std.Build) void {
     }
     bench_step.dependOn(&run_bench.step);
 
+    const bench_codegen_report_module = b.createModule(.{
+        .root_source_file = b.path("scripts/bench_codegen_report.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    });
+    const bench_codegen_report_exe = b.addExecutable(.{
+        .name = "bench-codegen-report",
+        .root_module = bench_codegen_report_module,
+    });
+    b.step("build-bench-codegen-report", "Build codegen benchmark comparison report tool")
+        .dependOn(&b.addInstallArtifact(bench_codegen_report_exe, .{}).step);
+    const bench_codegen_report_tests = b.addTest(.{
+        .name = "bench-codegen-report-tests",
+        .root_module = bench_codegen_report_module,
+    });
+    const run_bench_codegen_report_tests = b.addRunArtifact(bench_codegen_report_tests);
+    run_bench_codegen_report_tests.setCwd(b.path("."));
+    run_bench_codegen_report_tests.addFileInput(b.path("src/compiler/bench_codegen.zig"));
+    run_bench_codegen_report_tests.addFileInput(b.path(".github/workflows/bench.yml"));
+    b.step("test-bench-codegen-report", "Test codegen benchmark comparison report tool")
+        .dependOn(&run_bench_codegen_report_tests.step);
+
     // ── Fuzz harnesses ────────────────────────────────────────────────
     // CLI binaries that replay corpus inputs through a specific
     // pipeline (core loader / component loader / interp / aot /

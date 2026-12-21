@@ -71,6 +71,16 @@ jobs:
       - name: Configure Zig caches
         uses: ./.github/actions/zig-cache
 
+      - name: Build and test codegen report tool
+        env:
+          OUT_DIR: ${{ runner.temp }}/bench-codegen
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          zig build test-bench-codegen-report build-bench-codegen-report
+          cp ./zig-out/bin/bench-codegen-report "$OUT_DIR/bench-codegen-report"
+          chmod +x "$OUT_DIR/bench-codegen-report"
+
       - name: Resolve refs
         id: refs
         env:
@@ -107,13 +117,14 @@ jobs:
         shell: bash
         env:
           BASELINE: ${{ steps.refs.outputs.baseline }}
+          OUT_DIR: ${{ runner.temp }}/bench-codegen
         run: |
           set -euo pipefail
           git checkout --quiet --detach "$BASELINE"
-          zig build bench 2>&1 | tee bench-base.txt
+          zig build bench 2>&1 | tee "$OUT_DIR/bench-base.txt"
 
       - name: Check out target ref
-        if: always()
+        if: always() && steps.refs.outcome == 'success'
         env:
           TARGET: ${{ steps.refs.outputs.target }}
         run: |
@@ -128,141 +139,119 @@ jobs:
         id: head_bench
         continue-on-error: true
         shell: bash
+        env:
+          OUT_DIR: ${{ runner.temp }}/bench-codegen
         run: |
           set -euo pipefail
-          zig build bench 2>&1 | tee bench.txt
+          zig build bench 2>&1 | tee "$OUT_DIR/bench.txt"
 
       - name: Spec-tests pass rate (AOT)
+        id: spec_aot
         continue-on-error: true
         shell: bash
+        env:
+          OUT_DIR: ${{ runner.temp }}/bench-codegen
         run: |
           set -euo pipefail
-          zig build spec-tests-aot 2>&1 | tail -8 | tee spec-aot.txt
+          zig build spec-tests-aot 2>&1 | tee "$OUT_DIR/spec-aot.txt"
 
       - name: CoreMark (if available)
         continue-on-error: true
+        env:
+          OUT_DIR: ${{ runner.temp }}/bench-codegen
         run: |
           if [ -f coremark.cwasm ]; then
-            ./zig-out/bin/spec-test-runner --mode=aot coremark.cwasm 2>&1 | tee coremark.txt || true
+            ./zig-out/bin/spec-test-runner --mode=aot coremark.cwasm 2>&1 | tee "$OUT_DIR/coremark.txt" || true
           fi
 
       - name: Render comparison report
+        id: render
         if: always()
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        continue-on-error: true
+        shell: bash
         env:
-          PR_NUMBER: ${{ inputs.pr_number }}
+          OUT_DIR: ${{ runner.temp }}/bench-codegen
           BASELINE_SHA: ${{ steps.refs.outputs.baseline }}
           TARGET_SHA: ${{ steps.refs.outputs.target }}
           BASE_OUTCOME: ${{ steps.base_bench.outcome }}
           HEAD_OUTCOME: ${{ steps.head_bench.outcome }}
+          SPEC_OUTCOME: ${{ steps.spec_aot.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          rc=0
+          if [ -x "$OUT_DIR/bench-codegen-report" ]; then
+            "$OUT_DIR/bench-codegen-report" \
+              --base "$OUT_DIR/bench-base.txt" \
+              --target "$OUT_DIR/bench.txt" \
+              --base-sha "$BASELINE_SHA" \
+              --target-sha "$TARGET_SHA" \
+              --base-outcome "$BASE_OUTCOME" \
+              --target-outcome "$HEAD_OUTCOME" \
+              --spec "$OUT_DIR/spec-aot.txt" \
+              --spec-outcome "$SPEC_OUTCOME" \
+              --out "$OUT_DIR/bench-comparison.md" || rc=$?
+          else
+            rc=1
+          fi
+          if [ ! -s "$OUT_DIR/bench-comparison.md" ]; then
+            printf '## ⚡ Benchmark comparison\n\n❌ Codegen benchmark report tool failed or was unavailable — see job logs.\n' > "$OUT_DIR/bench-comparison.md"
+          fi
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$OUT_DIR/bench-comparison.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Comment on PR
+        if: always() && inputs.pr_number != ''
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REPORT_PATH: ${{ runner.temp }}/bench-codegen/bench-comparison.md
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
             const fs = require('fs');
-            const read = f => { try { return fs.readFileSync(f,'utf8'); } catch { return null; } };
-
-            // Parse both 2-column codegen rows (`name  ticks  bytes`) and
-            // 4-column AArch64 scheduler rows (`name  off  on  off_bytes  on_bytes`).
-            function parseBench(text) {
-              const map = {};
-              if (!text) return map;
-              for (const line of text.split('\n')) {
-                const m4 = line.match(/^\s{2}(\S.*?\S)\s{2,}(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/);
-                if (m4) {
-                  map[`${m4[1]} (sched off)`] = { cycles: Number(m4[2]), bytes: Number(m4[4]) };
-                  map[`${m4[1]} (sched on)`] = { cycles: Number(m4[3]), bytes: Number(m4[5]) };
-                  continue;
-                }
-                const m2 = line.match(/^\s{2}(\S.*?\S)\s{2,}(\d+)\s+(\d+)\s*$/);
-                if (m2) map[m2[1]] = { cycles: Number(m2[2]), bytes: Number(m2[3]) };
-              }
-              return map;
-            }
-
-            const baseOk = process.env.BASE_OUTCOME === 'success';
-            const headOk = process.env.HEAD_OUTCOME === 'success';
-            const base = baseOk ? parseBench(read('bench-base.txt')) : {};
-            const head = headOk ? parseBench(read('bench.txt')) : {};
-            const baseSha = (process.env.BASELINE_SHA || '').slice(0, 12);
-            const targetSha = (process.env.TARGET_SHA || '').slice(0, 12);
-
-            const specRaw = read('spec-aot.txt') || '';
-            const failedMatch = specRaw.match(/Failed:\s+(\d+)/);
-            let specLine = 'ℹ️ Spec-tests (AOT): summary unavailable';
-            if (failedMatch) {
-              const failedCount = Number(failedMatch[1]);
-              specLine = failedCount === 0
-                ? '✅ Spec-tests (AOT): passed (0 failed)'
-                : `⚠️ Spec-tests (AOT): ${failedCount} failed`;
-            }
-
-            const sections = [
-              `## ⚡ Benchmark comparison (\`${baseSha}\` → \`${targetSha}\`)`,
-              '',
-            ];
-
-            if (!baseOk || !headOk) {
-              const failedSides = [
-                !baseOk ? `baseline (\`${baseSha}\`)` : null,
-                !headOk ? `target (\`${targetSha}\`)` : null,
-              ].filter(Boolean).join(' and ');
-              sections.push(`❌ Codegen micro-benchmark failed for ${failedSides} — see job logs.`);
-            } else {
-              const names = [...new Set([...Object.keys(base), ...Object.keys(head)])];
-              if (names.length === 0) {
-                sections.push('⚠️ No codegen benchmark rows were parsed from output.');
-              } else {
-                let rows = '';
-                for (const n of names) {
-                  const h = head[n];
-                  const b = base[n];
-                  if (!h) { rows += `| ${n} | ${b.bytes} | — | *(removed)* |\n`; continue; }
-                  if (!b) { rows += `| ${n} | — | ${h.bytes} | 🆕 new |\n`; continue; }
-                  const diff = h.bytes - b.bytes;
-                  let delta = '✅ no change';
-                  if (diff < 0) delta = `✅ **${diff}** bytes`;
-                  else if (diff > 0) delta = `⚠️ +${diff} bytes`;
-                  rows += `| ${n} | ${b.bytes} | ${h.bytes} | ${delta} |\n`;
-                }
-                sections.push(
-                  '| Benchmark | Base (bytes) | Target (bytes) | Δ |',
-                  '|-----------|:---:|:---:|---|',
-                  rows.trimEnd(),
-                );
-              }
-            }
-
-            sections.push(
-              '',
-              specLine,
-              '',
-              '<details><summary>Raw output</summary>',
-              '',
-              '```',
-              (read('bench.txt') || '(not produced)').slice(0, 3000),
-              '```',
-              '',
-              '</details>',
-            );
-            const body = sections.join('\n');
-
-            fs.writeFileSync('bench-comparison.md', body + '\n');
-            if (process.env.GITHUB_STEP_SUMMARY) {
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, body + '\n');
-            }
-
             const prRaw = (process.env.PR_NUMBER || '').trim();
-            if (prRaw !== '') {
-              if (!/^[1-9][0-9]*$/.test(prRaw)) {
-                core.setFailed(`Invalid pr_number: ${prRaw}`);
-                return;
-              }
-              await github.rest.issues.createComment({
-                issue_number: Number(prRaw),
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                body,
-              });
+            if (!/^[1-9][0-9]*$/.test(prRaw)) {
+              core.setFailed(`Invalid pr_number: ${prRaw}`);
+              return;
             }
+            const prNum = Number(prRaw);
+            if (!Number.isSafeInteger(prNum)) {
+              core.setFailed(`Invalid pr_number: ${prRaw}`);
+              return;
+            }
+            const reportPath = process.env.REPORT_PATH;
+            if (!reportPath || !fs.existsSync(reportPath)) {
+              core.warning('bench-comparison.md was not produced');
+              return;
+            }
+            const rawBody = fs.readFileSync(reportPath, 'utf8').trimEnd();
+            if (!rawBody) {
+              core.warning('bench-comparison.md is empty');
+              return;
+            }
+            const MAX_COMMENT_CHARS = 60000;
+            let body = rawBody;
+            if (body.length > MAX_COMMENT_CHARS) {
+              const detailsIdx = body.indexOf('\n<details><summary>Raw output</summary>');
+              if (detailsIdx !== -1) {
+                body = body.slice(0, detailsIdx) + '\n\n_(Raw output omitted to fit PR comment size limit; see the uploaded `bench-results` artifact.)_';
+              }
+            }
+            if (body.length > MAX_COMMENT_CHARS) {
+              const cutAt = body.lastIndexOf('\n', MAX_COMMENT_CHARS);
+              const prefix = cutAt > 0
+                ? body.slice(0, cutAt)
+                : Array.from(body).slice(0, MAX_COMMENT_CHARS).join('');
+              body = prefix + '\n\n_(Report truncated to fit PR comment size limit; see the uploaded `bench-results` artifact.)_';
+            }
+            await github.rest.issues.createComment({
+              issue_number: prNum,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
 
       - name: Upload bench results
         if: always()
@@ -270,15 +259,15 @@ jobs:
         with:
           name: bench-results-${{ github.sha }}
           path: |
-            bench.txt
-            bench-base.txt
-            bench-comparison.md
-            spec-aot.txt
-            coremark.txt
+            ${{ runner.temp }}/bench-codegen/bench.txt
+            ${{ runner.temp }}/bench-codegen/bench-base.txt
+            ${{ runner.temp }}/bench-codegen/bench-comparison.md
+            ${{ runner.temp }}/bench-codegen/spec-aot.txt
+            ${{ runner.temp }}/bench-codegen/coremark.txt
           if-no-files-found: ignore
           overwrite: true
           retention-days: 90
 
       - name: Fail if codegen benchmark failed
-        if: steps.base_bench.outcome == 'failure' || steps.head_bench.outcome == 'failure'
+        if: "!cancelled() && (steps.base_bench.outcome == 'failure' || steps.head_bench.outcome == 'failure' || steps.render.outcome == 'failure')"
         run: exit 1
