@@ -52,7 +52,8 @@
 //! the cache directory one path component at a time without following
 //! symlinks (a symlinked component is rejected) and requires the directory
 //! itself to be owned by the effective user and not group/other-writable;
-//! entries are opened without following symlinks and must be regular files
+//! entries are opened without following symlinks or blocking (so a FIFO
+//! cannot stall a lookup) and must be regular files
 //! with the same owner and mode rules. Missing directories are created with
 //! mode 0700 and entries with mode 0600. An untrusted directory makes
 //! `lookup` miss and `store` fail with `error.InsecureCacheDir`.
@@ -400,6 +401,29 @@ fn openComponent(io: std.Io, parent: std.Io.Dir, name: []const u8, create: bool)
     return child;
 }
 
+/// Open entry `name` read-only in `dir`, atomically refusing a symlink
+/// (`O_NOFOLLOW`) and never blocking (`O_NONBLOCK`), so a FIFO or device
+/// planted under an entry name cannot stall `lookup` before `isTrusted`
+/// rejects it. Non-blocking is harmless for the regular files kept.
+fn openEntry(dir: std.Io.Dir, name: []const u8) ?std.Io.File {
+    var path_buf: [entry_name_len + 1]u8 = undefined;
+    if (name.len > entry_name_len) return null;
+    @memcpy(path_buf[0..name.len], name);
+    path_buf[name.len] = 0;
+    const path = path_buf[0..name.len :0];
+    const fd: std.posix.fd_t = if (comptime builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        const rc = linux.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        break :blk @intCast(rc);
+    } else if (comptime builtin.os.tag.isDarwin()) blk: {
+        const rc = std.c.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+        if (rc < 0) return null;
+        break :blk rc;
+    } else return null; // not `supported`: never trusted
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
 /// Open `dir_path` (creating missing components with mode 0700 when
 /// `create`) without following symlinks in any component, and require the
 /// directory to be owned by the effective user and not group/other-writable.
@@ -446,7 +470,7 @@ pub const Cache = struct {
         const name = entryName(entry_key, &name_buf);
         var dir = openTrustedDir(self.io, self.dir_path, false) catch return null;
         defer dir.close(self.io);
-        const file = dir.openFile(self.io, name, .{ .follow_symlinks = false, .allow_directory = false }) catch return null;
+        const file = openEntry(dir, name) orelse return null;
         defer file.close(self.io);
         if (!isTrusted(file.handle, s_ifreg)) return null;
         const file_len = file.length(self.io) catch return null;

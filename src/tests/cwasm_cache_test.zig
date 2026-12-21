@@ -49,6 +49,12 @@ fn fakeCwasm(comptime body: []const u8) [8 + body.len]u8 {
     return out;
 }
 
+/// `chmod`, compiled only where the cache is `supported` (POSIX modes).
+fn setMode(path: []const u8, mode: u32) !void {
+    if (comptime !cwasm_cache.supported) return error.SkipZigTest;
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, path, std.Io.File.Permissions.fromMode(@intCast(mode)), .{});
+}
+
 const TmpCache = struct {
     tmp: testing.TmpDir,
     path: []u8,
@@ -70,6 +76,13 @@ const TmpCache = struct {
     /// `.zig-cache/tmp/<sub>/<name>`, owned by the testing allocator.
     fn sibling(self: *const TmpCache, name: []const u8) ![]u8 {
         return std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ self.tmp.sub_path, name });
+    }
+
+    /// Create the cache directory as the cache itself would (mode 0700),
+    /// independent of the process umask.
+    fn makeTrustedDir(self: *const TmpCache) !void {
+        try std.Io.Dir.cwd().createDirPath(testing.io, self.path);
+        try setMode(self.path, 0o700);
     }
 
     fn entryCount(self: *const TmpCache) !usize {
@@ -543,7 +556,7 @@ test "cwasm_cache: symlinked and non-regular entries are rejected" {
 
     // ...symlinked into it under the entry name must not be followed.
     const c = tc.cache();
-    try std.Io.Dir.cwd().createDirPath(testing.io, tc.path);
+    try tc.makeTrustedDir();
     var name_buf: [70]u8 = undefined;
     const name = cwasm_cache.entryName(key, &name_buf);
     const target = try std.fmt.allocPrint(testing.allocator, "../outside/{s}", .{name});
@@ -569,6 +582,28 @@ test "cwasm_cache: symlinked and non-regular entries are rejected" {
     var name2_buf: [70]u8 = undefined;
     try dir.createDirPath(testing.io, cwasm_cache.entryName(key2, &name2_buf));
     try testing.expect(c.lookup(testing.allocator, key2) == null);
+
+    // Neither is a FIFO, and opening one must not wait for a writer.
+    var key3 = key;
+    key3[1] ^= 0xff;
+    var name3_buf: [70]u8 = undefined;
+    try makeFifo(dir, cwasm_cache.entryName(key3, &name3_buf));
+    try testing.expect(c.lookup(testing.allocator, key3) == null);
+}
+
+extern "c" fn mkfifoat(fd: c_int, path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+fn makeFifo(dir: std.Io.Dir, name: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    @memcpy(buf[0..name.len], name);
+    buf[name.len] = 0;
+    const path = buf[0..name.len :0];
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        if (linux.errno(linux.mknodat(dir.handle, path, linux.S.IFIFO | 0o600, 0)) != .SUCCESS) return error.MakeFifoFailed;
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        if (mkfifoat(dir.handle, path, 0o600) != 0) return error.MakeFifoFailed;
+    } else return error.SkipZigTest;
 }
 
 test "cwasm_cache: group/other-writable directories and entries are rejected" {
@@ -578,25 +613,23 @@ test "cwasm_cache: group/other-writable directories and entries are rejected" {
     const key = testKey(&core_wasm, .{}).?;
     const payload = fakeCwasm("shared");
     try c.store(key, &payload);
-    const cwd = std.Io.Dir.cwd();
-    const Permissions = std.Io.File.Permissions;
 
-    try cwd.setFilePermissions(testing.io, tc.path, Permissions.fromMode(0o777), .{});
+    try setMode(tc.path, 0o777);
     try testing.expect(c.lookup(testing.allocator, key) == null);
     try testing.expectError(error.InsecureCacheDir, c.store(key, &payload));
-    try cwd.setFilePermissions(testing.io, tc.path, Permissions.fromMode(0o1777), .{});
+    try setMode(tc.path, 0o1777);
     try testing.expect(c.lookup(testing.allocator, key) == null);
-    try cwd.setFilePermissions(testing.io, tc.path, Permissions.fromMode(0o755), .{});
+    try setMode(tc.path, 0o755);
     const readable = c.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
     testing.allocator.free(readable);
 
     const entry = try tc.entryPath(key);
     defer testing.allocator.free(entry);
-    try cwd.setFilePermissions(testing.io, entry, Permissions.fromMode(0o666), .{});
+    try setMode(entry, 0o666);
     try testing.expect(c.lookup(testing.allocator, key) == null);
-    try cwd.setFilePermissions(testing.io, entry, Permissions.fromMode(0o620), .{});
+    try setMode(entry, 0o620);
     try testing.expect(c.lookup(testing.allocator, key) == null);
-    try cwd.setFilePermissions(testing.io, entry, Permissions.fromMode(0o644), .{});
+    try setMode(entry, 0o644);
     const restored = c.lookup(testing.allocator, key) orelse return error.TestExpectedHit;
     testing.allocator.free(restored);
 }

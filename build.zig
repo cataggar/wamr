@@ -3102,6 +3102,17 @@ fn compilerIrTestModule(
 /// without the Rust toolchain still builds the all-Zig examples.
 /// Developers with a non-rustup Rust install that has the target can
 /// force it on with `-Drust-examples=true`.
+fn rustWasip1TargetAvailable(b: *std.Build) bool {
+    var code: u8 = undefined;
+    const stdout = b.runAllowFail(
+        &.{ "rustup", "target", "list", "--installed" },
+        &code,
+        .ignore,
+    ) catch return false;
+    defer b.allocator.free(stdout);
+    return std.mem.indexOf(u8, stdout, "wasm32-wasip1") != null;
+}
+
 /// #1141: hex SHA-256 over every file under `src/` plus `build.zig` and
 /// `build.zig.zon` (sorted paths and contents). Baked into the compiler as
 /// `config.compiler_source_digest` so the `.cwasm` cache never reuses code
@@ -3141,17 +3152,6 @@ fn compilerSourceDigest(b: *std.Build) []const u8 {
         hasher.update(data);
     }
     return b.fmt("{x}", .{&hasher.finalResult()});
-}
-
-fn rustWasip1TargetAvailable(b: *std.Build) bool {
-    var code: u8 = undefined;
-    const stdout = b.runAllowFail(
-        &.{ "rustup", "target", "list", "--installed" },
-        &code,
-        .ignore,
-    ) catch return false;
-    defer b.allocator.free(stdout);
-    return std.mem.indexOf(u8, stdout, "wasm32-wasip1") != null;
 }
 
 fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_broken_components: bool, rust_examples: bool) ComponentRunSteps {
