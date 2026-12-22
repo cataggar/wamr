@@ -112,6 +112,9 @@ pub const aarch64_peephole = @import("compiler/codegen/aarch64/peephole.zig");
 /// AOT compiler optimization passes.
 pub const passes = @import("compiler/ir/passes.zig");
 
+/// Release-mode SSA dominance check for tiers that can decline a compile.
+pub const def_dominance = @import("compiler/ir/def_dominance.zig");
+
 /// Linear-scan register allocator (and SSA-aware variants, #392).
 pub const regalloc = @import("compiler/ir/regalloc.zig");
 

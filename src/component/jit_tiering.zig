@@ -15,6 +15,7 @@ const baseline_osr = @import("../compiler/baseline/osr_entry.zig");
 const baseline_stack = @import("../compiler/baseline/x86_64_stack.zig");
 const control = @import("../compiler/control.zig");
 const frontend = @import("../compiler/frontend.zig");
+const def_dominance = @import("../compiler/ir/def_dominance.zig");
 const ir = @import("../compiler/ir/ir.zig");
 const passes = @import("../compiler/ir/passes.zig");
 const verifier = @import("../compiler/ir/verifier.zig");
@@ -248,11 +249,13 @@ fn compileSingleFunctionSsa(
         cancel_points,
         guard_page,
         ctrl,
+        false,
         allocator,
     );
 }
 
-/// `func` need not be in `module.functions`: OSR continuations are not.
+/// `func` need not be in `module.functions`: OSR continuations are not. With
+/// `has_fallback`, IR that the optimizer left invalid is an error.
 fn compileFunctionSsa(
     module: *const core_types.WasmModule,
     func: *const core_types.WasmFunction,
@@ -264,6 +267,7 @@ fn compileFunctionSsa(
     cancel_points: bool,
     guard_page: bool,
     ctrl: ?*control.Control,
+    has_fallback: bool,
     allocator: std.mem.Allocator,
 ) !x86_64_compile.FuncCompileResult {
     if (ctrl) |c| try c.poll();
@@ -284,6 +288,7 @@ fn compileFunctionSsa(
         },
     );
     if (ctrl) |c| try c.poll();
+    if (has_fallback and !try def_dominance.usesAreDominated(&ir_func, allocator)) return error.UseNotDominated;
     try passes.applyFunctionPostOptCodegenLowering(&ir_func, .x86_64, allocator);
     if (ctrl) |c| try c.poll();
 
@@ -610,6 +615,7 @@ pub const TieringDriver = struct {
             self.worker_cancel_points,
             self.worker_guard_page,
             &ctrl,
+            true,
             ja,
         ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CodeMappingFailed;
         const code = if (osr_plan) |*p| try p.link(ssa_res.code, ja) else ssa_res.code;
