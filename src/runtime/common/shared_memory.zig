@@ -210,13 +210,36 @@ pub fn getSavedInitialAffinity() ?LinuxInitialAffinity {
     return saved_initial_affinity;
 }
 
-/// Restore the initial process CPU affinity mask on the calling thread
-/// (e.g. a background JIT worker spawned after `pinProcessToPrimaryCpu`).
-pub fn restoreInitialAffinityForCurrentThread() void {
+/// Keep the calling background thread off the CPU `pinProcessToPrimaryCpu`
+/// gave to the guest, on every other CPU the process was started with. Merely
+/// widening the mask is not enough: a thread already running on the primary
+/// CPU stays there and halves the guest's speed until the balancer notices.
+pub fn leavePrimaryCpuForCurrentThread() void {
     if (comptime builtin.os.tag != .linux) return;
     const aff = getSavedInitialAffinity() orelse return;
     if (aff.count <= 1) return;
-    std.os.linux.sched_setaffinity(0, &aff.set) catch {};
+    var set = aff.set;
+    if (process_pinned_to_primary.load(.acquire)) {
+        for (&set, singleCpuSet(aff.cpus[0])) |*word, primary| word.* &= ~primary;
+    }
+    std.os.linux.sched_setaffinity(0, &set) catch {};
+}
+
+/// Spawn a background thread that does not inherit the caller's CPU pin. A
+/// child born on the pinned CPU only runs, and can only move away, once the
+/// guest has used up its time slice (milliseconds).
+pub fn spawnUnpinned(comptime function: anytype, args: anytype) std.Thread.SpawnError!std.Thread {
+    if (comptime builtin.os.tag == .linux) {
+        if (process_pinned_to_primary.load(.acquire)) {
+            var pinned = std.mem.zeroes(std.os.linux.cpu_set_t);
+            if (std.os.linux.sched_getaffinity(0, @sizeOf(std.os.linux.cpu_set_t), &pinned) == 0) {
+                std.os.linux.sched_setaffinity(0, &saved_initial_affinity.set) catch {};
+                defer std.os.linux.sched_setaffinity(0, &pinned) catch {};
+                return std.Thread.spawn(.{}, function, args);
+            }
+        }
+    }
+    return std.Thread.spawn(.{}, function, args);
 }
 
 pub fn pinProcessToPrimaryCpu() void {

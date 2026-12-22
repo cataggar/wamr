@@ -469,7 +469,7 @@ pub const TieringState = struct {
         };
 
         if (self.worker_thread == null) {
-            if (std.Thread.spawn(.{}, workerMain, .{self})) |t| {
+            if (shared_memory.spawnUnpinned(workerMain, .{self})) |t| {
                 self.worker_thread = t;
             } else |_| {
                 _ = self.queue.pop();
@@ -494,9 +494,9 @@ pub const TieringState = struct {
     }
 
     fn workerMain(self: *TieringState) void {
-        // Restore unpinned CPU affinity so background Tier-1 compilation does
-        // not contend on the primary CPU pinned for single-threaded Wasm runs.
-        shared_memory.restoreInitialAffinityForCurrentThread();
+        // Background compilation must not contend on the primary CPU pinned
+        // for single-threaded Wasm runs.
+        shared_memory.leavePrimaryCpuForCurrentThread();
 
         while (true) {
             self.queue_mutex.lock();
