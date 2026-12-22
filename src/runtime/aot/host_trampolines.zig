@@ -1,6 +1,6 @@
 //! AOT host-import trampoline pool.
 //!
-//! Each slot contains a tiny arch-specific shim that bakes in the slot index
+//! Each slot contains a tiny arch-specific shim that bakes in its pool generation and slot
 //! and forwards the flat core ABI arguments to `genericDispatcher`.
 
 const std = @import("std");
@@ -15,15 +15,15 @@ const page_size = std.heap.page_size_min;
 // params after dropping the importer's vmctx. `cross_instance_wide` uses a
 // dedicated 16-arg relay for real sibling exports such as socket bind, whose
 // lowered record parameters exceed that regular envelope.
-const x86_64_stub_bytes: usize = 63;
-const x86_64_wide_stub_bytes: usize = 99;
-const aarch64_stub_bytes: usize = 88;
-const aarch64_wide_stub_bytes: usize = 144;
+const x86_64_stub_bytes: usize = 68;
+const x86_64_wide_stub_bytes: usize = 104;
+const aarch64_stub_bytes: usize = 96;
+const aarch64_wide_stub_bytes: usize = 152;
 // Windows x86-64 uses the Win64 ABI (rcx, rdx, r8, r9 + stack with a 32-byte
 // shadow space), which needs a different — and larger — arg-shifting shim
 // than the SysV encoder. See `encodeWin64Stub`.
-const windows_x86_64_stub_bytes: usize = 118;
-const windows_x86_64_wide_stub_bytes: usize = 205;
+const windows_x86_64_stub_bytes: usize = 123;
+const windows_x86_64_wide_stub_bytes: usize = 210;
 
 pub const STUB_BYTES: usize = switch (builtin.cpu.arch) {
     .x86_64 => if (builtin.os.tag == .windows) windows_x86_64_wide_stub_bytes else x86_64_wide_stub_bytes,
@@ -31,16 +31,7 @@ pub const STUB_BYTES: usize = switch (builtin.cpu.arch) {
     else => 1,
 };
 /// Default per-`TrampolinePool` slot count. The pool memory cost is
-/// `cap * (@sizeOf(Slot) + STUB_BYTES) + (MAX_SLOTS_HARD / 8)` for
-/// the warn-once bit set — at the default `@sizeOf(Slot) = 64` and
-/// `STUB_BYTES = 99` (x86_64) / `140` (aarch64):
-///
-///   | cap   | x86_64 (~163 B/slot) | aarch64 (~204 B/slot) |
-///   |------:|----------------------:|-----------------------:|
-///   |  256  |                ~41 KB |                 ~51 KB |
-///   | 2048  |               ~326 KB |                ~408 KB |
-///   | 4096  |               ~652 KB |                ~816 KB |
-///   | 8192  |              ~1304 KB |               ~1632 KB |
+/// `cap * (@sizeOf(Slot) + STUB_BYTES)` plus page alignment.
 ///
 /// Real-world measurements (instrumented `pool.next_slot` at the end
 /// of `instantiateWithOptions`):
@@ -50,8 +41,7 @@ pub const STUB_BYTES: usize = switch (builtin.cpu.arch) {
 ///   * Composed codegen-cli + TCGC (#752 motivating
 ///     workload, per-instance):                    130 + 168 slots
 ///
-/// `4096` gives ~9× headroom over the observed worst case at a
-/// resident cost of <600 KB on either arch. Override at runtime
+/// `4096` gives ~9× headroom over the observed worst case. Override at runtime
 /// via `WAMR_MAX_TRAMPOLINE_SLOTS=<N>` or `wamr run
 /// --max-trampoline-slots <N>` — `MAX_SLOTS_HARD` is the comptime
 /// ceiling that prevents accidental DoS via huge tuning values.
@@ -353,14 +343,6 @@ pub const Slot = struct {
     direct_wide_fn: ?DirectCallbackWide = null,
 };
 
-// Generic component stubs can run on a different thread from their installer.
-// Store-scoped C callbacks use their embedded pool IDs instead.
-var g_active_pool = std.atomic.Value(?*TrampolinePool).init(null);
-
-pub fn setActivePool(pool: ?*TrampolinePool) void {
-    g_active_pool.store(pool, .release);
-}
-
 // One-shot per-slot "silent zero" warning. The trampoline pool collapses
 // any non-zero dispatcher status into `return 0` to the guest so we don't
 // corrupt the caller's wasm return-slot stack (we have no way to raise a
@@ -375,24 +357,34 @@ pub fn setActivePool(pool: ?*TrampolinePool) void {
 // `IntegerBitSet` uses. The bit set is reset only at process start,
 // so the 8 KB resident cost is negligible.
 var g_dispatch_warn_once: std.bit_set.ArrayBitSet(usize, MAX_SLOTS) = .empty;
+var g_dispatch_warn_mutex: platform.Mutex = .init;
 
-pub fn genericDispatcher(slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) callconv(.c) u64 {
-    const pool = g_active_pool.load(.acquire) orelse {
+fn warnOnce(slot: u32) bool {
+    if (slot >= MAX_SLOTS) return false;
+    g_dispatch_warn_mutex.lock();
+    defer g_dispatch_warn_mutex.unlock();
+    if (g_dispatch_warn_once.isSet(slot)) return false;
+    g_dispatch_warn_once.set(slot);
+    return true;
+}
+
+pub fn genericDispatcher(packed_id: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) callconv(.c) u64 {
+    const slot: u16 = @truncate(packed_id);
+    const lookup = lookupSlot(packed_id);
+    if (!lookup.pool_found) {
         std.log.warn(
             "[aot dispatch] called with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
             .{ slot, DISPATCH_FAILURE_SENTINEL },
         );
         return DISPATCH_FAILURE_SENTINEL;
-    };
-    if (slot >= pool.next_slot) {
+    }
+    const entry = lookup.entry orelse {
         std.log.warn(
             "[aot dispatch] slot={d} out of range (next_slot={d}); returning sentinel 0x{x:0>16}",
-            .{ slot, pool.next_slot, DISPATCH_FAILURE_SENTINEL },
+            .{ slot, lookup.next_slot, DISPATCH_FAILURE_SENTINEL },
         );
         return DISPATCH_FAILURE_SENTINEL;
-    }
-
-    const entry = pool.slots[slot];
+    };
     const ctx = entry.ctx orelse {
         std.log.warn(
             "[aot dispatch] slot={d} has null ctx (kind={s}); returning sentinel 0x{x:0>16}",
@@ -420,8 +412,7 @@ pub fn genericDispatcher(slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
         // explicit, expected trap path — it has already printed its own
         // diagnostic and the slot pre-emptively means "this import is
         // known-unbound", so no extra warning helps.
-        if (entry.dispatch_kind != .trap_stub and slot < MAX_SLOTS and !g_dispatch_warn_once.isSet(slot)) {
-            g_dispatch_warn_once.set(slot);
+        if (entry.dispatch_kind != .trap_stub and warnOnce(slot)) {
             const err_str: []const u8 = if (dispatched.err_name) |p|
                 std.mem.span(p)
             else
@@ -440,7 +431,7 @@ pub fn genericDispatcher(slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
 /// regular nine-wasm-argument trampoline envelope. Keeping it separate
 /// avoids changing the ABI or code size of ordinary canon / lazy slots.
 pub fn genericDispatcherWide(
-    slot: u32,
+    packed_id: u64,
     a0: u64,
     a1: u64,
     a2: u64,
@@ -458,22 +449,22 @@ pub fn genericDispatcherWide(
     a14: u64,
     a15: u64,
 ) callconv(.c) u64 {
-    const pool = g_active_pool.load(.acquire) orelse {
+    const slot: u16 = @truncate(packed_id);
+    const lookup = lookupSlot(packed_id);
+    if (!lookup.pool_found) {
         std.log.warn(
             "[aot dispatch] wide call with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
             .{ slot, DISPATCH_FAILURE_SENTINEL },
         );
         return DISPATCH_FAILURE_SENTINEL;
-    };
-    if (slot >= pool.next_slot) {
+    }
+    const entry = lookup.entry orelse {
         std.log.warn(
             "[aot dispatch] wide slot={d} out of range (next_slot={d}); returning sentinel 0x{x:0>16}",
-            .{ slot, pool.next_slot, DISPATCH_FAILURE_SENTINEL },
+            .{ slot, lookup.next_slot, DISPATCH_FAILURE_SENTINEL },
         );
         return DISPATCH_FAILURE_SENTINEL;
-    }
-
-    const entry = pool.slots[slot];
+    };
     const ctx = entry.ctx orelse {
         std.log.warn(
             "[aot dispatch] wide slot={d} has null ctx (kind={s}); returning sentinel 0x{x:0>16}",
@@ -559,8 +550,7 @@ pub fn genericDispatcherWide(
         else => unreachable,
     };
     if (dispatched.status != 0) {
-        if (slot < MAX_SLOTS and !g_dispatch_warn_once.isSet(slot)) {
-            g_dispatch_warn_once.set(slot);
+        if (warnOnce(slot)) {
             const err_str: []const u8 = if (dispatched.err_name) |p|
                 std.mem.span(p)
             else
@@ -575,14 +565,37 @@ pub fn genericDispatcherWide(
     return dispatched.value;
 }
 
-/// Lock-free pool lookup table for `.direct_callback` / `.direct_callback_wide`
-/// stubs. Each direct stub encodes `(pool_id << 16) | slot_idx` in its 32-bit
-/// immediate so dispatch never depends on `g_active_pool` (safe across nested
-/// stores and concurrent OS threads).
-const MAX_DIRECT_POOLS: usize = 4096;
-var g_direct_pools: [MAX_DIRECT_POOLS]std.atomic.Value(?*TrampolinePool) =
-    @splat(std.atomic.Value(?*TrampolinePool).init(null));
-var g_direct_pools_mutex: platform.Mutex = .init;
+/// The stub carries a generation, a 1-based registry index and a slot.
+/// A retired registration can be reused without aliasing an old token.
+const SlotId = packed struct(u64) { slot: u16, pool_id: u16, generation: u32 };
+const Registration = struct {
+    mutex: platform.Mutex = .init,
+    generation: u32 = 0,
+    slots: ?[]const Slot = null,
+};
+var g_pools: [4096]Registration = @splat(.{});
+
+const SlotLookup = struct {
+    pool_found: bool = false,
+    next_slot: u32 = 0,
+    entry: ?Slot = null,
+};
+
+fn lookupSlot(packed_id: u64) SlotLookup {
+    const id: SlotId = @bitCast(packed_id);
+    if (id.pool_id == 0 or id.pool_id > g_pools.len) return .{};
+    const reg = &g_pools[id.pool_id - 1];
+    reg.mutex.lock();
+    defer reg.mutex.unlock();
+    if (reg.generation != id.generation) return .{};
+    const slots = reg.slots orelse return .{};
+    // Copy under the lock, but never hold it across a reentrant host call.
+    return .{
+        .pool_found = true,
+        .next_slot = @intCast(slots.len),
+        .entry = if (id.slot < slots.len) slots[id.slot] else null,
+    };
+}
 
 pub const DirectSlot = struct {
     stub: StubFn,
@@ -590,10 +603,9 @@ pub const DirectSlot = struct {
 };
 
 /// Standalone dispatcher for `.direct_callback` slots. Deliberately avoids
-/// referencing component-model `extern fn wamrAotDispatch*` symbols and never
-/// reads `g_active_pool`.
+/// referencing component-model `extern fn wamrAotDispatch*` symbols.
 pub fn directDispatcher(
-    packed_id: u32,
+    packed_id: u64,
     a0: u64,
     a1: u64,
     a2: u64,
@@ -605,12 +617,7 @@ pub fn directDispatcher(
     a8: u64,
     a9: u64,
 ) callconv(.c) u64 {
-    const pool_id: usize = packed_id >> 16;
-    const slot: u32 = packed_id & 0xFFFF;
-    if (pool_id == 0 or pool_id > MAX_DIRECT_POOLS) return DISPATCH_FAILURE_SENTINEL;
-    const pool = g_direct_pools[pool_id - 1].load(.acquire) orelse return DISPATCH_FAILURE_SENTINEL;
-    if (slot >= pool.cap) return DISPATCH_FAILURE_SENTINEL;
-    const entry = pool.slots[slot];
+    const entry = lookupSlot(packed_id).entry orelse return DISPATCH_FAILURE_SENTINEL;
     const ctx = entry.ctx orelse return DISPATCH_FAILURE_SENTINEL;
     const cb = entry.direct_fn orelse return DISPATCH_FAILURE_SENTINEL;
     const dispatched = cb(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
@@ -620,7 +627,7 @@ pub fn directDispatcher(
 
 /// Wide counterpart of `directDispatcher` for 10–15 wasm arguments.
 pub fn directDispatcherWide(
-    packed_id: u32,
+    packed_id: u64,
     a0: u64,
     a1: u64,
     a2: u64,
@@ -638,12 +645,7 @@ pub fn directDispatcherWide(
     a14: u64,
     a15: u64,
 ) callconv(.c) u64 {
-    const pool_id: usize = packed_id >> 16;
-    const slot: u32 = packed_id & 0xFFFF;
-    if (pool_id == 0 or pool_id > MAX_DIRECT_POOLS) return DISPATCH_FAILURE_SENTINEL;
-    const pool = g_direct_pools[pool_id - 1].load(.acquire) orelse return DISPATCH_FAILURE_SENTINEL;
-    if (slot >= pool.cap) return DISPATCH_FAILURE_SENTINEL;
-    const entry = pool.slots[slot];
+    const entry = lookupSlot(packed_id).entry orelse return DISPATCH_FAILURE_SENTINEL;
     const ctx = entry.ctx orelse return DISPATCH_FAILURE_SENTINEL;
     const cb = entry.direct_wide_fn orelse return DISPATCH_FAILURE_SENTINEL;
     const dispatched = cb(
@@ -696,10 +698,9 @@ pub const TrampolinePool = struct {
     /// `""` means "unknown" (test fixtures, hand-rolled callers).
     next_import_module: []const u8 = "",
     next_import_field: []const u8 = "",
-    /// 1-based index in `g_direct_pools` (0 until first direct callback slot).
-    direct_pool_id: u16 = 0,
-    /// Serializes direct-callback slot allocation on this pool.
-    direct_mutex: platform.Mutex = .init,
+    /// 1-based registry ID (0 until the first allocated slot).
+    pool_id: u16 = 0,
+    allocation_mutex: platform.Mutex = .init,
 
     // Whether RWX trampoline pages are supported on the build target.
     // Gated at comptime so the `std.posix.mmap` call below is not analysed
@@ -814,13 +815,36 @@ pub const TrampolinePool = struct {
         return error.OutOfTrampolineSlots;
     }
 
-    /// Compatibility shim: `allocSlot*` paths used to call
-    /// `reserveSlotAnon()` before `setNextImportContext` existed.
-    /// Equivalent to `reserveSlot` now that the context is read off
-    /// the pool's own fields. Kept as a separate name so search
-    /// tools (and reviewers) can find the call sites.
-    fn reserveSlotAnon(self: *TrampolinePool) error{OutOfTrampolineSlots}!u32 {
+    fn reserveRegisteredSlot(self: *TrampolinePool) error{OutOfTrampolineSlots}!u32 {
+        if (self.pool_id == 0) {
+            for (&g_pools, 0..) |*reg, i| {
+                reg.mutex.lock();
+                defer reg.mutex.unlock();
+                if (reg.slots != null or reg.generation == std.math.maxInt(u32)) continue;
+                reg.generation += 1;
+                reg.slots = self.slots[0..0];
+                self.pool_id = @intCast(i + 1);
+                break;
+            } else return error.OutOfTrampolineSlots;
+        }
         return self.reserveSlot();
+    }
+
+    pub fn packedSlot(self: *const TrampolinePool, slot: u16) u64 {
+        if (self.pool_id == 0) return 0;
+        return @bitCast(SlotId{
+            .slot = slot,
+            .pool_id = self.pool_id,
+            .generation = g_pools[self.pool_id - 1].generation,
+        });
+    }
+
+    fn publishSlot(self: *TrampolinePool) void {
+        const reg = &g_pools[self.pool_id - 1];
+        reg.mutex.lock();
+        defer reg.mutex.unlock();
+        self.next_slot += 1;
+        reg.slots = self.slots[0..self.next_slot];
     }
 
     /// Record the import that the NEXT `allocSlot*` call is for, so
@@ -840,33 +864,34 @@ pub const TrampolinePool = struct {
         self.next_import_field = field_name;
     }
 
-    pub fn allocSlotWithCtx(self: *TrampolinePool, ctx: *anyopaque, lowered_sig: LoweredSig) !StubFn {
-        const slot = try self.reserveSlotAnon();
+    fn allocGenericSlot(self: *TrampolinePool, entry: Slot) !StubFn {
+        self.allocation_mutex.lock();
+        defer self.allocation_mutex.unlock();
+        const slot = try self.reserveRegisteredSlot();
+        self.slots[slot] = entry;
+        self.slots[slot].lowered_sig.slot = slot;
+        const wide = switch (entry.dispatch_kind) {
+            .cross_instance_wide, .canon_lower_aot_wide => true,
+            else => false,
+        };
+        self.installStub(slot, wide, if (wide) @intFromPtr(&genericDispatcherWide) else @intFromPtr(&genericDispatcher));
+        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+    }
 
-        self.slots[slot] = .{
+    pub fn allocSlotWithCtx(self: *TrampolinePool, ctx: *anyopaque, lowered_sig: LoweredSig) !StubFn {
+        return self.allocGenericSlot(.{
             .component_inst = ctx,
             .canon_lower_idx = 0,
             .ctx = ctx,
             .lowered_sig = lowered_sig,
-        };
-        self.slots[slot].lowered_sig.slot = slot;
-        self.next_slot += 1;
-        self.installStub(slot);
-
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+        });
     }
 
     pub fn allocSlot(self: *TrampolinePool, component_inst: *anyopaque, canon_lower_idx: u32) !StubFn {
-        const slot = try self.reserveSlotAnon();
-
-        self.slots[slot] = .{
+        return self.allocGenericSlot(.{
             .component_inst = component_inst,
             .canon_lower_idx = canon_lower_idx,
-        };
-        self.next_slot += 1;
-        self.installStub(slot);
-
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+        });
     }
 
     /// Allocate a slot for a canon-lower-backed cross-instance thunk where
@@ -876,9 +901,7 @@ pub const TrampolinePool = struct {
     /// before treating the remaining registers as lowered wasm args. Wide
     /// canon-lower signatures use the 15-slot relay. (#687.)
     pub fn allocCanonLowerAotSlot(self: *TrampolinePool, ctx: *anyopaque, lowered_sig: LoweredSig) !StubFn {
-        const slot = try self.reserveSlotAnon();
-
-        self.slots[slot] = .{
+        return self.allocGenericSlot(.{
             .component_inst = ctx,
             .canon_lower_idx = 0,
             .ctx = ctx,
@@ -887,12 +910,7 @@ pub const TrampolinePool = struct {
                 .canon_lower_aot_wide
             else
                 .canon_lower_aot,
-        };
-        self.slots[slot].lowered_sig.slot = slot;
-        self.next_slot += 1;
-        self.installStub(slot);
-
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+        });
     }
 
     /// Allocate a slot for a cross-instance core-to-core fn-import thunk
@@ -900,9 +918,7 @@ pub const TrampolinePool = struct {
     /// wide relay carries 10–15 scalar args without dropping the caller's
     /// stack arguments before re-issuing into the sibling AotInstance.
     pub fn allocCrossInstanceSlot(self: *TrampolinePool, ctx: *anyopaque, lowered_sig: LoweredSig) !StubFn {
-        const slot = try self.reserveSlotAnon();
-
-        self.slots[slot] = .{
+        return self.allocGenericSlot(.{
             .component_inst = ctx,
             .canon_lower_idx = 0,
             .ctx = ctx,
@@ -911,12 +927,7 @@ pub const TrampolinePool = struct {
                 .cross_instance_wide
             else
                 .cross_instance,
-        };
-        self.slots[slot].lowered_sig.slot = slot;
-        self.next_slot += 1;
-        self.installStub(slot);
-
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+        });
     }
 
     /// Allocate a slot for a canon-builtin (`resource.{drop,new,rep}`, etc.)
@@ -925,20 +936,13 @@ pub const TrampolinePool = struct {
     /// to invoke the right pure helper against the component's resource
     /// table. (#701, follow-up to #687.)
     pub fn allocCanonBuiltinAotSlot(self: *TrampolinePool, ctx: *anyopaque, lowered_sig: LoweredSig) !StubFn {
-        const slot = try self.reserveSlotAnon();
-
-        self.slots[slot] = .{
+        return self.allocGenericSlot(.{
             .component_inst = ctx,
             .canon_lower_idx = 0,
             .ctx = ctx,
             .lowered_sig = lowered_sig,
             .dispatch_kind = .canon_builtin_aot,
-        };
-        self.slots[slot].lowered_sig.slot = slot;
-        self.next_slot += 1;
-        self.installStub(slot);
-
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+        });
     }
 
     /// Allocate a stable native stub for a deferred LOCAL function of a plain
@@ -947,21 +951,14 @@ pub const TrampolinePool = struct {
     /// the resolved native code while keeping the trampoline address stable in
     /// `funcptrs` / tables for the lifetime of the instance.
     pub fn allocLazyAotSlot(self: *TrampolinePool, ctx: *anyopaque, local_func_idx: u32, lowered_sig: LoweredSig) !StubFn {
-        const slot = try self.reserveSlotAnon();
-
-        self.slots[slot] = .{
+        return self.allocGenericSlot(.{
             .component_inst = ctx,
             .canon_lower_idx = 0,
             .local_func_idx = local_func_idx,
             .ctx = ctx,
             .lowered_sig = lowered_sig,
             .dispatch_kind = .lazy_local_aot,
-        };
-        self.slots[slot].lowered_sig.slot = slot;
-        self.next_slot += 1;
-        self.installStub(slot);
-
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+        });
     }
 
     /// Allocate a slot for a "trap on call" stub. The instantiation flow
@@ -969,39 +966,18 @@ pub const TrampolinePool = struct {
     /// (canon.lower / canon-builtin) yet — instantiation succeeds, but any
     /// actual call traps with a clean status (#662 follow-up).
     pub fn allocTrapSlot(self: *TrampolinePool, ctx: *anyopaque) !StubFn {
-        const slot = try self.reserveSlotAnon();
-
-        self.slots[slot] = .{
+        return self.allocGenericSlot(.{
             .component_inst = ctx,
             .canon_lower_idx = 0,
             .ctx = ctx,
             .dispatch_kind = .trap_stub,
-        };
-        self.next_slot += 1;
-        self.installStub(slot);
-
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
-    }
-
-    fn ensureDirectPoolIdLocked(self: *TrampolinePool) error{OutOfTrampolineSlots}!u16 {
-        if (self.direct_pool_id != 0) return self.direct_pool_id;
-        g_direct_pools_mutex.lock();
-        defer g_direct_pools_mutex.unlock();
-        for (&g_direct_pools, 0..) |*slot_atom, i| {
-            if (slot_atom.load(.monotonic) == null) {
-                slot_atom.store(self, .release);
-                self.direct_pool_id = @intCast(i + 1);
-                return self.direct_pool_id;
-            }
-        }
-        return error.OutOfTrampolineSlots;
+        });
     }
 
     /// Allocate a slot that dispatches directly to a caller-supplied callback
     /// pointer with per-slot context. Slots remain immutable for the lifetime
     /// of the pool (store-scoped) so table entries and fetched funcrefs never
-    /// alias a recycled slot. Embeds `(pool_id << 16) | slot` in the stub so
-    /// dispatch never touches `g_active_pool`.
+    /// alias a recycled slot.
     pub fn allocDirectCallbackSlot(
         self: *TrampolinePool,
         ctx: *anyopaque,
@@ -1013,13 +989,10 @@ pub const TrampolinePool = struct {
         if (effective_args > 15 or lowered_sig.result_types.len > 16) {
             return error.SignatureTooWide;
         }
-        self.direct_mutex.lock();
-        defer self.direct_mutex.unlock();
+        self.allocation_mutex.lock();
+        defer self.allocation_mutex.unlock();
 
-        const pool_id = try self.ensureDirectPoolIdLocked();
-        const slot = try self.reserveSlotAnon();
-        if (slot > 0xFFFF) return error.OutOfTrampolineSlots;
-        self.next_slot += 1;
+        const slot = try self.reserveRegisteredSlot();
         const needs_wide = effective_args > 9;
         self.slots[slot] = .{
             .component_inst = ctx,
@@ -1031,33 +1004,35 @@ pub const TrampolinePool = struct {
             .direct_wide_fn = wide_fn,
         };
         self.slots[slot].lowered_sig.slot = slot;
-        const packed_id: u32 = (@as(u32, pool_id) << 16) | slot;
-        self.installDirectStub(slot, packed_id, needs_wide);
+        self.installStub(slot, needs_wide, if (needs_wide) @intFromPtr(&directDispatcherWide) else @intFromPtr(&directDispatcher));
         return .{
             .stub = @ptrFromInt(@intFromPtr(self.stubPtr(slot))),
             .slot = slot,
         };
     }
 
+    /// The owner must keep the pool and callback contexts alive until calls return.
     pub fn deinit(self: *TrampolinePool, allocator: std.mem.Allocator) void {
-        if (self.direct_pool_id != 0) {
-            g_direct_pools_mutex.lock();
-            g_direct_pools[self.direct_pool_id - 1].store(null, .release);
-            self.direct_pool_id = 0;
-            g_direct_pools_mutex.unlock();
+        self.allocation_mutex.lock();
+        if (self.pool_id != 0) {
+            const reg = &g_pools[self.pool_id - 1];
+            reg.mutex.lock();
+            reg.slots = null;
+            reg.mutex.unlock();
         }
         if (comptime !supports_pool) {
             allocator.free(self.slots);
+            self.allocation_mutex.unlock();
             self.* = undefined;
             return;
         }
-        _ = g_active_pool.cmpxchgStrong(self, null, .acq_rel, .acquire);
         if (comptime is_windows) {
             platform.munmap(self.memory.ptr, self.memory.len);
         } else {
             std.posix.munmap(self.memory);
         }
         allocator.free(self.slots);
+        self.allocation_mutex.unlock();
         self.* = undefined;
     }
 
@@ -1075,35 +1050,16 @@ pub const TrampolinePool = struct {
     /// MAP_JIT region is flipped writable for the write and back to
     /// executable afterward (`platform.jitWriteProtect`); a no-op
     /// elsewhere.
-    fn installDirectStub(self: *TrampolinePool, slot: u32, packed_id: u32, is_wide: bool) void {
+    fn installStub(self: *TrampolinePool, slot: u32, is_wide: bool, dispatcher: usize) void {
         platform.jitWriteProtect(false);
-        const dispatcher = if (is_wide)
-            @intFromPtr(&directDispatcherWide)
-        else
-            @intFromPtr(&directDispatcher);
-        writeStub(self.stubBytes(slot), packed_id, is_wide, dispatcher);
+        writeStub(self.stubBytes(slot), self.packedSlot(@intCast(slot)), is_wide, dispatcher);
         platform.jitWriteProtect(true);
         platform.icacheFlush(self.stubPtr(slot), STUB_BYTES);
-    }
-
-    fn installStub(self: *TrampolinePool, slot: u32) void {
-        platform.jitWriteProtect(false);
-        const is_wide = switch (self.slots[slot].dispatch_kind) {
-            .cross_instance_wide, .canon_lower_aot_wide => true,
-            else => false,
-        };
-        const dispatcher = if (is_wide)
-            wideDispatcherAddr()
-        else
-            dispatcherAddr();
-        writeStub(self.stubBytes(slot), slot, is_wide, dispatcher);
-        platform.jitWriteProtect(true);
-        platform.icacheFlush(self.stubPtr(slot), STUB_BYTES);
-        setActivePool(self);
+        self.publishSlot();
     }
 };
 
-fn writeStub(bytes: []u8, slot: u32, wide: bool, dispatcher: usize) void {
+fn writeStub(bytes: []u8, slot: u64, wide: bool, dispatcher: usize) void {
     @memset(bytes, 0);
     switch (builtin.cpu.arch) {
         .x86_64 => if (comptime is_windows) {
@@ -1125,15 +1081,7 @@ fn writeStub(bytes: []u8, slot: u32, wide: bool, dispatcher: usize) void {
     }
 }
 
-fn dispatcherAddr() usize {
-    return @intFromPtr(&genericDispatcher);
-}
-
-fn wideDispatcherAddr() usize {
-    return @intFromPtr(&genericDispatcherWide);
-}
-
-fn encodeX8664Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
+fn encodeX8664Stub(bytes: []u8, slot: u64, dispatcher: usize) void {
     std.debug.assert(bytes.len >= x86_64_stub_bytes);
 
     // Caller passes up to 10 args (a0..a9): a0..a5 in regs (rdi, rsi, rdx,
@@ -1168,15 +1116,14 @@ fn encodeX8664Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
         0x50, // push rax
         0x41, 0x51, // push r9             (caller_a5)
     };
-    // Register-shift + slot-inject (20 bytes), unchanged from the 6-arg
-    // version: r9..rsi each receive their lower neighbour, edi loads slot.
+    // r9..rsi each receive their lower neighbour, rdi loads the slot token.
     const shift = [_]u8{
         0x4D, 0x89, 0xC1, // mov r9, r8
         0x49, 0x89, 0xC8, // mov r8, rcx
         0x48, 0x89, 0xD1, // mov rcx, rdx
         0x48, 0x89, 0xF2, // mov rdx, rsi
         0x48, 0x89, 0xFE, // mov rsi, rdi
-        0xBF, // mov edi, imm32 (slot)
+        0x48, 0xBF, // movabs rdi, imm64 (slot)
     };
     const movabs = [_]u8{ 0x48, 0xB8 };
     // Epilogue (7 bytes): call dispatcher, drop our 40-byte spill, return.
@@ -1191,8 +1138,8 @@ fn encodeX8664Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
     cursor += prologue_stack.len;
     @memcpy(bytes[cursor .. cursor + shift.len], &shift);
     cursor += shift.len;
-    writeIntLittle(u32, bytes[cursor .. cursor + 4], slot);
-    cursor += 4;
+    writeIntLittle(u64, bytes[cursor .. cursor + 8], slot);
+    cursor += 8;
     @memcpy(bytes[cursor .. cursor + movabs.len], &movabs);
     cursor += movabs.len;
     writeIntLittle(u64, bytes[cursor .. cursor + 8], @intCast(dispatcher));
@@ -1203,7 +1150,7 @@ fn encodeX8664Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
     std.debug.assert(cursor == x86_64_stub_bytes);
 }
 
-fn encodeX8664WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
+fn encodeX8664WideStub(bytes: []u8, slot: u64, dispatcher: usize) void {
     std.debug.assert(bytes.len >= x86_64_wide_stub_bytes);
 
     // Incoming a0..a5 are in registers and a6..a15 are at
@@ -1222,7 +1169,7 @@ fn encodeX8664WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
         0x48, 0x89, 0xD1, // mov rcx, rdx
         0x48, 0x89, 0xF2, // mov rdx, rsi
         0x48, 0x89, 0xFE, // mov rsi, rdi
-        0xBF, // mov edi, imm32 (slot)
+        0x48, 0xBF, // movabs rdi, imm64 (slot)
     };
     const push_r9 = [_]u8{ 0x41, 0x51 };
     const movabs = [_]u8{ 0x48, 0xB8 };
@@ -1241,8 +1188,8 @@ fn encodeX8664WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
     cursor += push_r9.len;
     @memcpy(bytes[cursor .. cursor + shift.len], &shift);
     cursor += shift.len;
-    writeIntLittle(u32, bytes[cursor .. cursor + 4], slot);
-    cursor += 4;
+    writeIntLittle(u64, bytes[cursor .. cursor + 8], slot);
+    cursor += 8;
     @memcpy(bytes[cursor .. cursor + movabs.len], &movabs);
     cursor += movabs.len;
     writeIntLittle(u64, bytes[cursor .. cursor + 8], @intCast(dispatcher));
@@ -1253,7 +1200,7 @@ fn encodeX8664WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
     std.debug.assert(cursor == x86_64_wide_stub_bytes);
 }
 
-fn encodeWin64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
+fn encodeWin64Stub(bytes: []u8, slot: u64, dispatcher: usize) void {
     std.debug.assert(bytes.len >= windows_x86_64_stub_bytes);
 
     // Win64 ABI. Incoming (the AOT/JIT host-call site): a0..a3 in rcx, rdx,
@@ -1274,7 +1221,7 @@ fn encodeWin64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
     // up by 0x58: incoming a4 (was at [rsp+0x28]) is now at [rsp+0x80],
     // a5 at [rsp+0x88], … a9 at [rsp+0xA8].
 
-    // Prologue (19 bytes): allocate frame, spill a3 to the outgoing
+    // Prologue: allocate frame, spill a3 to the outgoing
     // stack-arg slot, shift the register args up by one, inject slot.
     const prologue = [_]u8{
         0x48, 0x83, 0xEC, 0x58, // sub rsp, 0x58
@@ -1282,7 +1229,7 @@ fn encodeWin64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
         0x4D, 0x89, 0xC1, // mov r9, r8           (a2)
         0x49, 0x89, 0xD0, // mov r8, rdx          (a1)
         0x48, 0x89, 0xCA, // mov rdx, rcx         (a0)
-        0xB9, // mov ecx, imm32 (slot)
+        0x48, 0xB9, // movabs rcx, imm64 (slot)
     };
     // Stack-arg relay (78 bytes): copy incoming a4..a9 from the shifted
     // caller frame ([rsp+0x80..+0xA8]) down into the outgoing stack-arg
@@ -1307,8 +1254,8 @@ fn encodeWin64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
     var cursor: usize = 0;
     @memcpy(bytes[cursor .. cursor + prologue.len], &prologue);
     cursor += prologue.len;
-    writeIntLittle(u32, bytes[cursor .. cursor + 4], slot);
-    cursor += 4;
+    writeIntLittle(u64, bytes[cursor .. cursor + 8], slot);
+    cursor += 8;
     @memcpy(bytes[cursor .. cursor + stack_copies.len], &stack_copies);
     cursor += stack_copies.len;
     @memcpy(bytes[cursor .. cursor + movabs.len], &movabs);
@@ -1321,7 +1268,7 @@ fn encodeWin64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
     std.debug.assert(cursor == windows_x86_64_stub_bytes);
 }
 
-fn encodeWin64WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
+fn encodeWin64WideStub(bytes: []u8, slot: u64, dispatcher: usize) void {
     std.debug.assert(bytes.len >= windows_x86_64_wide_stub_bytes);
 
     // Incoming a0..a3 use rcx/rdx/r8/r9; a4..a15 are above the caller's
@@ -1335,7 +1282,7 @@ fn encodeWin64WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
         0x4D, 0x89, 0xC1, // mov r9, r8 (a2)
         0x49, 0x89, 0xD0, // mov r8, rdx (a1)
         0x48, 0x89, 0xCA, // mov rdx, rcx (a0)
-        0xB9, // mov ecx, imm32 (slot)
+        0x48, 0xB9, // movabs rcx, imm64 (slot)
     };
     const movabs = [_]u8{ 0x48, 0xB8 };
     const epilogue = [_]u8{
@@ -1347,8 +1294,8 @@ fn encodeWin64WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
     var cursor: usize = 0;
     @memcpy(bytes[cursor .. cursor + prologue.len], &prologue);
     cursor += prologue.len;
-    writeIntLittle(u32, bytes[cursor .. cursor + 4], slot);
-    cursor += 4;
+    writeIntLittle(u64, bytes[cursor .. cursor + 8], slot);
+    cursor += 8;
 
     // Copy a4..a15. After the 0x88 allocation their incoming slots are
     // [rsp+0xb0..+0x108]; outgoing a4..a15 occupy [rsp+0x28..+0x80].
@@ -1385,7 +1332,7 @@ fn encodeWin64WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
     std.debug.assert(cursor == windows_x86_64_wide_stub_bytes);
 }
 
-fn encodeAarch64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
+fn encodeAarch64Stub(bytes: []u8, slot: u64, dispatcher: usize) void {
     std.debug.assert(bytes.len >= aarch64_stub_bytes);
 
     // AAPCS64: a0..a7 in x0..x7, a8 on stack at [sp+0], a9 at [sp+8]. We
@@ -1425,17 +1372,8 @@ fn encodeAarch64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
         emitAarch64(bytes, &cursor, 0xAA0003E0 | (@as(u32, move.src) << 16) | move.dst);
     }
 
-    // movz/movk w0 = full 32-bit slot / packed (pool_id << 16) | slot_idx.
-    // Writing w0 zero-extends to x0 per AAPCS64.
-    emitAarch64(bytes, &cursor, movz32(0, @truncate(slot), 0));
-    emitAarch64(bytes, &cursor, movk32(0, @truncate(slot >> 16), 1));
-
-    // movz/movk x16 = dispatcher address.
-    const addr = @as(u64, @intCast(dispatcher));
-    emitAarch64(bytes, &cursor, movz64(16, @truncate(addr), 0));
-    emitAarch64(bytes, &cursor, movk64(16, @truncate(addr >> 16), 1));
-    emitAarch64(bytes, &cursor, movk64(16, @truncate(addr >> 32), 2));
-    emitAarch64(bytes, &cursor, movk64(16, @truncate(addr >> 48), 3));
+    emitImmediate64(bytes, &cursor, 0, slot);
+    emitImmediate64(bytes, &cursor, 16, dispatcher);
 
     // blr x16                 -- call dispatcher.
     emitAarch64(bytes, &cursor, 0xD63F0200);
@@ -1449,7 +1387,7 @@ fn encodeAarch64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
     std.debug.assert(cursor == aarch64_stub_bytes);
 }
 
-fn encodeAarch64WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
+fn encodeAarch64WideStub(bytes: []u8, slot: u64, dispatcher: usize) void {
     std.debug.assert(bytes.len >= aarch64_wide_stub_bytes);
 
     // AAPCS64 incoming a0..a7 are x0..x7 and a8..a15 are at the old
@@ -1482,13 +1420,8 @@ fn encodeAarch64WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
         emitAarch64(bytes, &cursor, 0xAA0003E0 | (@as(u32, move.src) << 16) | move.dst);
     }
 
-    emitAarch64(bytes, &cursor, movz32(0, @truncate(slot), 0));
-    emitAarch64(bytes, &cursor, movk32(0, @truncate(slot >> 16), 1));
-    const addr = @as(u64, @intCast(dispatcher));
-    emitAarch64(bytes, &cursor, movz64(16, @truncate(addr), 0));
-    emitAarch64(bytes, &cursor, movk64(16, @truncate(addr >> 16), 1));
-    emitAarch64(bytes, &cursor, movk64(16, @truncate(addr >> 32), 2));
-    emitAarch64(bytes, &cursor, movk64(16, @truncate(addr >> 48), 3));
+    emitImmediate64(bytes, &cursor, 0, slot);
+    emitImmediate64(bytes, &cursor, 16, dispatcher);
     emitAarch64(bytes, &cursor, 0xD63F0200); // blr x16
     emitAarch64(bytes, &cursor, 0xF9402BFE); // ldr x30, [sp, #80]
     emitAarch64(bytes, &cursor, 0x910183FF); // add sp, sp, #96
@@ -1502,12 +1435,11 @@ fn emitAarch64(bytes: []u8, cursor: *usize, word: u32) void {
     cursor.* += 4;
 }
 
-fn movz32(rd: u5, imm16: u16, shift: u2) u32 {
-    return 0x52800000 | (@as(u32, shift) << 21) | (@as(u32, imm16) << 5) | rd;
-}
-
-fn movk32(rd: u5, imm16: u16, shift: u2) u32 {
-    return 0x72800000 | (@as(u32, shift) << 21) | (@as(u32, imm16) << 5) | rd;
+fn emitImmediate64(bytes: []u8, cursor: *usize, rd: u5, value: u64) void {
+    emitAarch64(bytes, cursor, movz64(rd, @truncate(value), 0));
+    emitAarch64(bytes, cursor, movk64(rd, @truncate(value >> 16), 1));
+    emitAarch64(bytes, cursor, movk64(rd, @truncate(value >> 32), 2));
+    emitAarch64(bytes, cursor, movk64(rd, @truncate(value >> 48), 3));
 }
 
 fn movz64(rd: u5, imm16: u16, shift: u2) u32 {
@@ -1526,10 +1458,10 @@ test "#648 phase 2: x86_64 trampoline encoder emits slot and dispatcher immediat
     var bytes: [aarch64_stub_bytes]u8 = undefined;
     @memset(&bytes, 0);
 
-    encodeX8664Stub(&bytes, 0x11223344, 0x1122334455667788);
+    encodeX8664Stub(&bytes, 0x5566778811223344, 0x1122334455667788);
 
     // Stub layout (#700): pre-spill caller_a9/_a8/_a7/_a6 from [rsp+32],
-    // then push r9 (caller_a5); shift rdi..r9; mov edi, slot;
+    // then push r9 (caller_a5); shift rdi..r9; movabs rdi, slot;
     // movabs rax, dispatcher; call rax; add rsp, 40; ret. The 5 pushes
     // self-align SysV (8 - 40 ≡ 0 mod 16) so no `sub rsp, 8` pad is needed.
     const expected = [_]u8{
@@ -1539,11 +1471,12 @@ test "#648 phase 2: x86_64 trampoline encoder emits slot and dispatcher immediat
         0x48, 0x8B, 0x44, 0x24, 0x20, 0x50,
         0x41, 0x51, 0x4D, 0x89, 0xC1, 0x49,
         0x89, 0xC8, 0x48, 0x89, 0xD1, 0x48,
-        0x89, 0xF2, 0x48, 0x89, 0xFE, 0xBF,
-        0x44, 0x33, 0x22, 0x11, 0x48, 0xB8,
-        0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
-        0x22, 0x11, 0xFF, 0xD0, 0x48, 0x83,
-        0xC4, 0x28, 0xC3,
+        0x89, 0xF2, 0x48, 0x89, 0xFE, 0x48,
+        0xBF, 0x44, 0x33, 0x22, 0x11, 0x88,
+        0x77, 0x66, 0x55, 0x48, 0xB8, 0x88,
+        0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+        0x11, 0xFF, 0xD0, 0x48, 0x83, 0xC4,
+        0x28, 0xC3,
     };
 
     try std.testing.expectEqual(@as(usize, x86_64_stub_bytes), expected.len);
@@ -1557,10 +1490,10 @@ test "win64 trampoline encoder emits slot and dispatcher immediates" {
     var bytes: [windows_x86_64_stub_bytes]u8 = undefined;
     @memset(&bytes, 0);
 
-    encodeWin64Stub(&bytes, 0x11223344, 0x1122334455667788);
+    encodeWin64Stub(&bytes, 0x5566778811223344, 0x1122334455667788);
 
     // Win64 layout: sub rsp,0x58; spill r9 (a3) to [rsp+0x20]; shift
-    // r9<-r8, r8<-rdx, rdx<-rcx; mov ecx, slot; relay incoming a4..a9 from
+    // r9<-r8, r8<-rdx, rdx<-rcx; movabs rcx, slot; relay incoming a4..a9 from
     // [rsp+0x80..+0xA8] to [rsp+0x28..+0x50]; movabs rax, dispatcher;
     // call rax; add rsp,0x58; ret.
     const expected = [_]u8{
@@ -1570,28 +1503,19 @@ test "win64 trampoline encoder emits slot and dispatcher immediates" {
         0x4D, 0x89, 0xC1, // mov r9, r8
         0x49, 0x89, 0xD0, // mov r8, rdx
         0x48, 0x89, 0xCA, // mov rdx, rcx
-        0xB9, 0x44, 0x33, 0x22, 0x11, // mov ecx, 0x11223344
+        0x48, 0xB9, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, // movabs rcx, slot
         // stack relay a4..a9
-        0x48, 0x8B, 0x84, 0x24, 0x80,
-        0x00, 0x00, 0x00, 0x48, 0x89,
-        0x44, 0x24, 0x28, 0x48, 0x8B,
-        0x84, 0x24, 0x88, 0x00, 0x00,
-        0x00, 0x48, 0x89, 0x44, 0x24,
-        0x30, 0x48, 0x8B, 0x84, 0x24,
-        0x90, 0x00, 0x00, 0x00, 0x48,
-        0x89, 0x44, 0x24, 0x38, 0x48,
-        0x8B, 0x84, 0x24, 0x98, 0x00,
-        0x00, 0x00, 0x48, 0x89, 0x44,
-        0x24, 0x40, 0x48, 0x8B, 0x84,
-        0x24, 0xA0, 0x00, 0x00, 0x00,
-        0x48, 0x89, 0x44, 0x24, 0x48,
-        0x48, 0x8B, 0x84, 0x24, 0xA8,
-        0x00, 0x00, 0x00, 0x48, 0x89,
-        0x44, 0x24, 0x50,
+        0x48, 0x8B, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89,
+        0x44, 0x24, 0x28, 0x48, 0x8B, 0x84, 0x24, 0x88, 0x00, 0x00,
+        0x00, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x8B, 0x84, 0x24,
+        0x90, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44, 0x24, 0x38, 0x48,
+        0x8B, 0x84, 0x24, 0x98, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44,
+        0x24, 0x40, 0x48, 0x8B, 0x84, 0x24, 0xA0, 0x00, 0x00, 0x00,
+        0x48, 0x89, 0x44, 0x24, 0x48, 0x48, 0x8B, 0x84, 0x24, 0xA8,
+        0x00, 0x00, 0x00, 0x48, 0x89, 0x44, 0x24, 0x50,
         // movabs rax, dispatcher
         0x48, 0xB8,
-        0x88, 0x77, 0x66, 0x55, 0x44,
-        0x33, 0x22, 0x11,
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
         // epilogue
         0xFF, 0xD0, // call rax
         0x48, 0x83, 0xC4, 0x58, // add rsp, 0x58
@@ -1606,11 +1530,11 @@ test "#648 phase 2: aarch64 trampoline encoder emits slot and dispatcher immedia
     var bytes: [aarch64_stub_bytes]u8 = undefined;
     @memset(&bytes, 0);
 
-    encodeAarch64Stub(&bytes, 0x11223344, 0x1122334455667788);
+    encodeAarch64Stub(&bytes, 0x5566778811223344, 0x1122334455667788);
 
     // Stub layout (#700): save LR, read caller_a8/a9 into x9/x10, push
     // caller_a9 (with pad), push x7+caller_a8; shift x0..x7;
-    // movz/movk w0,slot; movz/movk x16,dispatcher; blr x16; pop the two 16-byte
+    // movz/movk x0,slot; movz/movk x16,dispatcher; blr x16; pop the two 16-byte
     // pushes (add sp, sp, #32); restore LR; ret.
     const expected = [_]u32{
         0xF81F0FFE, // str x30, [sp, #-16]!
@@ -1625,8 +1549,10 @@ test "#648 phase 2: aarch64 trampoline encoder emits slot and dispatcher immedia
         0xAA0203E3, // mov x3, x2
         0xAA0103E2, // mov x2, x1
         0xAA0003E1, // mov x1, x0
-        0x52866880, // movz w0, #0x3344
-        0x72A22440, // movk w0, #0x1122, lsl 16
+        0xD2866880, // movz x0, #0x3344
+        0xF2A22440, // movk x0, #0x1122, lsl 16
+        0xF2CEF100, // movk x0, #0x7788, lsl 32
+        0xF2EAACC0, // movk x0, #0x5566, lsl 48
         0xD28EF110, // movz x16, #0x7788
         0xF2AAACD0, // movk x16, #0x5566, lsl 16
         0xF2C66890, // movk x16, #0x3344, lsl 32
@@ -1644,16 +1570,18 @@ test "#648 phase 2: aarch64 trampoline encoder emits slot and dispatcher immedia
     }
 }
 
-test "aarch64 wide trampoline encoder emits full 32-bit slot and dispatcher immediates" {
+test "aarch64 wide trampoline encoder emits full 64-bit slot and dispatcher immediates" {
     var bytes: [aarch64_wide_stub_bytes]u8 = undefined;
     @memset(&bytes, 0);
 
-    encodeAarch64WideStub(&bytes, 0x11223344, 0x1122334455667788);
+    encodeAarch64WideStub(&bytes, 0x5566778811223344, 0x1122334455667788);
 
-    // Prologue (3) + 8*(ldr+str) (16) + 7 reg shifts (7) = 26 instructions before w0 load.
+    // Prologue (3) + 8*(ldr+str) (16) + 7 reg shifts (7) = 26 instructions before x0 load.
     const tail_expected = [_]u32{
-        0x52866880, // movz w0, #0x3344
-        0x72A22440, // movk w0, #0x1122, lsl 16
+        0xD2866880, // movz x0, #0x3344
+        0xF2A22440, // movk x0, #0x1122, lsl 16
+        0xF2CEF100, // movk x0, #0x7788, lsl 32
+        0xF2EAACC0, // movk x0, #0x5566, lsl 48
         0xD28EF110, // movz x16, #0x7788
         0xF2AAACD0, // movk x16, #0x5566, lsl 16
         0xF2C66890, // movk x16, #0x3344, lsl 32

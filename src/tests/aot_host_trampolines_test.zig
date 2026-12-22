@@ -86,9 +86,6 @@ test "#648 phase 1: trampoline pool allocates mmap-backed stub slots" {
     const stub2 = try pool.allocSlot(@ptrCast(&fake_component_2), 33);
     const stub3 = try pool.allocSlot(@ptrCast(&fake_component_3), 44);
 
-    host_trampolines.setActivePool(&pool);
-    defer host_trampolines.setActivePool(null);
-
     const addrs = [_]usize{
         @intFromPtr(stub0),
         @intFromPtr(stub1),
@@ -118,10 +115,9 @@ test "#648 phase 1: trampoline pool allocates mmap-backed stub slots" {
     // handle / zero-length value to the guest.
     try std.testing.expectEqual(
         host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+        host_trampolines.genericDispatcher(pool.packedSlot(3), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
     );
 
-    host_trampolines.setActivePool(null);
     pool.deinit(allocator);
     if (builtin.os.tag == .linux) {
         try std.testing.expect(!(try linuxMappingContainsAddress(allocator, base_addr)));
@@ -243,7 +239,7 @@ test "#648 phase 3: genericDispatcher handles (i32) -> ()" {
     const lowered_results = [_]core_types.ValType{};
     _ = try pool.allocSlotWithCtx(@ptrCast(&ctx), .{ .param_types = &lowered_params, .result_types = &lowered_results });
 
-    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(0, 41, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(pool.packedSlot(0), 41, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     try std.testing.expect(state.called);
     try std.testing.expectEqual(@as(i32, 41), state.arg);
 }
@@ -277,7 +273,7 @@ test "#648 phase 3: genericDispatcher handles () -> i32" {
     const lowered_results = [_]core_types.ValType{.i32};
     _ = try pool.allocSlotWithCtx(@ptrCast(&ctx), .{ .param_types = &lowered_params, .result_types = &lowered_results });
 
-    try std.testing.expectEqual(@as(u64, 77), host_trampolines.genericDispatcher(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 77), host_trampolines.genericDispatcher(pool.packedSlot(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
 }
 
 test "#648 phase 3: genericDispatcher handles (i32) -> i32" {
@@ -308,7 +304,7 @@ test "#648 phase 3: genericDispatcher handles (i32) -> i32" {
     const lowered_results = [_]core_types.ValType{.i32};
     _ = try pool.allocSlotWithCtx(@ptrCast(&ctx), .{ .param_types = &lowered_params, .result_types = &lowered_results });
 
-    try std.testing.expectEqual(@as(u64, 17), host_trampolines.genericDispatcher(0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 17), host_trampolines.genericDispatcher(pool.packedSlot(0), 12, 0, 0, 0, 0, 0, 0, 0, 0, 0));
 }
 
 test "#648 phase 3: genericDispatcher handles (i32 i32) -> () retptr" {
@@ -339,7 +335,7 @@ test "#648 phase 3: genericDispatcher handles (i32 i32) -> () retptr" {
     _ = try pool.allocSlotWithCtx(@ptrCast(&ctx), .{ .param_types = &lowered_params, .result_types = &.{}, .has_retptr = true });
 
     const retptr: u32 = 24;
-    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(0, 9, retptr, 0, 0, 0, 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(pool.packedSlot(0), 9, retptr, 0, 0, 0, 0, 0, 0, 0, 0));
     const mem = inst.resolveTopLevelMemory(0).?.data;
     try expectStoredPtrLen(mem, retptr, 0x55, 7);
 }
@@ -374,7 +370,7 @@ test "#648 phase 3: genericDispatcher handles (i32 i32 i32 i32) -> ()" {
     _ = try pool.allocSlotWithCtx(@ptrCast(&ctx), .{ .param_types = &lowered_params, .result_types = &.{}, .has_retptr = true });
 
     const retptr: u32 = 40;
-    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(0, 3, 0x40, 5, retptr, 0, 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(pool.packedSlot(0), 3, 0x40, 5, retptr, 0, 0, 0, 0, 0, 0));
     const mem = inst.resolveTopLevelMemory(0).?.data;
     try expectStoredPtrLen(mem, retptr, 0x80, 5);
 }
@@ -408,7 +404,7 @@ test "#648 phase 3: genericDispatcher handles (i32 i64 i32) -> ()" {
     _ = try pool.allocSlotWithCtx(@ptrCast(&ctx), .{ .param_types = &lowered_params, .result_types = &.{}, .has_retptr = true });
 
     const retptr: u32 = 56;
-    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(0, 4, 0x1_0000_0002, retptr, 0, 0, 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 0), host_trampolines.genericDispatcher(pool.packedSlot(0), 4, 0x1_0000_0002, retptr, 0, 0, 0, 0, 0, 0, 0));
     const mem = inst.resolveTopLevelMemory(0).?.data;
     try expectStoredPtrLen(mem, retptr, 0x90, 2);
 }
@@ -545,9 +541,6 @@ test "#708: genericDispatcher returns sentinel on host-fn error" {
     var pool = try host_trampolines.TrampolinePool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
 
-    host_trampolines.setActivePool(&pool);
-    defer host_trampolines.setActivePool(null);
-
     const param_types = [_]ctypes.ValType{.s32};
     const result_types = [_]ctypes.ValType{};
     var ctx = executor.ComponentTrampolineCtx{
@@ -568,14 +561,11 @@ test "#708: genericDispatcher returns sentinel on host-fn error" {
     // pointing at this import.
     try std.testing.expectEqual(
         host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        host_trampolines.genericDispatcher(pool.packedSlot(0), 1, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     );
 }
 
-test "#708: genericDispatcher returns sentinel when called with no active pool" {
-    // Belt-and-braces — `setActivePool(null)` simulates the AOT trampoline
-    // firing after instance teardown.
-    host_trampolines.setActivePool(null);
+test "#708: genericDispatcher returns sentinel for an unregistered pool" {
     try std.testing.expectEqual(
         host_trampolines.DISPATCH_FAILURE_SENTINEL,
         host_trampolines.genericDispatcher(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
@@ -588,12 +578,79 @@ test "#708: genericDispatcher returns sentinel for out-of-range slot index" {
     var pool = try host_trampolines.TrampolinePool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
 
-    host_trampolines.setActivePool(&pool);
-    defer host_trampolines.setActivePool(null);
+    var dummy: usize = 0;
+    _ = try pool.allocSlot(@ptrCast(&dummy), 0);
 
-    // next_slot is 0 — any slot index is OOR.
+    // Slot 7 was never allocated.
     try std.testing.expectEqual(
         host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        host_trampolines.genericDispatcher(pool.packedSlot(7), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     );
+}
+
+test "AOT generic trampolines retain their owning pool" {
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (builtin.os.tag == .windows and builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Host = struct {
+        fn value(ctx: ?*anyopaque, _: *instance.ComponentInstance, _: []const instance.InterfaceValue, results: []instance.InterfaceValue, _: std.mem.Allocator) !void {
+            const value_ptr: *u64 = @ptrCast(@alignCast(ctx.?));
+            results[0] = .{ .u64 = value_ptr.* };
+        }
+    };
+    const inst = try instantiateMemoryComponent();
+    defer inst.deinit();
+    var first = try host_trampolines.TrampolinePool.initWithCap(std.testing.allocator, 1);
+    defer first.deinit(std.testing.allocator);
+    var second = try host_trampolines.TrampolinePool.initWithCap(std.testing.allocator, 1);
+    defer second.deinit(std.testing.allocator);
+    var first_value: u64 = 11;
+    var second_value: u64 = 22;
+    const params = [_]ctypes.ValType{};
+    const results = [_]ctypes.ValType{.u64};
+    var first_ctx = executor.ComponentTrampolineCtx{
+        .comp_inst = inst,
+        .host_func = .{ .context = @ptrCast(&first_value), .call = &Host.value },
+        .param_types = &params,
+        .result_types = &results,
+        .lower_opts = .{},
+    };
+    var second_ctx = executor.ComponentTrampolineCtx{
+        .comp_inst = inst,
+        .host_func = .{ .context = @ptrCast(&second_value), .call = &Host.value },
+        .param_types = &params,
+        .result_types = &results,
+        .lower_opts = .{},
+    };
+    const sig = host_trampolines.LoweredSig{ .param_types = &.{}, .result_types = &.{.i64} };
+    const first_stub = try first.allocSlotWithCtx(@ptrCast(&first_ctx), sig);
+    const stale = blk: {
+        var temporary = try host_trampolines.TrampolinePool.initWithCap(std.testing.allocator, 1);
+        defer temporary.deinit(std.testing.allocator);
+        _ = try temporary.allocSlotWithCtx(@ptrCast(&first_ctx), sig);
+        break :blk temporary.packedSlot(0);
+    };
+    const second_stub = try second.allocSlotWithCtx(@ptrCast(&second_ctx), sig);
+    try std.testing.expectEqual(
+        host_trampolines.DISPATCH_FAILURE_SENTINEL,
+        host_trampolines.genericDispatcher(stale, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    );
+    const Stub = *const fn () callconv(.c) u64;
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) {
+        try std.testing.expectEqual(@as(u64, 11), @as(Stub, @ptrCast(first_stub))());
+        try std.testing.expectEqual(@as(u64, 22), @as(Stub, @ptrCast(second_stub))());
+    }
+    try std.testing.expectEqual(@as(u64, 11), host_trampolines.genericDispatcher(first.packedSlot(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    const Worker = struct {
+        packed_id: u64,
+        value: u64 = 0,
+        fn run(self: *@This()) void {
+            self.value = host_trampolines.genericDispatcher(self.packed_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+    };
+    if (!builtin.single_threaded) {
+        var worker = Worker{ .packed_id = first.packedSlot(0) };
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        thread.join();
+        try std.testing.expectEqual(@as(u64, 11), worker.value);
+    }
 }

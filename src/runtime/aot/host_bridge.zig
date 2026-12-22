@@ -665,7 +665,6 @@ pub fn isSpectestModule(module_name: []const u8) bool {
 
 pub fn setTrampolinePool(pool: ?*TrampolinePool) void {
     g_trampoline_pool = pool;
-    host_trampolines.setActivePool(pool);
 }
 
 pub fn getTrampolinePool() ?*TrampolinePool {
