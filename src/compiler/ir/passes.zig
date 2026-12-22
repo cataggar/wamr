@@ -1810,11 +1810,15 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     // Try full constant folding first.
                     if (maybe_lhs != null and maybe_rhs != null) {
                         if (evalBinOp(inst.op, maybe_lhs.?, maybe_rhs.?, inst.type)) |result| {
-                            try constants.put(dest, result);
                             if (inst.type == .i64) {
                                 inst.op = .{ .iconst_64 = result };
+                                try constants.put(dest, result);
                             } else {
-                                inst.op = .{ .iconst_32 = @truncate(result) };
+                                // Record what the instruction produces, not the
+                                // 64-bit intermediate: later folds compare it.
+                                const wrapped: i32 = @truncate(result);
+                                inst.op = .{ .iconst_32 = wrapped };
+                                try constants.put(dest, wrapped);
                             }
                             changed = true;
                             continue;

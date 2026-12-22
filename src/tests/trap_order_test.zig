@@ -14,7 +14,12 @@ const aot_runtime = wamr.aot_runtime;
 const aot_harness = @import("aot_harness.zig");
 const wast_runner = @import("wast_runner.zig");
 
-fn expectScriptPasses(name: []const u8, script: []const u8) !void {
+test {
+    // Shares this binary, which links the whole runtime.
+    _ = @import("integer_width_test.zig");
+}
+
+pub fn expectScriptPasses(name: []const u8, script: []const u8) !void {
     inline for (.{ .interp, .aot }) |mode| {
         if (comptime mode == .aot and !aot_harness.can_exec_aot) continue;
         const result = wast_runner.runMode(std.testing.allocator, script, name, std.testing.io, mode);

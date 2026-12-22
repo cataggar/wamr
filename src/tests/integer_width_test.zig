@@ -1,0 +1,39 @@
+//! End-to-end checks that optimized code keeps 32- and 64-bit integers apart:
+//! results wrap to 32 bits, i64 conditions look at all 64 bits, and removed
+//! width conversions leave the right value behind.
+//!
+//! Part of the `trap_order_test.zig` binary. Random programs cover the same
+//! ground at the IR level in `src/compiler/ir/integer_width_test.zig`.
+
+const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
+
+test "AOT integer width: folded i32 constants wrap" {
+    try expectScriptPasses("i32-constants",
+        \\(module
+        \\  (func (export "shl") (result i32) (i32.eqz (i32.shl (i32.const 0x80000000) (i32.const 1))))
+        \\  (func (export "mul") (result i32)
+        \\    (if (result i32) (i32.mul (i32.const 65536) (i32.const 65536)) (then (i32.const 7)) (else (i32.const 9))))
+        \\  (func (export "add") (result i32)
+        \\    (if (result i32) (i32.add (i32.const -1) (i32.const 1)) (then (i32.const 7)) (else (i32.const 9))))
+        \\  (func (export "sub") (param i32 i32) (result i32)
+        \\    (select (local.get 0) (local.get 1)
+        \\      (i32.sub (i32.add (i32.const 0x7fffffff) (i32.const 1)) (i32.const 0x80000000))))
+        \\  (func (export "shr_u") (result i32) (i32.eq (i32.shr_u (i32.const -1) (i32.const 0)) (i32.const -1)))
+        \\  (func (export "rotl") (result i32) (i32.eq (i32.rotl (i32.const 1) (i32.const 31)) (i32.const 0x80000000)))
+        \\  (func (export "rotr") (result i32) (i32.eq (i32.rotr (i32.const 1) (i32.const 1)) (i32.const 0x80000000)))
+        \\  (func (export "div_u") (result i32) (i32.eq (i32.div_u (i32.const -2) (i32.const 1)) (i32.const -2)))
+        \\  (func (export "rem_u") (result i32) (i32.eq (i32.rem_u (i32.const -2) (i32.const -1)) (i32.const -2)))
+        \\  (func (export "div by wrapped 0") (result i32)
+        \\    (i32.div_u (i32.const 5) (i32.mul (i32.const 65536) (i32.const 65536)))))
+        \\(assert_return (invoke "shl") (i32.const 1))
+        \\(assert_return (invoke "mul") (i32.const 9))
+        \\(assert_return (invoke "add") (i32.const 9))
+        \\(assert_return (invoke "sub" (i32.const 5) (i32.const 6)) (i32.const 6))
+        \\(assert_return (invoke "shr_u") (i32.const 1))
+        \\(assert_return (invoke "rotl") (i32.const 1))
+        \\(assert_return (invoke "rotr") (i32.const 1))
+        \\(assert_return (invoke "div_u") (i32.const 1))
+        \\(assert_return (invoke "rem_u") (i32.const 1))
+        \\(assert_trap (invoke "div by wrapped 0") "integer divide by zero")
+    );
+}
