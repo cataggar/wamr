@@ -1,12 +1,364 @@
-//! Trap-ordering and bounds-check bookkeeping cases that need hand-built IR.
-//! `src/tests/trap_order_test.zig` runs whole wasm programs.
+//! Checks that the optimizer keeps everything observable about a trap: which
+//! trap is raised, and the memory and globals left behind.
+//!
+//! Random programs mix out-of-bounds accesses, other traps, effects and loops,
+//! then run in the IR interpreter before and after optimization. Optimized code
+//! runs under both bounds modes, so a `bounds_known` access that no check
+//! covers is reported too.
 
 const std = @import("std");
 const ir = @import("ir.zig");
 const analysis = @import("analysis.zig");
+const interp = @import("interp.zig");
 const passes = @import("passes.zig");
 const verifier = @import("verifier.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
+const property_options = @import("ir_property_options");
+
+const memory_len = 64;
+const param_count = 3;
+const local_count = 16;
+
+/// Builds a structured program in the frontend's shape: every value that
+/// outlives a statement goes through a wasm local.
+const Builder = struct {
+    func: ir.IrFunction,
+    random: std.Random,
+    cur: ir.BlockId = 0,
+    next_local: u32 = first_loop_local,
+
+    const p: u32 = 0;
+    const q: u32 = 1;
+    const n: u32 = 2;
+    const acc: u32 = 3;
+    const scratch: u32 = 4;
+    const first_loop_local: u32 = 5;
+
+    fn emit(self: *Builder, op: ir.Inst.Op) !void {
+        try self.func.getBlock(self.cur).append(.{ .op = op });
+    }
+
+    fn value(self: *Builder, op: ir.Inst.Op) !ir.VReg {
+        const dest = self.func.newVReg();
+        try self.func.getBlock(self.cur).append(.{ .op = op, .dest = dest, .type = .i32 });
+        return dest;
+    }
+
+    fn get(self: *Builder, idx: u32) !ir.VReg {
+        return self.value(.{ .local_get = idx });
+    }
+
+    fn set(self: *Builder, idx: u32, val: ir.VReg) !void {
+        try self.emit(.{ .local_set = .{ .idx = idx, .val = val } });
+    }
+
+    fn iconst(self: *Builder, c: i32) !ir.VReg {
+        return self.value(.{ .iconst_32 = c });
+    }
+
+    fn mix(self: *Builder, val: ir.VReg) !void {
+        const old = try self.get(acc);
+        try self.set(acc, try self.value(.{ .add = .{ .lhs = old, .rhs = val } }));
+    }
+
+    fn address(self: *Builder) !ir.VReg {
+        const base = try self.get(if (self.random.boolean()) p else q);
+        const kind = self.random.uintLessThan(u32, 6);
+        if (kind == 0) return self.value(.{ .add = .{ .lhs = base, .rhs = try self.iconst(4) } });
+        if (kind <= 3 and self.next_local > first_loop_local) {
+            // Usually the innermost loop's counter, before or after its update.
+            const idx = if (self.random.boolean())
+                self.next_local - 1 - self.random.uintLessThan(u32, 2)
+            else
+                self.random.intRangeLessThan(u32, first_loop_local, self.next_local);
+            return self.value(.{ .add = .{ .lhs = base, .rhs = try self.get(idx) } });
+        }
+        return base;
+    }
+
+    fn offset(self: *Builder) u32 {
+        return 4 * self.random.uintLessThan(u32, 4);
+    }
+
+    fn size(self: *Builder) u8 {
+        return if (self.random.uintLessThan(u32, 4) == 0) 1 else 4;
+    }
+
+    fn statement(self: *Builder, depth: u32) anyerror!void {
+        const kinds: u32 = if (depth == 0) 14 else 19;
+        switch (self.random.uintLessThan(u32, kinds)) {
+            0...4 => try self.mix(try self.value(.{ .load = .{
+                .base = try self.address(),
+                .offset = self.offset(),
+                .size = self.size(),
+            } })),
+            5...8 => {
+                const base = try self.address();
+                const val = if (self.random.boolean()) try self.get(acc) else try self.iconst(self.random.int(i8));
+                try self.emit(.{ .store = .{ .base = base, .offset = self.offset(), .size = self.size(), .val = val } });
+            },
+            9 => try self.emit(.{ .global_set = .{ .idx = 0, .val = try self.get(acc) } }),
+            10 => {
+                const lhs = try self.get(acc);
+                const rhs = try self.get(n);
+                try self.mix(try self.value(if (self.random.boolean())
+                    .{ .div_u = .{ .lhs = lhs, .rhs = rhs } }
+                else
+                    .{ .rem_s = .{ .lhs = lhs, .rhs = rhs } }));
+            },
+            11 => try self.emit(.{ .call = .{ .func_idx = 1 } }),
+            12 => try self.set(scratch, try self.get(acc)),
+            13 => try self.mix(try self.get(scratch)),
+            14, 15 => try self.conditional(depth - 1),
+            16, 17 => try self.countedLoop(depth - 1),
+            18 => try self.whileLoop(depth - 1),
+            else => unreachable,
+        }
+    }
+
+    fn statements(self: *Builder, depth: u32) !void {
+        // Short bodies keep some loops small enough to unroll.
+        const max: u32 = if (self.random.boolean()) 2 else 5;
+        for (0..self.random.intRangeAtMost(u32, 1, max)) |_| try self.statement(depth);
+    }
+
+    fn conditional(self: *Builder, depth: u32) !void {
+        const bit = try self.iconst(self.random.intRangeAtMost(i32, 1, 2));
+        const cond = try self.value(.{ .@"and" = .{ .lhs = try self.get(n), .rhs = bit } });
+        const then_block = try self.func.newBlock();
+        const else_block = try self.func.newBlock();
+        const join = try self.func.newBlock();
+        try self.emit(.{ .br_if = .{ .cond = cond, .then_block = then_block, .else_block = else_block } });
+        self.cur = then_block;
+        try self.statements(depth);
+        if (self.random.uintLessThan(u32, 8) == 0) {
+            try self.emit(.@"unreachable");
+        } else try self.emit(.{ .br = join });
+        self.cur = else_block;
+        if (self.random.boolean()) try self.statements(depth);
+        try self.emit(.{ .br = join });
+        self.cur = join;
+    }
+
+    fn loopLocal(self: *Builder) !u32 {
+        const idx = self.next_local;
+        if (idx + 1 >= local_count) return error.TooManyLoops;
+        self.next_local += 2;
+        return idx;
+    }
+
+    /// A bottom-tested loop on a constant limit. The exit test observes the
+    /// counter from before or after the update, and may repeat on true or false.
+    fn countedLoop(self: *Builder, depth: u32) !void {
+        const i = self.loopLocal() catch return;
+        const old = i + 1;
+        try self.set(i, try self.iconst(if (self.random.boolean()) 0 else self.random.intRangeAtMost(i32, -1, 1)));
+        try self.set(old, try self.get(i));
+        const body = try self.func.newBlock();
+        const exit = try self.func.newBlock();
+        try self.emit(.{ .br = body });
+        self.cur = body;
+        const early_update = self.random.uintLessThan(u32, 3) == 0;
+        if (early_update) try self.advance(i, old);
+        try self.statements(depth);
+        if (!early_update) try self.advance(i, old);
+        if (self.random.uintLessThan(u32, 4) == 0) try self.statement(0);
+        const tested = try self.get(if (self.random.boolean()) i else old);
+        const repeat_on_true = self.random.uintLessThan(u32, 4) != 0;
+        // Repeating on false runs the body once, or forever if it starts at the
+        // limit; keep the latter rare because it burns all the fuel.
+        const limit = try self.iconst(if (repeat_on_true or self.random.uintLessThan(u32, 8) == 0)
+            self.random.intRangeAtMost(i32, 0, 4)
+        else
+            5);
+        const cond = try self.value(.{ .lt_s = .{ .lhs = tested, .rhs = limit } });
+        try self.emit(.{ .br_if = .{
+            .cond = cond,
+            .then_block = if (repeat_on_true) body else exit,
+            .else_block = if (repeat_on_true) exit else body,
+        } });
+        self.cur = exit;
+        try self.mix(try self.get(i));
+        try self.mix(try self.get(old));
+    }
+
+    fn advance(self: *Builder, i: u32, old: u32) !void {
+        const before = try self.get(i);
+        if (self.random.uintLessThan(u32, 3) != 0) try self.set(old, before);
+        const step = try self.iconst(self.random.intRangeAtMost(i32, 1, 2));
+        try self.set(i, try self.value(.{ .add = .{ .lhs = before, .rhs = step } }));
+        if (self.random.uintLessThan(u32, 4) == 0) {
+            const again = try self.get(i);
+            try self.set(i, try self.value(.{ .add = .{ .lhs = again, .rhs = step } }));
+        }
+    }
+
+    /// A top-tested loop that runs `n` times, possibly zero.
+    fn whileLoop(self: *Builder, depth: u32) !void {
+        const i = self.loopLocal() catch return;
+        try self.set(i, try self.iconst(0));
+        const header = try self.func.newBlock();
+        const body = try self.func.newBlock();
+        const exit = try self.func.newBlock();
+        try self.emit(.{ .br = header });
+        self.cur = header;
+        if (self.random.uintLessThan(u32, 4) == 0) try self.statement(0);
+        const cond = try self.value(.{ .lt_u = .{ .lhs = try self.get(i), .rhs = try self.get(n) } });
+        try self.emit(.{ .br_if = .{ .cond = cond, .then_block = body, .else_block = exit } });
+        self.cur = body;
+        try self.statements(depth);
+        const next = try self.value(.{ .add = .{ .lhs = try self.get(i), .rhs = try self.iconst(1) } });
+        try self.set(i, next);
+        try self.emit(.{ .br = header });
+        self.cur = exit;
+    }
+};
+
+fn generate(allocator: std.mem.Allocator, random: std.Random) !ir.IrFunction {
+    var func = ir.IrFunction.init(allocator, param_count, 1, local_count);
+    errdefer func.deinit();
+    const local_types = try allocator.alloc(ir.IrType, local_count);
+    @memset(local_types, .i32);
+    func.local_types = local_types;
+
+    var b = Builder{ .func = func, .random = random };
+    b.cur = try b.func.newBlock();
+    for (0..param_count) |_| _ = b.func.newVReg();
+    // Passes may treat a local as undefined until it is first written.
+    const zero = try b.iconst(0);
+    for (param_count..local_count) |idx| try b.set(@intCast(idx), zero);
+    for (0..random.intRangeAtMost(u32, 2, 5)) |_| try b.statement(2);
+    try b.emit(.{ .ret = try b.get(Builder.acc) });
+    func = b.func;
+    return func;
+}
+
+const Observed = struct {
+    outcome: std.meta.Tag(interp.Outcome),
+    trap: ?interp.Trap = null,
+    result: u64 = 0,
+    memory: [memory_len]u8,
+    global: u64,
+};
+
+fn observe(allocator: std.mem.Allocator, func: *const ir.IrFunction, params: []const interp.Value, bounds: interp.Bounds) !Observed {
+    var memory: [memory_len]u8 = undefined;
+    for (&memory, 0..) |*byte, i| byte.* = @truncate(i *% 37 +% 11);
+    var final_memory: [memory_len]u8 = undefined;
+    var final_globals: [1]interp.Value = undefined;
+    var outcome = try interp.run(allocator, func, .{
+        .params = params,
+        .globals = &.{interp.Value.u32v(0)},
+        .memory = &memory,
+        .fuel = 60_000,
+        .bounds = bounds,
+        .final_memory = &final_memory,
+        .final_globals = &final_globals,
+    });
+    defer outcome.deinit(allocator);
+    return .{
+        .outcome = outcome,
+        .trap = if (outcome == .trapped) outcome.trapped else null,
+        .result = if (outcome == .returned) outcome.returned.results[0].bits else 0,
+        .memory = final_memory,
+        .global = final_globals[0].bits,
+    };
+}
+
+const Pipeline = struct { name: []const u8, passes: []const passes.PassFn };
+
+/// The production pipelines, plus the loop and memory passes on their own: the
+/// full pipelines promote locals to SSA first, which hides some input shapes.
+const pipelines = [_]Pipeline{
+    .{ .name = "x86_64", .passes = passes.defaultPassesForTarget(.x86_64) },
+    .{ .name = "aarch64", .passes = passes.defaultPassesForTarget(.aarch64) },
+};
+
+const pass_sequences = [_]Pipeline{
+    .{ .name = "unroll", .passes = &.{&passes.unrollSmallFixedLoops} },
+    .{ .name = "forward+unroll", .passes = &.{ &passes.forwardLocalGet, &passes.unrollSmallFixedLoops } },
+    .{ .name = "licm+induction", .passes = &.{ &passes.hoistLoopInvariantCode, &passes.inductionVariableSimplification } },
+    .{ .name = "forward+licm+induction", .passes = &.{
+        &passes.forwardLocalGet,
+        &passes.hoistLoopInvariantCode,
+        &passes.inductionVariableSimplification,
+    } },
+    .{ .name = "licm+dse", .passes = &.{ &passes.forwardLocalGet, &passes.hoistLoopInvariantCode, &deadStoreElimination } },
+    .{ .name = "bounds", .passes = &.{
+        &passes.hoistLoopInvariantCode,
+        &passes.globalValueNumbering,
+        &passes.hoistLoopBoundsChecks,
+        &passes.elideRedundantBoundsChecks,
+        &passes.foldLoadStoreOffset,
+    } },
+};
+
+fn expectPreserved(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    seed: u64,
+    original: *const ir.IrFunction,
+    optimized: *ir.IrFunction,
+    vectors: []const [param_count]interp.Value,
+) !void {
+    try analysis.refreshBlockPredecessors(optimized, allocator);
+    try verifier.verifyFunction(optimized, 0, .after_each_pass, allocator);
+    for (vectors) |*params| {
+        const expected = try observe(allocator, original, params, .guard_page);
+        for ([_]interp.Bounds{ .guard_page, .explicit }) |bounds| {
+            const actual = try observe(allocator, optimized, params, bounds);
+            if (std.meta.eql(expected, actual)) continue;
+            // Terminating programs never exhaust the fuel, so this one loops
+            // forever and must keep doing so; how far it got does not matter.
+            if (expected.outcome == .inconclusive and actual.outcome == .inconclusive) continue;
+            std.debug.print("trap order mismatch: pipeline={s} seed=0x{x} bounds={s} params={any}\nexpected {any}\nactual   {any}\n", .{
+                name, seed, @tagName(bounds), params.*, expected, actual,
+            });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "property: optimization preserves traps and the state they leave behind" {
+    // The testing allocator's per-allocation stack traces would dominate.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for (0..@as(usize, property_options.iterations) * 40) |case| {
+        defer _ = arena.reset(.retain_capacity);
+        const seed = 0x7a90_0000 + case;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var func = try generate(allocator, random);
+        defer func.deinit();
+
+        // Bases near the end of memory make some accesses in-bounds and others
+        // not; `n` reaches zero to cover skipped loops and division traps.
+        var vectors: [8][param_count]interp.Value = undefined;
+        for (&vectors, 0..) |*v, i| v.* = .{
+            interp.Value.u32v(random.intRangeAtMost(u32, 0, memory_len + 4)),
+            interp.Value.u32v(memory_len - random.intRangeAtMost(u32, 0, 20)),
+            interp.Value.u32v(@intCast(i % 4)),
+        };
+
+        for (pipelines) |pipeline| {
+            var optimized = try func.clone(allocator);
+            defer optimized.deinit();
+            _ = try passes.runFunctionPassesWithOptions(&optimized, 0, 0, pipeline.passes, allocator, .{ .verify_mode = .after_each_pass });
+            try expectPreserved(allocator, pipeline.name, seed, &func, &optimized, &vectors);
+        }
+        for (pass_sequences) |sequence| {
+            var optimized = try func.clone(allocator);
+            defer optimized.deinit();
+            for (0..3) |_| {
+                for (sequence.passes) |pass| _ = try pass(&optimized, allocator);
+            }
+            try expectPreserved(allocator, sequence.name, seed, &func, &optimized, &vectors);
+        }
+    }
+}
+
+// ── Cases the random programs rarely reach ─────────────────────────────────
 
 /// A function whose entry block starts by reading its parameters into `p` and `q`.
 const Fixture = struct {
