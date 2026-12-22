@@ -29,6 +29,7 @@ const range_split_debug = false;
 const trace_select: bool = false;
 const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
+const RangeBuilder = @import("../../ir/live_ranges.zig").RangeBuilder;
 const local_init = @import("../../ir/local_init.zig");
 
 /// Simple VReg → physical register mapping.
@@ -3086,15 +3087,8 @@ pub fn compileFunctionImpl(
         // through `RegMap.assign` unchanged.
         if (ctx.options.enable_move_coalesce) {
             if (tmr) |t| t.begin();
-            var liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-            defer if (liveness_opt) |*lv| {
-                var it = lv.iterator();
-                while (it.next()) |entry| {
-                    entry.value_ptr.live_in.deinit();
-                    entry.value_ptr.live_out.deinit();
-                }
-                lv.deinit();
-            };
+            var liveness_opt: ?analysis.Liveness = null;
+            defer if (liveness_opt) |*lv| lv.deinit();
             var copy_hints = try collectCopyHints(
                 func,
                 block_order,
@@ -3116,7 +3110,7 @@ pub fn compileFunctionImpl(
             const InterfereCtx = struct {
                 func: *const ir.IrFunction,
                 scheduled: *const schedule.FunctionSchedule,
-                liveness_opt: *?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+                liveness_opt: *?analysis.Liveness,
                 mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
                 simd_mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
                 shift_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
@@ -4163,32 +4157,13 @@ fn computeLoopContiguousRpo(
 }
 
 const LastUseCtx = struct {
-    last_use_pos: *std.AutoHashMap(ir.VReg, u32),
-    max_access_depth: *std.AutoHashMap(ir.VReg, u8),
-    max_depth_hits: *std.AutoHashMap(ir.VReg, u8),
+    builder: *RangeBuilder,
     pos: u32,
     block_depth: u8,
 };
 
-fn recordAccessDepth(
-    max_access_depth: *std.AutoHashMap(ir.VReg, u8),
-    max_depth_hits: *std.AutoHashMap(ir.VReg, u8),
-    v: ir.VReg,
-    block_depth: u8,
-) !void {
-    const prev_d = max_access_depth.get(v) orelse 0;
-    if (block_depth > prev_d) {
-        try max_access_depth.put(v, block_depth);
-        try max_depth_hits.put(v, 1);
-    } else if (block_depth == prev_d) {
-        const prev_h = max_depth_hits.get(v) orelse 0;
-        try max_depth_hits.put(v, @min(@as(u8, 31), prev_h +| 1));
-    }
-}
-
 fn recordLastUse(ctx: *LastUseCtx, v: ir.VReg) !void {
-    try ctx.last_use_pos.put(v, ctx.pos);
-    try recordAccessDepth(ctx.max_access_depth, ctx.max_depth_hits, v, ctx.block_depth);
+    try ctx.builder.use(v, ctx.pos, ctx.block_depth);
 }
 
 fn setBitUse(bs: *std.DynamicBitSetUnmanaged, v: ir.VReg) !void {
@@ -4207,37 +4182,10 @@ fn computeLiveRangesScheduled(
     cbz_br_if_info: *const std.AutoHashMap(ir.VReg, CbzBrIfInfo),
     allocator: std.mem.Allocator,
 ) ![]analysis.LiveRange {
-    const liveness = try analysis.computeLiveness(func, allocator);
-    defer {
-        var it = @constCast(&liveness).iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        @constCast(&liveness).deinit();
-    }
-
-    var def_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer def_pos.deinit();
-    var def_type = std.AutoHashMap(ir.VReg, ir.IrType).init(allocator);
-    defer def_type.deinit();
-    var last_use_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer last_use_pos.deinit();
-    var max_access_depth = std.AutoHashMap(ir.VReg, u8).init(allocator);
-    defer max_access_depth.deinit();
-    var max_depth_hits = std.AutoHashMap(ir.VReg, u8).init(allocator);
-    defer max_depth_hits.deinit();
-    // Earliest block-start position at which each vreg is live-in. A value
-    // live-in to a block is live from that block's start, so its range must
-    // begin no later than there — even when its only textual def sits
-    // *after* that point in the linear order. This is the loop-carried
-    // case: a `parallel_copy` dst from #540 phi lowering is defined on the
-    // back-edge predecessor (latch) but used at the loop header, which
-    // precedes the latch. Without pulling `start` back, the interval
-    // collapses to ≈[latch, latch] and the allocator reuses the register
-    // inside the loop, clobbering the loop-carried value (#818 / #540).
-    var first_live_in_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer first_live_in_pos.deinit();
+    var liveness = try analysis.computeLiveness(func, allocator);
+    defer liveness.deinit();
+    var builder = try RangeBuilder.init(allocator, liveness.nvregs);
+    defer builder.deinit();
 
     // Per-block loop-nest depth. Kept as a separate helper so the
     // scheduler-aware path here and the canonical `computeLiveRanges`
@@ -4255,62 +4203,23 @@ fn computeLiveRangesScheduled(
     for (block_order, 0..) |bid, oi| {
         block_starts[oi] = global_idx;
         const block_depth: u8 = if (bid < loop_depth_by_block.len) loop_depth_by_block[bid] else 0;
-        if (liveness.getPtr(bid)) |bl| {
-            var lit = bl.live_in.iterator();
-            while (lit.next()) |entry| {
-                const vreg = entry.key_ptr.*;
-                const existing = last_use_pos.get(vreg) orelse 0;
-                try last_use_pos.put(vreg, @max(existing, global_idx));
-                const prev_li = first_live_in_pos.get(vreg) orelse std.math.maxInt(u32);
-                try first_live_in_pos.put(vreg, @min(prev_li, global_idx));
-            }
-        }
+        const bl = liveness.get(bid).?;
+        for (bl.live_in.items) |vreg| try builder.liveIn(vreg, global_idx);
 
         for (scheduled.instructions(bid)) |inst| {
-            if (inst.dest) |dest| {
-                if (!def_pos.contains(dest)) {
-                    try def_pos.put(dest, global_idx);
-                    try def_type.put(dest, inst.type);
-                } else {
-                    const existing = last_use_pos.get(dest) orelse 0;
-                    try last_use_pos.put(dest, @max(existing, global_idx));
-                }
-                try recordAccessDepth(&max_access_depth, &max_depth_hits, dest, block_depth);
-            }
+            if (inst.dest) |dest| try builder.define(dest, inst.type, global_idx, block_depth);
             // parallel_copy is a multi-def IR op (one def per pair).
             // Register each dst so it gets a live range and an
             // assignment from the allocator.
             if (inst.op == .parallel_copy) {
-                for (inst.op.parallel_copy) |p| {
-                    if (!def_pos.contains(p.dst)) {
-                        try def_pos.put(p.dst, global_idx);
-                        try def_type.put(p.dst, p.ty);
-                    } else {
-                        const existing = last_use_pos.get(p.dst) orelse 0;
-                        try last_use_pos.put(p.dst, @max(existing, global_idx));
-                    }
-                    try recordAccessDepth(&max_access_depth, &max_depth_hits, p.dst, block_depth);
-                }
+                for (inst.op.parallel_copy) |p| try builder.define(p.dst, p.ty, global_idx, block_depth);
             }
-            var use_ctx = LastUseCtx{
-                .last_use_pos = &last_use_pos,
-                .max_access_depth = &max_access_depth,
-                .max_depth_hits = &max_depth_hits,
-                .pos = global_idx,
-                .block_depth = block_depth,
-            };
+            var use_ctx = LastUseCtx{ .builder = &builder, .pos = global_idx, .block_depth = block_depth };
             try schedule.forEachUse(inst, &use_ctx, recordLastUse);
             global_idx += 1;
         }
 
-        if (liveness.getPtr(bid)) |bl| {
-            var lit = bl.live_out.iterator();
-            while (lit.next()) |entry| {
-                const vreg = entry.key_ptr.*;
-                const existing = last_use_pos.get(vreg) orelse 0;
-                try last_use_pos.put(vreg, @max(existing, global_idx -| 1));
-            }
-        }
+        for (bl.live_out.items) |vreg| try builder.liveOut(vreg, global_idx -| 1);
     }
     block_starts[block_order.len] = global_idx;
 
@@ -4329,12 +4238,8 @@ fn computeLiveRangesScheduled(
             while (block_cp_end < clobbers.len and clobbers[block_cp_end].pos < b_end) : (block_cp_end += 1) {}
 
             live_bs.unsetAll();
-            if (liveness.getPtr(bid)) |bl| {
-                var lit = bl.live_out.iterator();
-                while (lit.next()) |entry| {
-                    const v = entry.key_ptr.*;
-                    if (v < live_bs.bit_length) live_bs.set(v);
-                }
+            for (liveness.get(bid).?.live_out.items) |v| {
+                if (v < live_bs.bit_length) live_bs.set(v);
             }
 
             const insts = scheduled.instructions(bid);
@@ -4392,49 +4297,7 @@ fn computeLiveRangesScheduled(
         }
     }
 
-    var ranges: std.ArrayList(analysis.LiveRange) = .empty;
-    errdefer ranges.deinit(allocator);
-    var dit = def_pos.iterator();
-    while (dit.next()) |entry| {
-        const vreg = entry.key_ptr.*;
-        const def_p = entry.value_ptr.*;
-        // Pull the range start back to the earliest point where the value
-        // is live-in, covering a loop-carried use that precedes the
-        // back-edge def in linear order (#818). For forward values the def
-        // dominates every use, so first_live_in_pos >= def_p and this is a
-        // no-op.
-        const start = if (first_live_in_pos.get(vreg)) |li| @min(def_p, li) else def_p;
-        const end = last_use_pos.get(vreg) orelse start;
-        const final_end = @max(start, end);
-        const span_depth = analysis.maxLoopDepthOverSpan(
-            start,
-            final_end,
-            block_order,
-            block_starts,
-            loop_depth_by_block,
-        );
-        const access_depth = max_access_depth.get(vreg) orelse 0;
-        const hits = max_depth_hits.get(vreg) orelse 0;
-        const depth: u8 = if (span_depth >= 2)
-            @intCast(@min(@as(u16, 255), @as(u16, 2) + (@as(u16, access_depth) * 32) + @as(u16, @min(hits, 31))))
-        else
-            span_depth;
-        try ranges.append(allocator, .{
-            .vreg = vreg,
-            .start = start,
-            .end = final_end,
-            .type = def_type.get(vreg) orelse .i32,
-            .max_loop_depth = depth,
-        });
-    }
-
-    std.mem.sort(analysis.LiveRange, ranges.items, {}, struct {
-        fn lessThan(_: void, a: analysis.LiveRange, b: analysis.LiveRange) bool {
-            return a.start < b.start;
-        }
-    }.lessThan);
-
-    return ranges.toOwnedSlice(allocator);
+    return builder.finish(block_order, block_starts, loop_depth_by_block);
 }
 
 /// FP-relative slot offset (in bytes) for the VMContext pointer.
@@ -13148,7 +13011,7 @@ fn vregsInterfere(
     v: ir.VReg,
     func: *const ir.IrFunction,
     scheduled: ?*const schedule.FunctionSchedule,
-    liveness: *const std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness: *const analysis.Liveness,
     mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     simd_mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     shift_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
@@ -13169,12 +13032,14 @@ fn vregsInterfere(
             if (operand == self.target_v) self.reads_v = true;
         }
     };
-    for (0..func.blocks.items.len) |bid| {
-        const bl = liveness.get(@intCast(bid)) orelse continue;
-        if (bl.live_in.contains(u) and bl.live_in.contains(v)) return true;
-
+    if (liveness.bothLiveIn(u, v)) return true;
+    // Fused operands are read in the block of the instruction they were
+    // folded from, so the IR occurrences cover them.
+    var shared = liveness.sharedBlocks(u, v);
+    while (shared.next()) |bid| {
+        const bl = liveness.get(bid).?;
         const insts = if (scheduled) |s|
-            s.instructions(@intCast(bid))
+            s.instructions(bid)
         else
             func.blocks.items[bid].instructions.items;
 
@@ -13319,7 +13184,7 @@ fn collectCopyHints(
     shift_alu_info_opt: ?*const std.AutoHashMap(ir.VReg, ShiftAluInfo),
     cbz_br_if_info_opt: ?*const std.AutoHashMap(ir.VReg, CbzBrIfInfo),
     suppress_iconst_opt: ?*const std.AutoHashMap(ir.VReg, void),
-    liveness_out_opt: ?*?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness_out_opt: ?*?analysis.Liveness,
     allocator: std.mem.Allocator,
 ) !std.ArrayList(regalloc.CopyHint) {
     var hints: std.ArrayList(regalloc.CopyHint) = .empty;
@@ -13327,16 +13192,9 @@ fn collectCopyHints(
     var cross_block_hints: std.ArrayList(regalloc.CopyHint) = .empty;
     defer cross_block_hints.deinit(allocator);
 
-    var local_liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-    defer if (local_liveness_opt) |*lv| {
-        var it = lv.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        lv.deinit();
-    };
-    const liveness_opt_ptr: *?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) =
+    var local_liveness_opt: ?analysis.Liveness = null;
+    defer if (local_liveness_opt) |*lv| lv.deinit();
+    const liveness_opt_ptr: *?analysis.Liveness =
         liveness_out_opt orelse &local_liveness_opt;
 
     var range_map: std.AutoHashMap(ir.VReg, analysis.LiveRange) = .init(allocator);

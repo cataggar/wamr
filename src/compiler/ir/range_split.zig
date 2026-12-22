@@ -150,14 +150,7 @@ pub fn splitLiveRangesAtLoopBoundariesWithConfig(
     // can only *under*-count a later loop's pressure — the regression-safe
     // direction (under-firing skips, it never over-splits).
     var liveness = try analysis.computeLiveness(func, allocator);
-    defer {
-        var lit = liveness.iterator();
-        while (lit.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        liveness.deinit();
-    }
+    defer liveness.deinit();
 
     // Live-range widths drive the candidate ranker (wider original range →
     // larger lifetime released per split). Built from global live ranges.
@@ -567,7 +560,7 @@ fn isCallOp(op: ir.Inst.Op) bool {
 fn loopGprPressure(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    liveness: *const std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness: *const analysis.Liveness,
     vreg_type: *const std.AutoHashMap(ir.VReg, ir.IrType),
     allocator: std.mem.Allocator,
 ) !LoopPressure {
@@ -578,8 +571,7 @@ fn loopGprPressure(
     for (loop.blocks) |bid| {
         live.set.clearRetainingCapacity();
         const bl = liveness.get(bid) orelse continue;
-        var oit = bl.live_out.keyIterator();
-        while (oit.next()) |k| try live.put(allocator, k.*);
+        for (bl.live_out.items) |v| try live.put(allocator, v);
         res.max_live = @max(res.max_live, gprCount(&live, vreg_type));
 
         const insts = func.blocks.items[bid].instructions.items;

@@ -8724,15 +8724,8 @@ fn sinkSingleUseAluToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Alloc
         }
     }
 
-    var liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-    defer if (liveness_opt) |*lv| {
-        var it = lv.iterator();
-        while (it.next()) |e| {
-            e.value_ptr.live_in.deinit();
-            e.value_ptr.live_out.deinit();
-        }
-        lv.deinit();
-    };
+    var liveness_opt: ?analysis.Liveness = null;
+    defer if (liveness_opt) |*lv| lv.deinit();
 
     for (0..nb) |b_idx| {
         var copy_idx_opt: ?usize = null;
@@ -8923,13 +8916,8 @@ fn sinkSingleUseAluToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Alloc
                 func.blocks.items[e_bid].instructions.items[adj_e_copy_idx - 1].op = .{ .parallel_copy = new_e_pc };
                 try use_counts.put(p.src, 1);
                 p_src_uses = 1;
-                if (liveness_opt) |*lmap| {
-                    var it = lmap.iterator();
-                    while (it.next()) |e| {
-                        e.value_ptr.live_in.deinit();
-                        e.value_ptr.live_out.deinit();
-                    }
-                    lmap.deinit();
+                if (liveness_opt) |*lv_stale| {
+                    lv_stale.deinit();
                     liveness_opt = null;
                 }
             }

@@ -2378,14 +2378,14 @@ fn vregsInterfereX86(
     u: ir.VReg,
     v: ir.VReg,
     func: *const ir.IrFunction,
-    liveness: *const std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness: *const analysis.Liveness,
 ) bool {
     if (u == v) return false;
-    for (func.blocks.items, 0..) |block, bid| {
-        const bl = liveness.get(@intCast(bid)) orelse continue;
-        if (bl.live_in.contains(u) and bl.live_in.contains(v)) return true;
-
-        const insts = block.instructions.items;
+    if (liveness.bothLiveIn(u, v)) return true;
+    var shared = liveness.sharedBlocks(u, v);
+    while (shared.next()) |bid| {
+        const bl = liveness.get(bid).?;
+        const insts = func.blocks.items[bid].instructions.items;
         var maybe_equiv_copy_idx: ?usize = null;
         for (insts, 0..) |inst, c_idx| {
             if (inst.op == .parallel_copy) {
@@ -2468,7 +2468,7 @@ fn coalesceX86Moves(
     ranges: []const analysis.LiveRange,
     copy_hints: []const regalloc.CopyHint,
     func_opt: ?*const ir.IrFunction,
-    liveness_opt_ptr: ?*?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness_opt_ptr: ?*?analysis.Liveness,
 ) !void {
     if (copy_hints.len == 0) return;
 
@@ -2528,7 +2528,7 @@ fn coalesceX86Moves(
             to_reg: regalloc.PhysReg,
             allow_partner_overlap: bool,
             f_opt: ?*const ir.IrFunction,
-            lv_opt_ptr: ?*?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+            lv_opt_ptr: ?*?analysis.Liveness,
         ) !bool {
             const moving_ridx = ridx_map.get(moving_vreg) orelse return false;
             const moving_range = rngs[moving_ridx];
@@ -4355,7 +4355,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     // allocate registers with constant rematerialization (#542, #798).
     if (timer) |t| t.end(.setup);
     if (timer) |t| t.begin();
-    const live_ranges = try analysis.computeLiveRangesWithOrder(func, block_order, allocator);
+    var liveness_opt: ?analysis.Liveness = try analysis.computeLiveness(func, allocator);
+    defer if (liveness_opt) |*lv| lv.deinit();
+    const live_ranges = try analysis.computeLiveRangesFrom(func, &liveness_opt.?, block_order, allocator);
     defer allocator.free(live_ranges);
     var alloc_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
     defer alloc_live_ranges.deinit(allocator);
@@ -4369,15 +4371,6 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             alloc_live_ranges.appendAssumeCapacity(range);
         }
     }
-    var liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-    defer if (liveness_opt) |*lv| {
-        var it = lv.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        lv.deinit();
-    };
     {
         var range_by_vreg = std.AutoHashMap(ir.VReg, analysis.LiveRange).init(allocator);
         defer range_by_vreg.deinit();
@@ -4498,7 +4491,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         try copy_hints.appendSlice(allocator, normal_pc_hints.items);
     }
     if (clobber_points.items.len > 0) {
-        try analysis.populateClobberLiveVregs(func, block_order, clobber_points.items, allocator);
+        try analysis.populateClobberLiveVregsFrom(func, &liveness_opt.?, block_order, clobber_points.items, allocator);
     }
     if (timer) |t| t.end(.liveness);
     if (timer) |t| t.begin();
@@ -4543,7 +4536,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             for (v128_clobbers.items) |*cp| if (cp.live_vregs) |*bs| bs.deinit(allocator);
             v128_clobbers.deinit(allocator);
         }
-        if (v128_clobbers.items.len > 0) try analysis.populateClobberLiveVregs(func, block_order, v128_clobbers.items, allocator);
+        if (v128_clobbers.items.len > 0) try analysis.populateClobberLiveVregsFrom(func, &liveness_opt.?, block_order, v128_clobbers.items, allocator);
         v128_alloc_opt = try regalloc.allocateFromRanges(allocator, simd_abi.v128RegSet(v128_spill_base), v128_clobbers.items, v128_live_ranges.items);
     }
     if (timer) |t| t.end(.regalloc);
