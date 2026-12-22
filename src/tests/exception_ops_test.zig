@@ -183,6 +183,63 @@ test "exception ops: trap reason and payload" {
     }
 }
 
+test "exception ops: payload values that need spilling" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    // Sixteen values are live at the throw, more than x86-64 has registers for,
+    // and most of them also across the calls that compute others.
+    const count = 16;
+    const text = comptime text: {
+        @setEvalBranchQuota(20_000);
+        var types: []const u8 = "";
+        var values: []const u8 = "";
+        for (0..count) |i| {
+            types = types ++ switch (i) {
+                11 => " f64",
+                12 => " i32",
+                13 => " f32",
+                else => " i64",
+            };
+            values = values ++ switch (i) {
+                5, 14 => "(call $twice (local.get $a))",
+                11 => "(f64.convert_i64_s (local.get $b))",
+                12 => "(i32.wrap_i64 (local.get $a))",
+                13 => "(f32.convert_i64_s (local.get $a))",
+                else => std.fmt.comptimePrint("(i64.add (i64.mul (local.get $a) (i64.const {d})) (local.get $b))", .{i + 3}),
+            } ++ "\n";
+        }
+        break :text "(module (tag $t (param" ++ types ++ "))\n" ++
+            "(func $twice (param i64) (result i64) (i64.mul (local.get 0) (i64.const 2)))\n" ++
+            "(func (export \"throw\") (param $a i64) (param $b i64) (throw $t " ++ values ++ ")))";
+    };
+    const wasm = try compileText(text);
+    defer allocator.free(wasm);
+    defer Config.reset();
+    for (Config.all) |config| {
+        errdefer std.debug.print("{s}\n", .{@tagName(config)});
+        config.select();
+        const h = try aot_harness.Harness.init(allocator, wasm);
+        defer h.deinit();
+        const a: i64 = 0x1_2345_6789;
+        const b: i64 = -1000;
+        var results: [1]Value = undefined;
+        try std.testing.expectError(error.WasmTrap, h.callValues(h.findFuncExport("throw").?, &.{ .{ .i64 = a }, .{ .i64 = b } }, &results));
+        try std.testing.expectEqual(.uncaught_exception, aot_runtime.lastTrapReason(h.inst));
+        const vmctx = &h.inst.vmctx;
+        try std.testing.expectEqual(@as(u32, count), vmctx.exception_param_count);
+        for (vmctx.exception_params[0..count], 0..) |bits, i| {
+            errdefer std.debug.print("value {d}\n", .{i});
+            const low: u32 = @truncate(bits);
+            switch (i) {
+                5, 14 => try std.testing.expectEqual(2 * a, @as(i64, @bitCast(bits))),
+                11 => try std.testing.expectEqual(@as(f64, @floatFromInt(b)), @as(f64, @bitCast(bits))),
+                12 => try std.testing.expectEqual(@as(u32, 0x2345_6789), low),
+                13 => try std.testing.expectEqual(@as(f32, @floatFromInt(a)), @as(f32, @bitCast(low))),
+                else => try std.testing.expectEqual(a * @as(i64, @intCast(i + 3)) + b, @as(i64, @bitCast(bits))),
+            }
+        }
+    }
+}
+
 test "exception ops: try_table with every clause kind" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const wasm = try compileText(
@@ -233,6 +290,76 @@ test "exception ops: try_table with every clause kind" {
             try std.testing.expectError(error.WasmTrap, h.callValues(func, &.{.{ .i32 = 7 }}, &buffer));
             try std.testing.expectEqual(.uncaught_exception, aot_runtime.lastTrapReason(h.inst));
         }
+    }
+}
+
+test "exception ops: baseline tier falls back per function and callers still promote" {
+    if (comptime builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const jit_tiering = wamr.component_jit_tiering;
+    const wasm = try compileText(
+        \\(module
+        \\  (tag $t (param i32))
+        \\  (global $g (mut i32) (i32.const 0))
+        \\  (func $throws (param i32) (if (local.get 0) (then (throw $t (local.get 0)))))
+        \\  (func $middle (param i32) (result i32)
+        \\    (global.set $g (i32.const 1))
+        \\    (call $throws (local.get 0))
+        \\    (global.set $g (i32.const 2))
+        \\    (i32.const 5))
+        \\  (func (export "run") (param i32) (result i32) (i32.add (call $middle (local.get 0)) (i32.const 1)))
+        \\  (func (export "g") (param i32) (result i32) (global.get $g))
+        \\  (func (export "dead throw") (param i32) (result i32) (return (local.get 0)) (throw $t (i32.const 2)))
+        \\  (func (export "try") (param i32) (result i32)
+        \\    (block $h (try_table (catch_all $h) (return (call $middle (local.get 0)))))
+        \\    (i32.const 9)))
+    );
+    defer allocator.free(wasm);
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const parsed = try wamr.loader.load(wasm, arena.allocator());
+        for ([_]jit_tiering.JitTier{ .baseline, .tiered }) |tier| {
+            var compiled = try jit_tiering.compileModuleBaseline(allocator, &parsed, .{ .jit_tier = tier });
+            defer compiled.deinit(allocator);
+            try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, true, true }, compiled.fell_back_to_ssa);
+        }
+    }
+
+    const cwasm = try wamr.component_aot_compile.compileCoreWasm(allocator, wasm, .{ .jit_tier = .tiered });
+    defer allocator.free(cwasm);
+    var module = try wamr.aot_loader.load(cwasm, allocator);
+    defer wamr.aot_loader.unload(&module, allocator);
+    const inst = try aot_runtime.instantiate(&module, allocator);
+    defer aot_runtime.destroy(inst);
+    try aot_runtime.mapCodeExecutable(inst);
+    try jit_tiering.attachTiering(inst, wasm, .{ .tier1_threshold = 4 }, allocator);
+
+    const call = struct {
+        fn f(i: *aot_runtime.AotInstance, name: []const u8, arg: i32) !i32 {
+            var out: [1]aot_runtime.ScalarResult = undefined;
+            const func = aot_runtime.findExportFunc(i, name).?;
+            return (try aot_runtime.callFuncScalar(i, func, &.{.i32}, &.{.i32}, &.{.{ .i32 = arg }}, &out))[0].i32;
+        }
+    }.f;
+    const tier0_address = inst.tiering.activeAddr(1);
+    for ([_]bool{ false, true }) |promoted| {
+        if (promoted) {
+            for (0..16) |_| try std.testing.expectEqual(@as(i32, 6), try call(inst, "run", 0));
+            inst.tiering.waitForIdle();
+            for ([_]u32{ 1, 2 }) |func| try std.testing.expectEqual(.tier1_ready, inst.tiering.slotState(func));
+            try std.testing.expect(inst.tiering.activeAddr(1) != tier0_address);
+            // Compiled by the optimizing tier from the start, so never hot.
+            try std.testing.expectEqual(.tier0_ready, inst.tiering.slotState(0));
+        }
+        for ([_][]const u8{ "run", "try" }) |name| {
+            try std.testing.expectError(error.WasmTrap, call(inst, name, 7));
+            try std.testing.expectEqual(.uncaught_exception, aot_runtime.lastTrapReason(inst));
+            try std.testing.expectEqual(@as(i32, 1), try call(inst, "g", 0));
+        }
+        try std.testing.expectEqual(@as(i32, 6), try call(inst, "run", 0));
+        try std.testing.expectEqual(@as(i32, 5), try call(inst, "try", 0));
+        try std.testing.expectEqual(@as(i32, 2), try call(inst, "g", 0));
+        try std.testing.expectEqual(@as(i32, 3), try call(inst, "dead throw", 3));
     }
 }
 
