@@ -104,10 +104,9 @@ pub fn traits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         .reinterpret,
         => .{ .reuse = .any },
         .eqz => .{},
-        // A spilled left operand is staged in r11.
-        .eq, .ne, .lt_s, .lt_u, .gt_s, .gt_u, .le_s, .le_u, .ge_s, .ge_u => .{ .scratch = env.mask(&.{.r11}) },
-        .lea => .{ .scratch = tmp },
-        .select => .{ .scratch = tmp, .reuse = .any },
+        .eq, .ne, .lt_s, .lt_u, .gt_s, .gt_u, .le_s, .le_u, .ge_s, .ge_u => .{},
+        .lea => .{},
+        .select => if (inst.type == .v128) opaque_op else .{ .reuse = .any },
         .global_get, .global_set, .table_size, .ref_func => .{ .scratch = env.mask(&.{.r10}) },
 
         .load => |ld| if ((ld.bounds_known or env.guard_page_bounds_elision) and ld.offset <= std.math.maxInt(i32))

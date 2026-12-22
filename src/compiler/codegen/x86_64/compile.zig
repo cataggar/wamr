@@ -231,9 +231,9 @@ fn emitThrow(
 /// Emit the call_indirect signature check.
 ///
 /// Preconditions: r10 = *VmCtx, r11 = tables_info_ptr, rax = elem_idx
-/// (zero-extended 32-bit). Clobbers rcx and r11 (both non-allocatable).
-/// Does NOT clobber rdx or any other allocatable register, so live arg
-/// vregs survive across this sequence. Traps via
+/// (zero-extended 32-bit). Clobbers rcx and r11; `gpr_constraints.traits`
+/// keeps values out of r11 at calls. No other register changes, so live
+/// arg vregs survive across this sequence. Traps via
 /// `vmctx.trap_unreachable_fn` on mismatch (also covers the null-slot
 /// case, since type_backing[idx]==0 will never equal a non-zero
 /// expected sig_id — a valid `(type $t)` always interns to sig_id >= 1).
@@ -396,7 +396,7 @@ fn emitTruncRangeCheck(
 ///   - Preserves `rax` (the wasm_addr) so the caller can continue to add
 ///     `mem_base` to it. Never touches `r10`, so a caller that staged vmctx
 ///     there (e.g. memory.fill) can still read `[r10 + membase]` afterward.
-///   - Clobbers `r11` (non-allocatable scratch) and `param_regs[0]`
+///   - Clobbers `r11` (declared in `gpr_constraints.traits`) and `param_regs[0]`
 ///     (Win64: rcx, reserved scratch / SysV: rdi, caller-saved).
 fn emitMemBoundsCheck(code: *emit.CodeBuffer, end_offset: u64) !void {
     // r11 = rax + end_offset (64-bit).
@@ -1992,32 +1992,32 @@ const gpr_apply = @import("gpr_edits.zig");
 const code_layout = @import("code_layout.zig");
 
 /// x86-64 allocatable GPR set: rdx(2), rsi(6), rdi(7), r8(8), r9(9),
-/// r12(12), r13(13), r14(14). `rbx`(3) is permanently pinned to
-/// `vmctx` for the function body (issue #465) and `r15`(15) is
-/// permanently pinned to `memory_base` (issue #466); both are excluded
-/// from the allocator pool. The prologue copies `param_regs[0]`
+/// r12(12), r13(13), r14(14), r10(10), r11(11). `rbx`(3) is pinned to
+/// `vmctx` for the function body (issue #465) and `r15`(15) to
+/// `memory_base` (issue #466). The prologue copies `param_regs[0]`
 /// (rdi/rcx) into rbx and loads `[rbx + 0]` into r15 once. Every
 /// linear-memory access reads r15 directly; every site that previously
-/// reloaded vmctx from `[rbp - 8]` reads rbx directly.
+/// reloaded vmctx from `[rbp - 8]` reads rbx directly. A function that
+/// needs neither gets them as ordinary callee-saved registers.
+///
+/// rax and rcx are never allocated: any emitter may use them as scratch.
+/// r10 and r11 are scratch only for the instructions `gpr_constraints.traits`
+/// says so.
 ///
 /// `caller_saved_indices` / `callee_saved_indices` are stable indices
 /// into `alloc_regs` and match the bit positions used in clobber masks below.
-const x86_64_alloc_regs = [_]regalloc.PhysReg{ 2, 6, 7, 8, 9, 12, 13, 14 };
-const x86_64_alloc_regs_no_vmctx = [_]regalloc.PhysReg{ 2, 6, 7, 8, 9, 12, 13, 14, 3 };
+const x86_64_alloc_regs = [_]regalloc.PhysReg{ 2, 6, 7, 8, 9, 12, 13, 14, 10, 11 };
 
 /// Indices into `x86_64_alloc_regs` of callee-saved registers (same on
-/// Win64 and SysV): r12..r14 (idx 5..7). rbx (vmctx, issue #465) and
-/// r15 (memory_base, issue #466) are excluded — both are saved/restored
-/// unconditionally by the prologue/epilogue rather than by the allocator.
+/// Win64 and SysV): r12..r14 (idx 5..7). rbx and r15 follow when unpinned.
 const x86_64_callee_saved_indices = [_]u8{ 5, 6, 7 };
-const x86_64_callee_saved_indices_no_vmctx = [_]u8{ 5, 6, 7, 8 };
 
 /// Indices into `x86_64_alloc_regs` of caller-saved registers, by ABI.
-/// On Win64: rdx, r8, r9. On SysV: add rsi, rdi.
+/// On Win64: rdx, r8..r11. On SysV: add rsi, rdi.
 const x86_64_caller_saved_indices = if (builtin.os.tag == .windows)
-    [_]u8{ 0, 3, 4 }
+    [_]u8{ 0, 3, 4, 8, 9 }
 else
-    [_]u8{ 0, 1, 2, 3, 4 };
+    [_]u8{ 0, 1, 2, 3, 4, 8, 9 };
 
 /// Bitmask over `x86_64_alloc_regs` indices of caller-saved registers
 /// clobbered by a normal call / host runtime call (memory.grow, table.set,
@@ -2114,13 +2114,23 @@ fn gprCandidates(
 /// Build the per-function `RegSet` for x86-64. `local_count` determines
 /// the spill-slot origin so it must be passed in.
 fn x86_64_reg_set(local_count: u32) regalloc.RegSet {
-    return x86_64_reg_set_ex(local_count, true);
+    return x86_64_reg_set_ex(local_count, true, true);
 }
 
-fn x86_64_reg_set_ex(local_count: u32, uses_vmctx: bool) regalloc.RegSet {
+fn x86_64_reg_set_ex(local_count: u32, uses_vmctx: bool, uses_memory_base: bool) regalloc.RegSet {
+    const rbx: [1]regalloc.PhysReg = .{@backingInt(emit.Reg.rbx)};
+    const r15: [1]regalloc.PhysReg = .{@backingInt(emit.Reg.r15)};
+    const n = x86_64_alloc_regs.len;
     return .{
-        .alloc_regs = if (uses_vmctx) &x86_64_alloc_regs else &x86_64_alloc_regs_no_vmctx,
-        .callee_saved_indices = if (uses_vmctx) &x86_64_callee_saved_indices else &x86_64_callee_saved_indices_no_vmctx,
+        .alloc_regs = if (uses_vmctx)
+            (if (uses_memory_base) &x86_64_alloc_regs else &(x86_64_alloc_regs ++ r15))
+        else
+            (if (uses_memory_base) &(x86_64_alloc_regs ++ rbx) else &(x86_64_alloc_regs ++ rbx ++ r15)),
+        .callee_saved_indices = switch (@as(u2, @intFromBool(!uses_vmctx)) + @intFromBool(!uses_memory_base)) {
+            0 => &x86_64_callee_saved_indices,
+            1 => &(x86_64_callee_saved_indices ++ [_]u8{n}),
+            else => &(x86_64_callee_saved_indices ++ [_]u8{ n, n + 1 }),
+        },
         .caller_saved_indices = &x86_64_caller_saved_indices,
         // Frame layout (see compileFunctionImpl): [rbp-8]=VmCtx,
         // [rbp-16..-(1+LC)*8]=locals (LC slots), [-(2+LC)*8..-(65+LC)*8]
@@ -3915,7 +3925,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         null;
     defer if (call_result_layout_opt) |*cl| cl.deinit();
 
-    var reg_set = x86_64_reg_set_ex(func.local_count, uses_vmctx);
+    var reg_set = x86_64_reg_set_ex(func.local_count, uses_vmctx, uses_memory_base);
     if (has_v128) reg_set.spill_base = simd_abi.scalarSpillBase(func.local_count, call_result_layout_opt.?.scratch_end_off, true);
     var remat_defs = try regalloc.classifyRematCandidates(allocator, func);
     defer remat_defs.deinit();
@@ -4616,8 +4626,9 @@ fn emitSmallMemoryFill(
 ///   1. For each arg, find its current location (a phys reg or a spill slot).
 ///   2. Emit reg→reg moves in topological order; break cycles via .r10.
 ///   3. Load spill-slot args directly into their final param reg.
-/// `.r10` is used as scratch — it is never an allocatable register nor a
-/// param reg, so using it here is always safe.
+/// `.r10` is used as scratch: it is not a param reg, and
+/// `gpr_constraints.traits` keeps values out of it at every op that ends up
+/// here.
 fn emitCallRegArgMoves(
     code: *emit.CodeBuffer,
     alloc_result: *const regalloc.AllocResult,
@@ -4840,7 +4851,7 @@ fn emitIntCmpFlags(
     inst_type: ir.IrType,
     bin: ir.Inst.BinOp,
 ) !void {
-    const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .r11);
+    const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rcx);
     if (const_vals.get(bin.rhs)) |v| {
         if (v >= std.math.minInt(i32) and v <= std.math.maxInt(i32)) {
             const imm: i32 = @intCast(v);
@@ -5160,14 +5171,14 @@ fn compileInstRA(
         // dest = base + index*scale + disp, emitted as a single flag-free
         // LEA (#543). Produced only by the `foldCompoundLea` peephole,
         // which guarantees base/index are live here (they are the op's
-        // operands) and scale ∈ {1,2,4,8}. base→r11, index→r10 are
+        // operands) and scale ∈ {1,2,4,8}. base→rcx, index→rax are
         // non-allocatable scratches, so a spilled operand loaded into a
         // scratch never clobbers the other operand's register.
         .lea => |l| {
             const dest = inst.dest orelse return;
             const dr = destReg(alloc_result, dest);
-            const base_reg = try useVReg(code, alloc_result, l.base, .r11);
-            const index_reg = try useVReg(code, alloc_result, l.index, .r10);
+            const base_reg = try useVReg(code, alloc_result, l.base, .rcx);
+            const index_reg = try useVReg(code, alloc_result, l.index, .rax);
             const scale_log2: u2 = switch (l.scale) {
                 1 => 0,
                 2 => 1,
@@ -6047,7 +6058,7 @@ fn compileInstRA(
             // REP STOSB: rdi=dst, al=val, rcx=len
             //
             // Bounds check semantics (wasm spec): trap if dst + len > mem_size.
-            // Stage all three operands into non-allocatable scratch registers
+            // Stage all three operands into this op's scratch registers
             // (rcx=len, rax=dst, r10=val) before writing rdi so a fill value
             // whose live range ends at this op in rdi cannot be clobbered by dst.
             const len_reg = try useVReg(code, alloc_result, mf.len, .rcx);
@@ -6248,8 +6259,8 @@ fn compileInstRA(
             // (via ptr_to_sig binary search) so subsequent call_indirect
             // sees the correct sig_id.
             //
-            // Stage operands through non-allocatable scratch registers
-            // (r11, rax) first to avoid clobbering live vregs in param regs.
+            // Stage operands through r11 and rax first to avoid clobbering live
+            // vregs in param regs.
             const val_reg = try useVReg(code, alloc_result, ts.val, .r11);
             if (val_reg != .r11) try code.movRegReg(.r11, val_reg);
             const idx_reg = try useVReg(code, alloc_result, ts.idx, .rax);
@@ -6569,14 +6580,6 @@ fn compileInstRA(
                 try simd_abi.emitV128Select(code, dest, sel.if_true, sel.if_false, cc, simd_ctx.?.v128_alloc);
                 return;
             }
-            const true_reg = if (fused_cc != null)
-                try useVRegPreserveFlags(code, alloc_result, sel.if_true, .r10)
-            else
-                try useVReg(code, alloc_result, sel.if_true, .r10);
-            const false_reg = if (fused_cc != null)
-                try useVRegPreserveFlags(code, alloc_result, sel.if_false, .r11)
-            else
-                try useVReg(code, alloc_result, sel.if_false, .r11);
             const cc: u4 = if (fused_cc) |fcc|
                 fcc
             else blk: {
@@ -6586,7 +6589,10 @@ fn compileInstRA(
                 try code.testRegReg32(cond_reg, cond_reg);
                 break :blk 0x5; // NZ / NE
             };
+            // Flags are live from here on, so operands load with `mov` only.
             const dr = destReg(alloc_result, dest);
+            const true_reg = try useVRegPreserveFlags(code, alloc_result, sel.if_true, .rcx);
+            const false_reg = try useVRegPreserveFlags(code, alloc_result, sel.if_false, if (dr == true_reg) .rax else dr);
             if (inst.type == .i32) {
                 if (dr != true_reg) {
                     if (false_reg != dr) try code.movRegReg32(dr, false_reg);
@@ -10830,7 +10836,17 @@ test "#798 Wave 11 x86_64: frameless leaf elides rbp/rbx and folds constant load
     defer suppress.deinit();
     try std.testing.expect(suppress.contains(c_addr));
     try std.testing.expect(isSingleInsnImmX86(-5, .i32));
-    try std.testing.expectEqual(@as(usize, 9), x86_64_reg_set_ex(0, false).alloc_regs.len);
+    for ([_]bool{ false, true }) |vmctx| for ([_]bool{ false, true }) |membase| {
+        const set = x86_64_reg_set_ex(0, vmctx, membase);
+        for (set.callee_saved_indices) |i| {
+            const reg: emit.Reg = @fromBackingInt(@intCast(set.alloc_regs[i]));
+            try std.testing.expect(std.mem.indexOfScalar(emit.Reg, &callee_saved_alloc, reg) != null);
+            try std.testing.expect(!(vmctx and reg == .rbx) and !(membase and reg == .r15));
+        }
+        const unpinned = @as(usize, @intFromBool(!vmctx)) + @intFromBool(!membase);
+        try std.testing.expectEqual(x86_64_alloc_regs.len + unpinned, set.alloc_regs.len);
+        try std.testing.expectEqual(x86_64_callee_saved_indices.len + unpinned, set.callee_saved_indices.len);
+    };
 }
 
 test "VmCtx layout: call-free loop localizes call-spanning outer VRegs into registers" {
