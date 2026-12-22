@@ -60,6 +60,8 @@ pub const InstantiateOptions = struct {
     /// trampoline `host_funcs` can be wired by `linkImports` BEFORE any
     /// core `(start ...)` directive fires (issue #308).
     defer_start: bool = false,
+    /// The C API preflights imported state before applying segments and starting.
+    defer_segments: bool = false,
     /// Optional host-imposed cap on linear memory size in 64 KiB pages.
     max_memory_pages: ?u32 = null,
     /// Optional host-imposed cap on table element count.
@@ -78,17 +80,16 @@ pub fn instantiateWithImports(
     allocator: std.mem.Allocator,
     import_ctx: ?ImportContext,
 ) InstantiationError!*types.ModuleInstance {
-    return instantiateImpl(module, allocator, import_ctx, null, false, null, null);
+    return instantiateImpl(module, allocator, import_ctx, null, false, false, null, null);
 }
 
-/// Instantiate a module with the given options. Currently the only
-/// non-import option is `defer_start`; see `InstantiateOptions`.
+/// Instantiate a module with the given options.
 pub fn instantiateWithOptions(
     module: *const types.WasmModule,
     allocator: std.mem.Allocator,
     options: InstantiateOptions,
 ) InstantiationError!*types.ModuleInstance {
-    return instantiateImpl(module, allocator, options.import_ctx, null, options.defer_start, options.max_memory_pages, options.max_table_elements);
+    return instantiateImpl(module, allocator, options.import_ctx, null, options.defer_start, options.defer_segments, options.max_memory_pages, options.max_table_elements);
 }
 
 /// Run the module's `start` function if one is defined. Used by callers
@@ -127,7 +128,7 @@ pub fn instantiateWithHosts(
     allocator: std.mem.Allocator,
     comptime HostImportsT: type,
 ) InstantiationError!*types.ModuleInstance {
-    return instantiateImpl(module, allocator, null, HostImportsT, false, null, null);
+    return instantiateImpl(module, allocator, null, HostImportsT, false, false, null, null);
 }
 
 fn instantiateImpl(
@@ -136,6 +137,7 @@ fn instantiateImpl(
     import_ctx: ?ImportContext,
     comptime HostImportsT: ?type,
     defer_start: bool,
+    defer_segments: bool,
     max_memory_pages: ?u32,
     max_table_elements: ?u32,
 ) InstantiationError!*types.ModuleInstance {
@@ -244,8 +246,11 @@ fn instantiateImpl(
     }
 
     try applyTableInitExprs(module, inst.tables, inst, inst.globals);
-    try applyElemSegments(module, inst.tables, inst, inst.globals);
-    try applyDataSegments(module, inst.memories, inst.globals);
+    // Ordinary Wasm linking retains writes from segments preceding a trap.
+    if (!defer_segments) {
+        try applyActiveElemSegments(module, inst.tables, inst, inst.globals);
+        try applyActiveDataSegments(module, inst.memories, inst.globals);
+    }
 
     // Set source_module for locally-created funcref globals
     for (module.globals, 0..) |global, i| {
@@ -959,7 +964,32 @@ pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance
 
 // ─── Segment application ────────────────────────────────────────────────────
 
-fn applyDataSegments(module: *const types.WasmModule, memories: []*types.MemoryInstance, globals: []const *types.GlobalInstance) InstantiationError!void {
+pub fn validateActiveSegments(
+    module: *const types.WasmModule,
+    tables: []const *types.TableInstance,
+    memories: []const *types.MemoryInstance,
+    globals: []const *types.GlobalInstance,
+) InstantiationError!void {
+    for (module.elements) |seg| {
+        if (seg.is_passive or seg.is_declarative) continue;
+        if (seg.table_idx >= tables.len) return error.ElemSegmentOutOfBounds;
+        const offset = evalInitExprAsU32(seg.offset orelse return error.ElemSegmentOutOfBounds, globals) catch return error.ElemSegmentOutOfBounds;
+        if (@as(u64, offset) + seg.func_indices.len > tables[seg.table_idx].elementCount()) return error.ElemSegmentOutOfBounds;
+    }
+    for (module.data_segments) |seg| {
+        if (seg.is_passive) continue;
+        if (seg.memory_idx >= memories.len) return error.DataSegmentOutOfBounds;
+        const mem = memories[seg.memory_idx];
+        const offset = if (mem.memory_type.is_memory64)
+            evalInitExprAsU64(seg.offset, globals) catch return error.DataSegmentOutOfBounds
+        else
+            @as(u64, evalInitExprAsU32(seg.offset, globals) catch return error.DataSegmentOutOfBounds);
+        const end = std.math.add(u64, offset, @intCast(seg.data.len)) catch return error.DataSegmentOutOfBounds;
+        if (end > mem.byteLen()) return error.DataSegmentOutOfBounds;
+    }
+}
+
+pub fn applyActiveDataSegments(module: *const types.WasmModule, memories: []*types.MemoryInstance, globals: []const *types.GlobalInstance) InstantiationError!void {
     for (module.data_segments) |seg| {
         if (seg.is_passive) continue;
 
@@ -973,7 +1003,7 @@ fn applyDataSegments(module: *const types.WasmModule, memories: []*types.MemoryI
         else
             @as(u64, evalInitExprAsU32(seg.offset, globals) catch return error.DataSegmentOutOfBounds);
 
-        const end = offset + seg.data.len;
+        const end = std.math.add(u64, offset, @intCast(seg.data.len)) catch return error.DataSegmentOutOfBounds;
         if (end > mem.byteLen()) return error.DataSegmentOutOfBounds;
 
         const off: usize = @intCast(offset);
@@ -999,7 +1029,7 @@ fn applyTableInitExprs(module: *const types.WasmModule, tables: []*types.TableIn
     }
 }
 
-fn applyElemSegments(module: *const types.WasmModule, tables: []*types.TableInstance, inst: *types.ModuleInstance, globals: []const *types.GlobalInstance) InstantiationError!void {
+pub fn applyActiveElemSegments(module: *const types.WasmModule, tables: []*types.TableInstance, inst: *types.ModuleInstance, globals: []const *types.GlobalInstance) InstantiationError!void {
     for (module.elements) |seg| {
         if (seg.is_passive or seg.is_declarative) continue;
 
@@ -1023,43 +1053,43 @@ fn applyElemSegments(module: *const types.WasmModule, tables: []*types.TableInst
                     if (seg.elem_exprs[i]) |expr| {
                         switch (expr) {
                             .ref_func => |fidx| {
-                                table.elements[offset + i] = .{
+                                try table.writeInitialization(offset + i, .{
                                     .value = .{ .nonfuncref = fidx },
                                     .module_inst = inst,
-                                };
+                                });
                             },
                             .global_get => |gidx| {
                                 if (gidx < globals.len) {
                                     const global = globals[gidx];
                                     const gval = global.value;
                                     const src_inst = global.source_module orelse inst;
-                                    table.elements[offset + i] = types.TableElement.fromValue(gval, src_inst);
+                                    try table.writeInitialization(offset + i, types.TableElement.fromValue(gval, src_inst));
                                 } else {
-                                    table.elements[offset + i] = types.TableElement.nullForType(table.table_type.elem_type);
+                                    try table.writeInitialization(offset + i, types.TableElement.nullForType(table.table_type.elem_type));
                                 }
                             },
                             .bytecode => {
                                 const bc_val = evalInitExpr(expr, globals, inst) catch {
-                                    table.elements[offset + i] = types.TableElement.nullForType(table.table_type.elem_type);
+                                    try table.writeInitialization(offset + i, types.TableElement.nullForType(table.table_type.elem_type));
                                     continue;
                                 };
-                                table.elements[offset + i] = types.TableElement.fromValue(bc_val, inst);
+                                try table.writeInitialization(offset + i, types.TableElement.fromValue(bc_val, inst));
                             },
                             else => {
-                                table.elements[offset + i] = if (mfunc_idx) |func_idx|
+                                try table.writeInitialization(offset + i, if (mfunc_idx) |func_idx|
                                     .{ .value = .{ .nonfuncref = func_idx }, .module_inst = inst }
                                 else
-                                    types.TableElement.nullForType(table.table_type.elem_type);
+                                    types.TableElement.nullForType(table.table_type.elem_type));
                             },
                         }
                         continue;
                     }
                 }
                 // Fallback: use func_indices directly
-                table.elements[offset + i] = if (mfunc_idx) |func_idx|
+                try table.writeInitialization(offset + i, if (mfunc_idx) |func_idx|
                     .{ .value = .{ .nonfuncref = func_idx }, .module_inst = inst }
                 else
-                    types.TableElement.nullForType(table.table_type.elem_type);
+                    types.TableElement.nullForType(table.table_type.elem_type));
             }
         }
     }

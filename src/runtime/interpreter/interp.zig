@@ -3486,18 +3486,10 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
                 defer src_table.unlock();
                 if (@as(u64, s) + n > src_table.elements.len or @as(u64, d) + n > src_table.elements.len)
                     return error.OutOfBoundsTableAccess;
-                if (d <= s) {
-                    std.mem.copyForwards(
-                        types.TableElement,
-                        src_table.elements[d..][0..n],
-                        src_table.elements[s..][0..n],
-                    );
-                } else {
-                    std.mem.copyBackwards(
-                        types.TableElement,
-                        src_table.elements[d..][0..n],
-                        src_table.elements[s..][0..n],
-                    );
+                const dest = src_table.elements[d..][0..n];
+                @memmove(dest, src_table.elements[s..][0..n]);
+                if (src_table.initialization != null) {
+                    for (dest) |*e| e.initialization_token = null;
                 }
             } else {
                 if (@as(u64, s) + n > src_table.elementCount() or

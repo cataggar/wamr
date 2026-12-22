@@ -18,6 +18,7 @@ const module_mod = @import("module.zig");
 const externs = @import("externs.zig");
 const func_mod = @import("func.zig");
 const wasi_api = @import("wasi.zig");
+const instantiation_state = @import("instantiation_state.zig");
 
 const alloc = c.allocator;
 
@@ -96,6 +97,10 @@ pub const InstanceObj = struct {
         }
         if (comptime config.aot) {
             if (self.aot_inst) |ai| {
+                if (func_idx < ai.module.import_function_count and func_idx < ai.funcptrs.len) {
+                    const addr = @atomicLoad(usize, &ai.funcptrs[func_idx], .acquire);
+                    if (self.store.findDirectStubFuncCopy(addr)) |ref| return func_mod.FuncObj.fromRef(ref);
+                }
                 const ft = module_mod.aotGetFuncType(ai.module, func_idx) orelse return null;
                 const ft_obj = ty.ExternTypeObj.createFuncFromSlices(ft.params, ft.results) orelse return null;
                 return func_mod.FuncObj.createAotExport(self.store, ft_obj, self, func_idx) orelse {
@@ -478,34 +483,11 @@ fn instantiateInterpImpl(
         .cross_instance_mask = cross_mask,
     };
 
-    const table_snapshots: [][]core_types.TableElement = if (table_imports.items.len > 0)
-        try alloc().alloc([]core_types.TableElement, table_imports.items.len)
-    else
-        &.{};
-    var snapped_count: usize = 0;
-    defer {
-        for (table_snapshots[0..snapped_count]) |snapshot| {
-            if (snapshot.len > 0) alloc().free(snapshot);
-        }
-        if (table_snapshots.len > 0) alloc().free(table_snapshots);
-    }
-    for (table_imports.items, 0..) |table, i| {
-        table_snapshots[i] = if (table.elements.len > 0)
-            try alloc().dupe(core_types.TableElement, table.elements)
-        else
-            &.{};
-        snapped_count += 1;
-    }
-
     const core_inst = interp_instance.instantiateWithOptions(wasm_mod, alloc(), .{
         .import_ctx = import_ctx,
         .defer_start = true,
+        .defer_segments = true,
     }) catch |err| {
-        for (table_imports.items, table_snapshots) |table, snapshot| {
-            if (snapshot.len == table.elements.len and snapshot.len > 0) {
-                @memcpy(table.elements, snapshot);
-            }
-        }
         return failWithTrap(trap_out, @errorName(err));
     };
     var core_inst_transferred = false;
@@ -513,6 +495,14 @@ fn instantiateInterpImpl(
 
     for (core_inst.memories) |m| clampMemorySandbox(m, max_mem_cap);
     for (core_inst.tables) |t| clampTableSandbox(t, max_tbl_cap);
+    interp_instance.validateActiveSegments(wasm_mod, core_inst.tables, core_inst.memories, core_inst.globals) catch |err| {
+        return failWithTrap(trap_out, @errorName(err));
+    };
+    var start_env: ?*ExecEnv = null;
+    defer if (start_env) |env| env.destroy();
+    if (wasm_mod.start_function != null) {
+        start_env = ExecEnv.create(core_inst, 4096, alloc()) catch return error.OutOfMemory;
+    }
 
     if (host_entries.len > 0) {
         interp_instance.attachHostFuncEntries(core_inst, host_entries);
@@ -553,18 +543,21 @@ fn instantiateInterpImpl(
         ),
         error.OutOfMemory => return error.OutOfMemory,
     };
+    interp_instance.applyActiveElemSegments(wasm_mod, core_inst.tables, core_inst, core_inst.globals) catch |err| {
+        return failWithTrap(trap_out, @errorName(err));
+    };
+    interp_instance.applyActiveDataSegments(wasm_mod, core_inst.memories, core_inst.globals) catch |err| {
+        return failWithTrap(trap_out, @errorName(err));
+    };
     instantiation_locked = false;
     store.instantiation_mutex.unlock();
 
     // Execute `(start)` now that host callbacks and WASI state are wired.
     if (wasm_mod.start_function) |start_idx| {
-        const env = ExecEnv.create(core_inst, 4096, alloc()) catch return error.OutOfMemory;
-        defer env.destroy();
-
         const fuel: ?u64 = if (store.engine.cfg.fuel > 0) store.engine.cfg.fuel else null;
 
         if (refs.takePendingHostTrap()) |stale| stale.header.release();
-        interp.executeFunctionWithOptions(env, start_idx, .{ .fuel = fuel }) catch |err| {
+        interp.executeFunctionWithOptions(start_env.?, start_idx, .{ .fuel = fuel }) catch |err| {
             if (trap_out) |out| {
                 if (refs.takePendingHostTrap()) |host_trap| {
                     out.* = host_trap.asC();
@@ -826,7 +819,9 @@ fn instantiateAotImpl(
         }
     }
 
-    const aot_inst = aot_runtime.instantiateWithOverrides(
+    var state_committed = false;
+
+    const aot_inst = aot_runtime.instantiateWithOverridesAndLimits(
         aot_mod,
         alloc(),
         tbl_overrides,
@@ -834,6 +829,7 @@ fn instantiateAotImpl(
         glb_overrides,
         fn_overrides,
         &.{},
+        .{ .defer_data = true },
     ) catch |err| {
         return failWithTrap(trap_out, @errorName(err));
     };
@@ -842,6 +838,9 @@ fn instantiateAotImpl(
 
     for (aot_inst.memories) |m| clampMemorySandbox(m, max_mem_cap);
     for (aot_inst.tables) |t| clampTableSandbox(t, max_tbl_cap);
+    aot_runtime.active_data_segments.validate(aot_mod, aot_inst.memories, aot_inst.globals) catch |err| {
+        return failWithTrap(trap_out, @errorName(err));
+    };
 
     if (wasi_state) |ws| {
         aot_inst.attachProcessState(ws.processStateRef());
@@ -865,68 +864,16 @@ fn instantiateAotImpl(
     retained = .empty;
     errdefer obj.header.release();
 
-    const TableSnapshot = struct {
-        table: *core_types.TableInstance,
-        elements: []core_types.TableElement,
-        native_backing: []usize,
-        type_backing: []u32,
-
-        fn destroy(self: *@This()) void {
-            if (self.elements.len > 0) alloc().free(self.elements);
-            if (self.native_backing.len > 0) alloc().free(self.native_backing);
-            if (self.type_backing.len > 0) alloc().free(self.type_backing);
-            self.* = undefined;
-        }
-
-        fn restore(self: *@This()) void {
-            self.table.mutex.lock();
-            defer self.table.mutex.unlock();
-            if (self.elements.len == self.table.elements.len and self.elements.len > 0) {
-                @memcpy(self.table.elements, self.elements);
-            }
-            if (self.table.native_backing.len > 0) alloc().free(self.table.native_backing);
-            if (self.table.type_backing.len > 0) alloc().free(self.table.type_backing);
-            self.table.native_backing = self.native_backing;
-            self.table.type_backing = self.type_backing;
-            self.native_backing = &.{};
-            self.type_backing = &.{};
-        }
-    };
-
-    var table_snapshots: std.ArrayListUnmanaged(TableSnapshot) = .empty;
-    defer {
-        for (table_snapshots.items) |*snapshot| snapshot.destroy();
-        table_snapshots.deinit(alloc());
-    }
+    var table_snapshots = instantiation_state.TableSnapshots{};
+    defer table_snapshots.deinit();
     for (imported_table_objs.items) |table_obj| {
-        var already_snapped = false;
-        for (table_snapshots.items) |snapshot| {
-            if (snapshot.table == table_obj.core_table) {
-                already_snapped = true;
-                break;
-            }
-        }
-        if (already_snapped) continue;
-        const table = table_obj.core_table;
-        table.mutex.lock();
-        defer table.mutex.unlock();
-        const elements = try alloc().dupe(core_types.TableElement, table.elements);
-        errdefer if (elements.len > 0) alloc().free(elements);
-        const native_backing = try alloc().dupe(usize, table.native_backing);
-        errdefer if (native_backing.len > 0) alloc().free(native_backing);
-        const type_backing = try alloc().dupe(u32, table.type_backing);
-        errdefer if (type_backing.len > 0) alloc().free(type_backing);
-        try table_snapshots.append(alloc(), .{
-            .table = table,
-            .elements = elements,
-            .native_backing = native_backing,
-            .type_backing = type_backing,
-        });
+        try table_snapshots.add(table_obj.core_table);
     }
-    var table_state_committed = false;
-    errdefer if (!table_state_committed) {
-        for (table_snapshots.items) |*snapshot| snapshot.restore();
-    };
+    if (!table_snapshots.begin()) {
+        return failWithTrap(trap_out, "table instantiation already in progress");
+    }
+    defer table_snapshots.end();
+    errdefer if (!state_committed) table_snapshots.restore();
 
     aot_runtime.mapCodeExecutable(aot_inst) catch |err| {
         return failWithTrap(trap_out, @errorName(err));
@@ -946,7 +893,11 @@ fn instantiateAotImpl(
         ),
         error.OutOfMemory => return error.OutOfMemory,
     };
-    table_state_committed = true;
+    aot_runtime.active_data_segments.apply(aot_mod, aot_inst.memories, aot_inst.globals) catch |err| {
+        return failWithTrap(trap_out, @errorName(err));
+    };
+    state_committed = true;
+    table_snapshots.end();
     instantiation_locked = false;
     store.instantiation_mutex.unlock();
 

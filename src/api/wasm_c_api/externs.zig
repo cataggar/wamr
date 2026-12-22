@@ -169,7 +169,7 @@ pub fn rawU64ToWasmVal(
                 .of = .{ .ref = null },
             };
             if (source_aot) |aot_inst| {
-                if (aotFuncPtrToIndex(aot_inst, raw)) |fidx| {
+                if (aot_runtime.findFuncIndex(aot_inst, raw)) |fidx| {
                     const inst = store.findAotInstance(aot_inst) orelse break :blk null;
                     const fn_obj = inst.createExportedFunc(fidx) orelse break :blk null;
                     break :blk .{
@@ -208,14 +208,6 @@ fn aotGlobalOffset(inst: *const aot_runtime.AotInstance, idx: usize) ?usize {
     return null;
 }
 
-fn aotFuncPtrToIndex(inst: *const aot_runtime.AotInstance, ptr: u64) ?u32 {
-    if (ptr == 0) return null;
-    for (inst.funcptrs, 0..) |fp, i| {
-        if (@as(u64, fp) == ptr) return @intCast(i);
-    }
-    return null;
-}
-
 /// Mirror `runtime.zig:globalValueFromI64`: decode AOT `funcref`/`nonfuncref`
 /// native code pointers via `inst.funcptrs` lookup (NOT `raw - 1`).
 fn decodeAotGlobalSlot(aot_inst: *const aot_runtime.AotInstance, vt: core_types.ValType, raw_i64: i64) core_types.Value {
@@ -227,8 +219,8 @@ fn decodeAotGlobalSlot(aot_inst: *const aot_runtime.AotInstance, vt: core_types.
         .f64 => .{ .f64 = @bitCast(raw_u64) },
         .externref => .{ .externref = if (raw_u64 <= 1) null else @truncate(raw_u64 - 1) },
         .nonexternref => .{ .nonexternref = if (raw_u64 <= 1) null else @truncate(raw_u64 - 1) },
-        .funcref => .{ .funcref = aotFuncPtrToIndex(aot_inst, raw_u64) },
-        .nonfuncref => .{ .nonfuncref = aotFuncPtrToIndex(aot_inst, raw_u64) },
+        .funcref => .{ .funcref = aot_runtime.findFuncIndex(aot_inst, raw_u64) },
+        .nonfuncref => .{ .nonfuncref = aot_runtime.findFuncIndex(aot_inst, raw_u64) },
         else => .{ .i64 = raw_i64 },
     };
 }
@@ -594,6 +586,11 @@ pub const TableObj = struct {
         return .{ .addr = @intFromPtr(stub), .sig_id = sig_id };
     }
 
+    fn needsAotBackingLocked(self: *const TableObj) bool {
+        // Backing capacity can outlive a failed attempt to bind the table.
+        return config.aot and (self.core_table.initialization != null or self.store.findAotTableOwner(self.core_table) != null);
+    }
+
     fn setSlotLocked(self: *TableObj, index: usize, ref: ?*c.WasmRef, has_aot_backing: bool) bool {
         const elem_vt = self.core_table.table_type.elem_type;
         if (ref == null and (elem_vt == .nonfuncref or elem_vt == .nonexternref)) {
@@ -687,12 +684,30 @@ pub const TableObj = struct {
         defer self.core_table.mutex.unlock();
 
         const len = self.core_table.elements.len;
+        const ResolvedSlot = struct { index: usize, entry: ResolvedAotFuncEntry };
+        var resolved: std.ArrayListUnmanaged(ResolvedSlot) = .empty;
+        defer resolved.deinit(alloc());
+        for (self.core_table.elements, 0..) |elem, i| {
+            if (!self.core_table.table_type.elem_type.isFuncRef()) break;
+            const handle = elem.c_api_funcref orelse continue;
+            const r = self.store.lookupCApiFuncrefCopy(handle) orelse return false;
+            defer refs.refDelete(r);
+            const fn_obj = func_mod.FuncObj.fromRef(r) orelse return false;
+            const entry = self.resolveAotFuncEntry(fn_obj) orelse return false;
+            resolved.append(alloc(), .{ .index = i, .entry = entry }) catch return false;
+        }
         if (len > 0 and self.core_table.native_backing.len < len) {
             self.core_table.resizeAotBacking(alloc(), len) catch return false;
         }
+        var next: usize = 0;
         for (self.core_table.elements, 0..) |elem, i| {
             if (self.core_table.table_type.elem_type.isFuncRef()) {
-                const handle = elem.c_api_funcref orelse {
+                if (next < resolved.items.len and resolved.items[next].index == i) {
+                    const ae = resolved.items[next].entry;
+                    self.core_table.native_backing[i] = ae.addr;
+                    self.core_table.type_backing[i] = ae.sig_id;
+                    next += 1;
+                } else {
                     if (elem.aot_inst != null and switch (elem.value) {
                         .funcref, .nonfuncref => |index| index != null,
                         else => false,
@@ -701,14 +716,7 @@ pub const TableObj = struct {
                     }
                     self.core_table.native_backing[i] = 0;
                     self.core_table.type_backing[i] = 0;
-                    continue;
-                };
-                const r = self.store.lookupCApiFuncrefCopy(handle) orelse return false;
-                defer refs.refDelete(r);
-                const fn_obj = func_mod.FuncObj.fromRef(r) orelse return false;
-                const ae = self.resolveAotFuncEntry(fn_obj) orelse return false;
-                self.core_table.native_backing[i] = ae.addr;
-                self.core_table.type_backing[i] = ae.sig_id;
+                }
             } else {
                 const handle = switch (elem.value) {
                     .externref, .nonexternref => |h| h,
@@ -846,24 +854,22 @@ pub export fn wasm_global_get(g_ptr: ?*const c.WasmGlobal, out: ?*c.WasmVal) cal
             return;
         }
     }
-    if (vt.isFuncRef()) {
-        if (obj.core_global.value == .funcref or obj.core_global.value == .nonfuncref) {
-            const maybe_idx = switch (obj.core_global.value) {
-                .funcref, .nonfuncref => |idx| idx,
-                else => null,
-            };
-            if (maybe_idx) |fidx| {
-                if (obj.owner_instance) |owner| {
-                    if (comptime config.aot) {
-                        if (owner.aot_inst != null) {
-                            const fn_obj = owner.createExportedFunc(fidx) orelse return;
-                            dst.* = .{
-                                .kind = @backingInt(c.WasmValKind.funcref),
-                                .of = .{ .ref = @ptrCast(fn_obj) },
-                            };
-                            return;
-                        }
-                    }
+    if (comptime config.aot) {
+        const maybe_idx = switch (obj.core_global.value) {
+            .funcref, .nonfuncref => |idx| idx,
+            else => null,
+        };
+        if (maybe_idx) |fidx| {
+            // A host-created mutable funcref global has no owner on its C
+            // wrapper, but instantiation permits only one AOT binding.
+            if (obj.owner_instance orelse obj.store.aotGlobalBindingAt(obj.core_global, 0)) |owner| {
+                if (owner.aot_inst != null) {
+                    const fn_obj = owner.createExportedFunc(fidx) orelse return;
+                    dst.* = .{
+                        .kind = @backingInt(c.WasmValKind.funcref),
+                        .of = .{ .ref = @ptrCast(fn_obj) },
+                    };
+                    return;
                 }
             }
         }
@@ -1031,11 +1037,7 @@ pub export fn wasm_table_set(t_ptr: ?*c.WasmTable, index: u32, ref: ?*c.WasmRef)
     obj.core_table.mutex.lock();
     defer obj.core_table.mutex.unlock();
     if (index >= obj.core_table.elements.len) return false;
-    const has_aot = if (comptime config.aot)
-        (obj.core_table.native_backing.len > 0 or obj.store.findAotTableOwner(obj.core_table) != null)
-    else
-        false;
-    return obj.setSlotLocked(index, ref, has_aot);
+    return obj.setSlotLocked(index, ref, obj.needsAotBackingLocked());
 }
 
 pub export fn wasm_table_size(t_ptr: ?*const c.WasmTable) callconv(.c) u32 {
@@ -1073,10 +1075,7 @@ pub export fn wasm_table_grow(
     if (cap_limit > 0 and new_len > cap_limit) return false;
     if (delta == 0) return true;
 
-    const has_aot = if (comptime config.aot)
-        (obj.core_table.native_backing.len > 0 or obj.store.findAotTableOwner(obj.core_table) != null)
-    else
-        false;
+    const has_aot = obj.needsAotBackingLocked();
 
     var init_elem = core_types.TableElement.nullForType(elem_vt);
     var aot_entry: ?ResolvedAotFuncEntry = null;

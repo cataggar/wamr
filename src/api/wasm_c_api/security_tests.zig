@@ -13,6 +13,7 @@ const externs = @import("externs.zig");
 const func = @import("func.zig");
 const instance = @import("instance.zig");
 const ext = @import("ext.zig");
+const instantiation_state = @import("instantiation_state.zig");
 
 const testing = std.testing;
 
@@ -248,6 +249,47 @@ const test_two_segment_oob_wasm = [_]u8{
     0xde, 0x01, 0x0b,
 };
 
+const test_memory_rollback_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x02, 0x0d, 0x01, 0x03,
+    0x65, 0x6e, 0x76, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x01, 0x01, 0x01, 0x0b,
+    0x11, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x03, 0x11, 0x22, 0x33, 0x00, 0x41,
+    0x80, 0x80, 0x04, 0x0b, 0x01, 0x44,
+};
+
+const test_memory_table_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x02, 0x1a, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x03, 0x6d,
+    0x65, 0x6d, 0x02, 0x01, 0x01, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x03, 0x74,
+    0x62, 0x6c, 0x01, 0x70, 0x01, 0x02, 0x04, 0x03, 0x02, 0x01, 0x00, 0x09,
+    0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, 0x0a, 0x07, 0x01, 0x05,
+    0x00, 0x41, 0x89, 0x06, 0x0b, 0x0b, 0x09, 0x01, 0x00, 0x41, 0x00, 0x0b,
+    0x03, 0x11, 0x22, 0x33,
+};
+
+const test_aot_table_grow_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+    0x00, 0x01, 0x7f, 0x03, 0x04, 0x03, 0x00, 0x00, 0x00, 0x04, 0x05, 0x01,
+    0x70, 0x01, 0x01, 0x04, 0x07, 0x15, 0x03, 0x03, 0x74, 0x62, 0x6c, 0x01,
+    0x00, 0x04, 0x67, 0x72, 0x6f, 0x77, 0x00, 0x01, 0x04, 0x63, 0x61, 0x6c,
+    0x6c, 0x00, 0x02, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00,
+    0x0a, 0x19, 0x03, 0x05, 0x00, 0x41, 0xcd, 0x00, 0x0b, 0x09, 0x00, 0xd2,
+    0x00, 0x41, 0x01, 0xfc, 0x0f, 0x00, 0x0b, 0x07, 0x00, 0x41, 0x01, 0x11,
+    0x00, 0x00, 0x0b,
+};
+
+const test_aot_cross_table_wasm = [_]u8{
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+    0x00, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x02, 0x1b, 0x02, 0x03, 0x65, 0x6e,
+    0x76, 0x03, 0x73, 0x72, 0x63, 0x01, 0x70, 0x01, 0x01, 0x04, 0x03, 0x65,
+    0x6e, 0x76, 0x03, 0x64, 0x73, 0x74, 0x01, 0x70, 0x01, 0x01, 0x04, 0x03,
+    0x04, 0x03, 0x01, 0x00, 0x00, 0x07, 0x15, 0x03, 0x03, 0x73, 0x65, 0x74,
+    0x00, 0x00, 0x04, 0x67, 0x72, 0x6f, 0x77, 0x00, 0x01, 0x04, 0x63, 0x61,
+    0x6c, 0x6c, 0x00, 0x02, 0x0a, 0x20, 0x03, 0x0a, 0x00, 0x41, 0x00, 0x41,
+    0x00, 0x25, 0x00, 0x26, 0x01, 0x0b, 0x0b, 0x00, 0x41, 0x00, 0x25, 0x00,
+    0x41, 0x01, 0xfc, 0x0f, 0x01, 0x0b, 0x07, 0x00, 0x41, 0x01, 0x11, 0x00,
+    0x01, 0x0b,
+};
+
 const test_aot_live_imported_global_wasm = [_]u8{
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
     0x00, 0x01, 0x7f, 0x02, 0x18, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x67,
@@ -410,6 +452,373 @@ test "wasm-c-api: interpreter element initialization rollback restores imported 
     try testing.expectEqual(@as(i32, 777), result_arr[0].of.i32);
 }
 
+test "wasm-c-api: table rollback preserves intervening host and guest mutations" {
+    if (comptime !config.interp) return error.SkipZigTest;
+
+    const cfg = engine.wasm_config_new().?;
+    ext.wamr_config_set_backend(cfg, @backingInt(c_types.WamrBackend.interp));
+    const eng = engine.wasm_engine_new_with_config(cfg).?;
+    defer engine.wasm_engine_delete(eng);
+    const store = engine.wasm_store_new(eng).?;
+    defer engine.wasm_store_delete(store);
+
+    const limits = c_types.WasmLimits{ .min = 2, .max = 4 };
+    const table_type = types.wasm_tabletype_new(
+        types.wasm_valtype_new(@backingInt(c_types.WasmValKind.funcref)),
+        &limits,
+    ).?;
+    const table = externs.wasm_table_new(store, table_type, null).?;
+    types.wasm_tabletype_delete(table_type);
+    defer refs.wasm_table_delete(table);
+    const core = externs.TableObj.fromC(table).?.core_table;
+
+    var bytes: c_types.WasmByteVec = .{};
+    vec.wasm_byte_vec_new(&bytes, test_interp_table_mutator_wasm.len, &test_interp_table_mutator_wasm);
+    defer vec.wasm_byte_vec_delete(&bytes);
+    const mod = module.wasm_module_new(store, &bytes).?;
+    defer refs.wasm_module_delete(mod);
+    var import_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(table)};
+    var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
+    var trap: ?*c_types.WasmTrap = null;
+    const inst = instance.wasm_instance_new(store, mod, &imports, &trap).?;
+    defer refs.wasm_instance_delete(inst);
+    var exports: c_types.WasmExternVec = .{};
+    instance.wasm_instance_exports(inst, &exports);
+    defer vec.wasm_extern_vec_delete(&exports);
+
+    const callback = struct {
+        fn run(_: ?*const c_types.WasmValVec, _: ?*c_types.WasmValVec) callconv(.c) ?*c_types.WasmTrap {
+            return null;
+        }
+    }.run;
+    var params: c_types.WasmValtypeVec = .{};
+    var results: c_types.WasmValtypeVec = .{};
+    const ft = types.wasm_functype_new(&params, &results).?;
+    defer types.wasm_functype_delete(ft);
+    const host = func.wasm_func_new(store, ft, &callback).?;
+    defer refs.wasm_func_delete(host);
+
+    var snapshots = instantiation_state.TableSnapshots{};
+    defer snapshots.deinit();
+    try snapshots.add(core);
+    try testing.expect(snapshots.begin());
+    defer snapshots.end();
+    {
+        core.lock();
+        defer core.unlock();
+        try core.writeInitialization(0, .{ .value = .{ .funcref = 99 } });
+    }
+    try testing.expect(externs.wasm_table_set(table, 0, refs.wasm_func_as_ref(host)));
+    {
+        core.lock();
+        defer core.unlock();
+        try core.writeInitialization(0, .{ .value = .{ .funcref = 100 } });
+        try core.writeInitialization(0, .{ .value = .{ .funcref = 101 } });
+    }
+    snapshots.restore();
+    const retained = externs.wasm_table_get(table, 0).?;
+    defer refs.wasm_ref_delete(retained);
+    try testing.expect(refs.wasm_ref_same(retained, refs.wasm_func_as_ref(host)));
+    snapshots.end();
+
+    var guest_snapshots = instantiation_state.TableSnapshots{};
+    defer guest_snapshots.deinit();
+    try guest_snapshots.add(core);
+    try testing.expect(guest_snapshots.begin());
+    defer guest_snapshots.end();
+    {
+        core.lock();
+        defer core.unlock();
+        try core.writeInitialization(0, .{ .value = .{ .funcref = 99 } });
+    }
+    var empty: c_types.WasmValVec = .{};
+    try testing.expect(func.wasm_func_call(
+        externs.wasm_extern_as_func(exports.data.?[0]).?,
+        &empty,
+        &empty,
+    ) == null);
+    guest_snapshots.restore();
+    try testing.expect(externs.wasm_table_get(table, 0) == null);
+    guest_snapshots.end();
+
+    var unrelated_snapshots = instantiation_state.TableSnapshots{};
+    defer unrelated_snapshots.deinit();
+    try unrelated_snapshots.add(core);
+    try testing.expect(unrelated_snapshots.begin());
+    defer unrelated_snapshots.end();
+    {
+        core.lock();
+        defer core.unlock();
+        try core.writeInitialization(0, .{ .value = .{ .funcref = 99 } });
+    }
+    try testing.expect(externs.wasm_table_set(table, 1, refs.wasm_func_as_ref(host)));
+    unrelated_snapshots.restore();
+    try testing.expect(externs.wasm_table_get(table, 0) == null);
+    const unrelated = externs.wasm_table_get(table, 1).?;
+    defer refs.wasm_ref_delete(unrelated);
+    try testing.expect(refs.wasm_ref_same(unrelated, refs.wasm_func_as_ref(host)));
+}
+
+test "wasm-c-api: data segment failures leave imported memory unchanged" {
+    const limits = c_types.WasmLimits{ .min = 1, .max = 1 };
+    const initial = [_]u8{ 0xa1, 0xa2, 0xa3 };
+    if (comptime config.interp) {
+        const cfg = engine.wasm_config_new().?;
+        ext.wamr_config_set_backend(cfg, @backingInt(c_types.WamrBackend.interp));
+        const eng = engine.wasm_engine_new_with_config(cfg).?;
+        defer engine.wasm_engine_delete(eng);
+        const store = engine.wasm_store_new(eng).?;
+        defer engine.wasm_store_delete(store);
+        const mt = types.wasm_memorytype_new(&limits).?;
+        const memory = externs.wasm_memory_new(store, mt).?;
+        types.wasm_memorytype_delete(mt);
+        defer refs.wasm_memory_delete(memory);
+        @memcpy(externs.wasm_memory_data(memory).?[0..3], &initial);
+        var bytes: c_types.WasmByteVec = .{};
+        vec.wasm_byte_vec_new(&bytes, test_memory_rollback_wasm.len, &test_memory_rollback_wasm);
+        defer vec.wasm_byte_vec_delete(&bytes);
+        const mod = module.wasm_module_new(store, &bytes).?;
+        defer refs.wasm_module_delete(mod);
+        var import_arr = [_]?*c_types.WasmExtern{externs.wasm_memory_as_extern(memory)};
+        var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
+        var trap: ?*c_types.WasmTrap = null;
+        try testing.expect(instance.wasm_instance_new(store, mod, &imports, &trap) == null);
+        try testing.expect(trap != null);
+        refs.wasm_trap_delete(trap);
+        try testing.expectEqualSlices(u8, &initial, externs.wasm_memory_data(memory).?[0..3]);
+    }
+    if (comptime config.aot) {
+        if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
+        const aot_compile = @import("../../component/aot_compile.zig");
+        const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_memory_rollback_wasm, .{ .pass_preset = .fast });
+        defer testing.allocator.free(cwasm);
+        const eng = engine.wasm_engine_new().?;
+        defer engine.wasm_engine_delete(eng);
+        const store = engine.wasm_store_new(eng).?;
+        defer engine.wasm_store_delete(store);
+        const mt = types.wasm_memorytype_new(&limits).?;
+        const memory = externs.wasm_memory_new(store, mt).?;
+        types.wasm_memorytype_delete(mt);
+        defer refs.wasm_memory_delete(memory);
+        @memcpy(externs.wasm_memory_data(memory).?[0..3], &initial);
+        var bytes: c_types.WasmByteVec = .{};
+        vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
+        defer vec.wasm_byte_vec_delete(&bytes);
+        const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+        defer refs.wasm_module_delete(mod);
+        var import_arr = [_]?*c_types.WasmExtern{externs.wasm_memory_as_extern(memory)};
+        var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
+        var trap: ?*c_types.WasmTrap = null;
+        try testing.expect(instance.wasm_instance_new(store, mod, &imports, &trap) == null);
+        try testing.expect(trap != null);
+        refs.wasm_trap_delete(trap);
+        try testing.expectEqualSlices(u8, &initial, externs.wasm_memory_data(memory).?[0..3]);
+    }
+}
+
+test "wasm-c-api: AOT rejects all out-of-bounds active element segments" {
+    if (comptime !config.aot) return error.SkipZigTest;
+    if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
+    const aot_compile = @import("../../component/aot_compile.zig");
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_two_segment_oob_wasm, .{ .pass_preset = .fast });
+    defer testing.allocator.free(cwasm);
+    const eng = engine.wasm_engine_new().?;
+    defer engine.wasm_engine_delete(eng);
+    const store = engine.wasm_store_new(eng).?;
+    defer engine.wasm_store_delete(store);
+    const limits = c_types.WasmLimits{ .min = 2, .max = 4 };
+    const tt = types.wasm_tabletype_new(types.wasm_valtype_new(@backingInt(c_types.WasmValKind.funcref)), &limits).?;
+    const table = externs.wasm_table_new(store, tt, null).?;
+    types.wasm_tabletype_delete(tt);
+    defer refs.wasm_table_delete(table);
+    var bytes: c_types.WasmByteVec = .{};
+    vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
+    defer vec.wasm_byte_vec_delete(&bytes);
+    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    defer refs.wasm_module_delete(mod);
+    var import_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(table)};
+    var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
+    var trap: ?*c_types.WasmTrap = null;
+    try testing.expect(instance.wasm_instance_new(store, mod, &imports, &trap) == null);
+    try testing.expect(trap != null);
+    var message: c_types.WasmMessage = .{};
+    refs.wasm_trap_message(trap, &message);
+    defer vec.wasm_byte_vec_delete(&message);
+    try testing.expect(std.mem.indexOf(u8, message.data.?[0..message.size], "ElemSegmentOutOfBounds") != null);
+    refs.wasm_trap_delete(trap);
+    try testing.expect(externs.wasm_table_get(table, 0) == null);
+    try testing.expect(externs.wasm_table_get(table, 1) == null);
+
+    const malformed = try testing.allocator.dupe(u8, cwasm);
+    defer testing.allocator.free(malformed);
+    var pos: usize = 8;
+    while (pos + 8 <= malformed.len) {
+        const kind = std.mem.readInt(u32, malformed[pos..][0..4], .little);
+        const size = std.mem.readInt(u32, malformed[pos + 4 ..][0..4], .little);
+        if (kind == 11) {
+            const index = pos + 8 + 4 + 1 + 4 + 4 + 4;
+            std.mem.writeInt(u32, malformed[index..][0..4], 0x7fff_ffff, .little);
+            break;
+        }
+        pos += 8 + size;
+    } else return error.TestUnexpectedResult;
+    var malformed_bytes: c_types.WasmByteVec = .{};
+    vec.wasm_byte_vec_new(&malformed_bytes, malformed.len, malformed.ptr);
+    defer vec.wasm_byte_vec_delete(&malformed_bytes);
+    const malformed_mod = ext.wamr_module_new_precompiled(store, &malformed_bytes).?;
+    defer refs.wasm_module_delete(malformed_mod);
+    try testing.expect(instance.wasm_instance_new(store, malformed_mod, &imports, &trap) == null);
+    try testing.expect(trap != null);
+    var invalid_message: c_types.WasmMessage = .{};
+    refs.wasm_trap_message(trap, &invalid_message);
+    defer vec.wasm_byte_vec_delete(&invalid_message);
+    try testing.expect(std.mem.indexOf(u8, invalid_message.data.?[0..invalid_message.size], "InvalidElementFunction") != null);
+    refs.wasm_trap_delete(trap);
+    try testing.expect(externs.wasm_table_get(table, 0) == null);
+}
+
+test "wasm-c-api: AOT guest table grow preserves non-null funcref metadata" {
+    if (comptime !config.aot) return error.SkipZigTest;
+    if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
+    const aot_compile = @import("../../component/aot_compile.zig");
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_table_grow_wasm, .{ .pass_preset = .fast });
+    defer testing.allocator.free(cwasm);
+    const eng = engine.wasm_engine_new().?;
+    defer engine.wasm_engine_delete(eng);
+    const store = engine.wasm_store_new(eng).?;
+    defer engine.wasm_store_delete(store);
+    var bytes: c_types.WasmByteVec = .{};
+    vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
+    defer vec.wasm_byte_vec_delete(&bytes);
+    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    defer refs.wasm_module_delete(mod);
+    var imports: c_types.WasmExternVec = .{};
+    var trap: ?*c_types.WasmTrap = null;
+    const inst = instance.wasm_instance_new(store, mod, &imports, &trap).?;
+    defer refs.wasm_instance_delete(inst);
+    var exports: c_types.WasmExternVec = .{};
+    instance.wasm_instance_exports(inst, &exports);
+    defer vec.wasm_extern_vec_delete(&exports);
+    const table = externs.wasm_extern_as_table(exports.data.?[0]).?;
+    const grow = externs.wasm_extern_as_func(exports.data.?[1]).?;
+    const call = externs.wasm_extern_as_func(exports.data.?[2]).?;
+    var empty: c_types.WasmValVec = .{};
+    var result = [_]c_types.WasmVal{.{}};
+    var results = c_types.WasmValVec{ .size = 1, .data = &result };
+    try testing.expect(func.wasm_func_call(grow, &empty, &results) == null);
+    try testing.expectEqual(@as(i32, 1), result[0].of.i32);
+    const ref = externs.wasm_table_get(table, 1).?;
+    defer refs.wasm_ref_delete(ref);
+    try testing.expect(func.wasm_func_call(refs.wasm_ref_as_func(ref).?, &empty, &results) == null);
+    try testing.expectEqual(@as(i32, 77), result[0].of.i32);
+    try testing.expect(func.wasm_func_call(call, &empty, &results) == null);
+    try testing.expectEqual(@as(i32, 77), result[0].of.i32);
+}
+
+test "wasm-c-api: AOT cross-table host funcrefs survive set and grow" {
+    if (comptime !config.aot) return error.SkipZigTest;
+    if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
+    const aot_compile = @import("../../component/aot_compile.zig");
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_cross_table_wasm, .{ .pass_preset = .fast });
+    defer testing.allocator.free(cwasm);
+    const eng = engine.wasm_engine_new().?;
+    defer engine.wasm_engine_delete(eng);
+    const store = engine.wasm_store_new(eng).?;
+    defer engine.wasm_store_delete(store);
+    const limits = c_types.WasmLimits{ .min = 1, .max = 4 };
+    const tt = types.wasm_tabletype_new(types.wasm_valtype_new(@backingInt(c_types.WasmValKind.funcref)), &limits).?;
+    const source = externs.wasm_table_new(store, tt, null).?;
+    const destination = externs.wasm_table_new(store, tt, null).?;
+    types.wasm_tabletype_delete(tt);
+    defer refs.wasm_table_delete(source);
+    defer refs.wasm_table_delete(destination);
+    var params: c_types.WasmValtypeVec = .{};
+    var result_types = [_]?*c_types.WasmValtype{types.wasm_valtype_new(@backingInt(c_types.WasmValKind.i32))};
+    var results_type: c_types.WasmValtypeVec = .{};
+    vec.wasm_valtype_vec_new(&results_type, 1, &result_types);
+    const ft = types.wasm_functype_new(&params, &results_type).?;
+    defer types.wasm_functype_delete(ft);
+    const callback = struct {
+        fn run(_: ?*const c_types.WasmValVec, results: ?*c_types.WasmValVec) callconv(.c) ?*c_types.WasmTrap {
+            results.?.data.?[0] = .{ .kind = @backingInt(c_types.WasmValKind.i32), .of = .{ .i32 = 77 } };
+            return null;
+        }
+    }.run;
+    const host = func.wasm_func_new(store, ft, &callback).?;
+    defer refs.wasm_func_delete(host);
+    try testing.expect(externs.wasm_table_set(source, 0, refs.wasm_func_as_ref(host)));
+    var bytes: c_types.WasmByteVec = .{};
+    vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
+    defer vec.wasm_byte_vec_delete(&bytes);
+    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    defer refs.wasm_module_delete(mod);
+    var import_arr = [_]?*c_types.WasmExtern{
+        externs.wasm_table_as_extern(source),
+        externs.wasm_table_as_extern(destination),
+    };
+    var imports = c_types.WasmExternVec{ .size = import_arr.len, .data = &import_arr };
+    var trap: ?*c_types.WasmTrap = null;
+    const inst = instance.wasm_instance_new(store, mod, &imports, &trap).?;
+    defer refs.wasm_instance_delete(inst);
+    var exports: c_types.WasmExternVec = .{};
+    instance.wasm_instance_exports(inst, &exports);
+    defer vec.wasm_extern_vec_delete(&exports);
+    const set = externs.wasm_extern_as_func(exports.data.?[0]).?;
+    const grow = externs.wasm_extern_as_func(exports.data.?[1]).?;
+    const call = externs.wasm_extern_as_func(exports.data.?[2]).?;
+    var empty: c_types.WasmValVec = .{};
+    var result = [_]c_types.WasmVal{.{}};
+    var results = c_types.WasmValVec{ .size = 1, .data = &result };
+    try testing.expect(func.wasm_func_call(set, &empty, &empty) == null);
+    const set_ref = externs.wasm_table_get(destination, 0).?;
+    defer refs.wasm_ref_delete(set_ref);
+    try testing.expect(refs.wasm_ref_same(set_ref, refs.wasm_func_as_ref(host)));
+    try testing.expect(func.wasm_func_call(grow, &empty, &results) == null);
+    try testing.expectEqual(@as(i32, 1), result[0].of.i32);
+    const grown = externs.wasm_table_get(destination, 1).?;
+    defer refs.wasm_ref_delete(grown);
+    try testing.expect(refs.wasm_ref_same(grown, refs.wasm_func_as_ref(host)));
+    try testing.expect(func.wasm_func_call(call, &empty, &results) == null);
+    try testing.expectEqual(@as(i32, 77), result[0].of.i32);
+
+    // The same host function can also have a module index. Store ref.func 0
+    // in an imported global and an exported table, then recover both in C.
+    const imported = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+        0x00, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x02, 0x15, 0x02, 0x03, 0x65, 0x6e,
+        0x76, 0x04, 0x68, 0x6f, 0x73, 0x74, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76,
+        0x01, 0x67, 0x03, 0x70, 0x01, 0x03, 0x02, 0x01, 0x01, 0x04, 0x04, 0x01,
+        0x70, 0x00, 0x01, 0x07, 0x0b, 0x02, 0x01, 0x74, 0x01, 0x00, 0x03, 0x73,
+        0x65, 0x74, 0x00, 0x01, 0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x00, 0x0a,
+        0x0e, 0x01, 0x0c, 0x00, 0xd2, 0x00, 0x24, 0x00, 0x41, 0x00, 0xd2, 0x00,
+        0x26, 0x00, 0x0b,
+    };
+    const compiled = try aot_compile.compileCoreWasm(testing.allocator, &imported, .{ .pass_preset = .fast });
+    defer testing.allocator.free(compiled);
+    var code = c_types.WasmByteVec{ .size = compiled.len, .data = compiled.ptr };
+    const mod2 = ext.wamr_module_new_precompiled(store, &code).?;
+    defer refs.wasm_module_delete(mod2);
+    const kind = @backingInt(c_types.WasmValKind.funcref);
+    const gt = types.wasm_globaltype_new(types.wasm_valtype_new(kind), @backingInt(c_types.WasmMutability.@"var")).?;
+    defer types.wasm_globaltype_delete(gt);
+    const global = externs.wasm_global_new(store, gt, &.{ .kind = kind, .of = .{ .ref = null } }).?;
+    defer refs.wasm_global_delete(global);
+    var args = [_]?*c_types.WasmExtern{ externs.wasm_func_as_extern(host), externs.wasm_global_as_extern(global) };
+    const inst2 = instance.wasm_instance_new(store, mod2, &.{ .size = args.len, .data = &args }, &trap).?;
+    defer refs.wasm_instance_delete(inst2);
+    var exports2: c_types.WasmExternVec = .{};
+    instance.wasm_instance_exports(inst2, &exports2);
+    defer vec.wasm_extern_vec_delete(&exports2);
+    try testing.expect(func.wasm_func_call(externs.wasm_extern_as_func(exports2.data.?[1]).?, &empty, &empty) == null);
+    const slot = externs.wasm_table_get(externs.wasm_extern_as_table(exports2.data.?[0]), 0).?;
+    defer refs.wasm_ref_delete(slot);
+    try testing.expect(refs.wasm_ref_same(slot, refs.wasm_func_as_ref(host)));
+    var value: c_types.WasmVal = .{};
+    externs.wasm_global_get(global, &value);
+    defer refs.wasm_val_delete(&value);
+    try testing.expect(refs.wasm_ref_same(value.of.ref, refs.wasm_func_as_ref(host)));
+}
+
 test "wasm-c-api: imported AOT global reads live state during host callback" {
     if (comptime !config.aot) return error.SkipZigTest;
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
@@ -504,7 +913,7 @@ test "wasm-c-api: failed AOT table synchronization restores imported table" {
     const aot_compile = @import("../../component/aot_compile.zig");
     const cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
-        &test_table_exporter_wasm,
+        &test_memory_table_wasm,
         .{ .pass_preset = .fast },
     );
     defer testing.allocator.free(cwasm);
@@ -522,6 +931,13 @@ test "wasm-c-api: failed AOT table synchronization restores imported table" {
     const table = externs.wasm_table_new(store, table_type, null).?;
     types.wasm_tabletype_delete(table_type);
     defer refs.wasm_table_delete(table);
+    const memory_limits = c_types.WasmLimits{ .min = 1, .max = 1 };
+    const mt = types.wasm_memorytype_new(&memory_limits).?;
+    const memory = externs.wasm_memory_new(store, mt).?;
+    types.wasm_memorytype_delete(mt);
+    defer refs.wasm_memory_delete(memory);
+    const initial = [_]u8{ 0xa1, 0xa2, 0xa3 };
+    @memcpy(externs.wasm_memory_data(memory).?[0..3], &initial);
 
     const Wide = struct {
         fn callback(
@@ -557,8 +973,11 @@ test "wasm-c-api: failed AOT table synchronization restores imported table" {
     defer vec.wasm_byte_vec_delete(&bytes);
     const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
-    var import_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(table)};
-    var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
+    var import_arr = [_]?*c_types.WasmExtern{
+        externs.wasm_memory_as_extern(memory),
+        externs.wasm_table_as_extern(table),
+    };
+    var imports = c_types.WasmExternVec{ .size = import_arr.len, .data = &import_arr };
     var trap: ?*c_types.WasmTrap = null;
     try testing.expect(instance.wasm_instance_new(store, mod, &imports, &trap) == null);
     try testing.expect(trap != null);
@@ -568,6 +987,9 @@ test "wasm-c-api: failed AOT table synchronization restores imported table" {
     const slot_one = externs.wasm_table_get(table, 1).?;
     defer refs.wasm_ref_delete(slot_one);
     try testing.expect(refs.wasm_ref_same(slot_one, refs.wasm_func_as_ref(wide_func)));
+    try testing.expectEqualSlices(u8, &initial, externs.wasm_memory_data(memory).?[0..3]);
+    try testing.expect(externs.wasm_table_set(table, 0, refs.wasm_func_as_ref(wide_func)));
+    try testing.expect(externs.wasm_table_grow(table, 1, refs.wasm_func_as_ref(wide_func)));
 }
 
 test "wasm-c-api: AOT active segment remains callable after table synchronization" {
