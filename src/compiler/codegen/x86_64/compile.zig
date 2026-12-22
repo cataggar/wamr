@@ -7075,26 +7075,10 @@ fn compileInstRA(
         },
         .table_grow => |tg| {
             const dest = inst.dest orelse return;
-            // Host helper signature (Win64): RCX=vmctx, RDX=init_val (i64),
-            // R8=delta (i32). Returns i32 old_size in eax or -1.
-            // Like memory_grow, regalloc treats this as a call: no caller-saved
-            // vregs live across.
-
-            // Move init into rdx (Win64 arg1 / SysV arg1 rsi — adjust per ABI).
-            if (comptime builtin.os.tag == .windows) {
-                const init_reg = try useVReg(code, alloc_result, tg.init, .rdx);
-                if (init_reg != .rdx) try code.movRegReg(.rdx, init_reg);
-                const delta_reg = try useVReg(code, alloc_result, tg.delta, .r8);
-                try code.movRegReg32(.r8, delta_reg);
-                try code.movRegImm32(.r9, @bitCast(tg.table_idx));
-            } else {
-                // SysV: rdi=vmctx, rsi=init, rdx=delta, rcx=table_idx.
-                const init_reg = try useVReg(code, alloc_result, tg.init, .rsi);
-                if (init_reg != .rsi) try code.movRegReg(.rsi, init_reg);
-                const delta_reg = try useVReg(code, alloc_result, tg.delta, .rdx);
-                try code.movRegReg32(.rdx, delta_reg);
-                try code.movRegImm32(.rcx, @bitCast(tg.table_idx));
-            }
+            // The allocator can place init and delta in each other's ABI registers.
+            try emitCallRegArgMoves(code, alloc_result, &.{ tg.init, tg.delta }, 2);
+            try code.zeroExtend32(param_regs[2]);
+            try code.movRegImm32(param_regs[3], @bitCast(tg.table_idx));
 
             // Load vmctx into param_regs[0] and grow fn ptr into rax.
             try code.movRegReg(param_regs[0], .rbx);
