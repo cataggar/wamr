@@ -11,6 +11,7 @@ const analysis = @import("analysis.zig");
 const alias_class = @import("alias_class.zig");
 const test_interp = @import("interp.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
+const VRegMap = @import("vreg_map.zig").VRegMap;
 const trap_order = @import("trap_order.zig");
 const verifier = @import("verifier.zig");
 
@@ -665,8 +666,8 @@ pub const UseDefInfo = struct {
 };
 
 /// Build use-def information for all VRegs in a function.
-pub fn buildUseDef(func: *const ir.IrFunction, allocator: std.mem.Allocator) !std.AutoHashMap(ir.VReg, UseDefInfo) {
-    var info = std.AutoHashMap(ir.VReg, UseDefInfo).init(allocator);
+pub fn buildUseDef(func: *const ir.IrFunction, allocator: std.mem.Allocator) !VRegMap(UseDefInfo) {
+    var info = VRegMap(UseDefInfo).initHint(allocator, func.next_vreg);
 
     for (func.blocks.items) |block| {
         for (block.instructions.items, 0..) |inst, idx| {
@@ -1117,7 +1118,7 @@ pub fn replaceVRegCount(func: *ir.IrFunction, old: ir.VReg, new: ir.VReg) u32 {
     return replacements;
 }
 
-pub const VRegAliasMap = std.AutoHashMap(ir.VReg, ir.VReg);
+pub const VRegAliasMap = VRegMap(ir.VReg);
 
 fn canonicalVReg(aliases: *const VRegAliasMap, vreg: ir.VReg) ir.VReg {
     var cur = vreg;
@@ -1236,13 +1237,13 @@ pub fn countUsesOfVReg(func: *const ir.IrFunction, vreg: ir.VReg) u32 {
 /// large functions. The tally mirrors `countUsesInInst` exactly, so
 /// `useCounts.get(v) orelse 0` equals `countUsesOfVReg(func, v)` for the
 /// function in its current (unmutated) state.
-pub const VRegUseCounts = std.AutoHashMap(ir.VReg, u32);
+pub const VRegUseCounts = VRegMap(u32);
 
 pub fn buildVRegUseCounts(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
 ) !VRegUseCounts {
-    var counts = VRegUseCounts.init(allocator);
+    var counts = VRegUseCounts.initHint(allocator, func.next_vreg);
     errdefer counts.deinit();
 
     for (func.blocks.items) |block| {
@@ -1766,7 +1767,7 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
 /// Evaluate operations on constant operands at compile time.
 pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2029,7 +2030,7 @@ fn powerOfTwoShift(c: i64, ir_type: ir.IrType) ?u6 {
 /// unused).
 pub fn strengthReduceMul(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2168,7 +2169,7 @@ fn shiftPlusMinusOne(c: i64, ir_type: ir.IrType) ?ShiftAddKind {
 /// win vs `imul`.
 pub fn strengthReduceMulShiftAdd(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2264,8 +2265,8 @@ const LeaShlInfo = struct { idx: ir.VReg, scale: u8 };
 /// and folding it here would only churn the IR.
 fn matchLeaShl(
     block: *ir.BasicBlock,
-    defs: *const std.AutoHashMap(ir.VReg, usize),
-    constants: *const std.AutoHashMap(ir.VReg, i64),
+    defs: *const VRegMap(usize),
+    constants: *const VRegMap(i64),
     use_counts: *const VRegUseCounts,
     v: ir.VReg,
 ) ?LeaShlInfo {
@@ -2322,15 +2323,15 @@ fn fitsSignedI32(c: i64) bool {
 /// non-constant (a `LEA` base/index is a register).
 pub fn foldCompoundLea(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var func_constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var func_constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer func_constants.deinit();
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
-    var defs = std.AutoHashMap(ir.VReg, usize).init(allocator);
+    var defs = VRegMap(usize).initHint(allocator, func.next_vreg);
     defer defs.deinit();
     var use_counts = try buildVRegUseCounts(func, allocator);
     defer use_counts.deinit();
-    var consumed = std.AutoHashMap(ir.VReg, void).init(allocator);
+    var consumed = VRegMap(void).initHint(allocator, func.next_vreg);
     defer consumed.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2533,7 +2534,7 @@ pub fn foldCompoundLea(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 /// integer, `powerOfTwoShift` returns null).
 pub fn strengthReduceDivRem(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
 
     for (func.blocks.items) |*block| {
@@ -3551,7 +3552,7 @@ pub fn globalValueNumbering(func: *ir.IrFunction, allocator: std.mem.Allocator) 
 
     var visitor = Visitor{
         .table = .empty,
-        .aliases = VRegAliasMap.init(allocator),
+        .aliases = VRegAliasMap.initHint(allocator, func.next_vreg),
         .forwarded_loads = .empty,
         .allocator = allocator,
     };
@@ -4409,7 +4410,7 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
     };
 
     // Build def-block map: for each VReg, which block defines it?
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
     for (func.blocks.items, 0..) |block, idx| {
         for (block.instructions.items) |inst| {
@@ -4567,7 +4568,7 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
         break :blk &owned_predecessors.?;
     };
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
     for (func.blocks.items, 0..) |block, idx| {
         for (block.instructions.items) |inst| {
@@ -4872,8 +4873,8 @@ fn synthesizeLoopPreheader(
 
 const DefSite = struct { block: ir.BlockId, inst: usize };
 
-fn buildDefSites(func: *const ir.IrFunction, allocator: std.mem.Allocator) !std.AutoHashMap(ir.VReg, DefSite) {
-    var defs = std.AutoHashMap(ir.VReg, DefSite).init(allocator);
+fn buildDefSites(func: *const ir.IrFunction, allocator: std.mem.Allocator) !VRegMap(DefSite) {
+    var defs = VRegMap(DefSite).initHint(allocator, func.next_vreg);
     errdefer defs.deinit();
     for (func.blocks.items, 0..) |block, bid| {
         for (block.instructions.items, 0..) |inst, ii| {
@@ -4883,12 +4884,12 @@ fn buildDefSites(func: *const ir.IrFunction, allocator: std.mem.Allocator) !std.
     return defs;
 }
 
-fn defInst(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, DefSite), v: ir.VReg) ?ir.Inst {
+fn defInst(func: *const ir.IrFunction, defs: *const VRegMap(DefSite), v: ir.VReg) ?ir.Inst {
     const site = defs.get(v) orelse return null;
     return func.blocks.items[site.block].instructions.items[site.inst];
 }
 
-fn constI32Of(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, DefSite), v: ir.VReg) ?i32 {
+fn constI32Of(func: *const ir.IrFunction, defs: *const VRegMap(DefSite), v: ir.VReg) ?i32 {
     const inst = defInst(func, defs, v) orelse return null;
     return switch (inst.op) {
         .iconst_32 => |c| c,
@@ -4901,7 +4902,7 @@ fn constI32Of(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, 
 fn loopLocalGetIdxOf(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
     v: ir.VReg,
 ) ?u32 {
     const site = defs.get(v) orelse return null;
@@ -4954,7 +4955,7 @@ fn findPrimaryInduction(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
     preheader: ir.BlockId,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
 ) ?Induction {
     for (loop.blocks) |bid| {
         const block = func.blocks.items[bid];
@@ -5054,7 +5055,7 @@ fn inductionUnchanged(
 fn invariantAddressBase(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
     addr: ir.VReg,
     ind: Induction,
     use: DefSite,
@@ -5271,7 +5272,7 @@ fn inductionValueAt(init: i32, step: i32, iter: u32) ?i32 {
 fn tripCountForLoop(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
     ind: Induction,
     cond: ir.VReg,
 ) ?u32 {
@@ -5512,7 +5513,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
 
     // Largest end proven for each base on the current dominator path, and the
     // values to restore when the walk leaves a block (0 = nothing proven).
-    var proven = std.AutoHashMap(ir.VReg, u64).init(allocator);
+    var proven = VRegMap(u64).initHint(allocator, func.next_vreg);
     defer proven.deinit();
     var undo: std.ArrayList(BoundsEntry) = .empty;
     defer undo.deinit(allocator);
@@ -5527,7 +5528,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
     // The latest check emitted in this block for each base. It may be widened
     // while `epoch`, the count of opaque instructions so far, is unchanged.
     const Check = struct { checked_end: *u64, epoch: usize };
-    var checks = std.AutoHashMap(ir.VReg, Check).init(allocator);
+    var checks = VRegMap(Check).initHint(allocator, func.next_vreg);
     defer checks.deinit();
 
     var changed = false;
@@ -5645,9 +5646,9 @@ pub fn foldLoadStoreOffset(func: *ir.IrFunction, allocator: std.mem.Allocator) !
     defer stack.deinit(allocator);
     try stack.append(allocator, .{ .bid = 0, .phase = 0, .snap_len = 0, .snap_valid_start = 0 });
 
-    var iconst32 = std.AutoHashMap(ir.VReg, i32).init(allocator);
+    var iconst32 = VRegMap(i32).initHint(allocator, func.next_vreg);
     defer iconst32.deinit();
-    var add_info = std.AutoHashMap(ir.VReg, AddInfo).init(allocator);
+    var add_info = VRegMap(AddInfo).initHint(allocator, func.next_vreg);
     defer add_info.deinit();
     var block_checked = std.AutoHashMap(ir.VReg, u64).init(allocator);
     defer block_checked.deinit();
@@ -5806,7 +5807,7 @@ pub fn foldLoadStoreOffset(func: *ir.IrFunction, allocator: std.mem.Allocator) !
 /// everywhere `local_get`'s dest was consumed.
 pub fn forwardLocalGet(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var last_set = std.AutoHashMap(u32, ir.VReg).init(allocator);
+    var last_set = VRegMap(ir.VReg).initHint(allocator, func.local_count);
     defer last_set.deinit();
 
     for (func.blocks.items) |*block| {
@@ -5839,7 +5840,7 @@ pub fn forwardLocalGet(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 /// them. In practice this fires heavily after `forwardLocalGet` has
 /// rewritten all reads away.
 pub fn deadLocalSetElimination(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var live_locals = std.AutoHashMap(u32, void).init(allocator);
+    var live_locals = VRegMap(void).initHint(allocator, func.local_count);
     defer live_locals.deinit();
 
     for (func.blocks.items) |*block| {
@@ -5910,9 +5911,10 @@ pub fn deadCodeAndLocalSetCleanup(func: *ir.IrFunction, allocator: std.mem.Alloc
 /// optimizations.
 pub fn foldConstantBranches(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
+    var iconst32 = VRegMap(i32).initHint(allocator, func.next_vreg);
+    defer iconst32.deinit();
     for (func.blocks.items) |*block| {
-        var iconst32 = std.AutoHashMap(ir.VReg, i32).init(allocator);
-        defer iconst32.deinit();
+        iconst32.clearRetainingCapacity();
 
         for (block.instructions.items) |*inst| {
             switch (inst.op) {
@@ -6019,9 +6021,9 @@ pub fn foldBranchOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 
     // Build a vreg -> defining-instruction index so we can identify
     // producers that may be in a different block from the terminator.
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6100,9 +6102,9 @@ pub fn foldBranchOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6160,9 +6162,9 @@ pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !boo
 pub fn foldFloatUnaryIdempotents(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6228,9 +6230,9 @@ pub fn foldFloatUnaryIdempotents(func: *ir.IrFunction, allocator: std.mem.Alloca
 pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6335,9 +6337,9 @@ pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator)
 pub fn foldSelectOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6414,9 +6416,9 @@ pub fn foldSelectOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 pub fn foldInverseCompareEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -7676,7 +7678,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
     // Entries are scoped to the dominator subtree: when the DFS backtracks,
     // entries added by the leaving block are removed to prevent stale
     // rewrites in non-dominated sibling blocks.
-    var rename_map = std.AutoHashMap(ir.VReg, ir.VReg).init(allocator);
+    var rename_map = VRegMap(ir.VReg).initHint(allocator, func.next_vreg);
     defer rename_map.deinit();
 
     // Track keys added to rename_map for each DFS level so we can undo them.
@@ -8726,7 +8728,7 @@ fn sinkSingleUseAluToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Alloc
         }
     }
 
-    var const_vals = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var const_vals = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer const_vals.deinit();
     for (func.blocks.items) |blk| {
         for (blk.instructions.items) |inst| {
