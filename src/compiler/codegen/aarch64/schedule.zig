@@ -879,6 +879,8 @@ pub fn forEachUse(
             try visit(context, lane.vector);
             try visit(context, lane.val);
         },
+        .throw => |th| for (th.args) |a| try visit(context, a),
+        .throw_ref => |v| try visit(context, v),
         else => {},
     }
 }

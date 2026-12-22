@@ -146,6 +146,42 @@ test "exception ops: uncaught throws end the call" {
     }
 }
 
+test "exception ops: trap reason and payload" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    // `$product` is computed first and thrown first: its register must survive
+    // the computation of the second operand.
+    const wasm = try compileText(
+        \\(module
+        \\  (tag $t (param i32 i32 i64))
+        \\  (func (export "throw") (param $a i32) (param $b i32)
+        \\    (local $product i32) (local $difference i32)
+        \\    (throw $t
+        \\      (local.tee $product (i32.mul (local.get $a) (local.get $b)))
+        \\      (i32.add (local.tee $difference (i32.sub (local.get $a) (local.get $b))) (i32.const 5))
+        \\      (i64.const -2)))
+        \\  (func (export "unreachable") (param i32 i32) (unreachable)))
+    );
+    defer allocator.free(wasm);
+    defer Config.reset();
+    for (Config.all) |config| {
+        config.select();
+        const h = try aot_harness.Harness.init(allocator, wasm);
+        defer h.deinit();
+        const args = [_]Value{ .{ .i32 = 6 }, .{ .i32 = 7 } };
+        var results: [1]Value = undefined;
+        try std.testing.expectError(error.WasmTrap, h.callValues(h.findFuncExport("throw").?, &args, &results));
+        try std.testing.expectEqual(.uncaught_exception, aot_runtime.lastTrapReason(h.inst));
+        const vmctx = &h.inst.vmctx;
+        try std.testing.expectEqual(@as(u32, 3), vmctx.exception_param_count);
+        try std.testing.expectEqual(@as(u32, 42), @as(u32, @truncate(vmctx.exception_params[0])));
+        try std.testing.expectEqual(@as(u32, 4), @as(u32, @truncate(vmctx.exception_params[1])));
+        try std.testing.expectEqual(@as(i64, -2), @as(i64, @bitCast(vmctx.exception_params[2])));
+
+        try std.testing.expectError(error.WasmTrap, h.callValues(h.findFuncExport("unreachable").?, &args, &results));
+        try std.testing.expectEqual(.unknown, aot_runtime.lastTrapReason(h.inst));
+    }
+}
+
 test "exception ops: try_table with every clause kind" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const wasm = try compileText(
