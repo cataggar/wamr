@@ -13,6 +13,7 @@ const externs = @import("externs.zig");
 const func = @import("func.zig");
 const instance = @import("instance.zig");
 const ext = @import("ext.zig");
+const wasi = @import("wasi.zig");
 const instantiation_state = @import("instantiation_state.zig");
 
 const testing = std.testing;
@@ -817,6 +818,52 @@ test "wasm-c-api: AOT cross-table host funcrefs survive set and grow" {
     externs.wasm_global_get(global, &value);
     defer refs.wasm_val_delete(&value);
     try testing.expect(refs.wasm_ref_same(value.of.ref, refs.wasm_func_as_ref(host)));
+}
+
+test "wasm-c-api: explicit AOT WASI imports retain identity and callable instance context" {
+    if (comptime !config.aot) return error.SkipZigTest;
+    if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
+    // Re-export sched_yield both directly and via an active table element.
+    const wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+        0x00, 0x01, 0x7f, 0x02, 0x26, 0x01, 0x16, 0x77, 0x61, 0x73, 0x69, 0x5f,
+        0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x70, 0x72, 0x65,
+        0x76, 0x69, 0x65, 0x77, 0x31, 0x0b, 0x73, 0x63, 0x68, 0x65, 0x64, 0x5f,
+        0x79, 0x69, 0x65, 0x6c, 0x64, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00,
+        0x01, 0x07, 0x09, 0x02, 0x01, 0x74, 0x01, 0x00, 0x01, 0x79, 0x00, 0x00,
+        0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00,
+    };
+    const aot_compile = @import("../../component/aot_compile.zig");
+    const compiled = try aot_compile.compileCoreWasm(testing.allocator, &wasm, .{ .pass_preset = .fast });
+    defer testing.allocator.free(compiled);
+    const eng = engine.wasm_engine_new().?;
+    defer engine.wasm_engine_delete(eng);
+    const store = engine.wasm_store_new(eng).?;
+    defer engine.wasm_store_delete(store);
+    const mod = ext.wamr_module_new_precompiled(store, &.{ .size = compiled.len, .data = compiled.ptr }).?;
+    defer refs.wasm_module_delete(mod);
+    var import_types: c_types.WasmImporttypeVec = .{};
+    module.wasm_module_imports(mod, &import_types);
+    defer vec.wasm_importtype_vec_delete(&import_types);
+    const wi = wasi.wasi_instance_new(store, null, wasi.wasi_config_new(), null).?;
+    defer wasi.wasi_instance_delete(wi);
+    const supplied = wasi.wasi_instance_bind_import(wi, import_types.data.?[0]).?;
+    defer refs.wasm_extern_delete(supplied);
+    var args = [_]?*c_types.WasmExtern{supplied};
+    const inst = instance.wasm_instance_new(store, mod, &.{ .size = args.len, .data = &args }, null).?;
+    defer refs.wasm_instance_delete(inst);
+    var exports: c_types.WasmExternVec = .{};
+    instance.wasm_instance_exports(inst, &exports);
+    defer vec.wasm_extern_vec_delete(&exports);
+    const slot = externs.wasm_table_get(externs.wasm_extern_as_table(exports.data.?[0]), 0).?;
+    defer refs.wasm_ref_delete(slot);
+    var empty: c_types.WasmValVec = .{};
+    var result = [_]c_types.WasmVal{.{}};
+    var results = c_types.WasmValVec{ .size = 1, .data = &result };
+    try testing.expect(func.wasm_func_call(refs.wasm_ref_as_func(slot), &empty, &results) == null);
+    try testing.expectEqual(@as(i32, 0), result[0].of.i32);
+    try testing.expect(refs.wasm_ref_same(slot, refs.wasm_func_as_ref(externs.wasm_extern_as_func(supplied))));
+    try testing.expect(refs.wasm_extern_same(supplied, exports.data.?[1]));
 }
 
 test "wasm-c-api: imported AOT global reads live state during host callback" {

@@ -21,9 +21,10 @@ const wasi_api = @import("wasi.zig");
 const instantiation_state = @import("instantiation_state.zig");
 
 const alloc = c.allocator;
+const RetainedImports = std.ArrayListUnmanaged(?*c.WasmExtern);
 
 fn retainImport(
-    retained: *std.ArrayListUnmanaged(*c.WasmExtern),
+    retained: *RetainedImports,
     ext: *c.WasmExtern,
 ) !void {
     const dup_ext: *c.WasmExtern = @ptrCast(refs.refCopy(ext) orelse return error.OutOfMemory);
@@ -53,7 +54,7 @@ pub const InstanceObj = struct {
     /// Retains imported `wasm_extern_t*` handles (host callbacks, memories,
     /// globals, tables) for the lifetime of this instance. Store-owned
     /// retention ensures zero reference cycles and store-scoped lifetimes.
-    retained_imports: std.ArrayListUnmanaged(*c.WasmExtern) = .empty,
+    retained_imports: RetainedImports = .empty,
     registered_in_store: bool = false,
 
     fn destroyHdr(hdr: *c.RefHeader) void {
@@ -84,6 +85,13 @@ pub const InstanceObj = struct {
         return @ptrCast(self);
     }
 
+    pub fn aotFunctionImport(self: *const InstanceObj, func_idx: u32) ?*func_mod.FuncObj {
+        if (comptime !config.aot) return null;
+        const ai = self.aot_inst orelse return null;
+        if (func_idx >= ai.module.import_function_count) return null;
+        return func_mod.FuncObj.fromExtern(self.retained_imports.items[func_idx]);
+    }
+
     pub fn createExportedFunc(self: *InstanceObj, func_idx: u32) ?*func_mod.FuncObj {
         if (comptime config.interp) {
             if (self.interp_inst) |ii| {
@@ -97,9 +105,12 @@ pub const InstanceObj = struct {
         }
         if (comptime config.aot) {
             if (self.aot_inst) |ai| {
-                if (func_idx < ai.module.import_function_count and func_idx < ai.funcptrs.len) {
-                    const addr = @atomicLoad(usize, &ai.funcptrs[func_idx], .acquire);
-                    if (self.store.findDirectStubFuncCopy(addr)) |ref| return func_mod.FuncObj.fromRef(ref);
+                if (self.aotFunctionImport(func_idx)) |imported| {
+                    // WASI calls require the exporting instance's VmCtx.
+                    if (imported.variant != .wasi) {
+                        imported.header.retain();
+                        return imported;
+                    }
                 }
                 const ft = module_mod.aotGetFuncType(ai.module, func_idx) orelse return null;
                 const ft_obj = ty.ExternTypeObj.createFuncFromSlices(ft.params, ft.results) orelse return null;
@@ -264,7 +275,7 @@ fn instantiateInterpImpl(
     var global_imports: std.ArrayListUnmanaged(*core_types.GlobalInstance) = .empty;
     defer global_imports.deinit(alloc());
 
-    var retained: std.ArrayListUnmanaged(*c.WasmExtern) = .empty;
+    var retained: RetainedImports = .empty;
     errdefer {
         for (retained.items) |ext| refs.refDelete(ext);
         retained.deinit(alloc());
@@ -644,11 +655,15 @@ fn instantiateAotImpl(
     var imported_table_objs: std.ArrayListUnmanaged(*externs.TableObj) = .empty;
     defer imported_table_objs.deinit(alloc());
 
-    var retained: std.ArrayListUnmanaged(*c.WasmExtern) = .empty;
+    var retained: RetainedImports = .empty;
     errdefer {
         for (retained.items) |ext| refs.refDelete(ext);
         retained.deinit(alloc());
     }
+    // Reserve function-indexed slots before appending the other import kinds.
+    // Automatically bound WASI functions have no C handle and stay null.
+    try retained.resize(alloc(), aot_mod.import_function_count);
+    @memset(retained.items, null);
 
     var bound_wasi_inst: ?*wasi_api.WasiInstanceObj = null;
     var needs_auto_wasi = explicit_wasi_cfg != null;
@@ -673,7 +688,8 @@ fn instantiateAotImpl(
                     if (!fn_obj.func_type.funcMatches(expected_ft.params, expected_ft.results)) {
                         return failWithTrap(trap_out, "incompatible function import signature");
                     }
-                    try retainImport(&retained, ext);
+                    fn_obj.header.retain();
+                    retained.items[fn_idx] = ext;
 
                     switch (fn_obj.variant) {
                         .wasi => |w| {

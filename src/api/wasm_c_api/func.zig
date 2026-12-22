@@ -71,9 +71,18 @@ pub const FuncObj = struct {
         alloc().destroy(self);
     }
 
+    fn identity(hdr: *const c.RefHeader) *const FuncObj {
+        const self: *const FuncObj = @fieldParentPtr("header", hdr);
+        return switch (self.variant) {
+            .aot_export => |e| e.instance.aotFunctionImport(e.func_idx) orelse self,
+            else => self,
+        };
+    }
+
     fn sameHdr(a_hdr: *const c.RefHeader, b_hdr: *const c.RefHeader) bool {
-        const a: *const FuncObj = @fieldParentPtr("header", a_hdr);
-        const b: *const FuncObj = @fieldParentPtr("header", b_hdr);
+        const a = identity(a_hdr);
+        const b = identity(b_hdr);
+        if (a == b) return true;
         return switch (a.variant) {
             .interp_export => |ae| switch (b.variant) {
                 .interp_export => |be| ae.instance == be.instance and ae.func_idx == be.func_idx,
