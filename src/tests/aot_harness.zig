@@ -25,9 +25,11 @@ const aot_loader = root.aot_loader;
 const aot_runtime = root.aot_runtime;
 const platform = root.platform;
 
-/// True on targets where the AOT runtime can execute generated code.
 pub var g_jit_tier: root.component_jit_tiering.JitTier = .ssa;
+/// Whether to run the optimizer, as opposed to compiling as `wamrc -O0` does.
+pub var g_optimize: bool = true;
 
+/// True on targets where the AOT runtime can execute generated code.
 pub const can_exec_aot = switch (builtin.cpu.arch) {
     .x86_64, .aarch64 => true,
     else => false,
@@ -664,6 +666,11 @@ pub const Harness = struct {
         vmctx.trap_idivz_fn = @intFromPtr(&aot_runtime.aotTrapIntDivZero);
         vmctx.trap_iovf_fn = @intFromPtr(&aot_runtime.aotTrapIntOverflow);
         vmctx.trap_ivc_fn = @intFromPtr(&aot_runtime.aotTrapInvalidConversion);
+        vmctx.aot_throw_uncaught_fn = @intFromPtr(&aot_runtime.aotThrowUncaught);
+        if (inst.tags.len > 0) {
+            vmctx.tags_ptr = @intFromPtr(inst.tags.ptr);
+            vmctx.tags_count = @intCast(inst.tags.len);
+        }
         vmctx.table_grow_fn = @intFromPtr(&aot_runtime.tableGrowHelper);
         if (inst.tables_info.len > 0) {
             vmctx.tables_info_ptr = @intFromPtr(inst.tables_info.ptr);
@@ -710,7 +717,8 @@ pub const Harness = struct {
         //   movabs param_regs[0], <vmctx_ptr>   ; 10 bytes
         //   movabs rax, <func_ptr>              ; 10 bytes
         //   jmp rax                             ; 2 bytes
-        const tramp_size: usize = 22;
+        // On aarch64 (36 bytes): movz/movk x0, movz/movk x16, br x16.
+        const tramp_size: usize = if (builtin.cpu.arch == .aarch64) 36 else 22;
         const page_size: usize = 4096;
         const total = ((tramp_count * tramp_size) + page_size - 1) & ~(page_size - 1);
         const mem = platform.mmap(null, total, .{ .read = true, .write = true }, .{}) orelse return;
@@ -733,18 +741,30 @@ pub const Harness = struct {
             const func_addr: u64 = @as(u64, real_ptr);
             const stub = mem + offset;
 
-            // movabs rcx/rdi, <vmctx_addr>
-            const vmctx_reg_prefix: u8 = if (comptime builtin.os.tag == .windows) 0xB9 else 0xBF;
-            stub[0] = 0x48;
-            stub[1] = vmctx_reg_prefix;
-            @as(*align(1) u64, @ptrCast(stub + 2)).* = vmctx_addr;
-            // movabs rax, <func_addr>
-            stub[10] = 0x48;
-            stub[11] = 0xB8;
-            @as(*align(1) u64, @ptrCast(stub + 12)).* = func_addr;
-            // jmp rax
-            stub[20] = 0xFF;
-            stub[21] = 0xE0;
+            if (comptime builtin.cpu.arch == .aarch64) {
+                const words: *align(1) [9]u32 = @ptrCast(stub);
+                for ([_]u64{ vmctx_addr, func_addr }, [_]u32{ 0, 16 }, 0..) |addr, reg, i| {
+                    for (0..4) |half| {
+                        const op: u32 = if (half == 0) 0xD2800000 else 0xF2800000; // movz / movk
+                        const imm: u32 = @as(u16, @truncate(addr >> @intCast(16 * half)));
+                        words[4 * i + half] = op | @as(u32, @intCast(half)) << 21 | imm << 5 | reg;
+                    }
+                }
+                words[8] = 0xD61F0200; // br x16
+            } else {
+                // movabs rcx/rdi, <vmctx_addr>
+                const vmctx_reg_prefix: u8 = if (comptime builtin.os.tag == .windows) 0xB9 else 0xBF;
+                stub[0] = 0x48;
+                stub[1] = vmctx_reg_prefix;
+                @as(*align(1) u64, @ptrCast(stub + 2)).* = vmctx_addr;
+                // movabs rax, <func_addr>
+                stub[10] = 0x48;
+                stub[11] = 0xB8;
+                @as(*align(1) u64, @ptrCast(stub + 12)).* = func_addr;
+                // jmp rax
+                stub[20] = 0xFF;
+                stub[21] = 0xE0;
+            }
 
             hf_mut[func_import_idx3] = @ptrFromInt(@intFromPtr(stub));
             offset += tramp_size;
@@ -1068,7 +1088,7 @@ fn compileToAot(
         // toggle this via `InitOptions.verify_ir`; default `false` to avoid
         // regressing pre-existing differential tests whose IR shapes have not
         // yet been audited against the invariants.
-        _ = try passes.runPassesWithOptions(
+        if (g_optimize) _ = try passes.runPassesWithOptions(
             &ir_module,
             passes.defaultPassesForTarget(target),
             a,

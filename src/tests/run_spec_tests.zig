@@ -23,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (init.environ_map.get("WAMR_AOT_RUN_WAST") != null) g_aot_run_wast = true;
+    if (init.environ_map.get("WAMR_AOT_O0") != null) aot_harness.g_optimize = false;
     if (init.environ_map.get("WAMR_JIT_TIER")) |t| {
         if (std.mem.eql(u8, t, "baseline")) aot_harness.g_jit_tier = .baseline else if (std.mem.eql(u8, t, "tiered")) aot_harness.g_jit_tier = .tiered else aot_harness.g_jit_tier = .ssa;
     }
