@@ -219,7 +219,7 @@ pub const AotFrame = struct {
             .i32 => switch (sr) {
                 .i32 => |x| .{ .i32 = x },
                 .i64 => |x| .{ .i32 = @truncate(x) },
-                .funcref => |fr| .{ .i32 = @bitCast(@as(u32, @truncate(fr orelse 0))) },
+                .funcref => |fr| .{ .i32 = @bitCast(@as(u32, @truncate(fr.index orelse 0))) },
                 .externref => |er| .{ .i32 = @bitCast(@as(u32, @truncate(er orelse 0))) },
                 else => return error.StackUnderflow,
             },

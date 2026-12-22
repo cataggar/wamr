@@ -272,6 +272,11 @@ pub fn build(b: *std.Build) void {
     const stack_protector = b.option(bool, "stack-protector", "Enable stack protector (requires libc)") orelse false;
     const link_libc = b.option(bool, "link-libc", "Link libc") orelse
         (stack_protector or target.result.os.tag == .wasi);
+    const compiler_rt = b.option(
+        bool,
+        "compiler-rt",
+        "Bundle compiler-rt into libwamr.a for non-Zig linkers (gcc/clang/rustc)",
+    ) orelse false;
     const version_string = b.option([]const u8, "version", "Version string") orelse "dev";
     const ir_property_iterations = b.option(u32, "ir-property-iters", "IR optimizer property-test iterations per shape/pass") orelse 8;
     const benchmark_interp_fuel = b.option(
@@ -584,11 +589,70 @@ pub fn build(b: *std.Build) void {
     lib_module.addImport("tls", tls_module);
 
     // ── Static library ─────────────────────────────────────────────────
+    const static_lib_module = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    static_lib_module.addImport("config", config_module);
+    static_lib_module.addImport("tls", tls_module);
+
     const lib = b.addLibrary(.{
         .name = "wamr",
-        .root_module = lib_module,
+        .root_module = static_lib_module,
+        .linkage = .static,
     });
+    if (compiler_rt) lib.bundle_compiler_rt = true;
+    lib.installHeader(b.path("include/wasm.h"), "wasm.h");
+    lib.installHeader(b.path("include/wasi.h"), "wasi.h");
+    lib.installHeader(b.path("include/wamr_ext.h"), "wamr_ext.h");
+    lib.installHeader(b.path("include/wamr_aot.h"), "wamr_aot.h");
     b.installArtifact(lib);
+
+    const install_static_lib = b.addInstallArtifact(lib, .{});
+    const static_lib_step = b.step(
+        "static-lib",
+        "Build and install libwamr.a with public C headers (wasm.h, wasi.h, wamr_ext.h, wamr_aot.h)",
+    );
+    static_lib_step.dependOn(&install_static_lib.step);
+
+    // ── Standard wasm-c-api C11 FFI smoke test ─────────────────────────
+    const c_api_lib = if (compiler_rt) lib else blk: {
+        const l = b.addLibrary(.{
+            .name = "wamr",
+            .root_module = static_lib_module,
+            .linkage = .static,
+        });
+        l.bundle_compiler_rt = true;
+        break :blk l;
+    };
+    const c_smoke_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    c_smoke_module.addIncludePath(b.path("include"));
+    c_smoke_module.addCSourceFile(.{
+        .file = b.path("tests/ffi/c/smoke.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DLIBWASM_STATIC" },
+    });
+    c_smoke_module.linkLibrary(c_api_lib);
+    if (target.result.os.tag == .linux) {
+        c_smoke_module.linkSystemLibrary("pthread", .{});
+        c_smoke_module.linkSystemLibrary("dl", .{});
+        c_smoke_module.linkSystemLibrary("m", .{});
+    }
+    const c_smoke_exe = b.addExecutable(.{
+        .name = "wasm-c-api-smoke",
+        .root_module = c_smoke_module,
+    });
+    const run_c_smoke = b.addRunArtifact(c_smoke_exe);
+    const test_c_api_step = b.step(
+        "test-c-api",
+        "Build libwamr.a with compiler-rt and run tests/ffi/c/smoke.c",
+    );
+    test_c_api_step.dependOn(&run_c_smoke.step);
 
     // ── wamr executable ────────────────────────────────────────────────
     const exe_module = b.createModule(.{

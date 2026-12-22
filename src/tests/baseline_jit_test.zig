@@ -1068,7 +1068,7 @@ test "#1138: retained pre-promotion funcref still reverse-resolves and works wit
     const get_idx = aot_runtime.findExportFunc(run.inst, "get_ref").?;
     var ref_res: [1]aot_runtime.ScalarResult = undefined;
     const got = try aot_runtime.callFuncScalar(run.inst, get_idx, &.{}, &.{.funcref}, &.{}, &ref_res);
-    try std.testing.expectEqual(@as(?u64, 0), got[0].funcref);
+    try std.testing.expectEqual(@as(?u64, 0), got[0].funcref.index);
 
     // 4. `table.set` with the retained pre-promotion funcref MUST still install
     // the right sig_id so `call_indirect` succeeds!
