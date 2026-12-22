@@ -85,3 +85,20 @@ test "AOT integer width: sign-extending loads of the same bytes" {
         \\(assert_return (invoke "other block" (i32.const 0) (i32.const 1)) (i64.const -256))
     );
 }
+
+test "AOT multi-value return: the first result does not overwrite the others" {
+    try expectScriptPasses("multi-return",
+        \\(module
+        \\  (func (export "const") (result i32 i32) (local $z i32)
+        \\    (local.set $z (i32.const 0)) (i32.const 1) (local.get $z))
+        \\  (func (export "calc") (param i32 i32) (result i32 i32 i32) (local $a i32)
+        \\    (local.set $a (i32.add (local.get 0) (i32.const 10)))
+        \\    (i32.mul (local.get 1) (i32.const 3)) (local.get $a) (i32.sub (local.get $a) (local.get 1)))
+        \\  (func (export "swap") (param i64 i64) (result i64 i64) (local.get 1) (local.get 0))
+        \\  (func (export "mixed") (param f64 i32) (result i32 f64) (local.get 1) (local.get 0)))
+        \\(assert_return (invoke "const") (i32.const 1) (i32.const 0))
+        \\(assert_return (invoke "calc" (i32.const 1) (i32.const 2)) (i32.const 6) (i32.const 11) (i32.const 9))
+        \\(assert_return (invoke "swap" (i64.const 5) (i64.const 6)) (i64.const 6) (i64.const 5))
+        \\(assert_return (invoke "mixed" (f64.const 1.5) (i32.const 7)) (i32.const 7) (f64.const 1.5))
+    );
+}

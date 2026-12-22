@@ -10955,10 +10955,6 @@ fn emitRetMulti(
         return;
     }
 
-    // First result → x0/q0.
-    const declared_primary = if (fctx.result_types) |declared| declared[0] else null;
-    try emitPrimaryReturnValue(code, vregs[0], declared_primary, reg_map, v128_map, v128_cache, fctx);
-
     if (vregs.len > 1) {
         // Load HRP into tmp0 (non-allocatable, stable across arg reads).
         try frameLoad(code, RegMap.tmp0, fctx.hrp_save_off);
@@ -10980,6 +10976,10 @@ fn emitRetMulti(
             extra_off += resultSlotSize(ty);
         }
     }
+
+    // First result → x0/q0, last: an extra result may still live there.
+    const declared_primary = if (fctx.result_types) |declared| declared[0] else null;
+    try emitPrimaryReturnValue(code, vregs[0], declared_primary, reg_map, v128_map, v128_cache, fctx);
 
     if (fctx.saved_mem_base_reg) |save_reg| {
         try code.movRegReg(.x20, save_reg);
