@@ -10709,19 +10709,17 @@ fn emitCallRef(
     // allocatable) so it survives arg staging below.
     try stageArgFromSaved(code, reg_map, fctx, RegMap.tmp0, cr.func_ref, 0);
 
-    // Null check: CBZ tmp0, trap_block; fall through on non-null.
-    // Trap block is: x0 = vmctx; tmp1 = vmctx.trap_unreachable_fn; BLR tmp1.
-    // Total 3 instructions = 12 bytes = 3 words, then BR over.
-    // Simpler: branch forward to skip trap.
-    const cbz_site = code.len();
-    try code.cbz64(RegMap.tmp0, 0); // patched below
+    // Null check: CBNZ tmp0 skips the trap block, which is:
+    // x0 = vmctx; tmp1 = vmctx.trap_unreachable_fn; BLR tmp1.
+    const cbnz_site = code.len();
+    try code.cbnz64(RegMap.tmp0, 0); // patched below
     // trap: load vmctx, load fn, blr (noreturn)
     try code.movRegReg(.x0, .x19);
     try code.ldrImm(RegMap.tmp1, .x0, vmctx_trap_unreachable_fn_slot);
     try code.blr(RegMap.tmp1);
-    // CBZ shares the b.cond imm19 encoding at bits [23:5], so the same
+    // CBNZ shares the b.cond imm19 encoding at bits [23:5], so the same
     // patch helper works.
-    patchBCondHere(code, cbz_site);
+    patchBCondHere(code, cbnz_site);
 
     // Stage args while preserving tmp0, which holds fn_ptr.
     const dying_mask_cr: u16 = dyingCallerSaveMask(reg_map, fctx.current_kills);
@@ -20010,7 +20008,7 @@ test "compile: atomic_cmpxchg emits CASAL" {
     try std.testing.expect(found);
 }
 
-test "compile: call_ref emits CBZ + BLR" {
+test "compile: call_ref skips its trap call when the reference is not null" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
     defer func.deinit();
@@ -20026,17 +20024,20 @@ test "compile: call_ref emits CBZ + BLR" {
     try func.getBlock(bid).append(.{ .op = .{ .ret = result } });
     const code = try compileFunction(&func, allocator);
     defer allocator.free(code);
-    // CBZ X: 0xB4000000 base (sf=1). BLR Xn: 0xD63F0000.
-    var found_cbz = false;
-    var found_blr = false;
+    // CBNZ X: 0xB5000000 base, imm19 at bits [23:5]. BLR Xn: 0xD63F0000.
+    var target: usize = 0;
+    var calls: [2]usize = .{ 0, 0 };
+    var n: usize = 0;
     var i: usize = 0;
     while (i + 4 <= code.len) : (i += 4) {
         const w = std.mem.readInt(u32, code[i..][0..4], .little);
-        if ((w & 0xFF000000) == 0xB4000000) found_cbz = true;
-        if ((w & 0xFFFFFC1F) == 0xD63F0000) found_blr = true;
+        if ((w & 0xFF000000) == 0xB5000000) target = i + ((w >> 5) & 0x7FFFF) * 4;
+        if ((w & 0xFFFFFC1F) == 0xD63F0000) {
+            calls[n] = i;
+            n += 1;
+        }
     }
-    try std.testing.expect(found_cbz);
-    try std.testing.expect(found_blr);
+    try std.testing.expect(calls[0] < target and target <= calls[1]);
 }
 
 test "compile: atomic_notify dispatches helper via VmCtx slot 27" {
