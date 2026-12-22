@@ -227,8 +227,8 @@ fn handleBareAction(
     defer allocator.free(args);
 
     const func_idx = h.findFuncExport(field) orelse return .{ .skipped = "invoke_missing" };
-    var results_buf: [aot_runtime.MaxScalarResults]aot_runtime.ScalarResult = undefined;
-    _ = h.callScalar(func_idx, args, &results_buf) catch |err| switch (err) {
+    var results_buf: [aot_runtime.v128_call.MaxTypedResults]types.Value = undefined;
+    _ = h.callValues(func_idx, args, &results_buf) catch |err| switch (err) {
         error.UnsupportedSignature, error.InvalidArgType, error.ArgCountMismatch => return .{ .skipped = "bad_sig" },
         else => return .{ .failed = @errorName(err) },
     };
@@ -2080,8 +2080,8 @@ fn runSpecTestFileAot(
                 }
             }
 
-            var results_buf: [aot_runtime.MaxScalarResults]aot_runtime.ScalarResult = undefined;
-            const call_res = call_h.callScalar(call_func_idx, args, &results_buf) catch |err| {
+            var actual_buf: [aot_runtime.v128_call.MaxTypedResults]types.Value = undefined;
+            const actual = call_h.callValues(call_func_idx, args, &actual_buf) catch |err| {
                 switch (err) {
                     error.UnsupportedSignature, error.InvalidArgType, error.ArgCountMismatch => {
                         recordSkip("bad_sig");
@@ -2095,22 +2095,6 @@ fn runSpecTestFileAot(
                 continue;
             };
 
-            // Convert ScalarResult → []types.Value for comparison against
-            // expected_json using the existing `valuesEqual` helper.
-            var actual_buf: [aot_runtime.MaxScalarResults]types.Value = undefined;
-            for (call_res, 0..) |sr, i| {
-                actual_buf[i] = switch (sr) {
-                    .void => .{ .i32 = 0 }, // unreachable for multi/single result types
-                    .i32 => |v| .{ .i32 = v },
-                    .i64 => |v| .{ .i64 = v },
-                    .f32 => |v| .{ .f32 = v },
-                    .f64 => |v| .{ .f64 = v },
-                    .funcref => |v| .{ .funcref = if (v) |x| @as(u32, @truncate(x)) else null },
-                    .externref => |v| .{ .externref = if (v) |x| @as(u32, @truncate(x)) else null },
-                };
-            }
-            const actual: []const types.Value = actual_buf[0..call_res.len];
-
             if (expected_json.len != actual.len) {
                 std.debug.print("  FAIL aot assert_return line {d}: {s} result count got={d} expected={d}\n", .{ cmd.line, field, actual.len, expected_json.len });
                 result.failed += 1;
@@ -2122,7 +2106,7 @@ fn runSpecTestFileAot(
             }
 
             // Parse expected values for all result slots.
-            var expected_buf: [aot_runtime.MaxScalarResults]types.Value = undefined;
+            var expected_buf: [aot_runtime.v128_call.MaxTypedResults]types.Value = undefined;
             var parse_failed = false;
             for (expected_json, 0..) |ej, i| {
                 expected_buf[i] = parseValue(ej) orelse {
@@ -2277,8 +2261,8 @@ fn runSpecTestFileAot(
                 result.skipped += 1;
                 continue;
             };
-            var trap_results_buf: [aot_runtime.MaxScalarResults]aot_runtime.ScalarResult = undefined;
-            if (h.callScalar(func_idx, args, &trap_results_buf)) |_| {
+            var trap_results_buf: [aot_runtime.v128_call.MaxTypedResults]types.Value = undefined;
+            if (h.callValues(func_idx, args, &trap_results_buf)) |_| {
                 std.debug.print("  FAIL aot {s} line {d}: {s} returned normally (expected trap)\n", .{ cmd.type, cmd.line, field });
                 result.failed += 1;
             } else |err| switch (err) {

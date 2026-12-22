@@ -415,6 +415,9 @@ fn opClass(inst: ir.Inst) Class {
         .f64x2_replace_lane,
         .f64x2_convert_low_i32x4,
         .f64x2_promote_low_f32x4,
+        .simd_relaxed_unary,
+        .simd_relaxed_binary,
+        .simd_relaxed_ternary,
         => if (def != null) .neon_fp_alu else .barrier,
 
         .mul => if (def != null and isIntegerType(inst.type)) .mul else .barrier,
@@ -475,8 +478,8 @@ fn classForI16x8BinOp(op: ir.Inst.I16x8Op) Class {
     };
 }
 
-fn classForI64x2BinOp(_: ir.Inst.I64x2Op) Class {
-    return .neon_alu;
+fn classForI64x2BinOp(op: ir.Inst.I64x2Op) Class {
+    return if (op == .mul) .neon_mul else .neon_alu;
 }
 
 fn opLatency(inst: ir.Inst, class: Class) u8 {
@@ -739,6 +742,16 @@ pub fn forEachUse(
             try visit(context, sel.a);
             try visit(context, sel.b);
             try visit(context, sel.mask);
+        },
+        .simd_relaxed_unary => |op| try visit(context, op.vector),
+        .simd_relaxed_binary => |op| {
+            try visit(context, op.lhs);
+            try visit(context, op.rhs);
+        },
+        .simd_relaxed_ternary => |op| {
+            try visit(context, op.a);
+            try visit(context, op.b);
+            try visit(context, op.c);
         },
         .simd_all_true => |op| try visit(context, op.vector),
         .simd_bitmask => |op| try visit(context, op.vector),
@@ -1236,4 +1249,3 @@ test "local scheduler orders reader of parallel_copy dst before single-use pure 
     const add_pos = findDest(scheduled, 3).?;
     try std.testing.expect(load_pos < add_pos);
 }
-

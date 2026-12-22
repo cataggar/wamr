@@ -526,7 +526,7 @@ fn computeLivenessImpl(
             // SSA mode: a phi contributes no in-block uses — its arms are
             // accounted on the predecessor edges above. Legacy mode keeps
             // the historical in-block phi-use handling.
-            if (!(ssa and inst.op == .phi)) addInstUses(&live, inst);
+            if (!(ssa and inst.op == .phi)) try addInstUses(&live, inst);
         }
 
         // Merge into live_in; if it grew, revisit predecessors so their
@@ -668,7 +668,7 @@ fn computeLivenessRoundRobin(
                 if (inst.op == .parallel_copy) {
                     for (inst.op.parallel_copy) |p| _ = live.remove(p.dst);
                 }
-                addInstUses(&live, inst);
+                try addInstUses(&live, inst);
             }
 
             var wit = live.iterator();
@@ -686,7 +686,7 @@ fn computeLivenessRoundRobin(
 }
 
 /// Add all VReg uses of an instruction to a live set.
-fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) void {
+fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) !void {
     switch (inst.op) {
         .iconst_32, .iconst_64, .fconst_32, .fconst_64, .v128_const => {},
         .local_get, .global_get => {},
@@ -736,25 +736,26 @@ fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) void {
             live.put(l.index, {}) catch {};
         },
 
-        .v128_bitwise => |bin| {
+        inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s => |bin| {
             live.put(bin.lhs, {}) catch {};
             live.put(bin.rhs, {}) catch {};
+        },
+        .simd_relaxed_binary => |bin| {
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
         .v128_bitselect => |sel| {
             live.put(sel.a, {}) catch {};
             live.put(sel.b, {}) catch {};
             live.put(sel.mask, {}) catch {};
         },
-        .i32x4_binop => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+        .simd_relaxed_ternary => |t| {
+            try live.put(t.a, {});
+            try live.put(t.b, {});
+            try live.put(t.c, {});
         },
-        .i32x4_unop => |un| live.put(un.vector, {}) catch {},
-        .i32x4_extadd_pairwise_i16x8 => |op| live.put(op.vector, {}) catch {},
-        .i32x4_dot_i16x8_s => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
-        },
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8 => |op| live.put(op.vector, {}) catch {},
+        .simd_relaxed_unary => |op| try live.put(op.vector, {}),
         .i32x4_extend_i16x8 => |op| live.put(op.vector, {}) catch {},
         .f32x4_binop => |bin| {
             live.put(bin.lhs, {}) catch {};
@@ -1215,7 +1216,7 @@ fn computeLiveRangesImpl(
             // Record last use position. In SSA mode a phi contributes no
             // in-block use; each arm's last use is the terminator of its
             // predecessor, applied via the live_out extension below.
-            if (!(ssa and inst.op == .phi)) updateLastUse(use_recorder, inst, global_idx);
+            if (!(ssa and inst.op == .phi)) try updateLastUse(use_recorder, inst, global_idx);
             global_idx += 1;
         }
 
@@ -1466,14 +1467,14 @@ pub fn populateClobberLiveVregs(
                 clobbers[cur_cp].live_vregs = try live_bs.clone(allocator);
             }
             if (inst.op != .phi) {
-                updateLastUse(bit_recorder, inst, pos);
+                try updateLastUse(bit_recorder, inst, pos);
             }
         }
         cp_idx = block_cp_end;
     }
 }
 
-fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) void {
+fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) !void {
     switch (inst.op) {
         .iconst_32, .iconst_64, .fconst_32, .fconst_64, .v128_const => {},
         .local_get, .global_get => {},
@@ -1523,25 +1524,26 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) void {
             last_use.put(l.index, pos) catch {};
         },
 
-        .v128_bitwise => |bin| {
+        inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s => |bin| {
             last_use.put(bin.lhs, pos) catch {};
             last_use.put(bin.rhs, pos) catch {};
+        },
+        .simd_relaxed_binary => |bin| {
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
         .v128_bitselect => |sel| {
             last_use.put(sel.a, pos) catch {};
             last_use.put(sel.b, pos) catch {};
             last_use.put(sel.mask, pos) catch {};
         },
-        .i32x4_binop => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+        .simd_relaxed_ternary => |t| {
+            try last_use.put(t.a, pos);
+            try last_use.put(t.b, pos);
+            try last_use.put(t.c, pos);
         },
-        .i32x4_unop => |un| last_use.put(un.vector, pos) catch {},
-        .i32x4_extadd_pairwise_i16x8 => |op| last_use.put(op.vector, pos) catch {},
-        .i32x4_dot_i16x8_s => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
-        },
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8 => |op| last_use.put(op.vector, pos) catch {},
+        .simd_relaxed_unary => |op| try last_use.put(op.vector, pos),
         .i32x4_extend_i16x8 => |op| last_use.put(op.vector, pos) catch {},
         .f32x4_binop => |bin| {
             last_use.put(bin.lhs, pos) catch {};
@@ -2756,6 +2758,39 @@ test "computeLiveRanges: basic ranges" {
     try std.testing.expectEqual(@as(u32, 2), ranges[1].end); // v1 used at pos 2 (add)
     try std.testing.expectEqual(@as(u32, 2), ranges[2].start);
     try std.testing.expectEqual(@as(u32, 3), ranges[2].end); // v2 used at pos 3 (ret)
+}
+
+test "relaxed SIMD liveness propagates allocation failures" {
+    const FailingRecorder = struct {
+        pub fn put(_: @This(), _: ir.VReg, _: u32) !void {
+            return error.OutOfMemory;
+        }
+    };
+    const cases = [_]ir.Inst{
+        .{ .op = .{ .simd_relaxed_unary = .{
+            .op = .i32x4_trunc_f32x4_s,
+            .vector = 1,
+        } } },
+        .{ .op = .{ .simd_relaxed_binary = .{
+            .op = .i16x8_dot_i8x16_i7x16_s,
+            .lhs = 1,
+            .rhs = 2,
+        } } },
+        .{ .op = .{ .simd_relaxed_ternary = .{
+            .op = .f32x4_madd,
+            .a = 1,
+            .b = 2,
+            .c = 3,
+        } } },
+    };
+
+    for (cases) |inst| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var live = std.AutoHashMap(ir.VReg, void).init(failing.allocator());
+        defer live.deinit();
+        try std.testing.expectError(error.OutOfMemory, addInstUses(&live, inst));
+        try std.testing.expectError(error.OutOfMemory, updateLastUse(FailingRecorder{}, inst, 0));
+    }
 }
 
 test "computeLiveRanges: v128 ranges retain type" {
@@ -4158,4 +4193,3 @@ test "populateClobberLiveVregs: marks only vregs live across clobber and exclude
     try std.testing.expect(bs.isSet(v_live));
     try std.testing.expect(!bs.isSet(v_hole));
 }
-

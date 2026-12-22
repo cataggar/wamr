@@ -82,6 +82,10 @@ jobs:
       - name: Unit tests
         run: zig build test
 
+      - name: Native SIMD AOT spec tests
+        if: runner.os == 'Linux'
+        run: zig build test-simd-aot-spec --summary all
+
       - name: Compiler-free native AOT contract and execution
         if: runner.os == 'Linux' && runner.arch == 'X64'
         run: |

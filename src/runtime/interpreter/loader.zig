@@ -6,6 +6,9 @@
 const std = @import("std");
 const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
+const isValidSimdSubopcode = @import("opcode.zig").isValidSimdSubopcode;
+const simdLaneCount = @import("opcode.zig").simdLaneCount;
+const simdMemoryNaturalAlignment = @import("opcode.zig").simdMemoryNaturalAlignment;
 
 pub const LoadError = error{
     InvalidMagic,
@@ -2347,47 +2350,28 @@ fn validateFunctionBody(
 
             // FD prefix (SIMD) — skip sub-opcode and immediates
             0xFD => {
-                const sr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += sr.bytes_read;
-                switch (sr.value) {
+                const sub = try readU32LebStrict(code, &i);
+                if (!isValidSimdSubopcode(sub)) return error.IllegalOpcode;
+                switch (sub) {
                     // v128.load/store variants: memarg (align + offset)
                     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B => {
-                        const a1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a1.bytes_read;
-                        // multi-memory: bit 6 of align signals memory index follows
-                        if (a1.value & 0x40 != 0) {
-                            const m = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                            i += m.bytes_read;
-                        }
-                        const o1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += o1.bytes_read;
+                        _ = try skipSimdMemImm(code, &i, sub);
                     },
-                    0x0C => i += 16, // v128.const: 16 bytes
-                    0x0D => i += 16, // i8x16.shuffle: 16 lane bytes
+                    0x0C => {
+                        if (code.len -| i < 16) return error.UnexpectedEnd;
+                        i += 16;
+                    },
+                    0x0D => try skipSimdShuffleImmediate(code, &i),
                     // extract_lane / replace_lane: 1 byte lane index
-                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22 => i += 1,
+                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22 => try skipSimdLaneImmediate(code, &i, sub),
                     // load/store lane: memarg + 1 byte lane
                     0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B => {
-                        const a2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a2.bytes_read;
-                        if (a2.value & 0x40 != 0) {
-                            const m2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                            i += m2.bytes_read;
-                        }
-                        const o2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += o2.bytes_read;
-                        i += 1; // lane byte
+                        _ = try skipSimdMemImm(code, &i, sub);
+                        try skipSimdLaneImmediate(code, &i, sub);
                     },
                     // load_zero: memarg
                     0x5C, 0x5D => {
-                        const a3 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a3.bytes_read;
-                        if (a3.value & 0x40 != 0) {
-                            const m3 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                            i += m3.bytes_read;
-                        }
-                        const o3 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += o3.bytes_read;
+                        _ = try skipSimdMemImm(code, &i, sub);
                     },
                     // All other SIMD ops have no immediates
                     else => {},
@@ -2708,6 +2692,16 @@ fn readU32Leb(code: []const u8, pos: *usize) u32 {
     return r.value;
 }
 
+fn readU32LebStrict(code: []const u8, pos: *usize) LoadError!u32 {
+    if (pos.* > code.len) return error.UnexpectedEnd;
+    const r = leb128_mod.readUnsigned(u32, code[pos.*..]) catch |err| switch (err) {
+        error.Overflow => return error.Overflow,
+        error.UnexpectedEnd => return error.UnexpectedEnd,
+    };
+    pos.* += r.bytes_read;
+    return r.value;
+}
+
 fn readI32Leb(code: []const u8, pos: *usize) i32 {
     const r = leb128_mod.readSigned(i32, code[pos.*..]) catch return 0;
     pos.* += r.bytes_read;
@@ -2725,6 +2719,30 @@ fn skipMemImm(code: []const u8, pos: *usize) u32 {
     const mem_idx: u32 = if (align_flags & 0x40 != 0) readU32Leb(code, pos) else 0;
     _ = readU32Leb(code, pos); // offset
     return mem_idx;
+}
+
+fn skipSimdMemImm(code: []const u8, pos: *usize, sub: u32) LoadError!u32 {
+    const align_flags = try readU32LebStrict(code, pos);
+    if (align_flags & ~@as(u32, 0x7F) != 0) return error.IllegalOpcode;
+    const alignment = align_flags & 0x3F;
+    if (alignment > (simdMemoryNaturalAlignment(sub) orelse return error.IllegalOpcode))
+        return error.IllegalOpcode;
+    const mem_idx: u32 = if (align_flags & 0x40 != 0) try readU32LebStrict(code, pos) else 0;
+    _ = try readU32LebStrict(code, pos);
+    return mem_idx;
+}
+
+fn skipSimdShuffleImmediate(code: []const u8, pos: *usize) LoadError!void {
+    if (code.len -| pos.* < 16) return error.UnexpectedEnd;
+    for (code[pos.*..][0..16]) |lane| if (lane >= 32) return error.IllegalOpcode;
+    pos.* += 16;
+}
+
+fn skipSimdLaneImmediate(code: []const u8, pos: *usize, sub: u32) LoadError!void {
+    if (pos.* >= code.len) return error.UnexpectedEnd;
+    if (code[pos.*] >= (simdLaneCount(sub) orelse return error.IllegalOpcode))
+        return error.IllegalOpcode;
+    pos.* += 1;
 }
 
 fn pushType(stack: []VT, sp: *u32, t: VT, tidx: []u32) void {
@@ -4312,34 +4330,57 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
 
             // 0xFD prefix (SIMD opcodes)
             0xFD => {
-                const sub = readU32Leb(code, &i);
+                const total_memories: u32 = module.import_memory_count + @as(u32, @intCast(module.memories.len));
+                const sub = try readU32LebStrict(code, &i);
+                if (!isValidSimdSubopcode(sub)) return error.IllegalOpcode;
                 switch (sub) {
-                    // v128.load variants: [addr] -> [v128]
                     0x00...0x0A => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        if (mem_idx >= total_memories) return error.UnknownMemory;
+                        const address_type = getMemAddrType(module, mem_idx);
+                        if (!popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
-                    0x0B => { // v128.store: [addr v128] -> []
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                    0x0B => {
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        if (mem_idx >= total_memories) return error.UnknownMemory;
+                        const address_type = getMemAddrType(module, mem_idx);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                     },
                     0x0C => {
+                        if (code.len -| i < 16) return error.UnexpectedEnd;
                         i += 16;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     }, // v128.const
                     0x0D => { // i8x16.shuffle
-                        i += 16;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        try skipSimdShuffleImmediate(code, &i);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     // splat ops: [scalar] -> [v128]
-                    0x0F, 0x10, 0x11, 0x12, 0x13 => {
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                    0x0F, 0x10, 0x11 => {
+                        if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
+                        pushType(&stack_buf, &sp, .v128, &stack_tidx);
+                    },
+                    0x12 => {
+                        if (!popExpect(&stack_buf, &sp, .i64, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
+                        pushType(&stack_buf, &sp, .v128, &stack_tidx);
+                    },
+                    0x13 => {
+                        if (!popExpect(&stack_buf, &sp, .f32, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
+                        pushType(&stack_buf, &sp, .v128, &stack_tidx);
+                    },
+                    0x14 => {
+                        if (!popExpect(&stack_buf, &sp, .f64, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     // extract_lane: [v128] -> [scalar]
@@ -4349,93 +4390,117 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     0x19, // i16x8 extract_lane_s/u
                     0x1B, // i32x4 extract_lane
                     => {
-                        i += 1;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .i32, &stack_tidx);
                     },
                     0x1D => {
-                        i += 1;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .i64, &stack_tidx);
                     }, // i64x2.extract_lane
                     0x1F => {
-                        i += 1;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .f32, &stack_tidx);
                     }, // f32x4.extract_lane
                     0x21 => {
-                        i += 1;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .f64, &stack_tidx);
                     }, // f64x2.extract_lane
                     // replace_lane: [v128 scalar] -> [v128]
                     0x17, // i8x16 replace_lane
                     0x1A, // i16x8 replace_lane
                     0x1C, // i32x4 replace_lane
-                    0x1E, // i64x2 replace_lane
-                    0x20, // f32x4 replace_lane
-                    0x22, // f64x2 replace_lane
                     => {
-                        i += 1;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
-                    // v128.load lane: [addr v128] -> [v128]
+                    0x1E, 0x20, 0x22 => {
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        const scalar_ty: VT = switch (sub) {
+                            0x1E => .i64,
+                            0x20 => .f32,
+                            0x22 => .f64,
+                            else => unreachable,
+                        };
+                        if (!popExpect(&stack_buf, &sp, scalar_ty, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
+                        pushType(&stack_buf, &sp, .v128, &stack_tidx);
+                    },
                     0x54...0x57 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                        i += 1;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        if (mem_idx >= total_memories) return error.UnknownMemory;
+                        const address_type = getMemAddrType(module, mem_idx);
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
-                    // v128.store lane: [addr v128] -> []
                     0x58...0x5B => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                        i += 1;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        if (mem_idx >= total_memories) return error.UnknownMemory;
+                        const address_type = getMemAddrType(module, mem_idx);
+                        try skipSimdLaneImmediate(code, &i, sub);
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                     },
-                    // v128.load zero: [addr] -> [v128]
                     0x5C, 0x5D => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        if (mem_idx >= total_memories) return error.UnknownMemory;
+                        const address_type = getMemAddrType(module, mem_idx);
+                        if (!popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     // swizzle: [v128 v128] -> [v128]
                     0x0E => {
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     // Comparison ops [v128 v128] -> [v128]: i8x16..i64x2 + f32x4 + f64x2
                     0x23...0x4C => {
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     // v128 bitwise: not [v128]->[v128], and/or/xor/andnot [v128 v128]->[v128], bitselect [v128 v128 v128]->[v128]
                     0x4D => { // v128.not: unary
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x4E, 0x4F, 0x50, 0x51 => { // v128.and/andnot/or/xor: binary
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x52 => { // v128.bitselect: [v128 v128 v128] -> [v128]
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                            !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     // v128.any_true: [v128] -> [i32]
                     0x53 => {
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .i32, &stack_tidx);
                     },
                     // Shift ops: [v128 i32] -> [v128]
@@ -4454,7 +4519,8 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     => {
                         if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
-                        _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                        if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                            return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     // All remaining SIMD: categorize by opcode
@@ -4465,7 +4531,8 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                             sub == 0xA3 or sub == 0xA4 or // i32x4 all_true, bitmask
                             sub == 0xC3 or sub == 0xC4) // i64x2 all_true, bitmask
                         {
-                            _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                            if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                                return error.TypeMismatch;
                             pushType(&stack_buf, &sp, .i32, &stack_tidx);
                         }
                         // Unary ops [v128]->[v128]
@@ -4473,6 +4540,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                             sub == 0x60 or sub == 0x61 or sub == 0x62 or // i8x16 abs/neg/popcnt
                             sub == 0x67 or sub == 0x68 or sub == 0x69 or sub == 0x6A or // f32x4 ceil/floor/trunc/nearest
                             sub == 0x74 or sub == 0x75 or sub == 0x7A or // f64x2 ceil/floor/trunc
+                            (sub >= 0x7C and sub <= 0x7F) or // extadd_pairwise
                             sub == 0x80 or sub == 0x81 or // i16x8 abs/neg
                             (sub >= 0x87 and sub <= 0x8A) or // i16x8 extend_low/high
                             sub == 0x94 or // f64x2.nearest
@@ -4485,22 +4553,26 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                             sub == 0xF8 or sub == 0xF9 or // i32x4.trunc_sat_f32x4
                             sub == 0xFA or sub == 0xFB or // f32x4.convert_i32x4
                             sub == 0xFC or sub == 0xFD or // i32x4.trunc_sat_f64x2_zero
-                            sub == 0xFE or sub == 0xFF) // f64x2.convert_low_i32x4
+                            sub == 0xFE or sub == 0xFF or // f64x2.convert_low_i32x4
+                            (sub >= 0x101 and sub <= 0x104)) // relaxed truncation
                         {
-                            _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                            if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                                return error.TypeMismatch;
                             pushType(&stack_buf, &sp, .v128, &stack_tidx);
                         }
                         // Relaxed SIMD ternary: [v128 v128 v128] -> [v128]
                         else if ((sub >= 0x105 and sub <= 0x10C) or sub == 0x113) {
-                            _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                            _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                            _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                            if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                                !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                                !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                                return error.TypeMismatch;
                             pushType(&stack_buf, &sp, .v128, &stack_tidx);
                         }
                         // Default: binary [v128 v128]->[v128] (includes relaxed 0x100-0x106)
                         else {
-                            _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
-                            _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
+                            if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
+                                !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                                return error.TypeMismatch;
                             pushType(&stack_buf, &sp, .v128, &stack_tidx);
                         }
                     },
@@ -4870,4 +4942,124 @@ test "load: illegal opcode 0xFF rejected" {
         0x0A, 0x08, 0x01, 0x06, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x0B, // code with 0xFF
     };
     try testing.expectError(error.IllegalOpcode, load(&data, arena.allocator()));
+}
+
+test "load: overflowing SIMD subopcode LEB rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00, 0x0A, 0x0A,
+        0x01, 0x08, 0x00, 0xFD, 0x80, 0x80,
+        0x80, 0x80, 0x10, 0x0B,
+    };
+    try testing.expectError(error.Overflow, load(&data, arena.allocator()));
+}
+
+test "load: SIMD vector operand type mismatch rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00, 0x0A, 0x09,
+        0x01, 0x07, 0x00, 0x41, 0x00, 0xFD,
+        0x4D, 0x1A, 0x0B,
+    };
+    try testing.expectError(error.TypeMismatch, load(&data, arena.allocator()));
+}
+
+test "load: reserved SIMD subopcode rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00, 0x0A, 0x07,
+        0x01, 0x05, 0x00, 0xFD, 0x9A, 0x01,
+        0x0B,
+    };
+    try testing.expectError(error.IllegalOpcode, load(&data, arena.allocator()));
+}
+
+test "load: out-of-range SIMD subopcode rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00, 0x0A, 0x07,
+        0x01, 0x05, 0x00, 0xFD, 0x94, 0x02,
+        0x0B,
+    };
+    try testing.expectError(error.IllegalOpcode, load(&data, arena.allocator()));
+}
+
+test "validateFunctionTypes: unknown SIMD subopcodes rejected" {
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const cases = [_][]const u8{
+        &.{ 0xFD, 0x9A, 0x01, 0x0B },
+        &.{ 0xFD, 0x94, 0x02, 0x0B },
+    };
+    for (cases) |code| {
+        const func = types.WasmFunction{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = code,
+        };
+        const module = types.WasmModule{
+            .types = &.{func_type},
+            .functions = &.{func},
+        };
+        var saw_gc_op = false;
+        try testing.expectError(error.IllegalOpcode, validateFunctionTypes(&module, &func, &saw_gc_op));
+    }
+}
+
+test "SIMD immediates reject invalid lanes and excessive alignment" {
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const cases = [_][]const u8{
+        // Shuffle lane must select one of the 32 input lanes.
+        &.{
+            0xFD, 0x0D, 0x20, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x0B,
+        },
+        // i8x16 lane indexes are limited to 0..15.
+        &.{ 0xFD, 0x15, 0x10, 0x0B },
+        // v128.load/store cannot exceed their natural alignment of 2^4.
+        &.{ 0xFD, 0x00, 0x05, 0x00, 0x0B },
+        &.{ 0xFD, 0x0B, 0x05, 0x00, 0x0B },
+        // Unknown memarg flag bits are invalid.
+        &.{ 0xFD, 0x00, 0x80, 0x01, 0x00, 0x0B },
+        // v128.load8_lane cannot exceed its natural alignment of 2^0.
+        &.{ 0xFD, 0x54, 0x01, 0x00, 0x00, 0x0B },
+    };
+    for (cases) |code| {
+        try testing.expectError(error.IllegalOpcode, validateFunctionBody(
+            code,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            false,
+            false,
+        ));
+
+        const func = types.WasmFunction{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = code,
+        };
+        const module = types.WasmModule{
+            .types = &.{func_type},
+            .functions = &.{func},
+        };
+        var saw_gc_op = false;
+        try testing.expectError(error.IllegalOpcode, validateFunctionTypes(&module, &func, &saw_gc_op));
+    }
 }

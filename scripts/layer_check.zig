@@ -99,6 +99,7 @@ const non_source_modules = [_][]const u8{
     "tls",
     "toml",
     "wabt",
+    "wabt_simd",
     // Helpers in scripts/.
     "process_control",
     "temp_root",

@@ -883,6 +883,18 @@ pub const Harness = struct {
         aot_runtime.ensurePosixTrapHandlerInstalled();
         return aot_runtime.callFuncScalar(self.inst, func_idx, ft.params, ft.results, args, results_buf);
     }
+
+    /// Invoke an AOT function by index with full scalar + v128 typed ABI support.
+    pub fn callValues(
+        self: *Harness,
+        func_idx: u32,
+        args: []const types.Value,
+        results_buf: []types.Value,
+    ) aot_runtime.ScalarCallError![]const types.Value {
+        const ft = self.getFuncType(func_idx) orelse return error.FunctionNotFound;
+        aot_runtime.ensurePosixTrapHandlerInstalled();
+        return aot_runtime.v128_call.callFuncValues(self.inst, func_idx, ft.params, ft.results, args, results_buf);
+    }
 };
 
 fn patchTables(

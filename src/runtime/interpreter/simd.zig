@@ -603,6 +603,10 @@ pub fn executeSIMD(env: *ExecEnv, code: []const u8, ip: *usize) SimdError!void {
             inline for (0..16) |i| result[i] = if (indices[i] < 16) a_arr[indices[i]] else 0;
             try pushV128(env, @bitCast(result));
         },
+        0x101 => try i32x4TruncSatF32x4(env, true), // i32x4.relaxed_trunc_f32x4_s
+        0x102 => try i32x4TruncSatF32x4(env, false), // i32x4.relaxed_trunc_f32x4_u
+        0x103 => try i32x4TruncSatF64x2Zero(env, true), // i32x4.relaxed_trunc_f64x2_s_zero
+        0x104 => try i32x4TruncSatF64x2Zero(env, false), // i32x4.relaxed_trunc_f64x2_u_zero
         0x105 => try f32x4Ternary(env, false), // f32x4.relaxed_madd (a*b+c)
         0x106 => try f32x4Ternary(env, true), // f32x4.relaxed_nmadd (-a*b+c)
         0x107 => try f64x2Ternary(env, false), // f64x2.relaxed_madd
@@ -780,8 +784,10 @@ fn replaceLaneF64(env: *ExecEnv, code: []const u8, ip: *usize) SimdError!void {
 
 fn loadLane(env: *ExecEnv, code: []const u8, ip: *usize, comptime byte_width: comptime_int) SimdError!void {
     const ma = readMemarg(code, ip);
+    if (ip.* >= code.len) return error.UnknownOpcode;
     const lane_idx = code[ip.*];
     ip.* += 1;
+    if (lane_idx >= 16 / byte_width) return error.UnknownOpcode;
     var v: [16]u8 = @bitCast(try popV128(env));
     const slice = try getMemSlice(env, ma, byte_width);
     @memcpy(v[lane_idx * byte_width ..][0..byte_width], slice[0..byte_width]);
@@ -790,8 +796,10 @@ fn loadLane(env: *ExecEnv, code: []const u8, ip: *usize, comptime byte_width: co
 
 fn storeLane(env: *ExecEnv, code: []const u8, ip: *usize, comptime byte_width: comptime_int) SimdError!void {
     const ma = readMemarg(code, ip);
+    if (ip.* >= code.len) return error.UnknownOpcode;
     const lane_idx = code[ip.*];
     ip.* += 1;
+    if (lane_idx >= 16 / byte_width) return error.UnknownOpcode;
     const v: [16]u8 = @bitCast(try popV128(env));
     const base: u32 = @bitCast(popI32(env) catch return error.StackUnderflow);
     const addr = @as(u64, base) + ma.offset;

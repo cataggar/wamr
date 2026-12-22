@@ -1028,6 +1028,16 @@ pub fn forEachUseInst(
             try visit(context, sel.b);
             try visit(context, sel.mask);
         },
+        .simd_relaxed_unary => |op| try visit(context, op.vector),
+        .simd_relaxed_binary => |op| {
+            try visit(context, op.lhs);
+            try visit(context, op.rhs);
+        },
+        .simd_relaxed_ternary => |op| {
+            try visit(context, op.a);
+            try visit(context, op.b);
+            try visit(context, op.c);
+        },
         .simd_all_true => |op| try visit(context, op.vector),
         .simd_bitmask => |op| try visit(context, op.vector),
         .i32x4_binop => |bin| {

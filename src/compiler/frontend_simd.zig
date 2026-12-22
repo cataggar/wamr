@@ -1,0 +1,1373 @@
+//! WebAssembly SIMD-128 and Relaxed-SIMD bytecode-to-IR lowering.
+//! Split from frontend.zig to keep module sizes within the file-size ratchet.
+
+const std = @import("std");
+const ir = @import("ir/ir.zig");
+const types = @import("../runtime/common/types.zig");
+const SimdOpcode = @import("../runtime/interpreter/opcode.zig").SimdOpcode;
+const isValidSimdSubopcode = @import("../runtime/interpreter/opcode.zig").isValidSimdSubopcode;
+const validation = @import("frontend_simd_validation.zig");
+const memory = @import("frontend_simd_memory.zig");
+
+pub const LowerError = validation.LowerError;
+const readU32 = validation.readU32;
+const readByte = validation.readByte;
+const readV128 = validation.readV128;
+const popValidated = validation.popValidated;
+const popExpect = validation.popExpect;
+const expectOperands = validation.expectOperands;
+
+pub fn lowerSimd(
+    ir_func: *ir.IrFunction,
+    current_block: ir.BlockId,
+    vreg_stack: *std.ArrayList(ir.VReg),
+    wasm_module: *const types.WasmModule,
+    code: []const u8,
+    ip: *usize,
+    allocator: std.mem.Allocator,
+) LowerError!void {
+    const sub = try readU32(code, ip);
+    if (!isValidSimdSubopcode(sub)) return error.InvalidBytecode;
+    try expectOperands(ir_func, current_block, vreg_stack, sub);
+    const simd_op: SimdOpcode = @fromBackingInt(@intCast(sub));
+    if (try memory.lower(simd_op, sub, ir_func, current_block, vreg_stack, wasm_module, code, ip, allocator))
+        return;
+    switch (simd_op) {
+        .v128_bitselect => {
+            const mask = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const b = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const a = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .v128_bitselect = .{ .a = a, .b = b, .mask = mask } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .v128_any_true => {
+            const vector = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .v128_any_true = vector },
+                .dest = dest,
+                .type = .i32,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_all_true,
+        .i16x8_all_true,
+        .i32x4_all_true,
+        .i64x2_all_true,
+        => {
+            const vector = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const dest = ir_func.newVReg();
+            const width: ir.Inst.SimdAllTrueWidth = switch (simd_op) {
+                .i8x16_all_true => .i8x16,
+                .i16x8_all_true => .i16x8,
+                .i32x4_all_true => .i32x4,
+                .i64x2_all_true => .i64x2,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .simd_all_true = .{ .width = width, .vector = vector } },
+                .dest = dest,
+                .type = .i32,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_bitmask,
+        .i16x8_bitmask,
+        .i32x4_bitmask,
+        .i64x2_bitmask,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const width: ir.Inst.SimdBitmaskWidth = switch (simd_op) {
+                .i8x16_bitmask => .i8x16,
+                .i16x8_bitmask => .i16x8,
+                .i32x4_bitmask => .i32x4,
+                .i64x2_bitmask => .i64x2,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .simd_bitmask = .{ .width = width, .vector = vector } },
+                .dest = dest,
+                .type = .i32,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .v128_const => {
+            const val = try readV128(code, ip);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .v128_const = val },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .v128_not => {
+            const src = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .v128_not = src },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .v128_and,
+        .v128_andnot,
+        .v128_or,
+        .v128_xor,
+        => {
+            const rhs = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const lhs = try popExpect(ir_func, current_block, vreg_stack, .v128);
+            const dest = ir_func.newVReg();
+            const bit_op: ir.Inst.V128BitwiseOp = switch (simd_op) {
+                .v128_and => .@"and",
+                .v128_andnot => .andnot,
+                .v128_or => .@"or",
+                .v128_xor => .xor,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .v128_bitwise = .{
+                    .op = bit_op,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_shuffle => {
+            if (code.len -| ip.* < 16) return error.InvalidBytecode;
+            var lanes: [16]u8 = undefined;
+            @memcpy(&lanes, code[ip.*..][0..16]);
+            for (lanes) |lane| if (lane >= 32) return error.InvalidBytecode;
+            ip.* += 16;
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i8x16_shuffle = .{
+                    .lhs = lhs,
+                    .rhs = rhs,
+                    .lanes = lanes,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_swizzle => {
+            const indices = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i8x16_swizzle = .{
+                    .vector = vector,
+                    .indices = indices,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_abs,
+        .i8x16_neg,
+        .i8x16_popcnt,
+        .i16x8_abs,
+        .i16x8_neg,
+        .i32x4_abs,
+        .i32x4_neg,
+        .i64x2_abs,
+        .i64x2_neg,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const unary = ir.Inst.SimdUnary{
+                .op = switch (simd_op) {
+                    .i8x16_abs,
+                    .i16x8_abs,
+                    .i32x4_abs,
+                    .i64x2_abs,
+                    => .abs,
+                    .i8x16_neg,
+                    .i16x8_neg,
+                    .i32x4_neg,
+                    .i64x2_neg,
+                    => .neg,
+                    .i8x16_popcnt => .popcnt,
+                    else => unreachable,
+                },
+                .vector = vector,
+            };
+            const inst_op: ir.Inst.Op = switch (simd_op) {
+                .i8x16_abs, .i8x16_neg, .i8x16_popcnt => .{ .i8x16_unop = unary },
+                .i16x8_abs, .i16x8_neg => .{ .i16x8_unop = unary },
+                .i32x4_abs, .i32x4_neg => .{ .i32x4_unop = unary },
+                .i64x2_abs, .i64x2_neg => .{ .i64x2_unop = unary },
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = inst_op,
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_abs,
+        .f32x4_neg,
+        .f32x4_sqrt,
+        .f32x4_ceil,
+        .f32x4_floor,
+        .f32x4_trunc,
+        .f32x4_nearest,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const unary = ir.Inst.F32x4UnOp{
+                .op = switch (simd_op) {
+                    .f32x4_abs => .abs,
+                    .f32x4_neg => .neg,
+                    .f32x4_sqrt => .sqrt,
+                    .f32x4_ceil => .ceil,
+                    .f32x4_floor => .floor,
+                    .f32x4_trunc => .trunc,
+                    .f32x4_nearest => .nearest,
+                    else => unreachable,
+                },
+                .vector = vector,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f32x4_unop = unary },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f64x2_abs,
+        .f64x2_neg,
+        .f64x2_sqrt,
+        .f64x2_ceil,
+        .f64x2_floor,
+        .f64x2_trunc,
+        .f64x2_nearest,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const unary = ir.Inst.F64x2UnOp{
+                .op = switch (simd_op) {
+                    .f64x2_abs => .abs,
+                    .f64x2_neg => .neg,
+                    .f64x2_sqrt => .sqrt,
+                    .f64x2_ceil => .ceil,
+                    .f64x2_floor => .floor,
+                    .f64x2_trunc => .trunc,
+                    .f64x2_nearest => .nearest,
+                    else => unreachable,
+                },
+                .vector = vector,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f64x2_unop = unary },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_extadd_pairwise_i8x16_s,
+        .i16x8_extadd_pairwise_i8x16_u,
+        .i32x4_extadd_pairwise_i16x8_s,
+        .i32x4_extadd_pairwise_i16x8_u,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const extadd = ir.Inst.SimdExtAddPairwise{
+                .sign = switch (simd_op) {
+                    .i16x8_extadd_pairwise_i8x16_s,
+                    .i32x4_extadd_pairwise_i16x8_s,
+                    => .signed,
+                    .i16x8_extadd_pairwise_i8x16_u,
+                    .i32x4_extadd_pairwise_i16x8_u,
+                    => .unsigned,
+                    else => unreachable,
+                },
+                .vector = vector,
+            };
+            const inst_op: ir.Inst.Op = switch (simd_op) {
+                .i16x8_extadd_pairwise_i8x16_s,
+                .i16x8_extadd_pairwise_i8x16_u,
+                => .{ .i16x8_extadd_pairwise_i8x16 = extadd },
+                .i32x4_extadd_pairwise_i16x8_s,
+                .i32x4_extadd_pairwise_i16x8_u,
+                => .{ .i32x4_extadd_pairwise_i16x8 = extadd },
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = inst_op,
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_extend_low_i8x16_s,
+        .i16x8_extend_high_i8x16_s,
+        .i16x8_extend_low_i8x16_u,
+        .i16x8_extend_high_i8x16_u,
+        .i32x4_extend_low_i16x8_s,
+        .i32x4_extend_high_i16x8_s,
+        .i32x4_extend_low_i16x8_u,
+        .i32x4_extend_high_i16x8_u,
+        .i64x2_extend_low_i32x4_s,
+        .i64x2_extend_high_i32x4_s,
+        .i64x2_extend_low_i32x4_u,
+        .i64x2_extend_high_i32x4_u,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const sign: ir.Inst.SimdExtendSign = switch (simd_op) {
+                .i16x8_extend_low_i8x16_s,
+                .i16x8_extend_high_i8x16_s,
+                .i32x4_extend_low_i16x8_s,
+                .i32x4_extend_high_i16x8_s,
+                .i64x2_extend_low_i32x4_s,
+                .i64x2_extend_high_i32x4_s,
+                => .signed,
+                .i16x8_extend_low_i8x16_u,
+                .i16x8_extend_high_i8x16_u,
+                .i32x4_extend_low_i16x8_u,
+                .i32x4_extend_high_i16x8_u,
+                .i64x2_extend_low_i32x4_u,
+                .i64x2_extend_high_i32x4_u,
+                => .unsigned,
+                else => unreachable,
+            };
+            const half: ir.Inst.SimdExtendHalfSelect = switch (simd_op) {
+                .i16x8_extend_low_i8x16_s,
+                .i16x8_extend_low_i8x16_u,
+                .i32x4_extend_low_i16x8_s,
+                .i32x4_extend_low_i16x8_u,
+                .i64x2_extend_low_i32x4_s,
+                .i64x2_extend_low_i32x4_u,
+                => .low,
+                .i16x8_extend_high_i8x16_s,
+                .i16x8_extend_high_i8x16_u,
+                .i32x4_extend_high_i16x8_s,
+                .i32x4_extend_high_i16x8_u,
+                .i64x2_extend_high_i32x4_s,
+                .i64x2_extend_high_i32x4_u,
+                => .high,
+                else => unreachable,
+            };
+            const extend = ir.Inst.SimdExtendHalf{
+                .sign = sign,
+                .half = half,
+                .vector = vector,
+            };
+            const inst_op: ir.Inst.Op = switch (simd_op) {
+                .i16x8_extend_low_i8x16_s,
+                .i16x8_extend_high_i8x16_s,
+                .i16x8_extend_low_i8x16_u,
+                .i16x8_extend_high_i8x16_u,
+                => .{ .i16x8_extend_i8x16 = extend },
+                .i32x4_extend_low_i16x8_s,
+                .i32x4_extend_high_i16x8_s,
+                .i32x4_extend_low_i16x8_u,
+                .i32x4_extend_high_i16x8_u,
+                => .{ .i32x4_extend_i16x8 = extend },
+                .i64x2_extend_low_i32x4_s,
+                .i64x2_extend_high_i32x4_s,
+                .i64x2_extend_low_i32x4_u,
+                .i64x2_extend_high_i32x4_u,
+                => .{ .i64x2_extend_i32x4 = extend },
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = inst_op,
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_trunc_sat_f32x4_s,
+        .i32x4_trunc_sat_f32x4_u,
+        .i32x4_trunc_sat_f64x2_s_zero,
+        .i32x4_trunc_sat_f64x2_u_zero,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const trunc = ir.Inst.SimdFloatToIntTruncSat{
+                .src_width = switch (simd_op) {
+                    .i32x4_trunc_sat_f32x4_s,
+                    .i32x4_trunc_sat_f32x4_u,
+                    => .f32x4,
+                    .i32x4_trunc_sat_f64x2_s_zero,
+                    .i32x4_trunc_sat_f64x2_u_zero,
+                    => .f64x2,
+                    else => unreachable,
+                },
+                .sign = switch (simd_op) {
+                    .i32x4_trunc_sat_f32x4_s,
+                    .i32x4_trunc_sat_f64x2_s_zero,
+                    => .signed,
+                    .i32x4_trunc_sat_f32x4_u,
+                    .i32x4_trunc_sat_f64x2_u_zero,
+                    => .unsigned,
+                    else => unreachable,
+                },
+                .vector = vector,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i32x4_trunc_sat = trunc },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_demote_f64x2_zero,
+        .f64x2_promote_low_f32x4_zero,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const convert = ir.Inst.SimdFloatPrecisionConvert{ .vector = vector };
+            const inst_op: ir.Inst.Op = switch (simd_op) {
+                .f32x4_demote_f64x2_zero => .{ .f32x4_demote_f64x2_zero = convert },
+                .f64x2_promote_low_f32x4_zero => .{ .f64x2_promote_low_f32x4 = convert },
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = inst_op,
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_convert_i32x4_s,
+        .f32x4_convert_i32x4_u,
+        .f64x2_convert_low_i32x4_s,
+        .f64x2_convert_low_i32x4_u,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const convert = ir.Inst.SimdIntToFloatConvert{
+                .sign = switch (simd_op) {
+                    .f32x4_convert_i32x4_s,
+                    .f64x2_convert_low_i32x4_s,
+                    => .signed,
+                    .f32x4_convert_i32x4_u,
+                    .f64x2_convert_low_i32x4_u,
+                    => .unsigned,
+                    else => unreachable,
+                },
+                .vector = vector,
+            };
+            const inst_op: ir.Inst.Op = switch (simd_op) {
+                .f32x4_convert_i32x4_s,
+                .f32x4_convert_i32x4_u,
+                => .{ .f32x4_convert_i32x4 = convert },
+                .f64x2_convert_low_i32x4_s,
+                .f64x2_convert_low_i32x4_u,
+                => .{ .f64x2_convert_low_i32x4 = convert },
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = inst_op,
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_extmul_low_i8x16_s,
+        .i16x8_extmul_high_i8x16_s,
+        .i16x8_extmul_low_i8x16_u,
+        .i16x8_extmul_high_i8x16_u,
+        .i32x4_extmul_low_i16x8_s,
+        .i32x4_extmul_high_i16x8_s,
+        .i32x4_extmul_low_i16x8_u,
+        .i32x4_extmul_high_i16x8_u,
+        .i64x2_extmul_low_i32x4_s,
+        .i64x2_extmul_high_i32x4_s,
+        .i64x2_extmul_low_i32x4_u,
+        .i64x2_extmul_high_i32x4_u,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const sign: ir.Inst.SimdExtendSign = switch (simd_op) {
+                .i16x8_extmul_low_i8x16_s,
+                .i16x8_extmul_high_i8x16_s,
+                .i32x4_extmul_low_i16x8_s,
+                .i32x4_extmul_high_i16x8_s,
+                .i64x2_extmul_low_i32x4_s,
+                .i64x2_extmul_high_i32x4_s,
+                => .signed,
+                .i16x8_extmul_low_i8x16_u,
+                .i16x8_extmul_high_i8x16_u,
+                .i32x4_extmul_low_i16x8_u,
+                .i32x4_extmul_high_i16x8_u,
+                .i64x2_extmul_low_i32x4_u,
+                .i64x2_extmul_high_i32x4_u,
+                => .unsigned,
+                else => unreachable,
+            };
+            const half: ir.Inst.SimdExtendHalfSelect = switch (simd_op) {
+                .i16x8_extmul_low_i8x16_s,
+                .i16x8_extmul_low_i8x16_u,
+                .i32x4_extmul_low_i16x8_s,
+                .i32x4_extmul_low_i16x8_u,
+                .i64x2_extmul_low_i32x4_s,
+                .i64x2_extmul_low_i32x4_u,
+                => .low,
+                .i16x8_extmul_high_i8x16_s,
+                .i16x8_extmul_high_i8x16_u,
+                .i32x4_extmul_high_i16x8_s,
+                .i32x4_extmul_high_i16x8_u,
+                .i64x2_extmul_high_i32x4_s,
+                .i64x2_extmul_high_i32x4_u,
+                => .high,
+                else => unreachable,
+            };
+            const extmul = ir.Inst.SimdExtMul{
+                .sign = sign,
+                .half = half,
+                .lhs = lhs,
+                .rhs = rhs,
+            };
+            const inst_op: ir.Inst.Op = switch (simd_op) {
+                .i16x8_extmul_low_i8x16_s,
+                .i16x8_extmul_high_i8x16_s,
+                .i16x8_extmul_low_i8x16_u,
+                .i16x8_extmul_high_i8x16_u,
+                => .{ .i16x8_extmul_i8x16 = extmul },
+                .i32x4_extmul_low_i16x8_s,
+                .i32x4_extmul_high_i16x8_s,
+                .i32x4_extmul_low_i16x8_u,
+                .i32x4_extmul_high_i16x8_u,
+                => .{ .i32x4_extmul_i16x8 = extmul },
+                .i64x2_extmul_low_i32x4_s,
+                .i64x2_extmul_high_i32x4_s,
+                .i64x2_extmul_low_i32x4_u,
+                .i64x2_extmul_high_i32x4_u,
+                => .{ .i64x2_extmul_i32x4 = extmul },
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = inst_op,
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_narrow_i16x8_s,
+        .i8x16_narrow_i16x8_u,
+        .i16x8_narrow_i32x4_s,
+        .i16x8_narrow_i32x4_u,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const sign: ir.Inst.SimdNarrowSign = switch (simd_op) {
+                .i8x16_narrow_i16x8_s, .i16x8_narrow_i32x4_s => .signed,
+                .i8x16_narrow_i16x8_u, .i16x8_narrow_i32x4_u => .unsigned,
+                else => unreachable,
+            };
+            const narrow = ir.Inst.SimdNarrow{
+                .sign = sign,
+                .lhs = lhs,
+                .rhs = rhs,
+            };
+            const inst_op: ir.Inst.Op = switch (simd_op) {
+                .i8x16_narrow_i16x8_s,
+                .i8x16_narrow_i16x8_u,
+                => .{ .i8x16_narrow_i16x8 = narrow },
+                .i16x8_narrow_i32x4_s,
+                .i16x8_narrow_i32x4_u,
+                => .{ .i16x8_narrow_i32x4 = narrow },
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = inst_op,
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_dot_i16x8_s => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i32x4_dot_i16x8_s = .{
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_add,
+        .i32x4_sub,
+        .i32x4_eq,
+        .i32x4_ne,
+        .i32x4_lt_s,
+        .i32x4_lt_u,
+        .i32x4_gt_s,
+        .i32x4_gt_u,
+        .i32x4_le_s,
+        .i32x4_le_u,
+        .i32x4_ge_s,
+        .i32x4_ge_u,
+        .i32x4_mul,
+        .i32x4_min_s,
+        .i32x4_min_u,
+        .i32x4_max_s,
+        .i32x4_max_u,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const lane_op: ir.Inst.I32x4Op = switch (simd_op) {
+                .i32x4_add => .add,
+                .i32x4_sub => .sub,
+                .i32x4_eq => .eq,
+                .i32x4_ne => .ne,
+                .i32x4_lt_s => .lt_s,
+                .i32x4_lt_u => .lt_u,
+                .i32x4_gt_s => .gt_s,
+                .i32x4_gt_u => .gt_u,
+                .i32x4_le_s => .le_s,
+                .i32x4_le_u => .le_u,
+                .i32x4_ge_s => .ge_s,
+                .i32x4_ge_u => .ge_u,
+                .i32x4_mul => .mul,
+                .i32x4_min_s => .min_s,
+                .i32x4_min_u => .min_u,
+                .i32x4_max_s => .max_s,
+                .i32x4_max_u => .max_u,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i32x4_binop = .{
+                    .op = lane_op,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_add,
+        .i8x16_sub,
+        .i8x16_add_sat_s,
+        .i8x16_add_sat_u,
+        .i8x16_sub_sat_s,
+        .i8x16_sub_sat_u,
+        .i8x16_eq,
+        .i8x16_ne,
+        .i8x16_lt_s,
+        .i8x16_lt_u,
+        .i8x16_gt_s,
+        .i8x16_gt_u,
+        .i8x16_le_s,
+        .i8x16_le_u,
+        .i8x16_ge_s,
+        .i8x16_ge_u,
+        .i8x16_min_s,
+        .i8x16_min_u,
+        .i8x16_max_s,
+        .i8x16_max_u,
+        .i8x16_avgr_u,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const lane_op: ir.Inst.I8x16Op = switch (simd_op) {
+                .i8x16_add => .add,
+                .i8x16_sub => .sub,
+                .i8x16_add_sat_s => .add_sat_s,
+                .i8x16_add_sat_u => .add_sat_u,
+                .i8x16_sub_sat_s => .sub_sat_s,
+                .i8x16_sub_sat_u => .sub_sat_u,
+                .i8x16_eq => .eq,
+                .i8x16_ne => .ne,
+                .i8x16_lt_s => .lt_s,
+                .i8x16_lt_u => .lt_u,
+                .i8x16_gt_s => .gt_s,
+                .i8x16_gt_u => .gt_u,
+                .i8x16_le_s => .le_s,
+                .i8x16_le_u => .le_u,
+                .i8x16_ge_s => .ge_s,
+                .i8x16_ge_u => .ge_u,
+                .i8x16_min_s => .min_s,
+                .i8x16_min_u => .min_u,
+                .i8x16_max_s => .max_s,
+                .i8x16_max_u => .max_u,
+                .i8x16_avgr_u => .avgr_u,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i8x16_binop = .{
+                    .op = lane_op,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_add,
+        .i16x8_sub,
+        .i16x8_add_sat_s,
+        .i16x8_add_sat_u,
+        .i16x8_sub_sat_s,
+        .i16x8_sub_sat_u,
+        .i16x8_eq,
+        .i16x8_ne,
+        .i16x8_lt_s,
+        .i16x8_lt_u,
+        .i16x8_gt_s,
+        .i16x8_gt_u,
+        .i16x8_le_s,
+        .i16x8_le_u,
+        .i16x8_ge_s,
+        .i16x8_ge_u,
+        .i16x8_mul,
+        .i16x8_q15mulr_sat_s,
+        .i16x8_min_s,
+        .i16x8_min_u,
+        .i16x8_max_s,
+        .i16x8_max_u,
+        .i16x8_avgr_u,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const lane_op: ir.Inst.I16x8Op = switch (simd_op) {
+                .i16x8_add => .add,
+                .i16x8_sub => .sub,
+                .i16x8_add_sat_s => .add_sat_s,
+                .i16x8_add_sat_u => .add_sat_u,
+                .i16x8_sub_sat_s => .sub_sat_s,
+                .i16x8_sub_sat_u => .sub_sat_u,
+                .i16x8_eq => .eq,
+                .i16x8_ne => .ne,
+                .i16x8_lt_s => .lt_s,
+                .i16x8_lt_u => .lt_u,
+                .i16x8_gt_s => .gt_s,
+                .i16x8_gt_u => .gt_u,
+                .i16x8_le_s => .le_s,
+                .i16x8_le_u => .le_u,
+                .i16x8_ge_s => .ge_s,
+                .i16x8_ge_u => .ge_u,
+                .i16x8_mul => .mul,
+                .i16x8_q15mulr_sat_s => .q15mulr_sat_s,
+                .i16x8_min_s => .min_s,
+                .i16x8_min_u => .min_u,
+                .i16x8_max_s => .max_s,
+                .i16x8_max_u => .max_u,
+                .i16x8_avgr_u => .avgr_u,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i16x8_binop = .{
+                    .op = lane_op,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i64x2_add,
+        .i64x2_sub,
+        .i64x2_mul,
+        .i64x2_eq,
+        .i64x2_ne,
+        .i64x2_lt_s,
+        .i64x2_gt_s,
+        .i64x2_le_s,
+        .i64x2_ge_s,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const lane_op: ir.Inst.I64x2Op = switch (simd_op) {
+                .i64x2_add => .add,
+                .i64x2_sub => .sub,
+                .i64x2_mul => .mul,
+                .i64x2_eq => .eq,
+                .i64x2_ne => .ne,
+                .i64x2_lt_s => .lt_s,
+                .i64x2_gt_s => .gt_s,
+                .i64x2_le_s => .le_s,
+                .i64x2_ge_s => .ge_s,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i64x2_binop = .{
+                    .op = lane_op,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_add,
+        .f32x4_sub,
+        .f32x4_mul,
+        .f32x4_div,
+        .f32x4_min,
+        .f32x4_max,
+        .f32x4_pmin,
+        .f32x4_pmax,
+        .f32x4_eq,
+        .f32x4_ne,
+        .f32x4_lt,
+        .f32x4_gt,
+        .f32x4_le,
+        .f32x4_ge,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const lane_op: ir.Inst.F32x4Op = switch (simd_op) {
+                .f32x4_add => .add,
+                .f32x4_sub => .sub,
+                .f32x4_mul => .mul,
+                .f32x4_div => .div,
+                .f32x4_min => .min,
+                .f32x4_max => .max,
+                .f32x4_pmin => .pmin,
+                .f32x4_pmax => .pmax,
+                .f32x4_eq => .eq,
+                .f32x4_ne => .ne,
+                .f32x4_lt => .lt,
+                .f32x4_gt => .gt,
+                .f32x4_le => .le,
+                .f32x4_ge => .ge,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f32x4_binop = .{
+                    .op = lane_op,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f64x2_add,
+        .f64x2_sub,
+        .f64x2_mul,
+        .f64x2_div,
+        .f64x2_min,
+        .f64x2_max,
+        .f64x2_pmin,
+        .f64x2_pmax,
+        .f64x2_eq,
+        .f64x2_ne,
+        .f64x2_lt,
+        .f64x2_gt,
+        .f64x2_le,
+        .f64x2_ge,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const lane_op: ir.Inst.F64x2Op = switch (simd_op) {
+                .f64x2_add => .add,
+                .f64x2_sub => .sub,
+                .f64x2_mul => .mul,
+                .f64x2_div => .div,
+                .f64x2_min => .min,
+                .f64x2_max => .max,
+                .f64x2_pmin => .pmin,
+                .f64x2_pmax => .pmax,
+                .f64x2_eq => .eq,
+                .f64x2_ne => .ne,
+                .f64x2_lt => .lt,
+                .f64x2_gt => .gt,
+                .f64x2_le => .le,
+                .f64x2_ge => .ge,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f64x2_binop = .{
+                    .op = lane_op,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_shl,
+        .i32x4_shr_s,
+        .i32x4_shr_u,
+        => {
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const shift_op: ir.Inst.I32x4ShiftOp = switch (simd_op) {
+                .i32x4_shl => .shl,
+                .i32x4_shr_s => .shr_s,
+                .i32x4_shr_u => .shr_u,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i32x4_shift = .{
+                    .op = shift_op,
+                    .vector = vector,
+                    .count = count,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_shl,
+        .i16x8_shr_s,
+        .i16x8_shr_u,
+        => {
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const shift_op: ir.Inst.I16x8ShiftOp = switch (simd_op) {
+                .i16x8_shl => .shl,
+                .i16x8_shr_s => .shr_s,
+                .i16x8_shr_u => .shr_u,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i16x8_shift = .{
+                    .op = shift_op,
+                    .vector = vector,
+                    .count = count,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_shl,
+        .i8x16_shr_s,
+        .i8x16_shr_u,
+        => {
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const shift_op: ir.Inst.I8x16ShiftOp = switch (simd_op) {
+                .i8x16_shl => .shl,
+                .i8x16_shr_s => .shr_s,
+                .i8x16_shr_u => .shr_u,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i8x16_shift = .{
+                    .op = shift_op,
+                    .vector = vector,
+                    .count = count,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i64x2_shl,
+        .i64x2_shr_s,
+        .i64x2_shr_u,
+        => {
+            const count = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const shift_op: ir.Inst.I64x2ShiftOp = switch (simd_op) {
+                .i64x2_shl => .shl,
+                .i64x2_shr_s => .shr_s,
+                .i64x2_shr_u => .shr_u,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i64x2_shift = .{
+                    .op = shift_op,
+                    .vector = vector,
+                    .count = count,
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_splat => {
+            const val = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i32x4_splat = val },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_extract_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 4) return error.InvalidBytecode;
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i32x4_extract_lane = .{
+                    .vector = vector,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .i32,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_replace_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 4) return error.InvalidBytecode;
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i32x4_replace_lane = .{
+                    .vector = vector,
+                    .val = val,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_splat => {
+            const val = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f32x4_splat = val },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_extract_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 4) return error.InvalidBytecode;
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f32x4_extract_lane = .{
+                    .vector = vector,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .f32,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_replace_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 4) return error.InvalidBytecode;
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f32x4_replace_lane = .{
+                    .vector = vector,
+                    .val = val,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f64x2_splat => {
+            const val = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f64x2_splat = val },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f64x2_extract_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 2) return error.InvalidBytecode;
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f64x2_extract_lane = .{
+                    .vector = vector,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .f64,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f64x2_replace_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 2) return error.InvalidBytecode;
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .f64x2_replace_lane = .{
+                    .vector = vector,
+                    .val = val,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_splat => {
+            const val = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i8x16_splat = val },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_extract_lane_s,
+        .i8x16_extract_lane_u,
+        => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 16) return error.InvalidBytecode;
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const sign: ir.Inst.I8x16LaneSign = switch (simd_op) {
+                .i8x16_extract_lane_s => .signed,
+                .i8x16_extract_lane_u => .unsigned,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i8x16_extract_lane = .{
+                    .vector = vector,
+                    .lane = @intCast(lane_raw),
+                    .sign = sign,
+                } },
+                .dest = dest,
+                .type = .i32,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_replace_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 16) return error.InvalidBytecode;
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i8x16_replace_lane = .{
+                    .vector = vector,
+                    .val = val,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_splat => {
+            const val = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i16x8_splat = val },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_extract_lane_s,
+        .i16x8_extract_lane_u,
+        => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 8) return error.InvalidBytecode;
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const sign: ir.Inst.I16x8LaneSign = switch (simd_op) {
+                .i16x8_extract_lane_s => .signed,
+                .i16x8_extract_lane_u => .unsigned,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i16x8_extract_lane = .{
+                    .vector = vector,
+                    .lane = @intCast(lane_raw),
+                    .sign = sign,
+                } },
+                .dest = dest,
+                .type = .i32,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i16x8_replace_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 8) return error.InvalidBytecode;
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i16x8_replace_lane = .{
+                    .vector = vector,
+                    .val = val,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i64x2_splat => {
+            const val = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i64x2_splat = val },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i64x2_extract_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 2) return error.InvalidBytecode;
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i64x2_extract_lane = .{
+                    .vector = vector,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .i64,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i64x2_replace_lane => {
+            const lane_raw = try readByte(code, ip);
+            if (lane_raw >= 2) return error.InvalidBytecode;
+            const val = popValidated(vreg_stack);
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .i64x2_replace_lane = .{
+                    .vector = vector,
+                    .val = val,
+                    .lane = @intCast(lane_raw),
+                } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i32x4_relaxed_trunc_f32x4_s,
+        .i32x4_relaxed_trunc_f32x4_u,
+        .i32x4_relaxed_trunc_f64x2_s_zero,
+        .i32x4_relaxed_trunc_f64x2_u_zero,
+        => {
+            const vector = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const r_op: ir.Inst.SimdRelaxedUnaryOp = switch (simd_op) {
+                .i32x4_relaxed_trunc_f32x4_s => .i32x4_trunc_f32x4_s,
+                .i32x4_relaxed_trunc_f32x4_u => .i32x4_trunc_f32x4_u,
+                .i32x4_relaxed_trunc_f64x2_s_zero => .i32x4_trunc_f64x2_s_zero,
+                .i32x4_relaxed_trunc_f64x2_u_zero => .i32x4_trunc_f64x2_u_zero,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .simd_relaxed_unary = .{ .op = r_op, .vector = vector } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .i8x16_relaxed_swizzle,
+        .f32x4_relaxed_min,
+        .f32x4_relaxed_max,
+        .f64x2_relaxed_min,
+        .f64x2_relaxed_max,
+        .i16x8_relaxed_q15mulr_s,
+        .i16x8_relaxed_dot_i8x16_i7x16_s,
+        => {
+            const rhs = popValidated(vreg_stack);
+            const lhs = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const r_op: ir.Inst.SimdRelaxedBinaryOp = switch (simd_op) {
+                .i8x16_relaxed_swizzle => .i8x16_swizzle,
+                .f32x4_relaxed_min => .f32x4_min,
+                .f32x4_relaxed_max => .f32x4_max,
+                .f64x2_relaxed_min => .f64x2_min,
+                .f64x2_relaxed_max => .f64x2_max,
+                .i16x8_relaxed_q15mulr_s => .i16x8_q15mulr_s,
+                .i16x8_relaxed_dot_i8x16_i7x16_s => .i16x8_dot_i8x16_i7x16_s,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .simd_relaxed_binary = .{ .op = r_op, .lhs = lhs, .rhs = rhs } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        .f32x4_relaxed_madd,
+        .f32x4_relaxed_nmadd,
+        .f64x2_relaxed_madd,
+        .f64x2_relaxed_nmadd,
+        .i8x16_relaxed_laneselect,
+        .i16x8_relaxed_laneselect,
+        .i32x4_relaxed_laneselect,
+        .i64x2_relaxed_laneselect,
+        .i32x4_relaxed_dot_i8x16_i7x16_add_s,
+        => {
+            const c = popValidated(vreg_stack);
+            const b = popValidated(vreg_stack);
+            const a = popValidated(vreg_stack);
+            const dest = ir_func.newVReg();
+            const r_op: ir.Inst.SimdRelaxedTernaryOp = switch (simd_op) {
+                .f32x4_relaxed_madd => .f32x4_madd,
+                .f32x4_relaxed_nmadd => .f32x4_nmadd,
+                .f64x2_relaxed_madd => .f64x2_madd,
+                .f64x2_relaxed_nmadd => .f64x2_nmadd,
+                .i8x16_relaxed_laneselect => .i8x16_laneselect,
+                .i16x8_relaxed_laneselect => .i16x8_laneselect,
+                .i32x4_relaxed_laneselect => .i32x4_laneselect,
+                .i64x2_relaxed_laneselect => .i64x2_laneselect,
+                .i32x4_relaxed_dot_i8x16_i7x16_add_s => .i32x4_dot_i8x16_i7x16_add_s,
+                else => unreachable,
+            };
+            try ir_func.getBlock(current_block).append(.{
+                .op = .{ .simd_relaxed_ternary = .{ .op = r_op, .a = a, .b = b, .c = c } },
+                .dest = dest,
+                .type = .v128,
+            });
+            try vreg_stack.append(allocator, dest);
+        },
+        else => {
+            if (!@import("../config.zig").unikraft_jit) std.debug.print("wamrc: unsupported SIMD opcode 0x{X}\n", .{@backingInt(simd_op)});
+            return error.UnsupportedOpcode;
+        },
+    }
+}
+
+pub fn skipSimdOperands(code: []const u8, ip: *usize) LowerError!void {
+    return validation.skipSimdOperands(code, ip);
+}

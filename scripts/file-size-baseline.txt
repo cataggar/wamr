@@ -1,11 +1,11 @@
 # Grandfathered src/**/*.zig files over the 2000-line hard limit (path<TAB>max_lines).
 # See scripts/file_size_ratchet.zig. Ceilings may only go down; raising one needs review.
-src/compiler/codegen/aarch64/compile.zig	21324
+src/compiler/codegen/aarch64/compile.zig	21935
 src/compiler/codegen/aarch64/emit.zig	5260
-src/compiler/codegen/x86_64/compile.zig	11856
+src/compiler/codegen/x86_64/compile.zig	11864
 src/compiler/codegen/x86_64/emit.zig	2340
 src/compiler/frontend.zig	8095
-src/compiler/ir/analysis.zig	4161
+src/compiler/ir/analysis.zig	4195
 src/compiler/ir/passes.zig	19709
 src/compiler/ir/regalloc.zig	2769
 src/compiler/ir/verifier.zig	2707
@@ -21,7 +21,7 @@ src/main.zig	2695
 src/runtime/aot/runtime.zig	6803
 src/runtime/common/types.zig	2036
 src/runtime/interpreter/interp.zig	5510
-src/runtime/interpreter/loader.zig	4873
+src/runtime/interpreter/loader.zig	5065
 src/tests/differential.zig	5407
 src/tests/simd_bench_runner.zig	5288
 src/tests/spec_json_runner.zig	2303

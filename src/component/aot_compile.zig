@@ -760,6 +760,18 @@ pub const LazyCompileDriver = struct {
                         // points.
                         .cancel_points = self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
                         .fuel_points = self.lazy_out.fuel_points,
+                        .func_types = self.lazy_out.ir_module.func_types.items,
+                        .func_type_indices = self.lazy_out.ir_module.func_type_indices.items,
+                        .global_types = self.lazy_out.ir_module.global_types,
+                        .declared_results = result_types: {
+                            const func_idx = self.lazy_out.ir_module.import_count + @as(u32, @intCast(local_idx));
+                            const type_indices = self.lazy_out.ir_module.func_type_indices.items;
+                            const func_types = self.lazy_out.ir_module.func_types.items;
+                            if (func_idx >= type_indices.len) break :result_types null;
+                            const type_idx = type_indices[@intCast(func_idx)];
+                            if (type_idx >= func_types.len) break :result_types null;
+                            break :result_types func_types[@intCast(type_idx)].results;
+                        },
                         .guard_page_bounds_elision = !self.lazy_out.ir_module.has_memory64 and
                             !self.lazy_out.ir_module.has_shared_memory and
                             @sizeOf(usize) == 8 and
@@ -787,16 +799,26 @@ pub const LazyCompileDriver = struct {
             // `via_funcptrs`-style indirect local-call lowering yet, so
             // `compileFunctionWithGlobalOffsetsPublic` never needs to
             // handle call patches here.
-            .aarch64 => aarch64_compile.compileFunctionWithSandboxOptionsPublic(
-                func,
-                self.lazy_out.ir_module.import_count,
-                self.lazy_out.ir_module.global_offsets orelse &.{},
-                self.lazy_out.ir_module.has_memory64,
-                self.lazy_out.ir_module.has_shared_memory,
-                self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
-                self.lazy_out.fuel_points,
-                self.allocator,
-            ) catch |err| {
+            .aarch64 => blk: {
+                const flat_func_idx = @as(usize, self.lazy_out.ir_module.import_count) + local_idx;
+                if (flat_func_idx >= self.lazy_out.ir_module.func_type_indices.items.len)
+                    return error.CodeMappingFailed;
+                const type_idx: usize = @intCast(self.lazy_out.ir_module.func_type_indices.items[flat_func_idx]);
+                if (type_idx >= self.lazy_out.ir_module.func_types.items.len)
+                    return error.CodeMappingFailed;
+                break :blk aarch64_compile.compileFunctionWithSandboxOptionsPublic(
+                    func,
+                    self.lazy_out.ir_module.import_count,
+                    self.lazy_out.ir_module.global_types,
+                    self.lazy_out.ir_module.global_offsets,
+                    self.lazy_out.ir_module.func_types.items[type_idx].results,
+                    self.lazy_out.ir_module.has_memory64,
+                    self.lazy_out.ir_module.has_shared_memory,
+                    self.lazy_out.cancel_points or self.lazy_out.ir_module.spawns_threads,
+                    self.lazy_out.fuel_points,
+                    self.allocator,
+                );
+            } catch |err| {
                 std.log.err("lazy-JIT spike: compiling deferred aarch64 function {d} failed: {s}", .{ local_idx, @errorName(err) });
                 return error.CodeMappingFailed;
             },

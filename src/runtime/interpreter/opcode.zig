@@ -913,8 +913,88 @@ pub const SimdOpcode = enum(u32) {
     f64x2_convert_low_i32x4_s = 0xFE,
     f64x2_convert_low_i32x4_u = 0xFF,
 
+    // ──── Relaxed SIMD (0x100–0x113) ────
+    i8x16_relaxed_swizzle = 0x100,
+    i32x4_relaxed_trunc_f32x4_s = 0x101,
+    i32x4_relaxed_trunc_f32x4_u = 0x102,
+    i32x4_relaxed_trunc_f64x2_s_zero = 0x103,
+    i32x4_relaxed_trunc_f64x2_u_zero = 0x104,
+    f32x4_relaxed_madd = 0x105,
+    f32x4_relaxed_nmadd = 0x106,
+    f64x2_relaxed_madd = 0x107,
+    f64x2_relaxed_nmadd = 0x108,
+    i8x16_relaxed_laneselect = 0x109,
+    i16x8_relaxed_laneselect = 0x10A,
+    i32x4_relaxed_laneselect = 0x10B,
+    i64x2_relaxed_laneselect = 0x10C,
+    f32x4_relaxed_min = 0x10D,
+    f32x4_relaxed_max = 0x10E,
+    f64x2_relaxed_min = 0x10F,
+    f64x2_relaxed_max = 0x110,
+    i16x8_relaxed_q15mulr_s = 0x111,
+    i16x8_relaxed_dot_i8x16_i7x16_s = 0x112,
+    i32x4_relaxed_dot_i8x16_i7x16_add_s = 0x113,
+
     _,
 };
+
+pub fn isValidSimdSubopcode(sub: u32) bool {
+    return switch (sub) {
+        0x00...0x99,
+        0x9B...0xA1,
+        0xA3,
+        0xA4,
+        0xA7...0xAE,
+        0xB1,
+        0xB5...0xBA,
+        0xBC...0xC1,
+        0xC3,
+        0xC4,
+        0xC7...0xCE,
+        0xD1,
+        0xD5...0xE1,
+        0xE3...0xED,
+        0xEF...0x113,
+        => true,
+        else => false,
+    };
+}
+
+pub fn simdMemoryNaturalAlignment(sub: u32) ?u32 {
+    return switch (sub) {
+        0x00, 0x0B => 4,
+        0x01...0x06 => 3,
+        0x07, 0x54, 0x58 => 0,
+        0x08, 0x55, 0x59 => 1,
+        0x09, 0x56, 0x5A, 0x5C => 2,
+        0x0A, 0x57, 0x5B, 0x5D => 3,
+        else => null,
+    };
+}
+
+pub fn simdLaneCount(sub: u32) ?u8 {
+    return switch (sub) {
+        0x15...0x17, 0x54, 0x58 => 16,
+        0x18...0x1A, 0x55, 0x59 => 8,
+        0x1B, 0x1C, 0x1F, 0x20, 0x56, 0x5A => 4,
+        0x1D, 0x1E, 0x21, 0x22, 0x57, 0x5B => 2,
+        else => null,
+    };
+}
+
+test "SIMD subopcode validation matches declared and reserved values" {
+    inline for (@typeInfo(SimdOpcode).@"enum".field_values) |value| {
+        try std.testing.expect(isValidSimdSubopcode(value));
+    }
+    const reserved = [_]u32{
+        0x9A,  0xA2, 0xA5, 0xA6, 0xAF, 0xB0, 0xB2, 0xB3, 0xB4, 0xBB,
+        0xC2,  0xC5, 0xC6, 0xCF, 0xD0, 0xD2, 0xD3, 0xD4, 0xE2, 0xEE,
+        0x114,
+    };
+    for (reserved) |sub| {
+        try std.testing.expect(!isValidSimdSubopcode(sub));
+    }
+}
 
 /// Extended opcodes after the 0xFE prefix byte (threads / atomics).
 pub const AtomicOpcode = enum(u32) {

@@ -654,6 +654,22 @@ pub fn build(b: *std.Build) void {
     });
     wabt_module.addImport("build_options", wabt_build_options.createModule());
 
+    // Keep the repository-wide WAST runner on the compatible WABT revision.
+    // Only SIMD lane-memory WAT uses the newer parser that fixes align=N
+    // encoding for v128.load/store*_lane.
+    const wabt_simd_dep = b.dependency("wabt_simd", .{
+        .target = target,
+        .optimize = .safe,
+    });
+    const wabt_simd_module = b.createModule(.{
+        .root_source_file = wabt_simd_dep.path("src/root.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    const wabt_simd_build_options = b.addOptions();
+    wabt_simd_build_options.addOption([]const u8, "version", "v3.0.0-dev.4-simd-lane-fix");
+    wabt_simd_module.addImport("build_options", wabt_simd_build_options.createModule());
+
     const wabt_host_module = b.createModule(.{
         .root_source_file = wabt_dep.path("src/root.zig"),
         .target = b.graph.host,
@@ -1021,6 +1037,7 @@ pub fn build(b: *std.Build) void {
     spec_runner_module.addImport("config", config_module);
     spec_runner_module.addImport("wamr", lib_module);
     spec_runner_module.addImport("wabt", wabt_module);
+    spec_runner_module.addImport("wabt_simd", wabt_simd_module);
 
     const spec_runner_exe = b.addExecutable(.{
         .name = "spec-test-runner",
@@ -2314,6 +2331,21 @@ pub fn build(b: *std.Build) void {
         .filters = &.{ "unary NaN", "SIMD sqrt NaN classification" },
     });
     simd_nan_step.dependOn(&b.addRunArtifact(simd_nan_tests).step);
+
+    const simd_aot_spec_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/simd_aot_spec_test.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    simd_aot_spec_module.addImport("config", config_module);
+    simd_aot_spec_module.addImport("wamr", lib_module);
+    simd_aot_spec_module.addImport("wabt", wabt_module);
+    simd_aot_spec_module.addImport("wabt_simd", wabt_simd_module);
+    const simd_aot_spec_tests = b.addTest(.{ .root_module = simd_aot_spec_module });
+    const simd_aot_spec_step = b.step("test-simd-aot-spec", "Run all 66 SIMD-128 & Relaxed-SIMD spec wast files in native AOT mode");
+    simd_aot_spec_step.dependOn(&b.addRunArtifact(simd_aot_spec_tests).step);
+    const simd_aot_unit_tests = b.addTest(.{ .root_module = simd_aot_spec_module, .filters = &.{"native AOT SIMD-128:"} });
+    test_step.dependOn(&b.addRunArtifact(simd_aot_unit_tests).step);
 
     // #694: regression test for active elem segments referencing
     // funcidx ≥ 256 (was capped by a fixed 256-entry buffer in
