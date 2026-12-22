@@ -727,8 +727,10 @@ test "WAMR_JIT_OSR selects the OSR mode" {
     defer env.deinit();
     const default = jit_tiering.osrModeFromEnv(&env);
     for ([_]struct { []const u8, jit_tiering.OsrMode }{
-        .{ "1", .on },        .{ "true", .on }, .{ "0", .off },    .{ "false", .off },
-        .{ "force", .force }, .{ "", default }, .{ "2", default },
+        .{ "1", .on },      .{ "true", .on },     .{ "on", .on },       .{ "ON", .on },
+        .{ "0", .off },     .{ "false", .off },   .{ "off", .off },     .{ "Off", .off },
+        .{ "False", .off }, .{ "", .off },        .{ "Force", .force }, .{ "force", .force },
+        .{ "2", default },  .{ "offf", default },
     }) |case| {
         try env.put("WAMR_JIT_OSR", case[0]);
         try std.testing.expectEqual(case[1], jit_tiering.osrModeFromEnv(&env));

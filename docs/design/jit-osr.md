@@ -8,9 +8,11 @@ OSR exists only where the baseline tier does: x86_64, `-Djit=true`, `WAMR_JIT_TI
 
 | `WAMR_JIT_OSR` | Effect |
 |---|---|
-| unset, `1`, `true` | on |
-| `0`, `false` | off: the pre-OSR shared hotness counter at outermost loop headers |
+| unset, `on`, `1`, `true` | on |
+| `off`, `0`, `false`, empty | off: the pre-OSR shared hotness counter at outermost loop headers |
 | `force` | testing aid: every activation blocks at its `WAMR_JIT_TIER1_THRESHOLD`-th loop header until the variant is compiled, then transfers; whole functions are never promoted |
+
+Values are case-insensitive. Anything else prints a warning and means the default.
 
 ## Pieces
 

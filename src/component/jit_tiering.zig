@@ -55,15 +55,27 @@ pub fn tier1ThresholdFromEnv(env: *const std.process.Environ.Map) i32 {
 /// AOT runtime into freestanding builds.
 pub const OsrMode = @import("../runtime/aot/osr.zig").Mode;
 
-/// `WAMR_JIT_OSR`: `1` / `0` turn on-stack replacement on and off (default on);
-/// `force` makes every eligible activation transfer deterministically (testing
-/// aid). See docs/design/jit-osr.md.
+/// The variable is read more than once per run; report a bad value only once.
+var warned_osr_value: std.atomic.Value(bool) = .init(false);
+
+/// `WAMR_JIT_OSR`: `on` / `1` / `true` and `off` / `0` / `false` turn on-stack
+/// replacement on and off (default on). An empty value means off, as for
+/// `WAMR_JIT_FULL_OPT`. `force` makes every eligible activation transfer
+/// deterministically (testing aid). See docs/design/jit-osr.md.
 pub fn osrModeFromEnv(env: *const std.process.Environ.Map) OsrMode {
     const default: OsrMode = .on;
     const raw = env.get("WAMR_JIT_OSR") orelse return default;
-    if (std.mem.eql(u8, raw, "force")) return .force;
-    if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "true")) return .on;
-    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "false")) return .off;
+    const settings = [_]struct { []const u8, OsrMode }{
+        .{ "on", .on },   .{ "1", .on },        .{ "true", .on },
+        .{ "off", .off }, .{ "0", .off },       .{ "false", .off },
+        .{ "", .off },    .{ "force", .force },
+    };
+    for (settings) |setting| {
+        if (std.ascii.eqlIgnoreCase(raw, setting[0])) return setting[1];
+    }
+    if (!warned_osr_value.swap(true, .monotonic)) {
+        std.log.warn("WAMR_JIT_OSR='{s}' is not one of on|off|1|0|true|false|force; using the default ({t})", .{ raw, default });
+    }
     return default;
 }
 
