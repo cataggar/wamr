@@ -129,6 +129,7 @@ Once you have a minimal reproducer (ideally <10 lines of C):
      - `emitMemBoundsCheck` / `emitMemBoundsCheckDynamic`: clobbers **r11**, r10, rax, param_regs[0]
      - `emitOobCmpAndTrap`: clobbers r10→param_regs[0], rax
      - `emitCallIndirectSigCheck`: clobbers **rcx**, **r11**
+   - Is every register the handler writes listed for that op in `gpr_constraints.zig` (`traits`)? Only rax and rcx are free to use without declaring them; a missing entry lets the allocator keep a live value in a register the handler destroys.
 
 ### Phase 4: Fix and Verify
 

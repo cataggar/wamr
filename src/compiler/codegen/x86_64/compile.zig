@@ -42,19 +42,11 @@ const param_regs = if (builtin.os.tag == .windows)
 else
     [_]emit.Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 }; // SysV
 
-/// Caller-saved allocatable registers that must be saved/restored around calls.
-/// On Win64: rdx, r8, r9 are volatile. rsi, rdi are callee-saved.
-/// On SysV: rdx, rsi, rdi, r8, r9 are all volatile.
-/// Caller-saved allocatable registers that must be saved/restored around calls.
-/// Since our generated functions don't preserve callee-saved registers in their
-/// prologues, ALL allocatable registers must be treated as caller-saved.
-const caller_saved_alloc = [_]emit.Reg{ .rdx, .rsi, .rdi, .r8, .r9 };
-
 /// Callee-saved allocatable registers preserved in prologue/epilogue.
 /// rbx, r12-r15 are callee-saved on both Win64 and SysV.
 /// On Win64, rsi and rdi are also callee-saved per the ABI; compiled functions
 /// must save/restore them if used. On SysV they're caller-saved (handled
-/// at call sites via caller_saved_alloc), so no prologue work is needed for them.
+/// at call sites), so no prologue work is needed for them.
 const callee_saved_alloc = if (builtin.os.tag == .windows)
     [_]emit.Reg{ .rbx, .rsi, .rdi, .r12, .r13, .r14, .r15 }
 else
@@ -1991,6 +1983,10 @@ const verifier = @import("../../ir/verifier.zig");
 const local_init = @import("../../ir/local_init.zig");
 const VRegMap = @import("../../ir/vreg_map.zig").VRegMap;
 const range_split = @import("../../ir/range_split.zig");
+const gpr_constraints = @import("gpr_constraints.zig");
+const gpr_split = @import("gpr_split.zig");
+const gpr_split_check = @import("gpr_split_check.zig");
+const gpr_apply = @import("gpr_edits.zig");
 
 /// x86-64 allocatable GPR set: rdx(2), rsi(6), rdi(7), r8(8), r9(9),
 /// r12(12), r13(13), r14(14). `rbx`(3) is permanently pinned to
@@ -2063,42 +2059,53 @@ fn x86_64_reg_clobber_mask(reg: emit.Reg) u64 {
     return @as(u64, 1) << @as(u6, @intCast(idx));
 }
 
-/// Hint indices for `param_regs[0..]`. Slots that map to non-allocatable
-/// registers (rcx on SysV, rcx on Win64 since param_regs[0]=rcx is
-/// non-allocatable) are null.
-///
-/// SysV: rdi(idx 2), rsi(idx 1), rdx(idx 0), rcx(null), r8(idx 3), r9(idx 4)
-/// Win64: rcx(null), rdx(idx 0), r8(idx 3), r9(idx 4)
-const param_reg_hint_idx: [param_regs.len]?u8 = blk: {
-    var t: [param_regs.len]?u8 = undefined;
-    for (param_regs, 0..) |r, i| t[i] = x86_64_alloc_idx(r);
-    break :blk t;
-};
-
-/// Hint allocator index for the i-th wasm-call argument (which lands in
-/// `param_regs[i + 1]`). Returns null when the slot maps to a non-allocatable
-/// register or when `i` is out of range.
-fn callArgHintIdx(arg_index: u32) ?u8 {
-    if (arg_index + 1 >= param_regs.len) return null;
-    return param_reg_hint_idx[arg_index + 1];
+/// Constraint-table view of `reg_set` for the scalar allocator.
+fn gprEnv(reg_set: regalloc.RegSet, options: FunctionCompileOptions) gpr_constraints.Env {
+    var env: gpr_constraints.Env = .{
+        .regs = reg_set.alloc_regs,
+        .callee_saved = 0,
+        .call_clobbered = 0,
+        .guard_page_bounds_elision = options.guard_page_bounds_elision,
+        .small_bulk_len = small_bulk_mem_max_len,
+    };
+    for (reg_set.callee_saved_indices) |i| env.callee_saved |= gpr_constraints.bit(i);
+    for (reg_set.caller_saved_indices) |i| env.call_clobbered |= gpr_constraints.bit(i);
+    for (param_regs[1..], 0..) |r, i| env.arg_regs[i] = env.index(r);
+    return env;
 }
 
-/// Append a hint for each wasm call argument that maps to an allocatable
-/// `param_regs[i + 1]` on the current ABI. Args targeting non-allocatable
-/// registers (rcx on SysV at args[2]) are skipped.
-fn addCallArgHints(
-    list: *std.ArrayList(regalloc.Hint),
+/// By vreg: whether it needs a general-purpose register or a scalar slot.
+/// Covers every definition; a vreg beyond the end is never defined.
+fn gprCandidates(
+    func: *const ir.IrFunction,
+    suppress_iconst: *const std.AutoHashMap(ir.VReg, void),
+    fused_cmp_br_if: *const std.AutoHashMap(ir.VReg, u4),
     allocator: std.mem.Allocator,
-    args: []const ir.VReg,
-) !void {
-    const max_reg_slots: u32 = @as(u32, @intCast(param_regs.len)) - 1;
-    const max_args: u32 = @min(@as(u32, @intCast(args.len)), max_reg_slots);
-    var i: u32 = 0;
-    while (i < max_args) : (i += 1) {
-        if (callArgHintIdx(i)) |idx| {
-            try list.append(allocator, .{ .vreg = args[i], .reg_idx = idx });
+) ![]bool {
+    var len: usize = func.next_vreg;
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |inst| {
+            if (inst.dest) |d| len = @max(len, d + 1);
+            if (inst.op == .parallel_copy) {
+                for (inst.op.parallel_copy) |p| len = @max(len, p.dst + 1);
+            }
         }
     }
+    const result = try allocator.alloc(bool, len);
+    @memset(result, false);
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |inst| {
+            if (inst.dest) |d| result[d] = inst.type != .v128;
+            if (inst.op == .parallel_copy) {
+                for (inst.op.parallel_copy) |p| result[p.dst] = p.ty != .v128;
+            }
+        }
+    }
+    var folded = suppress_iconst.keyIterator();
+    while (folded.next()) |v| result[v.*] = false;
+    var fused = fused_cmp_br_if.keyIterator();
+    while (fused.next()) |v| result[v.*] = false;
+    return result;
 }
 
 /// Build the per-function `RegSet` for x86-64. `local_count` determines
@@ -2325,392 +2332,6 @@ fn intCmpCc(op: ir.Inst.Op) ?u4 {
         .ge_u => 0x3, // AE
         else => null,
     };
-}
-
-fn instReadsVRegX86(inst: ir.Inst, target: ir.VReg) bool {
-    const Ctx = struct {
-        target: ir.VReg,
-        found: bool = false,
-        fn visit(ctx: *@This(), v: ir.VReg) error{}!void {
-            if (v == ctx.target) ctx.found = true;
-        }
-    };
-    var ctx: Ctx = .{ .target = target };
-    range_split.forEachUseInst(inst, &ctx, Ctx.visit) catch unreachable;
-    return ctx.found;
-}
-
-fn instAllowsDestOperandOverlapX86(inst: ir.Inst, src_vreg: ir.VReg) bool {
-    return switch (inst.op) {
-        .add,
-        .sub,
-        .mul,
-        .@"and",
-        .@"or",
-        .xor,
-        .shl,
-        .shr_s,
-        .shr_u,
-        .rotl,
-        .rotr,
-        => |b| (b.lhs == src_vreg and b.rhs != src_vreg),
-        .wrap_i64,
-        .reinterpret,
-        .extend8_s,
-        .extend16_s,
-        .extend32_s,
-        .extend_i32_s,
-        .extend_i32_u,
-        => |un| un == src_vreg,
-        else => false,
-    };
-}
-
-fn vregsInterfereX86(
-    u: ir.VReg,
-    v: ir.VReg,
-    func: *const ir.IrFunction,
-    liveness: *const analysis.Liveness,
-) bool {
-    if (u == v) return false;
-    if (liveness.bothLiveIn(u, v)) return true;
-    var shared = liveness.sharedBlocks(u, v);
-    while (shared.next()) |bid| {
-        const bl = liveness.get(bid).?;
-        const insts = func.blocks.items[bid].instructions.items;
-        var maybe_equiv_copy_idx: ?usize = null;
-        for (insts, 0..) |inst, c_idx| {
-            if (inst.op == .parallel_copy) {
-                var has_uv_copy = false;
-                var other_clobber = false;
-                for (inst.op.parallel_copy) |pp| {
-                    if ((pp.dst == u and pp.src == v) or (pp.dst == v and pp.src == u)) {
-                        has_uv_copy = true;
-                    } else if (pp.dst == u or pp.dst == v) {
-                        other_clobber = true;
-                    }
-                }
-                if (has_uv_copy and !other_clobber) {
-                    var post_clobber = false;
-                    for (insts[c_idx + 1 ..]) |aft| {
-                        if (aft.dest == u or aft.dest == v or aft.op == .parallel_copy) {
-                            post_clobber = true;
-                            break;
-                        }
-                    }
-                    if (!post_clobber) {
-                        maybe_equiv_copy_idx = c_idx;
-                    }
-                }
-            }
-        }
-
-        var u_live = bl.live_out.contains(u);
-        var v_live = bl.live_out.contains(v);
-        if (u_live and v_live and maybe_equiv_copy_idx == null) return true;
-
-        var idx = insts.len;
-        while (idx > 0) {
-            idx -= 1;
-            const inst = insts[idx];
-            if (inst.op == .parallel_copy) {
-                const pairs = inst.op.parallel_copy;
-                for (pairs) |pp| {
-                    if (pp.dst == u and pp.src != v and v_live) return true;
-                    if (pp.dst == v and pp.src != u and u_live) return true;
-                }
-                for (pairs) |pp| {
-                    if (pp.dst == u) u_live = false;
-                    if (pp.dst == v) v_live = false;
-                }
-                for (pairs) |pp| {
-                    if (pp.src == u) u_live = true;
-                    if (pp.src == v) v_live = true;
-                }
-                if (u_live and v_live) return true;
-            } else {
-                const reads_u = instReadsVRegX86(inst, u);
-                const reads_v = instReadsVRegX86(inst, v);
-                if (inst.dest) |d| {
-                    if (d == u and (v_live or (reads_v and !instAllowsDestOperandOverlapX86(inst, v)))) return true;
-                    if (d == v and (u_live or (reads_u and !instAllowsDestOperandOverlapX86(inst, u)))) return true;
-                    if (d == u) u_live = false;
-                    if (d == v) v_live = false;
-                }
-                if (reads_u) u_live = true;
-                if (reads_v) v_live = true;
-                if (u_live and v_live and (maybe_equiv_copy_idx == null or idx < maybe_equiv_copy_idx.?)) return true;
-            }
-        }
-    }
-    return false;
-}
-
-/// Post-allocation 2-address move coalescing for x86_64 (#798).
-/// Retargets `ch.dest` to `ch.src`'s physical register `r_s` when `ch.src` dies
-/// at the exact instruction that defines `ch.dest` (`src_range.end == dest_range.start`)
-/// or when `ch.allow_dest_overlap` is proven safe, and no other interval on the
-/// target register touches the moving range (preserving x86_64's 2-address
-/// `dr != rhs_reg` invariant).
-fn coalesceX86Moves(
-    allocator: std.mem.Allocator,
-    result: *regalloc.AllocResult,
-    reg_set: regalloc.RegSet,
-    clobbers: []const regalloc.ClobberPoint,
-    ranges: []const analysis.LiveRange,
-    copy_hints: []const regalloc.CopyHint,
-    func_opt: ?*const ir.IrFunction,
-    liveness_opt_ptr: ?*?analysis.Liveness,
-) !void {
-    if (copy_hints.len == 0) return;
-
-    var range_idx = std.AutoHashMap(ir.VReg, usize).init(allocator);
-    defer range_idx.deinit();
-    try range_idx.ensureTotalCapacity(@intCast(ranges.len));
-    for (ranges, 0..) |r, i| range_idx.putAssumeCapacity(r.vreg, i);
-
-    const Interval = struct {
-        vreg: ir.VReg,
-        start: u32,
-        end: u32,
-    };
-    var per_reg = std.AutoHashMap(regalloc.PhysReg, std.ArrayList(Interval)).init(allocator);
-    defer {
-        var it = per_reg.iterator();
-        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
-        per_reg.deinit();
-    }
-    {
-        var it = result.assignments.iterator();
-        while (it.next()) |entry| {
-            const vreg = entry.key_ptr.*;
-            const alloc = entry.value_ptr.*;
-            switch (alloc) {
-                .reg => |r| {
-                    const ridx = range_idx.get(vreg) orelse continue;
-                    const range = ranges[ridx];
-                    const gop = try per_reg.getOrPut(r);
-                    if (!gop.found_existing) gop.value_ptr.* = .empty;
-                    try gop.value_ptr.append(allocator, .{
-                        .vreg = vreg,
-                        .start = range.start,
-                        .end = range.end,
-                    });
-                },
-                .stack => {},
-            }
-        }
-    }
-
-    var pinned = std.AutoHashMap(ir.VReg, void).init(allocator);
-    defer pinned.deinit();
-
-    const Helper = struct {
-        fn tryMove(
-            alloc_inner: std.mem.Allocator,
-            res: *regalloc.AllocResult,
-            rset: regalloc.RegSet,
-            clobs: []const regalloc.ClobberPoint,
-            rngs: []const analysis.LiveRange,
-            ridx_map: *const std.AutoHashMap(ir.VReg, usize),
-            preg_map: *std.AutoHashMap(regalloc.PhysReg, std.ArrayList(Interval)),
-            moving_vreg: ir.VReg,
-            partner_vreg: ir.VReg,
-            from_reg: regalloc.PhysReg,
-            to_reg: regalloc.PhysReg,
-            allow_partner_overlap: bool,
-            f_opt: ?*const ir.IrFunction,
-            lv_opt_ptr: ?*?analysis.Liveness,
-        ) !bool {
-            const moving_ridx = ridx_map.get(moving_vreg) orelse return false;
-            const moving_range = rngs[moving_ridx];
-            const to_alloc_idx: u8 = blk: {
-                for (rset.alloc_regs, 0..) |p, i| {
-                    if (p == to_reg) break :blk @intCast(i);
-                }
-                return false;
-            };
-            for (clobs) |cp| {
-                if (cp.pos > moving_range.start and cp.pos < moving_range.end) {
-                    if ((cp.regs_clobbered & (@as(u64, 1) << @intCast(to_alloc_idx))) != 0) {
-                        return false;
-                    }
-                } else if (cp.pos >= moving_range.end) break;
-            }
-            const to_list_ptr = preg_map.getPtr(to_reg) orelse return false;
-            for (to_list_ptr.items) |iv| {
-                if (iv.vreg == moving_vreg) continue;
-                if (iv.vreg == partner_vreg) {
-                    if (!allow_partner_overlap and iv.start < moving_range.end and moving_range.start < iv.end) {
-                        return false;
-                    }
-                } else {
-                    if (iv.start <= moving_range.end and moving_range.start <= iv.end) {
-                        if (allow_partner_overlap and f_opt != null and lv_opt_ptr != null) {
-                            if (lv_opt_ptr.?.* == null) {
-                                lv_opt_ptr.?.* = try analysis.computeLiveness(f_opt.?, alloc_inner);
-                            }
-                            if (!vregsInterfereX86(moving_vreg, iv.vreg, f_opt.?, &lv_opt_ptr.?.*.?)) {
-                                const span_start = @min(moving_range.start, iv.start);
-                                const span_end = @max(moving_range.end, iv.end);
-                                var clobbered = false;
-                                for (clobs) |cp| {
-                                    if (cp.pos > span_start and cp.pos < span_end) {
-                                        if ((cp.regs_clobbered & (@as(u64, 1) << @intCast(to_alloc_idx))) != 0) {
-                                            clobbered = true;
-                                            break;
-                                        }
-                                    } else if (cp.pos >= span_end) break;
-                                }
-                                if (!clobbered) continue;
-                            }
-                        }
-                        return false;
-                    }
-                }
-            }
-            if (preg_map.getPtr(from_reg)) |from_list_ptr| {
-                for (from_list_ptr.items, 0..) |iv, i| {
-                    if (iv.vreg == moving_vreg) {
-                        _ = from_list_ptr.swapRemove(i);
-                        break;
-                    }
-                }
-            }
-            try to_list_ptr.append(alloc_inner, .{
-                .vreg = moving_vreg,
-                .start = moving_range.start,
-                .end = moving_range.end,
-            });
-            try res.assignments.put(moving_vreg, .{ .reg = to_reg });
-            return true;
-        }
-    };
-
-    for (copy_hints) |ch| {
-        const dest_alloc = result.assignments.get(ch.dest) orelse continue;
-        const src_alloc = result.assignments.get(ch.src) orelse continue;
-        if (dest_alloc != .reg or src_alloc != .reg) continue;
-        const r_d = dest_alloc.reg;
-        const r_s = src_alloc.reg;
-        if (r_d == r_s) {
-            try pinned.put(ch.dest, {});
-            try pinned.put(ch.src, {});
-            continue;
-        }
-
-        const dest_range_idx = range_idx.get(ch.dest) orelse continue;
-        const src_range_idx = range_idx.get(ch.src) orelse continue;
-        const dest_range = ranges[dest_range_idx];
-        const src_range = ranges[src_range_idx];
-        if (!ch.allow_dest_overlap and src_range.end != dest_range.start) continue;
-
-        const dest_pinned = pinned.contains(ch.dest);
-        const src_pinned = pinned.contains(ch.src);
-        var did_coalesce = false;
-        if (ch.allow_dest_overlap) {
-            const dest_span = dest_range.end -| dest_range.start;
-            const src_span = src_range.end -| src_range.start;
-            if (dest_span >= src_span) {
-                if (!src_pinned) {
-                    did_coalesce = try Helper.tryMove(
-                        allocator,
-                        result,
-                        reg_set,
-                        clobbers,
-                        ranges,
-                        &range_idx,
-                        &per_reg,
-                        ch.src,
-                        ch.dest,
-                        r_s,
-                        r_d,
-                        true,
-                        func_opt,
-                        liveness_opt_ptr,
-                    );
-                }
-                if (!did_coalesce and !dest_pinned) {
-                    did_coalesce = try Helper.tryMove(
-                        allocator,
-                        result,
-                        reg_set,
-                        clobbers,
-                        ranges,
-                        &range_idx,
-                        &per_reg,
-                        ch.dest,
-                        ch.src,
-                        r_d,
-                        r_s,
-                        true,
-                        func_opt,
-                        liveness_opt_ptr,
-                    );
-                }
-            } else {
-                if (!dest_pinned) {
-                    did_coalesce = try Helper.tryMove(
-                        allocator,
-                        result,
-                        reg_set,
-                        clobbers,
-                        ranges,
-                        &range_idx,
-                        &per_reg,
-                        ch.dest,
-                        ch.src,
-                        r_d,
-                        r_s,
-                        true,
-                        func_opt,
-                        liveness_opt_ptr,
-                    );
-                }
-                if (!did_coalesce and !src_pinned) {
-                    did_coalesce = try Helper.tryMove(
-                        allocator,
-                        result,
-                        reg_set,
-                        clobbers,
-                        ranges,
-                        &range_idx,
-                        &per_reg,
-                        ch.src,
-                        ch.dest,
-                        r_s,
-                        r_d,
-                        true,
-                        func_opt,
-                        liveness_opt_ptr,
-                    );
-                }
-            }
-        } else {
-            if (!dest_pinned) {
-                did_coalesce = try Helper.tryMove(
-                    allocator,
-                    result,
-                    reg_set,
-                    clobbers,
-                    ranges,
-                    &range_idx,
-                    &per_reg,
-                    ch.dest,
-                    ch.src,
-                    r_d,
-                    r_s,
-                    false,
-                    func_opt,
-                    liveness_opt_ptr,
-                );
-            }
-        }
-        if (did_coalesce) {
-            try pinned.put(ch.dest, {});
-            try pinned.put(ch.src, {});
-        }
-    }
 }
 
 fn instPreservesRflags(inst: ir.Inst) bool {
@@ -4196,10 +3817,8 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     var fused_cmp_br_if = try buildFusedCmpBrIf(func, &suppress_iconst, allocator);
     defer fused_cmp_br_if.deinit();
 
-    // Collect clobber points and ABI register hints in a single walk.
-    // Hints steer call-arg vregs into their target `param_regs[i+1]` so
-    // emitCallRegArgMoves emits no inter-vreg movs. Hints are advisory:
-    // unsafe / unavailable hints are silently ignored by the allocator.
+    // Clobber points for the vector allocator and the spill diagnostics; the
+    // scalar allocator derives its own from `gpr_constraints.traits`.
     // Uses block_order so numbering matches live-range computation.
     var vreg_types_opt: ?std.AutoHashMap(ir.VReg, ir.IrType) = if (has_v128) try simd_abi.buildVregTypes(func, allocator) else null;
     defer if (vreg_types_opt) |*vt| vt.deinit();
@@ -4212,10 +3831,6 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     }
     var clobber_is_full_call: std.ArrayList(bool) = .empty;
     defer clobber_is_full_call.deinit(allocator);
-    var hint_points: std.ArrayList(regalloc.Hint) = .empty;
-    defer hint_points.deinit(allocator);
-    var copy_hints: std.ArrayList(regalloc.CopyHint) = .empty;
-    defer copy_hints.deinit(allocator);
     {
         var pos: u32 = 0;
         for (block_order) |block_id| {
@@ -4251,248 +3866,37 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                     },
                     else => {},
                 }
-                // Collect hints. These don't depend on the const-fold of
-                // bulk-memory lengths, since the hint applies in either path
-                // (small inline path uses param regs less, but a free hint
-                // never hurts).
-                switch (ci.op) {
-                    .call => |cl| if (!has_v128) addCallArgHints(&hint_points, allocator, cl.args) catch |e| return e,
-                    .call_indirect => |cli| if (!has_v128) addCallArgHints(&hint_points, allocator, cli.args) catch |e| return e,
-                    .call_ref => |cr| if (!has_v128) addCallArgHints(&hint_points, allocator, cr.args) catch |e| return e,
-                    .memory_copy => |mc| {
-                        if (smallFixedBulkMemLen(&const_vals, mc.len) == null) {
-                            // [dst, src, len] → param_regs[1..4]
-                            const args = [_]ir.VReg{ mc.dst, mc.src, mc.len };
-                            try addCallArgHints(&hint_points, allocator, &args);
-                        }
-                    },
-                    .memory_fill => |mf| {
-                        if (smallFixedBulkMemLen(&const_vals, mf.len) == null) {
-                            // dst → rdi (param_regs[0]; rdi is alloc_regs idx 3
-                            // on both ABIs). Hint at-use is safe: the clobber
-                            // at this op forbids any other vreg from holding
-                            // rdi across the op, and the dst's range ends here.
-                            if (x86_64_alloc_idx(.rdi)) |idx| {
-                                try hint_points.append(allocator, .{ .vreg = mf.dst, .reg_idx = idx });
-                            }
-                        }
-                    },
-                    .memory_grow => |pages_vreg| {
-                        // pages → param_regs[1] (rsi on SysV, rdx on Win64).
-                        if (param_reg_hint_idx[1]) |idx| {
-                            try hint_points.append(allocator, .{ .vreg = pages_vreg, .reg_idx = idx });
-                        }
-                    },
-                    .table_init => |ti| {
-                        // ti.dst → param_regs[2] (rdx on SysV, r8 on Win64).
-                        // ti.len → param_regs[3] (rcx on SysV [skip], r9 on Win64).
-                        // ti.src is staged through r11 (non-allocatable), no hint.
-                        if (param_reg_hint_idx[2]) |idx| {
-                            try hint_points.append(allocator, .{ .vreg = ti.dst, .reg_idx = idx });
-                        }
-                        if (param_reg_hint_idx[3]) |idx| {
-                            try hint_points.append(allocator, .{ .vreg = ti.len, .reg_idx = idx });
-                        }
-                    },
-                    .table_grow => |tg| {
-                        // Win64: init→rdx(idx 0), delta→r8(idx 4).
-                        // SysV:  init→rsi(idx 2), delta→rdx(idx 0).
-                        if (comptime builtin.os.tag == .windows) {
-                            if (x86_64_alloc_idx(.rdx)) |idx| {
-                                try hint_points.append(allocator, .{ .vreg = tg.init, .reg_idx = idx });
-                            }
-                            if (x86_64_alloc_idx(.r8)) |idx| {
-                                try hint_points.append(allocator, .{ .vreg = tg.delta, .reg_idx = idx });
-                            }
-                        } else {
-                            if (x86_64_alloc_idx(.rsi)) |idx| {
-                                try hint_points.append(allocator, .{ .vreg = tg.init, .reg_idx = idx });
-                            }
-                            if (x86_64_alloc_idx(.rdx)) |idx| {
-                                try hint_points.append(allocator, .{ .vreg = tg.delta, .reg_idx = idx });
-                            }
-                        }
-                    },
-                    .reinterpret => |v| {
-                        if (ci.dest) |d| {
-                            if (d != v) try copy_hints.append(allocator, .{ .dest = d, .src = v });
-                        }
-                    },
-                    .wrap_i64 => |v| {
-                        if (ci.dest) |d| {
-                            if (d != v) try copy_hints.append(allocator, .{ .dest = d, .src = v });
-                        }
-                    },
-                    .add, .sub, .@"and", .@"or", .xor => |b| {
-                        if (ci.type == .i32 or ci.type == .i64) {
-                            if (ci.dest) |d| {
-                                if (!fused_cmp_br_if.contains(d)) {
-                                    if (d != b.lhs and b.lhs != b.rhs and const_vals.contains(b.rhs)) {
-                                        try copy_hints.append(allocator, .{ .dest = d, .src = b.lhs });
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    .shl, .shr_s, .shr_u, .rotl, .rotr => |b| {
-                        if (ci.dest) |d| {
-                            if (d != b.lhs and b.lhs != b.rhs and const_vals.contains(b.rhs)) {
-                                try copy_hints.append(allocator, .{ .dest = d, .src = b.lhs });
-                            }
-                        }
-                    },
-                    .select => |sel| if (ci.type != .v128) {
-                        if (ci.dest) |d| {
-                            if (d != sel.if_true) try copy_hints.append(allocator, .{ .dest = d, .src = sel.if_true });
-                        }
-                    },
-                    .parallel_copy => {},
-                    else => {},
-                }
                 pos += 1;
             }
         }
     }
 
-    // Compute live ranges using the SAME block_order, filter out suppressed
-    // iconst defs whose every use folds as an immediate (#1088), then
-    // allocate registers with constant rematerialization (#542, #798).
     if (timer) |t| t.end(.setup);
     if (timer) |t| t.begin();
-    if (liveness_opt == null) liveness_opt = try analysis.computeLiveness(func, allocator);
-    const live_ranges = try analysis.computeLiveRangesFrom(func, &liveness_opt.?, block_order, allocator);
+    // Fully folded constants (#1088) and flags-only comparisons need no
+    // location, so the scalar allocator never sees them.
+    const diagnostics = spill_ctx != null or frame_attr_ctx != null;
+    if ((has_v128 or diagnostics) and liveness_opt == null) liveness_opt = try analysis.computeLiveness(func, allocator);
+    const live_ranges: []analysis.LiveRange = if (has_v128 or diagnostics)
+        try analysis.computeLiveRangesFrom(func, &liveness_opt.?, block_order, allocator)
+    else
+        &.{};
     defer allocator.free(live_ranges);
     var alloc_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
     defer alloc_live_ranges.deinit(allocator);
     var v128_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
     defer v128_live_ranges.deinit(allocator);
-    try alloc_live_ranges.ensureTotalCapacity(allocator, live_ranges.len);
     for (live_ranges) |range| {
         if (range.type == .v128) {
             try v128_live_ranges.append(allocator, range);
         } else if (!suppress_iconst.contains(range.vreg) and !fused_cmp_br_if.contains(range.vreg)) {
-            alloc_live_ranges.appendAssumeCapacity(range);
+            try alloc_live_ranges.append(allocator, range);
         }
     }
-    {
-        var range_by_vreg = std.AutoHashMap(ir.VReg, analysis.LiveRange).init(allocator);
-        defer range_by_vreg.deinit();
-        try range_by_vreg.ensureTotalCapacity(@intCast(alloc_live_ranges.items.len));
-        for (alloc_live_ranges.items) |r| range_by_vreg.putAssumeCapacity(r.vreg, r);
-
-        var cross_block_hints: std.ArrayList(regalloc.CopyHint) = .empty;
-        defer cross_block_hints.deinit(allocator);
-        var normal_pc_hints: std.ArrayList(regalloc.CopyHint) = .empty;
-        defer normal_pc_hints.deinit(allocator);
-
-        var block_start: u32 = 0;
-        for (block_order) |bo_bid| {
-            const insts = func.blocks.items[bo_bid].instructions.items;
-            defer block_start += @intCast(insts.len);
-            for (insts, 0..) |ci, copy_idx| {
-                if (ci.op != .parallel_copy) continue;
-                const pairs = ci.op.parallel_copy;
-                for (pairs, 0..) |p, p_idx| {
-                    if (p.ty == .v128 or p.dst == p.src) continue;
-                    if (suppress_iconst.contains(p.src)) continue;
-                    const dest_range = range_by_vreg.get(p.dst) orelse continue;
-                    const src_range = range_by_vreg.get(p.src) orelse continue;
-
-                    var allow_overlap = false;
-                    var is_cross_block_overlap = false;
-                    if (src_range.end > dest_range.start and src_range.start < dest_range.end) {
-                        var maybe_def_idx: ?usize = null;
-                        for (insts[0..copy_idx], 0..) |prev_inst, idx| {
-                            if (prev_inst.dest) |d| {
-                                if (d == p.src and prev_inst.op != .parallel_copy) {
-                                    maybe_def_idx = idx;
-                                }
-                            }
-                        }
-                        if (maybe_def_idx) |def_idx| {
-                            const def_inst = insts[def_idx];
-                            const def_2addr_safe = if (!instReadsVRegX86(def_inst, p.dst))
-                                true
-                            else switch (def_inst.op) {
-                                .add, .sub, .@"and", .@"or", .xor, .shl, .shr_s, .shr_u, .rotl, .rotr => |b| b.lhs == p.dst and b.rhs != p.dst,
-                                .select => true,
-                                else => false,
-                            };
-                            // `p.src` must die at this copy: a constant that
-                            // also seeds a loop counter stays live in the loop
-                            // while the counter changes.
-                            if (def_2addr_safe and src_range.end == block_start + @as(u32, @intCast(copy_idx))) {
-                                allow_overlap = true;
-                                for (insts[def_idx + 1 .. copy_idx]) |mid_inst| {
-                                    if (mid_inst.dest) |d| {
-                                        if (d == p.dst or d == p.src) allow_overlap = false;
-                                    }
-                                    if (instReadsVRegX86(mid_inst, p.dst)) allow_overlap = false;
-                                    if (!allow_overlap) break;
-                                }
-                                if (allow_overlap) {
-                                    for (pairs, 0..) |p2, p2_idx| {
-                                        if (p2_idx == p_idx) continue;
-                                        if (p2.src == p.dst or p2.dst == p.dst or p2.dst == p.src or p2.src == p.src) {
-                                            allow_overlap = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if (!allow_overlap) {
-                            var pair_conflict = false;
-                            for (pairs, 0..) |p2, p2_idx| {
-                                if (p2_idx == p_idx) continue;
-                                if (p2.src == p.dst or p2.dst == p.dst or p2.dst == p.src or p2.src == p.src) {
-                                    pair_conflict = true;
-                                    break;
-                                }
-                            }
-                            if (!pair_conflict) {
-                                if (!vregsInterfereX86(p.dst, p.src, func, &liveness_opt.?)) {
-                                    allow_overlap = true;
-                                    is_cross_block_overlap = true;
-                                }
-                            }
-                        }
-                    }
-                    const hint: regalloc.CopyHint = .{
-                        .dest = p.dst,
-                        .src = p.src,
-                        .allow_dest_overlap = allow_overlap,
-                    };
-                    if (is_cross_block_overlap) {
-                        try cross_block_hints.append(allocator, hint);
-                    } else {
-                        try normal_pc_hints.append(allocator, hint);
-                    }
-                }
-            }
-        }
-        if (cross_block_hints.items.len > 0) {
-            const SortCtx = struct {
-                rmap: *const std.AutoHashMap(ir.VReg, analysis.LiveRange),
-                pub fn lessThan(ctx: @This(), a: regalloc.CopyHint, b: regalloc.CopyHint) bool {
-                    const a_d = if (ctx.rmap.get(a.dest)) |r| r.end -| r.start else 0;
-                    const a_s = if (ctx.rmap.get(a.src)) |r| r.end -| r.start else 0;
-                    const b_d = if (ctx.rmap.get(b.dest)) |r| r.end -| r.start else 0;
-                    const b_s = if (ctx.rmap.get(b.src)) |r| r.end -| r.start else 0;
-                    const a_max = @max(a_d, a_s);
-                    const b_max = @max(b_d, b_s);
-                    if (a_max != b_max) return a_max > b_max;
-                    return @min(a_d, a_s) > @min(b_d, b_s);
-                }
-            };
-            std.mem.sort(regalloc.CopyHint, cross_block_hints.items, SortCtx{ .rmap = &range_by_vreg }, SortCtx.lessThan);
-            try copy_hints.insertSlice(allocator, 0, cross_block_hints.items);
-        }
-        try copy_hints.appendSlice(allocator, normal_pc_hints.items);
-    }
-    if (clobber_points.items.len > 0) {
-        try analysis.populateClobberLiveVregsFrom(func, &liveness_opt.?, block_order, clobber_points.items, allocator);
-    }
+    const gpr_candidates = try gprCandidates(func, &suppress_iconst, &fused_cmp_br_if, allocator);
+    defer allocator.free(gpr_candidates);
+    const block_depth = try analysis.loopDepthByBlockForFunc(func, allocator);
+    defer allocator.free(block_depth);
     if (timer) |t| t.end(.liveness);
     if (timer) |t| t.begin();
     const uses_memory_base = funcUsesMemoryBase(func);
@@ -4510,23 +3914,26 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
 
     var reg_set = x86_64_reg_set_ex(func.local_count, uses_vmctx);
     if (has_v128) reg_set.spill_base = simd_abi.scalarSpillBase(func.local_count, call_result_layout_opt.?.scratch_end_off, true);
-    var remat_candidates: ?std.AutoHashMap(ir.VReg, regalloc.RematDef) =
-        if (alloc_live_ranges.items.len > reg_set.alloc_regs.len) try regalloc.classifyRematCandidates(allocator, func) else null;
-    defer if (remat_candidates) |*rc| rc.deinit();
-    const remat_ptr: ?*const std.AutoHashMap(ir.VReg, regalloc.RematDef) =
-        if (remat_candidates) |*rc| (if (rc.count() > 0) rc else null) else null;
-    var alloc_result = try regalloc.allocateFromRangesWithHintsRemat(
-        allocator,
-        reg_set,
-        clobber_points.items,
-        alloc_live_ranges.items,
-        hint_points.items,
-        remat_ptr,
-    );
+    var remat_defs = try regalloc.classifyRematCandidates(allocator, func);
+    defer remat_defs.deinit();
+    const gpr_env = gprEnv(reg_set, options);
+    const gpr_input: gpr_split.Input = .{
+        .func = func,
+        .block_order = block_order,
+        .env = &gpr_env,
+        .candidates = gpr_candidates,
+        .const_vals = &const_vals,
+        .block_depth = block_depth,
+    };
+    var gpr_plan = try gpr_split.plan(allocator, gpr_input);
+    defer gpr_plan.deinit();
+    if (builtin.mode == .debug) try gpr_split_check.check(allocator, gpr_input, &gpr_plan);
+    var gpr_edits: gpr_apply.Applier = .{ .plan = &gpr_plan, .reg_set = reg_set, .consts = &remat_defs };
+    // The allocation the emitters see; `gpr_edits` updates it as they advance.
+    var alloc_result = try gpr_edits.initialAllocation(allocator);
     defer alloc_result.deinit();
-    if (copy_hints.items.len > 0) {
-        try coalesceX86Moves(allocator, &alloc_result, reg_set, clobber_points.items, alloc_live_ranges.items, copy_hints.items, func, &liveness_opt);
-    }
+    var diag_alloc: ?regalloc.AllocResult = if (diagnostics) try gpr_edits.diagnosticAllocation(allocator) else null;
+    defer if (diag_alloc) |*da| da.deinit();
     const v128_spill_base: i32 = if (has_v128) simd_abi.v128SpillBase(reg_set.spill_base, alloc_result.spill_count) else 0;
     var v128_alloc_opt: ?regalloc.AllocResult = null;
     defer if (v128_alloc_opt) |*va| va.deinit();
@@ -4553,7 +3960,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             func,
             reg_set,
             alloc_live_ranges.items,
-            &alloc_result,
+            &diag_alloc.?,
         );
     }
     var spill_metric_should_log = false;
@@ -4570,10 +3977,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     var clean_u32_vregs = try buildCleanU32VRegs(func, allocator);
     defer clean_u32_vregs.deinit();
 
-    // Compute which caller-saved registers are actually used by this function.
-    // Only these need to be saved/restored around call sites.
-    var used_caller_saved: [caller_saved_alloc.len]bool = @splat(false);
-    // Track which callee-saved registers are used (for prologue/epilogue preservation).
+    // Callee-saved registers used by the body (for prologue/epilogue preservation).
     var used_callee_saved: [callee_saved_alloc.len]bool = @splat(false);
     // rbx is pinned to vmctx when the function body reads vmctx (issue #465).
     used_callee_saved[0] = uses_vmctx;
@@ -4581,23 +3985,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     // is enabled and the function never accesses linear memory, skip saving r15.
     inline for (callee_saved_alloc, 0..) |cs_reg, i| {
         if (cs_reg == .r15) used_callee_saved[i] = uses_memory_base or !options.guard_page_bounds_elision;
-    }
-    {
-        var it = alloc_result.assignments.iterator();
-        while (it.next()) |entry| {
-            switch (entry.value_ptr.*) {
-                .reg => |preg| {
-                    const reg: emit.Reg = @fromBackingInt(@intCast(preg));
-                    for (caller_saved_alloc, 0..) |cs_reg, i| {
-                        if (reg == cs_reg) used_caller_saved[i] = true;
-                    }
-                    for (callee_saved_alloc, 0..) |cs_reg, i| {
-                        if (reg == cs_reg) used_callee_saved[i] = true;
-                    }
-                },
-                .stack => {},
-            }
-        }
+        if (gpr_plan.used_regs & gpr_env.mask(&.{cs_reg}) != 0) used_callee_saved[i] = true;
     }
     // Mark callee-saved regs clobbered by fixed-register instructions:
     // memory_copy (REP MOVSB) hard-uses rsi+rdi, memory_fill (REP STOSB) uses rdi.
@@ -4696,7 +4084,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                     param_unused[p_idx] = true;
                     continue;
                 };
-                for (b0_insts[0..lg_pos]) |early_inst| {
+                for (b0_insts[0..lg_pos], gpr_plan.entry_defs[0..lg_pos]) |early_inst, def_reg| {
                     switch (early_inst.op) {
                         .local_get, .iconst_32, .iconst_64, .fconst_32, .fconst_64 => {},
                         else => {
@@ -4705,11 +4093,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                         },
                     }
                     if (early_inst.op == .local_get and early_inst.op.local_get == p_idx) continue;
-                    if (early_inst.dest) |d| {
-                        if (destReg(&alloc_result, d) == param_reg) {
-                            can_bypass = false;
-                            break;
-                        }
+                    if (def_reg != gpr_split.no_reg and reg_set.alloc_regs[def_reg] == @backingInt(param_reg)) {
+                        can_bypass = false;
+                        break;
                     }
                 }
                 if (can_bypass) {
@@ -4909,7 +4295,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         for (block.instructions.items) |inst| {
             last_was_ret = isRet(inst.op);
             const native_start = code.len();
-            try compileInstRA(&code, inst, &alloc_result, &const_vals, &suppress_iconst, &fused_cmp_br_if, &clean_u32_vregs, &branch_patches, &call_patches, &table_patches, import_count, &used_caller_saved, &used_callee_saved, func.local_count, global_offsets, options, uses_memory_base, frameless, block_id == 0, &param_direct_reg, simd_ctx_ptr);
+            try gpr_edits.applyThrough(&code, &alloc_result, 2 * ir_position);
+            try compileInstRA(&code, inst, &alloc_result, &const_vals, &suppress_iconst, &fused_cmp_br_if, &clean_u32_vregs, &branch_patches, &call_patches, &table_patches, import_count, &used_callee_saved, func.local_count, global_offsets, options, uses_memory_base, frameless, block_id == 0, &param_direct_reg, simd_ctx_ptr);
+            try gpr_edits.applyThrough(&code, &alloc_result, 2 * ir_position + 1);
             if (frame_attr_ctx != null) {
                 try emitted_ir_ranges.append(allocator, .{
                     .native_start = @intCast(native_start),
@@ -4969,7 +4357,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     if (spill_metric_value) |*metric| {
         const emitted = try countEmittedSpillTraffic(
             allocator,
-            &alloc_result,
+            &diag_alloc.?,
             frame_trace.accesses.items,
         );
         metric.spill_loads = emitted.loads;
@@ -4995,7 +4383,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             func,
             reg_set,
             alloc_live_ranges.items,
-            &alloc_result,
+            &diag_alloc.?,
             spill_metric_value.?,
             frame_size,
             code.getCode(),
@@ -5413,27 +4801,7 @@ fn destReg(alloc_result: *const regalloc.AllocResult, dest: ir.VReg) emit.Reg {
     return regOf(alloc_result, dest) orelse .rax;
 }
 
-const ParallelCopyLoc = union(enum) {
-    reg: emit.Reg,
-    stack: i32,
-    remat: regalloc.RematDef,
-};
-
-fn parallelCopyLocEq(a: ParallelCopyLoc, b: ParallelCopyLoc) bool {
-    return switch (a) {
-        .reg => |ra| switch (b) {
-            .reg => |rb| ra == rb,
-            else => false,
-        },
-        .stack => |sa| switch (b) {
-            .stack => |sb| sa == sb,
-            else => false,
-        },
-        .remat => false,
-    };
-}
-
-/// Emit a rematerialized constant for `.parallel_copy` using ONLY `MOV`
+/// Emit a rematerialized constant using ONLY `MOV`
 /// instructions (`movRegImm32` / `movRegImm64`) — never `xor r32, r32` —
 /// so `RFLAGS` is preserved across `.parallel_copy` when a comparison is
 /// fused with a trailing `.br_if`.
@@ -5455,176 +4823,6 @@ fn emitParallelCopyConst(code: *emit.CodeBuffer, dst_reg: emit.Reg, remat: regal
                 try code.movRegImm64(dst_reg, @bitCast(v));
             }
         },
-    }
-}
-
-fn emitParallelCopyLocMove(code: *emit.CodeBuffer, dst: ParallelCopyLoc, src: ParallelCopyLoc, ty: ir.IrType) !void {
-    switch (dst) {
-        .reg => |dr| switch (src) {
-            .reg => |sr| if (dr != sr) {
-                if (ty == .i32) {
-                    try code.movRegReg32(dr, sr);
-                } else {
-                    try code.movRegReg(dr, sr);
-                }
-            },
-            .stack => |so| {
-                if (ty == .i32) {
-                    try code.movRegMem32(dr, .rbp, so);
-                } else {
-                    try code.movRegMem(dr, .rbp, so);
-                }
-            },
-            .remat => |rem| try emitParallelCopyConst(code, dr, rem),
-        },
-        .stack => |do| switch (src) {
-            .reg => |sr| try code.movMemReg(.rbp, do, sr),
-            .stack => |so| if (do != so) {
-                if (ty == .i32) {
-                    try code.movRegMem32(.r11, .rbp, so);
-                } else {
-                    try code.movRegMem(.r11, .rbp, so);
-                }
-                try code.movMemReg(.rbp, do, .r11);
-            },
-            .remat => |rem| {
-                try emitParallelCopyConst(code, .r11, rem);
-                try code.movMemReg(.rbp, do, .r11);
-            },
-        },
-        .remat => unreachable,
-    }
-}
-
-/// Cycle-safe simultaneous parallel-copy emission for x86_64 (#798 / #540).
-/// All pairs `(p.dst <- p.src)` take effect simultaneously:
-/// 1. Resolve `src` and `dst` locations, dropping self-copies (`dst == src`).
-/// 2. Peel leaf copies whose `dst` is not read by any remaining pair's `src`.
-/// 3. Break any remaining directed cycles using `.r10` as cycle-break scratch
-///    (`.r11` is reserved for stack-to-stack / remat-to-stack staging inside
-///    `emitParallelCopyLocMove`).
-/// Emits only `MOV` instructions so `RFLAGS` is never modified.
-fn emitParallelCopyRA(
-    code: *emit.CodeBuffer,
-    pairs: []const ir.Inst.ParallelCopy,
-    alloc_result: *const regalloc.AllocResult,
-    const_vals: *const std.AutoHashMap(ir.VReg, i64),
-) !void {
-    if (pairs.len == 0) return;
-
-    const ResolvedPair = struct {
-        dst: ParallelCopyLoc,
-        src: ParallelCopyLoc,
-        ty: ir.IrType,
-        done: bool = false,
-    };
-
-    var stack_buf: [32]ResolvedPair = undefined;
-    const heap_buf = if (pairs.len > stack_buf.len)
-        try code.allocator.alloc(ResolvedPair, pairs.len)
-    else
-        null;
-    defer if (heap_buf) |hb| code.allocator.free(hb);
-    const resolved = if (heap_buf) |hb| hb else stack_buf[0..pairs.len];
-
-    var n: usize = 0;
-    for (pairs) |p| {
-        if (p.ty == .v128) continue;
-        const dst_alloc = alloc_result.get(p.dst) orelse continue;
-        const dst_loc: ParallelCopyLoc = switch (dst_alloc) {
-            .reg => |r| .{ .reg = @fromBackingInt(@intCast(r)) },
-            .stack => |off| .{ .stack = off },
-        };
-        const src_loc: ParallelCopyLoc = blk: {
-            if (alloc_result.get(p.src)) |sa| {
-                if (sa == .reg and dst_loc == .reg and @as(emit.Reg, @fromBackingInt(@intCast(sa.reg))) == dst_loc.reg) {
-                    break :blk .{ .reg = dst_loc.reg };
-                }
-            }
-            if (const_vals.get(p.src)) |cv| {
-                if (isSingleInsnImmX86(cv, p.ty)) {
-                    break :blk .{ .remat = if (p.ty == .i32)
-                        .{ .iconst_32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(cv))))) }
-                    else
-                        .{ .iconst_64 = cv } };
-                }
-            }
-            if (alloc_result.getRemat(p.src)) |rem| {
-                break :blk .{ .remat = rem };
-            }
-            if (alloc_result.get(p.src)) |sa| {
-                break :blk switch (sa) {
-                    .reg => |r| .{ .reg = @fromBackingInt(@intCast(r)) },
-                    .stack => |off| .{ .stack = off },
-                };
-            }
-            if (const_vals.get(p.src)) |cv| {
-                break :blk .{ .remat = if (p.ty == .i32)
-                    .{ .iconst_32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(cv))))) }
-                else
-                    .{ .iconst_64 = cv } };
-            }
-            continue;
-        };
-
-        if (parallelCopyLocEq(dst_loc, src_loc)) continue;
-        resolved[n] = .{ .dst = dst_loc, .src = src_loc, .ty = p.ty, .done = false };
-        n += 1;
-    }
-    const active = resolved[0..n];
-
-    // Phase 1: Iteratively peel ready leaf moves (`dst` not read by any pending `src`).
-    while (true) {
-        var progress = false;
-        for (active, 0..) |*pair, i| {
-            if (pair.done) continue;
-            var blocked = false;
-            for (active, 0..) |other, j| {
-                if (i == j or other.done) continue;
-                if (parallelCopyLocEq(pair.dst, other.src)) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (!blocked) {
-                try emitParallelCopyLocMove(code, pair.dst, pair.src, pair.ty);
-                pair.done = true;
-                progress = true;
-            }
-        }
-        if (!progress) break;
-    }
-
-    // Phase 2: Break remaining directed cycles using `.r10`.
-    // After Phase 1, every remaining pair's `dst` is read by another remaining
-    // pair's `src`; since all `dst` locations are distinct, the remaining pairs
-    // form vertex-disjoint simple cycles. Saving `start_pair.src` into `.r10`
-    // frees `start_pair.src` to be overwritten by the unique pair whose `dst`
-    // equals `start_pair.src`, and so on around the cycle.
-    for (active, 0..) |*start_pair, start_idx| {
-        if (start_pair.done) continue;
-        const tmp_loc: ParallelCopyLoc = .{ .reg = .r10 };
-        try emitParallelCopyLocMove(code, tmp_loc, start_pair.src, start_pair.ty);
-        start_pair.done = true;
-
-        var cur_free = start_pair.src;
-        _ = start_idx;
-        while (true) {
-            var next_opt: ?usize = null;
-            for (active, 0..) |cand, k| {
-                if (cand.done) continue;
-                if (parallelCopyLocEq(cand.dst, cur_free)) {
-                    next_opt = k;
-                    break;
-                }
-            }
-            if (next_opt) |next_idx| {
-                try emitParallelCopyLocMove(code, active[next_idx].dst, active[next_idx].src, active[next_idx].ty);
-                active[next_idx].done = true;
-                cur_free = active[next_idx].src;
-            } else break;
-        }
-        try emitParallelCopyLocMove(code, start_pair.dst, tmp_loc, start_pair.ty);
     }
 }
 
@@ -5668,7 +4866,6 @@ fn compileInstRA(
     call_patches: *std.ArrayList(CallPatch),
     table_patches: *std.ArrayList(TablePatch),
     import_count: u32,
-    used_caller_saved: *const [caller_saved_alloc.len]bool,
     used_callee_saved: *const [callee_saved_alloc.len]bool,
     local_count: u32,
     global_offsets: []const u32,
@@ -5719,7 +4916,7 @@ fn compileInstRA(
         .add, .sub, .mul, .@"and", .@"or", .xor => {
             const dest = inst.dest orelse return;
             const dr = destReg(alloc_result, dest);
-            const bin = switch (inst.op) {
+            var bin = switch (inst.op) {
                 .add => |b| b,
                 .sub => |b| b,
                 .mul => |b| b,
@@ -5891,6 +5088,12 @@ fn compileInstRA(
                     return;
                 }
             }
+            // The result may take over a dying operand's register. When that
+            // is the right operand, swap so `mov dr, lhs` cannot destroy it;
+            // for `sub` the allocator never shares it. Only valid once the
+            // immediate forms are ruled out: a folded constant's location is
+            // stale.
+            if (inst.op != .sub and regOf(alloc_result, bin.rhs) == dr) std.mem.swap(ir.VReg, &bin.lhs, &bin.rhs);
             // General case. For add specifically, if lhs is in a different
             // register than dst, use LEA dst, [lhs + rhs] to fuse the mov
             // and add into one instruction (C2). LEA requires both operands
@@ -6276,7 +5479,7 @@ fn compileInstRA(
             if (can_real_tail) {
                 try emitCallRegArgMoves(code, alloc_result, cl.args, max_reg_args);
                 // Load vmctx into rdi AFTER arg moves: rdi (param_regs[0] on SysV)
-                // is in caller_saved_alloc, so it may hold an arg vreg that
+                // is allocatable, so it may hold an arg vreg that
                 // emitCallRegArgMoves must consume. Loading vmctx earlier would
                 // clobber that vreg.
                 try code.movRegReg(param_regs[0], .rbx);
@@ -6312,7 +5515,7 @@ fn compileInstRA(
 
             if (is_import) {
                 // Load func ptr via r10 scratch so we don't clobber rdi here.
-                // rdi is in caller_saved_alloc and may hold an arg vreg that
+                // rdi is allocatable and may hold an arg vreg that
                 // emitCallRegArgMoves below consumes. We load vmctx → rdi
                 // only after all arg setup is complete.
                 try code.movRegMem(.r10, .rbx, vmctx_host_functions_field);
@@ -6376,7 +5579,7 @@ fn compileInstRA(
                 }
                 try emitCallRegArgMoves(code, alloc_result, cl.args, max_reg_args);
                 // Defer vmctx → rdi load until AFTER arg moves: rdi (param_regs[0]
-                // on SysV) is in caller_saved_alloc, so an arg vreg may be live in
+                // on SysV) is allocatable, so an arg vreg may be live in
                 // rdi at the call (e.g. arg 2 of a 3-arg call). Loading vmctx into
                 // rdi before emitCallRegArgMoves would clobber that vreg.
                 try code.movRegReg(param_regs[0], .rbx);
@@ -6529,7 +5732,7 @@ fn compileInstRA(
             }
             try emitCallRegArgMoves(code, alloc_result, ci.args, max_reg_args);
             // Load vmctx into param_regs[0] AFTER arg setup: rdi (param_regs[0] on
-            // SysV) is in caller_saved_alloc, so it may hold an arg vreg consumed
+            // SysV) is allocatable, so it may hold an arg vreg consumed
             // by emitCallRegArgMoves. Loading vmctx earlier would clobber it.
             try code.movRegReg(param_regs[0], .rbx);
             if (has_hrp) {
@@ -6633,7 +5836,7 @@ fn compileInstRA(
             }
             try emitCallRegArgMoves(code, alloc_result, cr.args, max_reg_args);
             // Load vmctx into param_regs[0] AFTER arg setup: rdi (param_regs[0] on
-            // SysV) is in caller_saved_alloc, so it may hold an arg vreg consumed
+            // SysV) is allocatable, so it may hold an arg vreg consumed
             // by emitCallRegArgMoves. Loading vmctx earlier would clobber it.
             try code.movRegReg(param_regs[0], .rbx);
             if (has_hrp) {
@@ -7119,13 +6322,8 @@ fn compileInstRA(
                 return;
             }
 
-            // idiv clobbers rax+rdx. rax is not allocatable, so only rdx
-            // (which IS allocatable) needs saving if it holds a live value.
-            const rdx_in_use = for (caller_saved_alloc, 0..) |reg, i| {
-                if (reg == .rdx and used_caller_saved[i]) break true;
-            } else false;
-            if (rdx_in_use) try code.pushReg(.rdx);
-
+            // idiv clobbers rax+rdx: `gpr_constraints.traits` keeps operands
+            // and live values out of rdx here.
             const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
             if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
             // useVReg loads spilled rhs into its scratch (.rcx), so it cannot
@@ -7142,9 +6340,6 @@ fn compileInstRA(
             try code.emitSlice(&.{ 0x0F, 0x85 }); // JNE rel32
             const notzero_patch = code.len();
             try code.emitI32(0);
-            // The RDX save misaligns the stack. Trap helpers are real ABI
-            // calls; align only these non-returning paths, not the hot divide.
-            if (rdx_in_use) try code.subRegImm32(.rsp, 8);
             try emitTrapHelperCall(code, vmctx_trap_idivz_fn_field);
             const notzero_off = code.len();
             code.patchI32(notzero_patch, @intCast(@as(i64, @intCast(notzero_off)) - @as(i64, @intCast(notzero_patch + 4))));
@@ -7181,7 +6376,6 @@ fn compileInstRA(
                             after_patch = code.len();
                             try code.emitI32(0);
                         } else {
-                            if (rdx_in_use) try code.subRegImm32(.rsp, 8);
                             try emitTrapHelperCall(code, vmctx_trap_iovf_fn_field);
                         }
                         const dodiv_off = code.len();
@@ -7211,7 +6405,6 @@ fn compileInstRA(
                             after_patch = code.len();
                             try code.emitI32(0);
                         } else {
-                            if (rdx_in_use) try code.subRegImm32(.rsp, 8);
                             try emitTrapHelperCall(code, vmctx_trap_iovf_fn_field);
                         }
                         const dodiv_off = code.len();
@@ -7242,20 +6435,7 @@ fn compileInstRA(
                 else => unreachable,
             };
 
-            // Restore rdx if it was saved
-            if (rdx_in_use) {
-                if (result_reg == .rdx) {
-                    try code.movRegReg(.r11, .rdx);
-                    try code.popReg(.rdx);
-                    try code.movRegReg(.rax, .r11);
-                } else {
-                    try code.popReg(.rdx);
-                }
-            } else {
-                if (result_reg != .rax) try code.movRegReg(.rax, result_reg);
-            }
-
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
+            try writeDefTyped(code, alloc_result, dest, result_reg, inst.type);
         },
 
         // ── Shifts ────────────────────────────────────────────────────
@@ -8352,7 +7532,7 @@ fn compileInstRA(
         // Phi must be lowered before codegen.
         .phi => unreachable,
         .parallel_copy => |pairs| {
-            try emitParallelCopyRA(code, pairs, alloc_result, const_vals);
+            // The scalar pairs were emitted as a `gpr_split` edit.
             if (simd_ctx) |sc| try simd_abi.emitV128ParallelCopy(code, pairs, sc.v128_alloc);
         },
 
@@ -9691,48 +8871,26 @@ test "compileFunctionRA: memory_size loads into allocated dest register" {
 }
 
 test "compileFunctionRA: r12 allocated under register pressure" {
-    // Seven simultaneously-live values (6 constants + one op) overflow the
-    // first 5 alloc_regs (rdx, rsi, rdi, r8, r9). The 6th and 7th must go to
-    // r12 and r13 (newly added to alloc_regs). We also verify that r12 is
-    // preserved via push/pop in the prologue/epilogue.
+    // More simultaneously-live values than there are call-clobbered registers
+    // must reach r12, which is then preserved by the prologue/epilogue.
     const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
+    var func = ir.IrFunction.init(allocator, 1, 1, 1);
     defer func.deinit();
 
     const block_id = try func.newBlock();
     const block = func.getBlock(block_id);
-    const v0 = func.newVReg();
-    const v1 = func.newVReg();
-    const v2 = func.newVReg();
-    const v3 = func.newVReg();
-    const v4 = func.newVReg();
-    const v5 = func.newVReg();
-    const v6 = func.newVReg();
-    const v7 = func.newVReg();
-    // Produce 7 constants that are all live through an add chain.
-    try block.append(.{ .op = .{ .iconst_32 = 1 }, .dest = v0, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 2 }, .dest = v1, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 3 }, .dest = v2, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 4 }, .dest = v3, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 5 }, .dest = v4, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 6 }, .dest = v5, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 7 }, .dest = v6, .type = .i32 });
-    // Consume all 7 constants in non-foldable (LHS) positions so none are
-    // suppressed into add-imm32 operands and all 7 ranges stay live.
-    try block.append(.{ .op = .{ .add = .{ .lhs = v0, .rhs = v0 } }, .dest = v7, .type = .i32 });
-    const v8 = func.newVReg();
-    try block.append(.{ .op = .{ .add = .{ .lhs = v1, .rhs = v7 } }, .dest = v8, .type = .i32 });
-    const v9 = func.newVReg();
-    try block.append(.{ .op = .{ .add = .{ .lhs = v2, .rhs = v8 } }, .dest = v9, .type = .i32 });
-    const v10 = func.newVReg();
-    try block.append(.{ .op = .{ .add = .{ .lhs = v3, .rhs = v9 } }, .dest = v10, .type = .i32 });
-    const v11 = func.newVReg();
-    try block.append(.{ .op = .{ .add = .{ .lhs = v4, .rhs = v10 } }, .dest = v11, .type = .i32 });
-    const v12 = func.newVReg();
-    try block.append(.{ .op = .{ .add = .{ .lhs = v5, .rhs = v11 } }, .dest = v12, .type = .i32 });
-    const v13 = func.newVReg();
-    try block.append(.{ .op = .{ .add = .{ .lhs = v6, .rhs = v12 } }, .dest = v13, .type = .i32 });
-    try block.append(.{ .op = .{ .ret = v13 } });
+    var live: [x86_64_caller_saved_indices.len + 1]ir.VReg = undefined;
+    for (&live) |*v| {
+        v.* = func.newVReg();
+        try block.append(.{ .op = .{ .local_get = 0 }, .dest = v.*, .type = .i32 });
+    }
+    var sum = live[0];
+    for (live[1..]) |v| {
+        const next = func.newVReg();
+        try block.append(.{ .op = .{ .add = .{ .lhs = sum, .rhs = v } }, .dest = next, .type = .i32 });
+        sum = next;
+    }
+    try block.append(.{ .op = .{ .ret = sum } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);
     const code = compile_result.code;
@@ -10020,9 +9178,9 @@ test "compileFunctionRA: store folds wasm offset into mov disp and omits r11 sav
 }
 
 test "compileFunctionRA: add of two non-constant values emits LEA" {
-    // Two local_get results then add — neither is in const_vals so the LEA
-    // path should fire, producing a single `lea dst, [lhs + rhs]` instead
-    // of `mov dst, lhs; add dst, rhs`.
+    // Two local_get results then add, both still needed afterwards so neither
+    // register can be reused — the LEA path should fire, producing a single
+    // `lea dst, [lhs + rhs]` instead of `mov dst, lhs; add dst, rhs`.
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 2, 3, 0); // 2 params so 2 locals
     defer func.deinit();
@@ -10035,7 +9193,11 @@ test "compileFunctionRA: add of two non-constant values emits LEA" {
     try block.append(.{ .op = .{ .local_get = 0 }, .dest = v0, .type = .i32 });
     try block.append(.{ .op = .{ .local_get = 1 }, .dest = v1, .type = .i32 });
     try block.append(.{ .op = .{ .add = .{ .lhs = v0, .rhs = v1 } }, .dest = v2, .type = .i32 });
-    try block.append(.{ .op = .{ .ret = v2 } });
+    const v3 = func.newVReg();
+    try block.append(.{ .op = .{ .sub = .{ .lhs = v0, .rhs = v1 } }, .dest = v3, .type = .i32 });
+    const v4 = func.newVReg();
+    try block.append(.{ .op = .{ .xor = .{ .lhs = v2, .rhs = v3 } }, .dest = v4, .type = .i32 });
+    try block.append(.{ .op = .{ .ret = v4 } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);
     const code = compile_result.code;
@@ -10487,8 +9649,8 @@ test "compileModule: regression #406 — vmctx → rdi setup deferred past arg m
     _ = try ir_module.addFunction(callee);
 
     // caller(): three i32 constants live simultaneously into a 3-arg call.
-    // With caller_saved_alloc = [rdx, rsi, rdi, r8, r9], the third arg
-    // vreg is allocated to rdi — exactly the bug shape from coremark.
+    // Allocating them in the order rdx, rsi, rdi, r8, r9 puts the third arg
+    // vreg in rdi — exactly the bug shape from coremark.
     var caller = ir.IrFunction.init(allocator, 0, 1, 0);
     _ = try caller.newBlock();
     const a0 = caller.newVReg();
@@ -11284,8 +10446,9 @@ test "#798 x86_64: high-pressure remat handles call reg/stack args, loop back-ed
     defer if (result.frame_attribution) |*fa| fa.deinit(allocator);
 
     const fa = result.frame_attribution.?;
-    // All 5 constants spanning the call must be rematerialized rather than spilled.
-    try std.testing.expectEqual(@as(u32, 5), fa.spill_metric.remat);
+    // Constants spanning the call may live in a preserved register or be
+    // rematerialized, but must never take a spill slot.
+    try std.testing.expect(fa.spill_metric.remat > 0);
     for (fa.allocator_values) |sv| {
         try std.testing.expect(!sv.rematerialization_eligible);
     }
@@ -11354,47 +10517,6 @@ test "#798 x86_64: integer comparison folds immediate rhs and fuses across paral
             try std.testing.expect((result.code[idx + 1] & 0xF0) != 0x90);
         }
     }
-}
-
-test "#798 x86_64: emitParallelCopyRA breaks 2-way and 3-way register cycles via r10 scratch" {
-    const allocator = std.testing.allocator;
-    var alloc_result = regalloc.AllocResult{
-        .assignments = std.AutoHashMap(ir.VReg, regalloc.Allocation).init(allocator),
-        .spill_count = 0,
-        .remat = std.AutoHashMap(ir.VReg, regalloc.RematDef).init(allocator),
-    };
-    defer alloc_result.deinit();
-    var const_vals = std.AutoHashMap(ir.VReg, i64).init(allocator);
-    defer const_vals.deinit();
-
-    // v0 -> rdx, v1 -> rsi, v2 -> rdi
-    try alloc_result.assignments.put(0, .{ .reg = @backingInt(emit.Reg.rdx) });
-    try alloc_result.assignments.put(1, .{ .reg = @backingInt(emit.Reg.rsi) });
-    try alloc_result.assignments.put(2, .{ .reg = @backingInt(emit.Reg.rdi) });
-
-    // 3-way rotation: v0 <- v1, v1 <- v2, v2 <- v0
-    const pairs = [_]ir.Inst.ParallelCopy{
-        .{ .dst = 0, .src = 1, .ty = .i64 },
-        .{ .dst = 1, .src = 2, .ty = .i64 },
-        .{ .dst = 2, .src = 0, .ty = .i64 },
-    };
-
-    var code = emit.CodeBuffer.init(allocator);
-    defer code.deinit();
-    try emitParallelCopyRA(&code, &pairs, &alloc_result, &const_vals);
-
-    // 3-cycle requires exactly 4 64-bit MOVs (3 bytes each = 12 bytes) using r10:
-    //   mov r10, rsi  (49 89 F2)
-    //   mov rsi, rdi  (48 89 FE)
-    //   mov rdi, rdx  (48 89 D7)
-    //   mov rdx, r10  (4C 89 D2)
-    try std.testing.expectEqual(@as(usize, 12), code.len());
-    try std.testing.expectEqualSlices(u8, &.{
-        0x49, 0x89, 0xF2,
-        0x48, 0x89, 0xFE,
-        0x48, 0x89, 0xD7,
-        0x4C, 0x89, 0xD2,
-    }, code.bytes.items);
 }
 
 test "#798 x86_64: fuses single-use comparison into select via CMOVcc across RFLAGS-preserving ops" {
@@ -11847,4 +10969,9 @@ test "VmCtx layout: call-free loop localizes call-spanning outer VRegs into regi
 
 test {
     _ = simd;
+}
+
+test {
+    _ = gpr_split_check;
+    _ = gpr_apply;
 }

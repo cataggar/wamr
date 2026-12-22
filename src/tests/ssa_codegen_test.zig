@@ -176,3 +176,69 @@ test "SSA codegen: a loop branch sees the counter from before its update" {
         \\  (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
     , &.{5}, &.{ 6, 18, 6, 3 });
 }
+
+/// One chacha-style quarter round over the locals `$w{a}`..`$w{d}`.
+fn quarterRound(comptime a: u8, comptime b: u8, comptime c: u8, comptime d: u8) []const u8 {
+    return std.fmt.comptimePrint(
+        \\(local.set $w{[a]d} (i64.add (local.get $w{[a]d}) (local.get $w{[b]d})))
+        \\(local.set $w{[d]d} (i64.rotl (i64.xor (local.get $w{[d]d}) (local.get $w{[a]d})) (i64.const 16)))
+        \\(local.set $w{[c]d} (i64.sub (local.get $w{[c]d}) (local.get $w{[d]d})))
+        \\(local.set $w{[b]d} (i64.rotl (i64.xor (local.get $w{[b]d}) (local.get $w{[c]d})) (i64.const 12)))
+        \\
+    , .{ .a = a, .b = b, .c = c, .d = d });
+}
+
+test "SSA codegen: fourteen live words survive calls, division, memory.fill and branches" {
+    // More values than registers, across everything that destroys registers:
+    // rdx (division), every caller-saved register (a two-result call) and rdi
+    // (a fill of unknown length).
+    const words = 14;
+    comptime var locals: []const u8 = "";
+    comptime var load: []const u8 = "";
+    comptime var hash: []const u8 = "";
+    inline for (0..words) |i| {
+        locals = locals ++ std.fmt.comptimePrint("(local $w{d} i64) ", .{i});
+        load = load ++ std.fmt.comptimePrint("(local.set $w{d} (i64.load offset={d} (i32.const 0)))\n", .{ i, 64 + 8 * i });
+        hash = hash ++ std.fmt.comptimePrint("(local.set $h (i64.add (i64.mul (local.get $h) (i64.const 31)) (local.get $w{d})))\n", .{i});
+    }
+    const rounds = comptime quarterRound(0, 4, 8, 12) ++ quarterRound(1, 5, 9, 13) ++
+        quarterRound(2, 6, 10, 12) ++ quarterRound(3, 7, 11, 13);
+    const wat =
+        \\(module (memory 1)
+        \\  (func $mix (param i64 i64 i64 i64 i64 i64 i64 i64) (result i64 i64)
+        \\    (i64.xor (i64.add (local.get 0) (i64.rotl (local.get 7) (i64.const 7))) (i64.mul (local.get 3) (local.get 6)))
+        \\    (i64.sub (i64.xor (local.get 1) (local.get 5)) (i64.add (local.get 2) (local.get 4))))
+        \\  (func (export "run") (param $rounds i64) (result i64)
+        \\    (local $h i64) (local $n i32) (local $p i32)
+    ++ locals ++
+        \\
+        \\    (local.set $n (i32.wrap_i64 (local.get $rounds)))
+        \\    (local.set $p (i32.const 64))
+        \\    (loop $init
+        \\      (i64.store (local.get $p) (i64.mul (i64.extend_i32_u (local.get $p)) (i64.const -7046029254386353131)))
+        \\      (br_if $init (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 8))) (i32.const 256))))
+        \\
+    ++ load ++
+        \\    (loop $l
+        \\
+    ++ rounds ++
+        \\      (local.set $w4 (i64.add (local.get $w4) (i64.div_u (local.get $w5) (i64.or (local.get $w6) (i64.const 1)))))
+        \\      (local.set $w7 (i64.xor (local.get $w7)
+        \\        (i64.rem_s (local.get $w8) (i64.or (i64.and (local.get $w9) (i64.const 4094)) (i64.const 1)))))
+        \\      (call $mix (local.get $w0) (local.get $w3) (local.get $w5) (local.get $w7)
+        \\        (local.get $w9) (local.get $w11) (local.get $w12) (local.get $w13))
+        \\      (local.set $w2) (local.set $w10)
+        \\      (memory.fill (i32.add (i32.const 512) (i32.and (i32.wrap_i64 (local.get $w1)) (i32.const 63)))
+        \\        (local.get $n) (i32.add (i32.const 65) (local.get $n)))
+        \\      (local.set $w6 (i64.add (local.get $w6)
+        \\        (i64.load offset=512 (i32.and (i32.wrap_i64 (local.get $w11)) (i32.const 120)))))
+        \\      (if (i32.and (i32.wrap_i64 (local.get $w12)) (i32.const 1))
+        \\        (then (local.set $w0 (i64.sub (local.get $w0) (local.get $w13))))
+        \\        (else (local.set $w13 (select (local.get $w3) (local.get $w10) (i64.lt_s (local.get $w2) (local.get $w4))))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\
+    ++ hash ++
+        \\    (local.get $h)))
+    ;
+    try expectRun(wat, &.{5}, &.{-6634225210362763094});
+}
