@@ -169,15 +169,18 @@ const test_multi_res_import_wasm = [_]u8{
     0x04, 'p',  'a',  'i',  'r',  0x00, 0x00,
 };
 
-/// Module importing mutable funcref global env.gf and exporting is_null() -> i32.
+/// Imports mutable funcref env.gf. `set` stores `ref.func is_null` in it.
 const test_mut_funcref_global_wasm = [_]u8{
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, 0x02,
-    0x0b, 0x01, 0x03, 'e',  'n',  'v',  0x02, 'g',
-    'f',  0x03, 0x70, 0x01, 0x03, 0x02, 0x01, 0x00,
-    0x07, 0x0b, 0x01, 0x07, 'i',  's',  '_',  'n',
-    'u',  'l',  'l',  0x00, 0x00, 0x0a, 0x07, 0x01,
-    0x05, 0x00, 0x23, 0x00, 0xd1, 0x0b,
+    0x01, 0x08, 0x02, 0x60, 0x00, 0x01, 0x7f, 0x60,
+    0x00, 0x00, 0x02, 0x0b, 0x01, 0x03, 'e',  'n',
+    'v',  0x02, 'g',  'f',  0x03, 0x70, 0x01, 0x03,
+    0x03, 0x02, 0x00, 0x01, 0x07, 0x11, 0x02, 0x07,
+    'i',  's',  '_',  'n',  'u',  'l',  'l',  0x00,
+    0x00, 0x03, 's',  'e',  't',  0x00, 0x01, 0x09,
+    0x05, 0x01, 0x03, 0x00, 0x01, 0x00, 0x0a, 0x0e,
+    0x02, 0x05, 0x00, 0x23, 0x00, 0xd1, 0x0b, 0x06,
+    0x00, 0xd2, 0x00, 0x24, 0x00, 0x0b,
 };
 
 /// Module importing env.get_fn () -> funcref and exporting call_cb() -> i32 (ref.is_null).
@@ -1506,6 +1509,23 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
         externs.wasm_global_get(gf, &out_fr);
         defer refs.wasm_val_delete(&out_fr);
         try testing.expect(out_fr.of.ref == null);
+
+        var gf_exports: c_types.WasmExternVec = .{};
+        instance.wasm_instance_exports(inst_gf, &gf_exports);
+        defer vec.wasm_extern_vec_delete(&gf_exports);
+        const set = externs.wasm_extern_as_func(gf_exports.data.?[1]).?;
+        var no_args: c_types.WasmValVec = .{};
+        try testing.expect(func.wasm_func_call(set, &no_args, &no_args) == null);
+        externs.wasm_global_get(gf, &out_fr);
+        try testing.expectEqual(@backingInt(c_types.WasmValKind.funcref), out_fr.kind);
+        const stored = refs.wasm_ref_as_func(out_fr.of.ref) orelse return error.TestUnexpectedResult;
+        var result = [_]c_types.WasmVal{.{}};
+        var gf_results = c_types.WasmValVec{ .size = 1, .data = &result };
+        try testing.expect(func.wasm_func_call(stored, &no_args, &gf_results) == null);
+        try testing.expectEqual(@as(i32, 0), result[0].of.i32);
+        externs.wasm_global_set(gf, &null_fr);
+        try testing.expect(func.wasm_func_call(stored, &no_args, &gf_results) == null);
+        try testing.expectEqual(@as(i32, 1), result[0].of.i32);
 
         // 3. Cross-store engine policy enforced in wasm_module_obtain AND wasm_instance_new.
         const shared_aot = module.wasm_module_share(mod1).?;

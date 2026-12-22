@@ -8,6 +8,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../common/types.zig");
 const aot_loader = @import("loader.zig");
+pub const active_data_segments = @import("data_segments.zig");
+const table_refs = @import("table_refs.zig");
 const host_bridge = @import("host_bridge.zig");
 const host_trampolines = @import("host_trampolines.zig");
 const platform = @import("../../platform/platform.zig");
@@ -696,9 +698,7 @@ pub const VmCtx = extern struct {
     /// Native function pointer for the `table.set` host helper.
     /// Signature: fn (vmctx: *VmCtx, table_idx: u32, elem_idx: u32,
     ///               value: usize) callconv(.c) void
-    /// Updates both native_backing and type_backing (via ptr_to_sig
-    /// binary search) so a subsequent call_indirect sees the correct
-    /// sig_id.
+    /// Updates the native address, signature ID and shared reference together.
     table_set_fn: usize = 0,
     /// Native function pointer for `memory.atomic.wait32`.
     /// Signature: fn (vmctx: *VmCtx, addr: u32, expected: u32, timeout_ns: i64) callconv(.c) i32
@@ -822,7 +822,7 @@ test "native embedding ABI matches every hosted VmCtx field" {
 pub const PtrSigEntry = extern struct {
     ptr: u64 = 0,
     sig_id: u32 = 0,
-    _pad: u32 = 0,
+    func_idx: u32 = 0,
 };
 
 /// Host helper invoked from AOT-compiled memory loads/stores when an
@@ -1646,10 +1646,7 @@ pub fn memCopyHelper(vmctx: *VmCtx, dst: u32, src: u32, len: u32) callconv(.c) v
     @memmove(d_slice, s_slice);
 }
 
-/// AOT host helper for table.grow.
-/// Grows `table_idx` by `delta` entries, initializing new native slots with
-/// `init_val`. Returns the previous table size, or -1 on allocation failure
-/// or a max-size violation.
+/// AOT table.grow: returns the old size or -1 on failure.
 pub fn tableGrowHelper(vmctx: *VmCtx, init_val: i64, delta: i32, table_idx: u32) callconv(.c) i32 {
     if (vmctx.instance_ptr == 0) return -1;
     const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
@@ -1659,6 +1656,7 @@ pub fn tableGrowHelper(vmctx: *VmCtx, init_val: i64, delta: i32, table_idx: u32)
     if (table_idx >= inst.tables.len) return -1;
 
     const shared = inst.tables[table_idx];
+    const fill_ref = if (delta_u == 0) null else table_refs.resolve(inst, shared, fill_ptr) orelse return -1;
     shared.lock();
     defer shared.unlock();
 
@@ -1667,6 +1665,7 @@ pub fn tableGrowHelper(vmctx: *VmCtx, init_val: i64, delta: i32, table_idx: u32)
         return -1;
     if (old_size > std.math.maxInt(u32)) return -1;
     if (delta_u == 0) return @intCast(old_size);
+    const ref = fill_ref.?;
     const new_size_u64 = @as(u64, old_size) + @as(u64, delta_u);
     const max_cap = shared.effectiveMaxElements();
     if (new_size_u64 > max_cap or new_size_u64 > std.math.maxInt(usize))
@@ -1697,10 +1696,9 @@ pub fn tableGrowHelper(vmctx: *VmCtx, init_val: i64, delta: i32, table_idx: u32)
         shared.elements = new_elements;
         if (old_elements.len > 0) inst.allocator.free(old_elements);
     }
-    for (shared.elements[old_size..]) |*element|
-        element.* = types.TableElement.nullForType(shared.table_type.elem_type);
+    for (shared.elements[old_size..]) |*element| element.* = ref.element;
     @memset(shared.native_backing[old_size..], fill_ptr);
-    @memset(shared.type_backing[old_size..], 0);
+    @memset(shared.type_backing[old_size..], ref.signature);
 
     shared.table_type.limits.min = @intCast(new_size);
 
@@ -1862,10 +1860,7 @@ pub fn dataDropHelper(vmctx: *VmCtx, seg_idx: u32) callconv(.c) void {
 }
 
 /// Host helper invoked from AOT-compiled `table.set` sites.
-/// Writes the funcptr into `tables_info[table_idx].ptr[elem_idx]`
-/// (native_backing) and derives + writes the matching sig_id into
-/// `type_backing[elem_idx]` via binary search on `inst.ptr_to_sig`.
-/// Traps on out-of-bounds elem_idx.
+/// Resolve the value before publishing its address, signature and provenance.
 pub fn tableSetHelper(vmctx: *VmCtx, table_idx: u32, elem_idx: u32, value: usize) callconv(.c) void {
     if (vmctx.instance_ptr == 0) {
         aotTrapUnreachable(vmctx);
@@ -1874,75 +1869,18 @@ pub fn tableSetHelper(vmctx: *VmCtx, table_idx: u32, elem_idx: u32, value: usize
     if (table_idx >= inst.tables_info.len) aotTrapUnreachable(vmctx);
     const ti = &inst.tables_info[table_idx];
     if (elem_idx >= loadTableInfoLen(ti)) aotTrapUnreachable(vmctx);
-    const shared_opt: ?*types.TableInstance =
-        if (table_idx < inst.tables.len) inst.tables[table_idx] else null;
-    if (shared_opt) |shared| shared.lock();
-    defer if (shared_opt) |shared| shared.unlock();
+    const shared = if (table_idx < inst.tables.len) inst.tables[table_idx] else aotTrapUnreachable(vmctx);
+    const resolved = table_refs.resolve(inst, shared, value) orelse aotTrapUnreachable(vmctx);
+    shared.lock();
+    defer shared.unlock();
 
-    // Write native pointer into backing store.
     const backing: [*]usize = @ptrFromInt(@as(usize, @intCast(ti.ptr)));
     backing[elem_idx] = value;
-
-    // Derive sig_id from ptr_to_sig via binary search.
-    const sig_id: u32 = if (value == 0) 0 else blk: {
-        const entries = inst.ptr_to_sig;
-        const needle: u64 = @as(u64, value);
-        var lo: usize = 0;
-        var hi: usize = entries.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (entries[mid].ptr < needle) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if (lo < entries.len and entries[lo].ptr == needle) break :blk entries[lo].sig_id;
-        for (inst.funcptrs, 0..) |*slot_ptr, fi| {
-            if (@atomicLoad(usize, slot_ptr, .acquire) == value and fi < inst.func_sig_ids.len) {
-                break :blk inst.func_sig_ids[fi];
-            }
-        }
-        if (comptime !config.unikraft_jit) {
-            if (inst.tiering.findLocalByAddr(value)) |lidx| {
-                const fi = inst.module.import_function_count + lidx;
-                if (fi < inst.func_sig_ids.len) break :blk inst.func_sig_ids[fi];
-            }
-        }
-        break :blk 0;
-    };
-
-    // Write sig_id into type_backing.
     if (ti.type_backing_ptr != 0) {
         const type_backing: [*]u32 = @ptrFromInt(@as(usize, @intCast(ti.type_backing_ptr)));
-        type_backing[elem_idx] = sig_id;
+        type_backing[elem_idx] = resolved.signature;
     }
-
-    // Mirror into the shared `TableInstance.elements` for consistency.
-    if (shared_opt) |shared| {
-        if (elem_idx < shared.elements.len) {
-            if (value == 0) {
-                shared.elements[elem_idx] = types.TableElement.nullForType(shared.table_type.elem_type);
-            } else {
-                // Derive funcidx from funcptrs.
-                var funcidx: ?u32 = null;
-                for (inst.funcptrs, 0..) |*p, fi| {
-                    if (@atomicLoad(usize, p, .acquire) == value) {
-                        funcidx = @intCast(fi);
-                        break;
-                    }
-                }
-                if (comptime !config.unikraft_jit) {
-                    if (funcidx == null) {
-                        if (inst.tiering.findLocalByAddr(value)) |lidx| {
-                            funcidx = inst.module.import_function_count + lidx;
-                        }
-                    }
-                }
-                shared.elements[elem_idx] = .{ .value = .{ .funcref = funcidx }, .aot_inst = if (funcidx != null) @ptrCast(inst) else null };
-            }
-        }
-    }
+    if (elem_idx < shared.elements.len) shared.elements[elem_idx] = resolved.element;
 }
 
 /// The native machine architecture, resolved at comptime.
@@ -2275,6 +2213,8 @@ pub const RuntimeError = error{
     MemoryLimitExceeded,
     TableLimitExceeded,
     DataSegmentOutOfBounds,
+    ElemSegmentOutOfBounds,
+    InvalidElementFunction,
     WasmTrap,
     ThreadCancelled,
     /// AOT execution is unavailable on this build's target architecture
@@ -2298,6 +2238,7 @@ pub const RuntimeError = error{
 pub const ResourceLimits = struct {
     max_memory_pages: ?u32 = null,
     max_table_elements: ?u32 = null,
+    defer_data: bool = false,
 };
 
 pub fn instantiate(module: *const aot_loader.AotModule, allocator: std.mem.Allocator) RuntimeError!*AotInstance {
@@ -2408,29 +2349,7 @@ pub fn instantiateWithOverridesAndLimits(
     inst.memories_owned = mem_alloc.owned;
     errdefer freeMemories(inst.memories, inst.memories_owned, allocator);
 
-    for (module.data_segments) |seg| {
-        if (seg.isPassive()) continue;
-        const memory_idx = seg.memory_idx;
-        if (memory_idx >= inst.memories.len)
-            return error.DataSegmentOutOfBounds;
-        const mem = inst.memories[memory_idx];
-        const offset: u32 = switch (seg.offset_kind) {
-            .i32_const => seg.offset,
-            .global_get => blk: {
-                if (seg.offset >= inst.globals.len)
-                    return error.DataSegmentOutOfBounds;
-                break :blk switch (inst.globals[seg.offset].value) {
-                    .i32 => |value| @bitCast(value),
-                    else => return error.DataSegmentOutOfBounds,
-                };
-            },
-            .passive => unreachable,
-        };
-        const end = std.math.add(usize, @as(usize, offset), seg.data.len) catch
-            return error.DataSegmentOutOfBounds;
-        if (end > mem.byteLen()) return error.DataSegmentOutOfBounds;
-        @memcpy(mem.data[offset..][0..seg.data.len], seg.data);
-    }
+    if (!limits.defer_data) try active_data_segments.apply(module, inst.memories, inst.globals);
 
     const table_alloc = try allocateTables(module, allocator, imported_table_overrides, limits.max_table_elements);
     inst.tables = table_alloc.tables;
@@ -2442,7 +2361,8 @@ pub fn instantiateWithOverridesAndLimits(
         // Compute required table size from element segments
         var max_size: u32 = 0;
         for (module.elem_segments) |seg| {
-            const end = seg.offset + @as(u32, @intCast(seg.func_indices.len));
+            if (seg.is_passive) continue;
+            const end = std.math.add(u32, seg.offset, @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
             if (end > max_size) max_size = end;
         }
         if (max_size > 0) {
@@ -2524,7 +2444,7 @@ pub fn instantiateWithOverridesAndLimits(
     // `sig_table` above for the canonical ids. Import entries that are not
     // `.function`-kind (memory/global/table imports) are skipped over in the
     // imports loop — only function imports consume a funcidx slot.
-    const total_funcs = module.import_function_count + module.func_count;
+    const total_funcs = std.math.add(u32, module.import_function_count, module.func_count) catch return error.InvalidElementFunction;
     if (total_funcs > 0) {
         const fsi = allocator.alloc(u32, total_funcs) catch return error.OutOfMemory;
         errdefer allocator.free(fsi);
@@ -2553,7 +2473,6 @@ pub fn instantiateWithOverridesAndLimits(
     refreshVmCtxForInstance(inst, null);
     installDefaultVmCtxExecutionContext(inst);
     subscribeVmCtxToMemories(inst) catch return error.OutOfMemory;
-
     return inst;
 }
 
@@ -3952,6 +3871,17 @@ pub fn mapTrackedExecutableCode(code: []const u8) RuntimeError!LazyCompiledFunc 
 /// After this call, `getFuncAddr` returns pointers suitable for execution.
 pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
     const module = inst.module;
+    const total_funcs = module.import_function_count + module.func_count;
+    for (module.elem_segments) |seg| {
+        for (seg.func_indices) |index| {
+            if (index != std.math.maxInt(u32) and index >= total_funcs) return error.InvalidElementFunction;
+        }
+        if (seg.is_passive) continue;
+        if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
+        const table = inst.tables[seg.table_idx];
+        const end = std.math.add(u64, @as(u64, seg.offset), @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
+        if (end > table.elementCount()) return error.ElemSegmentOutOfBounds;
+    }
     const text_opt = module.text_section;
     const has_text = text_opt != null and text_opt.?.len > 0;
 
@@ -3977,18 +3907,14 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
         }
     }
 
-    // Build function pointer table for call_indirect
     const import_count = module.import_function_count;
 
-    // Build module func idx → native address mapping (temporary).
-    //
     // #694: must be sized to `total_funcs`, NOT a fixed 256-entry stack
     // buffer. With a fixed cap, any module whose import_count +
     // func_count exceeds the cap silently dropped both the funcptr
     // and the type_backing update for high-funcidx active elem
     // segments, causing call_indirect through those slots to fail the
     // sig-id type check and trap on `unreachable`.
-    const total_funcs = import_count + module.func_count;
     const func_addrs: []usize = if (total_funcs > 0)
         inst.allocator.alloc(usize, total_funcs) catch return error.OutOfMemory
     else
@@ -4042,7 +3968,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
             for (inst.funcptrs, 0..) |p, fi| {
                 if (p == 0) continue;
                 const sid: u32 = if (fi < inst.func_sig_ids.len) inst.func_sig_ids[fi] else 0;
-                arr[j] = .{ .ptr = @as(u64, p), .sig_id = sid };
+                arr[j] = .{ .ptr = @as(u64, p), .sig_id = sid, .func_idx = @intCast(fi) };
                 j += 1;
             }
             std.mem.sort(PtrSigEntry, arr, {}, struct {
@@ -4054,14 +3980,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
         }
     }
 
-    // Build wasm table → native address table for call_indirect.
-    //
-    // Native backings live on the shared `TableInstance` so that multiple
-    // modules importing the same table read/write the same slice. The
-    // exporter allocates + publishes; importers alias. Active elem segments
-    // from the importing module are still applied on top (using this
-    // module's funcptrs), mutating the shared backing directly so the
-    // exporter's compiled call_indirect sees the writes.
+    // Build shared native table backings for call_indirect and active segments.
     if (inst.tables.len > 0) {
         const tbl = inst.tables[0];
         tbl.lock();
@@ -4072,32 +3991,24 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
         const native_table = tbl.native_backing;
 
         if (tbl_size > 0) {
-            // Apply this module's active element segments (skip passive —
-            // only usable by table.init). `0xFFFFFFFF` encodes a null
-            // element (emitted by the compiler when the source segment
-            // contained `ref.null` or an externref literal we can't resolve
-            // statically); explicitly zero that slot so an importer's
-            // `(elem (i32.const k) externref (ref.null extern))` can
-            // overwrite an exporter's previously-written value.
+            // `0xFFFFFFFF` is a null element; zero its slot.
             for (module.elem_segments) |seg| {
                 if (seg.is_passive) continue;
                 if (seg.table_idx != 0) continue;
-                // Wasm v2: if the segment extends past the table, skip it
-                // entirely (all-or-nothing). Only prior segments persist.
-                const seg_end = @as(u64, seg.offset) + @as(u64, seg.func_indices.len);
-                if (seg_end > tbl_size) continue;
                 for (seg.func_indices, 0..) |func_idx, j| {
                     const dst = seg.offset + @as(u32, @intCast(j));
+                    try tbl.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
+                        types.TableElement.nullForType(tbl.table_type.elem_type)
+                    else
+                        .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
                     if (func_idx == std.math.maxInt(u32)) {
                         native_table[dst] = 0;
                         if (dst < tbl.type_backing.len) tbl.type_backing[dst] = 0;
-                        tbl.elements[dst] = types.TableElement.nullForType(tbl.table_type.elem_type);
-                    } else if (func_idx < n_addrs) {
+                    } else {
                         native_table[dst] = func_addrs[func_idx];
                         if (dst < tbl.type_backing.len and func_idx < inst.func_sig_ids.len) {
                             tbl.type_backing[dst] = inst.func_sig_ids[func_idx];
                         }
-                        tbl.elements[dst] = .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) };
                     }
                 }
             }
@@ -4105,9 +4016,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
         inst.func_table = native_table;
     }
 
-    // Build per-table native descriptor array for multi-table support.
-    // Slot 0 aliases `inst.func_table`. Additional slots alias their
-    // `TableInstance.native_backing` (allocating on first use).
+    // Slot 0 aliases `inst.func_table`; others alias their native backing.
     if (inst.tables.len > 0) {
         const info = inst.allocator.alloc(TableInfo, inst.tables.len) catch return error.OutOfMemory;
         errdefer inst.allocator.free(info);
@@ -4131,7 +4040,6 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
         };
         inst.tables[0].unlock();
 
-        // Slots 1..n.
         for (inst.tables[1..], 1..) |tbl_i, idx| {
             {
                 tbl_i.lock();
@@ -4144,20 +4052,20 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                     for (module.elem_segments) |seg| {
                         if (seg.is_passive) continue;
                         if (seg.table_idx != idx) continue;
-                        const seg_end = @as(u64, seg.offset) + @as(u64, seg.func_indices.len);
-                        if (seg_end > sz) continue;
                         for (seg.func_indices, 0..) |func_idx, j| {
                             const dst = seg.offset + @as(u32, @intCast(j));
+                            try tbl_i.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
+                                types.TableElement.nullForType(tbl_i.table_type.elem_type)
+                            else
+                                .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
                             if (func_idx == std.math.maxInt(u32)) {
                                 backing[dst] = 0;
                                 if (dst < tbl_i.type_backing.len) tbl_i.type_backing[dst] = 0;
-                                tbl_i.elements[dst] = types.TableElement.nullForType(tbl_i.table_type.elem_type);
-                            } else if (func_idx < n_addrs) {
+                            } else {
                                 backing[dst] = func_addrs[func_idx];
                                 if (dst < tbl_i.type_backing.len and func_idx < inst.func_sig_ids.len) {
                                     tbl_i.type_backing[dst] = inst.func_sig_ids[func_idx];
                                 }
-                                tbl_i.elements[dst] = .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) };
                             }
                         }
                     }
@@ -4700,15 +4608,20 @@ pub fn valueToRawBits(inst: *const AotInstance, pt: types.ValType, v: types.Valu
 /// when no matching function exists (will compare unequal to any index).
 pub fn funcPtrToIndex(inst: *const AotInstance, ptr: u64) ?u64 {
     if (ptr == 0) return null;
+    return findFuncIndex(inst, ptr) orelse ptr;
+}
+
+pub fn findFuncIndex(inst: *const AotInstance, ptr: u64) ?u32 {
+    if (ptr == 0) return null;
     for (inst.funcptrs, 0..) |*fp, i| {
-        if (@as(u64, @atomicLoad(usize, fp, .acquire)) == ptr) return @as(u64, @intCast(i));
+        if (@as(u64, @atomicLoad(usize, fp, .acquire)) == ptr) return @intCast(i);
     }
     if (comptime !config.unikraft_jit) {
         if (inst.tiering.findLocalByAddr(@intCast(ptr))) |lidx| {
-            return @as(u64, inst.module.import_function_count + lidx);
+            return inst.module.import_function_count + lidx;
         }
     }
-    return ptr;
+    return null;
 }
 
 /// Call an AOT-compiled function by index with runtime-typed scalar args.

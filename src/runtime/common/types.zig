@@ -852,8 +852,6 @@ pub const FuncRef = struct {
     module_inst: *ModuleInstance,
 };
 
-/// A table element that preserves the exact Value type (i31ref, structref, etc.)
-/// plus module provenance for function references.
 pub const TableElement = struct {
     value: Value,
     /// For funcref/nonfuncref: the originating module instance (for cross-module dispatch).
@@ -862,8 +860,9 @@ pub const TableElement = struct {
     aot_inst: ?*anyopaque = null,
     /// Store-local handle for a C API function reference without a module index.
     c_api_funcref: ?u32 = null,
+    /// Identifies an in-progress active segment write for rollback.
+    initialization_token: ?*const anyopaque = null,
 
-    /// Create a null element for a given ref type.
     pub fn nullForType(vt: ValType) TableElement {
         return .{ .value = switch (vt) {
             .funcref => .{ .funcref = null },
@@ -881,7 +880,6 @@ pub const TableElement = struct {
         } };
     }
 
-    /// Create a table element from a Value, preserving module provenance for funcrefs.
     pub fn fromValue(val: Value, source_module: ?*ModuleInstance) TableElement {
         return .{
             .value = val,
@@ -892,7 +890,6 @@ pub const TableElement = struct {
         };
     }
 
-    /// Extract as FuncRef for call_indirect. Returns null if not a callable funcref.
     pub fn asFuncRef(self: TableElement) ?FuncRef {
         const func_idx: ?u32 = switch (self.value) {
             .funcref, .nonfuncref => |r| r,
@@ -903,7 +900,6 @@ pub const TableElement = struct {
         return .{ .func_idx = idx, .module_inst = mi };
     }
 
-    /// Check if this element is a null reference.
     pub fn isNull(self: TableElement) bool {
         return switch (self.value) {
             .funcref, .nonfuncref => |r| r == null,
@@ -1024,8 +1020,9 @@ const StableAotTableBacking = if (config.lib_wasi_threads) struct {
     }
 } else void;
 
-/// Runtime table instance (refcounted for cross-module sharing)
 pub const table_mutex_enabled = config.lib_wasi_threads or (!@import("builtin").single_threaded and (config.jit or @import("builtin").is_test));
+pub const TableInitialization = struct { context: *anyopaque, token: *const anyopaque, before: *const fn (*anyopaque, *TableInstance, usize) error{OutOfMemory}!void };
+
 pub const TableInstance = struct {
     table_type: TableType,
     elements: []TableElement,
@@ -1034,24 +1031,15 @@ pub const TableInstance = struct {
     ref_count: stable_resource.ConditionalLifetimeRefCount =
         stable_resource.ConditionalLifetimeRefCount.init(1),
     mutex: stable_resource.ConditionalMutexFor(table_mutex_enabled, stable_resource.LockRank.core_table) = .init,
+    initialization: ?TableInitialization = null,
     /// AOT-only: native code-pointer backing (owned; aliased by importers).
-    /// to the exporter's compiled code.
     native_backing: []usize = &.{},
-    /// AOT-only: parallel to `native_backing`, one canonical sig_id per
-    /// slot. 0 = null/uninitialized. Written in lockstep with
-    /// `native_backing` by all table-mutation paths (elem copy, table.set,
-    /// table.init/copy/fill/grow) so that call_indirect can do a single
-    /// 4-byte equality check against the caller's expected sig_id.
+    /// AOT-only: parallel signature IDs; 0 is null/uninitialized.
     type_backing: []u32 = &.{},
-    /// Once the first AOT thread clone is requested, the native pointer and
-    /// signature arrays move into bounded reserved address ranges. Ordinary
-    /// AOT modules stay heap-backed, so maxless tables do not reserve the
-    /// theoretical 2^32-element address range merely by instantiating.
+    /// Thread clones move native backing into bounded reserved ranges.
     stable_aot_backing: StableAotTableBacking =
         if (config.lib_wasi_threads) .{} else {},
-    /// AOT VmCtx mirrors that cache this table's native backing pointer and
-    /// length. Growth refreshes every subscriber after initializing the new
-    /// heap buffer or address-stable backing tail.
+    /// AOT VmCtx mirrors, refreshed after growth.
     vmctx_subscribers: if (config.lib_wasi_threads)
         std.ArrayListUnmanaged(*anyopaque)
     else
@@ -1061,8 +1049,7 @@ pub const TableInstance = struct {
     else
         void = if (config.lib_wasi_threads) .init else {},
 
-    /// Effective upper bound on element count, combining declared Wasm max
-    /// with any host-imposed sandbox cap.
+    /// Effective upper bound, combining the Wasm max and host sandbox cap.
     pub fn effectiveMaxElements(self: *const TableInstance) u64 {
         const declared = self.table_type.limits.max orelse @as(u64, std.math.maxInt(u32));
         if (self.host_max_elements) |cap| return @min(declared, @as(u64, cap));
@@ -1151,9 +1138,7 @@ pub const TableInstance = struct {
             self.stable_aot_backing.type_reserved_bytes;
     }
 
-    /// Resize the AOT-native table caches. Thread-shared tables commit in
-    /// place; ordinary tables retain the historical heap copy/reallocation
-    /// path and therefore never reserve large virtual ranges at instantiation.
+    /// Resize native caches in place for threads, otherwise via heap allocation.
     pub fn resizeAotBacking(
         self: *TableInstance,
         allocator: std.mem.Allocator,
@@ -1249,8 +1234,20 @@ pub const TableInstance = struct {
         self.lock();
         defer self.unlock();
         if (index >= self.elements.len) return false;
-        self.elements[index] = value;
+        var external = value;
+        external.initialization_token = null;
+        self.elements[index] = external;
         return true;
+    }
+
+    pub fn writeInitialization(self: *TableInstance, index: usize, value: TableElement) error{ OutOfMemory, ElemSegmentOutOfBounds }!void {
+        if (index >= self.elements.len) return error.ElemSegmentOutOfBounds;
+        var entry = value;
+        if (self.initialization) |state| {
+            try state.before(state.context, self, index);
+            entry.initialization_token = state.token;
+        }
+        self.elements[index] = entry;
     }
 };
 
