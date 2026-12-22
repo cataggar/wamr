@@ -2008,9 +2008,12 @@ const code_layout = @import("code_layout.zig");
 /// into `alloc_regs` and match the bit positions used in clobber masks below.
 const x86_64_alloc_regs = [_]regalloc.PhysReg{ 2, 6, 7, 8, 9, 12, 13, 14, 10, 11 };
 
-/// Indices into `x86_64_alloc_regs` of callee-saved registers (same on
-/// Win64 and SysV): r12..r14 (idx 5..7). rbx and r15 follow when unpinned.
-const x86_64_callee_saved_indices = [_]u8{ 5, 6, 7 };
+/// Indices into `x86_64_alloc_regs` of callee-saved registers: r12..r14, and
+/// on Win64 also rsi and rdi. rbx and r15 follow when unpinned.
+const x86_64_callee_saved_indices = if (builtin.os.tag == .windows)
+    [_]u8{ 1, 2, 5, 6, 7 }
+else
+    [_]u8{ 5, 6, 7 };
 
 /// Indices into `x86_64_alloc_regs` of caller-saved registers, by ABI.
 /// On Win64: rdx, r8..r11. On SysV: add rsi, rdi.
@@ -10846,6 +10849,10 @@ test "#798 Wave 11 x86_64: frameless leaf elides rbp/rbx and folds constant load
         const unpinned = @as(usize, @intFromBool(!vmctx)) + @intFromBool(!membase);
         try std.testing.expectEqual(x86_64_alloc_regs.len + unpinned, set.alloc_regs.len);
         try std.testing.expectEqual(x86_64_callee_saved_indices.len + unpinned, set.callee_saved_indices.len);
+        // A register in neither list would never be allocated.
+        const env = gprEnv(set, .{});
+        try std.testing.expectEqual(0, env.callee_saved & env.call_clobbered);
+        try std.testing.expectEqual(set.alloc_regs.len, @popCount(env.callee_saved | env.call_clobbered));
     };
 }
 
