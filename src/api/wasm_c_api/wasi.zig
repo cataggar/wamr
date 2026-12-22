@@ -423,10 +423,8 @@ fn createMemoryStdinFd(io: std.Io, data: []const u8) !std.posix.fd_t {
         const rf = std.Io.File{ .handle = read_fd, .flags = .{ .nonblocking = false } };
         errdefer rf.close(io);
         const wf = std.Io.File{ .handle = write_fd, .flags = .{ .nonblocking = false } };
-        if (data.len > 0) {
-            wf.writeStreamingAll(io, data) catch {};
-        }
-        wf.close(io);
+        defer wf.close(io);
+        if (data.len > 0) try wf.writeStreamingAll(io, data);
         return read_fd;
     }
     if (comptime builtin.os.tag == .windows) {
@@ -436,12 +434,15 @@ fn createMemoryStdinFd(io: std.Io, data: []const u8) !std.posix.fd_t {
         };
         var read_h: win.HANDLE = undefined;
         var write_h: win.HANDLE = undefined;
-        if (WinPipe.CreatePipe(&read_h, &write_h, null, @intCast(@max(data.len, 4096))) == 0) {
+        const size = std.math.cast(u32, @max(data.len, 4096)) orelse return error.SystemResources;
+        if (!WinPipe.CreatePipe(&read_h, &write_h, null, size).toBool()) {
             return error.SystemResources;
         }
+        const rf = std.Io.File{ .handle = read_h, .flags = .{ .nonblocking = false } };
+        errdefer rf.close(io);
         const wf = std.Io.File{ .handle = write_h, .flags = .{ .nonblocking = false } };
-        if (data.len > 0) wf.writeStreamingAll(io, data) catch {};
-        wf.close(io);
+        defer wf.close(io);
+        if (data.len > 0) try wf.writeStreamingAll(io, data);
         return read_h;
     }
     return error.Unsupported;
