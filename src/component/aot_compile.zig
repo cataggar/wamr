@@ -167,6 +167,8 @@ pub const PrecompileOptions = struct {
     jit_tier: JitTier = .ssa,
     /// Hotness counter threshold before enqueueing background Tier-1 promotion.
     tier1_threshold: i32 = 64,
+    /// On-stack replacement for `.tiered`; ignored by the other tiers.
+    osr: jit_tiering.OsrMode = .off,
     /// Optional per-local deferral mask for baseline/tiered lazy compilation.
     baseline_lazy_skip: []const bool = &.{},
     baseline_lazy_entry_stubs: []const bool = &.{},
@@ -351,6 +353,7 @@ pub fn compileCoreWasmCached(
             .verify_mode = opts.verify_mode,
             .guard_page_bounds_elision = jit_tiering.hostGuardPageBoundsElision(&module),
             .cancel_points = opts.cancel_points or jit_tiering.moduleUsesThreads(&module),
+            .osr = opts.osr != .off,
             .lazy_skip = if (opts.jit_tier == .tiered and !jit_tiering.moduleHasSharedTable(&module)) opts.baseline_lazy_skip else &.{},
             .lazy_entry_stubs = opts.baseline_lazy_entry_stubs,
         }) catch return error.CoreCompileFailed;
@@ -1265,6 +1268,7 @@ pub const InMemoryPrecompiled = struct {
     tiered_enabled: bool = false,
     tiered_lazy_indices: [][]u32 = &.{},
     tier1_threshold: i32 = 64,
+    osr: jit_tiering.OsrMode = .off,
     /// Per-core `cwasm_cache` outcomes from `precompileComponentInMemoryCached`
     /// (all zero when no cache was supplied).
     cache_stats: cwasm_cache.Stats = .{},
@@ -1387,6 +1391,7 @@ fn attachTieringOpaque(
     const lazy_indices: []const u32 = if (idx) |i| (if (i < self.tiered_lazy_indices.len) self.tiered_lazy_indices[i] else &.{}) else &.{};
     jit_tiering.attachTiering(inst, raw, .{
         .tier1_threshold = self.tier1_threshold,
+        .osr = self.osr,
         .lazy_local_indices = lazy_indices,
         .scratch_allocator = self.allocator,
     }, allocator) catch |err| switch (err) {
@@ -1547,6 +1552,7 @@ pub fn precompileComponentInMemoryCached(
         .tiered_enabled = want_tiered,
         .tiered_lazy_indices = tiered_lazy_indices,
         .tier1_threshold = opts.tier1_threshold,
+        .osr = opts.osr,
         .cache_stats = cache_stats,
         .pcs = pcs,
         .allocator = allocator,

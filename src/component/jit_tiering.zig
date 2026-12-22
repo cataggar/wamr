@@ -11,12 +11,15 @@ const core_types = @import("../runtime/common/types.zig");
 const core_loader = @import("../runtime/interpreter/loader.zig");
 const aot_runtime = @import("../runtime/aot/runtime.zig");
 const baseline_x86_64 = @import("../compiler/baseline/x86_64.zig");
+const baseline_osr = @import("../compiler/baseline/osr_entry.zig");
+const baseline_stack = @import("../compiler/baseline/x86_64_stack.zig");
 const control = @import("../compiler/control.zig");
 const frontend = @import("../compiler/frontend.zig");
 const ir = @import("../compiler/ir/ir.zig");
 const passes = @import("../compiler/ir/passes.zig");
 const verifier = @import("../compiler/ir/verifier.zig");
 const x86_64_compile = @import("../compiler/codegen/x86_64/compile.zig");
+const code_layout = @import("../compiler/codegen/x86_64/code_layout.zig");
 
 pub const JitTier = enum {
     ssa,
@@ -45,6 +48,22 @@ pub fn tier1ThresholdFromEnv(env: *const std.process.Environ.Map) i32 {
     const raw = env.get("WAMR_JIT_TIER1_THRESHOLD") orelse return 64;
     const parsed = std.fmt.parseInt(i32, raw, 10) catch return 64;
     return if (parsed > 0) parsed else 64;
+}
+
+/// Imported directly: `PrecompileOptions` uses it, and must not pull the hosted
+/// AOT runtime into freestanding builds.
+pub const OsrMode = @import("../runtime/aot/osr.zig").Mode;
+
+/// `WAMR_JIT_OSR`: `1` / `0` turn on-stack replacement on and off (default off);
+/// `force` makes every eligible activation transfer deterministically (testing
+/// aid).
+pub fn osrModeFromEnv(env: *const std.process.Environ.Map) OsrMode {
+    const default: OsrMode = .off;
+    const raw = env.get("WAMR_JIT_OSR") orelse return default;
+    if (std.mem.eql(u8, raw, "force")) return .force;
+    if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "true")) return .on;
+    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "false")) return .off;
+    return default;
 }
 
 pub fn moduleUsesThreads(module: *const core_types.WasmModule) bool {
@@ -99,6 +118,8 @@ pub const BaselineCompileOptions = struct {
     verify_mode: verifier.VerifyMode = if (std.debug.runtime_safety) .after_each_pass else .off,
     guard_page_bounds_elision: bool = false,
     cancel_points: bool = false,
+    /// Emit OSR polls at loop headers (`.tiered` only).
+    osr: bool = false,
     /// Optional per-local mask of functions to defer lazily behind unique entry
     /// stubs (every deferred function receives its own stub so offsets never alias).
     lazy_skip: []const bool = &.{},
@@ -216,8 +237,36 @@ fn compileSingleFunctionSsa(
     ctrl: ?*control.Control,
     allocator: std.mem.Allocator,
 ) !x86_64_compile.FuncCompileResult {
+    return compileFunctionSsa(
+        module,
+        &module.functions[local_idx],
+        local_idx,
+        global_offsets,
+        preset,
+        verify_mode,
+        local_call_lowering,
+        cancel_points,
+        guard_page,
+        ctrl,
+        allocator,
+    );
+}
+
+/// `func` need not be in `module.functions`: OSR continuations are not.
+fn compileFunctionSsa(
+    module: *const core_types.WasmModule,
+    func: *const core_types.WasmFunction,
+    local_idx: u32,
+    global_offsets: []const u32,
+    preset: passes.PassPreset,
+    verify_mode: verifier.VerifyMode,
+    local_call_lowering: x86_64_compile.LocalCallLowering,
+    cancel_points: bool,
+    guard_page: bool,
+    ctrl: ?*control.Control,
+    allocator: std.mem.Allocator,
+) !x86_64_compile.FuncCompileResult {
     if (ctrl) |c| try c.poll();
-    const func = &module.functions[local_idx];
     const func_type = &module.types[func.type_idx];
     var ir_func = try frontend.lowerFunction(func, func_type, module, allocator);
     defer ir_func.deinit();
@@ -309,6 +358,7 @@ pub fn compileModuleBaseline(
             .guard_page_bounds_elision = opts.guard_page_bounds_elision,
             .cancel_points = opts.cancel_points,
             .hotness_tracking = is_tiered,
+            .osr = is_tiered and opts.osr,
         })) |res| {
             defer allocator.free(res.code);
             defer allocator.free(res.call_patches);
@@ -374,6 +424,8 @@ pub const TieringAttachOptions = struct {
     lazy_local_indices: []const u32 = &.{},
     skip_tier1_for: []const bool = &.{},
     enable_tier1: bool = true,
+    /// Takes effect only in code compiled with `BaselineCompileOptions.osr`.
+    osr: OsrMode = .off,
     verify_mode: verifier.VerifyMode = if (std.debug.runtime_safety) .after_each_pass else .off,
     /// The caller keeps `wasm_bytes` until the instance is destroyed; do not copy
     /// them. Most runs are over before the background compiler looks at them.
@@ -392,6 +444,7 @@ pub const TieringDriver = struct {
     owns_wasm_bytes: bool,
     verify_mode: verifier.VerifyMode,
     enable_tier1: bool,
+    osr: bool,
     /// The instance's eager code polls for cancellation, so every tier must.
     cancel_points: bool,
     shutting_down: *const std.atomic.Value(bool),
@@ -467,6 +520,7 @@ pub const TieringDriver = struct {
                 .guard_page_bounds_elision = self.tier0_guard_page,
                 .cancel_points = self.tier0_cancel_points,
                 .hotness_tracking = self.enable_tier1,
+                .osr = self.osr,
             })) |res| {
                 break :blk res.code;
             } else |err| switch (err) {
@@ -499,6 +553,17 @@ pub const TieringDriver = struct {
 
     fn compileTier1Fn(ctx_opaque: *anyopaque, local_idx: u32) aot_runtime.TierCompileError!aot_runtime.LazyCompiledFunc {
         const self: *TieringDriver = @ptrCast(@alignCast(ctx_opaque));
+        return self.compileOptimized(local_idx, null);
+    }
+
+    fn compileOsrFn(ctx_opaque: *anyopaque, local_idx: u32, loop_offset: u32) aot_runtime.TierCompileError!aot_runtime.LazyCompiledFunc {
+        const self: *TieringDriver = @ptrCast(@alignCast(ctx_opaque));
+        return self.compileOptimized(local_idx, loop_offset);
+    }
+
+    /// Compile the whole function, or with `osr_loop` its continuation from
+    /// that loop header. Runs on the worker thread only.
+    fn compileOptimized(self: *TieringDriver, local_idx: u32, osr_loop: ?u32) aot_runtime.TierCompileError!aot_runtime.LazyCompiledFunc {
         if (self.isShuttingDown()) return error.CodeMappingFailed;
 
         try self.ensureWorkerParsed();
@@ -509,6 +574,7 @@ pub const TieringDriver = struct {
         // temporaries are reclaimed immediately when this function finishes.
         var job_arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
         defer job_arena.deinit();
+        const ja = job_arena.allocator();
 
         var ctrl = control.Control{
             .context = self,
@@ -522,8 +588,20 @@ pub const TieringDriver = struct {
             .max_code_bytes = std.math.maxInt(usize),
         };
 
-        const ssa_res = compileSingleFunctionSsa(
-            mod,
+        const osr_plan: ?baseline_osr.Plan = if (osr_loop) |loop_offset|
+            baseline_osr.plan(mod, local_idx, loop_offset, self.worker_global_offsets, ja, .{
+                .local_call_lowering = .via_funcptrs,
+                .guard_page_bounds_elision = self.worker_guard_page,
+                .cancel_points = self.worker_cancel_points,
+                .hotness_tracking = true,
+                .osr = true,
+            }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CodeMappingFailed
+        else
+            null;
+
+        const ssa_res = compileFunctionSsa(
+            if (osr_plan) |*p| &p.module else mod,
+            if (osr_plan) |*p| &p.func else &mod.functions[local_idx],
             local_idx,
             self.worker_global_offsets,
             .full,
@@ -532,12 +610,13 @@ pub const TieringDriver = struct {
             self.worker_cancel_points,
             self.worker_guard_page,
             &ctrl,
-            job_arena.allocator(),
+            ja,
         ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CodeMappingFailed;
+        const code = if (osr_plan) |*p| try p.link(ssa_res.code, ja) else ssa_res.code;
 
         if (self.isShuttingDown()) return error.CodeMappingFailed;
 
-        return aot_runtime.mapTrackedExecutableCode(ssa_res.code) catch |err| switch (err) {
+        return aot_runtime.mapTrackedExecutableCode(code) catch |err| switch (err) {
             error.CodeBudgetExceeded => error.CodeBudgetExceeded,
             error.OutOfMemory => error.OutOfMemory,
             else => error.CodeMappingFailed,
@@ -554,6 +633,17 @@ pub const TieringDriver = struct {
         self.allocator.destroy(self);
     }
 };
+
+comptime {
+    std.debug.assert(baseline_osr.body_alignment == code_layout.block_size);
+    // The baseline compiler cannot import the runtime; pin the shared layout.
+    if (!config.unikraft_jit) {
+        std.debug.assert(@offsetOf(aot_runtime.VmCtx, "osr_countdown") == baseline_stack.vmctx_osr_countdown_field);
+        std.debug.assert(@offsetOf(aot_runtime.VmCtx, "osr_poll_fn") == baseline_stack.vmctx_osr_poll_fn_field);
+        std.debug.assert(@offsetOf(aot_runtime.OsrActivation, "countdown") == 0);
+        std.debug.assert(@offsetOf(aot_runtime.OsrActivation, "polls") == 4);
+    }
+}
 
 pub const AttachError = error{ OutOfMemory, UnsupportedOptions };
 
@@ -578,6 +668,7 @@ pub fn attachTiering(
         return;
     }
     const allow_tier1 = opts.enable_tier1 and core_types.table_mutex_enabled;
+    const osr_mode: OsrMode = if (allow_tier1) opts.osr else .off;
 
     const scratch_alloc = opts.scratch_allocator orelse allocator;
 
@@ -593,6 +684,7 @@ pub fn attachTiering(
         .owns_wasm_bytes = !opts.borrow_wasm_bytes,
         .verify_mode = opts.verify_mode,
         .enable_tier1 = allow_tier1,
+        .osr = osr_mode != .off,
         .cancel_points = inst.module.hasCancelPoints(),
         .shutting_down = &inst.tiering.shutting_down,
     };
@@ -634,5 +726,6 @@ pub fn attachTiering(
         .destroy_ctx_fn = &TieringDriver.destroyCtxFn,
         .publish_ctx = inst,
         .publish_fn = &aot_runtime.publishTieredAddr,
+        .osr = .{ .mode = osr_mode, .compile_fn = &TieringDriver.compileOsrFn },
     };
 }

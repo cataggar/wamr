@@ -119,6 +119,7 @@ const file_permissions: Permissions = if (@hasDecl(Permissions, "fromMode")) .fr
 const keyed_option_fields = [_][]const u8{
     "target_arch",      "optimize",      "pass_preset", "verify_mode",
     "tail_duplication", "cancel_points", "fuel_points", "jit_tier",
+    "osr",
 };
 const uncacheable_option_fields = [_][]const u8{
     "control",            "metrics",                   "lazy_jit",     "pass_timing",
@@ -205,6 +206,8 @@ pub fn cacheKey(compiler_id: []const u8, identity: []const u8, wasm_bytes: []con
     k.flag(opts.optimize);
     k.bytes(@tagName(opts.pass_preset));
     k.bytes(@tagName(opts.jit_tier));
+    // Only whether polls are emitted; `force` is consumed at instantiation.
+    k.flag(opts.osr != .off);
     k.flag(opts.fuel_points);
     k.flag(opts.cancel_points);
     k.bytes(@tagName(opts.verify_mode));

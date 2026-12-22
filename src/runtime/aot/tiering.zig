@@ -12,6 +12,7 @@ const shared_memory = @import("../common/shared_memory.zig");
 const types = @import("../common/types.zig");
 const host_trampolines = @import("host_trampolines.zig");
 const config = @import("../../config.zig");
+pub const osr = @import("osr.zig");
 
 pub const TierCompileError = error{
     OutOfMemory,
@@ -22,15 +23,19 @@ pub const TierCompileError = error{
 pub const LazyCompiledFunc = struct {
     addr: [*]const u8,
     size: usize,
+
+    pub fn contains(self: LazyCompiledFunc, addr: usize) bool {
+        return addr -% @intFromPtr(self.addr) < self.size;
+    }
 };
 
 /// Epoch-based blocking condition variable that sleeps at 0% CPU on Linux
 /// (`futex`), macOS (`__ulock_wait`), and Windows (`RtlWaitOnAddress`) with
 /// zero lost wakeups and no `std.Io` plumbing.
-const EventCond = struct {
+pub const EventCond = struct {
     seq: std.atomic.Value(u32) = .init(0),
 
-    fn wait(self: *EventCond, mutex: *platform.Mutex) void {
+    pub fn wait(self: *EventCond, mutex: *platform.Mutex) void {
         const seen = self.seq.load(.acquire);
         mutex.unlock();
         if (comptime !builtin.single_threaded and builtin.os.tag == .linux) {
@@ -54,7 +59,7 @@ const EventCond = struct {
         mutex.lock();
     }
 
-    fn wakeOne(self: *EventCond) void {
+    pub fn wakeOne(self: *EventCond) void {
         _ = self.seq.fetchAdd(1, .release);
         if (comptime !builtin.single_threaded and builtin.os.tag == .linux) {
             _ = std.os.linux.futex_3arg(
@@ -70,7 +75,7 @@ const EventCond = struct {
         }
     }
 
-    fn wakeAll(self: *EventCond) void {
+    pub fn wakeAll(self: *EventCond) void {
         _ = self.seq.fetchAdd(1, .release);
         if (comptime !builtin.single_threaded and builtin.os.tag == .linux) {
             _ = std.os.linux.futex_3arg(
@@ -155,6 +160,11 @@ pub fn mapTrackedExecutableCode(code: []const u8) TierCompileError!LazyCompiledF
 
     const mapped = platform.mapExecutableCode(code) orelse return error.CodeMappingFailed;
     return .{ .addr = mapped, .size = code.len };
+}
+
+pub fn unmapTracked(code: LazyCompiledFunc) void {
+    platform.munmap(@constCast(code.addr), code.size);
+    JitCodeCache.unregister(code.size);
 }
 
 // ── Legacy Lazy-JIT Spike State (#862/#887/#888/#894) ───────────────────────
@@ -310,6 +320,7 @@ pub const TieringState = struct {
     in_flight: usize = 0,
     worker_thread: ?std.Thread = null,
     shutting_down: std.atomic.Value(bool) = .init(false),
+    osr: osr.State = .{},
 
     tier0_compiles: std.atomic.Value(u32) = .init(0),
     promotions_completed: std.atomic.Value(u32) = .init(0),
@@ -429,6 +440,7 @@ pub const TieringState = struct {
         if (comptime config.unikraft_jit or !types.table_mutex_enabled) return;
         if (local_idx >= self.slots.len) return;
         if (self.compile_tier1_fn == null or self.compile_ctx == null) return;
+        if (self.osr.mode == .force) return;
         if (self.shutting_down.load(.acquire)) return;
 
         if (local_idx < self.hot_counters.len) {
@@ -468,26 +480,57 @@ pub const TieringState = struct {
             return;
         };
 
+        if (!self.wakeWorkerLocked()) {
+            _ = self.queue.pop();
+            self.queue_mutex.unlock();
+            slot.mutex.lock();
+            if (slot.state == .tier1_queued) slot.state = .tier1_failed;
+            slot.mutex.unlock();
+            return;
+        }
+        self.queue_mutex.unlock();
+    }
+
+    /// Wake the worker, spawning it for the first job. `queue_mutex` is held.
+    pub fn wakeWorkerLocked(self: *TieringState) bool {
         if (self.worker_thread == null) {
-            if (shared_memory.spawnUnpinned(workerMain, .{self})) |t| {
-                self.worker_thread = t;
-            } else |_| {
-                _ = self.queue.pop();
-                self.queue_mutex.unlock();
-                slot.mutex.lock();
-                if (slot.state == .tier1_queued) slot.state = .tier1_failed;
-                slot.mutex.unlock();
-                return;
-            }
+            self.worker_thread = shared_memory.spawnUnpinned(workerMain, .{self}) catch return false;
         }
         self.queue_cond.wakeOne();
-        self.queue_mutex.unlock();
+        return true;
+    }
+
+    /// Record that an activation of `local_idx` looped past the hotness
+    /// threshold: the next call requests Tier-1. Whole-function code cannot help
+    /// the current activation, so a function that is never called again is never
+    /// compiled as a whole.
+    pub fn noteHotLoop(self: *TieringState, local_idx: u32) TierState {
+        const slot = &self.slots[local_idx];
+        slot.mutex.lock();
+        defer slot.mutex.unlock();
+        if (slot.state == .tier0_ready) @atomicStore(i32, &self.hot_counters[local_idx], 0, .monotonic);
+        return slot.state;
+    }
+
+    /// Whether `addr` lies in a baseline mapping of `local_idx` compiled for
+    /// this instance outside the module's main code blob.
+    pub fn ownsLazyBaseline(self: *TieringState, local_idx: u32, addr: usize) bool {
+        const slot = &self.slots[local_idx];
+        slot.mutex.lock();
+        defer slot.mutex.unlock();
+        if (slot.baseline) |code| if (code.contains(addr)) return true;
+        for (slot.retired.items) |code| if (code.contains(addr)) return true;
+        return false;
+    }
+
+    fn hasQueuedWorkLocked(self: *const TieringState) bool {
+        return self.queue_head < self.queue.items.len or self.osr.queue.items.len > 0;
     }
 
     pub fn waitForIdle(self: *TieringState) void {
         self.queue_mutex.lock();
         defer self.queue_mutex.unlock();
-        while (self.queue_head < self.queue.items.len or self.in_flight > 0) {
+        while (self.hasQueuedWorkLocked() or self.in_flight > 0) {
             if (self.shutting_down.load(.acquire) or self.worker_thread == null) break;
             self.idle_cond.wait(&self.queue_mutex);
         }
@@ -500,7 +543,7 @@ pub const TieringState = struct {
 
         while (true) {
             self.queue_mutex.lock();
-            while (self.queue_head == self.queue.items.len and !self.shutting_down.load(.acquire)) {
+            while (!self.hasQueuedWorkLocked() and !self.shutting_down.load(.acquire)) {
                 self.queue_cond.wait(&self.queue_mutex);
             }
             if (self.shutting_down.load(.acquire)) {
@@ -508,20 +551,26 @@ pub const TieringState = struct {
                 self.queue_mutex.unlock();
                 return;
             }
-            const local_idx = self.queue.items[self.queue_head];
-            self.queue_head += 1;
-            if (self.queue_head == self.queue.items.len) {
-                self.queue.items.len = 0;
-                self.queue_head = 0;
-            }
             self.in_flight += 1;
-            self.queue_mutex.unlock();
-
-            self.runOneTier1Job(local_idx);
+            // OSR first: an activation is spinning in baseline code right now.
+            if (self.osr.queue.items.len > 0) {
+                const job = self.osr.queue.orderedRemove(0);
+                self.queue_mutex.unlock();
+                osr.runJob(self, job);
+            } else {
+                const local_idx = self.queue.items[self.queue_head];
+                self.queue_head += 1;
+                if (self.queue_head == self.queue.items.len) {
+                    self.queue.items.len = 0;
+                    self.queue_head = 0;
+                }
+                self.queue_mutex.unlock();
+                self.runOneTier1Job(local_idx);
+            }
 
             self.queue_mutex.lock();
             self.in_flight -= 1;
-            if (self.in_flight == 0 and self.queue_head == self.queue.items.len) {
+            if (self.in_flight == 0 and !self.hasQueuedWorkLocked()) {
                 self.idle_cond.wakeAll();
             }
             self.queue_mutex.unlock();
@@ -599,6 +648,7 @@ pub const TieringState = struct {
         self.queue_mutex.lock();
         self.queue_cond.wakeAll();
         self.idle_cond.wakeAll();
+        self.osr.settled.wakeAll();
         const worker = self.worker_thread;
         self.worker_thread = null;
         self.queue_mutex.unlock();
@@ -620,6 +670,8 @@ pub const TieringState = struct {
             }
             slot.retired.deinit(alloc);
         }
+
+        self.osr.deinit(alloc);
 
         if (self.destroy_ctx_fn) |dfn| {
             if (self.compile_ctx) |ctx| dfn(ctx);
