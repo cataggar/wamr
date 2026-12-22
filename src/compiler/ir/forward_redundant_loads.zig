@@ -2,6 +2,7 @@ const std = @import("std");
 const ir = @import("ir.zig");
 const passes = @import("passes.zig");
 const alias_class = @import("alias_class.zig");
+const vreg_rewrite = @import("vreg_rewrite.zig");
 
 const LoadEpoch = u64;
 
@@ -75,27 +76,28 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
     var local_cache = std.AutoHashMap(u32, ir.VReg).init(allocator);
     defer local_cache.deinit();
 
-    var changed = false;
+    var rewrites = vreg_rewrite.DeferredRewrites.init(func, allocator);
+    defer rewrites.deinit();
+    var removed: std.ArrayList(vreg_rewrite.InstLoc) = .empty;
+    defer removed.deinit(allocator);
 
-    for (func.blocks.items) |*block| {
+    for (func.blocks.items, 0..) |*block, bid| {
         var mem_epoch: LoadEpoch = 0;
         clearCaches(&mem_cache, &local_cache, &mem_epoch);
 
-        var i: usize = 0;
-        while (i < block.instructions.items.len) {
-            const inst = &block.instructions.items[i];
+        for (block.instructions.items, 0..) |*inst, i| {
             switch (inst.op) {
                 .load => |ld| {
-                    const key = alias_class.memKeyFromLoad(ld, inst.type);
+                    var key = alias_class.memKeyFromLoad(ld, inst.type);
+                    key.base = rewrites.resolve(key.base);
                     if (mem_cache.get(key)) |held| {
                         // A widened check also covers later accesses, so keep it.
                         const widened = ld.checked_end > @as(u64, ld.offset) + ld.size;
                         if (held.epoch == mem_epoch and !widened) {
                             if (inst.dest) |dest| {
-                                passes.replaceVReg(func, dest, held.vreg);
+                                try rewrites.record(func, dest, held.vreg);
                             }
-                            _ = block.instructions.orderedRemove(i);
-                            changed = true;
+                            try removed.append(allocator, .{ .bid = @intCast(bid), .index = i });
                             continue;
                         }
                     }
@@ -110,15 +112,14 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
                 .local_set => |ls| {
                     // Replace only this exact slot; wasm locals are not
                     // aliased across distinct indices.
-                    try local_cache.put(ls.idx, ls.val);
+                    try local_cache.put(ls.idx, rewrites.resolve(ls.val));
                 },
                 .local_get => |idx| {
                     if (local_cache.get(idx)) |held_vreg| {
                         if (inst.dest) |dest| {
-                            passes.replaceVReg(func, dest, held_vreg);
+                            try rewrites.record(func, dest, held_vreg);
                         }
-                        _ = block.instructions.orderedRemove(i);
-                        changed = true;
+                        try removed.append(allocator, .{ .bid = @intCast(bid), .index = i });
                         continue;
                     }
                     if (inst.dest) |dest| {
@@ -131,10 +132,11 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
                     }
                 },
             }
-            i += 1;
         }
     }
-    return changed;
+    rewrites.flush(func);
+    vreg_rewrite.removeInstructions(func, removed.items);
+    return removed.items.len != 0;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

@@ -12,6 +12,9 @@ const alias_class = @import("alias_class.zig");
 const test_interp = @import("interp.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
 const VRegMap = @import("vreg_map.zig").VRegMap;
+const vreg_rewrite = @import("vreg_rewrite.zig");
+const DeferredRewrites = vreg_rewrite.DeferredRewrites;
+const ValueTable = @import("value_table.zig").ValueTable;
 const trap_order = @import("trap_order.zig");
 const verifier = @import("verifier.zig");
 
@@ -742,7 +745,7 @@ pub fn buildUseDef(func: *const ir.IrFunction, allocator: std.mem.Allocator) !VR
 }
 
 /// Extract all VRegs used as operands by an instruction.
-fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
+pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
     var list = BoundedVRegList{};
     switch (inst.op) {
         .iconst_32, .iconst_64, .fconst_32, .fconst_64, .v128_const => {},
@@ -1091,7 +1094,7 @@ const BoundedVRegList = struct {
         }
     }
 
-    fn slice(self: *const BoundedVRegList) []const ir.VReg {
+    pub fn slice(self: *const BoundedVRegList) []const ir.VReg {
         return self.items[0..self.len];
     }
 };
@@ -3285,7 +3288,7 @@ pub fn isPure(inst: ir.Inst) bool {
     };
 }
 
-fn sameOp(a: ir.Inst, b: ir.Inst) bool {
+pub fn sameOp(a: ir.Inst, b: ir.Inst) bool {
     const TagType = std.meta.Tag(ir.Inst.Op);
     if (@as(TagType, a.op) != @as(TagType, b.op)) return false;
     return switch (a.op) {
@@ -3440,17 +3443,6 @@ fn sameOp(a: ir.Inst, b: ir.Inst) bool {
 
 // ── Global Value Numbering (cross-block CSE) ────────────────────────────────
 
-const GvnForwardedLoad = struct { bid: ir.BlockId, index: usize };
-
-fn removeForwardedLoads(func: *ir.IrFunction, forwarded_loads: []const GvnForwardedLoad) void {
-    var i = forwarded_loads.len;
-    while (i > 0) {
-        i -= 1;
-        const loc = forwarded_loads[i];
-        _ = func.blocks.items[loc.bid].instructions.orderedRemove(loc.index);
-    }
-}
-
 /// Dominator-scoped GVN: deduplicate identical pure, non-trapping
 /// instructions across basic blocks using the dominator tree.
 ///
@@ -3463,20 +3455,18 @@ fn removeForwardedLoads(func: *ir.IrFunction, forwarded_loads: []const GvnForwar
 ///
 /// Subsumes block-local `commonSubexprElimination`.
 pub fn globalValueNumbering(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    const GvnEntry = struct { inst: ir.Inst, vreg: ir.VReg };
-
     const Visitor = struct {
-        table: std.ArrayList(GvnEntry),
+        table: ValueTable,
         aliases: VRegAliasMap,
-        forwarded_loads: std.ArrayList(GvnForwardedLoad),
+        forwarded_loads: std.ArrayList(vreg_rewrite.InstLoc),
         allocator: std.mem.Allocator,
 
         pub fn snapshot(self: *@This()) usize {
-            return self.table.items.len;
+            return self.table.snapshot();
         }
 
         pub fn restore(self: *@This(), snap_len: usize) void {
-            self.table.shrinkRetainingCapacity(snap_len);
+            self.table.restore(snap_len);
         }
 
         pub fn canonicalizeVReg(self: *@This(), vreg: ir.VReg) ir.VReg {
@@ -3532,38 +3522,27 @@ pub fn globalValueNumbering(func: *ir.IrFunction, allocator: std.mem.Allocator) 
             var canonical_inst = inst.*;
             _ = replaceAliasesInInstCount(&canonical_inst, &self.aliases);
 
-            var found: ?ir.VReg = null;
-            for (self.table.items) |entry| {
-                if (entry.inst.type == canonical_inst.type and sameOp(entry.inst, canonical_inst)) {
-                    found = entry.vreg;
-                    break;
-                }
-            }
-
-            if (found) |earlier_vreg| {
+            if (try self.table.findOrPut(canonical_inst, inst.dest.?)) |earlier_vreg| {
                 try self.recordAlias(inst.dest.?, earlier_vreg);
-                return .unchanged;
             }
-
-            try self.table.append(self.allocator, .{ .inst = canonical_inst, .vreg = inst.dest.? });
             return .unchanged;
         }
     };
 
     var visitor = Visitor{
-        .table = .empty,
+        .table = .init(allocator),
         .aliases = VRegAliasMap.initHint(allocator, func.next_vreg),
         .forwarded_loads = .empty,
         .allocator = allocator,
     };
-    defer visitor.table.deinit(allocator);
+    defer visitor.table.deinit();
     defer visitor.aliases.deinit();
     defer visitor.forwarded_loads.deinit(allocator);
 
     _ = try LoadForwardingDomWalk(Visitor).run(&visitor, func, allocator);
     const replacements = replaceVRegsCount(func, &visitor.aliases);
     if (replacements > 0) {
-        removeForwardedLoads(func, visitor.forwarded_loads.items);
+        vreg_rewrite.removeInstructions(func, visitor.forwarded_loads.items);
     }
     return replacements > 0;
 }
@@ -5809,16 +5788,18 @@ pub fn forwardLocalGet(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
     var changed = false;
     var last_set = VRegMap(ir.VReg).initHint(allocator, func.local_count);
     defer last_set.deinit();
+    var rewrites = DeferredRewrites.init(func, allocator);
+    defer rewrites.deinit();
 
     for (func.blocks.items) |*block| {
         last_set.clearRetainingCapacity();
         for (block.instructions.items) |inst| {
             switch (inst.op) {
-                .local_set => |ls| try last_set.put(ls.idx, ls.val),
+                .local_set => |ls| try last_set.put(ls.idx, rewrites.resolve(ls.val)),
                 .local_get => |idx| {
                     const dest = inst.dest orelse continue;
                     if (last_set.get(idx)) |val| {
-                        replaceVReg(func, dest, val);
+                        try rewrites.record(func, dest, val);
                         changed = true;
                     } else {
                         // First read of this local in the block — remember
@@ -5831,6 +5812,7 @@ pub fn forwardLocalGet(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
             }
         }
     }
+    rewrites.flush(func);
     return changed;
 }
 
