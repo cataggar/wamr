@@ -1078,6 +1078,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []cons
     var input_path: ?[]const u8 = null;
     var output_path: ?[]const u8 = null;
     var force = false;
+    var jobs = jobs_option.default();
     var target_arch: TargetArch = switch (builtin.cpu.arch) {
         .aarch64 => .aarch64,
         else => .x86_64,
@@ -1103,6 +1104,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []cons
             saw_dashdash = true;
             continue;
         }
+        if (input_path == null and jobs_option.parse(sub_args, &i, &jobs)) continue;
         if (std.mem.eql(u8, a, "-o") and i + 1 < sub_args.len) {
             i += 1;
             output_path = sub_args[i];
@@ -1130,7 +1132,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []cons
         std.process.exit(1);
     };
 
-    try compileAndSpawn(init, allocator, "run", in_path, output_path, force, target_arch, forward_args.items);
+    try compileAndSpawn(init, allocator, "run", in_path, output_path, force, target_arch, jobs, forward_args.items);
 }
 
 /// Shared tail for `wamrc run` / `wamrc serve` (#845): compile the input
@@ -1146,6 +1148,7 @@ fn compileAndSpawn(
     output_path: ?[]const u8,
     force: bool,
     target_arch: TargetArch,
+    jobs: u32,
     forward_args: []const []const u8,
 ) !void {
     const io = init.io;
@@ -1189,7 +1192,7 @@ fn compileAndSpawn(
         if (!fresh) {
             if (debug_log) std.debug.print("wamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
             var result = wamr.component_aot_compile.precompileComponent(allocator, wasm_data, artifact_path, .{
-                .jobs = jobs_option.default(),
+                .jobs = jobs,
                 .target_arch = target_arch,
                 .pass_timing = passes.passTimingOptionsFromEnv(init.environ_map),
                 .analysis_timing = passes.analysisTimingOptionsFromEnv(init.environ_map),
@@ -1210,7 +1213,7 @@ fn compileAndSpawn(
         if (!fresh) {
             if (debug_log) std.debug.print("wamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
             const cwasm = wamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{
-                .jobs = jobs_option.default(),
+                .jobs = jobs,
                 .target_arch = target_arch,
                 .pass_timing = passes.passTimingOptionsFromEnv(init.environ_map),
                 .analysis_timing = passes.analysisTimingOptionsFromEnv(init.environ_map),
@@ -1322,6 +1325,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
     var input_path: ?[]const u8 = null;
     var output_path: ?[]const u8 = null;
     var force = false;
+    var jobs = jobs_option.default();
     var target_arch: TargetArch = switch (builtin.cpu.arch) {
         .aarch64 => .aarch64,
         else => .x86_64,
@@ -1350,6 +1354,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
             saw_dashdash = true;
             continue;
         }
+        if (input_path == null and jobs_option.parse(sub_args, &i, &jobs)) continue;
         if (std.mem.eql(u8, a, "-o") and i + 1 < sub_args.len) {
             i += 1;
             output_path = sub_args[i];
@@ -1395,7 +1400,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
         std.process.exit(1);
     };
 
-    try compileAndSpawn(init, allocator, "serve", in_path, output_path, force, target_arch, forward_args.items);
+    try compileAndSpawn(init, allocator, "serve", in_path, output_path, force, target_arch, jobs, forward_args.items);
 }
 
 fn runVerify(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
@@ -1741,6 +1746,8 @@ const run_usage =
     \\                                 for components)
     \\  --force                       Recompile even if the artifact is fresh
     \\  --target=<x86_64|aarch64>     Target architecture (default: host)
+    \\  --jobs <N>                    Threads to compile with (default: one per
+    \\                                 CPU); goes before the input
     \\
 ;
 
@@ -1768,6 +1775,8 @@ const serve_usage =
     \\                                 (a `.cwasm.json` for components)
     \\  --force                       Recompile even if the artifact is fresh
     \\  --target=<x86_64|aarch64>     Target architecture (default: host)
+    \\  --jobs <N>                    Threads to compile with (default: one per
+    \\                                 CPU); goes before the input
     \\  --addr <ip:port>              Forwarded to `wamr serve` (default
     \\                                 127.0.0.1:8080)
     \\  --tls-cert / --tls-key / --tls-pem PATH
