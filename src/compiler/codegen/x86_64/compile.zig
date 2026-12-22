@@ -2004,6 +2004,7 @@ const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
 const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
 const local_init = @import("../../ir/local_init.zig");
+const VRegMap = @import("../../ir/vreg_map.zig").VRegMap;
 const range_split = @import("../../ir/range_split.zig");
 
 /// x86-64 allocatable GPR set: rdx(2), rsi(6), rdi(7), r8(8), r9(9),
@@ -3824,9 +3825,13 @@ fn buildFrameAttribution(
 /// operand uses of `v_outer` inside `loop.blocks` to `v_loop`. Because `v_loop`
 /// is live only across `[ph_end .. loop_end]` (zero call clobbers), linear
 /// scan allocates `v_loop` to a caller-saved register for the entire loop.
+///
+/// If this has to solve liveness for `func_in`, the solution is left in
+/// `liveness_out` for the caller to own.
 fn localizeCallFreeLoopInvariants(
     func_in: *const ir.IrFunction,
     block_order: []const ir.BlockId,
+    liveness_out: *?analysis.Liveness,
     allocator: std.mem.Allocator,
 ) !?ir.IrFunction {
     if (comptime builtin.os.tag == .windows) return null;
@@ -3879,9 +3884,9 @@ fn localizeCallFreeLoopInvariants(
     }
     if (!has_candidate_loop) return null;
 
-    var vreg_types = std.AutoHashMap(ir.VReg, ir.IrType).init(allocator);
+    var vreg_types = VRegMap(ir.IrType).initHint(allocator, func_in.next_vreg);
     defer vreg_types.deinit();
-    var is_const = std.AutoHashMap(ir.VReg, void).init(allocator);
+    var is_const = VRegMap(void).initHint(allocator, func_in.next_vreg);
     defer is_const.deinit();
 
     for (func_in.blocks.items) |*blk| {
@@ -3904,12 +3909,7 @@ fn localizeCallFreeLoopInvariants(
     }
 
     var clobbers: std.ArrayList(regalloc.ClobberPoint) = .empty;
-    defer {
-        for (clobbers.items) |*cp| {
-            if (cp.live_vregs) |*bs| bs.deinit(allocator);
-        }
-        clobbers.deinit(allocator);
-    }
+    defer clobbers.deinit(allocator);
     {
         var pos: u32 = 0;
         for (block_order) |bid| {
@@ -3925,22 +3925,23 @@ fn localizeCallFreeLoopInvariants(
         }
     }
     if (clobbers.items.len == 0) return null;
-    try analysis.populateClobberLiveVregs(func_in, block_order, clobbers.items, allocator);
-
-    var clobber_spanning_vregs = std.AutoHashMap(ir.VReg, void).init(allocator);
-    defer clobber_spanning_vregs.deinit();
-    for (clobbers.items) |cp| {
-        if (cp.live_vregs) |bs| {
-            var bit_it = bs.iterator(.{});
-            while (bit_it.next()) |bit_idx| {
-                const v: ir.VReg = @intCast(bit_idx);
-                if (is_const.contains(v)) continue;
-                const ty = vreg_types.get(v) orelse continue;
-                if (ty == .i32 or ty == .i64) {
-                    try clobber_spanning_vregs.put(v, {});
-                }
-            }
+    liveness_out.* = try analysis.computeLiveness(func_in, allocator);
+    var spanning = try std.DynamicBitSetUnmanaged.initEmpty(allocator, liveness_out.*.?.nvregs);
+    defer spanning.deinit(allocator);
+    try analysis.visitClobberLiveSets(func_in, &liveness_out.*.?, block_order, clobbers.items, allocator, &spanning, struct {
+        fn merge(all: *std.DynamicBitSetUnmanaged, _: usize, live: std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void {
+            all.setUnion(live);
         }
+    }.merge);
+
+    var clobber_spanning_vregs = VRegMap(void).initHint(allocator, func_in.next_vreg);
+    defer clobber_spanning_vregs.deinit();
+    var bit_it = spanning.iterator(.{});
+    while (bit_it.next()) |bit_idx| {
+        const v: ir.VReg = @intCast(bit_idx);
+        if (is_const.contains(v)) continue;
+        const ty = vreg_types.get(v) orelse continue;
+        if (ty == .i32 or ty == .i64) try clobber_spanning_vregs.put(v, {});
     }
     if (clobber_spanning_vregs.count() <= x86_64_callee_saved_indices.len) return null;
 
@@ -4056,7 +4057,7 @@ fn localizeCallFreeLoopInvariants(
 
         const UseCollector = struct {
             loop_defs_ptr: *const std.AutoHashMap(ir.VReg, void),
-            clobber_spanning_ptr: *const std.AutoHashMap(ir.VReg, void),
+            clobber_spanning_ptr: *const VRegMap(void),
             seen_ptr: *std.AutoHashMap(ir.VReg, void),
             list_ptr: *std.ArrayList(ir.VReg),
             alloc: std.mem.Allocator,
@@ -4188,8 +4189,14 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     const block_order = try passes.reorderBlocks(func_in, allocator);
     defer allocator.free(block_order);
 
-    var localized_func = try localizeCallFreeLoopInvariants(func_in, block_order, allocator);
+    var liveness_opt: ?analysis.Liveness = null;
+    defer if (liveness_opt) |*lv| lv.deinit();
+    var localized_func = try localizeCallFreeLoopInvariants(func_in, block_order, &liveness_opt, allocator);
     defer if (localized_func) |*lf| lf.deinit();
+    if (localized_func != null) if (liveness_opt) |*lv| {
+        lv.deinit();
+        liveness_opt = null;
+    };
     const func: *const ir.IrFunction = if (localized_func) |*lf| lf else func_in;
 
     var const_vals = try buildConstVals(func, allocator);
@@ -4367,8 +4374,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     // allocate registers with constant rematerialization (#542, #798).
     if (timer) |t| t.end(.setup);
     if (timer) |t| t.begin();
-    var liveness_opt: ?analysis.Liveness = try analysis.computeLiveness(func, allocator);
-    defer if (liveness_opt) |*lv| lv.deinit();
+    if (liveness_opt == null) liveness_opt = try analysis.computeLiveness(func, allocator);
     const live_ranges = try analysis.computeLiveRangesFrom(func, &liveness_opt.?, block_order, allocator);
     defer allocator.free(live_ranges);
     var alloc_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
@@ -4460,9 +4466,6 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                                 }
                             }
                             if (!pair_conflict) {
-                                if (liveness_opt == null) {
-                                    liveness_opt = try analysis.computeLiveness(func, allocator);
-                                }
                                 if (!vregsInterfereX86(p.dst, p.src, func, &liveness_opt.?)) {
                                     allow_overlap = true;
                                     is_cross_block_overlap = true;
@@ -11805,7 +11808,9 @@ test "VmCtx layout: call-free loop localizes call-spanning outer VRegs into regi
 
     const block_order = try passes.reorderBlocks(&func, allocator);
     defer allocator.free(block_order);
-    var localized_opt = try localizeCallFreeLoopInvariants(&func, block_order, allocator);
+    var liveness: ?analysis.Liveness = null;
+    defer if (liveness) |*lv| lv.deinit();
+    var localized_opt = try localizeCallFreeLoopInvariants(&func, block_order, &liveness, allocator);
     defer if (localized_opt) |*lf| lf.deinit();
     try std.testing.expect(localized_opt != null);
     const localized = &localized_opt.?;

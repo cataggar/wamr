@@ -3,13 +3,8 @@ const ir = @import("ir.zig");
 const passes = @import("passes.zig");
 const alias_class = @import("alias_class.zig");
 const vreg_rewrite = @import("vreg_rewrite.zig");
-
-const LoadEpoch = u64;
-
-const MemCacheEntry = struct {
-    vreg: ir.VReg,
-    epoch: LoadEpoch,
-};
+const LoadCache = @import("load_frames.zig").LoadCache;
+const VRegMap = @import("vreg_map.zig").VRegMap;
 
 /// Forward redundant loads within a basic block.
 ///
@@ -47,33 +42,11 @@ const MemCacheEntry = struct {
 ///
 /// Single-block scope only — cross-block forwarding is handled by
 /// `forward_redundant_loads_dominator.zig` (#391).
-fn bumpMemEpoch(
-    mem_cache: *std.AutoHashMap(alias_class.MemKey, MemCacheEntry),
-    mem_epoch: *LoadEpoch,
-) void {
-    if (mem_epoch.* == std.math.maxInt(LoadEpoch)) {
-        mem_cache.clearRetainingCapacity();
-        mem_epoch.* = 0;
-    } else {
-        mem_epoch.* += 1;
-    }
-}
-
-fn clearCaches(
-    mem_cache: *std.AutoHashMap(alias_class.MemKey, MemCacheEntry),
-    local_cache: *std.AutoHashMap(u32, ir.VReg),
-    mem_epoch: *LoadEpoch,
-) void {
-    mem_cache.clearRetainingCapacity();
-    local_cache.clearRetainingCapacity();
-    mem_epoch.* = 0;
-}
-
 pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var mem_cache = std.AutoHashMap(alias_class.MemKey, MemCacheEntry).init(allocator);
+    var mem_cache = LoadCache.init(allocator);
     defer mem_cache.deinit();
 
-    var local_cache = std.AutoHashMap(u32, ir.VReg).init(allocator);
+    var local_cache = VRegMap(ir.VReg).initHint(allocator, func.local_count);
     defer local_cache.deinit();
 
     var rewrites = vreg_rewrite.DeferredRewrites.init(func, allocator);
@@ -82,33 +55,31 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
     defer removed.deinit(allocator);
 
     for (func.blocks.items, 0..) |*block, bid| {
-        var mem_epoch: LoadEpoch = 0;
-        clearCaches(&mem_cache, &local_cache, &mem_epoch);
+        mem_cache.invalidate();
+        local_cache.clearRetainingCapacity();
 
         for (block.instructions.items, 0..) |*inst, i| {
             switch (inst.op) {
                 .load => |ld| {
                     var key = alias_class.memKeyFromLoad(ld, inst.type);
                     key.base = rewrites.resolve(key.base);
-                    if (mem_cache.get(key)) |held| {
-                        // A widened check also covers later accesses, so keep it.
-                        const widened = ld.checked_end > @as(u64, ld.offset) + ld.size;
-                        if (held.epoch == mem_epoch and !widened) {
-                            if (inst.dest) |dest| {
-                                try rewrites.record(func, dest, held.vreg);
-                            }
-                            try removed.append(allocator, .{ .bid = @intCast(bid), .index = i });
-                            continue;
+                    // A widened check also covers later accesses, so keep it.
+                    const widened = ld.checked_end > @as(u64, ld.offset) + ld.size;
+                    if (!widened) if (mem_cache.get(key)) |held_vreg| {
+                        if (inst.dest) |dest| {
+                            try rewrites.record(func, dest, held_vreg);
                         }
-                    }
+                        try removed.append(allocator, .{ .bid = @intCast(bid), .index = i });
+                        continue;
+                    };
                     if (inst.dest) |dest| {
-                        try mem_cache.put(key, .{ .vreg = dest, .epoch = mem_epoch });
+                        try mem_cache.put(key, dest);
                     }
                 },
                 .store,
                 .v128_store,
                 .v128_store_lane,
-                => bumpMemEpoch(&mem_cache, &mem_epoch),
+                => mem_cache.invalidate(),
                 .local_set => |ls| {
                     // Replace only this exact slot; wasm locals are not
                     // aliased across distinct indices.
@@ -128,7 +99,8 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
                 },
                 else => {
                     if (passes.opIsLoadBarrier(inst.op)) {
-                        clearCaches(&mem_cache, &local_cache, &mem_epoch);
+                        mem_cache.invalidate();
+                        local_cache.clearRetainingCapacity();
                     }
                 },
             }

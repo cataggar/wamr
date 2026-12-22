@@ -856,6 +856,28 @@ pub fn populateClobberLiveVregsFrom(
     clobbers: anytype,
     allocator: std.mem.Allocator,
 ) !void {
+    const Context = struct {
+        clobbers: @TypeOf(clobbers),
+        allocator: std.mem.Allocator,
+        fn store(self: @This(), index: usize, live: std.DynamicBitSetUnmanaged) !void {
+            self.clobbers[index].live_vregs = try live.clone(self.allocator);
+        }
+    };
+    const context: Context = .{ .clobbers = clobbers, .allocator = allocator };
+    return visitClobberLiveSets(func, liveness, block_order, clobbers, allocator, context, Context.store);
+}
+
+/// Pass the vregs live across each clobber to `visit(context, index, live)`.
+/// `clobbers` must be sorted by position.
+pub fn visitClobberLiveSets(
+    func: *const ir.IrFunction,
+    liveness: *const Liveness,
+    block_order: []const ir.BlockId,
+    clobbers: anytype,
+    allocator: std.mem.Allocator,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), usize, std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void,
+) !void {
     if (clobbers.len == 0 or block_order.len == 0 or liveness.nvregs == 0) return;
 
     const block_starts = try allocator.alloc(u32, block_order.len + 1);
@@ -901,7 +923,7 @@ pub fn populateClobberLiveVregsFrom(
             }
             while (cur_cp > cp_idx and clobbers[cur_cp - 1].pos == pos) {
                 cur_cp -= 1;
-                clobbers[cur_cp].live_vregs = try live_bs.clone(allocator);
+                try visit(context, cur_cp, live_bs);
             }
             if (inst.op != .phi) {
                 try updateLastUse(bit_recorder, inst, pos);

@@ -11,12 +11,7 @@ const passes = @import("passes.zig");
 const VRegMap = @import("vreg_map.zig").VRegMap;
 
 pub const DeferredRewrites = struct {
-    /// `seq` orders the recorded calls: a value introduced by call N is only
-    /// affected by later calls, just as an eager rewrite would behave.
-    const Link = struct { new: ir.VReg, seq: u32 };
-
-    links: VRegMap(Link),
-    seq: u32 = 0,
+    links: VRegMap(ir.VReg),
 
     pub fn init(func: *const ir.IrFunction, allocator: std.mem.Allocator) DeferredRewrites {
         return .{ .links = .initHint(allocator, func.next_vreg) };
@@ -27,26 +22,27 @@ pub const DeferredRewrites = struct {
     }
 
     /// Stands in for `passes.replaceVReg(func, old, new)`. Until `flush`, the
-    /// pass must read operands of `func` through `resolve`.
+    /// pass must read operands of `func` through `resolve`, and operands it
+    /// stores into `func` must be resolved ones.
     pub fn record(self: *DeferredRewrites, func: *ir.IrFunction, old: ir.VReg, new: ir.VReg) !void {
         if (old == new) return;
-        // One link per vreg cannot express two rewrites of the same name.
-        if (self.links.contains(old)) self.flush(func);
-        self.seq += 1;
-        try self.links.put(old, .{ .new = new, .seq = self.seq });
+        // Following a link must lead to rewrites recorded after it, because an
+        // eager rewrite never revisits earlier ones. Naming a vreg that has
+        // already been rewritten would break that.
+        if (self.links.contains(old) or self.links.contains(new)) self.flush(func);
+        try self.links.put(old, new);
     }
 
     /// The value an operand still spelled `vreg` in `func` has after every
     /// recorded rewrite.
     pub fn resolve(self: *const DeferredRewrites, vreg: ir.VReg) ir.VReg {
         var current = vreg;
-        var seq: u32 = 0;
-        while (self.links.get(current)) |link| {
-            if (link.seq <= seq) break;
-            seq = link.seq;
-            current = link.new;
-        }
+        while (self.links.get(current)) |new| current = new;
         return current;
+    }
+
+    pub fn resolvePair(self: *const DeferredRewrites, operands: ir.Inst.BinOp) ir.Inst.BinOp {
+        return .{ .lhs = self.resolve(operands.lhs), .rhs = self.resolve(operands.rhs) };
     }
 
     /// Apply every recorded rewrite to `func` and forget them.
@@ -56,7 +52,6 @@ pub const DeferredRewrites = struct {
             for (block.instructions.items) |*inst| self.rewriteInst(inst);
         }
         self.links.clearRetainingCapacity();
-        self.seq = 0;
     }
 
     fn rewriteInst(self: *const DeferredRewrites, inst: *ir.Inst) void {
@@ -68,7 +63,11 @@ pub const DeferredRewrites = struct {
             new[i] = self.resolve(vreg);
             any = any or new[i] != vreg;
         }
-        if (any) replaceOperands(inst, old, new[0..old.len]);
+        // A resolved vreg has no link, so it is never one of the remaining
+        // names to replace.
+        if (any) for (old, new[0..old.len]) |o, n| {
+            if (o != n) passes.replaceInInst(inst, o, n);
+        };
 
         switch (inst.op) {
             .ret_multi => |vregs| self.rewriteSlice(@constCast(vregs)),
@@ -94,24 +93,6 @@ pub const DeferredRewrites = struct {
 
     fn rewriteSlice(self: *const DeferredRewrites, vregs: []ir.VReg) void {
         for (vregs) |*vreg| vreg.* = self.resolve(vreg.*);
-    }
-
-    /// Rename `old[i]` to `new[i]` simultaneously. `replaceInInst` renames one
-    /// name at a time, so a target that is itself about to be renamed has to
-    /// go through a placeholder.
-    fn replaceOperands(inst: *ir.Inst, old: []const ir.VReg, new: []const ir.VReg) void {
-        const overlap = for (old, new) |o, n| {
-            if (o != n and std.mem.indexOfScalar(ir.VReg, old, n) != null) break true;
-        } else false;
-        if (!overlap) {
-            for (old, new) |o, n| {
-                if (o != n) passes.replaceInInst(inst, o, n);
-            }
-            return;
-        }
-        const placeholder = std.math.maxInt(ir.VReg);
-        for (old, 0..) |o, i| passes.replaceInInst(inst, o, placeholder - @as(ir.VReg, @intCast(i)));
-        for (new, 0..) |n, i| passes.replaceInInst(inst, placeholder - @as(ir.VReg, @intCast(i)), n);
     }
 };
 

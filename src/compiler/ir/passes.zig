@@ -12,6 +12,8 @@ const alias_class = @import("alias_class.zig");
 const test_interp = @import("interp.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
 const trap_order = @import("trap_order.zig");
+pub const deadCodeElimination = @import("dead_code.zig").deadCodeElimination;
+pub const deadCodeAndLocalSetCleanup = @import("dead_code.zig").deadCodeAndLocalSetCleanup;
 const VRegMap = @import("vreg_map.zig").VRegMap;
 const vreg_rewrite = @import("vreg_rewrite.zig");
 const DeferredRewrites = vreg_rewrite.DeferredRewrites;
@@ -21,150 +23,7 @@ const OpSet = @import("pass_gate.zig").OpSet;
 const ScratchArena = @import("../scratch_arena.zig").ScratchArena;
 const verifier = @import("verifier.zig");
 
-pub const LoadKey = alias_class.LoadKey;
-
-/// Stack of per-dominator-level load value caches, shared by
-/// `commonSubexprElimination`, `globalValueNumbering`, and
-/// `forwardRedundantLoadsDominator` when handling `load` / `local_get` /
-/// `local_set` (issue #541).
-///
-/// Each frame keeps split memory/local maps. Memory entries carry the
-/// frame's memory epoch from the time they were recorded; memory stores bump
-/// the epoch in every active frame instead of scanning/removing entries.
-/// Lookup walks top→bottom (innermost scope wins) and ignores memory entries
-/// whose recorded epoch no longer matches the frame epoch. `local_set`
-/// invalidates only matching local-map entries. Barriers (calls, atomics,
-/// bulk-memory) clear both maps in every active frame.
-///
-/// Sibling-dominator-branch handling has two cases:
-///   * STORES bump memory epochs only in frames on the current DFS path.
-///     Popped sibling frames are not revisited or mutated.
-///   * BARRIERS on a sibling branch must wipe ancestor frames too,
-///     since a merge block dominated by the branch head IS reachable
-///     via the barrier-containing branch on some execution path
-///     (issue #719). To make `clearAll` see the right frames at the
-///     right time, callers walk dom-tree children through
-///     `BarrierOrderedDomChildren` so barrier subtrees are visited
-///     before their non-barrier siblings.
-pub const LoadFrameStack = struct {
-    const LoadEpoch = u64;
-
-    const MemEntry = struct {
-        vreg: ir.VReg,
-        epoch: LoadEpoch,
-    };
-
-    const Frame = struct {
-        mem: std.AutoHashMap(alias_class.MemKey, MemEntry),
-        locals: std.AutoHashMap(u32, ir.VReg),
-        mem_epoch: LoadEpoch = 0,
-
-        fn init(alloc: std.mem.Allocator) Frame {
-            return .{
-                .mem = std.AutoHashMap(alias_class.MemKey, MemEntry).init(alloc),
-                .locals = std.AutoHashMap(u32, ir.VReg).init(alloc),
-            };
-        }
-
-        fn deinit(self: *Frame) void {
-            self.mem.deinit();
-            self.locals.deinit();
-        }
-
-        fn bumpMemEpoch(self: *Frame) void {
-            if (self.mem_epoch == std.math.maxInt(LoadEpoch)) {
-                self.mem.clearRetainingCapacity();
-                self.mem_epoch = 0;
-            } else {
-                self.mem_epoch += 1;
-            }
-        }
-
-        fn clearAll(self: *Frame) void {
-            self.mem.clearRetainingCapacity();
-            self.locals.clearRetainingCapacity();
-            self.mem_epoch = 0;
-        }
-    };
-
-    frames: std.ArrayList(Frame),
-    alloc: std.mem.Allocator,
-
-    pub fn init(alloc: std.mem.Allocator) LoadFrameStack {
-        return .{
-            .frames = .empty,
-            .alloc = alloc,
-        };
-    }
-
-    pub fn deinit(self: *LoadFrameStack) void {
-        for (self.frames.items) |*f| f.deinit();
-        self.frames.deinit(self.alloc);
-    }
-
-    pub fn push(self: *LoadFrameStack) !void {
-        try self.frames.append(self.alloc, Frame.init(self.alloc));
-    }
-
-    pub fn pop(self: *LoadFrameStack) void {
-        var f = self.frames.pop().?;
-        f.deinit();
-    }
-
-    /// Search top→bottom for a current binding of `key`.
-    pub fn lookup(self: *LoadFrameStack, key: LoadKey) ?ir.VReg {
-        switch (key) {
-            .mem => |mem_key| {
-                var i = self.frames.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const frame = &self.frames.items[i];
-                    if (frame.mem.get(mem_key)) |entry| {
-                        if (entry.epoch == frame.mem_epoch) return entry.vreg;
-                    }
-                }
-                return null;
-            },
-            .local => |idx| {
-                var i = self.frames.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (self.frames.items[i].locals.get(idx)) |v| return v;
-                }
-                return null;
-            },
-        }
-    }
-
-    /// Add `(key -> vreg)` to the current (top) frame.
-    pub fn record(self: *LoadFrameStack, key: LoadKey, vreg: ir.VReg) !void {
-        const frame = &self.frames.items[self.frames.items.len - 1];
-        switch (key) {
-            .mem => |mem_key| try frame.mem.put(mem_key, .{ .vreg = vreg, .epoch = frame.mem_epoch }),
-            .local => |idx| try frame.locals.put(idx, vreg),
-        }
-    }
-
-    /// Invalidate memory entries in every active frame by bumping each frame's
-    /// memory epoch. `.local` entries are never affected.
-    pub fn invalidateMem(self: *LoadFrameStack, _: anytype) !void {
-        for (self.frames.items) |*frame| {
-            frame.bumpMemEpoch();
-        }
-    }
-
-    /// Drop `.local = idx` from every active frame.
-    pub fn invalidateLocal(self: *LoadFrameStack, idx: u32) void {
-        for (self.frames.items) |*frame| {
-            _ = frame.locals.remove(idx);
-        }
-    }
-
-    /// Coarse barrier (call, atomic, bulk-memory): clear all frames.
-    pub fn clearAll(self: *LoadFrameStack) void {
-        for (self.frames.items) |*frame| frame.clearAll();
-    }
-};
+pub const LoadFrameStack = @import("load_frames.zig").LoadFrameStack;
 
 /// Returns true iff `op` is a coarse barrier that invalidates every
 /// load (memory + local) tracked by the dominator-scoped CSE/GVN.
@@ -469,7 +328,7 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
                                 if (comptime @hasDecl(Visitor, "canonicalizeVReg")) {
                                     key_ld.base = visitor.canonicalizeVReg(key_ld.base);
                                 }
-                                const key: LoadKey = .{ .mem = alias_class.memKeyFromLoad(key_ld, inst.type) };
+                                const key = alias_class.memKeyFromLoad(key_ld, inst.type);
                                 const held_opt = load_frames.lookup(key);
                                 // #743: only forward when no aliasing memory
                                 // effect lies on any CFG path between the
@@ -516,11 +375,9 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
                                 }
                             }
                         },
-                        .store => |st| try load_frames.invalidateMem(st),
-                        .v128_store => |st| try load_frames.invalidateMem(alias_class.storeRangeFromV128Store(st)),
-                        .v128_store_lane => |st| try load_frames.invalidateMem(alias_class.storeRangeFromV128StoreLane(st)),
+                        .store, .v128_store, .v128_store_lane => load_frames.invalidate(),
                         else => {
-                            if (opIsLoadBarrier(inst.op)) load_frames.clearAll();
+                            if (opIsLoadBarrier(inst.op)) load_frames.invalidate();
                         },
                     }
 
@@ -554,7 +411,7 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
 /// (`commonSubexprElimination`, `globalValueNumbering`,
 /// `forwardRedundantLoadsDominator`):
 ///
-///   * A barrier's `clearAll` only invalidates frames that are
+///   * A barrier's invalidation only reaches frames that are
 ///     currently on the DFS stack at the moment the barrier
 ///     executes.
 ///   * If we visit a non-barrier sibling subtree BEFORE its
@@ -578,8 +435,8 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
 /// without going through sib. Without this reordering, DFS visits
 /// `tail` before `sib` (tail has the higher block-id and is pushed
 /// later), forwards `v_tail` ← `v_dom`, and only later visits
-/// `sib` whose `clearAll` is now too late. After this reordering
-/// we visit `sib` first; its `clearAll` wipes entry's frame; then
+/// `sib` whose invalidation is now too late. After this reordering
+/// we visit `sib` first; its invalidation wipes entry's frame; then
 /// when `tail` is visited the cached `v_dom` is gone and `v_tail`
 /// is kept.
 ///
@@ -661,91 +518,7 @@ pub const CompileOptions = struct {
     enable_loop_unroll: bool = true,
 };
 
-// ── Use-Def Analysis ────────────────────────────────────────────────────────
-
-/// Tracks which instructions define and use each VReg.
-pub const UseDefInfo = struct {
-    /// Index of the instruction that defines this VReg (in the block's instruction list).
-    def_inst: ?usize = null,
-    /// Number of instructions that use this VReg as an operand.
-    use_count: u32 = 0,
-};
-
-/// Build use-def information for all VRegs in a function.
-pub fn buildUseDef(func: *const ir.IrFunction, allocator: std.mem.Allocator) !VRegMap(UseDefInfo) {
-    var info = VRegMap(UseDefInfo).initHint(allocator, func.next_vreg);
-
-    for (func.blocks.items) |block| {
-        for (block.instructions.items, 0..) |inst, idx| {
-            // Record definition
-            if (inst.dest) |dest| {
-                const entry = try info.getOrPut(dest);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
-                entry.value_ptr.def_inst = idx;
-            }
-            // Count uses from bounded list (most instructions)
-            const used_vregs = getUsedVRegs(inst);
-            for (used_vregs.slice()) |vreg| {
-                const entry = try info.getOrPut(vreg);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
-                entry.value_ptr.use_count += 1;
-            }
-            // Count uses from unbounded VReg lists (call args, ret_multi)
-            switch (inst.op) {
-                .call => |cl| {
-                    for (cl.args) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .call_indirect => |ci| {
-                    const ei_entry = try info.getOrPut(ci.elem_idx);
-                    if (!ei_entry.found_existing) ei_entry.value_ptr.* = .{};
-                    ei_entry.value_ptr.use_count += 1;
-                    for (ci.args) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .call_ref => |cr| {
-                    const fr_entry = try info.getOrPut(cr.func_ref);
-                    if (!fr_entry.found_existing) fr_entry.value_ptr.* = .{};
-                    fr_entry.value_ptr.use_count += 1;
-                    for (cr.args) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .ret_multi => |vregs| {
-                    for (vregs) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .phi => |edges| {
-                    for (edges) |edge| {
-                        const entry = try info.getOrPut(edge.val);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .parallel_copy => |pairs| {
-                    for (pairs) |p| {
-                        const entry = try info.getOrPut(p.src);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-    return info;
-}
+// ── Operand Queries ─────────────────────────────────────────────────────────
 
 /// Extract all VRegs used as operands by an instruction.
 pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
@@ -997,7 +770,7 @@ pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
         .br_table => |bt| list.append(bt.index),
         .ret => |maybe_vreg| if (maybe_vreg) |v| list.append(v),
         .ret_multi => {}, // multi-return VRegs handled separately (unbounded)
-        .call => {}, // call args handled separately in buildUseDef (unbounded)
+        .call => {}, // call args handled separately by callers (unbounded)
         .call_indirect => {}, // same
         .call_ref => {}, // same
         .call_result => {},
@@ -1775,6 +1548,8 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
     var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
+    var rewrites = DeferredRewrites.init(func, allocator);
+    defer rewrites.deinit();
 
     for (func.blocks.items) |*block| {
         for (block.instructions.items) |*inst| {
@@ -1812,8 +1587,10 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                 .rem_u,
                 => |bin| {
                     const dest = inst.dest orelse continue;
-                    const maybe_lhs = constants.get(bin.lhs);
-                    const maybe_rhs = constants.get(bin.rhs);
+                    const lhs = rewrites.resolve(bin.lhs);
+                    const rhs = rewrites.resolve(bin.rhs);
+                    const maybe_lhs = constants.get(lhs);
+                    const maybe_rhs = constants.get(rhs);
 
                     // Try full constant folding first.
                     if (maybe_lhs != null and maybe_rhs != null) {
@@ -1834,8 +1611,8 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     }
 
                     // Algebraic identities: reduce to a single-operand copy.
-                    if (algebraicIdentity(inst.op, maybe_lhs, maybe_rhs, inst.type, bin.lhs, bin.rhs)) |keep| {
-                        replaceVReg(func, dest, keep);
+                    if (algebraicIdentity(inst.op, maybe_lhs, maybe_rhs, inst.type, lhs, rhs)) |keep| {
+                        try rewrites.record(func, dest, keep);
                         // Turn into a dead iconst; DCE will remove it on the
                         // next pipeline iteration.
                         inst.op = .{ .iconst_32 = 0 };
@@ -1843,7 +1620,7 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     }
                 },
                 .eqz => |vreg| {
-                    const val = constants.get(vreg) orelse continue;
+                    const val = constants.get(rewrites.resolve(vreg)) orelse continue;
                     const result: i64 = if (val == 0) 1 else 0;
                     if (inst.dest) |d| {
                         try constants.put(d, result);
@@ -1853,9 +1630,9 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                 },
                 .select => |sel| {
                     const dest = inst.dest orelse continue;
-                    const cond = constants.get(sel.cond) orelse continue;
-                    const pick = if (cond != 0) sel.if_true else sel.if_false;
-                    replaceVReg(func, dest, pick);
+                    const cond = constants.get(rewrites.resolve(sel.cond)) orelse continue;
+                    const pick = rewrites.resolve(if (cond != 0) sel.if_true else sel.if_false);
+                    try rewrites.record(func, dest, pick);
                     inst.op = if (inst.type == .v128) .{ .v128_const = 0 } else .{ .iconst_32 = 0 };
                     changed = true;
                 },
@@ -1863,6 +1640,7 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
             }
         }
     }
+    rewrites.flush(func);
     return changed;
 }
 
@@ -2717,57 +2495,6 @@ fn computeMagicU32(d: u32) ?struct { magic: u64, shift: u6 } {
     return null;
 }
 
-/// Remove instructions whose dest VReg is never used.
-///
-/// Also sweeps dest-less side-effect-free instructions: passes like
-/// `promoteLocalsToSSA`, `foldWrapOfExtend`, `foldSignExtendingLoad`,
-/// and the `*Mul*` strength-reducers neutralise an instruction in
-/// place by setting `inst.op = .{ .iconst_32 = 0 }` (and sometimes
-/// `inst.dest = null`) after rewriting users via `replaceVReg`. With
-/// the old "dest required" check these placeholders survived the
-/// pipeline indefinitely — codegen filtered them out at emit time
-/// (`iconst_32` with `dest == null` returns early), but they cluttered
-/// the IR dumps and forced every subsequent pass to walk them. The
-/// dest-less sweep here treats `inst.dest == null` + `!hasSideEffect`
-/// as unconditionally dead, matching the semantics codegen already
-/// relies on.
-pub fn deadCodeElimination(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var changed = false;
-    var iterate = true;
-
-    while (iterate) {
-        iterate = false;
-        var use_def = try buildUseDef(func, allocator);
-        defer use_def.deinit();
-
-        for (func.blocks.items) |*block| {
-            var i: usize = 0;
-            while (i < block.instructions.items.len) {
-                const inst = block.instructions.items[i];
-                if (inst.dest) |dest| {
-                    if (!hasSideEffect(inst) and
-                        (use_def.get(dest) orelse UseDefInfo{}).use_count == 0)
-                    {
-                        _ = block.instructions.orderedRemove(i);
-                        changed = true;
-                        iterate = true;
-                        continue;
-                    }
-                } else if (!hasSideEffect(inst)) {
-                    // Dest-less placeholder (neutralised rewrite from an
-                    // earlier pass): no observable effect, drop it.
-                    _ = block.instructions.orderedRemove(i);
-                    changed = true;
-                    iterate = true;
-                    continue;
-                }
-                i += 1;
-            }
-        }
-    }
-    return changed;
-}
-
 /// Value-independent algebraic simplifications. Complements
 /// `constantFold` (which only fires when a concrete constant operand
 /// is visible) by exploiting the fact that `x op x` often reduces to
@@ -2941,6 +2668,8 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
         }
     }
 
+    var rewrites = DeferredRewrites.init(func, allocator);
+    defer rewrites.deinit();
     for (func.blocks.items) |*block| {
         for (block.instructions.items) |*inst| {
             const dest = inst.dest orelse continue;
@@ -2948,7 +2677,8 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
             if (!is_int) continue;
 
             switch (inst.op) {
-                .sub, .xor => |bin| {
+                .sub, .xor => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     if (inst.type == .i64) {
                         inst.op = .{ .iconst_64 = 0 };
@@ -2957,10 +2687,11 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                     }
                     changed = true;
                 },
-                .@"and" => |bin| {
+                .@"and" => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs == bin.rhs) {
                         const keep = bin.lhs;
-                        replaceVReg(func, dest, keep);
+                        try rewrites.record(func, dest, keep);
                         inst.op = if (inst.type == .i64) .{ .iconst_64 = 0 } else .{ .iconst_32 = 0 };
                         changed = true;
                         continue;
@@ -2970,7 +2701,7 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                         if (known_const[bin.rhs]) |c| {
                             const mask: u64 = @as(u64, @bitCast(c)) & type_mask;
                             if ((possible_ones[bin.lhs] & ~mask) == 0) {
-                                replaceVReg(func, dest, bin.lhs);
+                                try rewrites.record(func, dest, bin.lhs);
                                 inst.op = if (inst.type == .i64) .{ .iconst_64 = 0 } else .{ .iconst_32 = 0 };
                                 changed = true;
                                 continue;
@@ -2979,7 +2710,7 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                         if (known_const[bin.lhs]) |c| {
                             const mask: u64 = @as(u64, @bitCast(c)) & type_mask;
                             if ((possible_ones[bin.rhs] & ~mask) == 0) {
-                                replaceVReg(func, dest, bin.rhs);
+                                try rewrites.record(func, dest, bin.rhs);
                                 inst.op = if (inst.type == .i64) .{ .iconst_64 = 0 } else .{ .iconst_32 = 0 };
                                 changed = true;
                                 continue;
@@ -2987,14 +2718,16 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                         }
                     }
                 },
-                .@"or" => |bin| {
+                .@"or" => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     const keep = bin.lhs;
-                    replaceVReg(func, dest, keep);
+                    try rewrites.record(func, dest, keep);
                     inst.op = .{ .iconst_32 = 0 };
                     changed = true;
                 },
-                .eq, .le_s, .le_u, .ge_s, .ge_u => |bin| {
+                .eq, .le_s, .le_u, .ge_s, .ge_u => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     // Match `constantFold` convention: width is `inst.type`.
                     if (inst.type == .i64) {
@@ -3004,7 +2737,8 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                     }
                     changed = true;
                 },
-                .ne, .lt_s, .lt_u, .gt_s, .gt_u => |bin| {
+                .ne, .lt_s, .lt_u, .gt_s, .gt_u => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     if (inst.type == .i64) {
                         inst.op = .{ .iconst_64 = 0 };
@@ -3018,6 +2752,7 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
         }
     }
 
+    rewrites.flush(func);
     return changed;
 }
 
@@ -4495,15 +4230,16 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
                 .dest = guard_dest,
                 .type = .i32,
             });
+        }
 
-            // Mark all loop-body accesses with this base that the guard covers.
-            for (loop.blocks) |bid| {
-                for (func.blocks.items[bid].instructions.items) |*inst| {
-                    const access = trap_order.memAccess(inst) orelse continue;
-                    if (access.base != base or access.bounds_known.* or access.end() > max_end) continue;
-                    access.bounds_known.* = true;
-                    changed = true;
-                }
+        // Mark all loop-body accesses that the guards cover.
+        for (loop.blocks) |bid| {
+            for (func.blocks.items[bid].instructions.items) |*inst| {
+                const access = trap_order.memAccess(inst) orelse continue;
+                const guarded_end = base_max.get(access.base) orelse continue;
+                if (access.bounds_known.* or access.end() > guarded_end) continue;
+                access.bounds_known.* = true;
+                changed = true;
             }
         }
     }
@@ -5859,44 +5595,6 @@ pub fn deadLocalSetElimination(func: *ir.IrFunction, allocator: std.mem.Allocato
     return changed;
 }
 
-/// Run `deadCodeElimination` and `deadLocalSetElimination` to their
-/// **mutual** local fixpoint as a single pipeline slot.
-///
-/// The two cleanups expose work for each other: DCE drops dead
-/// value-producing insts (which can make a `local_set`'s last reader
-/// disappear, so the set becomes dead), and deadLocalSetElimination
-/// drops dead `local_set`s (whose operand value can then become dead
-/// for DCE). On very large functions (e.g. the keyvault component's
-/// `local_func=11396`, 10,900 blocks / ~549k insts) they micro-converge
-/// over many rounds — the last round may clean only a handful of insts.
-///
-/// When each cleanup is its own slot in the outer per-function pass
-/// fixpoint (`runPassesWithOptionsScoped`, cap 8), any tiny change here
-/// keeps the outer `changed` signal set and re-runs the entire ~25-pass
-/// pipeline (GVN, dominators, FRL, …) over the whole function. Folding
-/// the mutual fixpoint into one slot lets the outer fixpoint settle in a
-/// small, deterministic number of iterations instead of always hitting
-/// the cap (issue #813). Neither sub-pass mutates the CFG — they only
-/// remove instructions — so this slot is not registered in
-/// `passMutatesCfg` and does not invalidate the dominator/successor cache.
-pub fn deadCodeAndLocalSetCleanup(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var changed = false;
-    // Safety net: the mutual fixpoint converges monotonically (each
-    // round only removes instructions), so this cap is never reached in
-    // practice; it bounds the worst case the way the outer fixpoint does.
-    var iter: u32 = 0;
-    while (iter < 16) : (iter += 1) {
-        const dce_changed = try deadCodeElimination(func, allocator);
-        const dls_changed = try deadLocalSetElimination(func, allocator);
-        if (dce_changed or dls_changed) {
-            changed = true;
-        } else {
-            break;
-        }
-    }
-    return changed;
-}
-
 /// Constant-fold `br_if` whose condition is a known `iconst_32`. If the
 /// condition is zero, rewrite to `br else_block`; otherwise rewrite to
 /// `br then_block`. Uses a per-block iconst_32 map (conditions are
@@ -6110,26 +5808,30 @@ pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !boo
         }
     }
 
-    // Rewrite in place: a producer's operand may be a value replaced earlier.
+    // In a chain, both operands may name values folded a moment ago, so read
+    // them through the pending renames.
+    var renames = DeferredRewrites.init(func, allocator);
+    defer renames.deinit();
     for (func.blocks.items) |block| {
         for (block.instructions.items) |*inst| {
             const wrap_dest = inst.dest orelse continue;
             const wrap_src = switch (inst.op) {
-                .wrap_i64 => |v| v,
+                .wrap_i64 => |v| renames.resolve(v),
                 else => continue,
             };
             const pb = def_block.get(wrap_src) orelse continue;
             const pi = def_idx.get(wrap_src) orelse continue;
             const producer = func.blocks.items[pb].instructions.items[pi];
             const inner_src = switch (producer.op) {
-                .extend_i32_s, .extend_i32_u => |v| v,
+                .extend_i32_s, .extend_i32_u => |v| renames.resolve(v),
                 else => continue,
             };
-            replaceVReg(func, wrap_dest, inner_src);
+            try renames.record(func, wrap_dest, inner_src);
             inst.op = .{ .iconst_32 = 0 };
             changed = true;
         }
     }
+    renames.flush(func);
     return changed;
 }
 
@@ -6297,6 +5999,8 @@ pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator)
         }
     }
 
+    var renames = DeferredRewrites.init(func, allocator);
+    defer renames.deinit();
     for (rewrites.items) |r| {
         // Flip the load to sign-extending.
         const load_inst = &func.blocks.items[r.load_blk].instructions.items[r.load_ii];
@@ -6305,12 +6009,13 @@ pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator)
             else => continue,
         }
         // Redirect consumers of the extend's dest to the load's dest.
-        replaceVReg(func, r.ext_dest, r.load_dest);
+        try renames.record(func, r.ext_dest, r.load_dest);
         // Neutralise the extend instruction so DCE removes it.
         const ext_inst = &func.blocks.items[r.ext_blk].instructions.items[r.ext_ii];
         ext_inst.op = .{ .iconst_32 = 0 };
         changed = true;
     }
+    renames.flush(func);
     return changed;
 }
 
@@ -7027,6 +6732,9 @@ fn inlineSmallFunctionsCount(
         // excludes all calls), and B_after inherits only post-call IR
         // from the caller which the fixpoint loop will revisit.
         const original_block_count = caller.blocks.items.len;
+        // Argument and result renames of every call inlined into this caller.
+        var rewrites = DeferredRewrites.init(caller, allocator);
+        defer rewrites.deinit();
         var b: usize = 0;
         while (b < original_block_count) : (b += 1) {
             // Find the first inlinable call in this block.
@@ -7065,6 +6773,7 @@ fn inlineSmallFunctionsCount(
             const call = call_inst.op.call;
             const call_dest = call_inst.dest;
             const call_args = call.args;
+            for (@constCast(call_args)) |*arg| arg.* = rewrites.resolve(arg.*);
             const callee_ref_idx: usize = @intCast(call.func_idx - module.import_count);
             const callee = &module.functions.items[callee_ref_idx];
             const needs_synthetic_locals = callee.local_count != callee.param_count or hasLocalSet(callee);
@@ -7112,6 +6821,7 @@ fn inlineSmallFunctionsCount(
             {
                 const post_start = ci + 1;
                 const src_len = caller.blocks.items[b].instructions.items.len;
+                try caller.blocks.items[b_after_id].instructions.ensureTotalCapacityPrecise(caller.allocator, src_len - post_start);
                 var k = post_start;
                 while (k < src_len) : (k += 1) {
                     const moved = caller.blocks.items[b].instructions.items[k];
@@ -7242,7 +6952,7 @@ fn inlineSmallFunctionsCount(
 
             // Apply local_get renames across the whole caller.
             for (local_renames.items) |r| {
-                replaceVReg(caller, r.from, r.to);
+                try rewrites.record(caller, r.from, r.to);
             }
 
             // Translate ret value through local renames: covers the case
@@ -7261,7 +6971,7 @@ fn inlineSmallFunctionsCount(
             // B_after) to the shifted ret value.
             if (call_dest) |d| {
                 if (ret_val_shifted) |rv| {
-                    replaceVReg(caller, d, rv);
+                    try rewrites.record(caller, d, rv);
                 }
             }
 
@@ -7274,6 +6984,7 @@ fn inlineSmallFunctionsCount(
             if (inlined_callers) |dirty| dirty.set(caller_idx);
             inlined_count += 1;
         }
+        rewrites.flush(caller);
     }
 
     // The inliner mutates the CFG (new `br` terminators on caller blocks,
@@ -11861,26 +11572,6 @@ test "combined pipeline: fold + DCE" {
     // Should have: iconst_32(7); ret v2
     try std.testing.expectEqual(@as(usize, 2), block.instructions.items.len);
     try std.testing.expectEqual(ir.Inst.Op{ .iconst_32 = 7 }, block.instructions.items[0].op);
-}
-
-test "buildUseDef: counts uses correctly" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const block_id = try func.newBlock();
-    var block = &func.blocks.items[block_id];
-
-    const v0 = func.newVReg();
-    const v1 = func.newVReg();
-    try block.append(.{ .op = .{ .iconst_32 = 5 }, .dest = v0 });
-    try block.append(.{ .op = .{ .add = .{ .lhs = v0, .rhs = v0 } }, .dest = v1 }); // v0 used twice
-    try block.append(.{ .op = .{ .ret = v1 } });
-
-    var use_def = try buildUseDef(&func, allocator);
-    defer use_def.deinit();
-
-    try std.testing.expectEqual(@as(u32, 2), use_def.get(v0).?.use_count); // used twice in add
-    try std.testing.expectEqual(@as(u32, 1), use_def.get(v1).?.use_count); // used once in ret
 }
 
 test "replaceVReg: updates all uses" {
@@ -16730,7 +16421,7 @@ test "default pipelines enable bounded unroll but keep IV simplify off" {
 
 test "every default pipeline keeps DCE enabled (#116/#834)" {
     // `deadCodeElimination` was historically disabled from the default
-    // pipeline because `buildUseDef` ignored call-arg / ret_multi
+    // pipeline because use counting ignored call-arg / ret_multi
     // operands. Now that it counts every unbounded VReg use (and
     // `hasSideEffect` guards trapping ops), DCE must stay wired into
     // every target/option variant via `deadCodeAndLocalSetCleanup`.
