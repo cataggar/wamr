@@ -1535,6 +1535,7 @@ pub fn compileModule(ir_module: *const ir.IrModule, allocator: std.mem.Allocator
     defer global_call_patches.deinit(allocator);
 
     for (ir_module.functions.items, 0..) |func, fi| {
+        try code_layout.alignFunction(&all_code, allocator);
         const func_start = all_code.items.len;
         try offsets.append(allocator, @intCast(func_start));
 
@@ -1822,6 +1823,7 @@ pub fn compileModuleCachedWithOptions(
     defer scratch.deinit();
     for (ir_module.functions.items, 0..) |func, fi| {
         if (options.control) |c| try c.function(&func);
+        try code_layout.alignFunction(&all_code, allocator);
         const func_start: u32 = @intCast(all_code.items.len);
         try offsets.append(allocator, func_start);
         const frame_attr_live = options.frame_attribution.shouldEmit(
@@ -1987,6 +1989,7 @@ const gpr_constraints = @import("gpr_constraints.zig");
 const gpr_split = @import("gpr_split.zig");
 const gpr_split_check = @import("gpr_split_check.zig");
 const gpr_apply = @import("gpr_edits.zig");
+const code_layout = @import("code_layout.zig");
 
 /// x86-64 allocatable GPR set: rdx(2), rsi(6), rdi(7), r8(8), r9(9),
 /// r12(12), r13(13), r14(14). `rbx`(3) is permanently pinned to
@@ -4258,6 +4261,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     else
         null;
     defer if (cancel_headers) |h| allocator.free(h);
+    const aligned_headers = try markLoopHeaders(func, block_order, allocator);
+    defer allocator.free(aligned_headers);
+    code_layout.keepHotLoops(func, block_order, block_depth, aligned_headers);
 
     const simd_ctx_val: ?simd.SimdCtx = if (has_v128) .{
         .scalar_alloc = &alloc_result,
@@ -4280,6 +4286,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     for (block_order, 0..) |block_id, order_idx| {
         const block = func.blocks.items[block_id];
         try verifier.expectTerminated(block.instructions.items);
+        if (aligned_headers[block_id]) try code_layout.alignLoop(&code);
         try block_offsets.put(block_id, code.len());
         if (cancel_headers) |headers| {
             if (headers[block_id]) {
@@ -10974,4 +10981,5 @@ test {
 test {
     _ = gpr_split_check;
     _ = gpr_apply;
+    _ = code_layout;
 }
