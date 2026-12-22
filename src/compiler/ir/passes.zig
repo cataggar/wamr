@@ -462,7 +462,7 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
                                 if (comptime @hasDecl(Visitor, "canonicalizeVReg")) {
                                     key_ld.base = visitor.canonicalizeVReg(key_ld.base);
                                 }
-                                const key: LoadKey = .{ .mem = alias_class.memKeyFromLoad(key_ld) };
+                                const key: LoadKey = .{ .mem = alias_class.memKeyFromLoad(key_ld, inst.type) };
                                 const held_opt = load_frames.lookup(key);
                                 // #743: only forward when no aliasing memory
                                 // effect lies on any CFG path between the

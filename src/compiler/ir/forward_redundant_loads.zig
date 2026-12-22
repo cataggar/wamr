@@ -15,8 +15,8 @@ const MemCacheEntry = struct {
 /// Two disjoint alias classes are tracked in split caches:
 ///
 ///   * `mem` — wasm linear-memory loads keyed by
-///     `(base, offset, size, sign_extend)`. A redundant load at the
-///     same key is rewritten to use the earlier load's dest vreg and
+///     `(base, offset, size, sign_extend, type)`. A redundant load at
+///     the same key is rewritten to use the earlier load's dest vreg and
 ///     deleted. Removal is safe because the prior load already
 ///     performed (and either succeeded at, or trapped during) the
 ///     bounds check; if we reach the redundant load at run-time the
@@ -86,7 +86,7 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
             const inst = &block.instructions.items[i];
             switch (inst.op) {
                 .load => |ld| {
-                    const key = alias_class.memKeyFromLoad(ld);
+                    const key = alias_class.memKeyFromLoad(ld, inst.type);
                     if (mem_cache.get(key)) |held| {
                         // A widened check also covers later accesses, so keep it.
                         const widened = ld.checked_end > @as(u64, ld.offset) + ld.size;

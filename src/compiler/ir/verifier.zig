@@ -1834,7 +1834,7 @@ fn verifyLoadForwardingSoundness(
         for (block.instructions.items, 0..) |inst, ii| {
             if (inst.op != .load) continue;
             const dest = inst.dest orelse continue;
-            const load_key = alias_class.LoadKey{ .mem = alias_class.memKeyFromLoad(inst.op.load) };
+            const load_key = alias_class.LoadKey{ .mem = alias_class.memKeyFromLoad(inst.op.load, inst.type) };
             const list = uses.get(dest) orelse continue;
             for (list.items) |use| {
                 if (use.block == block.id) continue; // same-block use: not a cross-block forward

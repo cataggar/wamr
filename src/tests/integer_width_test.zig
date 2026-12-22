@@ -60,3 +60,28 @@ test "AOT integer width: i64 zero tests" {
         \\(assert_return (invoke "loop" (i64.const 1)) (i32.const 64))
     );
 }
+
+test "AOT integer width: sign-extending loads of the same bytes" {
+    try expectScriptPasses("narrow-loads",
+        \\(module
+        \\  (memory 1)
+        \\  (data (i32.const 0) "\80\ff")
+        \\  (func (export "load8_s") (param i32) (result i64)
+        \\    (local $narrow i32)
+        \\    (local.set $narrow (i32.load8_s (local.get 0)))
+        \\    (i64.add (i64.extend_i32_s (local.get $narrow)) (i64.load8_s (local.get 0))))
+        \\  (func (export "load16_s") (param i32) (result i64)
+        \\    (local $narrow i32)
+        \\    (local.set $narrow (i32.load16_s (local.get 0)))
+        \\    (i64.add (i64.extend_i32_s (local.get $narrow)) (i64.load16_s (local.get 0))))
+        \\  (func (export "other block") (param i32 i32) (result i64)
+        \\    (local $narrow i32)
+        \\    (local.set $narrow (i32.load8_s (local.get 0)))
+        \\    (if (result i64) (local.get 1)
+        \\      (then (i64.add (i64.extend_i32_s (local.get $narrow)) (i64.load8_s (local.get 0))))
+        \\      (else (i64.const 5)))))
+        \\(assert_return (invoke "load8_s" (i32.const 0)) (i64.const -256))
+        \\(assert_return (invoke "load16_s" (i32.const 0)) (i64.const -256))
+        \\(assert_return (invoke "other block" (i32.const 0) (i32.const 1)) (i64.const -256))
+    );
+}
