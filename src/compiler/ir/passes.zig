@@ -6906,6 +6906,10 @@ fn zeroOpForType(local_type: ir.IrType) ir.Inst.Op {
 ///   - Total instructions ≤ `max_insts`
 ///   - No calls (direct/indirect/ref), no call_result
 ///   - No memory_grow, no atomics, no bulk memory/table ops
+///   - No other operand slices, except the targets of `br_table`. The inliner
+///     copies instructions by value, so caller and callee would share the slice:
+///     renumbering the copy would change the callee, which other threads may be
+///     reading, and both functions would free it.
 ///   - No `ret_multi`
 ///   - Every `local_get`/`local_set` targets an existing callee local
 ///   - `result_count` ∈ {0, 1}
@@ -6953,7 +6957,8 @@ fn isInlinable(callee: *const ir.IrFunction, max_insts: u32, max_blocks: u32) bo
                 .local_get => |idx| if (idx >= callee.local_count) return false,
                 .local_set => |ls| if (ls.idx >= callee.local_count) return false,
                 .ret => ret_count += 1,
-                else => {},
+                .br_table => {}, // the inliner clones its targets
+                else => if (inst.hasSliceOperand()) return false,
             }
         }
     }
@@ -15028,6 +15033,95 @@ test "inlineSmallFunctions: br_table callee gets inlined with remapped targets" 
     try std.testing.expectEqual(clone_offset + 2, bt.targets[1]);
     try std.testing.expectEqual(clone_offset + 3, bt.default);
     try std.testing.expectEqual(module.functions.items[1].blocks.items[0].instructions.items[0].dest.?, bt.index);
+}
+
+test "isInlinable rejects ops whose operand slices a copy would share" {
+    const allocator = std.testing.allocator;
+    const Op = ir.Inst.Op;
+    const sharing = [_]Op{
+        .{ .call = .{ .func_idx = 0 } },
+        .{ .call_indirect = .{ .type_idx = 0, .elem_idx = 0 } },
+        .{ .call_ref = .{ .type_idx = 0, .func_ref = 0 } },
+        .{ .ret_multi = &.{} },
+        .{ .phi = &.{} },
+        .{ .parallel_copy = &.{} },
+        .{ .try_table_begin = .{ .result_arity = 0, .clauses = &.{} } },
+        .{ .throw = .{ .tag_idx = 0, .args = &.{} } },
+    };
+    const cloned_by_inliner: Op = .{ .br_table = .{ .index = 0, .targets = &.{}, .default = 0 } };
+    for (sharing ++ .{cloned_by_inliner}, 0..) |op, i| {
+        try std.testing.expect((ir.Inst{ .op = op }).hasSliceOperand());
+        var func = ir.IrFunction.init(allocator, 1, 0, 1);
+        defer func.deinit();
+        const block = func.getBlock(try func.newBlock());
+        try block.append(.{ .op = op });
+        try block.append(.{ .op = .{ .ret = null } });
+        try std.testing.expectEqual(i == sharing.len, isInlinable(&func, 64, 16));
+    }
+    try std.testing.expect(!(ir.Inst{ .op = .{ .iconst_32 = 0 } }).hasSliceOperand());
+    try std.testing.expect(!(ir.Inst{ .op = .{ .ret = 1 } }).hasSliceOperand());
+}
+
+test "inlining leaves callees with exception operands alone" {
+    const allocator = std.testing.allocator;
+    const CatchClause = ir.Inst.CatchClause;
+    var module = ir.IrModule.init(allocator);
+    defer module.deinit();
+    {
+        // (func (param i32) (if (local.get 0) (then (throw 0 (local.get 0)))))
+        var thrower = ir.IrFunction.init(allocator, 1, 0, 1);
+        errdefer thrower.deinit();
+        _ = thrower.newVReg();
+        for (0..3) |_| _ = try thrower.newBlock();
+        const cond = thrower.newVReg();
+        try thrower.getBlock(0).append(.{ .op = .{ .local_get = 0 }, .dest = cond });
+        try thrower.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = 1, .else_block = 2 } } });
+        const payload = thrower.newVReg();
+        try thrower.getBlock(1).append(.{ .op = .{ .local_get = 0 }, .dest = payload });
+        try thrower.getBlock(1).append(.{ .op = .{ .throw = .{ .tag_idx = 0, .args = try allocator.dupe(ir.VReg, &.{payload}) } } });
+        try thrower.getBlock(2).append(.{ .op = .{ .ret = null } });
+        _ = try module.addFunction(thrower);
+
+        // (func (param i32) (try_table (catch_all 0)))
+        var catcher = ir.IrFunction.init(allocator, 1, 0, 1);
+        errdefer catcher.deinit();
+        _ = catcher.newVReg();
+        for (0..2) |_| _ = try catcher.newBlock();
+        try catcher.getBlock(0).append(.{ .op = .{ .try_table_begin = .{
+            .result_arity = 0,
+            .clauses = try allocator.dupe(CatchClause, &.{.{ .kind = 2, .handler = 1 }}),
+        } } });
+        try catcher.getBlock(0).append(.{ .op = .try_table_end });
+        try catcher.getBlock(0).append(.{ .op = .{ .br = 1 } });
+        try catcher.getBlock(1).append(.{ .op = .{ .ret = null } });
+        _ = try module.addFunction(catcher);
+    }
+    const caller_count = 80;
+    for (0..caller_count) |i| {
+        var caller = ir.IrFunction.init(allocator, 0, 0, 0);
+        errdefer caller.deinit();
+        const block = caller.getBlock(try caller.newBlock());
+        const arg = caller.newVReg();
+        try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = arg });
+        for (0..1700 + 2 * i) |k| try block.append(.{ .op = .{ .iconst_32 = @intCast(k) }, .dest = caller.newVReg() });
+        for (0..2) |callee| try block.append(.{ .op = .{ .call = .{ .func_idx = @intCast(callee), .args = try allocator.dupe(ir.VReg, &.{arg}) } } });
+        try block.append(.{ .op = .{ .ret = null } });
+        _ = try module.addFunction(caller);
+    }
+    _ = try inlineSmallFunctionsCount(&module, allocator, null, &.{});
+
+    try std.testing.expectEqualSlices(ir.VReg, &.{2}, module.functions.items[0].blocks.items[1].instructions.items[1].op.throw.args);
+    try std.testing.expectEqual(1, module.functions.items[1].blocks.items[0].instructions.items[0].op.try_table_begin.clauses[0].handler);
+    var owners = std.AutoHashMap(usize, void).init(allocator);
+    defer owners.deinit();
+    for (module.functions.items) |*func| for (func.blocks.items) |*block| for (block.instructions.items) |inst| {
+        const address = switch (inst.op) {
+            .throw => |th| @intFromPtr(th.args.ptr),
+            .try_table_begin => |tt| @intFromPtr(tt.clauses.ptr),
+            else => continue,
+        };
+        try std.testing.expect(!(try owners.getOrPut(address)).found_existing);
+    };
 }
 
 test "runPasses: non-matching mod filter preserves second inlining round" {
