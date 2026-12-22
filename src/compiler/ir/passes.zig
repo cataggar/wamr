@@ -649,6 +649,7 @@ fn sortDomChildrenBarrierLast(
 pub const TargetArch = enum { x86_64, aarch64 };
 
 pub const CompileOptions = struct {
+    /// No effect today: no target's default pipeline runs the pass.
     enable_iv_simplify: bool = true,
     enable_loop_unroll: bool = true,
 };
@@ -10173,7 +10174,10 @@ fn runPassesWithOptionsScoped(
     return total_changes;
 }
 
-/// Target-independent optimization pipeline.
+/// Target-independent optimization pipeline. Omits
+/// `inductionVariableSimplification`: its pointer local is created after
+/// `promoteLocalsToSSA`, so it stays in a frame slot and costs a load and a
+/// store per iteration.
 pub const default_passes: []const PassFn = &.{
     &forwardLocalGet,
     &constantFold,
@@ -10191,7 +10195,6 @@ pub const default_passes: []const PassFn = &.{
     &foldFloatUnaryIdempotents,
     &foldWrapOfExtend,
     &globalValueNumbering,
-    &inductionVariableSimplification,
     &hoistLoopInvariantCode,
     &unrollSmallFixedLoops,
     &@import("forward_redundant_loads.zig").forwardRedundantLoads,
@@ -10286,7 +10289,6 @@ const default_passes_no_unroll: []const PassFn = &.{
     &foldFloatUnaryIdempotents,
     &foldWrapOfExtend,
     &globalValueNumbering,
-    &inductionVariableSimplification,
     &hoistLoopInvariantCode,
     &@import("forward_redundant_loads.zig").forwardRedundantLoads,
     &@import("forward_redundant_loads_dominator.zig").forwardRedundantLoadsDominator,
@@ -16621,10 +16623,12 @@ test "default pipeline enables foldBranchOnEqz for x86_64 and aarch64" {
     try std.testing.expect(pipelineContains(defaultPassesForTarget(.aarch64), &foldBranchOnEqz));
 }
 
-test "x86_64 default pipeline enables bounded unroll but keeps IV simplify off" {
-    const pipeline = defaultPassesForTarget(.x86_64);
-    try std.testing.expect(pipelineContains(pipeline, &unrollSmallFixedLoops));
-    try std.testing.expect(!pipelineContains(pipeline, &inductionVariableSimplification));
+test "default pipelines enable bounded unroll but keep IV simplify off" {
+    for ([_]TargetArch{ .x86_64, .aarch64 }) |target| {
+        const pipeline = defaultPassesForTarget(target);
+        try std.testing.expect(pipelineContains(pipeline, &unrollSmallFixedLoops));
+        try std.testing.expect(!pipelineContains(pipeline, &inductionVariableSimplification));
+    }
 }
 
 test "every default pipeline keeps DCE enabled (#116/#834)" {
