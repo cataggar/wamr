@@ -353,14 +353,12 @@ pub const Slot = struct {
     direct_wide_fn: ?DirectCallbackWide = null,
 };
 
-threadlocal var g_active_pool: ?*TrampolinePool = null;
+// Generic component stubs can run on a different thread from their installer.
+// Store-scoped C callbacks use their embedded pool IDs instead.
+var g_active_pool = std.atomic.Value(?*TrampolinePool).init(null);
 
 pub fn setActivePool(pool: ?*TrampolinePool) void {
-    g_active_pool = pool;
-}
-
-pub fn getActivePool() ?*TrampolinePool {
-    return g_active_pool;
+    g_active_pool.store(pool, .release);
 }
 
 // One-shot per-slot "silent zero" warning. The trampoline pool collapses
@@ -379,7 +377,7 @@ pub fn getActivePool() ?*TrampolinePool {
 var g_dispatch_warn_once: std.bit_set.ArrayBitSet(usize, MAX_SLOTS) = .empty;
 
 pub fn genericDispatcher(slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) callconv(.c) u64 {
-    const pool = g_active_pool orelse {
+    const pool = g_active_pool.load(.acquire) orelse {
         std.log.warn(
             "[aot dispatch] called with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
             .{ slot, DISPATCH_FAILURE_SENTINEL },
@@ -460,7 +458,7 @@ pub fn genericDispatcherWide(
     a14: u64,
     a15: u64,
 ) callconv(.c) u64 {
-    const pool = g_active_pool orelse {
+    const pool = g_active_pool.load(.acquire) orelse {
         std.log.warn(
             "[aot dispatch] wide call with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
             .{ slot, DISPATCH_FAILURE_SENTINEL },
@@ -854,7 +852,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -868,7 +865,6 @@ pub const TrampolinePool = struct {
         };
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -895,7 +891,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -920,7 +915,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -943,7 +937,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -967,7 +960,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -987,7 +979,6 @@ pub const TrampolinePool = struct {
         };
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -1060,7 +1051,7 @@ pub const TrampolinePool = struct {
             self.* = undefined;
             return;
         }
-        if (g_active_pool == self) g_active_pool = null;
+        _ = g_active_pool.cmpxchgStrong(self, null, .acq_rel, .acquire);
         if (comptime is_windows) {
             platform.munmap(self.memory.ptr, self.memory.len);
         } else {
@@ -1108,6 +1099,7 @@ pub const TrampolinePool = struct {
         writeStub(self.stubBytes(slot), slot, is_wide, dispatcher);
         platform.jitWriteProtect(true);
         platform.icacheFlush(self.stubPtr(slot), STUB_BYTES);
+        setActivePool(self);
     }
 };
 
