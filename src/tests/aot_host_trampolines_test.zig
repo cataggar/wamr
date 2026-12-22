@@ -195,6 +195,18 @@ test "#648 phase 2: trampoline slots execute through genericDispatcher" {
     try std.testing.expectEqual(@as(u64, 41), tramp1(1, 2, 3, 4, 5, 6));
     try std.testing.expect(state0.called);
     try std.testing.expect(state1.called);
+
+    if (!builtin.single_threaded) {
+        const Worker = struct {
+            fn call(stub: TrampolineFn, result: *u64) void {
+                result.* = stub(1, 2, 3, 4, 5, 6);
+            }
+        };
+        var result: u64 = undefined;
+        const thread = try std.Thread.spawn(.{}, Worker.call, .{ tramp1, &result });
+        thread.join();
+        try std.testing.expectEqual(@as(u64, 41), result);
+    }
 }
 
 test "#648 phase 3: genericDispatcher handles (i32) -> ()" {

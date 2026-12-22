@@ -17,8 +17,8 @@ const page_size = std.heap.page_size_min;
 // lowered record parameters exceed that regular envelope.
 const x86_64_stub_bytes: usize = 63;
 const x86_64_wide_stub_bytes: usize = 99;
-const aarch64_stub_bytes: usize = 84;
-const aarch64_wide_stub_bytes: usize = 140;
+const aarch64_stub_bytes: usize = 88;
+const aarch64_wide_stub_bytes: usize = 144;
 // Windows x86-64 uses the Win64 ABI (rcx, rdx, r8, r9 + stack with a 32-byte
 // shadow space), which needs a different — and larger — arg-shifting shim
 // than the SysV encoder. See `encodeWin64Stub`.
@@ -285,6 +285,46 @@ extern fn wamrAotDispatchTrapStub(
     a9: u64,
 ) callconv(.c) DispatchResult;
 
+/// Direct callback invoked by `.direct_callback` slots (no extern symbol
+/// coupling; used by the standard `wasm-c-api` layer to bridge AOT/JIT
+/// imports to dynamic C host callbacks).
+pub const DirectCallback = *const fn (
+    ctx_opaque: *anyopaque,
+    lowered_sig: *const LoweredSig,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+) callconv(.c) DispatchResult;
+
+/// Wide direct callback carrying 10–15 wasm arguments after vmctx (`a0`).
+pub const DirectCallbackWide = *const fn (
+    ctx_opaque: *anyopaque,
+    lowered_sig: *const LoweredSig,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+    a10: u64,
+    a11: u64,
+    a12: u64,
+    a13: u64,
+    a14: u64,
+    a15: u64,
+) callconv(.c) DispatchResult;
+
 pub const DispatchKind = enum(u8) {
     canon_lower,
     canon_lower_aot,
@@ -294,6 +334,8 @@ pub const DispatchKind = enum(u8) {
     canon_builtin_aot,
     lazy_local_aot,
     trap_stub,
+    direct_callback,
+    direct_callback_wide,
 };
 
 pub const Slot = struct {
@@ -307,12 +349,16 @@ pub const Slot = struct {
         .has_retptr = false,
     },
     dispatch_kind: DispatchKind = .canon_lower,
+    direct_fn: ?DirectCallback = null,
+    direct_wide_fn: ?DirectCallbackWide = null,
 };
 
-var g_active_pool: ?*TrampolinePool = null;
+// Generic component stubs can run on a different thread from their installer.
+// Store-scoped C callbacks use their embedded pool IDs instead.
+var g_active_pool = std.atomic.Value(?*TrampolinePool).init(null);
 
 pub fn setActivePool(pool: ?*TrampolinePool) void {
-    g_active_pool = pool;
+    g_active_pool.store(pool, .release);
 }
 
 // One-shot per-slot "silent zero" warning. The trampoline pool collapses
@@ -331,7 +377,7 @@ pub fn setActivePool(pool: ?*TrampolinePool) void {
 var g_dispatch_warn_once: std.bit_set.ArrayBitSet(usize, MAX_SLOTS) = .empty;
 
 pub fn genericDispatcher(slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) callconv(.c) u64 {
-    const pool = g_active_pool orelse {
+    const pool = g_active_pool.load(.acquire) orelse {
         std.log.warn(
             "[aot dispatch] called with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
             .{ slot, DISPATCH_FAILURE_SENTINEL },
@@ -363,6 +409,11 @@ pub fn genericDispatcher(slot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
         .canon_builtin_aot => wamrAotDispatchCanonBuiltin(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .lazy_local_aot => wamrAotDispatchLazyLocalAot(ctx, &entry.lowered_sig, entry.local_func_idx, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .trap_stub => wamrAotDispatchTrapStub(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
+        .direct_callback => if (entry.direct_fn) |cb|
+            cb(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)
+        else
+            DispatchResult{ .status = 1, .value = 0, .err_name = "null direct_callback".ptr },
+        .direct_callback_wide => DispatchResult{ .status = 1, .value = 0, .err_name = "wide dispatcher routed through regular stub".ptr },
     };
     if (dispatched.status != 0) {
         // Surface the failure once per slot. The `trap_stub` kind is an
@@ -407,7 +458,7 @@ pub fn genericDispatcherWide(
     a14: u64,
     a15: u64,
 ) callconv(.c) u64 {
-    const pool = g_active_pool orelse {
+    const pool = g_active_pool.load(.acquire) orelse {
         std.log.warn(
             "[aot dispatch] wide call with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
             .{ slot, DISPATCH_FAILURE_SENTINEL },
@@ -430,7 +481,10 @@ pub fn genericDispatcherWide(
         );
         return DISPATCH_FAILURE_SENTINEL;
     };
-    if (entry.dispatch_kind != .cross_instance_wide and entry.dispatch_kind != .canon_lower_aot_wide) {
+    if (entry.dispatch_kind != .cross_instance_wide and
+        entry.dispatch_kind != .canon_lower_aot_wide and
+        entry.dispatch_kind != .direct_callback_wide)
+    {
         std.log.warn(
             "[aot dispatch] wide slot={d} has non-wide kind={s}; returning sentinel 0x{x:0>16}",
             .{ slot, @tagName(entry.dispatch_kind), DISPATCH_FAILURE_SENTINEL },
@@ -479,6 +533,29 @@ pub fn genericDispatcherWide(
             a14,
             a15,
         ),
+        .direct_callback_wide => if (entry.direct_wide_fn) |cb|
+            cb(
+                ctx,
+                &entry.lowered_sig,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                a8,
+                a9,
+                a10,
+                a11,
+                a12,
+                a13,
+                a14,
+                a15,
+            )
+        else
+            DispatchResult{ .status = 1, .value = 0, .err_name = "null direct_callback_wide".ptr },
         else => unreachable,
     };
     if (dispatched.status != 0) {
@@ -495,6 +572,101 @@ pub fn genericDispatcherWide(
         }
         return DISPATCH_FAILURE_SENTINEL;
     }
+    return dispatched.value;
+}
+
+/// Lock-free pool lookup table for `.direct_callback` / `.direct_callback_wide`
+/// stubs. Each direct stub encodes `(pool_id << 16) | slot_idx` in its 32-bit
+/// immediate so dispatch never depends on `g_active_pool` (safe across nested
+/// stores and concurrent OS threads).
+const MAX_DIRECT_POOLS: usize = 4096;
+var g_direct_pools: [MAX_DIRECT_POOLS]std.atomic.Value(?*TrampolinePool) =
+    @splat(std.atomic.Value(?*TrampolinePool).init(null));
+var g_direct_pools_mutex: platform.Mutex = .init;
+
+pub const DirectSlot = struct {
+    stub: StubFn,
+    slot: u32,
+};
+
+/// Standalone dispatcher for `.direct_callback` slots. Deliberately avoids
+/// referencing component-model `extern fn wamrAotDispatch*` symbols and never
+/// reads `g_active_pool`.
+pub fn directDispatcher(
+    packed_id: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+) callconv(.c) u64 {
+    const pool_id: usize = packed_id >> 16;
+    const slot: u32 = packed_id & 0xFFFF;
+    if (pool_id == 0 or pool_id > MAX_DIRECT_POOLS) return DISPATCH_FAILURE_SENTINEL;
+    const pool = g_direct_pools[pool_id - 1].load(.acquire) orelse return DISPATCH_FAILURE_SENTINEL;
+    if (slot >= pool.cap) return DISPATCH_FAILURE_SENTINEL;
+    const entry = pool.slots[slot];
+    const ctx = entry.ctx orelse return DISPATCH_FAILURE_SENTINEL;
+    const cb = entry.direct_fn orelse return DISPATCH_FAILURE_SENTINEL;
+    const dispatched = cb(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+    if (dispatched.status != 0) return DISPATCH_FAILURE_SENTINEL;
+    return dispatched.value;
+}
+
+/// Wide counterpart of `directDispatcher` for 10–15 wasm arguments.
+pub fn directDispatcherWide(
+    packed_id: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+    a10: u64,
+    a11: u64,
+    a12: u64,
+    a13: u64,
+    a14: u64,
+    a15: u64,
+) callconv(.c) u64 {
+    const pool_id: usize = packed_id >> 16;
+    const slot: u32 = packed_id & 0xFFFF;
+    if (pool_id == 0 or pool_id > MAX_DIRECT_POOLS) return DISPATCH_FAILURE_SENTINEL;
+    const pool = g_direct_pools[pool_id - 1].load(.acquire) orelse return DISPATCH_FAILURE_SENTINEL;
+    if (slot >= pool.cap) return DISPATCH_FAILURE_SENTINEL;
+    const entry = pool.slots[slot];
+    const ctx = entry.ctx orelse return DISPATCH_FAILURE_SENTINEL;
+    const cb = entry.direct_wide_fn orelse return DISPATCH_FAILURE_SENTINEL;
+    const dispatched = cb(
+        ctx,
+        &entry.lowered_sig,
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+    );
+    if (dispatched.status != 0) return DISPATCH_FAILURE_SENTINEL;
     return dispatched.value;
 }
 
@@ -524,6 +696,10 @@ pub const TrampolinePool = struct {
     /// `""` means "unknown" (test fixtures, hand-rolled callers).
     next_import_module: []const u8 = "",
     next_import_field: []const u8 = "",
+    /// 1-based index in `g_direct_pools` (0 until first direct callback slot).
+    direct_pool_id: u16 = 0,
+    /// Serializes direct-callback slot allocation on this pool.
+    direct_mutex: platform.Mutex = .init,
 
     // Whether RWX trampoline pages are supported on the build target.
     // Gated at comptime so the `std.posix.mmap` call below is not analysed
@@ -676,7 +852,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -690,7 +865,6 @@ pub const TrampolinePool = struct {
         };
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -717,7 +891,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -742,7 +915,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -765,7 +937,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -789,7 +960,6 @@ pub const TrampolinePool = struct {
         self.slots[slot].lowered_sig.slot = slot;
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
@@ -809,18 +979,79 @@ pub const TrampolinePool = struct {
         };
         self.next_slot += 1;
         self.installStub(slot);
-        g_active_pool = self;
 
         return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
     }
 
+    fn ensureDirectPoolIdLocked(self: *TrampolinePool) error{OutOfTrampolineSlots}!u16 {
+        if (self.direct_pool_id != 0) return self.direct_pool_id;
+        g_direct_pools_mutex.lock();
+        defer g_direct_pools_mutex.unlock();
+        for (&g_direct_pools, 0..) |*slot_atom, i| {
+            if (slot_atom.load(.monotonic) == null) {
+                slot_atom.store(self, .release);
+                self.direct_pool_id = @intCast(i + 1);
+                return self.direct_pool_id;
+            }
+        }
+        return error.OutOfTrampolineSlots;
+    }
+
+    /// Allocate a slot that dispatches directly to a caller-supplied callback
+    /// pointer with per-slot context. Slots remain immutable for the lifetime
+    /// of the pool (store-scoped) so table entries and fetched funcrefs never
+    /// alias a recycled slot. Embeds `(pool_id << 16) | slot` in the stub so
+    /// dispatch never touches `g_active_pool`.
+    pub fn allocDirectCallbackSlot(
+        self: *TrampolinePool,
+        ctx: *anyopaque,
+        lowered_sig: LoweredSig,
+        direct_fn: DirectCallback,
+        wide_fn: DirectCallbackWide,
+    ) error{ OutOfTrampolineSlots, SignatureTooWide }!DirectSlot {
+        const effective_args = lowered_sig.param_types.len + @intFromBool(lowered_sig.has_retptr);
+        if (effective_args > 15 or lowered_sig.result_types.len > 16) {
+            return error.SignatureTooWide;
+        }
+        self.direct_mutex.lock();
+        defer self.direct_mutex.unlock();
+
+        const pool_id = try self.ensureDirectPoolIdLocked();
+        const slot = try self.reserveSlotAnon();
+        if (slot > 0xFFFF) return error.OutOfTrampolineSlots;
+        self.next_slot += 1;
+        const needs_wide = effective_args > 9;
+        self.slots[slot] = .{
+            .component_inst = ctx,
+            .canon_lower_idx = 0,
+            .ctx = ctx,
+            .lowered_sig = lowered_sig,
+            .dispatch_kind = if (needs_wide) .direct_callback_wide else .direct_callback,
+            .direct_fn = direct_fn,
+            .direct_wide_fn = wide_fn,
+        };
+        self.slots[slot].lowered_sig.slot = slot;
+        const packed_id: u32 = (@as(u32, pool_id) << 16) | slot;
+        self.installDirectStub(slot, packed_id, needs_wide);
+        return .{
+            .stub = @ptrFromInt(@intFromPtr(self.stubPtr(slot))),
+            .slot = slot,
+        };
+    }
+
     pub fn deinit(self: *TrampolinePool, allocator: std.mem.Allocator) void {
+        if (self.direct_pool_id != 0) {
+            g_direct_pools_mutex.lock();
+            g_direct_pools[self.direct_pool_id - 1].store(null, .release);
+            self.direct_pool_id = 0;
+            g_direct_pools_mutex.unlock();
+        }
         if (comptime !supports_pool) {
             allocator.free(self.slots);
             self.* = undefined;
             return;
         }
-        if (g_active_pool == self) g_active_pool = null;
+        _ = g_active_pool.cmpxchgStrong(self, null, .acq_rel, .acquire);
         if (comptime is_windows) {
             platform.munmap(self.memory.ptr, self.memory.len);
         } else {
@@ -844,6 +1075,17 @@ pub const TrampolinePool = struct {
     /// MAP_JIT region is flipped writable for the write and back to
     /// executable afterward (`platform.jitWriteProtect`); a no-op
     /// elsewhere.
+    fn installDirectStub(self: *TrampolinePool, slot: u32, packed_id: u32, is_wide: bool) void {
+        platform.jitWriteProtect(false);
+        const dispatcher = if (is_wide)
+            @intFromPtr(&directDispatcherWide)
+        else
+            @intFromPtr(&directDispatcher);
+        writeStub(self.stubBytes(slot), packed_id, is_wide, dispatcher);
+        platform.jitWriteProtect(true);
+        platform.icacheFlush(self.stubPtr(slot), STUB_BYTES);
+    }
+
     fn installStub(self: *TrampolinePool, slot: u32) void {
         platform.jitWriteProtect(false);
         const is_wide = switch (self.slots[slot].dispatch_kind) {
@@ -857,6 +1099,7 @@ pub const TrampolinePool = struct {
         writeStub(self.stubBytes(slot), slot, is_wide, dispatcher);
         platform.jitWriteProtect(true);
         platform.icacheFlush(self.stubPtr(slot), STUB_BYTES);
+        setActivePool(self);
     }
 };
 
@@ -1182,8 +1425,10 @@ fn encodeAarch64Stub(bytes: []u8, slot: u32, dispatcher: usize) void {
         emitAarch64(bytes, &cursor, 0xAA0003E0 | (@as(u32, move.src) << 16) | move.dst);
     }
 
-    // movz x0, #slot_low (slot fits in a single u16 since MAX_SLOTS=256).
+    // movz/movk w0 = full 32-bit slot / packed (pool_id << 16) | slot_idx.
+    // Writing w0 zero-extends to x0 per AAPCS64.
     emitAarch64(bytes, &cursor, movz32(0, @truncate(slot), 0));
+    emitAarch64(bytes, &cursor, movk32(0, @truncate(slot >> 16), 1));
 
     // movz/movk x16 = dispatcher address.
     const addr = @as(u64, @intCast(dispatcher));
@@ -1238,6 +1483,7 @@ fn encodeAarch64WideStub(bytes: []u8, slot: u32, dispatcher: usize) void {
     }
 
     emitAarch64(bytes, &cursor, movz32(0, @truncate(slot), 0));
+    emitAarch64(bytes, &cursor, movk32(0, @truncate(slot >> 16), 1));
     const addr = @as(u64, @intCast(dispatcher));
     emitAarch64(bytes, &cursor, movz64(16, @truncate(addr), 0));
     emitAarch64(bytes, &cursor, movk64(16, @truncate(addr >> 16), 1));
@@ -1258,6 +1504,10 @@ fn emitAarch64(bytes: []u8, cursor: *usize, word: u32) void {
 
 fn movz32(rd: u5, imm16: u16, shift: u2) u32 {
     return 0x52800000 | (@as(u32, shift) << 21) | (@as(u32, imm16) << 5) | rd;
+}
+
+fn movk32(rd: u5, imm16: u16, shift: u2) u32 {
+    return 0x72800000 | (@as(u32, shift) << 21) | (@as(u32, imm16) << 5) | rd;
 }
 
 fn movz64(rd: u5, imm16: u16, shift: u2) u32 {
@@ -1356,11 +1606,11 @@ test "#648 phase 2: aarch64 trampoline encoder emits slot and dispatcher immedia
     var bytes: [aarch64_stub_bytes]u8 = undefined;
     @memset(&bytes, 0);
 
-    encodeAarch64Stub(&bytes, 0x1234, 0x1122334455667788);
+    encodeAarch64Stub(&bytes, 0x11223344, 0x1122334455667788);
 
     // Stub layout (#700): save LR, read caller_a8/a9 into x9/x10, push
     // caller_a9 (with pad), push x7+caller_a8; shift x0..x7;
-    // movz x0,slot; movz/movk x16,dispatcher; blr x16; pop the two 16-byte
+    // movz/movk w0,slot; movz/movk x16,dispatcher; blr x16; pop the two 16-byte
     // pushes (add sp, sp, #32); restore LR; ret.
     const expected = [_]u32{
         0xF81F0FFE, // str x30, [sp, #-16]!
@@ -1375,7 +1625,8 @@ test "#648 phase 2: aarch64 trampoline encoder emits slot and dispatcher immedia
         0xAA0203E3, // mov x3, x2
         0xAA0103E2, // mov x2, x1
         0xAA0003E1, // mov x1, x0
-        0x52824680, // movz w0, #0x1234
+        0x52866880, // movz w0, #0x3344
+        0x72A22440, // movk w0, #0x1122, lsl 16
         0xD28EF110, // movz x16, #0x7788
         0xF2AAACD0, // movk x16, #0x5566, lsl 16
         0xF2C66890, // movk x16, #0x3344, lsl 32
@@ -1389,6 +1640,32 @@ test "#648 phase 2: aarch64 trampoline encoder emits slot and dispatcher immedia
     try std.testing.expectEqual(@as(usize, aarch64_stub_bytes), expected.len * @sizeOf(u32));
     for (expected, 0..) |word, idx| {
         const start = idx * @sizeOf(u32);
+        try std.testing.expectEqual(word, std.mem.readInt(u32, bytes[start..][0..4], .little));
+    }
+}
+
+test "aarch64 wide trampoline encoder emits full 32-bit slot and dispatcher immediates" {
+    var bytes: [aarch64_wide_stub_bytes]u8 = undefined;
+    @memset(&bytes, 0);
+
+    encodeAarch64WideStub(&bytes, 0x11223344, 0x1122334455667788);
+
+    // Prologue (3) + 8*(ldr+str) (16) + 7 reg shifts (7) = 26 instructions before w0 load.
+    const tail_expected = [_]u32{
+        0x52866880, // movz w0, #0x3344
+        0x72A22440, // movk w0, #0x1122, lsl 16
+        0xD28EF110, // movz x16, #0x7788
+        0xF2AAACD0, // movk x16, #0x5566, lsl 16
+        0xF2C66890, // movk x16, #0x3344, lsl 32
+        0xF2E22450, // movk x16, #0x1122, lsl 48
+        0xD63F0200, // blr x16
+        0xF9402BFE, // ldr x30, [sp, #80]
+        0x910183FF, // add sp, sp, #96
+        0xD65F03C0, // ret
+    };
+    try std.testing.expectEqual(@as(usize, aarch64_wide_stub_bytes), (26 + tail_expected.len) * @sizeOf(u32));
+    for (tail_expected, 0..) |word, idx| {
+        const start = (26 + idx) * @sizeOf(u32);
         try std.testing.expectEqual(word, std.mem.readInt(u32, bytes[start..][0..4], .little));
     }
 }

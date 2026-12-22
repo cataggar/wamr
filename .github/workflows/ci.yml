@@ -120,6 +120,37 @@ jobs:
       - name: Build (ReleaseSafe)
         run: zig build -Doptimize=safe
 
+      - name: Standard wasm-c-api C FFI smoke test
+        run: zig build test-c-api -Doptimize=safe
+
+      - name: Standard wasm-c-api C FFI smoke test (JIT, gating)
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: zig build test-c-api -Djit=true -Doptimize=safe
+
+      - name: Standard wasm-c-api static-lib (gcc, C++17 headers, Rust FFI)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build static-lib -Dcompiler-rt=true -Doptimize=safe
+          gcc -std=c11 -Wall -Wextra -Werror -Izig-out/include \
+            tests/ffi/c/smoke.c zig-out/lib/libwamr.a -lpthread -ldl -lm \
+            -o .zig-cache/c_api_smoke_gcc
+          ./.zig-cache/c_api_smoke_gcc
+          rm -f .zig-cache/c_api_smoke_gcc
+          printf '#include "wasm.h"\n#include "wasi.h"\n#include "wamr_ext.h"\nint main(void) { wasm_assertions(); return 0; }\n' \
+            | zig c++ -std=c++17 -Wall -Wextra -Werror -c -Izig-out/include -x c++ - -o .zig-cache/c_api_cpp_headers.o
+          rm -f .zig-cache/c_api_cpp_headers.o
+          if command -v rustc >/dev/null 2>&1; then
+            rustc --edition 2021 tests/ffi/rust/src/main.rs \
+              -L native=zig-out/lib -l static=wamr -l pthread -l dl -l m \
+              -o .zig-cache/c_api_smoke_rust
+            ./.zig-cache/c_api_smoke_rust
+            rm -f .zig-cache/c_api_smoke_rust
+          else
+            echo "::notice::rustc not installed on runner; skipping Rust FFI smoke check"
+          fi
+
       - name: CoreMark AOT CRC smoke check
         # Fast (~50 ms) 1,000-iteration AOT correctness check preserving the
         # CoreMark CRC miscompile coverage (#1120) now that paired CoreMark
@@ -453,6 +484,9 @@ jobs:
         # doubly so here since the JIT path compiles every fixture from
         # scratch on every invocation (no cross-process `.cwasm` cache).
         run: zig build -Doptimize=safe -Djit=true
+
+      - name: Standard wasm-c-api C FFI smoke test (JIT)
+        run: zig build test-c-api -Djit=true -Doptimize=safe
 
       - name: Spec tests (JSON, AOT pipeline)
         run: zig build spec-tests-aot -Doptimize=safe -Djit=true

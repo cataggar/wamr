@@ -12,6 +12,9 @@ pub const native_profile = @import("compiler/native_profile.zig");
 /// C-compatible API for embedding (matches wasm_export.h).
 pub const c_api = @import("api/c_api.zig");
 
+/// Standard WebAssembly C API (`include/wasm.h` + `include/wasi.h` + `include/wamr_ext.h`).
+pub const wasm_c_api = @import("api/wasm_c_api/root.zig");
+
 /// Idiomatic Zig embedding API.
 pub const wamr = @import("api/wamr.zig");
 
@@ -244,6 +247,12 @@ pub const version = .{
     .string = config.version,
     .mode = @import("builtin").mode,
 };
+
+comptime {
+    if (@import("builtin").output_mode == .Lib) {
+        _ = wasm_c_api;
+    }
+}
 
 test {
     std.testing.refAllDecls(@This());

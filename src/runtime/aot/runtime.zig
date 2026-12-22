@@ -856,6 +856,7 @@ pub const TrapReason = enum(u8) {
 /// active `ThreadExecutionContext`, so concurrent AOT calls never share trap
 /// decode, jump-buffer, or cancellation/trap state.
 const AotCallState = struct {
+    active_instance: ?*AotInstance = null,
     trap_decode: TrapDecodeFrame = .{},
     posix_trap_buf: if (posix_trap_supported) trap_jmp.JmpBuf else void =
         if (posix_trap_supported) undefined else {},
@@ -870,6 +871,12 @@ const AotCallState = struct {
     guard_base: usize = 0,
     guard_end: usize = 0,
 };
+
+pub fn currentActiveInstance() ?*AotInstance {
+    const context = execution_context.current() orelse return null;
+    const state = context.backendContext(AotCallState) orelse return null;
+    return state.active_instance;
+}
 
 fn contextTerminating(
     inst: *AotInstance,
@@ -4210,7 +4217,7 @@ pub fn callFunc(inst: *AotInstance, func_idx: u32, comptime Result: type) Runtim
     const FnPtr = *const fn (*VmCtx) callconv(.c) Result;
     const func_ptr: FnPtr = @ptrCast(@alignCast(addr));
     inst.last_trap_reason.store(@backingInt(TrapReason.unknown), .release);
-    var aot_call_state = AotCallState{};
+    var aot_call_state = AotCallState{ .active_instance = inst };
     var backend_scope = call_thread_context.bindBackendContext(@ptrCast(&aot_call_state));
     defer backend_scope.deinit();
     const prev_guard_base = active_guard_base;
@@ -4284,7 +4291,10 @@ pub const ScalarResult = union(enum) {
     i64: i64,
     f32: f32,
     f64: f64,
-    funcref: ?u64,
+    funcref: struct {
+        raw: u64,
+        index: ?u64,
+    },
     externref: ?u64,
 };
 
@@ -4800,7 +4810,7 @@ pub fn runGuardedAotCall(
     defer vmctx_scope.deinit();
 
     inst.last_trap_reason.store(@backingInt(TrapReason.unknown), .release);
-    var aot_call_state = AotCallState{};
+    var aot_call_state = AotCallState{ .active_instance = inst };
     var backend_scope = call_thread_context.bindBackendContext(@ptrCast(&aot_call_state));
     defer backend_scope.deinit();
     const prev_guard_base = active_guard_base;
@@ -4862,7 +4872,10 @@ fn decodeScalarResult(inst: *AotInstance, rt: types.ValType, raw_result: u64) Sc
         .i64 => ScalarResult{ .i64 = @bitCast(raw_result) },
         .f32 => ScalarResult{ .f32 = @bitCast(@as(u32, @truncate(raw_result))) },
         .f64 => ScalarResult{ .f64 = @bitCast(raw_result) },
-        .funcref => ScalarResult{ .funcref = funcPtrToIndex(inst, raw_result) },
+        .funcref => ScalarResult{ .funcref = .{
+            .raw = raw_result,
+            .index = funcPtrToIndex(inst, raw_result),
+        } },
         .externref => ScalarResult{ .externref = if (raw_result == 0) null else raw_result - 1 },
         else => unreachable,
     };

@@ -92,7 +92,7 @@ pub const TrapError = error{
 pub const default_fuel: u32 = config.benchmark_interp_fuel;
 
 pub const ExecuteOptions = struct {
-    fuel: u64 = default_fuel,
+    fuel: ?u64 = default_fuel,
     /// Optional cooperative cancellation flag checked periodically during
     /// dispatch (active even when `lib_wasi_threads` is disabled).
     cancel_flag: ?*const std.atomic.Value(u32) = null,
@@ -102,12 +102,15 @@ pub const ExecuteOptions = struct {
 };
 
 const FuelBudget = struct {
-    remaining: u64,
+    remaining: ?u64,
     cancel_flag: ?*const std.atomic.Value(u32) = null,
+    ticks: u32 = 0,
 
     fn consume(self: *FuelBudget) TrapError!void {
-        if (self.remaining == 0) return error.OutOfFuel;
-        self.remaining -= 1;
+        self.ticks +%= 1;
+        const rem = self.remaining orelse return;
+        if (rem == 0) return error.OutOfFuel;
+        self.remaining = rem - 1;
     }
 };
 
@@ -895,7 +898,7 @@ pub fn executeFunctionWithOptions(env: *ExecEnv, func_idx: u32, options: Execute
     }
     var fuel = FuelBudget{ .remaining = options.fuel, .cancel_flag = options.cancel_flag };
     defer if (options.remaining_fuel_out) |out| {
-        out.* = fuel.remaining;
+        if (fuel.remaining) |remaining| out.* = remaining;
     };
     return executeFunctionWithFuel(env, func_idx, &fuel) catch |err| {
         env.thread_context.markTrap();
@@ -1777,7 +1780,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
     while (ip < code.len) {
         try fuel.consume();
         // Check for cooperative timeout/cancellation or cross-thread trap (every 4096 ops)
-        if (fuel.remaining & 4095 == 0) {
+        if (fuel.ticks % 4096 == 0) {
             if (fuel.cancel_flag) |flag| {
                 if (flag.load(.acquire) != 0) return error.ThreadCancelled;
             }
