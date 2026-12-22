@@ -2500,6 +2500,20 @@ pub fn build(b: *std.Build) void {
     test_jit_step.dependOn(&run_cli_sandbox_blocking_tests.step);
     wasi_threads_test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
 
+    // Miscompiles of the optimizing backend, reduced from random programs.
+    const ssa_codegen_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/ssa_codegen_test.zig"),
+        .target = target,
+        // The self-hosted x86_64 backend cannot assemble v128_call.zig, so
+        // Debug builds need LLVM too.
+        .optimize = .safe,
+    });
+    ssa_codegen_module.addImport("wamr", lib_module);
+    ssa_codegen_module.addImport("wabt", wabt_module);
+    const run_ssa_codegen_tests = b.addRunArtifact(b.addTest(.{ .root_module = ssa_codegen_module }));
+    test_step.dependOn(&run_ssa_codegen_tests.step);
+    test_jit_step.dependOn(&run_ssa_codegen_tests.step);
+
     // #1138: single-pass x86-64 baseline JIT (Tier 0) & background SSA
     // tiering (Tier 1) unit, differential, trap, concurrency, and latency tests.
     const baseline_jit_module = b.createModule(.{
