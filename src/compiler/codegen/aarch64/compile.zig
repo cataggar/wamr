@@ -14,6 +14,7 @@ const coalesce_post = @import("coalesce_post.zig");
 const range_split = @import("../../ir/range_split.zig");
 const codegen_cache = @import("../../codegen_cache.zig");
 const passes = @import("../../ir/passes.zig");
+const verifier = @import("../../ir/verifier.zig");
 const codegen_timing = @import("../timing.zig");
 const frame_attribution = @import("../frame_attribution.zig");
 
@@ -3755,6 +3756,7 @@ pub fn compileFunctionImpl(
         fctx.cached_mem_index_vreg = null;
         fctx.cached_mem_ea_vreg = null;
         const block_insts = scheduled.instructions(bi);
+        try verifier.expectTerminated(block_insts);
         for (block_insts, 0..) |inst, ii| {
             last_was_ret = isRet(inst.op);
             const flat_idx = block_flat_base[bi] + ii;

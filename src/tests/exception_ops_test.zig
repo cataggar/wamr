@@ -16,6 +16,7 @@ const wast_runner = @import("wast_runner.zig");
 const spec_json_runner = @import("spec_json_runner.zig");
 
 const aot_runtime = wamr.aot_runtime;
+const ir = wamr.ir;
 const Value = wamr.types.Value;
 const allocator = std.testing.allocator;
 
@@ -262,4 +263,31 @@ test "exception ops: the optimizer leaves such functions alone" {
     const optimized = try aot_harness.compileWasmToAot(allocator, wasm);
     defer allocator.free(optimized);
     try std.testing.expectEqualSlices(u8, unoptimized, optimized);
+}
+
+test "codegen rejects a block without a terminator" {
+    inline for (.{ wamr.x86_64_compile, wamr.aarch64_compile }) |backend| {
+        for ([_]bool{ true, false }) |terminated| {
+            var module = ir.IrModule.init(allocator);
+            defer module.deinit();
+            var func = ir.IrFunction.init(allocator, 0, 0, 0);
+            const cond = func.newVReg();
+            for (0..3) |_| _ = try func.newBlock();
+            try func.getBlock(0).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
+            try func.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = 1, .else_block = 2 } } });
+            if (terminated) try func.getBlock(1).append(.{ .op = .@"unreachable" });
+            try func.getBlock(2).append(.{ .op = .{ .ret = null } });
+            // Dead code may follow a terminator.
+            try func.getBlock(2).append(.{ .op = .{ .iconst_32 = 2 }, .dest = func.newVReg() });
+            _ = try module.addFunction(func);
+            if (backend.compileModule(&module, allocator)) |result| {
+                allocator.free(result.code);
+                allocator.free(result.offsets);
+                try std.testing.expect(terminated);
+            } else |err| {
+                try std.testing.expect(!terminated);
+                try std.testing.expectEqual(error.MissingTerminator, err);
+            }
+        }
+    }
 }

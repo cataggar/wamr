@@ -534,6 +534,18 @@ pub fn isTerminator(op: ir.Inst.Op) bool {
     };
 }
 
+/// Fail if control could run off the end of a block made of `insts`. Cheap
+/// enough for codegen to call on every block: the terminator comes last unless
+/// dead code follows it.
+pub fn expectTerminated(insts: []const ir.Inst) error{MissingTerminator}!void {
+    var i = insts.len;
+    while (i > 0) {
+        i -= 1;
+        if (isTerminator(insts[i].op)) return;
+    }
+    return error.MissingTerminator;
+}
+
 /// Invoke `cb(ctx, target)` for every successor `BlockId` named by `op`.
 /// Non-terminators contribute no successors. Tail-calls have no in-function
 /// successors.

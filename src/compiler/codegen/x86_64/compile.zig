@@ -1987,6 +1987,7 @@ const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
 const function_jobs = @import("../function_jobs.zig");
 const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
+const verifier = @import("../../ir/verifier.zig");
 const local_init = @import("../../ir/local_init.zig");
 const VRegMap = @import("../../ir/vreg_map.zig").VRegMap;
 const range_split = @import("../../ir/range_split.zig");
@@ -4892,6 +4893,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     var ir_position: u32 = 0;
     for (block_order, 0..) |block_id, order_idx| {
         const block = func.blocks.items[block_id];
+        try verifier.expectTerminated(block.instructions.items);
         try block_offsets.put(block_id, code.len());
         if (cancel_headers) |headers| {
             if (headers[block_id]) {
