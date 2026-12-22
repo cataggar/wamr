@@ -11,6 +11,7 @@ const analysis = @import("analysis.zig");
 const alias_class = @import("alias_class.zig");
 const test_interp = @import("interp.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
+const trap_order = @import("trap_order.zig");
 const verifier = @import("verifier.zig");
 
 pub const LoadKey = alias_class.LoadKey;
@@ -467,6 +468,8 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
                                 // effect lies on any CFG path between the
                                 // value's defining block and this use.
                                 const can_forward = blk: {
+                                    // A widened check also covers later accesses.
+                                    if (ld.checked_end > @as(u64, ld.offset) + ld.size) break :blk false;
                                     const held = held_opt orelse break :blk false;
                                     const a_block = if (held < def_block.len) def_block[held] else invalid_block;
                                     if (a_block == invalid_block) break :blk false;
@@ -3006,7 +3009,7 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
     return changed;
 }
 
-fn hasSideEffect(inst: ir.Inst) bool {
+pub fn hasSideEffect(inst: ir.Inst) bool {
     return switch (inst.op) {
         .store,
         .v128_store,
@@ -3135,7 +3138,7 @@ pub fn commonSubexprElimination(func: *ir.IrFunction, allocator: std.mem.Allocat
     return try LoadForwardingDomWalk(Visitor).run(&visitor, func, allocator);
 }
 
-fn isPure(inst: ir.Inst) bool {
+pub fn isPure(inst: ir.Inst) bool {
     return switch (inst.op) {
         .iconst_32,
         .iconst_64,
@@ -4348,29 +4351,23 @@ fn passMutatesCfg(p: PassFn) bool {
 
 /// Hoist loop-invariant bounds checks to the loop preheader.
 ///
-/// For each natural loop, scans the loop's **must-execute blocks**
-/// (the header plus any other loop block that dominates every latch)
-/// for `load`/`store` instructions whose base VReg is loop-invariant
-/// (defined outside the loop). For each such base, inserts a single
-/// guard load in the preheader with `checked_end = max(offset + size)`
-/// across all must-execute accesses with that base. The guard's bounds
-/// check runs once before the loop; all covered loop accesses are
-/// marked `bounds_known = true` so codegen skips their inline checks.
+/// For each natural loop, scans the loop's **entry path** (the blocks every
+/// entry to the loop executes before it can exit or do anything observable,
+/// see `trap_order.loopEntryPath`) for accesses whose base VReg is
+/// loop-invariant (defined outside the loop). For each such base, inserts a
+/// single guard load in the preheader with `checked_end = max(end)` across the
+/// scanned accesses with that base. The guard's bounds check runs once before
+/// the loop; all covered loop accesses are marked `bounds_known = true` so
+/// codegen skips their inline checks.
 ///
 /// Soundness:
-///   - Only must-execute accesses are considered. A must-execute block
-///     dominates every latch, so any access in it is reached on every
-///     iteration before the back-edge; a preheader trap is therefore
-///     equivalent to a first-iteration trap. (The header is the
-///     simplest case — it dominates every block in the loop including
-///     latches.)
-///   - Must-execute blocks form a chain in the dominator tree, so the
-///     scan walks them in dominator order (header first).
-///   - Accesses after a fence (call, memory_grow, etc.) in any
-///     must-execute block are skipped — and the global scan halts at
-///     that fence, since subsequent must-execute blocks execute after
-///     it. This matches the original header-only behaviour and the
-///     #212 PR rationale.
+///   - Only accesses that the first iteration reaches unconditionally, with
+///     nothing observable before them, are considered. A preheader trap is
+///     therefore indistinguishable from the first-iteration trap. In
+///     particular a loop that can exit before the access, such as a zero-trip
+///     `while` loop, must not trap at all.
+///   - The scan includes a store's own check but stops at the store itself,
+///     since later traps must not pre-empt its write.
 ///   - The preheader must be a dedicated single-successor block
 ///     (`br header`), ensuring the guard runs only on paths entering
 ///     the loop. PR #490 Stage B synthesises preheaders where the
@@ -4378,15 +4375,8 @@ fn passMutatesCfg(p: PassFn) bool {
 ///   - Wasm memory grows monotonically, so a passing preheader check
 ///     remains valid for all subsequent iterations (even if memory
 ///     grows inside the loop body).
-///   - Only loop accesses with `offset + size ≤ max_end` for some
-///     scanned base are marked `bounds_known`; the guard's widened
-///     check covers them.
-///
-/// The header-only formulation was the original behaviour (PR #212);
-/// the must-execute extension was added per the issue #470 diagnostic
-/// finding that the header rarely contains the loop's memory accesses
-/// in practice (most wasm front-end output puts the loop test in the
-/// header and the memory accesses in dominated body blocks).
+///   - Only loop accesses whose end is covered by the guard are marked
+///     `bounds_known`.
 pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     if (func.blocks.items.len == 0) return false;
 
@@ -4426,9 +4416,9 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
     var base_max = std.AutoHashMap(ir.VReg, u64).init(allocator);
     defer base_max.deinit();
 
-    // Reused per-loop must-execute scratch buffer.
-    var must_exec: std.ArrayList(ir.BlockId) = .empty;
-    defer must_exec.deinit(allocator);
+    // Reused per-loop entry-path scratch buffer.
+    var entry_path: std.ArrayList(ir.BlockId) = .empty;
+    defer entry_path.deinit(allocator);
 
     var changed = false;
     for (lf.loops) |*loop| {
@@ -4463,83 +4453,22 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
         // Verify preheader dominates header (sanity).
         if (!dom.dominates(ph, loop.header)) continue;
 
-        // ── Collect must-execute loop blocks ──
-        // Header is always must-execute. Other blocks qualify when they
-        // dominate every latch; such blocks form a chain in the
-        // dominator tree, so we sort them in dominator order so the
-        // scan walks them in execution order.
-        must_exec.clearRetainingCapacity();
-        try must_exec.append(allocator, loop.header);
-        for (loop.blocks) |bid| {
-            if (bid == loop.header) continue;
-            var dominates_all = true;
-            for (loop.latches) |latch| {
-                if (!dom.dominates(bid, latch)) {
-                    dominates_all = false;
-                    break;
-                }
-            }
-            if (dominates_all) try must_exec.append(allocator, bid);
-        }
-        const DomLess = struct {
-            fn lt(d: *const analysis.DomTree, a: ir.BlockId, b: ir.BlockId) bool {
-                if (a == b) return false;
-                return d.dominates(a, b);
-            }
-        };
-        std.sort.insertion(ir.BlockId, must_exec.items, dom, DomLess.lt);
-
-        // ── Scan must-execute blocks for loop-invariant bases ──
-        // Stop at the first fence op (call, memory_grow, etc.) in any
-        // must-execute block — subsequent must-execute blocks execute
-        // after the fence, so accesses past it can't be hoisted.
+        // ── Scan the entry path for loop-invariant bases ──
+        // Blocks after the first are listed only when everything before them
+        // is transparent, so stopping at the first opaque instruction (at the
+        // latest, each block's terminator) keeps the scan in order.
         base_max.clearRetainingCapacity();
-        scan: for (must_exec.items) |me_bid| {
-            const me_block = &func.blocks.items[me_bid];
-            for (me_block.instructions.items) |inst| {
-                // Fence: stop scanning globally.
-                switch (inst.op) {
-                    .memory_grow,
-                    .call,
-                    .call_indirect,
-                    .call_ref,
-                    .memory_copy,
-                    .memory_fill,
-                    .memory_init,
-                    .table_grow,
-                    .table_init,
-                    .atomic_notify,
-                    .atomic_wait,
-                    => break :scan,
-                    else => {},
+        try trap_order.loopEntryPath(func, loop, dom, allocator, &entry_path);
+        for (entry_path.items) |bid| {
+            for (func.blocks.items[bid].instructions.items) |*inst| {
+                if (trap_order.memAccess(inst)) |access| {
+                    const db = def_block.get(access.base);
+                    if (!access.bounds_known.* and db != null and !loop.containsBlock(db.?)) {
+                        const gop = try base_max.getOrPut(access.base);
+                        gop.value_ptr.* = if (gop.found_existing) @max(gop.value_ptr.*, access.end()) else access.end();
+                    }
                 }
-                switch (inst.op) {
-                    .load => |ld| {
-                        if (ld.bounds_known) continue;
-                        const db = def_block.get(ld.base) orelse continue;
-                        if (loop.containsBlock(db)) continue; // not loop-invariant
-                        const end: u64 = @as(u64, ld.offset) + @as(u64, ld.size);
-                        const gop = try base_max.getOrPut(ld.base);
-                        if (!gop.found_existing) gop.value_ptr.* = end else if (end > gop.value_ptr.*) gop.value_ptr.* = end;
-                    },
-                    .v128_load_extend => |ld| {
-                        if (ld.bounds_known) continue;
-                        const db = def_block.get(ld.base) orelse continue;
-                        if (loop.containsBlock(db)) continue; // not loop-invariant
-                        const end: u64 = @as(u64, ld.offset) + ld.accessSize();
-                        const gop = try base_max.getOrPut(ld.base);
-                        if (!gop.found_existing) gop.value_ptr.* = end else if (end > gop.value_ptr.*) gop.value_ptr.* = end;
-                    },
-                    .store => |st| {
-                        if (st.bounds_known) continue;
-                        const db = def_block.get(st.base) orelse continue;
-                        if (loop.containsBlock(db)) continue;
-                        const end: u64 = @as(u64, st.offset) + @as(u64, st.size);
-                        const gop = try base_max.getOrPut(st.base);
-                        if (!gop.found_existing) gop.value_ptr.* = end else if (end > gop.value_ptr.*) gop.value_ptr.* = end;
-                    },
-                    else => {},
-                }
+                if (!trap_order.isTransparent(inst.*)) break;
             }
         }
 
@@ -4565,40 +4494,13 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
                 .type = .i32,
             });
 
-            // Mark all loop-body accesses with this base as bounds_known
-            // if their offset+size ≤ max_end.
+            // Mark all loop-body accesses with this base that the guard covers.
             for (loop.blocks) |bid| {
                 for (func.blocks.items[bid].instructions.items) |*inst| {
-                    switch (inst.op) {
-                        .load => |*ld| {
-                            if (ld.bounds_known) continue;
-                            if (ld.base != base) continue;
-                            const end: u64 = @as(u64, ld.offset) + @as(u64, ld.size);
-                            if (end <= max_end) {
-                                ld.bounds_known = true;
-                                changed = true;
-                            }
-                        },
-                        .v128_load_extend => |*ld| {
-                            if (ld.bounds_known) continue;
-                            if (ld.base != base) continue;
-                            const end: u64 = @as(u64, ld.offset) + ld.accessSize();
-                            if (end <= max_end) {
-                                ld.bounds_known = true;
-                                changed = true;
-                            }
-                        },
-                        .store => |*st| {
-                            if (st.bounds_known) continue;
-                            if (st.base != base) continue;
-                            const end: u64 = @as(u64, st.offset) + @as(u64, st.size);
-                            if (end <= max_end) {
-                                st.bounds_known = true;
-                                changed = true;
-                            }
-                        },
-                        else => {},
-                    }
+                    const access = trap_order.memAccess(inst) orelse continue;
+                    if (access.base != base or access.bounds_known.* or access.end() > max_end) continue;
+                    access.bounds_known.* = true;
+                    changed = true;
                 }
             }
         }
@@ -4890,7 +4792,7 @@ fn obtainLoopPreheader(
 /// implicitly. A block with no instructions is treated as exiting as a
 /// fail-safe — such a block is malformed and conservatively blocks any
 /// speculative hoist that would rely on dominating it.
-fn isLoopExitingBlock(func: *const ir.IrFunction, loop: *const analysis.Loop, bid: ir.BlockId) bool {
+pub fn isLoopExitingBlock(func: *const ir.IrFunction, loop: *const analysis.Loop, bid: ir.BlockId) bool {
     const block = func.blocks.items[bid];
     if (block.instructions.items.len == 0) return true;
     const term = block.instructions.items[block.instructions.items.len - 1].op;
@@ -5516,40 +5418,27 @@ pub fn unrollSmallFixedLoops(func: *ir.IrFunction, allocator: std.mem.Allocator)
 
 /// Redundant bounds-check elimination, dominator-scoped.
 ///
-/// For every `.load` and `.store`, codegen emits an inline wasm-memory
-/// bounds check that verifies `zext(base) + offset + size <= memory_size`.
-/// When an access is dominated by a prior access sharing the same `base`
-/// vreg, the first check already validates any later access whose
-/// `offset + size` does not exceed the max previously validated end.
+/// For each access `trap_order.memAccess` understands, codegen emits an inline
+/// wasm-memory bounds check that verifies `zext(base) + end <= memory_size`.
+/// An access dominated by a check on the same `base` vreg with at least the
+/// same end cannot fail, so it is marked `bounds_known = true` and both
+/// backends skip its check.
 ///
-/// This pass marks such accesses with `bounds_known = true`; both backends
-/// skip emitting the check for those.
+/// When a later access needs a larger end than was proven, the previous check
+/// on that base is widened to cover it via `checked_end`, but only across
+/// transparent instructions (see `trap_order.zig`): a store, a global or table
+/// write, or a different trap in between would otherwise be pre-empted.
 ///
 /// Soundness / scope:
-/// - Walks the dominator tree in DFS order. Entries produced in a
-///   dominator block are visible to all its dom-tree descendants. This
-///   generalises the earlier block-local version and catches the typical
-///   loop-body pattern where the header or preheader dominates every
-///   access in the loop.
-/// - Wasm memory grows monotonically (there is no `memory.shrink`; all
-///   mutations only extend it), so `zext(base) + offset + size <=
-///   memory_size_old` implies `... <= memory_size_new`. A prior check
-///   therefore stays valid across calls / memory.grow / memory.copy /
-///   memory.fill / table mutations / atomics. We still clear the active
-///   entries on those opcodes as a conservative guard against future IR
-///   operations that could shrink memory.
+/// - Walks the dominator tree in DFS order. Facts established in a dominator
+///   block are visible to all its dom-tree descendants, which catches the
+///   typical loop where the header or preheader dominates every access.
+/// - Wasm memory never shrinks, so a check that passed stays valid across
+///   calls, `memory.grow` and every other instruction.
 /// - IR is SSA, so a base vreg's value never changes once defined.
-/// - `valid_start` is the index into `table` below which entries are
-///   shadowed by a fence on the current dominator path. Siblings in the
-///   dom-tree are unaffected because we restore `valid_start` on block
-///   exit.
-/// Dominator-table entry: records that `base` has been checked up to `max_end`.
-const BoundsEntry = struct { base: ir.VReg, max_end: u64 };
-
-/// Segment-local entry: the first un-elided access for a base and the
-/// running maximum end across all same-base accesses in the segment.
-const SegEntry = struct { inst: *ir.Inst, max_end: u64 };
-
+/// - `bounds_known` is recomputed for every access rather than only ever set.
+///   Earlier passes delete and move accesses, and an access whose check was
+///   justified by one of those must get its own check back.
 pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     if (func.blocks.items.len == 0) return false;
 
@@ -5576,151 +5465,80 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
         try children[idom].append(allocator, bid);
     }
 
-    const Entry = BoundsEntry;
-    var table: std.ArrayList(Entry) = .empty;
-    defer table.deinit(allocator);
-    var valid_start: usize = 0;
+    // Largest end proven for each base on the current dominator path, and the
+    // values to restore when the walk leaves a block (0 = nothing proven).
+    var proven = std.AutoHashMap(ir.VReg, u64).init(allocator);
+    defer proven.deinit();
+    var undo: std.ArrayList(BoundsEntry) = .empty;
+    defer undo.deinit(allocator);
 
-    const Frame = struct {
-        bid: ir.BlockId,
-        phase: u1,
-        snap_len: usize,
-        snap_valid_start: usize,
-    };
+    const Frame = struct { bid: ir.BlockId, phase: u1, undo_len: usize };
     var stack: std.ArrayList(Frame) = .empty;
     defer stack.deinit(allocator);
 
     if (dom.idom[0] == null) return false;
-    try stack.append(allocator, .{ .bid = 0, .phase = 0, .snap_len = 0, .snap_valid_start = 0 });
+    try stack.append(allocator, .{ .bid = 0, .phase = 0, .undo_len = 0 });
 
-    // Per-segment state for widening: tracks the first un-elided access
-    // per base VReg within a fence-free segment, along with the maximum
-    // end (offset + size) seen for that base across all accesses in the
-    // segment. At segment end (fence or block boundary), the first
-    // access's checked_end is patched to the segment max so a single
-    // widened bounds check covers all subsequent same-base accesses.
-    var seg_first = std.AutoHashMap(ir.VReg, SegEntry).init(allocator);
-    defer seg_first.deinit();
+    // The latest check emitted in this block for each base. It may be widened
+    // while `epoch`, the count of opaque instructions so far, is unchanged.
+    const Check = struct { checked_end: *u64, epoch: usize };
+    var checks = std.AutoHashMap(ir.VReg, Check).init(allocator);
+    defer checks.deinit();
 
     var changed = false;
     while (stack.items.len > 0) {
         const top = &stack.items[stack.items.len - 1];
         if (top.phase == 1) {
-            table.shrinkRetainingCapacity(top.snap_len);
-            valid_start = top.snap_valid_start;
+            while (undo.items.len > top.undo_len) {
+                const entry = undo.pop().?;
+                try proven.put(entry.base, entry.max_end);
+            }
             _ = stack.pop();
             continue;
         }
         const bid = top.bid;
         top.phase = 1;
-        top.snap_len = table.items.len;
-        top.snap_valid_start = valid_start;
+        top.undo_len = undo.items.len;
 
-        seg_first.clearRetainingCapacity();
-
-        const block = &func.blocks.items[bid];
-        for (block.instructions.items) |*inst| {
-            switch (inst.op) {
-                .load => |*ld| {
-                    const end: u64 = @max(if (ld.checked_end > 0) ld.checked_end else 0, @as(u64, ld.offset) + @as(u64, ld.size));
-                    const dom_max = domMaxEnd(table.items, valid_start, ld.base);
-
-                    if (end <= dom_max) {
-                        if (!ld.bounds_known) {
-                            ld.bounds_known = true;
-                            changed = true;
-                        }
-                    } else if (seg_first.getPtr(ld.base)) |se| {
-                        // Covered by the widened first access in this segment.
-                        if (!ld.bounds_known) {
-                            ld.bounds_known = true;
-                            changed = true;
-                        }
-                        if (end > se.max_end) se.max_end = end;
+        checks.clearRetainingCapacity();
+        var epoch: usize = 0;
+        for (func.blocks.items[bid].instructions.items) |*inst| {
+            if (trap_order.memAccess(inst)) |access| {
+                const end = access.end();
+                const proven_end = proven.get(access.base) orelse 0;
+                var known = end <= proven_end;
+                if (!known) {
+                    try undo.append(allocator, .{ .base = access.base, .max_end = proven_end });
+                    try proven.put(access.base, end);
+                    const check = try checks.getOrPut(access.base);
+                    if (check.found_existing and check.value_ptr.epoch == epoch) {
+                        check.value_ptr.checked_end.* = end;
+                        changed = true;
+                        known = true;
                     } else {
-                        // First un-elided access for this base in segment.
-                        try seg_first.put(ld.base, .{ .inst = inst, .max_end = end });
+                        check.value_ptr.* = .{ .checked_end = access.checked_end, .epoch = epoch };
                     }
-                },
-                .v128_load_extend => |*ld| {
-                    const end: u64 = @max(if (ld.checked_end > 0) ld.checked_end else 0, @as(u64, ld.offset) + ld.accessSize());
-                    const dom_max = domMaxEnd(table.items, valid_start, ld.base);
-
-                    if (end <= dom_max) {
-                        if (!ld.bounds_known) {
-                            ld.bounds_known = true;
-                            changed = true;
-                        }
-                    } else if (seg_first.getPtr(ld.base)) |se| {
-                        if (!ld.bounds_known) {
-                            ld.bounds_known = true;
-                            changed = true;
-                        }
-                        if (end > se.max_end) se.max_end = end;
-                    } else {
-                        try seg_first.put(ld.base, .{ .inst = inst, .max_end = end });
-                    }
-                },
-                .store => |*st| {
-                    const end: u64 = @max(if (st.checked_end > 0) st.checked_end else 0, @as(u64, st.offset) + @as(u64, st.size));
-                    const dom_max = domMaxEnd(table.items, valid_start, st.base);
-
-                    if (end <= dom_max) {
-                        if (!st.bounds_known) {
-                            st.bounds_known = true;
-                            changed = true;
-                        }
-                    } else if (seg_first.getPtr(st.base)) |se| {
-                        if (!st.bounds_known) {
-                            st.bounds_known = true;
-                            changed = true;
-                        }
-                        if (end > se.max_end) se.max_end = end;
-                    } else {
-                        try seg_first.put(st.base, .{ .inst = inst, .max_end = end });
-                    }
-                },
-                // Fences: commit the current segment (patch checked_end
-                // on first accesses) then hide all dominator entries
-                // from post-fence instructions and dom-tree descendants.
-                .memory_grow,
-                .call,
-                .call_indirect,
-                .call_ref,
-                .memory_copy,
-                .memory_fill,
-                .memory_init,
-                .table_grow,
-                .table_init,
-                .atomic_notify,
-                .atomic_wait,
-                => {
-                    changed = patchSegment(&seg_first) or changed;
-                    seg_first.clearRetainingCapacity();
-                    valid_start = table.items.len;
-                },
-                else => {},
+                }
+                if (access.bounds_known.* != known) {
+                    access.bounds_known.* = known;
+                    changed = true;
+                }
             }
+            // A store is opaque, so its own check is never widened: the bytes
+            // it writes must land even when a later access traps.
+            if (!trap_order.isTransparent(inst.*)) epoch += 1;
         }
-
-        // End of block: patch remaining segment and commit entries to
-        // the dominator table so dom-tree children can see them.
-        changed = patchSegment(&seg_first) or changed;
-        {
-            var it = seg_first.iterator();
-            while (it.next()) |kv| {
-                try table.append(allocator, .{ .base = kv.key_ptr.*, .max_end = kv.value_ptr.max_end });
-            }
-        }
-        seg_first.clearRetainingCapacity();
 
         for (children[bid].items) |c| {
-            try stack.append(allocator, .{ .bid = c, .phase = 0, .snap_len = 0, .snap_valid_start = 0 });
+            try stack.append(allocator, .{ .bid = c, .phase = 0, .undo_len = 0 });
         }
     }
 
     return changed;
 }
+
+/// Dominator-table entry: records that `base` has been checked up to `max_end`.
+const BoundsEntry = struct { base: ir.VReg, max_end: u64 };
 
 /// Look up the maximum checked end for `base` in the visible portion
 /// of the dominator table (entries at indices >= valid_start).
@@ -5730,48 +5548,6 @@ fn domMaxEnd(table: []const BoundsEntry, valid_start: usize, base: ir.VReg) u64 
         if (e.base == base and e.max_end > best) best = e.max_end;
     }
     return best;
-}
-
-/// Patch the first un-elided access in each segment entry: set its
-/// `checked_end` to the segment's max end so the emitted bounds check
-/// covers all subsequent same-base accesses marked `bounds_known`.
-/// Returns true if any instruction was modified.
-fn patchSegment(seg_first: *std.AutoHashMap(ir.VReg, SegEntry)) bool {
-    var patched = false;
-    var it = seg_first.iterator();
-    while (it.next()) |kv| {
-        const se = kv.value_ptr;
-        const own_end: u64 = switch (se.inst.op) {
-            .load => |ld| @as(u64, ld.offset) + @as(u64, ld.size),
-            .v128_load_extend => |ld| @as(u64, ld.offset) + ld.accessSize(),
-            .store => |st| @as(u64, st.offset) + @as(u64, st.size),
-            else => unreachable,
-        };
-        if (se.max_end > own_end) {
-            switch (se.inst.op) {
-                .load => |*ld| {
-                    if (ld.checked_end != se.max_end) {
-                        ld.checked_end = se.max_end;
-                        patched = true;
-                    }
-                },
-                .v128_load_extend => |*ld| {
-                    if (ld.checked_end != se.max_end) {
-                        ld.checked_end = se.max_end;
-                        patched = true;
-                    }
-                },
-                .store => |*st| {
-                    if (st.checked_end != se.max_end) {
-                        st.checked_end = se.max_end;
-                        patched = true;
-                    }
-                },
-                else => unreachable,
-            }
-        }
-    }
-    return patched;
 }
 
 // ── Address-mode folding (load/store offset) ────────────────────────────────
@@ -12541,10 +12317,10 @@ test "strengthReduceMul: i32 does not rewrite shift >= 32" {
 }
 
 test "hoistLoopBoundsChecks: header load hoisted to preheader" {
-    // b0 (preheader) → b1 (header) → b2 (body) → b1, exit=b3.
-    // Header has a load with loop-invariant base, body (which is
-    // must-execute — it dominates the only latch, itself) has another.
-    // The pass should scan both must-execute blocks, derive max_end=8,
+    // b0 (preheader) → b1 (header) → b2 (body) → b1 or b3 (exit).
+    // Header has a load with loop-invariant base, body (which every
+    // entry to the loop reaches before it can exit) has another.
+    // The pass should scan both entry-path blocks, derive max_end=8,
     // insert a guard load in b0, and mark both loads bounds_known.
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 0, 0);
@@ -12566,14 +12342,14 @@ test "hoistLoopBoundsChecks: header load hoisted to preheader" {
 
     // b1 (header): load base+0 size=4.
     try func.getBlock(b1).append(.{ .op = .{ .load = .{ .base = v_base, .offset = 0, .size = 4 } }, .dest = v_hdr, .type = .i32 });
-    try func.getBlock(b1).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
-    try func.getBlock(b1).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = b2, .else_block = b3 } } });
+    try func.getBlock(b1).append(.{ .op = .{ .br = b2 } });
 
-    // b2 (body): load base+4 size=4, back-edge to header. b2 dominates
-    // the latch (itself), so it is must-execute and contributes to the
-    // header-or-body invariant-base scan.
+    // b2 (body): load base+4 size=4, then loop or exit. b2 dominates
+    // the latch and the exit (itself), so it is on the entry path and
+    // contributes to the invariant-base scan.
     try func.getBlock(b2).append(.{ .op = .{ .load = .{ .base = v_base, .offset = 4, .size = 4 } }, .dest = v_body, .type = .i32 });
-    try func.getBlock(b2).append(.{ .op = .{ .br = b1 } });
+    try func.getBlock(b2).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
+    try func.getBlock(b2).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = b1, .else_block = b3 } } });
 
     // b3 (exit).
     try func.getBlock(b3).append(.{ .op = .{ .ret = v_hdr } });
@@ -12587,7 +12363,7 @@ test "hoistLoopBoundsChecks: header load hoisted to preheader" {
     const guard = func.getBlock(b0).instructions.items[1];
     try std.testing.expectEqual(@as(u64, 8), guard.op.load.checked_end);
     try std.testing.expectEqual(v_base, guard.op.load.base);
-    // Both accesses must-execute → both marked bounds_known.
+    // Both accesses are on the entry path → both marked bounds_known.
     try std.testing.expect(func.getBlock(b1).instructions.items[0].op.load.bounds_known);
     try std.testing.expect(func.getBlock(b2).instructions.items[0].op.load.bounds_known);
 }
@@ -12729,15 +12505,15 @@ test "hoistLoopBoundsChecks: non-dedicated preheader skipped" {
     try std.testing.expect(!changed);
 }
 
-test "hoistLoopBoundsChecks: H5 body-only invariant base in must-execute block" {
-    // Header is just the loop test (no memory access); the must-execute
-    // body block has a load with a loop-invariant base. The pre-#470
-    // header-only scan would skip this loop. The post-#470 must-execute
-    // scan picks up the body's invariant access and marks it.
+test "hoistLoopBoundsChecks: H5 body-only invariant base on the loop entry path" {
+    // The header has no memory access; the body block every entry reaches
+    // before it can exit has a load with a loop-invariant base. The pre-#470
+    // header-only scan would skip this loop. The entry-path scan picks up
+    // the body's invariant access and marks it.
     //
-    // CFG: b0 (preheader) → b1 (header, br_if to b2/b3) → b2 (body,
-    // load+br b1) → b1; b3 (exit). b2 is must-execute since it
-    // dominates the only latch (itself).
+    // CFG: b0 (preheader) → b1 (header, br b2) → b2 (body, load + br_if
+    // to b1/b3); b3 (exit). b2 qualifies since it dominates the only
+    // latch and the only exiting block (itself).
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 0, 0);
     defer func.deinit();
@@ -12755,14 +12531,13 @@ test "hoistLoopBoundsChecks: H5 body-only invariant base in must-execute block" 
     try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 100 }, .dest = v_base });
     try func.getBlock(b0).append(.{ .op = .{ .br = b1 } });
 
-    // b1 (header): ONLY the loop test, no memory access. This is the
-    // H5 shape that drove issue #470.
-    try func.getBlock(b1).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
-    try func.getBlock(b1).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = b2, .else_block = b3 } } });
+    // b1 (header): no memory access.
+    try func.getBlock(b1).append(.{ .op = .{ .br = b2 } });
 
-    // b2 (body): load on the invariant base, br back to header.
+    // b2 (body): load on the invariant base, then loop or exit.
     try func.getBlock(b2).append(.{ .op = .{ .load = .{ .base = v_base, .offset = 0, .size = 4 } }, .dest = v_body, .type = .i32 });
-    try func.getBlock(b2).append(.{ .op = .{ .br = b1 } });
+    try func.getBlock(b2).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
+    try func.getBlock(b2).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = b1, .else_block = b3 } } });
 
     try func.getBlock(b3).append(.{ .op = .{ .ret = null } });
 
@@ -12781,8 +12556,8 @@ test "hoistLoopBoundsChecks: H4 loop-variant base in body not hoisted" {
     // VReg is defined in the body, not outside, so the pass correctly
     // refuses to hoist — no preheader guard, no bounds_known mark.
     //
-    // CFG: b0 (preheader, br b1) → b1 (header, br_if to b2/b3) → b2
-    // (body: define new base via load, then load via it, br b1).
+    // CFG: b0 (preheader, br b1) → b1 (header, br b2) → b2
+    // (body: define new base via load, then load via it, br_if b1/b3).
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 0, 0);
     defer func.deinit();
@@ -12800,19 +12575,19 @@ test "hoistLoopBoundsChecks: H4 loop-variant base in body not hoisted" {
     try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 100 }, .dest = v_init });
     try func.getBlock(b0).append(.{ .op = .{ .br = b1 } });
 
-    try func.getBlock(b1).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
-    try func.getBlock(b1).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = b2, .else_block = b3 } } });
+    try func.getBlock(b1).append(.{ .op = .{ .br = b2 } });
 
     // Body redefines the base (linked-list `p = p->next`): the v_next
     // VReg is defined inside the loop, then used as base for v_val.
     try func.getBlock(b2).append(.{ .op = .{ .load = .{ .base = v_init, .offset = 0, .size = 4 } }, .dest = v_next, .type = .i32 });
     try func.getBlock(b2).append(.{ .op = .{ .load = .{ .base = v_next, .offset = 8, .size = 4 } }, .dest = v_val, .type = .i32 });
-    try func.getBlock(b2).append(.{ .op = .{ .br = b1 } });
+    try func.getBlock(b2).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
+    try func.getBlock(b2).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = b1, .else_block = b3 } } });
 
     try func.getBlock(b3).append(.{ .op = .{ .ret = null } });
 
     const changed = try hoistLoopBoundsChecks(&func, allocator);
-    // v_init IS invariant and used in body — the must-execute scan
+    // v_init IS invariant and used in body — the entry-path scan
     // picks it up and marks the first body load (offset+size=4 ≤ 4).
     try std.testing.expect(changed);
     try std.testing.expect(func.getBlock(b2).instructions.items[0].op.load.bounds_known);
@@ -14623,7 +14398,7 @@ test "unrollSmallFixedLoops: body too large is skipped" {
     try std.testing.expect(!try unrollSmallFixedLoops(&func, allocator));
 }
 
-test "elideRedundantBoundsChecks: call invalidates tracker" {
+test "elideRedundantBoundsChecks: call keeps earlier check valid" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
     defer func.deinit();
@@ -14640,8 +14415,8 @@ test "elideRedundantBoundsChecks: call invalidates tracker" {
     try block.append(.{ .op = .{ .ret = v_b } });
 
     _ = try elideRedundantBoundsChecks(&func, allocator);
-    // Post-call load cannot be elided because memory_size may have changed.
-    try std.testing.expect(!block.instructions.items[3].op.load.bounds_known);
+    // The callee may grow memory but can never shrink it.
+    try std.testing.expect(block.instructions.items[3].op.load.bounds_known);
 }
 
 test "forwardLocalGet: set then get within block forwards vreg" {
@@ -15778,10 +15553,9 @@ test "elideRedundantBoundsChecks: loop body inherits from preheader" {
     try std.testing.expect(func.getBlock(b2).instructions.items[0].op.load.bounds_known);
 }
 
-test "elideRedundantBoundsChecks: fence in dominator hides upstream entries" {
-    // b0 loads base+0 size=8; b0 then calls (fence) and branches to b1.
-    // b1's load must NOT be elided because the fence conservatively hides
-    // the earlier bounds check for the remainder of b0 and its dom subtree.
+test "elideRedundantBoundsChecks: call in dominator keeps earlier check valid" {
+    // b0 loads base+0 size=8; b0 then calls and branches to b1. Memory never
+    // shrinks, so b0's check still covers b1's load.
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
     defer func.deinit();
@@ -15799,7 +15573,7 @@ test "elideRedundantBoundsChecks: fence in dominator hides upstream entries" {
     try func.getBlock(b1).append(.{ .op = .{ .ret = v_b } });
 
     _ = try elideRedundantBoundsChecks(&func, allocator);
-    try std.testing.expect(!func.getBlock(b1).instructions.items[0].op.load.bounds_known);
+    try std.testing.expect(func.getBlock(b1).instructions.items[0].op.load.bounds_known);
 }
 
 test "elideRedundantBoundsChecks: widening three consecutive loads" {
@@ -15834,7 +15608,7 @@ test "elideRedundantBoundsChecks: widening three consecutive loads" {
 
 test "elideRedundantBoundsChecks: no widening across call fence" {
     // load, call (fence), load — the second load must NOT be covered by
-    // the first load's widening because the call might change memory_size.
+    // the first load's widening because a trap must not pre-empt the call.
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
     defer func.deinit();

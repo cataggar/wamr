@@ -1,0 +1,111 @@
+//! Trap-ordering and bounds-check bookkeeping cases that need hand-built IR.
+//! `src/tests/trap_order_test.zig` runs whole wasm programs.
+
+const std = @import("std");
+const ir = @import("ir.zig");
+const passes = @import("passes.zig");
+
+/// A function whose entry block starts by reading its parameters into `p` and `q`.
+const Fixture = struct {
+    func: ir.IrFunction,
+
+    const p: ir.VReg = 0;
+    const q: ir.VReg = 1;
+
+    fn init(allocator: std.mem.Allocator, blocks: usize) !Fixture {
+        var self = Fixture{ .func = ir.IrFunction.init(allocator, 2, 0, 2) };
+        errdefer self.func.deinit();
+        for (0..blocks) |_| _ = try self.func.newBlock();
+        for (0..2) |idx| {
+            try self.func.getBlock(0).append(.{ .op = .{ .local_get = @intCast(idx) }, .dest = self.func.newVReg(), .type = .i32 });
+        }
+        return self;
+    }
+
+    fn add(self: *Fixture, bid: ir.BlockId, op: ir.Inst.Op) !void {
+        try self.func.getBlock(bid).append(.{ .op = op });
+    }
+
+    fn def(self: *Fixture, bid: ir.BlockId, op: ir.Inst.Op) !ir.VReg {
+        const dest = self.func.newVReg();
+        try self.func.getBlock(bid).append(.{ .op = op, .dest = dest, .type = .i32 });
+        return dest;
+    }
+
+    fn load(self: *Fixture, bid: ir.BlockId, offset: u32) !void {
+        _ = try self.def(bid, .{ .load = .{ .base = p, .offset = offset, .size = 4 } });
+    }
+
+    fn insts(self: *Fixture, bid: ir.BlockId) []ir.Inst {
+        return self.func.getBlock(bid).instructions.items;
+    }
+};
+
+test "elideRedundantBoundsChecks: restores a check whose justification is gone" {
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 1);
+    defer f.func.deinit();
+    try f.load(0, 0);
+    try f.add(0, .{ .call = .{ .func_idx = 0 } });
+    try f.load(0, 4);
+    try f.add(0, .{ .ret = null });
+    // As if an earlier, wider check had been deleted.
+    for (f.insts(0)[2..5]) |*inst| if (inst.op == .load) {
+        inst.op.load.bounds_known = true;
+    };
+
+    try std.testing.expect(try passes.elideRedundantBoundsChecks(&f.func, allocator));
+    try std.testing.expect(!f.insts(0)[2].op.load.bounds_known);
+    try std.testing.expect(!f.insts(0)[4].op.load.bounds_known);
+    try std.testing.expectEqual(@as(u64, 0), f.insts(0)[2].op.load.checked_end);
+    try std.testing.expect(!try passes.elideRedundantBoundsChecks(&f.func, allocator));
+}
+
+test "hoistLoopBoundsChecks: guard inherits an access's widened check" {
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 3);
+    defer f.func.deinit();
+    try f.add(0, .{ .br = 1 });
+    try f.load(1, 0);
+    try f.load(1, 12);
+    try f.add(1, .{ .br_if = .{ .cond = Fixture.q, .then_block = 1, .else_block = 2 } });
+    try f.add(2, .{ .ret = null });
+
+    // The first load now carries the check for both.
+    try std.testing.expect(try passes.elideRedundantBoundsChecks(&f.func, allocator));
+    try std.testing.expect(try passes.hoistLoopBoundsChecks(&f.func, allocator));
+    const guard = f.insts(0)[2].op.load;
+    try std.testing.expectEqual(@as(u64, 16), guard.checked_end);
+    try std.testing.expect(!guard.bounds_known);
+    try std.testing.expect(!try passes.elideRedundantBoundsChecks(&f.func, allocator));
+}
+
+test "hoistLoopBoundsChecks: access behind an inner loop is not hoisted" {
+    // The inner loop may never finish, so the access behind it may never trap.
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 5);
+    defer f.func.deinit();
+    try f.add(0, .{ .br = 1 });
+    try f.add(1, .{ .br = 2 });
+    try f.add(2, .{ .br_if = .{ .cond = Fixture.q, .then_block = 2, .else_block = 3 } });
+    try f.load(3, 0);
+    try f.add(3, .{ .br_if = .{ .cond = Fixture.q, .then_block = 1, .else_block = 4 } });
+    try f.add(4, .{ .ret = null });
+    try std.testing.expect(!try passes.hoistLoopBoundsChecks(&f.func, allocator));
+}
+
+test "load forwarding keeps a load whose check covers later accesses" {
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 1);
+    defer f.func.deinit();
+    try f.load(0, 0);
+    try f.load(0, 0);
+    try f.add(0, .{ .ret = null });
+    f.insts(0)[3].op.load.checked_end = 64;
+    const forward = @import("forward_redundant_loads.zig").forwardRedundantLoads;
+    const forwardDominator = @import("forward_redundant_loads_dominator.zig").forwardRedundantLoadsDominator;
+    try std.testing.expect(!try forward(&f.func, allocator));
+    try std.testing.expect(!try forwardDominator(&f.func, allocator));
+    f.insts(0)[3].op.load.checked_end = 0;
+    try std.testing.expect(try forward(&f.func, allocator));
+}

@@ -88,7 +88,9 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
                 .load => |ld| {
                     const key = alias_class.memKeyFromLoad(ld);
                     if (mem_cache.get(key)) |held| {
-                        if (held.epoch == mem_epoch) {
+                        // A widened check also covers later accesses, so keep it.
+                        const widened = ld.checked_end > @as(u64, ld.offset) + ld.size;
+                        if (held.epoch == mem_epoch and !widened) {
                             if (inst.dest) |dest| {
                                 passes.replaceVReg(func, dest, held.vreg);
                             }

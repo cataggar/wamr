@@ -1,0 +1,275 @@
+//! End-to-end checks that AOT code traps exactly where the wasm program does:
+//! every effect before the trap has happened, none after it has, and a loop
+//! that never reaches an access never traps. Also covers loop unrolling, whose
+//! trip count decides which effects happen.
+//!
+//! Each script runs through the interpreter, which executes the bytecode in
+//! order, and then through the AOT pipeline with explicit bounds checks.
+//! `src/compiler/ir/trap_order_test.zig` covers the guard-page mode and random
+//! programs at the IR level.
+
+const std = @import("std");
+const wamr = @import("wamr");
+const aot_runtime = wamr.aot_runtime;
+const aot_harness = @import("aot_harness.zig");
+const wast_runner = @import("wast_runner.zig");
+
+fn expectScriptPasses(name: []const u8, script: []const u8) !void {
+    inline for (.{ .interp, .aot }) |mode| {
+        if (comptime mode == .aot and !aot_harness.can_exec_aot) continue;
+        const result = wast_runner.runMode(std.testing.allocator, script, name, std.testing.io, mode);
+        errdefer std.debug.print("{s} ({s}): {any}\n", .{ name, @tagName(mode), result });
+        try std.testing.expectEqual(@as(u32, 0), result.failed);
+        try std.testing.expectEqual(@as(u32, 0), result.skipped);
+        try std.testing.expect(result.passed > 0);
+    }
+}
+
+test "AOT trap order: a store lands before a larger access traps" {
+    try expectScriptPasses("scalar",
+        \\(module
+        \\  (memory 1 1)
+        \\  (func (export "scalar") (param $p i32)
+        \\    (i32.store8 (local.get $p) (i32.const 7))
+        \\    (i32.store (local.get $p) (i32.const 0x01010101)))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_trap (invoke "scalar" (i32.const 65535)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 65535)) (i32.const 7))
+        \\(module
+        \\  (memory i64 1 1)
+        \\  (func (export "scalar") (param $p i64)
+        \\    (i32.store8 (local.get $p) (i32.const 7))
+        \\    (i32.store (local.get $p) (i32.const 0x01010101)))
+        \\  (func (export "peek") (param i64) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_trap (invoke "scalar" (i64.const 65535)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i64.const 65535)) (i32.const 7))
+        \\(module
+        \\  (memory 1 1)
+        \\  (func (export "mixed") (param $base i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $base) (local.get $i)) (i32.const 42))
+        \\      (drop (i32x4.extract_lane 0 (v128.load8x8_u (i32.add (local.get $base) (local.get $i)))))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $l (i32.lt_s (local.get $i) (i32.const 10)))))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_trap (invoke "mixed" (i32.const 65535)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 65535)) (i32.const 42))
+    );
+}
+
+test "AOT trap order: effects between accesses with the same base" {
+    try expectScriptPasses("effects",
+        \\(module
+        \\  (memory 1 1)
+        \\  (table $t 4 8 funcref)
+        \\  (global $g (mut i32) (i32.const 0))
+        \\  (func $f)
+        \\  (elem declare func $f)
+        \\  (elem $e func $f)
+        \\  (data $d "abcd")
+        \\  (func (export "store") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (i32.store (local.get $q) (i32.const 7))
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "v128.store") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (v128.store (local.get $q) (v128.const i32x4 1 2 3 4))
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "v128.store32_lane") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (v128.store32_lane 1 (local.get $q) (v128.const i32x4 1 2 3 4))
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "global.set") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (global.set $g (i32.const 9))
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "table.set") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (table.set $t (i32.const 1) (ref.func $f))
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "table.grow") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (drop (table.grow $t (ref.null func) (i32.const 1)))
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "data.drop") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (data.drop $d)
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "elem.drop") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (elem.drop $e)
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "memory.fill") (param $p i32) (param $q i32) (result i32)
+        \\    (local $s i32)
+        \\    (local.set $s (i32.load (local.get $p)))
+        \\    (memory.fill (local.get $q) (i32.const 5) (i32.const 4))
+        \\    (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load (local.get 0)))
+        \\  (func (export "g") (result i32) (global.get $g))
+        \\  (func (export "is_null") (result i32) (ref.is_null (table.get $t (i32.const 1))))
+        \\  (func (export "size") (result i32) (table.size $t))
+        \\  (func (export "memory.init") (memory.init $d (i32.const 0) (i32.const 0) (i32.const 1)))
+        \\  (func (export "table.init") (table.init $t $e (i32.const 0) (i32.const 0) (i32.const 1))))
+        \\(assert_trap (invoke "store" (i32.const 65532) (i32.const 16)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 16)) (i32.const 7))
+        \\(assert_trap (invoke "v128.store" (i32.const 65532) (i32.const 32)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 44)) (i32.const 4))
+        \\(assert_trap (invoke "v128.store32_lane" (i32.const 65532) (i32.const 48)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 48)) (i32.const 2))
+        \\(assert_trap (invoke "global.set" (i32.const 65532) (i32.const 0)) "out of bounds memory access")
+        \\(assert_return (invoke "g") (i32.const 9))
+        \\(assert_trap (invoke "table.set" (i32.const 65532) (i32.const 0)) "out of bounds memory access")
+        \\(assert_return (invoke "is_null") (i32.const 0))
+        \\(assert_trap (invoke "table.grow" (i32.const 65532) (i32.const 0)) "out of bounds memory access")
+        \\(assert_return (invoke "size") (i32.const 5))
+        \\(assert_trap (invoke "data.drop" (i32.const 65532) (i32.const 0)) "out of bounds memory access")
+        \\(assert_trap (invoke "memory.init") "out of bounds memory access")
+        \\(assert_trap (invoke "elem.drop" (i32.const 65532) (i32.const 0)) "out of bounds memory access")
+        \\(assert_trap (invoke "table.init") "out of bounds table access")
+        \\(assert_trap (invoke "memory.fill" (i32.const 65532) (i32.const 64)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 64)) (i32.const 0x05050505))
+    );
+}
+
+test "AOT trap order: loop bounds checks" {
+    try expectScriptPasses("loop-bounds",
+        \\;; A loop that runs zero times never reaches its access.
+        \\(module (memory 1 1)
+        \\  (func (export "zero") (param $p i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (block $x (loop $l
+        \\      (br_if $x (i32.eqz (local.get $n)))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        \\      (br $l)))
+        \\    (local.get $s)))
+        \\(assert_return (invoke "zero" (i32.const 70000) (i32.const 0)) (i32.const 0))
+        \\(assert_trap (invoke "zero" (i32.const 70000) (i32.const 1)) "out of bounds memory access")
+        \\;; A store before the access.
+        \\(module (memory 1 1) (global $g (mut i32) (i32.const 0))
+        \\  (func (export "eff") (param $p i32) (param $q i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (i32.store (local.get $q) (local.get $n))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load (local.get 0))))
+        \\(assert_trap (invoke "eff" (i32.const 70000) (i32.const 16) (i32.const 3)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 16)) (i32.const 3))
+        \\;; A conditional store before the access.
+        \\(module (memory 1 1)
+        \\  (func (export "eff") (param $p i32) (param $q i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (if (i32.and (local.get $n) (i32.const 1)) (then
+        \\        (i32.store (local.get $q) (local.get $n))
+        \\        (i32.store offset=4 (local.get $q) (local.get $n))
+        \\        (i32.store offset=8 (local.get $q) (local.get $n))
+        \\        (i32.store offset=12 (local.get $q) (local.get $n))))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (local.set $s (i32.mul (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\      (local.set $s (i32.xor (local.get $s) (i32.load offset=8 (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load (local.get 0))))
+        \\(assert_trap (invoke "eff" (i32.const 70000) (i32.const 16) (i32.const 3)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 16)) (i32.const 3))
+        \\(assert_return (invoke "peek" (i32.const 28)) (i32.const 3))
+        \\;; An exit before the access.
+        \\(module (memory 1 1) (global $g (mut i32) (i32.const 0))
+        \\  (func (export "exit") (param $p i32) (param $q i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (block $x (loop $l
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $q))))
+        \\      (br_if $x (i32.eq (local.get $s) (i32.const 0)))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\      (i32.store (local.get $q) (i32.const 0))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+        \\    (local.get $s)))
+        \\(assert_return (invoke "exit" (i32.const 70000) (i32.const 16) (i32.const 3)) (i32.const 0))
+        \\;; A larger access after an effect needs its own check.
+        \\(module (memory 1 2)
+        \\  (func (export "esc") (param $p i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (local.set $s (i32.load (local.get $p)))
+        \\      (drop (memory.grow (i32.const 0)))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load offset=65536 (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s)))
+        \\(assert_trap (invoke "esc" (i32.const 16) (i32.const 1)) "out of bounds memory access")
+        \\;; A store between two accesses with the same base.
+        \\(module (memory 1 1)
+        \\  (func (export "eff") (param $p i32) (param $q i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (local.set $s (i32.load (local.get $p)))
+        \\      (i32.store (local.get $q) (local.get $n))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load offset=4 (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load (local.get 0))))
+        \\(assert_trap (invoke "eff" (i32.const 65532) (i32.const 16) (i32.const 3)) "out of bounds memory access")
+        \\(assert_return (invoke "peek" (i32.const 16)) (i32.const 3))
+    );
+}
+
+test "AOT trap order: shared memory and atomics" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    // The WABT text parser cannot spell shared memories, so this is the binary of:
+    //   (module
+    //     (memory 1 1 shared)
+    //     (func (export "scalar") (param $p i32) (param $q i32)
+    //       (i32.store8 (local.get $p) (i32.const 7))
+    //       (i32.store (local.get $p) (i32.const 1)))
+    //     (func (export "atomic.store") (param $p i32) (param $q i32)
+    //       (drop (i32.load (local.get $p)))
+    //       (i32.atomic.store (local.get $q) (i32.const 7))
+    //       (drop (i32.load offset=4 (local.get $p))))
+    //     (func (export "atomic.rmw") (param $p i32) (param $q i32)
+    //       (drop (i32.load (local.get $p)))
+    //       (drop (i32.atomic.rmw.add (local.get $q) (i32.const 7)))
+    //       (drop (i32.load offset=4 (local.get $p))))
+    //     (func (export "atomic.cmpxchg") (param $p i32) (param $q i32)
+    //       (drop (i32.load (local.get $p)))
+    //       (drop (i32.atomic.rmw.cmpxchg (local.get $q) (i32.const 0) (i32.const 7)))
+    //       (drop (i32.load offset=4 (local.get $p))))
+    //     (func (export "peek") (param $p i32) (result i32)
+    //       (i32.load8_u (local.get $p))))
+    const hex =
+        "0061736d01000000010b0260027f7f0060017f017f0306050000000001050401" ++
+        "030101073e05067363616c617200000c61746f6d69632e73746f726500010a61" ++
+        "746f6d69632e726d7700020e61746f6d69632e636d7078636867000304706565" ++
+        "6b00040a63051000200041073a0000200041013602000b160020002802001a20" ++
+        "014107fe17020020002802041a0b170020002802001a20014107fe1e02001a20" ++
+        "002802041a0b190020002802001a200141004107fe4802001a20002802041a0b" ++
+        "070020002d00000b";
+    var wasm: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&wasm, hex);
+    const h = try aot_harness.Harness.init(std.testing.allocator, &wasm);
+    defer h.deinit();
+
+    const peek = h.findFuncExport("peek").?;
+    const last_word = 65532;
+    inline for (.{ "scalar", "atomic.store", "atomic.rmw", "atomic.cmpxchg" }, 1..) |name, i| {
+        // `scalar` stores a byte at `$p` before its larger store traps; the
+        // others write `$q` between two loads from `$p`.
+        const target: i32 = if (i == 1) 65535 else 16 * i;
+        const p: i32 = if (i == 1) target else last_word;
+        var results: [1]aot_runtime.ScalarResult = undefined;
+        try std.testing.expectError(error.WasmTrap, h.callScalar(h.findFuncExport(name).?, &.{ .{ .i32 = p }, .{ .i32 = target } }, &results));
+        const after = try h.callScalar(peek, &.{.{ .i32 = target }}, &results);
+        try std.testing.expectEqual(@as(i32, 7), after[0].i32);
+    }
+}

@@ -2425,6 +2425,23 @@ pub fn build(b: *std.Build) void {
     const simd_aot_unit_tests = b.addTest(.{ .root_module = simd_aot_spec_module, .filters = &.{"native AOT SIMD-128:"} });
     test_step.dependOn(&b.addRunArtifact(simd_aot_unit_tests).step);
 
+    // Traps must not move across effects, nor effects across traps.
+    const trap_order_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/trap_order_test.zig"),
+        .target = target,
+        // The self-hosted x86_64 backend cannot assemble v128_call.zig, so
+        // Debug builds need LLVM too.
+        .optimize = .safe,
+    });
+    trap_order_module.addImport("config", config_module);
+    trap_order_module.addImport("wamr", lib_module);
+    trap_order_module.addImport("wabt", wabt_module);
+    trap_order_module.addImport("wabt_simd", wabt_simd_module);
+    const trap_order_tests = b.addTest(.{ .root_module = trap_order_module });
+    const run_trap_order_tests = b.addRunArtifact(trap_order_tests);
+    test_step.dependOn(&run_trap_order_tests.step);
+    b.step("test-trap-order", "Run AOT trap-ordering regression tests").dependOn(&run_trap_order_tests.step);
+
     // #694: regression test for active elem segments referencing
     // funcidx ≥ 256 (was capped by a fixed 256-entry buffer in
     // `mapCodeExecutable`, silently dropping both the native pointer
