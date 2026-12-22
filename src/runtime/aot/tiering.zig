@@ -523,6 +523,29 @@ pub const TieringState = struct {
         return false;
     }
 
+    /// Function whose separately mapped lazy, Tier-1 or OSR code holds `addr`.
+    pub fn locateCode(self: *TieringState, addr: usize) ?struct { local_idx: u32, offset: usize } {
+        for (self.slots, 0..) |*slot, i| {
+            slot.mutex.lock();
+            defer slot.mutex.unlock();
+            for ([_]?LazyCompiledFunc{ slot.optimized, slot.baseline }) |mapping| {
+                const code = mapping orelse continue;
+                if (code.contains(addr)) return .{ .local_idx = @intCast(i), .offset = addr - @intFromPtr(code.addr) };
+            }
+            for (slot.retired.items) |code| {
+                if (code.contains(addr)) return .{ .local_idx = @intCast(i), .offset = addr - @intFromPtr(code.addr) };
+            }
+        }
+        self.queue_mutex.lock();
+        defer self.queue_mutex.unlock();
+        var it = self.osr.functions.iterator();
+        while (it.next()) |entry| for (entry.value_ptr.list.items) |variant| {
+            const code = variant.code orelse continue;
+            if (code.contains(addr)) return .{ .local_idx = entry.key_ptr.*, .offset = addr - @intFromPtr(code.addr) };
+        };
+        return null;
+    }
+
     fn hasQueuedWorkLocked(self: *const TieringState) bool {
         return self.queue_head < self.queue.items.len or self.osr.queue.items.len > 0;
     }

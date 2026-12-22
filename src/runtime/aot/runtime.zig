@@ -141,7 +141,7 @@ fn watchSigusr1(_: linux_watch.SIG, _: *const linux_watch.siginfo_t, ctx: ?*anyo
         val = p.*;
     }
     const hits = g_watch_caught.load(.acquire);
-    const loc = decodeTrapReturnAddress(rip);
+    const loc = decodeModuleCodeAddress(rip);
     if (loc.name) |name| {
         std.debug.print(
             "[watch-caught #{d}] val=0x{x} rip=0x{x} code+0x{x} local_func[{d}] \"{s}\"+0x{x}\n",
@@ -847,6 +847,8 @@ const TrapDecodeFrame = struct {
     imported_function_count: u32 = 0,
     mem_base: usize = 0,
     mem_size: usize = 0,
+    /// Locates code tiered outside the module blob; null when not tiered.
+    tiering: ?*TieringState = null,
 };
 
 pub const TrapReason = enum(u8) {
@@ -1076,6 +1078,9 @@ fn installTrapDecodeFrameFor(inst: *const AotInstance) void {
         frame.code_size = inst.code_size;
         frame.func_offsets = inst.module.func_offsets;
     }
+    if (comptime !config.unikraft_jit) {
+        if (inst.tiering.isActive()) frame.tiering = @constCast(&inst.tiering);
+    }
     frame.func_names = inst.module.function_names;
     frame.imported_function_count = inst.module.import_function_count;
 }
@@ -1217,6 +1222,20 @@ const TrapPcLocation = struct {
 };
 
 fn decodeTrapReturnAddress(ret_addr: usize) TrapPcLocation {
+    if (activeAotCallState()) |state| if (state.trap_decode.tiering) |tiering| {
+        if (tiering.locateCode(ret_addr)) |hit| return .{
+            .code_off = hit.offset,
+            .func_idx = @intCast(hit.local_idx),
+            .rel_off = hit.offset,
+            .name = lookupLocalFuncName(@intCast(hit.local_idx)),
+        };
+    };
+    return decodeModuleCodeAddress(ret_addr);
+}
+
+/// Decode an address in the module's main code blob only. Takes no locks, so
+/// it is safe in a signal handler.
+fn decodeModuleCodeAddress(ret_addr: usize) TrapPcLocation {
     const frame = if (activeAotCallState()) |state|
         state.trap_decode
     else
