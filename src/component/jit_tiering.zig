@@ -57,7 +57,7 @@ pub const OsrMode = @import("../runtime/aot/osr.zig").Mode;
 
 /// `WAMR_JIT_OSR`: `1` / `0` turn on-stack replacement on and off (default off);
 /// `force` makes every eligible activation transfer deterministically (testing
-/// aid).
+/// aid). See docs/design/jit-osr.md.
 pub fn osrModeFromEnv(env: *const std.process.Environ.Map) OsrMode {
     const default: OsrMode = .off;
     const raw = env.get("WAMR_JIT_OSR") orelse return default;
