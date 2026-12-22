@@ -57,7 +57,7 @@ pub const layers = [_]Layer{
     .{ .name = "runtime-interpreter", .paths = &.{"src/runtime/interpreter/"}, .deps = &.{"runtime-common"} },
     .{ .name = "runtime-aot", .paths = &.{"src/runtime/aot/"}, .deps = &.{"runtime-common"} },
     .{ .name = "wasi", .paths = &.{"src/wasi/"}, .deps = &.{"runtime-interpreter"} },
-    .{ .name = "compiler-support", .paths = &.{"src/compiler/control.zig"}, .deps = &.{} },
+    .{ .name = "compiler-support", .paths = &.{ "src/compiler/control.zig", "src/compiler/scratch_arena.zig" }, .deps = &.{} },
     .{ .name = "compiler-ir", .paths = &.{"src/compiler/ir/"}, .deps = &.{ "compiler-support", "config" } },
     .{ .name = "compiler-codegen", .paths = &.{ "src/compiler/codegen/", "src/compiler/codegen_cache.zig" }, .deps = &.{"compiler-ir"} },
     .{ .name = "compiler-aarch64", .paths = &.{"src/compiler/codegen/aarch64/"}, .deps = &.{"compiler-codegen"} },

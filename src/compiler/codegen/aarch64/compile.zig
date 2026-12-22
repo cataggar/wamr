@@ -30,6 +30,7 @@ const trace_select: bool = false;
 const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
 const RangeBuilder = @import("../../ir/live_ranges.zig").RangeBuilder;
+const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
 const local_init = @import("../../ir/local_init.zig");
 
 /// Simple VReg → physical register mapping.
@@ -12327,6 +12328,8 @@ pub fn compileModuleCachedWithOptions(
     var mod_reused: usize = 0;
     codegen_timing.printModuleBegin(ct, options.module_idx, func_count);
 
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
     for (ir_module.functions.items, 0..) |func, fi| {
         const func_base: u32 = @intCast(all_code.items.len);
         try offsets.append(allocator, func_base);
@@ -12403,8 +12406,11 @@ pub fn compileModuleCachedWithOptions(
             stats.reused += 1;
             mod_reused += 1;
         } else {
+            // A frame-attribution report outlives this iteration.
+            const func_allocator = if (frame_attr_live) allocator else scratch.allocator();
+            defer scratch.reset();
             var func_patches: std.ArrayListUnmanaged(CallPatch) = .empty;
-            defer func_patches.deinit(allocator);
+            defer func_patches.deinit(func_allocator);
             var pending_frame_attribution: ?PendingFrameAttribution = null;
             errdefer if (pending_frame_attribution) |*report| report.deinit(allocator);
 
@@ -12440,10 +12446,10 @@ pub fn compileModuleCachedWithOptions(
                 else
                     null,
                 .func_idx = @intCast(fi),
-                .allocator = allocator,
+                .allocator = func_allocator,
             };
             const compile_t0: u64 = if (ct_live) codegen_timing.nowNs() else 0;
-            const func_code = compileFunctionImpl(&func, ctx, allocator) catch |err| {
+            const func_code = compileFunctionImpl(&func, ctx, func_allocator) catch |err| {
                 std.debug.print("Error compiling function {d} ({d} blocks, {d} vregs): {}\n", .{
                     fi,
                     func.blocks.items.len,
@@ -12465,7 +12471,9 @@ pub fn compileModuleCachedWithOptions(
                     .target_func_idx = src.target_func_idx,
                 };
             }
-            cache_code_owned = func_code;
+            defer func_allocator.free(func_code);
+            cache_code_owned = try allocator.dupe(u8, func_code);
+            errdefer allocator.free(cache_code_owned);
             cache_patches_owned = new_patches;
             if (pending_frame_attribution) |report_value| {
                 var report = report_value;

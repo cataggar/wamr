@@ -11,11 +11,12 @@ const analysis = @import("analysis.zig");
 const alias_class = @import("alias_class.zig");
 const test_interp = @import("interp.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
+const trap_order = @import("trap_order.zig");
 const VRegMap = @import("vreg_map.zig").VRegMap;
 const vreg_rewrite = @import("vreg_rewrite.zig");
 const DeferredRewrites = vreg_rewrite.DeferredRewrites;
 const ValueTable = @import("value_table.zig").ValueTable;
-const trap_order = @import("trap_order.zig");
+const ScratchArena = @import("../scratch_arena.zig").ScratchArena;
 const verifier = @import("verifier.zig");
 
 pub const LoadKey = alias_class.LoadKey;
@@ -4820,11 +4821,11 @@ fn synthesizeLoopPreheader(
                     }
                 }
                 if (has_header_target) {
-                    const new_targets = try allocator.alloc(ir.BlockId, bt.targets.len);
+                    const new_targets = try func.allocator.alloc(ir.BlockId, bt.targets.len);
                     for (bt.targets, 0..) |t, idx| {
                         new_targets[idx] = if (t == loop.header) ph_new else t;
                     }
-                    try func.owned_br_table_targets.append(allocator, new_targets);
+                    try func.owned_br_table_targets.append(func.allocator, new_targets);
                     bt.targets = new_targets;
                 }
             },
@@ -7539,7 +7540,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
                     // Insert phi at top of block y.
                     const phi_dest = func.newVReg();
                     const pred_list = preds.get(y) orelse &[_]ir.BlockId{};
-                    const edges = try allocator.alloc(ir.Inst.PhiEdge, pred_list.len);
+                    const edges = try func.allocator.alloc(ir.Inst.PhiEdge, pred_list.len);
                     // Initialize with sentinel VRegs; rename pass fills them.
                     for (edges, 0..) |*e, ei| {
                         e.* = .{ .block = pred_list[ei], .val = phi_dest };
@@ -7877,7 +7878,7 @@ pub fn lowerPhisToLocals(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                 });
             }
 
-            allocator.free(edges);
+            func.allocator.free(edges);
 
             // Replace phi with local_get.  Re-index into the instruction list
             // because inserts above may have reallocated the backing array.
@@ -9650,15 +9651,20 @@ pub fn runFunctionPassesWithOptions(
     defer tail_dup_scope.deinit();
 
     _ = stripDeadCodeAfterFirstTerminator(func);
-    return runFunctionPassPipeline(func, func_idx, module_import_count, passes, allocator, opts, 0);
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
+    return runFunctionPassPipeline(func, func_idx, module_import_count, passes, allocator, &scratch, opts, 0);
 }
 
+/// `scratch` holds each pass's temporary tables; memory owned by `func` always
+/// comes from `func.allocator`.
 fn runFunctionPassPipeline(
     func: *ir.IrFunction,
     func_idx: u32,
     module_import_count: u32,
     passes: []const PassFn,
     allocator: std.mem.Allocator,
+    scratch: *ScratchArena,
     opts: RunOptions,
     outer_iter: u32,
 ) !u32 {
@@ -9717,8 +9723,9 @@ fn runFunctionPassPipeline(
                 .pass_name = "promoteLocalsToSSA",
             });
             defer timing_context.deinit();
-            break :blk try promoteLocalsToSSA(func, allocator);
+            break :blk try promoteLocalsToSSA(func, scratch.allocator());
         };
+        scratch.reset();
         if (promote_changed) cfg_cache.invalidate();
         if (timing_for_func) {
             maybePrintPassTiming(
@@ -9787,7 +9794,7 @@ fn runFunctionPassPipeline(
                         .pass_name = "lowerPhisToLocals",
                     });
                     defer timing_context.deinit();
-                    break :blk try lowerPhisToLocals(func, allocator);
+                    break :blk try lowerPhisToLocals(func, scratch.allocator());
                 };
                 if (timing_for_func) {
                     maybePrintPassTiming(
@@ -9875,8 +9882,9 @@ fn runFunctionPassPipeline(
                     .pass_name = pass_label,
                 });
                 defer timing_context.deinit();
-                break :blk try pass(func, allocator);
+                break :blk try pass(func, scratch.allocator());
             };
+            scratch.reset();
             if (changed and passMutatesCfg(pass)) cfg_cache.invalidate();
             if (opts.control) |c| try c.function(func);
             if (timing_for_func) {
@@ -9956,7 +9964,7 @@ fn runFunctionPassPipeline(
             .pass_name = "scrubUnreachableBlocks",
         });
         defer timing_context.deinit();
-        break :blk try scrubUnreachableBlocks(func, allocator);
+        break :blk try scrubUnreachableBlocks(func, scratch.allocator());
     };
     if (scrub_changed) cfg_cache.invalidate();
     if (timing_for_func) {
@@ -10074,6 +10082,8 @@ fn runPassesWithOptionsScoped(
     }
     var inlined_callers = try std.DynamicBitSet.initEmpty(allocator, module.functions.items.len);
     defer inlined_callers.deinit();
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
 
     // #784: normalize every function before the outer loop. The frontend
     // emits dead instructions after a block's terminator; that trailing junk
@@ -10172,6 +10182,7 @@ fn runPassesWithOptionsScoped(
                 module.import_count,
                 passes,
                 allocator,
+                &scratch,
                 opts,
                 outer_iter,
             );

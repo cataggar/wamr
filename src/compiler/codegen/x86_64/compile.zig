@@ -1753,6 +1753,8 @@ pub fn compileModuleCachedWithOptions(
     var mod_reused: usize = 0;
     codegen_timing.printModuleBegin(ct, options.module_idx, func_count);
 
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
     for (ir_module.functions.items, 0..) |func, fi| {
         if (options.control) |c| try c.function(&func);
         const func_start: u32 = @intCast(all_code.items.len);
@@ -1841,11 +1843,14 @@ pub fn compileModuleCachedWithOptions(
         } else {
             if (ct_live) func_timer = codegen_timing.FuncTimer.start();
             const compile_t0: u64 = if (ct_live) codegen_timing.nowNs() else 0;
+            // A frame-attribution report outlives this iteration.
+            const func_allocator = if (frame_attr_live) allocator else scratch.allocator();
+            defer scratch.reset();
             var result = try compileFunctionRAWithGlobalOffsetsTimed(
                 &func,
                 ir_module.import_count,
                 ir_module.global_offsets orelse &.{},
-                allocator,
+                func_allocator,
                 if (func_timer) |*ft| ft else null,
                 if (options.spill_metric.enabled) SpillMetricCtx{
                     .opts = options.spill_metric,
@@ -1874,7 +1879,7 @@ pub fn compileModuleCachedWithOptions(
                     ),
                 },
             );
-            errdefer allocator.free(result.code);
+            defer func_allocator.free(result.code);
             if (result.frame_attribution) |report_value| {
                 var report = report_value;
                 report.function_offset = func_start;
@@ -1885,10 +1890,9 @@ pub fn compileModuleCachedWithOptions(
                 compile_ns = codegen_timing.nowNs() -| compile_t0;
                 mod_compile_ns += compile_ns;
             }
-            // `result.code` and `result.call_patches` are owned here.
             // Convert internal CallPatch → public FuncCallPatch and
             // hand both to the cache slot.
-            defer allocator.free(result.call_patches);
+            defer func_allocator.free(result.call_patches);
             const new_patches = try allocator.alloc(codegen_cache.FuncCallPatch, result.call_patches.len);
             errdefer allocator.free(new_patches);
             for (result.call_patches, new_patches) |src, *dst| {
@@ -1897,7 +1901,8 @@ pub fn compileModuleCachedWithOptions(
                     .target_func_idx = src.target_func_idx,
                 };
             }
-            cache_code_owned = result.code;
+            cache_code_owned = try allocator.dupe(u8, result.code);
+            errdefer allocator.free(cache_code_owned);
             cache_patches_owned = new_patches;
             if (options.control) |c| {
                 if (result.code.len > c.max_code_bytes or all_code.items.len > c.max_code_bytes - result.code.len)
@@ -1995,6 +2000,7 @@ pub const CompileResultCached = codegen_cache.CompileResultCached;
 
 // ── Register-Allocated Compilation ────────────────────────────────────
 
+const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
 const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
 const local_init = @import("../../ir/local_init.zig");
