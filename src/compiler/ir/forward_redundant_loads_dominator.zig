@@ -7,7 +7,7 @@
 //!   2. On entry to each block, push a fresh split memory/local cache frame.
 //!   3. While scanning instructions, lookups walk the stack from
 //!      innermost to outermost frame. A hit means an ancestor (or this
-//!      block) already loaded the same `(base, offset, size, sign_extend)`
+//!      block) already loaded the same `(base, offset, size, sign_extend, type)`
 //!      and no aliasing store / call / barrier has run since.
 //!   4. Stores bump the memory epoch in every active frame (a store anywhere
 //!      on a dominator path kills cached memory values seen by dominated

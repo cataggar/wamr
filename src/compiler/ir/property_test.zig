@@ -12,6 +12,11 @@ const dead_store = @import("dead_store_elimination.zig");
 const frl_dom = @import("forward_redundant_loads_dominator.zig");
 const property_options = @import("ir_property_options");
 
+test {
+    _ = @import("integer_width_test.zig");
+    _ = @import("trap_order_test.zig");
+}
+
 const PassFn = *const fn (*ir.IrFunction, std.mem.Allocator) anyerror!bool;
 
 const PassCase = struct {

@@ -251,6 +251,9 @@ pub const Harness = struct {
         /// pre-existing IR shapes the verifier has not yet been
         /// audited against) keeps working. Fuzz targets opt in.
         verify_ir: bool = false,
+        /// x86_64 only: compile as for a guard-paged memory. The module must
+        /// not access memory out of bounds.
+        guard_page_bounds_elision: bool = false,
     };
 
     /// Compile `wasm_bytes` through the full AOT pipeline and instantiate it.
@@ -305,7 +308,7 @@ pub const Harness = struct {
             return error.CompileFailed;
         };
 
-        const aot_bin = compileToAot(allocator, arena, &wasm_module, registry, options.verify_ir) catch |err| {
+        const aot_bin = compileToAot(allocator, arena, &wasm_module, registry, options) catch |err| {
             std.debug.print("aot_harness: compile failed: {}\n", .{err});
             return error.CompileFailed;
         };
@@ -1033,7 +1036,7 @@ pub fn compileWasmToAot(allocator: std.mem.Allocator, wasm_bytes: []const u8) ![
     const a = arena.allocator();
     const owned_wasm = try a.dupe(u8, wasm_bytes);
     const wasm_module = try loader_mod.load(owned_wasm, a);
-    return compileToAot(allocator, &arena, &wasm_module, null, false);
+    return compileToAot(allocator, &arena, &wasm_module, null, .{});
 }
 
 fn compileToAot(
@@ -1041,7 +1044,7 @@ fn compileToAot(
     arena: *std.heap.ArenaAllocator,
     module: *const types.WasmModule,
     registry: ?*const ImportRegistry,
-    verify_ir: bool,
+    options: Harness.InitOptions,
 ) ![]u8 {
     const a = arena.allocator();
 
@@ -1069,7 +1072,7 @@ fn compileToAot(
             &ir_module,
             passes.defaultPassesForTarget(target),
             a,
-            .{ .verify_mode = if (verify_ir) .after_each_pass else .off },
+            .{ .verify_mode = if (options.verify_ir) .after_each_pass else .off },
         );
 
         // #540/#1144: apply the same phi-residency lowering (aarch64 and x86_64)
@@ -1084,6 +1087,10 @@ fn compileToAot(
                 break :blk .{ r.code, r.offsets };
             },
             else => blk: {
+                if (options.guard_page_bounds_elision) {
+                    const r = try x86_64_compile.compileModuleCachedWithOptions(&ir_module, null, a, .{ .guard_page_bounds_elision = true });
+                    break :blk .{ r.code, r.offsets };
+                }
                 const r = try x86_64_compile.compileModule(&ir_module, a);
                 break :blk .{ r.code, r.offsets };
             },

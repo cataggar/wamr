@@ -15,15 +15,18 @@ pub const MemKey = struct {
     offset: u32,
     size: u8,
     sign_extend: bool,
+    /// A sign-extending load fills 32 or 64 bits depending on its type.
+    type: ir.IrType,
 };
 
-/// Build a `MemKey` from an `Op.load` payload.
-pub fn memKeyFromLoad(ld: anytype) MemKey {
+/// Build a `MemKey` from an `Op.load` payload and its result type.
+pub fn memKeyFromLoad(ld: anytype, ty: ir.IrType) MemKey {
     return .{
         .base = ld.base,
         .offset = ld.offset,
         .size = ld.size,
         .sign_extend = ld.sign_extend,
+        .type = ty,
     };
 }
 

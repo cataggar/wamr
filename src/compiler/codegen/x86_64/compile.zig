@@ -4389,8 +4389,10 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         var normal_pc_hints: std.ArrayList(regalloc.CopyHint) = .empty;
         defer normal_pc_hints.deinit(allocator);
 
+        var block_start: u32 = 0;
         for (block_order) |bo_bid| {
             const insts = func.blocks.items[bo_bid].instructions.items;
+            defer block_start += @intCast(insts.len);
             for (insts, 0..) |ci, copy_idx| {
                 if (ci.op != .parallel_copy) continue;
                 const pairs = ci.op.parallel_copy;
@@ -4420,7 +4422,10 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                                 .select => true,
                                 else => false,
                             };
-                            if (def_2addr_safe and src_range.end <= dest_range.end) {
+                            // `p.src` must die at this copy: a constant that
+                            // also seeds a loop counter stays live in the loop
+                            // while the counter changes.
+                            if (def_2addr_safe and src_range.end == block_start + @as(u32, @intCast(copy_idx))) {
                                 allow_overlap = true;
                                 for (insts[def_idx + 1 .. copy_idx]) |mid_inst| {
                                     if (mid_inst.dest) |d| {
@@ -7602,38 +7607,39 @@ fn compileInstRA(
             //   3. Otherwise → MINSS/MINSD (MAXSS/MAXSD).
             // MINSx/MAXSx alone fail both (1) (returns 2nd op on NaN) and
             // (2) (returns 2nd op when equal) — hence the explicit checks.
+            // Scratch must stay within rax/rcx/r10/r11: no clobber is declared.
             const is_min = inst.op == .f_min;
             if (inst.type == .f32) {
                 // Offsets (f32, with UCOMISS for IEEE equality — handles ±0):
-                //  0   mov edx, eax                          2
-                //  2   and edx, 0x7FFFFFFF                   6
-                //  8   cmp edx, 0x7F800000                   6
-                // 14   ja  nan  (rel8 = 59-16 = 43)          2
-                // 16   mov edx, ecx                          2
-                // 18   and edx, 0x7FFFFFFF                   6
-                // 24   cmp edx, 0x7F800000                   6
-                // 30   ja  nan  (rel8 = 59-32 = 27)          2
-                // 32   movd xmm0, eax                        4
-                // 36   movd xmm1, ecx                        4
-                // 40   ucomiss xmm0, xmm1                    3
-                // 43   je  equal (rel8 = 55-45 = 10)         2
-                // 45   minss/maxss xmm0, xmm1                4
-                // 49   movd eax, xmm0                        4
-                // 53   jmp done (rel8 = 64-55 = 9)           2
-                // 55   or/and eax, ecx                       2
-                // 57   jmp done (rel8 = 64-59 = 5)           2
-                // 59   mov eax, 0x7FC00000                   5
-                // 64   <done>
+                //  0   mov r10d, eax                         3
+                //  3   and r10d, 0x7FFFFFFF                  7
+                // 10   cmp r10d, 0x7F800000                  7
+                // 17   ja  nan  (rel8 = 65-19 = 46)          2
+                // 19   mov r10d, ecx                         3
+                // 22   and r10d, 0x7FFFFFFF                  7
+                // 29   cmp r10d, 0x7F800000                  7
+                // 36   ja  nan  (rel8 = 65-38 = 27)          2
+                // 38   movd xmm0, eax                        4
+                // 42   movd xmm1, ecx                        4
+                // 46   ucomiss xmm0, xmm1                    3
+                // 49   je  equal (rel8 = 61-51 = 10)         2
+                // 51   minss/maxss xmm0, xmm1                4
+                // 55   movd eax, xmm0                        4
+                // 59   jmp done (rel8 = 70-61 = 9)           2
+                // 61   or/and eax, ecx                       2
+                // 63   jmp done (rel8 = 70-65 = 5)           2
+                // 65   mov eax, 0x7FC00000                   5
+                // 70   <done>
                 const minmax_byte: u8 = if (is_min) 0x5D else 0x5F; // MINSS=5D, MAXSS=5F
                 const or_and_byte: u8 = if (is_min) 0x09 else 0x21; // OR=09, AND=21
                 try code.emitSlice(&.{
-                    0x89, 0xC2, // mov edx, eax
-                    0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x7F, // and edx, 0x7FFFFFFF
-                    0x81, 0xFA, 0x00, 0x00, 0x80, 0x7F, // cmp edx, 0x7F800000
-                    0x77, 0x2B, // ja nan (+43)
-                    0x89, 0xCA, // mov edx, ecx
-                    0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x7F, // and edx, 0x7FFFFFFF
-                    0x81, 0xFA, 0x00, 0x00, 0x80, 0x7F, // cmp edx, 0x7F800000
+                    0x41, 0x89, 0xC2, // mov r10d, eax
+                    0x41, 0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x7F, // and r10d, 0x7FFFFFFF
+                    0x41, 0x81, 0xFA, 0x00, 0x00, 0x80, 0x7F, // cmp r10d, 0x7F800000
+                    0x77, 0x2E, // ja nan (+46)
+                    0x41, 0x89, 0xCA, // mov r10d, ecx
+                    0x41, 0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x7F, // and r10d, 0x7FFFFFFF
+                    0x41, 0x81, 0xFA, 0x00, 0x00, 0x80, 0x7F, // cmp r10d, 0x7F800000
                     0x77, 0x1B, // ja nan (+27)
                     0x66, 0x0F, 0x6E, 0xC0, // movd xmm0, eax
                     0x66, 0x0F, 0x6E, 0xC9, // movd xmm1, ecx
@@ -7649,17 +7655,17 @@ fn compileInstRA(
             } else {
                 // f64: same shape with UCOMISD for IEEE equality.
                 // Offsets:
-                //   0  mov rdx, rax                          3
+                //   0  mov r10, rax                          3
                 //   3  movabs r11, 0x7FFFFFFFFFFFFFFF       10
-                //  13  and rdx, r11                          3
+                //  13  and r10, r11                          3
                 //  16  movabs r11, 0x7FF0000000000000       10
-                //  26  cmp rdx, r11                          3
+                //  26  cmp r10, r11                          3
                 //  29  ja nan (rel8 = 94-31 = 63)            2
-                //  31  mov rdx, rcx                          3
+                //  31  mov r10, rcx                          3
                 //  34  movabs r11, 0x7FFFFFFFFFFFFFFF       10
-                //  44  and rdx, r11                          3
+                //  44  and r10, r11                          3
                 //  47  movabs r11, 0x7FF0000000000000       10
-                //  57  cmp rdx, r11                          3
+                //  57  cmp r10, r11                          3
                 //  60  ja nan (rel8 = 94-62 = 32)            2
                 //  62  movq xmm0, rax                        5
                 //  67  movq xmm1, rcx                        5
@@ -7675,17 +7681,17 @@ fn compileInstRA(
                 const minmax_byte: u8 = if (is_min) 0x5D else 0x5F;
                 const or_and_byte: u8 = if (is_min) 0x09 else 0x21;
                 try code.emitSlice(&.{
-                    0x48, 0x89, 0xC2, // mov rdx, rax
+                    0x49, 0x89, 0xC2, // mov r10, rax
                     0x49, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // movabs r11, 0x7FFF...FF
-                    0x4C, 0x21, 0xDA, // and rdx, r11
+                    0x4D, 0x21, 0xDA, // and r10, r11
                     0x49, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x7F, // movabs r11, 0x7FF0...00
-                    0x4C, 0x39, 0xDA, // cmp rdx, r11
+                    0x4D, 0x39, 0xDA, // cmp r10, r11
                     0x77, 0x3F, // ja nan (+63)
-                    0x48, 0x89, 0xCA, // mov rdx, rcx
+                    0x49, 0x89, 0xCA, // mov r10, rcx
                     0x49, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // movabs r11, 0x7FFF...FF
-                    0x4C, 0x21, 0xDA, // and rdx, r11
+                    0x4D, 0x21, 0xDA, // and r10, r11
                     0x49, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x7F, // movabs r11, 0x7FF0...00
-                    0x4C, 0x39, 0xDA, // cmp rdx, r11
+                    0x4D, 0x39, 0xDA, // cmp r10, r11
                     0x77, 0x20, // ja nan (+32)
                     0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
                     0x66, 0x48, 0x0F, 0x6E, 0xC9, // movq xmm1, rcx
@@ -7707,21 +7713,21 @@ fn compileInstRA(
             if (rhs_reg != .rcx) try code.movRegReg(.rcx, rhs_reg);
             const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
             if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
-            // copysign: magnitude from lhs, sign from rhs
+            // copysign: magnitude from lhs, sign from rhs. As above, rdx is live.
             if (inst.type == .f32) {
-                try code.emitSlice(&.{ 0x48, 0xBA }); // mov rdx, imm64
+                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
                 try code.emitU64(0x000000007FFFFFFF);
-                try code.andRegReg(.rax, .rdx);
-                try code.emitSlice(&.{ 0x48, 0xBA }); // mov rdx, imm64
+                try code.andRegReg(.rax, .r11);
+                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
                 try code.emitU64(0x0000000080000000);
-                try code.andRegReg(.rcx, .rdx);
+                try code.andRegReg(.rcx, .r11);
             } else {
-                try code.emitSlice(&.{ 0x48, 0xBA }); // mov rdx, imm64
+                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
                 try code.emitU64(0x7FFFFFFFFFFFFFFF);
-                try code.andRegReg(.rax, .rdx);
-                try code.emitSlice(&.{ 0x48, 0xBA }); // mov rdx, imm64
+                try code.andRegReg(.rax, .r11);
+                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
                 try code.emitU64(0x8000000000000000);
-                try code.andRegReg(.rcx, .rdx);
+                try code.andRegReg(.rcx, .r11);
             }
             try code.orRegReg(.rax, .rcx);
             try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
