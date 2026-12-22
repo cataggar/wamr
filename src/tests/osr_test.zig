@@ -707,6 +707,21 @@ test "destroying an instance with an OSR compile pending reclaims everything" {
     try check.verify();
 }
 
+test "OSR reserves nothing in a function without loops" {
+    if (comptime !supported) return error.SkipZigTest;
+    // The immediate has the encoding of the `loop` opcode.
+    const wasm = try assemble("(module (func (export \"run\") (result i32) (block (nop)) (i32.const 3)))");
+    defer gpa.free(wasm);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const module = try wamr.loader.load(wasm, arena.allocator());
+    var code: [2][]const u8 = undefined;
+    for (&code, [_]bool{ false, true }) |*bytes, osr| {
+        bytes.* = (try wamr.baseline_x86_64.compileFunction(&module, 0, &.{}, arena.allocator(), .{ .osr = osr })).code;
+    }
+    try std.testing.expectEqualSlices(u8, code[0], code[1]);
+}
+
 test "WAMR_JIT_OSR selects the OSR mode" {
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();

@@ -430,8 +430,7 @@ pub fn compileFunction(
         .local_count = total_locals,
         .has_hrp = result_count > 1,
         .has_call_hrp_scratch = has_call_hrp_scratch,
-        // Any `loop` opcode appears as this byte; false positives only cost a slot.
-        .has_osr_state = opts.osr and std.mem.indexOfScalar(u8, func.code, @backingInt(Opcode.loop)) != null,
+        .has_osr_state = opts.osr and hasLoop(func.code),
     };
     // Stack-clash guard upfront: even empty operand stack must stay < 4096 B.
     if (frame.frameSize(0) >= stk.max_baseline_frame_bytes) return error.BaselineUnsupported;
@@ -1326,6 +1325,24 @@ fn patchTableEntries(
             i += 1;
         }
     }
+}
+
+/// Whether `bytes` contains a `loop`. Code this cannot decode counts as having
+/// one; compiling it fails later anyway.
+fn hasLoop(bytes: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, bytes, @backingInt(Opcode.loop)) == null) return false;
+    var ip: usize = 0;
+    while (ip < bytes.len) {
+        const op: Opcode = @fromBackingInt(bytes[ip]);
+        ip += 1;
+        switch (op) {
+            .loop => return true,
+            .block, .@"if" => _ = readS33(bytes, &ip) catch return true,
+            .@"else", .end => {},
+            else => skipDeadOpImmediates(op, bytes, &ip) catch return true,
+        }
+    }
+    return false;
 }
 
 /// Advance `ip` past the immediates of any supported non-control opcode.
