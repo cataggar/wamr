@@ -5012,23 +5012,54 @@ fn currentInductionUpdateIndex(func: *const ir.IrFunction, ind: Induction) usize
     return @min(ind.update_index, block.instructions.items.len);
 }
 
+/// Whether `i` still holds at `use` the value that `read`, a `local_get i`
+/// dominating it, observed.
+fn inductionUnchanged(
+    func: *const ir.IrFunction,
+    loop: *const analysis.Loop,
+    ind: Induction,
+    read: DefSite,
+    use: DefSite,
+) bool {
+    const update_in_read_block = ind.update_block == read.block;
+    if (read.block == use.block) {
+        return !(update_in_read_block and read.inst < ind.update_index and ind.update_index < use.inst);
+    }
+    if (update_in_read_block) return ind.update_index < read.inst;
+    if (ind.update_block == use.block and ind.update_index < use.inst) return false;
+    // Otherwise the update can only separate them if it reaches `use` without
+    // starting a new iteration, in which `read` would run again.
+    const insts = func.blocks.items[ind.update_block].instructions.items;
+    return switch (insts[insts.len - 1].op) {
+        .br => |target| target == loop.header,
+        .br_if => |bi| (bi.then_block == loop.header or !loop.containsBlock(bi.then_block)) and
+            (bi.else_block == loop.header or !loop.containsBlock(bi.else_block)),
+        else => false,
+    };
+}
+
+/// If the access at `use` addresses `base + i` for a loop-invariant `base` and
+/// the value `i` has at that point, return `base`.
 fn invariantAddressBase(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
     defs: *const std.AutoHashMap(ir.VReg, DefSite),
     addr: ir.VReg,
-    induction_local: u32,
+    ind: Induction,
+    use: DefSite,
 ) ?ir.VReg {
     const inst = defInst(func, defs, addr) orelse return null;
     const add = switch (inst.op) {
         .add => |a| a,
         else => return null,
     };
-    const lhs_is_iv = loopLocalGetIdxOf(func, loop, defs, add.lhs) == induction_local;
-    const rhs_is_iv = loopLocalGetIdxOf(func, loop, defs, add.rhs) == induction_local;
+    const lhs_is_iv = loopLocalGetIdxOf(func, loop, defs, add.lhs) == ind.local_idx;
+    const rhs_is_iv = loopLocalGetIdxOf(func, loop, defs, add.rhs) == ind.local_idx;
     const base = if (lhs_is_iv and !rhs_is_iv) add.rhs else if (rhs_is_iv and !lhs_is_iv) add.lhs else return null;
     const base_def = defs.get(base) orelse return null;
     if (loop.containsBlock(base_def.block)) return null;
+    const iv_read = defs.get(if (lhs_is_iv) add.lhs else add.rhs).?;
+    if (!inductionUnchanged(func, loop, ind, iv_read, use)) return null;
     return base;
 }
 
@@ -5121,8 +5152,7 @@ pub fn inductionVariableSimplification(func: *ir.IrFunction, allocator: std.mem.
             const block = &func.blocks.items[bid];
             for (block.instructions.items, 0..) |inst, inst_idx| {
                 const maybe_base: ?ir.VReg = switch (inst.op) {
-                    .load => |ld| invariantAddressBase(func, loop, &defs, ld.base, ind.local_idx),
-                    .store => |st| invariantAddressBase(func, loop, &defs, st.base, ind.local_idx),
+                    inline .load, .store => |m| invariantAddressBase(func, loop, &defs, m.base, ind, .{ .block = bid, .inst = inst_idx }),
                     else => null,
                 };
                 if (maybe_base) |base| {

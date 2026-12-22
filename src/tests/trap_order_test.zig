@@ -496,3 +496,78 @@ test "AOT trap order: unrolled loops run every iteration" {
         \\(assert_return (invoke "peek" (i32.const 101)) (i32.const 0))
     );
 }
+
+test "AOT trap order: induction pointers" {
+    try expectScriptPasses("induction",
+        \\;; Address from the pre-update counter, access after the update.
+        \\(module (memory 1 1)
+        \\  (func (export "fill") (param $base i32)
+        \\    (local $i i32) (local $old i32)
+        \\    (loop $l
+        \\      (local.set $old (local.get $i))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (i32.store8 (i32.add (local.get $base) (local.get $old)) (i32.const 1))
+        \\      (br_if $l (i32.lt_s (local.get $i) (i32.const 100)))))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "fill" (i32.const 1000)))
+        \\(assert_return (invoke "peek" (i32.const 1000)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 1099)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 1100)) (i32.const 0))
+        \\;; Counter reset inside the loop.
+        \\(module (memory 1 1)
+        \\  (func (export "ring") (param $base i32) (param $n i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $base) (local.get $i)) (i32.const 1))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (if (i32.eq (local.get $i) (i32.const 4)) (then (local.set $i (i32.const 0))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "ring" (i32.const 1000) (i32.const 50)))
+        \\(assert_return (invoke "peek" (i32.const 1003)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 1004)) (i32.const 0))
+        \\;; Two alternative updates.
+        \\(module (memory 1 1)
+        \\  (func (export "two") (param $base i32) (param $n i32) (param $c i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $base) (local.get $i)) (i32.const 1))
+        \\      (if (local.get $c)
+        \\        (then (local.set $i (i32.add (local.get $i) (i32.const 1))))
+        \\        (else (local.set $i (i32.add (local.get $i) (i32.const 2)))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "two" (i32.const 1000) (i32.const 10) (i32.const 0)))
+        \\(assert_return (invoke "peek" (i32.const 1018)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 1017)) (i32.const 0))
+        \\(assert_return (invoke "two" (i32.const 2000) (i32.const 10) (i32.const 1)))
+        \\(assert_return (invoke "peek" (i32.const 2009)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 2010)) (i32.const 0))
+        \\(module (memory 1 1)
+        \\  (func (export "two") (param $base i32) (param $c i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $base) (local.get $i)) (i32.const 1))
+        \\      (if (local.get $c)
+        \\        (then (local.set $i (i32.add (local.get $i) (i32.const 1))))
+        \\        (else (local.set $i (i32.add (local.get $i) (i32.const 2)))))
+        \\      (br_if $l (i32.lt_s (local.get $i) (i32.const 40)))))
+        \\  (func (export "ring") (param $base i32) (param $n i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $base) (local.get $i)) (i32.const 1))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (if (i32.eq (local.get $i) (i32.const 4)) (then (local.set $i (i32.const 0)) (local.set $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\      (br_if $l (local.get $n))))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "two" (i32.const 1000) (i32.const 0)))
+        \\(assert_return (invoke "peek" (i32.const 1038)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 1037)) (i32.const 0))
+        \\(assert_return (invoke "two" (i32.const 2000) (i32.const 1)))
+        \\(assert_return (invoke "peek" (i32.const 2039)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 2040)) (i32.const 0))
+        \\(assert_return (invoke "ring" (i32.const 3000) (i32.const 50)))
+        \\(assert_return (invoke "peek" (i32.const 3003)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 3004)) (i32.const 0))
+    );
+}
