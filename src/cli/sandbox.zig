@@ -264,6 +264,10 @@ pub fn printAotTrapError(
                 std.debug.print("Error: AOT execution failed: OutOfBoundsMemoryAccess\n", .{});
                 return;
             },
+            .uncaught_exception => {
+                std.debug.print("Error: AOT execution failed: UncaughtException\n", .{});
+                return;
+            },
             .unknown => {},
         }
     }
