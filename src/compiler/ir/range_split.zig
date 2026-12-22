@@ -121,7 +121,7 @@ pub fn splitLiveRangesAtLoopBoundariesWithConfig(
 ) !SplitStats {
     var stats: SplitStats = .{};
     const nblocks = func.blocks.items.len;
-    if (nblocks == 0) return stats;
+    if (nblocks == 0 or cfg.max_splits_per_function == 0) return stats;
 
     var dom = try analysis.computeDominators(func, allocator);
     defer dom.deinit();
@@ -130,17 +130,9 @@ pub fn splitLiveRangesAtLoopBoundariesWithConfig(
     if (forest.loops.len == 0) return stats;
 
     var predecessors = try analysis.buildPredecessors(func, allocator);
-    defer {
-        var pit = predecessors.iterator();
-        while (pit.next()) |entry| allocator.free(entry.value_ptr.*);
-        predecessors.deinit();
-    }
+    defer predecessors.deinit();
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |entry| allocator.free(entry.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     // ── Function-scope inputs for the register-pressure ranker (#524) ──
     // Computed once on the pre-split function and read-only thereafter.
@@ -612,7 +604,7 @@ fn collectUsesOutsidePostSet(
     loop: *const analysis.Loop,
     exit_succ: ir.BlockId,
     post_set: *const std.ArrayListUnmanaged(ir.BlockId),
-    successors: std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: analysis.BlockLists,
     nblocks: usize,
     allocator: std.mem.Allocator,
 ) !VRegSet {
@@ -651,7 +643,7 @@ fn collectUsesOutsidePostSet(
 /// exist.
 fn singleEntryPredecessor(
     loop: *const analysis.Loop,
-    predecessors: std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: analysis.BlockLists,
 ) ?ir.BlockId {
     const preds = predecessors.get(loop.header) orelse return null;
     var found: ?ir.BlockId = null;
@@ -674,7 +666,7 @@ const ExitEdge = struct {
 /// edge AND it has exactly one out-of-loop successor. `null` otherwise.
 fn singleExitEdge(
     loop: *const analysis.Loop,
-    successors: std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: analysis.BlockLists,
 ) ?ExitEdge {
     var found: ?ExitEdge = null;
     for (loop.blocks) |bid| {
@@ -704,7 +696,7 @@ fn singleExitEdge(
 fn computePostLoopReachable(
     loop: *const analysis.Loop,
     start: ir.BlockId,
-    successors: std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: analysis.BlockLists,
     dom: *const analysis.DomTree,
     nblocks: usize,
     allocator: std.mem.Allocator,

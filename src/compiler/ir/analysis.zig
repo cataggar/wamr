@@ -6,6 +6,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const RangeBuilder = @import("live_ranges.zig").RangeBuilder;
+pub const BlockLists = @import("block_lists.zig").BlockLists;
 
 pub const TimingOptions = struct {
     enabled: bool = false,
@@ -202,9 +203,9 @@ fn printAnalysisTiming(
 pub fn buildSuccessors(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+) !BlockLists {
     if (currentCfgAnalysisCache()) |cache| {
-        return cloneBlockIdMap(try cache.getSuccessors(func), allocator);
+        return (try cache.getSuccessors(func)).clone(allocator);
     }
     return buildSuccessorsFresh(func, allocator);
 }
@@ -212,52 +213,11 @@ pub fn buildSuccessors(
 fn buildSuccessorsFresh(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+) !BlockLists {
     const timing = beginTiming(.build_successors);
     defer timing.finish(func);
 
-    var successors = std.AutoHashMap(ir.BlockId, []const ir.BlockId).init(allocator);
-
-    for (func.blocks.items, 0..) |block, idx| {
-        var succs: std.ArrayList(ir.BlockId) = .empty;
-        for (block.instructions.items) |inst| {
-            switch (inst.op) {
-                .br => |target| try succs.append(allocator, target),
-                .br_if => |bi| {
-                    try succs.append(allocator, bi.then_block);
-                    try succs.append(allocator, bi.else_block);
-                },
-                .br_table => |bt| {
-                    for (bt.targets) |t| try succs.append(allocator, t);
-                    try succs.append(allocator, bt.default);
-                },
-                else => {},
-            }
-        }
-        try successors.put(@intCast(idx), try succs.toOwnedSlice(allocator));
-    }
-    return successors;
-}
-
-pub fn freeBlockIdMap(map: *std.AutoHashMap(ir.BlockId, []const ir.BlockId), allocator: std.mem.Allocator) void {
-    var it = map.iterator();
-    while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-    map.deinit();
-}
-
-pub fn cloneBlockIdMap(
-    source: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
-    var result = std.AutoHashMap(ir.BlockId, []const ir.BlockId).init(allocator);
-    errdefer freeBlockIdMap(&result, allocator);
-
-    var it = @constCast(source).iterator();
-    while (it.next()) |entry| {
-        const owned = try allocator.dupe(ir.BlockId, entry.value_ptr.*);
-        try result.put(entry.key_ptr.*, owned);
-    }
-    return result;
+    return BlockLists.successors(func, allocator);
 }
 
 fn consumeCachedSuccessor(cached: []const ir.BlockId, index: *usize, target: ir.BlockId) bool {
@@ -291,9 +251,9 @@ fn cachedBlockSuccessorsMatch(block: *const ir.BasicBlock, cached: []const ir.Bl
 
 fn cachedSuccessorsStillMatch(
     func: *const ir.IrFunction,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const BlockLists,
 ) bool {
-    if (@as(usize, @intCast(successors.count())) != func.blocks.items.len) return false;
+    if (successors.count() != func.blocks.items.len) return false;
     for (0..func.blocks.items.len) |idx| {
         const bid: ir.BlockId = @intCast(idx);
         const cached = successors.get(bid) orelse return false;
@@ -845,6 +805,7 @@ fn computeLoopDepthByBlockForFunc(
     const nblocks = func.blocks.items.len;
     if (nblocks == 0) return try allocator.alloc(u8, 0);
 
+    if (currentCfgAnalysisCache()) |cache| return computeLoopDepthByBlock(func, try cache.getLoops(func), allocator);
     var dom = try computeDominators(func, allocator);
     defer dom.deinit();
     var forest = try computeLoops(func, &dom, allocator);
@@ -1321,12 +1282,17 @@ pub const DomTree = struct {
     post_num: []?u32,
     /// Reachable blocks in DFS post-order from entry (length ≤ nblocks).
     post_order: []ir.BlockId,
+    /// Preorder interval each reachable block's subtree occupies in this tree.
+    subtrees: []Subtree,
     allocator: std.mem.Allocator,
+
+    pub const Subtree = struct { first: u32 = 0, len: u32 = 0 };
 
     pub fn deinit(self: *DomTree) void {
         self.allocator.free(self.idom);
         self.allocator.free(self.post_num);
         self.allocator.free(self.post_order);
+        self.allocator.free(self.subtrees);
     }
 
     /// Returns true if `a` dominates `b` (reflexive: every block dominates
@@ -1334,14 +1300,10 @@ pub const DomTree = struct {
     pub fn dominates(self: *const DomTree, a: ir.BlockId, b: ir.BlockId) bool {
         if (a == b) return true;
         if (self.idom[b] == null) return false;
-        var cur: ir.BlockId = b;
-        while (true) {
-            const next = self.idom[cur] orelse return false;
-            if (next == a) return true;
-            // Entry's idom is itself; stop to avoid infinite loop.
-            if (next == cur) return false;
-            cur = next;
-        }
+        // Blocks added after this tree was built dominate nothing in it, and an
+        // unreachable `a` has an empty interval.
+        if (a >= self.subtrees.len) return false;
+        return self.subtrees[b].first -% self.subtrees[a].first < self.subtrees[a].len;
     }
 };
 
@@ -1352,10 +1314,13 @@ pub fn cloneDomTree(source: *const DomTree, allocator: std.mem.Allocator) !DomTr
     errdefer allocator.free(post_num);
     const post_order = try allocator.dupe(ir.BlockId, source.post_order);
     errdefer allocator.free(post_order);
+    const subtrees = try allocator.dupe(DomTree.Subtree, source.subtrees);
+    errdefer allocator.free(subtrees);
     return .{
         .idom = idom,
         .post_num = post_num,
         .post_order = post_order,
+        .subtrees = subtrees,
         .allocator = allocator,
     };
 }
@@ -1364,9 +1329,10 @@ pub const CfgAnalysisCache = struct {
     allocator: std.mem.Allocator,
     cached_func: ?*const ir.IrFunction = null,
     dirty: bool = false,
-    successors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null,
-    predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null,
+    successors: ?BlockLists = null,
+    predecessors: ?BlockLists = null,
     dominators: ?DomTree = null,
+    loops: ?LoopForest = null,
 
     pub fn init(allocator: std.mem.Allocator) CfgAnalysisCache {
         return .{ .allocator = allocator };
@@ -1377,16 +1343,20 @@ pub const CfgAnalysisCache = struct {
     }
 
     fn clear(self: *CfgAnalysisCache) void {
+        if (self.loops) |*loops| {
+            loops.deinit();
+            self.loops = null;
+        }
         if (self.dominators) |*dom| {
             dom.deinit();
             self.dominators = null;
         }
         if (self.predecessors) |*preds| {
-            freeBlockIdMap(preds, self.allocator);
+            preds.deinit();
             self.predecessors = null;
         }
         if (self.successors) |*succs| {
-            freeBlockIdMap(succs, self.allocator);
+            succs.deinit();
             self.successors = null;
         }
         self.cached_func = null;
@@ -1422,7 +1392,7 @@ pub const CfgAnalysisCache = struct {
     pub fn getSuccessors(
         self: *CfgAnalysisCache,
         func: *const ir.IrFunction,
-    ) !*const std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+    ) !*const BlockLists {
         self.ensureFresh(func);
         if (self.successors == null) {
             self.successors = try buildSuccessorsFresh(func, self.allocator);
@@ -1435,11 +1405,11 @@ pub const CfgAnalysisCache = struct {
     pub fn getPredecessors(
         self: *CfgAnalysisCache,
         func: *const ir.IrFunction,
-    ) !*const std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+    ) !*const BlockLists {
         self.ensureFresh(func);
         if (self.predecessors == null) {
             const successors = try self.getSuccessors(func);
-            self.predecessors = try buildPredecessorsFromSuccessors(func, self.allocator, successors);
+            self.predecessors = try BlockLists.predecessors(successors, self.allocator);
         }
         return &self.predecessors.?;
     }
@@ -1457,6 +1427,17 @@ pub const CfgAnalysisCache = struct {
             self.dominators = try computeDominatorsFromCfg(func, self.allocator, successors, predecessors);
         }
         return &self.dominators.?;
+    }
+
+    pub fn getLoops(self: *CfgAnalysisCache, func: *const ir.IrFunction) !*const LoopForest {
+        self.ensureFresh(func);
+        if (self.loops == null) {
+            const dominators = try self.getDominators(func);
+            const successors = try self.getSuccessors(func);
+            const predecessors = try self.getPredecessors(func);
+            self.loops = try computeLoopsFromCfg(func, dominators, self.allocator, successors, predecessors);
+        }
+        return &self.loops.?;
     }
 };
 
@@ -1486,60 +1467,14 @@ pub fn currentCfgAnalysisCache() ?*CfgAnalysisCache {
 pub fn buildPredecessors(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+) !BlockLists {
     if (currentCfgAnalysisCache()) |cache| {
-        return cloneBlockIdMap(try cache.getPredecessors(func), allocator);
+        return (try cache.getPredecessors(func)).clone(allocator);
     }
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
+    defer successors.deinit();
 
-    return buildPredecessorsFromSuccessors(func, allocator, &successors);
-}
-
-fn buildPredecessorsFromSuccessors(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
-    var lists = std.AutoHashMap(ir.BlockId, std.ArrayList(ir.BlockId)).init(allocator);
-    defer {
-        var it = lists.iterator();
-        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
-        lists.deinit();
-    }
-    for (0..func.blocks.items.len) |idx| {
-        try lists.put(@intCast(idx), .empty);
-    }
-
-    var sit = @constCast(successors).iterator();
-    while (sit.next()) |entry| {
-        const from = entry.key_ptr.*;
-        for (entry.value_ptr.*) |to| {
-            const list_ptr = lists.getPtr(to).?;
-            // Deduplicate (br_table may list a target more than once).
-            var already = false;
-            for (list_ptr.items) |p| {
-                if (p == from) {
-                    already = true;
-                    break;
-                }
-            }
-            if (!already) try list_ptr.append(allocator, from);
-        }
-    }
-
-    var result = std.AutoHashMap(ir.BlockId, []const ir.BlockId).init(allocator);
-    errdefer {
-        var it = result.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        result.deinit();
-    }
-    var lit = lists.iterator();
-    while (lit.next()) |entry| {
-        const owned = try entry.value_ptr.toOwnedSlice(allocator);
-        try result.put(entry.key_ptr.*, owned);
-    }
-    return result;
+    return BlockLists.predecessors(&successors, allocator);
 }
 
 /// Recompute each block's on-block `predecessors` field from the
@@ -1560,9 +1495,9 @@ pub fn refreshBlockPredecessors(
     allocator: std.mem.Allocator,
 ) !void {
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
-    var preds = try buildPredecessorsFromSuccessors(func, allocator, &successors);
-    defer freeBlockIdMap(&preds, allocator);
+    defer successors.deinit();
+    var preds = try BlockLists.predecessors(&successors, allocator);
+    defer preds.deinit();
 
     for (func.blocks.items, 0..) |*block, idx| {
         block.predecessors.clearRetainingCapacity();
@@ -1584,9 +1519,9 @@ pub fn computeDominators(
     defer timing.finish(func);
 
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
-    var predecessors = try buildPredecessorsFromSuccessors(func, allocator, &successors);
-    defer freeBlockIdMap(&predecessors, allocator);
+    defer successors.deinit();
+    var predecessors = try BlockLists.predecessors(&successors, allocator);
+    defer predecessors.deinit();
 
     return computeDominatorsFromCfg(func, allocator, &successors, &predecessors);
 }
@@ -1594,8 +1529,8 @@ pub fn computeDominators(
 fn computeDominatorsFromCfg(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const BlockLists,
+    predecessors: *const BlockLists,
 ) !DomTree {
     const nblocks = func.blocks.items.len;
 
@@ -1697,10 +1632,36 @@ fn computeDominatorsFromCfg(
         }
     }
 
+    // Number the tree in preorder. An immediate dominator comes later in
+    // post-order than the blocks it dominates, so one sweep each way sizes the
+    // subtrees and then places them.
+    const subtrees = try allocator.alloc(DomTree.Subtree, nblocks);
+    errdefer allocator.free(subtrees);
+    @memset(subtrees, .{});
+    const next_child = try allocator.alloc(u32, nblocks);
+    defer allocator.free(next_child);
+    for (post_order.items) |b| {
+        subtrees[b].len += 1;
+        const parent = idom[b].?;
+        if (parent != b) subtrees[parent].len += subtrees[b].len;
+    }
+    var order_i = post_order.items.len;
+    while (order_i > 0) {
+        order_i -= 1;
+        const b = post_order.items[order_i];
+        const parent = idom[b].?;
+        if (parent != b) {
+            subtrees[b].first = next_child[parent];
+            next_child[parent] += subtrees[b].len;
+        }
+        next_child[b] = subtrees[b].first + 1;
+    }
+
     return .{
         .idom = idom,
         .post_num = post_num,
         .post_order = try post_order.toOwnedSlice(allocator),
+        .subtrees = subtrees,
         .allocator = allocator,
     };
 }
@@ -1722,11 +1683,7 @@ pub fn computeDominanceFrontiers(
     const nblocks = func.blocks.items.len;
 
     var preds = try buildPredecessors(func, allocator);
-    defer {
-        var pit = preds.iterator();
-        while (pit.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     // Accumulate DF sets as ArrayLists, then convert to owned slices.
     var df_lists = try allocator.alloc(std.ArrayList(ir.BlockId), nblocks);
@@ -1820,6 +1777,23 @@ pub const LoopForest = struct {
         self.header_loop.deinit();
     }
 
+    pub fn clone(self: *const LoopForest, allocator: std.mem.Allocator) !LoopForest {
+        var out: LoopForest = .{
+            .loops = try allocator.alloc(Loop, self.loops.len),
+            .header_loop = .init(allocator),
+            .allocator = allocator,
+        };
+        for (out.loops) |*loop| loop.* = .{ .header = 0, .latches = &.{}, .blocks = &.{} };
+        errdefer out.deinit();
+        for (self.loops, out.loops, 0..) |*from, *to, i| {
+            to.header = from.header;
+            to.latches = try allocator.dupe(ir.BlockId, from.latches);
+            to.blocks = try allocator.dupe(ir.BlockId, from.blocks);
+            try out.header_loop.put(from.header, @intCast(i));
+        }
+        return out;
+    }
+
     /// Returns true if `bid` is the header of some loop in this forest.
     pub fn isHeader(self: *const LoopForest, bid: ir.BlockId) bool {
         return self.header_loop.contains(bid);
@@ -1847,9 +1821,9 @@ fn computeLoopsFresh(
     allocator: std.mem.Allocator,
 ) !LoopForest {
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
-    var predecessors = try buildPredecessorsFromSuccessors(func, allocator, &successors);
-    defer freeBlockIdMap(&predecessors, allocator);
+    defer successors.deinit();
+    var predecessors = try BlockLists.predecessors(&successors, allocator);
+    defer predecessors.deinit();
 
     return computeLoopsFromCfg(func, dom, allocator, &successors, &predecessors);
 }
@@ -1860,11 +1834,7 @@ pub fn computeLoopsCached(
     allocator: std.mem.Allocator,
     cache: ?*CfgAnalysisCache,
 ) !LoopForest {
-    if (cache) |c| {
-        const successors = try c.getSuccessors(func);
-        const predecessors = try c.getPredecessors(func);
-        return computeLoopsFromCfg(func, dom, allocator, successors, predecessors);
-    }
+    if (cache) |c| return (try c.getLoops(func)).clone(allocator);
     return computeLoopsFresh(func, dom, allocator);
 }
 
@@ -1872,8 +1842,8 @@ fn computeLoopsFromCfg(
     func: *const ir.IrFunction,
     dom: *const DomTree,
     allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const BlockLists,
+    predecessors: *const BlockLists,
 ) !LoopForest {
     const nblocks = func.blocks.items.len;
 
@@ -1922,11 +1892,13 @@ fn computeLoopsFromCfg(
     var header_loop = std.AutoHashMap(ir.BlockId, u32).init(allocator);
     errdefer header_loop.deinit();
 
-    // Scratch buffers reused across headers.
-    var in_loop = try allocator.alloc(bool, nblocks);
-    defer allocator.free(in_loop);
-    var worklist: std.ArrayList(ir.BlockId) = .empty;
-    defer worklist.deinit(allocator);
+    // Scratch buffers reused across headers. `member_of[b]` is one more than
+    // the index of the latest loop found to contain `b`.
+    const member_of = try allocator.alloc(u32, nblocks);
+    defer allocator.free(member_of);
+    @memset(member_of, 0);
+    var body: std.ArrayList(ir.BlockId) = .empty;
+    defer body.deinit(allocator);
 
     var hit = latches_by_header.iterator();
     while (hit.next()) |entry| {
@@ -1934,40 +1906,29 @@ fn computeLoopsFromCfg(
         const latch_list = entry.value_ptr.*;
 
         // Standard natural-loop body computation: start from header, add
-        // each latch, then walk predecessors but never past the header.
-        @memset(in_loop, false);
-        in_loop[header] = true;
-        worklist.clearRetainingCapacity();
+        // each latch, then walk predecessors but never past the header. The
+        // body list doubles as the worklist.
+        const stamp: u32 = @intCast(loops.items.len + 1);
+        body.clearRetainingCapacity();
+        try body.append(allocator, header);
+        member_of[header] = stamp;
         for (latch_list.items) |latch| {
-            if (!in_loop[latch]) {
-                in_loop[latch] = true;
-                try worklist.append(allocator, latch);
-            }
+            if (member_of[latch] == stamp) continue;
+            member_of[latch] = stamp;
+            try body.append(allocator, latch);
         }
-        while (worklist.pop()) |bid| {
-            const preds = predecessors.get(bid) orelse continue;
+        var next: usize = 1;
+        while (next < body.items.len) : (next += 1) {
+            const preds = predecessors.get(body.items[next]) orelse continue;
             for (preds) |p| {
-                if (!in_loop[p]) {
-                    in_loop[p] = true;
-                    try worklist.append(allocator, p);
-                }
+                if (member_of[p] == stamp) continue;
+                member_of[p] = stamp;
+                try body.append(allocator, p);
             }
         }
-
-        // Freeze in_loop → sorted blocks slice.
-        var count: usize = 0;
-        for (in_loop) |b| {
-            if (b) count += 1;
-        }
-        const blocks_slice = try allocator.alloc(ir.BlockId, count);
+        const blocks_slice = try allocator.dupe(ir.BlockId, body.items);
         errdefer allocator.free(blocks_slice);
-        var bi: usize = 0;
-        for (in_loop, 0..) |b, idx| {
-            if (b) {
-                blocks_slice[bi] = @intCast(idx);
-                bi += 1;
-            }
-        }
+        std.sort.pdq(ir.BlockId, blocks_slice, {}, std.sort.asc(ir.BlockId));
 
         // Sort latches ascending, no duplicates (duplicates already filtered above).
         const latches_slice = try allocator.dupe(ir.BlockId, latch_list.items);
@@ -2063,11 +2024,7 @@ pub fn computeBlockFrequencies(
 
     // Successors are required to push flow.
     var successors = try buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |entry| allocator.free(entry.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     // Dominators identify back-edges (target dominates source).
     var dom = try computeDominators(func, allocator);
@@ -2141,11 +2098,7 @@ test "buildSuccessors: linear block" {
     try block0.append(.{ .op = .{ .ret = null } });
 
     var succs = try buildSuccessors(&func, allocator);
-    defer {
-        var it = succs.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        succs.deinit();
-    }
+    defer succs.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), succs.get(b0).?.len);
 }
@@ -2166,11 +2119,7 @@ test "buildSuccessors: branch block" {
     try func.getBlock(b2).append(.{ .op = .{ .ret = null } });
 
     var succs = try buildSuccessors(&func, allocator);
-    defer {
-        var it = succs.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        succs.deinit();
-    }
+    defer succs.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), succs.get(b0).?.len);
     try std.testing.expectEqual(@as(usize, 0), succs.get(b1).?.len);
@@ -2624,11 +2573,7 @@ test "buildSuccessors: loop backedge" {
     try block1.append(.{ .op = .{ .br_if = .{ .cond = v0, .then_block = b0, .else_block = b1 } } });
 
     var succs = try buildSuccessors(&func, allocator);
-    defer {
-        var it = succs.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        succs.deinit();
-    }
+    defer succs.deinit();
 
     // Block 0 has successor b1
     try std.testing.expectEqual(@as(usize, 1), succs.get(b0).?.len);
@@ -2654,16 +2599,50 @@ test "buildPredecessors: diamond" {
     try func.getBlock(b3).append(.{ .op = .{ .ret = null } });
 
     var preds = try buildPredecessors(&func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), preds.get(b0).?.len);
     try std.testing.expectEqual(@as(usize, 1), preds.get(b1).?.len);
     try std.testing.expectEqual(@as(usize, 1), preds.get(b2).?.len);
     try std.testing.expectEqual(@as(usize, 2), preds.get(b3).?.len);
+}
+
+test "DomTree.dominates agrees with walking immediate dominators" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xd0d0);
+    const random = prng.random();
+    for (0..200) |_| {
+        var func = ir.IrFunction.init(allocator, 0, 0, 0);
+        defer func.deinit();
+        const n = 1 + random.uintLessThan(u32, 14);
+        for (0..n) |_| _ = try func.newBlock();
+        for (func.blocks.items) |*block| {
+            const a = random.uintLessThan(u32, n);
+            const b = random.uintLessThan(u32, n);
+            try block.append(.{ .op = switch (random.uintLessThan(u8, 5)) {
+                0 => .{ .ret = null },
+                1 => .{ .br = a },
+                else => .{ .br_if = .{ .cond = 0, .then_block = a, .else_block = b } },
+            } });
+        }
+        var dom = try computeDominators(&func, allocator);
+        defer dom.deinit();
+        for (0..n) |bi| {
+            const b: ir.BlockId = @intCast(bi);
+            for (0..n + 2) |ai| {
+                const a: ir.BlockId = @intCast(ai);
+                var want = a == b;
+                var cur = b;
+                while (!want) {
+                    const parent = dom.idom[cur] orelse break;
+                    if (parent == cur) break;
+                    want = parent == a;
+                    cur = parent;
+                }
+                try std.testing.expectEqual(want, dom.dominates(a, b));
+            }
+        }
+    }
 }
 
 fn expectDomTreeEqual(expected: *const DomTree, actual: *const DomTree) !void {

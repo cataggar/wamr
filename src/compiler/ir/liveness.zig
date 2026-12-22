@@ -388,7 +388,7 @@ fn computeRoundRobin(
     allocator: std.mem.Allocator,
 ) !std.AutoHashMap(ir.BlockId, ReferenceSets) {
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer analysis.freeBlockIdMap(&successors, allocator);
+    defer successors.deinit();
 
     var liveness = std.AutoHashMap(ir.BlockId, ReferenceSets).init(allocator);
     for (0..func.blocks.items.len) |idx| {

@@ -359,11 +359,7 @@ pub fn resolvePhiEdges(
     allocator: std.mem.Allocator,
 ) !PhiResolution {
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |e| allocator.free(e.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     var edges: std.ArrayListUnmanaged(EdgeResolution) = .empty;
     errdefer {

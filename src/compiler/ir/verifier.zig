@@ -1616,8 +1616,8 @@ const LoadForwardingChecker = struct {
     func: *const ir.IrFunction,
     func_index: u32,
     allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const analysis.BlockLists,
+    predecessors: *const analysis.BlockLists,
     /// Generation-stamped marker, length == block count. A block stamped with
     /// the current `gen` reaches the current use block without passing through
     /// the current def block.
@@ -1755,9 +1755,9 @@ fn verifyLoadForwardingSoundness(
     if (n_blocks == 0) return;
 
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer analysis.freeBlockIdMap(&successors, allocator);
+    defer successors.deinit();
     var predecessors = try analysis.buildPredecessors(func, allocator);
-    defer analysis.freeBlockIdMap(&predecessors, allocator);
+    defer predecessors.deinit();
 
     const reach_stamp = try allocator.alloc(u32, n_blocks);
     defer allocator.free(reach_stamp);

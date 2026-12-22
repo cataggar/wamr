@@ -248,8 +248,8 @@ pub const LoadForwardingDomWalkInstructionResult = enum {
 fn loadForwardCrossesEffect(
     a: ir.BlockId,
     d: ir.BlockId,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const analysis.BlockLists,
+    predecessors: *const analysis.BlockLists,
     effect: []const bool,
     fwd_stamp: []u32,
     bwd_stamp: []u32,
@@ -367,17 +367,17 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
             // the gap by verifying, at each forward, that no effecting block
             // lies on any CFG path between the value's defining block and the
             // use block (loop back-edges included).
-            var owned_successors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-            defer if (owned_successors) |*succs| analysis.freeBlockIdMap(succs, allocator);
-            const successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+            var owned_successors: ?analysis.BlockLists = null;
+            defer if (owned_successors) |*succs| succs.deinit();
+            const successors: *const analysis.BlockLists = if (cfg_cache) |cache|
                 try cache.getSuccessors(func)
             else blk: {
                 owned_successors = try analysis.buildSuccessors(func, allocator);
                 break :blk &owned_successors.?;
             };
-            var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-            defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-            const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+            var owned_predecessors: ?analysis.BlockLists = null;
+            defer if (owned_predecessors) |*preds| preds.deinit();
+            const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
                 try cache.getPredecessors(func)
             else blk: {
                 owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -4396,9 +4396,9 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -4555,9 +4555,9 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -4720,12 +4720,12 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
 fn obtainLoopPreheader(
     func: *ir.IrFunction,
     loop: *const analysis.Loop,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    owned_predecessors: *?std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
+    owned_predecessors: *?analysis.BlockLists,
     dom: *const analysis.DomTree,
     allocator: std.mem.Allocator,
 ) !?ir.BlockId {
-    const active_preds: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) =
+    const active_preds: *const analysis.BlockLists =
         if (owned_predecessors.*) |*owned| owned else predecessors;
     const header_preds = active_preds.get(loop.header) orelse return null;
 
@@ -4760,7 +4760,7 @@ fn obtainLoopPreheader(
     }
 
     if (owned_predecessors.* == null) {
-        owned_predecessors.* = try analysis.cloneBlockIdMap(predecessors, allocator);
+        owned_predecessors.* = try predecessors.clone(allocator);
     }
     const mutable_preds = &owned_predecessors.*.?;
     const mutable_header_preds = mutable_preds.get(loop.header) orelse return null;
@@ -4801,7 +4801,7 @@ fn synthesizeLoopPreheader(
     func: *ir.IrFunction,
     loop: *const analysis.Loop,
     header_preds: []const ir.BlockId,
-    predecessors: *std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *analysis.BlockLists,
     allocator: std.mem.Allocator,
 ) !?ir.BlockId {
     var non_loop_preds: std.ArrayList(ir.BlockId) = .empty;
@@ -4849,9 +4849,7 @@ fn synthesizeLoopPreheader(
         }
     }
 
-    const ph_preds = try allocator.alloc(ir.BlockId, non_loop_preds.items.len);
-    @memcpy(ph_preds, non_loop_preds.items);
-    try predecessors.put(ph_new, ph_preds);
+    try predecessors.set(ph_new, &.{non_loop_preds.items});
 
     var header_remaining: std.ArrayList(ir.BlockId) = .empty;
     defer header_remaining.deinit(allocator);
@@ -4859,10 +4857,7 @@ fn synthesizeLoopPreheader(
         if (loop.containsBlock(p)) try header_remaining.append(allocator, p);
     }
     try header_remaining.append(allocator, ph_new);
-    const new_header_preds = try allocator.alloc(ir.BlockId, header_remaining.items.len);
-    @memcpy(new_header_preds, header_remaining.items);
-    if (predecessors.fetchRemove(loop.header)) |kv| allocator.free(kv.value);
-    try predecessors.put(loop.header, new_header_preds);
+    try predecessors.set(loop.header, &.{header_remaining.items});
 
     return ph_new;
 }
@@ -4912,7 +4907,7 @@ fn loopLocalGetIdxOf(
 fn dedicatedPreheader(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
     dom: *const analysis.DomTree,
 ) ?ir.BlockId {
     const header_preds = predecessors.get(loop.header) orelse return null;
@@ -5097,9 +5092,9 @@ pub fn inductionVariableSimplification(func: *ir.IrFunction, allocator: std.mem.
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -5347,9 +5342,9 @@ pub fn unrollSmallFixedLoops(func: *ir.IrFunction, allocator: std.mem.Allocator)
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -7428,11 +7423,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
     defer analysis.freeDominanceFrontiers(df, allocator);
 
     var preds = try analysis.buildPredecessors(func, allocator);
-    defer {
-        var pit = preds.iterator();
-        while (pit.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     const nblocks = func.blocks.items.len;
     const nlocals = func.local_count;
@@ -7654,11 +7645,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
 
     // Compute successors for filling phi operands in successor blocks.
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |entry| allocator.free(entry.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     // DFS rename walk.
     const RenameFrame = struct {
@@ -7961,7 +7948,7 @@ fn findTerminatorIndex(block: *const ir.BasicBlock) usize {
 fn synthCoalesceLostCopyUnsafe(
     func: *const ir.IrFunction,
     dom: *const analysis.DomTree,
-    preds: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    preds: *const analysis.BlockLists,
     join_block: ir.BlockId,
     dest: ir.VReg,
     allocator: std.mem.Allocator,
@@ -8151,7 +8138,7 @@ const SynthPhiSlotInfo = struct {
 fn tryRescueLostCopyViaSibling(
     func: *ir.IrFunction,
     dom: *const analysis.DomTree,
-    preds: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    preds: *const analysis.BlockLists,
     info: []const SynthPhiSlotInfo,
     synth_start: u32,
     k_a: usize,
@@ -8419,11 +8406,7 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, allocator: std.mem.
         var dom = try analysis.computeDominators(func, allocator);
         defer dom.deinit();
         var preds = try analysis.buildPredecessors(func, allocator);
-        defer {
-            var pit = preds.iterator();
-            while (pit.next()) |entry| allocator.free(entry.value_ptr.*);
-            preds.deinit();
-        }
+        defer preds.deinit();
         const lost_copy_failed = try allocator.alloc(bool, synth_count);
         defer allocator.free(lost_copy_failed);
         @memset(lost_copy_failed, false);
@@ -9173,11 +9156,7 @@ fn tailDuplicateSmallJoinsWithOptions(
     }
 
     var predecessors = try analysis.buildPredecessors(func, allocator);
-    defer {
-        var it = predecessors.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        predecessors.deinit();
-    }
+    defer predecessors.deinit();
 
     const estimate = estimateTailDuplicationWork(func, &predecessors, stats);
     if (estimate.candidate_joins == 0) return false;
@@ -9203,7 +9182,7 @@ fn tailDuplicateSmallJoinsWithOptions(
             // rebuild) after every absorption. The per-absorption rebuild made
             // this pass O(joins * (blocks+edges)) and the dominant AOT
             // compile-time cost on large functions.
-            try applyTailDupToPredecessors(func, b_id, &predecessors, allocator);
+            try applyTailDupToPredecessors(func, b_id, &predecessors);
         }
     }
 
@@ -9231,11 +9210,9 @@ fn tailDuplicateSmallJoinsWithOptions(
 fn applyTailDupToPredecessors(
     func: *const ir.IrFunction,
     b_id: ir.BlockId,
-    predecessors: *std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    allocator: std.mem.Allocator,
+    predecessors: *analysis.BlockLists,
 ) !void {
-    const b_slot = predecessors.getPtr(b_id) orelse return;
-    const cloned_preds = b_slot.*;
+    const cloned_preds = predecessors.get(b_id) orelse return;
     if (cloned_preds.len == 0) return;
 
     const b = &func.blocks.items[b_id];
@@ -9262,20 +9239,12 @@ fn applyTailDupToPredecessors(
     }
 
     // `B` is never its own successor (self-loop joins are rejected by
-    // `tryAbsorbJoin`), so none of these slots alias `b_slot`, and overwriting
-    // existing values never rehashes the map — `b_slot` stays valid.
+    // `tryAbsorbJoin`), so `cloned_preds` stays valid throughout.
     for (succ_buf[0..succ_len]) |s_id| {
-        const slot = predecessors.getPtr(s_id) orelse continue;
-        const old = slot.*;
-        const updated = try allocator.alloc(ir.BlockId, old.len + cloned_preds.len);
-        @memcpy(updated[0..old.len], old);
-        @memcpy(updated[old.len..], cloned_preds);
-        allocator.free(old);
-        slot.* = updated;
+        const old = predecessors.get(s_id) orelse continue;
+        try predecessors.set(s_id, &.{ old, cloned_preds });
     }
-
-    allocator.free(cloned_preds);
-    b_slot.* = &.{};
+    try predecessors.set(b_id, &.{});
 }
 
 const TailDupWorkEstimate = struct {
@@ -9352,7 +9321,7 @@ fn logTailDupSkip(
 
 fn estimateTailDuplicationWork(
     func: *const ir.IrFunction,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
     stats: PassTimingStats,
 ) TailDupWorkEstimate {
     var out = TailDupWorkEstimate{};
@@ -9386,7 +9355,7 @@ const TailDupCandidateEstimate = struct {
 fn estimateTailDupCandidate(
     func: *const ir.IrFunction,
     b_id: ir.BlockId,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
 ) ?TailDupCandidateEstimate {
     const b = &func.blocks.items[b_id];
     if (b.instructions.items.len == 0) return null;
@@ -9451,7 +9420,7 @@ fn estimateTailDupCandidate(
 fn tryAbsorbJoin(
     func: *ir.IrFunction,
     b_id: ir.BlockId,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
     allocator: std.mem.Allocator,
 ) !bool {
     const b = &func.blocks.items[b_id];
@@ -10586,11 +10555,7 @@ pub fn reorderBlocks(func: *const ir.IrFunction, allocator: std.mem.Allocator) !
     defer forest.deinit();
 
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var it = successors.valueIterator();
-        while (it.next()) |v| allocator.free(v.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     // Estimate static block frequencies. Used to (a) bias the DFS visit
     // order so the hottest sibling ends up adjacent to its parent in the
@@ -10624,8 +10589,8 @@ pub fn reorderBlocks(func: *const ir.IrFunction, allocator: std.mem.Allocator) !
         const bid: ir.BlockId = @intCast(idx);
         var exit_list: std.ArrayList(ir.BlockId) = .empty;
         defer exit_list.deinit(allocator);
-        for (forest.loops) |*loop| {
-            if (loop.header != bid) continue;
+        if (forest.header_loop.get(bid)) |loop_idx| {
+            const loop = &forest.loops[loop_idx];
             for (loop.blocks) |ub| {
                 const usuccs = successors.get(ub) orelse &[_]ir.BlockId{};
                 for (usuccs) |v| {
@@ -18160,11 +18125,7 @@ test "tailDuplicateSmallJoins: 4-block diamond — join inlined into both arms" 
 
     // b3 must now be unreachable: its predecessor set is empty.
     var preds = try analysis.buildPredecessors(&func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
     if (preds.get(b3)) |p| {
         try std.testing.expectEqual(@as(usize, 0), p.len);
     }
@@ -18446,11 +18407,7 @@ test "tailDuplicateSmallJoins: triple predecessor with br terminator — all thr
 
     // b3 is unreachable: zero predecessors in the rebuilt map.
     var preds = try analysis.buildPredecessors(&func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
     if (preds.get(b3)) |p| {
         try std.testing.expectEqual(@as(usize, 0), p.len);
     }

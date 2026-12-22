@@ -1994,6 +1994,12 @@ pub fn compileFunctionImpl(
     // #781: optional sub-phase stopwatch (null on the untimed path).
     const tmr = ctx.codegen_timer;
 
+    // Codegen never adds blocks or edges, so its analyses can share one CFG.
+    var cfg_cache = analysis.CfgAnalysisCache.init(allocator);
+    defer cfg_cache.deinit();
+    var cfg_cache_scope = analysis.pushCfgAnalysisCache(&cfg_cache);
+    defer cfg_cache_scope.deinit();
+
     // Drive scalar and SIMD virtual registers from linear-scan allocation when
     // enabled. `RegMap.assign` and V128StackMap/V128RegCache consult their
     // AllocResult first; disabling the options keeps legacy greedy/cache paths
@@ -4048,11 +4054,7 @@ fn computeLoopContiguousRpo(
     defer allocator.free(loop_depth);
 
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |entry| allocator.free(entry.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     const visit_succs = try allocator.alloc([]ir.BlockId, nblocks);
     defer {

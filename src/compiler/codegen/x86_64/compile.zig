@@ -4176,6 +4176,12 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     // Setup span: block ordering + const-fold table + clobber/hint walk.
     if (timer) |t| t.begin();
 
+    // Codegen never adds blocks or edges, so its analyses can share one CFG.
+    var cfg_cache = analysis.CfgAnalysisCache.init(allocator);
+    defer cfg_cache.deinit();
+    var cfg_cache_scope = analysis.pushCfgAnalysisCache(&cfg_cache);
+    defer cfg_cache_scope.deinit();
+
     // Compute block emission order ONCE, before anything that uses global
     // instruction numbering. Clobber points, live ranges, and code emission
     // all must use THIS order (same fix as aarch64 — see PR #195 / #203).

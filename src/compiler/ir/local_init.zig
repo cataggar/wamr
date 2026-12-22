@@ -123,19 +123,11 @@ fn computeNeedsInitImpl(
 
     // Build predecessors using existing CFG helper.
     var preds = try analysis.buildPredecessors(func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |e| allocator.free(e.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     // Mark reachable blocks from entry (block 0) via BFS on successors.
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |e| allocator.free(e.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     const reachable = try allocator.alloc(bool, n_blocks);
     defer allocator.free(reachable);
