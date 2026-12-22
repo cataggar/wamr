@@ -38,14 +38,14 @@ pub const BlockLiveness = struct {
 };
 
 /// Compressed rows: `row(k)` is the slice of `items` belonging to key `k`.
-const Rows = struct {
+pub const Rows = struct {
     offsets: []u32 = &.{},
     items: []u32 = &.{},
 
-    const Pair = struct { key: u32, item: u32 };
+    pub const Pair = struct { key: u32, item: u32 };
 
     /// Group `pairs` by key, keeping their relative order within a row.
-    fn init(allocator: Allocator, nkeys: usize, pairs: []const Pair) !Rows {
+    pub fn init(allocator: Allocator, nkeys: usize, pairs: []const Pair) !Rows {
         const offsets = try allocator.alloc(u32, nkeys + 1);
         errdefer allocator.free(offsets);
         const items = try allocator.alloc(u32, pairs.len);
@@ -67,12 +67,12 @@ const Rows = struct {
         return .{ .offsets = offsets, .items = items };
     }
 
-    fn deinit(self: *Rows, allocator: Allocator) void {
+    pub fn deinit(self: *Rows, allocator: Allocator) void {
         allocator.free(self.offsets);
         allocator.free(self.items);
     }
 
-    fn row(self: Rows, key: u32) []const u32 {
+    pub fn row(self: Rows, key: u32) []const u32 {
         if (key + 1 >= self.offsets.len) return &.{};
         return self.items[self.offsets[key]..self.offsets[key + 1]];
     }
