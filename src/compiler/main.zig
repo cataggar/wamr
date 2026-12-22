@@ -20,6 +20,7 @@ const TargetArch = passes.TargetArch;
 const verify_mod = @import("verify.zig");
 const usage = @import("usage.zig");
 const jobs_option = @import("jobs_option.zig");
+const BlockCache = @import("block_cache.zig").BlockCache;
 // Bring the unit tests in `verify.zig` and `verify_args.zig` into the
 // `wamrc_unit_tests` test runner's reachable set. Without this they
 // would only execute if some non-test code path imported them — which
@@ -29,6 +30,7 @@ const jobs_option = @import("jobs_option.zig");
 comptime {
     _ = @import("verify_args.zig");
     _ = @import("jobs_option.zig");
+    _ = @import("block_cache.zig");
 }
 
 const Subcommand = enum { compile, compile_component, run, serve, verify, version, help };
@@ -57,7 +59,9 @@ fn parseSubcommand(s: []const u8) ?Subcommand {
 }
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
+    // Safe builds keep the leak-checking allocator.
+    var block_cache: BlockCache = .init(init.gpa);
+    const allocator = if (std.debug.runtime_safety) init.gpa else block_cache.allocator();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     // #761 / #743: stamp the process-global PassBisectSpec from

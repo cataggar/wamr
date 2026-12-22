@@ -71,7 +71,7 @@ pub const layers = [_]Layer{
     .{ .name = "bench", .paths = &.{"src/bench/"}, .deps = &.{ "api", "wasi" } },
     .{
         .name = "cli",
-        .paths = &.{ "src/cli/", "src/main.zig", "src/main_wasm_host.zig", "src/compiler/main.zig", "src/compiler/verify.zig", "src/compiler/verify_args.zig", "src/compiler/jobs_option.zig", "src/compiler/usage.zig" },
+        .paths = &.{ "src/cli/", "src/main.zig", "src/main_wasm_host.zig", "src/compiler/main.zig", "src/compiler/verify.zig", "src/compiler/verify_args.zig", "src/compiler/block_cache.zig", "src/compiler/jobs_option.zig", "src/compiler/usage.zig" },
         .deps = &.{"library"},
     },
     // Remaining top-level build roots: native embedding libraries and harnesses.
