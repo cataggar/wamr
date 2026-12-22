@@ -3,6 +3,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const analysis = @import("analysis.zig");
+const ClobberPoint = @import("regalloc.zig").ClobberPoint;
 
 const Allocator = std.mem.Allocator;
 
@@ -127,6 +128,22 @@ pub const RangeBuilder = struct {
     }
 };
 
+/// The clobbers at or after `pos` of a position-ordered list.
+pub fn clobbersFrom(clobbers: []const ClobberPoint, pos: u32) []const ClobberPoint {
+    const isBefore = struct {
+        fn isBefore(limit: u32, clobber: ClobberPoint) bool {
+            return clobber.pos < limit;
+        }
+    }.isBefore;
+    return clobbers[std.sort.partitionPoint(ClobberPoint, clobbers, pos, isBefore)..];
+}
+
+pub fn areOrdered(clobbers: []const ClobberPoint) bool {
+    if (clobbers.len == 0) return true;
+    for (clobbers[0 .. clobbers.len - 1], clobbers[1..]) |a, b| if (a.pos > b.pos) return false;
+    return true;
+}
+
 /// Stable counting sort: ties keep the order of `ranges`.
 fn sortByStart(allocator: Allocator, ranges: []const analysis.LiveRange, npositions: u32) ![]analysis.LiveRange {
     const slots = try allocator.alloc(u32, @as(usize, npositions) + 1);
@@ -231,4 +248,18 @@ test "SpanDepths matches a linear scan, including empty blocks" {
             try std.testing.expectEqual(want, depths.max(start, end));
         }
     }
+}
+
+test "clobbersFrom keeps every clobber at the start position" {
+    const at = struct {
+        fn at(pos: u32) ClobberPoint {
+            return .{ .pos = pos, .regs_clobbered = 1 };
+        }
+    }.at;
+    const clobbers = [_]ClobberPoint{ at(2), at(5), at(5), at(9) };
+    try std.testing.expect(areOrdered(&clobbers));
+    for ([_][2]usize{ .{ 0, 4 }, .{ 2, 4 }, .{ 3, 3 }, .{ 5, 3 }, .{ 6, 1 }, .{ 9, 1 }, .{ 10, 0 } }) |case| {
+        try std.testing.expectEqual(case[1], clobbersFrom(&clobbers, @intCast(case[0])).len);
+    }
+    try std.testing.expectEqual(0, clobbersFrom(&.{}, 3).len);
 }
