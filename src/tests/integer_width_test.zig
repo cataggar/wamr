@@ -37,3 +37,26 @@ test "AOT integer width: folded i32 constants wrap" {
         \\(assert_trap (invoke "div by wrapped 0") "integer divide by zero")
     );
 }
+
+test "AOT integer width: i64 zero tests" {
+    try expectScriptPasses("i64-eqz",
+        \\(module
+        \\  (func (export "if") (param i64) (result i32)
+        \\    (if (result i32) (i64.eqz (local.get 0)) (then (i32.const 1)) (else (i32.const 2))))
+        \\  (func (export "select") (param i64 i32 i32) (result i32)
+        \\    (select (local.get 1) (local.get 2) (i64.eqz (local.get 0))))
+        \\  (func (export "loop") (param i64) (result i32)
+        \\    (local $n i32)
+        \\    (loop $l
+        \\      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        \\      (local.set 0 (i64.shl (local.get 0) (i64.const 1)))
+        \\      (br_if $l (i32.eqz (i64.eqz (local.get 0)))))
+        \\    (local.get $n)))
+        \\(assert_return (invoke "if" (i64.const 0)) (i32.const 1))
+        \\(assert_return (invoke "if" (i64.const 1)) (i32.const 2))
+        \\(assert_return (invoke "if" (i64.const 0x100000000)) (i32.const 2))
+        \\(assert_return (invoke "select" (i64.const 0) (i32.const 1) (i32.const 2)) (i32.const 1))
+        \\(assert_return (invoke "select" (i64.const 0x100000000) (i32.const 1) (i32.const 2)) (i32.const 2))
+        \\(assert_return (invoke "loop" (i64.const 1)) (i32.const 64))
+    );
+}

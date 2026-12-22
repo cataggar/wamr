@@ -6050,6 +6050,9 @@ pub fn foldBranchOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
                 const producer = &func.blocks.items[producer_block].instructions.items[producer_ii];
                 switch (producer.op) {
                     .eqz => |inner| {
+                        // Conditions are tested as i32, which would ignore the
+                        // upper half of an i64 or reference operand.
+                        if (producer.type != .i32) continue;
                         term.op = .{ .br_if = .{
                             .cond = inner,
                             .then_block = bi.else_block,
@@ -6365,6 +6368,8 @@ pub fn foldSelectOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
                 .eqz => |v| v,
                 else => continue,
             };
+            // As in `foldBranchOnEqz`, the condition is tested as i32.
+            if (producer.type != .i32) continue;
             if ((use_counts.get(sel.cond) orelse 0) != 1) continue;
             inst.op = .{ .select = .{
                 .cond = inner,
