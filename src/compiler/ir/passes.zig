@@ -16,6 +16,8 @@ const VRegMap = @import("vreg_map.zig").VRegMap;
 const vreg_rewrite = @import("vreg_rewrite.zig");
 const DeferredRewrites = vreg_rewrite.DeferredRewrites;
 const ValueTable = @import("value_table.zig").ValueTable;
+const PassGate = @import("pass_gate.zig").PassGate;
+const OpSet = @import("pass_gate.zig").OpSet;
 const ScratchArena = @import("../scratch_arena.zig").ScratchArena;
 const verifier = @import("verifier.zig");
 
@@ -4273,7 +4275,17 @@ pub const PassBisectSpec = struct {
     }
 };
 
-const PassNameEntry = struct { fn_ptr: PassFn, name: []const u8 };
+const PassEntry = struct {
+    fn_ptr: PassFn,
+    name: []const u8,
+    /// Opcode sets the pass needs one member of each from to have any effect.
+    needs: []const OpSet = &.{},
+};
+
+fn anyOp(comptime ops: []const std.meta.Tag(ir.Inst.Op)) OpSet {
+    return comptime .initMany(ops);
+}
+const scalar_access = anyOp(&.{ .load, .v128_load_extend, .store });
 
 // Registry of every PassFn referenced from the default pipelines
 // (`default_passes`, `x86_64_default_passes`, and their `_no_iv` /
@@ -4282,46 +4294,50 @@ const PassNameEntry = struct { fn_ptr: PassFn, name: []const u8 };
 // worth the maintenance burden. New passes added to a pipeline MUST be
 // registered here so dump hooks see a stable name instead of
 // `"<unknown>"`.
-const pass_name_registry = [_]PassNameEntry{
-    .{ .fn_ptr = &forwardLocalGet, .name = "forwardLocalGet" },
+const pass_registry = [_]PassEntry{
+    .{ .fn_ptr = &forwardLocalGet, .name = "forwardLocalGet", .needs = &.{anyOp(&.{.local_get})} },
     .{ .fn_ptr = &constantFold, .name = "constantFold" },
     .{ .fn_ptr = &algebraicSimplify, .name = "algebraicSimplify" },
-    .{ .fn_ptr = &strengthReduceMul, .name = "strengthReduceMul" },
-    .{ .fn_ptr = &strengthReduceMulShiftAdd, .name = "strengthReduceMulShiftAdd" },
-    .{ .fn_ptr = &foldCompoundLea, .name = "foldCompoundLea" },
-    .{ .fn_ptr = &strengthReduceDivRem, .name = "strengthReduceDivRem" },
-    .{ .fn_ptr = &foldConstantBranches, .name = "foldConstantBranches" },
-    .{ .fn_ptr = &foldInverseCompareEqz, .name = "foldInverseCompareEqz" },
-    .{ .fn_ptr = &foldBranchOnEqz, .name = "foldBranchOnEqz" },
+    .{ .fn_ptr = &strengthReduceMul, .name = "strengthReduceMul", .needs = &.{anyOp(&.{.mul})} },
+    .{ .fn_ptr = &strengthReduceMulShiftAdd, .name = "strengthReduceMulShiftAdd", .needs = &.{anyOp(&.{.mul})} },
+    .{ .fn_ptr = &foldCompoundLea, .name = "foldCompoundLea", .needs = &.{anyOp(&.{.add})} },
+    .{ .fn_ptr = &strengthReduceDivRem, .name = "strengthReduceDivRem", .needs = &.{anyOp(&.{ .div_u, .rem_u })} },
+    .{ .fn_ptr = &foldConstantBranches, .name = "foldConstantBranches", .needs = &.{ anyOp(&.{.br_if}), anyOp(&.{.iconst_32}) } },
+    .{ .fn_ptr = &foldInverseCompareEqz, .name = "foldInverseCompareEqz", .needs = &.{anyOp(&.{.eqz})} },
+    .{ .fn_ptr = &foldBranchOnEqz, .name = "foldBranchOnEqz", .needs = &.{ anyOp(&.{.br_if}), anyOp(&.{ .eqz, .xor }) } },
     .{ .fn_ptr = &threadChainedConditionalBranches, .name = "threadChainedConditionalBranches" },
     .{ .fn_ptr = &tailDuplicateSmallJoins, .name = "tailDuplicateSmallJoins" },
-    .{ .fn_ptr = &foldSelectOnEqz, .name = "foldSelectOnEqz" },
-    .{ .fn_ptr = &foldSignExtendingLoad, .name = "foldSignExtendingLoad" },
-    .{ .fn_ptr = &foldFloatUnaryIdempotents, .name = "foldFloatUnaryIdempotents" },
-    .{ .fn_ptr = &foldWrapOfExtend, .name = "foldWrapOfExtend" },
+    .{ .fn_ptr = &foldSelectOnEqz, .name = "foldSelectOnEqz", .needs = &.{ anyOp(&.{.select}), anyOp(&.{.eqz}) } },
+    .{ .fn_ptr = &foldSignExtendingLoad, .name = "foldSignExtendingLoad", .needs = &.{ anyOp(&.{ .extend8_s, .extend16_s, .extend32_s }), anyOp(&.{.load}) } },
+    .{ .fn_ptr = &foldFloatUnaryIdempotents, .name = "foldFloatUnaryIdempotents", .needs = &.{anyOp(&.{ .f_neg, .f_abs })} },
+    .{ .fn_ptr = &foldWrapOfExtend, .name = "foldWrapOfExtend", .needs = &.{ anyOp(&.{.wrap_i64}), anyOp(&.{ .extend_i32_s, .extend_i32_u }) } },
     .{ .fn_ptr = &globalValueNumbering, .name = "globalValueNumbering" },
-    .{ .fn_ptr = &inductionVariableSimplification, .name = "inductionVariableSimplification" },
+    .{ .fn_ptr = &inductionVariableSimplification, .name = "inductionVariableSimplification", .needs = &.{ anyOp(&.{.local_set}), anyOp(&.{.add}), anyOp(&.{ .load, .store }) } },
     .{ .fn_ptr = &hoistLoopInvariantCode, .name = "hoistLoopInvariantCode" },
-    .{ .fn_ptr = &unrollSmallFixedLoops, .name = "unrollSmallFixedLoops" },
-    .{ .fn_ptr = &@import("forward_redundant_loads.zig").forwardRedundantLoads, .name = "forwardRedundantLoads" },
-    .{ .fn_ptr = &@import("forward_redundant_loads_dominator.zig").forwardRedundantLoadsDominator, .name = "forwardRedundantLoadsDominator" },
-    .{ .fn_ptr = &deadStoreElimination, .name = "deadStoreElimination" },
+    .{ .fn_ptr = &unrollSmallFixedLoops, .name = "unrollSmallFixedLoops", .needs = &.{ anyOp(&.{.local_set}), anyOp(&.{.add}), anyOp(&.{.lt_s}), anyOp(&.{.br_if}) } },
+    .{ .fn_ptr = &@import("forward_redundant_loads.zig").forwardRedundantLoads, .name = "forwardRedundantLoads", .needs = &.{anyOp(&.{ .load, .local_get })} },
+    .{ .fn_ptr = &@import("forward_redundant_loads_dominator.zig").forwardRedundantLoadsDominator, .name = "forwardRedundantLoadsDominator", .needs = &.{anyOp(&.{.load})} },
+    .{ .fn_ptr = &deadStoreElimination, .name = "deadStoreElimination", .needs = &.{anyOp(&.{.store})} },
     .{ .fn_ptr = &deadCodeElimination, .name = "deadCodeElimination" },
     .{ .fn_ptr = &deadLocalSetElimination, .name = "deadLocalSetElimination" },
     .{ .fn_ptr = &deadCodeAndLocalSetCleanup, .name = "deadCodeAndLocalSetCleanup" },
-    .{ .fn_ptr = &hoistLoopBoundsChecks, .name = "hoistLoopBoundsChecks" },
-    .{ .fn_ptr = &elideRedundantBoundsChecks, .name = "elideRedundantBoundsChecks" },
-    .{ .fn_ptr = &foldLoadStoreOffset, .name = "foldLoadStoreOffset" },
+    .{ .fn_ptr = &hoistLoopBoundsChecks, .name = "hoistLoopBoundsChecks", .needs = &.{scalar_access} },
+    .{ .fn_ptr = &elideRedundantBoundsChecks, .name = "elideRedundantBoundsChecks", .needs = &.{scalar_access} },
+    .{ .fn_ptr = &foldLoadStoreOffset, .name = "foldLoadStoreOffset", .needs = &.{ anyOp(&.{.add}), scalar_access } },
 };
 
 /// Map a `PassFn` to its canonical name (used by `DumpHook` callers to
 /// match `--dump-ir-after=<name>` selectors). Returns `"<unknown>"` for
 /// passes not in the registry — that indicates a missing entry above.
 pub fn passName(p: PassFn) []const u8 {
-    for (pass_name_registry) |entry| {
-        if (p == entry.fn_ptr) return entry.name;
+    return passEntry(p).name;
+}
+
+fn passEntry(p: PassFn) PassEntry {
+    for (pass_registry) |entry| {
+        if (p == entry.fn_ptr) return entry;
     }
-    return "<unknown>";
+    return .{ .fn_ptr = p, .name = "<unknown>" };
 }
 
 fn passMutatesCfg(p: PassFn) bool {
@@ -9860,6 +9876,7 @@ fn runFunctionPassPipeline(
         const cap = opts.bisect.effectiveLimit(opts.module_idx, func_idx) orelse break :blk passes.len;
         break :blk @min(@as(usize, cap), passes.len);
     };
+    var gate: PassGate = .{};
     var iter: u32 = 0;
     while (iter < 8) : (iter += 1) {
         var any_changed = false;
@@ -9867,13 +9884,14 @@ fn runFunctionPassPipeline(
             if (opts.control) |c| try c.function(func);
             const pass_idx: u32 = @intCast(pass_idx_usize);
             if (opts.bisect.shouldSkip(opts.module_idx, func_idx, pass_idx)) continue;
-            const pass_label = passName(pass);
+            const entry = passEntry(pass);
+            const pass_label = entry.name;
             const pass_start_ns = if (timing_for_func) passTimingNowNs() else 0;
             const pass_start_stats = if (timing_for_func) collectPassTimingStats(func) else PassTimingStats{};
             if (timing_for_func) {
                 printPassTimingStart(timing, "pass-start", module_import_count, opts.module_idx, func, func_idx, outer_iter, iter, pass_idx, pass_label);
             }
-            const changed = blk: {
+            const changed = if (gate.isIdle(func, pass_idx, entry.needs)) false else blk: {
                 var timing_context = analysis.pushTimingContext(.{
                     .module_idx = opts.module_idx,
                     .func_idx = func_idx,
@@ -9884,6 +9902,7 @@ fn runFunctionPassPipeline(
                 defer timing_context.deinit();
                 break :blk try pass(func, scratch.allocator());
             };
+            gate.record(pass_idx, changed);
             scratch.reset();
             if (changed and passMutatesCfg(pass)) cfg_cache.invalidate();
             if (opts.control) |c| try c.function(func);
@@ -12743,6 +12762,13 @@ test "hoistLoopBoundsChecks: H5 body access in conditional (non-must-execute) bl
     // has no load, b1 has no load) — pass must NOT fire.
     try std.testing.expect(!changed);
     try std.testing.expect(!func.getBlock(b2).instructions.items[0].op.load.bounds_known);
+}
+
+test "bounds passes wait for exactly the accesses they understand" {
+    inline for (@typeInfo(ir.Inst.Op).@"union".field_names, @typeInfo(ir.Inst.Op).@"union".field_types) |name, Payload| {
+        var inst: ir.Inst = .{ .op = @unionInit(ir.Inst.Op, name, std.mem.zeroes(Payload)) };
+        try std.testing.expectEqual(trap_order.memAccess(&inst) != null, scalar_access.contains(inst.op));
+    }
 }
 
 test "elideRedundantBoundsChecks: back-to-back loads on same base" {
