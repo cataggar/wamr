@@ -156,6 +156,21 @@ fn timeCommands(
     return summarize(label, durations);
 }
 
+/// Time `args` after one untimed priming run, so every sample (including
+/// with `--warmup 0`) is a `--cache` hit.
+fn timeCachedCommand(
+    allocator: Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    label: []const u8,
+    args: []const []const u8,
+    options: Options,
+) !Sample {
+    allocator.free(try runCommand(allocator, io, cwd, env, args));
+    return timeCommands(allocator, io, cwd, env, label, &.{args}, options.samples, options.warmup);
+}
+
 const Throughput = struct { label: []const u8, mean: f64, min: f64, max: f64, n: usize };
 
 fn measureCoreMark(
@@ -353,20 +368,12 @@ fn appendFormat(allocator: Allocator, buffer: *std.ArrayList(u8), comptime forma
     try buffer.appendSlice(allocator, text);
 }
 
-fn renderReport(allocator: Allocator, host: Host, samples: []const Sample, rates: ?[]const Throughput) ![]u8 {
-    var output: std.ArrayList(u8) = .empty;
-    errdefer output.deinit(allocator);
-    try appendFormat(allocator, &output,
-        \\# JIT cold-start comparison — {s}
-        \\
-        \\_Host: arch `{s}` · {s} vCPU · `{s}`_
-        \\
-        \\## Cold-start (noop module, subprocess wall time)
-        \\
+fn appendSampleRows(allocator: Allocator, output: *std.ArrayList(u8), samples: []const Sample) !void {
+    try output.appendSlice(allocator,
         \\| Mode | Median | p95 | Min | Max | Samples |
         \\|---|---:|---:|---:|---:|---:|
         \\
-    , .{ host.date, host.arch, host.cpu_count, host.model });
+    );
     for (samples) |sample| {
         const median = try fixed(allocator, sample.median_ms, 3);
         defer allocator.free(median);
@@ -376,11 +383,34 @@ fn renderReport(allocator: Allocator, host: Host, samples: []const Sample, rates
         defer allocator.free(min);
         const max = try fixed(allocator, sample.max_ms, 3);
         defer allocator.free(max);
-        try appendFormat(allocator, &output, "| {s} | {s} ms | {s} ms | {s} ms | {s} ms | {d} |\n", .{
+        try appendFormat(allocator, output, "| {s} | {s} ms | {s} ms | {s} ms | {s} ms | {d} |\n", .{
             sample.label, median, p95, min, max, sample.n,
         });
     }
     try output.append(allocator, '\n');
+}
+
+fn renderReport(allocator: Allocator, host: Host, samples: []const Sample, repeat: []const Sample, rates: ?[]const Throughput) ![]u8 {
+    var output: std.ArrayList(u8) = .empty;
+    errdefer output.deinit(allocator);
+    try appendFormat(allocator, &output,
+        \\# JIT cold-start comparison — {s}
+        \\
+        \\_Host: arch `{s}` · {s} vCPU · `{s}`_
+        \\
+        \\## Cold-start (noop module, subprocess wall time)
+        \\
+        \\
+    , .{ host.date, host.arch, host.cpu_count, host.model });
+    try appendSampleRows(allocator, &output, samples);
+    if (repeat.len != 0) {
+        try output.appendSlice(allocator,
+            \\## Repeat-run latency (CoreMark, 1 iteration, subprocess wall time)
+            \\
+            \\
+        );
+        try appendSampleRows(allocator, &output, repeat);
+    }
     if (rates) |values| {
         try output.appendSlice(allocator,
             \\## Steady-state throughput (CoreMark)
@@ -456,24 +486,45 @@ fn benchmark(init: std.process.Init, options: Options) !void {
     try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &full_env, "in-process JIT, .full preset (WAMR_JIT_FULL_OPT=1)", &.{
         &.{ wamr, "run", noop },
     }, options.samples, options.warmup));
+    // #1141: repeat runs served from the content-keyed `.cwasm` cache.
+    const cache_dir = try std.fs.path.join(allocator, &.{ scratch.path, "cwasm-cache" });
+    const cache_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{cache_dir});
+    try samples.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &env, "in-process JIT, .fast preset, --cache hit (repeat run)", &.{ wamr, "run", cache_flag, noop }, options));
+    try samples.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &full_env, "in-process JIT, .full preset, --cache hit (repeat run)", &.{ wamr, "run", cache_flag, noop }, options));
     if (wasmtime) |exe| try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "wasmtime run (default JIT)", &.{
         &.{ exe, "run", noop },
     }, options.samples, options.warmup));
 
+    // A compile-heavy module (CoreMark, 42 KB) run for a single iteration,
+    // so wall time is dominated by compilation unless the cache serves it.
+    const wasm = try std.fs.path.join(allocator, &.{ root, "tests/benchmarks/coremark/coremark_wasi.wasm" });
+    const artifact = try std.fs.path.join(allocator, &.{ scratch.path, "coremark.cwasm" });
+    const artifact_output = try runCommand(init.gpa, io, scratch.path, &env, &.{ wamrc, "compile", wasm, "-o", artifact });
+    init.gpa.free(artifact_output);
+    std.debug.print("[harness] timing CoreMark repeat-run latency ({d} samples, {d} warmup)...\n", .{ options.samples, options.warmup });
+    var repeat: std.ArrayList(Sample) = .empty;
+    try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "AOT warm (wamr run, precompiled .cwasm)", &.{
+        &.{ wamr, "run", artifact, "0", "0", "0x66", "1" },
+    }, options.samples, options.warmup));
+    try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "in-process JIT, .fast preset, no cache", &.{
+        &.{ wamr, "run", wasm, "0", "0", "0x66", "1" },
+    }, options.samples, options.warmup));
+    try repeat.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &env, "in-process JIT, .fast preset, --cache hit", &.{ wamr, "run", cache_flag, wasm, "0", "0", "0x66", "1" }, options));
+    try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &full_env, "in-process JIT, .full preset, no cache", &.{
+        &.{ wamr, "run", wasm, "0", "0", "0x66", "1" },
+    }, options.samples, options.warmup));
+    try repeat.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &full_env, "in-process JIT, .full preset, --cache hit", &.{ wamr, "run", cache_flag, wasm, "0", "0", "0x66", "1" }, options));
+
     var rates: std.ArrayList(Throughput) = .empty;
     if (!options.skip_coremark) {
         std.debug.print("[harness] timing CoreMark throughput ({d} runs per mode)...\n", .{options.coremark_runs});
-        const wasm = try std.fs.path.join(allocator, &.{ root, "tests/benchmarks/coremark/coremark_wasi.wasm" });
-        const artifact = try std.fs.path.join(allocator, &.{ scratch.path, "coremark.cwasm" });
-        const output = try runCommand(init.gpa, io, scratch.path, &env, &.{ wamrc, "compile", wasm, "-o", artifact });
-        init.gpa.free(output);
         try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, "AOT (precompiled .cwasm)", &.{ wamr, "run", artifact }, options.coremark_runs));
         try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, ".fast preset (in-process JIT default)", &.{ wamr, "run", wasm }, options.coremark_runs));
         try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &full_env, ".full preset (in-process JIT, WAMR_JIT_FULL_OPT=1)", &.{ wamr, "run", wasm }, options.coremark_runs));
         if (wasmtime) |exe| try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, "wasmtime (default JIT)", &.{ exe, "run", wasm }, options.coremark_runs));
     }
     const host = try hostInfo(allocator, io, &env);
-    const report = try renderReport(allocator, host, samples.items, if (options.skip_coremark) null else rates.items);
+    const report = try renderReport(allocator, host, samples.items, repeat.items, if (options.skip_coremark) null else rates.items);
     try std.Io.File.stdout().writeStreamingAll(io, report);
     if (options.output) |path| try cwd.writeFile(io, .{ .sub_path = path, .data = report });
     cleanup_pending = false;
@@ -587,7 +638,7 @@ test "rendered report retains benchmark headings, units, and rows" {
         .min_ms = 1,
         .max_ms = 3,
         .n = 2,
-    }}, &.{.{
+    }}, &.{}, &.{.{
         .label = "AOT",
         .mean = 10.25,
         .min = 9,

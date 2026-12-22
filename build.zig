@@ -283,6 +283,7 @@ pub fn build(b: *std.Build) void {
     // ── Feature flags ──────────────────────────────────────────────────
     const options = b.addOptions();
     options.addOption([]const u8, "version", version_string);
+    options.addOption([]const u8, "compiler_source_digest", compilerSourceDigest(b));
     options.addOption(u32, "benchmark_interp_fuel", benchmark_interp_fuel);
 
     const interp = b.option(bool, "interp", "Enable interpreter") orelse true;
@@ -1817,6 +1818,11 @@ pub fn build(b: *std.Build) void {
     );
     test_lazy_jit_step.dependOn(&run_exe_unit_tests.step);
 
+    const test_cwasm_cache_step = b.step(
+        "test-cwasm-cache",
+        "Run the content-keyed .cwasm compile cache tests (#1141; CLI checks need -Djit=true)",
+    );
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(minimal_wasi_test_step);
     test_step.dependOn(&run_lib_unit_tests.step);
@@ -1934,6 +1940,44 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&jit_hello_smoke.step);
         test_jit_step.dependOn(&jit_hello_smoke.step);
         test_lazy_jit_step.dependOn(&jit_hello_smoke.step);
+
+        // #1141: `wamr run --cache[=DIR]` / `--cache-clear` end to end
+        // (miss → store → hit, option-sensitive keys, corrupt-entry
+        // recovery, unusable cache dir fallback, clear-only invocation).
+        const cwasm_cache_driver = b.addExecutable(.{
+            .name = "cwasm-cache-driver",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/cwasm-cache/driver.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+            }),
+        });
+        const run_cwasm_cache_cli = b.addRunArtifact(cwasm_cache_driver);
+        run_cwasm_cache_cli.addFileArg(exe.getEmittedBin());
+        run_cwasm_cache_cli.addFileArg(b.path("tests/coldstart/hello_stdout.wasm"));
+        _ = run_cwasm_cache_cli.addOutputDirectoryArg("cwasm-cache-scratch");
+        run_cwasm_cache_cli.expectExitCode(0);
+        test_step.dependOn(&run_cwasm_cache_cli.step);
+        test_jit_step.dependOn(&run_cwasm_cache_cli.step);
+        test_cwasm_cache_step.dependOn(&run_cwasm_cache_cli.step);
+    }
+
+    // #1141: AOT-only builds never compile in-process, so the cache flags
+    // must be rejected rather than silently ignored.
+    if (!jit) {
+        for ([_][]const []const u8{
+            &.{ "run", "--cache", "tests/coldstart/noop.wasm" },
+            &.{ "run", "--cache-clear" },
+            &.{ "serve", "--cache=cwasm-cache", "component.wasm" },
+            &.{ "serve", "--cache-clear" },
+        }) |args| {
+            const reject = b.addRunArtifact(exe);
+            reject.addArgs(args);
+            reject.expectExitCode(2);
+            reject.expectStdErrMatch("requires a `-Djit=true` build");
+            test_step.dependOn(&reject.step);
+            test_cwasm_cache_step.dependOn(&reject.step);
+        }
     }
 
     // #854: in-process JIT smoke test for components. Only meaningful
@@ -2447,6 +2491,22 @@ pub fn build(b: *std.Build) void {
     const run_component_precompile_nested_tests = b.addRunArtifact(component_precompile_nested_tests);
     test_step.dependOn(&run_component_precompile_nested_tests.step);
     test_lazy_jit_step.dependOn(&run_component_precompile_nested_tests.step);
+
+    // #1141: content-keyed `.cwasm` compile cache (key derivation,
+    // integrity checks, atomic publish, clear, cache-aware compiles).
+    const cwasm_cache_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cwasm_cache_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cwasm_cache_module.addImport("wamr", lib_module);
+    const cwasm_cache_tests = b.addTest(.{
+        .root_module = cwasm_cache_module,
+    });
+    const run_cwasm_cache_tests = b.addRunArtifact(cwasm_cache_tests);
+    test_step.dependOn(&run_cwasm_cache_tests.step);
+    test_jit_step.dependOn(&run_cwasm_cache_tests.step);
+    test_cwasm_cache_step.dependOn(&run_cwasm_cache_tests.step);
 
     // Phase 3: canon.lift dispatches onto AOT cores (#625).
     const component_aot_canonlift_module = b.createModule(.{
@@ -3051,6 +3111,47 @@ fn rustWasip1TargetAvailable(b: *std.Build) bool {
     ) catch return false;
     defer b.allocator.free(stdout);
     return std.mem.indexOf(u8, stdout, "wasm32-wasip1") != null;
+}
+
+/// #1141: hex SHA-256 over every file under `src/` plus `build.zig` and
+/// `build.zig.zon` (sorted paths and contents). Baked into the compiler as
+/// `config.compiler_source_digest` so the `.cwasm` cache never reuses code
+/// emitted by a different wamr build, even when `-Dversion` is unchanged.
+fn compilerSourceDigest(b: *std.Build) []const u8 {
+    const io = b.graph.io;
+    var root = b.root.root_dir.handle.openDir(io, if (b.root.sub_path.len == 0) "." else b.root.sub_path, .{}) catch |err|
+        std.debug.panic("compilerSourceDigest: cannot open build root: {t}", .{err});
+    defer root.close(io);
+    var paths: std.ArrayList([]const u8) = .empty;
+    paths.appendSlice(b.allocator, &.{ "build.zig", "build.zig.zon" }) catch @panic("OOM");
+    var src = root.openDir(io, "src", .{ .iterate = true }) catch |err|
+        std.debug.panic("compilerSourceDigest: cannot open src/: {t}", .{err});
+    defer src.close(io);
+    var walker = src.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    while (walker.next(io) catch |err| std.debug.panic("compilerSourceDigest: cannot walk src/: {t}", .{err})) |entry| {
+        if (entry.kind != .file) continue;
+        paths.append(b.allocator, b.pathJoin(&.{ "src", entry.path })) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.lessThan);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (paths.items) |path| {
+        const data = root.readFileAlloc(io, path, b.allocator, .unlimited) catch |err|
+            std.debug.panic("compilerSourceDigest: cannot read {s}: {t}", .{ path, err });
+        defer b.allocator.free(data);
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, path.len, .little);
+        hasher.update(&len);
+        hasher.update(path);
+        std.mem.writeInt(u64, &len, data.len, .little);
+        hasher.update(&len);
+        hasher.update(data);
+    }
+    return b.fmt("{x}", .{&hasher.finalResult()});
 }
 
 fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_broken_components: bool, rust_examples: bool) ComponentRunSteps {
