@@ -8,8 +8,8 @@ OSR exists only where the baseline tier does: x86_64, `-Djit=true`, `WAMR_JIT_TI
 
 | `WAMR_JIT_OSR` | Effect |
 |---|---|
-| `1`, `true` | on |
-| unset, `0`, `false` | off: the pre-OSR shared hotness counter at outermost loop headers |
+| unset, `1`, `true` | on |
+| `0`, `false` | off: the pre-OSR shared hotness counter at outermost loop headers |
 | `force` | testing aid: every activation blocks at its `WAMR_JIT_TIER1_THRESHOLD`-th loop header until the variant is compiled, then transfers; whole functions are never promoted |
 
 ## Pieces
@@ -74,4 +74,3 @@ A funcref can carry code into another instance, where it runs with a foreign `Vm
 - Variants are per instance, like Tier-1 code.
 - There is one worker, so an OSR request waits for a compile already in progress.
 - There is no deoptimization. OSR is one-way, and so is Tier-1.
-- OSR is off by default because it makes more code depend on the optimizer. Two shared passes still produce wrong values for rare inputs: loop-invariant code motion (its broken output is detected and declined, see `def_dominance.zig`) and the folds of chained `i64.extend`/`i32.wrap`, `neg` and `abs` (not detected).

@@ -55,11 +55,11 @@ pub fn tier1ThresholdFromEnv(env: *const std.process.Environ.Map) i32 {
 /// AOT runtime into freestanding builds.
 pub const OsrMode = @import("../runtime/aot/osr.zig").Mode;
 
-/// `WAMR_JIT_OSR`: `1` / `0` turn on-stack replacement on and off (default off);
+/// `WAMR_JIT_OSR`: `1` / `0` turn on-stack replacement on and off (default on);
 /// `force` makes every eligible activation transfer deterministically (testing
 /// aid). See docs/design/jit-osr.md.
 pub fn osrModeFromEnv(env: *const std.process.Environ.Map) OsrMode {
-    const default: OsrMode = .off;
+    const default: OsrMode = .on;
     const raw = env.get("WAMR_JIT_OSR") orelse return default;
     if (std.mem.eql(u8, raw, "force")) return .force;
     if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "true")) return .on;
