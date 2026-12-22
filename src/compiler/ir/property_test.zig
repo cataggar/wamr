@@ -13,6 +13,7 @@ const frl_dom = @import("forward_redundant_loads_dominator.zig");
 const property_options = @import("ir_property_options");
 
 test {
+    _ = @import("integer_width_test.zig");
     _ = @import("trap_order_test.zig");
 }
 

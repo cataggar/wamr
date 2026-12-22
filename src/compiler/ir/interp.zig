@@ -32,10 +32,15 @@ pub const Value = struct {
         return @bitCast(self.bits);
     }
 
+    /// What generated code reads when an instruction's operand type is `ty`:
+    /// only 64-bit instructions look at the upper half of a register.
+    fn operand(self: Value, ty: ir.IrType) u64 {
+        return if (ty == .i64) self.bits else @as(u32, @truncate(self.bits));
+    }
+
     fn normalized(self: Value) Value {
         return switch (self.ty) {
-            .i32 => .{ .ty = .i32, .bits = @as(u32, @truncate(self.bits)) },
-            .i64 => .{ .ty = .i64, .bits = self.bits },
+            .i32, .f32 => .{ .ty = self.ty, .bits = @as(u32, @truncate(self.bits)) },
             else => self,
         };
     }
@@ -319,19 +324,34 @@ fn execInst(machine: *Machine, inst: ir.Inst) !?Outcome {
         .add, .sub, .mul, .div_s, .div_u, .rem_s, .rem_u, .@"and", .@"or", .xor, .shl, .shr_s, .shr_u, .rotl, .rotr, .eq, .ne, .lt_s, .lt_u, .gt_s, .gt_u, .le_s, .le_u, .ge_s, .ge_u => |bin| {
             const lhs = try machine.getVReg(bin.lhs);
             const rhs = try machine.getVReg(bin.rhs);
-            const bits = try evalBinOp(inst.op, lhs.asI64(), rhs.asI64(), inst.type);
+            const bits = try evalBinOp(inst.op, @bitCast(lhs.operand(inst.type)), @bitCast(rhs.operand(inst.type)), inst.type);
             if (inst.dest) |d| try machine.setVReg(d, .{ .ty = resultTypeForBinOp(inst.op, inst.type), .bits = @bitCast(bits) });
         },
         .clz, .ctz, .popcnt, .eqz => |v| {
-            const x = try machine.getVReg(v);
+            const x = (try machine.getVReg(v)).operand(inst.type);
             const bits: u64 = switch (inst.op) {
-                .clz => if (inst.type == .i64) @clz(x.bits) else @clz(@as(u32, @truncate(x.bits))),
-                .ctz => if (inst.type == .i64) @ctz(x.bits) else @ctz(@as(u32, @truncate(x.bits))),
-                .popcnt => if (inst.type == .i64) @popCount(x.bits) else @popCount(@as(u32, @truncate(x.bits))),
-                .eqz => @intFromBool(x.bits == 0),
+                .clz => if (inst.type == .i64) @clz(x) else @clz(@as(u32, @truncate(x))),
+                .ctz => if (inst.type == .i64) @ctz(x) else @ctz(@as(u32, @truncate(x))),
+                .popcnt => @popCount(x),
+                .eqz => @intFromBool(x == 0),
                 else => unreachable,
             };
             if (inst.dest) |d| try machine.setVReg(d, .{ .ty = if (inst.op == .eqz) .i32 else inst.type, .bits = bits });
+        },
+        .wrap_i64, .extend_i32_u, .extend_i32_s, .extend8_s, .extend16_s, .extend32_s, .reinterpret, .f_neg, .f_abs => |v| {
+            const x = (try machine.getVReg(v)).bits;
+            const sign: u64 = if (inst.type == .f64) 1 << 63 else 1 << 31;
+            const bits: u64 = switch (inst.op) {
+                .wrap_i64, .extend_i32_u => @as(u32, @truncate(x)),
+                .extend_i32_s, .extend32_s => signExtend(i32, x),
+                .extend8_s => signExtend(i8, x),
+                .extend16_s => signExtend(i16, x),
+                .reinterpret => x,
+                .f_neg => x ^ sign,
+                .f_abs => x & ~sign,
+                else => unreachable,
+            };
+            if (inst.dest) |d| try machine.setVReg(d, .{ .ty = inst.type, .bits = bits });
         },
         .lea => |l| {
             const base = try machine.getVReg(l.base);
@@ -343,7 +363,7 @@ fn execInst(machine: *Machine, inst: ir.Inst) !?Outcome {
         },
         .select => |sel| {
             const cond = try machine.getVReg(sel.cond);
-            const chosen = if (cond.bits != 0) try machine.getVReg(sel.if_true) else try machine.getVReg(sel.if_false);
+            const chosen = if (cond.operand(.i32) != 0) try machine.getVReg(sel.if_true) else try machine.getVReg(sel.if_false);
             if (inst.dest) |d| try machine.setVReg(d, .{ .ty = inst.type, .bits = chosen.bits });
         },
         .local_get => |idx| {
@@ -358,7 +378,9 @@ fn execInst(machine: *Machine, inst: ir.Inst) !?Outcome {
             const base = try machine.getVReg(ld.base);
             try machine.checkBounds(base.bits, ld);
             const ptr = base.bits +% ld.offset;
-            if (inst.dest) |d| try machine.setVReg(d, try machine.readMem(ptr, ld.size, ld.sign_extend));
+            const value = try machine.readMem(ptr, ld.size, ld.sign_extend);
+            const ty = if (ld.size == 8) value.ty else inst.type;
+            if (inst.dest) |d| try machine.setVReg(d, .{ .ty = ty, .bits = value.bits });
         },
         .store => |st| {
             const base = try machine.getVReg(st.base);
@@ -369,10 +391,10 @@ fn execInst(machine: *Machine, inst: ir.Inst) !?Outcome {
         .br => |target| try machine.branchTo(target),
         .br_if => |bi| {
             const cond = try machine.getVReg(bi.cond);
-            try machine.branchTo(if (cond.bits != 0) bi.then_block else bi.else_block);
+            try machine.branchTo(if (cond.operand(.i32) != 0) bi.then_block else bi.else_block);
         },
         .br_table => |bt| {
-            const idx: usize = @truncate((try machine.getVReg(bt.index)).bits);
+            const idx: usize = @intCast((try machine.getVReg(bt.index)).operand(.i32));
             try machine.branchTo(if (idx < bt.targets.len) bt.targets[idx] else bt.default);
         },
         .ret => |maybe_v| {
@@ -404,6 +426,10 @@ fn execInst(machine: *Machine, inst: ir.Inst) !?Outcome {
         else => return .{ .unsupported = @tagName(inst.op) },
     }
     return null;
+}
+
+fn signExtend(comptime Narrow: type, x: u64) u64 {
+    return @bitCast(@as(i64, @as(Narrow, @truncate(@as(i64, @bitCast(x))))));
 }
 
 fn resultTypeForBinOp(op: ir.Inst.Op, operand_ty: ir.IrType) ir.IrType {
