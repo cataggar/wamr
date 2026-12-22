@@ -11,6 +11,7 @@
 //! until `TieringState.deinit`, and are guarded by `TieringState.queue_mutex`.
 
 const std = @import("std");
+const platform = @import("../../platform/platform.zig");
 const tiering = @import("tiering.zig");
 
 const TieringState = tiering.TieringState;
@@ -21,7 +22,7 @@ pub const Mode = enum {
     on,
     /// Testing aid: block the first poll of every loop header until its variant
     /// is compiled, and never promote whole functions, so each activation takes
-    /// the transfer deterministically.
+    /// the transfer deterministically unless it is too deep (`stackAllows`).
     force,
 };
 
@@ -52,6 +53,33 @@ const request_after_polls_promoted: u32 = 32;
 /// activation usually returns to the covered header first.
 const max_misses: u32 = 8;
 const max_variants: usize = 4;
+
+/// Share of the remaining native stack that transfers may use, as a divisor.
+const stack_share = 8;
+
+/// The stack this thread last polled on, and the shallowest address it did so at.
+threadlocal var stack: platform.StackBounds = .{ .low = 0, .high = 0 };
+threadlocal var stack_top: usize = 0;
+
+/// Whether a transfer may take `bytes` of native stack below `sp`.
+///
+/// A transfer keeps the baseline frame, so it always costs more stack than
+/// staying in baseline code. Checking just that this one fits would let the
+/// outer activations of a deep recursion use up what the inner ones need for
+/// their baseline frames. Instead, confine transfers to the top
+/// `1 / stack_share` of the stack below the shallowest poll. A live activation
+/// is shallower than anything polled after it transferred, so all live
+/// transfers share one such window and together add at most that much. The rest
+/// of the stack is below any continuation, whose prologue does not probe it.
+fn stackAllows(sp: usize, bytes: usize) bool {
+    if (sp < stack.low or sp >= stack.high) {
+        stack = platform.threadGetStackBounds() orelse return false;
+        stack_top = 0;
+        if (sp < stack.low or sp >= stack.high) return false;
+    }
+    stack_top = @max(stack_top, sp);
+    return stack_top - sp + bytes <= (stack_top - stack.low) / stack_share;
+}
 
 pub const CompileFn = *const fn (ctx: *anyopaque, local_idx: u32, loop_offset: u32) tiering.TierCompileError!LazyCompiledFunc;
 
@@ -113,8 +141,9 @@ pub const State = struct {
 
 /// Called by baseline code of `local_idx` whose countdown expired at
 /// `loop_offset`. Returns the OSR entry to jump to, or 0 to keep running
-/// baseline code until `activation.countdown` expires again.
-pub fn poll(ts: *TieringState, local_idx: u32, loop_offset: u32, activation: *Activation) usize {
+/// baseline code until `activation.countdown` expires again. `sp` is an address
+/// just below the baseline frame.
+pub fn poll(ts: *TieringState, local_idx: u32, loop_offset: u32, activation: *Activation, sp: usize) usize {
     const polls = activation.polls;
     activation.* = .{ .countdown = never, .polls = polls +| 1 };
 
@@ -155,6 +184,8 @@ pub fn poll(ts: *TieringState, local_idx: u32, loop_offset: u32, activation: *Ac
             }
         }
         activation.countdown = never;
+        // The frame does not move, so an activation that is too deep stays so.
+        if (!stackAllows(sp, 0)) return 0;
         if (!requestLocked(ts, allocator, variants, .{ .local_idx = local_idx, .loop_offset = loop_offset })) return 0;
     }
 
@@ -170,8 +201,10 @@ pub fn poll(ts: *TieringState, local_idx: u32, loop_offset: u32, activation: *Ac
         },
         .failed => return 0,
         .ready => {
+            const code = variant.code.?;
+            if (!stackAllows(sp, code.stack_bytes)) return 0;
             _ = ts.osr.transfers.fetchAdd(1, .monotonic);
-            return @intFromPtr(variant.code.?.addr);
+            return @intFromPtr(code.addr);
         },
     }
 }

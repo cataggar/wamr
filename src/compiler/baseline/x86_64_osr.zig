@@ -131,6 +131,12 @@ fn loadSlot(code: *CodeBuffer, state: FrameState, arg: usize, dst: Reg) !void {
     }
 }
 
+/// Bytes the thunk pushes for the OSR function's stack arguments.
+pub fn outgoingBytes(state: FrameState) u32 {
+    const args = state.locals.len + state.stack.len + @intFromBool(state.frame.has_hrp);
+    return @intCast((shadow_bytes + (args -| max_reg_args) * 8 + 15) & ~@as(usize, 15));
+}
+
 /// Emit the entry thunk. Returns the patch offset of its `call rel32`, which
 /// must be pointed at the OSR function.
 pub fn emitTransferThunk(code: *CodeBuffer, state: FrameState) !usize {
@@ -138,9 +144,8 @@ pub fn emitTransferThunk(code: *CodeBuffer, state: FrameState) !usize {
     const reg_args = @min(arg_count, max_reg_args);
     const hrp_in_reg = state.frame.has_hrp and arg_count < max_reg_args;
     const hrp_on_stack = state.frame.has_hrp and !hrp_in_reg;
-    const stack_args = arg_count - reg_args + @intFromBool(hrp_on_stack);
 
-    const outgoing: u32 = @intCast((shadow_bytes + stack_args * 8 + 15) & ~@as(usize, 15));
+    const outgoing = outgoingBytes(state);
     if (outgoing > 0) try code.subRegImm32(.rsp, @intCast(outgoing), true);
 
     for (reg_args..arg_count) |arg| {

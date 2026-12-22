@@ -54,6 +54,12 @@ pub const Plan = struct {
     func: types.WasmFunction,
     state: osr.FrameState,
 
+    /// Native stack a transfer takes below the baseline frame, given that of the
+    /// compiled continuation.
+    pub fn stackBytes(self: *const Plan, body_bytes: u32) u32 {
+        return osr.outgoingBytes(self.state) + body_bytes;
+    }
+
     /// Prefix the compiled continuation `body` with its transfer thunk. The
     /// thunk, at offset 0, is the OSR entry point.
     pub fn link(self: *const Plan, body: []const u8, allocator: Allocator) ![]u8 {

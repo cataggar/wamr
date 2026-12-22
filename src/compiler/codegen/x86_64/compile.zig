@@ -1316,6 +1316,8 @@ fn compileInst(
 pub const FuncCompileResult = struct {
     code: []u8,
     call_patches: []CallPatch,
+    /// Native stack from the return address to the bottom of the frame.
+    frame_bytes: u32,
     frame_attribution: ?PendingFrameAttribution = null,
 };
 
@@ -4395,6 +4397,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     return .{
         .code = try code.bytes.toOwnedSlice(allocator),
         .call_patches = try call_patches.toOwnedSlice(allocator),
+        .frame_bytes = frame_size + (callee_save_count + 2) * 8,
         .frame_attribution = pending_frame_attribution,
     };
 }

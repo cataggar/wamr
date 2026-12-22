@@ -711,6 +711,55 @@ test "destroying an instance with an OSR compile pending reclaims everything" {
     try check.verify();
 }
 
+test "OSR leaves a deep recursion enough native stack" {
+    if (comptime !supported or builtin.single_threaded) return error.SkipZigTest;
+    const recurse =
+        \\  (loop $l
+        \\    (local.set $sum (i32.add (local.get $sum) (local.get $i)))
+        \\    (br_if $l (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+        \\  (if (local.get $n) (then (local.set $sum (i32.add (local.get $sum)
+        \\    (call $f (i32.sub (local.get $n) (i32.const 1)))))))
+        \\  (local.get $sum)))
+    ;
+    const signature = "(module (func $f (export \"run\") (param $n i32) (result i32) (local $sum i32) (local $i i32) ";
+    const Case = struct {
+        wat: []const u8,
+        iterations: i32,
+        depth: i32,
+        transfers: bool = true,
+        result: anyerror!void = {},
+
+        fn main(self: *@This()) void {
+            self.result = self.check();
+        }
+
+        fn check(self: *const @This()) !void {
+            const wasm = try assemble(self.wat);
+            defer gpa.free(wasm);
+            var run = try Run.init(wasm, 1, .force, .{});
+            defer run.deinit();
+            const got = try execute(run.inst, wasm, "run", &.{.{ .i32 = self.depth }});
+            const per_level = @divExact(self.iterations * (self.iterations + 1), 2);
+            try std.testing.expectEqual(@as(u64, @intCast((self.depth + 1) * per_level)), got.?[0]);
+            // The outer activations transferred, the inner ones declined.
+            try std.testing.expectEqual(self.transfers, run.transfers() > 0);
+            try std.testing.expect(run.transfers() < self.depth);
+        }
+    };
+    const unused: [400][4]u8 = comptime @splat("i64 ".*);
+    // Windows cannot take more than one guard page of stack at once.
+    const large_declined = builtin.os.tag == .windows;
+    var cases = [_]Case{
+        .{ .wat = signature ++ "(local " ++ comptime std.mem.sliceAsBytes(&unused) ++ ") (local.set $i (i32.const 1))" ++ recurse, .iterations = 1, .depth = 150, .transfers = !large_declined },
+        .{ .wat = signature ++ "(local.set $i (i32.const 30))" ++ recurse, .iterations = 30, .depth = 3000 },
+    };
+    for (&cases) |*case| {
+        const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Case.main, .{case});
+        thread.join();
+        try case.result;
+    }
+}
+
 test "forced OSR waits for the compile of another loop in the same function" {
     if (comptime !supported or builtin.single_threaded) return error.SkipZigTest;
     const wasm = try assemble(

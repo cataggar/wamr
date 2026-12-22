@@ -10,7 +10,7 @@ OSR exists only where the baseline tier does: x86_64, `-Djit=true`, `WAMR_JIT_TI
 |---|---|
 | unset, `on`, `1`, `true` | on |
 | `off`, `0`, `false`, empty | off: the pre-OSR shared hotness counter at outermost loop headers |
-| `force` | testing aid: every activation blocks at its `WAMR_JIT_TIER1_THRESHOLD`-th loop header until the variant is compiled, then transfers; whole functions are never promoted |
+| `force` | testing aid: every activation blocks at its `WAMR_JIT_TIER1_THRESHOLD`-th loop header until the variant is compiled, then transfers unless it is too deep (see [Native stack](#native-stack)); whole functions are never promoted |
 
 Values are case-insensitive. Anything else prints a warning and means the default.
 
@@ -41,7 +41,19 @@ Globals, memory contents and tables are never cached by baseline code. `rbx` is 
 
 A non-zero poll result is the address of a thunk entered in exactly that state. The thunk loads each slot at the width of its type (so 32-bit values arrive zero-extended), passes all locals and then all operand-stack entries using the normal Wasm calling convention (which carries floats in general-purpose registers and stack slots, wherever optimized code keeps them later), calls the OSR function, unwinds the *baseline* frame and returns to the original caller with `rax` untouched.
 
-The baseline frame is therefore kept until the optimized continuation returns. That costs up to one baseline frame plus its argument area (each under 4 KiB) for each activation that transfers, and buys a lot: there is no transfer buffer to share between threads or recursive activations, stack arguments and the hidden return pointer stay valid, and Win64 shadow space needs no special case. Traps and cancellation unwind with `longjmp` and never see the difference.
+The baseline frame is therefore kept until the optimized continuation returns. That costs stack (see below) and buys a lot: there is no transfer buffer to share between threads or recursive activations, stack arguments and the hidden return pointer stay valid, and Win64 shadow space needs no special case. Traps and cancellation unwind with `longjmp` and never see the difference.
+
+## Native stack
+
+An activation that transfers holds its baseline frame and the stack arguments (each under 4 KiB) on top of the optimized frame, which is at least 520 bytes. A recursive function whose every activation transfers would therefore reach a much smaller depth than in baseline code.
+
+Checking that each transfer fits does not prevent this: the outer activations would use up the space that the inner ones still need for their baseline frames. Instead, a transfer must fit, with its arguments and optimized frame, into the top eighth of the stack below the shallowest activation that polled on the thread. Anything polled after a transfer is deeper than it, so all live transfers share that one eighth, and together they add at most that much. An activation too deep to transfer stays in baseline code and stops polling.
+
+The other seven eighths lie below every continuation when it starts. Its prologue does not probe the stack, but it cannot step over the guard page. Windows also needs each new page touched in order, so there a transfer that takes 3584 bytes or more is declined.
+
+The stack bounds come from the system the first time a thread wants to transfer. Without them (for example, no `/proc` in a static Linux build) OSR stays in baseline code.
+
+This limits only what OSR adds. A stack overflow in guest code is still fatal, and Tier-1 has the same large frames: once a small recursive function has been promoted, it reaches about a sixth of its baseline depth.
 
 ## Continuations
 

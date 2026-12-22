@@ -23,6 +23,8 @@ pub const TierCompileError = error{
 pub const LazyCompiledFunc = struct {
     addr: [*]const u8,
     size: usize,
+    /// Native stack an OSR variant takes below the baseline frame it leaves.
+    stack_bytes: u32 = 0,
 
     pub fn contains(self: LazyCompiledFunc, addr: usize) bool {
         return addr -% @intFromPtr(self.addr) < self.size;

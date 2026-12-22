@@ -1980,7 +1980,7 @@ pub fn osrPollHelper(
         if (local_idx < ts.slots.len and local_idx < ts.hot_counters.len) {
             const in_module_code = if (inst.code_base) |base| caller -% @intFromPtr(base) < inst.code_size else false;
             if (in_module_code or ts.ownsLazyBaseline(local_idx, caller)) {
-                return tiering_mod.osr.poll(ts, local_idx, loop_offset, activation);
+                return tiering_mod.osr.poll(ts, local_idx, loop_offset, activation, @frameAddress());
             }
         }
     }

@@ -631,14 +631,20 @@ pub const TieringDriver = struct {
             ja,
         ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CodeMappingFailed;
         const code = if (osr_plan) |*p| try p.link(ssa_res.code, ja) else ssa_res.code;
+        const stack_bytes = if (osr_plan) |*p| p.stackBytes(ssa_res.frame_bytes) else 0;
+        // Windows grows the stack one guard page at a time, and optimized
+        // prologues do not probe. Do not let a transfer step over that page.
+        if (builtin.os.tag == .windows and stack_bytes >= baseline_stack.max_baseline_frame_bytes) return error.CodeMappingFailed;
 
         if (self.isShuttingDown()) return error.CodeMappingFailed;
 
-        return aot_runtime.mapTrackedExecutableCode(code) catch |err| switch (err) {
+        var mapped = aot_runtime.mapTrackedExecutableCode(code) catch |err| return switch (err) {
             error.CodeBudgetExceeded => error.CodeBudgetExceeded,
             error.OutOfMemory => error.OutOfMemory,
             else => error.CodeMappingFailed,
         };
+        mapped.stack_bytes = stack_bytes;
+        return mapped;
     }
 
     fn destroyCtxFn(ctx_opaque: *anyopaque) void {
