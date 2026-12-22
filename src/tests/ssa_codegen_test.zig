@@ -127,3 +127,16 @@ test "SSA codegen: LICM keeps values of a nested loop's new preheader below it" 
         \\    (i64.add (local.get $out) (local.get $x))))
     , &.{8}, &.{-49177470});
 }
+
+test "SSA codegen: chains of widening and float sign folds keep their value" {
+    try expectRun(
+        \\(module (func (export "run") (param $x i64) (result i64 i64 i64 i64)
+        \\  (local $i i32) (local $f f64)
+        \\  (local.set $i (i32.wrap_i64 (local.get $x)))
+        \\  (local.set $f (f64.convert_i64_s (local.get $x)))
+        \\  (i64.extend_i32_s (i32.wrap_i64 (i64.extend_i32_u (i32.wrap_i64 (i64.extend_i32_s (local.get $i))))))
+        \\  (i64.trunc_f64_s (f64.neg (f64.neg (f64.neg (f64.neg (local.get $f))))))
+        \\  (i64.trunc_f64_s (f64.neg (f64.neg (f64.neg (local.get $f)))))
+        \\  (i64.trunc_f64_s (f64.abs (f64.neg (f64.neg (f64.abs (f64.abs (local.get $f)))))))))
+    , &.{-7}, &.{ -7, -7, 7, 7 });
+}

@@ -6110,17 +6110,9 @@ pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !boo
         }
     }
 
-    const Rewrite = struct {
-        blk: ir.BlockId,
-        ii: u32,
-        wrap_dest: ir.VReg,
-        inner_src: ir.VReg,
-    };
-    var rewrites = std.ArrayList(Rewrite).empty;
-    defer rewrites.deinit(allocator);
-
-    for (func.blocks.items, 0..) |block, bi| {
-        for (block.instructions.items, 0..) |inst, ii| {
+    // Rewrite in place: a producer's operand may be a value replaced earlier.
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |*inst| {
             const wrap_dest = inst.dest orelse continue;
             const wrap_src = switch (inst.op) {
                 .wrap_i64 => |v| v,
@@ -6133,20 +6125,10 @@ pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !boo
                 .extend_i32_s, .extend_i32_u => |v| v,
                 else => continue,
             };
-            try rewrites.append(allocator, .{
-                .blk = @intCast(bi),
-                .ii = @intCast(ii),
-                .wrap_dest = wrap_dest,
-                .inner_src = inner_src,
-            });
+            replaceVReg(func, wrap_dest, inner_src);
+            inst.op = .{ .iconst_32 = 0 };
+            changed = true;
         }
-    }
-
-    for (rewrites.items) |r| {
-        replaceVReg(func, r.wrap_dest, r.inner_src);
-        const inst = &func.blocks.items[r.blk].instructions.items[r.ii];
-        inst.op = .{ .iconst_32 = 0 };
-        changed = true;
     }
     return changed;
 }
@@ -6188,19 +6170,9 @@ pub fn foldFloatUnaryIdempotents(func: *ir.IrFunction, allocator: std.mem.Alloca
         }
     }
 
-    const Action = enum { replace_with_inner_src, replace_with_inner_dest, rewrite_operand };
-    const Rewrite = struct {
-        action: Action,
-        outer_blk: ir.BlockId,
-        outer_ii: u32,
-        outer_dest: ir.VReg,
-        new_vreg: ir.VReg, // replacement / new operand
-    };
-    var rewrites = std.ArrayList(Rewrite).empty;
-    defer rewrites.deinit(allocator);
-
-    for (func.blocks.items, 0..) |block, bi| {
-        for (block.instructions.items, 0..) |inst, ii| {
+    // Rewrite in place: a producer's operand may be a value replaced earlier.
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |*inst| {
             const outer_dest = inst.dest orelse continue;
             const outer_src: ir.VReg = switch (inst.op) {
                 .f_neg, .f_abs => |v| v,
@@ -6208,65 +6180,21 @@ pub fn foldFloatUnaryIdempotents(func: *ir.IrFunction, allocator: std.mem.Alloca
             };
             const pb = def_block.get(outer_src) orelse continue;
             const pi = def_idx.get(outer_src) orelse continue;
-            const producer = func.blocks.items[pb].instructions.items[pi];
-            const producer_dest = producer.dest orelse continue;
-
-            switch (inst.op) {
-                .f_neg => {
-                    // f_neg(f_neg(x)) -> x
-                    if (producer.op == .f_neg) {
-                        const inner_src = producer.op.f_neg;
-                        try rewrites.append(allocator, .{
-                            .action = .replace_with_inner_src,
-                            .outer_blk = @intCast(bi),
-                            .outer_ii = @intCast(ii),
-                            .outer_dest = outer_dest,
-                            .new_vreg = inner_src,
-                        });
-                    }
+            const replacement: ir.VReg = switch (func.blocks.items[pb].instructions.items[pi].op) {
+                .f_neg => |x| if (inst.op == .f_neg) x else {
+                    // f_abs(f_neg(x)) -> f_abs(x)
+                    inst.op = .{ .f_abs = x };
+                    changed = true;
+                    continue;
                 },
-                .f_abs => {
-                    if (producer.op == .f_abs) {
-                        // f_abs(f_abs(x)) -> f_abs(x): same value as
-                        // inner; redirect consumers of outer to inner.
-                        try rewrites.append(allocator, .{
-                            .action = .replace_with_inner_dest,
-                            .outer_blk = @intCast(bi),
-                            .outer_ii = @intCast(ii),
-                            .outer_dest = outer_dest,
-                            .new_vreg = producer_dest,
-                        });
-                    } else if (producer.op == .f_neg) {
-                        // f_abs(f_neg(x)) -> f_abs(x): rewrite this
-                        // f_abs's operand to skip the inner f_neg.
-                        const inner_src = producer.op.f_neg;
-                        try rewrites.append(allocator, .{
-                            .action = .rewrite_operand,
-                            .outer_blk = @intCast(bi),
-                            .outer_ii = @intCast(ii),
-                            .outer_dest = outer_dest,
-                            .new_vreg = inner_src,
-                        });
-                    }
-                },
-                else => unreachable,
-            }
+                .f_abs => if (inst.op == .f_abs) outer_src else continue,
+                else => continue,
+            };
+            replaceVReg(func, outer_dest, replacement);
+            // Neutralise the outer; DCE drops it.
+            inst.op = .{ .iconst_32 = 0 };
+            changed = true;
         }
-    }
-
-    for (rewrites.items) |r| {
-        const inst = &func.blocks.items[r.outer_blk].instructions.items[r.outer_ii];
-        switch (r.action) {
-            .replace_with_inner_src, .replace_with_inner_dest => {
-                replaceVReg(func, r.outer_dest, r.new_vreg);
-                // Neutralise the outer; DCE drops it.
-                inst.op = .{ .iconst_32 = 0 };
-            },
-            .rewrite_operand => {
-                inst.op = .{ .f_abs = r.new_vreg };
-            },
-        }
-        changed = true;
     }
     return changed;
 }
