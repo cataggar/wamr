@@ -153,7 +153,7 @@ fn invokeAotAarch64() callconv(.naked) void {
     );
 }
 
-fn invokeRawFrame(addr: [*]const u8, vmctx: *runtime.VmCtx, ctx: *anyopaque) void {
+fn invokeRawFrame(addr: [*]const u8, vmctx: *runtime.VmCtx, ctx: *anyopaque) callconv(.c) void {
     const frame: *CallFrame = @ptrCast(@alignCast(ctx));
     frame.addr = @intFromPtr(addr);
     frame.vmctx = @intFromPtr(vmctx);

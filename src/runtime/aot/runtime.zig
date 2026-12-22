@@ -4722,9 +4722,6 @@ pub fn callFuncScalar(
     results_out: []ScalarResult,
 ) ScalarCallError![]const ScalarResult {
     if (comptime !can_execute_native) return error.UnsupportedArchitecture;
-    const call_thread_context = execution_context.current() orelse &inst.thread_context;
-    var execution_scope = call_thread_context.enter();
-    defer execution_scope.deinit();
 
     if (param_types.len != args.len) return error.ArgCountMismatch;
     if (param_types.len > MaxScalarArgs) return error.UnsupportedSignature;
@@ -4752,7 +4749,7 @@ pub fn callFuncScalar(
     const ScalarCtx = struct {
         raw_args: []const u64,
         result: u64 = 0,
-        fn invoke(addr: [*]const u8, vmctx: *VmCtx, ctx_ptr: *anyopaque) void {
+        fn invoke(addr: [*]const u8, vmctx: *VmCtx, ctx_ptr: *anyopaque) callconv(.c) void {
             const sc: *@This() = @ptrCast(@alignCast(ctx_ptr));
             sc.result = invokeScalarCallable(addr, vmctx, sc.raw_args);
         }
@@ -4770,11 +4767,13 @@ pub fn callFuncScalar(
 
 /// Execute `invoke_fn(addr, vmctx, ctx)` under the full AOT execution guard:
 /// lazy-JIT resolution, globals slab sync, guard-page range, Windows VEH, and POSIX trap_jmp.
+/// The callback crosses a runtime ABI boundary and must use the platform C ABI;
+/// Win64's nonvolatile register contract is stricter than Zig's internal ABI.
 pub fn runGuardedAotCall(
     inst: *AotInstance,
     func_idx: u32,
     ctx: *anyopaque,
-    invoke_fn: *const fn ([*]const u8, *VmCtx, *anyopaque) void,
+    invoke_fn: *const fn ([*]const u8, *VmCtx, *anyopaque) callconv(.c) void,
 ) RuntimeError!*AotInstance {
     if (comptime !can_execute_native) return error.UnsupportedArchitecture;
     const call_thread_context = execution_context.current() orelse &inst.thread_context;
