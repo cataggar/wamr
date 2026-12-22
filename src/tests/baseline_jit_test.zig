@@ -1079,6 +1079,24 @@ test "#1138: retained pre-promotion funcref still reverse-resolves and works wit
     try std.testing.expectEqual(@as(i32, 61), try callI32(run.inst, "use_saved_via_table", &.{.i32}, &.{.{ .i32 = 20 }}));
 }
 
+test "Tier-1 code keeps the cancellation polls of an instance compiled with them" {
+    if (comptime !is_x86_64) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+
+    const wasm = try buildRichFixture(gpa);
+    defer gpa.free(wasm);
+
+    var run = try LoadedRun.init(gpa, wasm, .{ .jit_tier = .tiered, .cancel_points = true });
+    defer run.deinit();
+    try jit_tiering.attachTiering(run.inst, wasm, .{ .tier1_threshold = 2 }, gpa);
+    for (0..4) |_| _ = try callI32(run.inst, "sum_loop", &.{.i32}, &.{.{ .i32 = 10 }});
+    run.inst.tiering.waitForIdle();
+    try std.testing.expectEqual(aot_runtime.TierState.tier1_ready, run.inst.tiering.slotState(0));
+
+    run.inst.requestCancel();
+    try std.testing.expectError(error.WasmTrap, callI32(run.inst, "sum_loop", &.{.i32}, &.{.{ .i32 = 10 }}));
+}
+
 test "#1138: lazy deferred functions always emit distinct non-aliasing entry stubs" {
     if (comptime !is_x86_64) return error.SkipZigTest;
     const gpa = std.testing.allocator;

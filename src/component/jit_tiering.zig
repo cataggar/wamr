@@ -392,6 +392,8 @@ pub const TieringDriver = struct {
     owns_wasm_bytes: bool,
     verify_mode: verifier.VerifyMode,
     enable_tier1: bool,
+    /// The instance's eager code polls for cancellation, so every tier must.
+    cancel_points: bool,
     shutting_down: *const std.atomic.Value(bool),
 
     tier0_mutex: platform.Mutex = .init,
@@ -427,7 +429,7 @@ pub const TieringDriver = struct {
         self.tier0_module = mod;
         self.tier0_global_offsets = goffs;
         self.tier0_guard_page = hostGuardPageBoundsElision(&mod);
-        self.tier0_cancel_points = moduleUsesThreads(&mod);
+        self.tier0_cancel_points = self.cancel_points or moduleUsesThreads(&mod);
     }
 
     fn ensureWorkerParsed(self: *TieringDriver) aot_runtime.TierCompileError!void {
@@ -442,7 +444,7 @@ pub const TieringDriver = struct {
         self.worker_module = mod;
         self.worker_global_offsets = goffs;
         self.worker_guard_page = hostGuardPageBoundsElision(&mod);
-        self.worker_cancel_points = moduleUsesThreads(&mod);
+        self.worker_cancel_points = self.cancel_points or moduleUsesThreads(&mod);
     }
 
     fn compileTier0Fn(ctx_opaque: *anyopaque, local_idx: u32) aot_runtime.TierCompileError!aot_runtime.LazyCompiledFunc {
@@ -591,6 +593,7 @@ pub fn attachTiering(
         .owns_wasm_bytes = !opts.borrow_wasm_bytes,
         .verify_mode = opts.verify_mode,
         .enable_tier1 = allow_tier1,
+        .cancel_points = inst.module.hasCancelPoints(),
         .shutting_down = &inst.tiering.shutting_down,
     };
 
