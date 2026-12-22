@@ -42,9 +42,8 @@ const empty: CachedFunction = .{ .ir_sha256 = @splat(0), .code = &.{}, .call_pat
 /// Whether `options` ask for output or accounting that follows function order.
 /// Such runs use the calling thread only.
 fn needsFunctionOrder(options: anytype) bool {
-    const Options = @TypeOf(options);
-    if (@hasField(Options, "control") and options.control != null) return true;
-    if (@hasField(Options, "allocator_trace_func10") and options.allocator_trace_func10) return true;
+    if (options.control != null) return true;
+    if (@hasField(@TypeOf(options), "allocator_trace_func10") and options.allocator_trace_func10) return true;
     return options.codegen_timing.enabled or options.spill_metric.enabled or options.frame_attribution.enabled;
 }
 

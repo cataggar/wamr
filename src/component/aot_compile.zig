@@ -520,6 +520,7 @@ pub fn compileCoreWasmCached(
     const compiled: codegen_cache.CompileResultCached = switch (target_arch) {
         .aarch64 => aarch64_compile.compileModuleCachedWithOptions(&ir_module, if (opts.fuel_points or opts.cancel_points) null else cache_ctx.reuse, allocator, .{
             .jobs = opts.jobs,
+            .control = opts.control,
             .cancel_points = opts.cancel_points,
             .fuel_points = opts.fuel_points,
             .codegen_timing = opts.codegen_timing,
@@ -528,8 +529,10 @@ pub fn compileCoreWasmCached(
             .module_idx = opts.module_idx,
             .lazy_skip = lazy_skip,
             .guard_page_bounds_elision = guard_page_bounds_elision,
-        }) catch
-            return error.CoreCompileFailed,
+        }) catch |err| switch (err) {
+            error.CompileCancelled, error.CompileLimitExceeded, error.CodeLimitExceeded, error.ClockFailed => return @errorCast(err),
+            else => return error.CoreCompileFailed,
+        },
         .x86_64 => x86_64_compile.compileModuleCachedWithOptions(&ir_module, if (opts.fuel_points or opts.cancel_points) null else cache_ctx.reuse, allocator, .{
             .jobs = opts.jobs,
             .control = opts.control,

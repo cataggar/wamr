@@ -114,3 +114,86 @@ test "a codegen cache reuses the same functions at every job count" {
         try testing.expectEqualSlices(u8, expected, actual);
     }
 }
+
+const Options = wamr.component_aot_compile.PrecompileOptions;
+const Control = std.meta.Child(std.meta.Child(@FieldType(Options, "control")));
+const Metrics = std.meta.Child(std.meta.Child(@FieldType(Options, "metrics")));
+
+/// Interrupts a compile at the `stop_after`th poll of codegen.
+const Interrupter = struct {
+    stop_after: u32,
+    by_deadline: bool,
+    metrics: Metrics = .{},
+    codegen_polls: u32 = 0,
+    strays: u32 = 0,
+
+    const deadline = 1000;
+    threadlocal var is_caller = false;
+
+    fn cancelled(context: ?*anyopaque) bool {
+        const self: *Interrupter = @ptrCast(@alignCast(context.?));
+        if (!is_caller) _ = @atomicRmw(u32, &self.strays, .Add, 1, .monotonic);
+        // Set once optimization is over; the next poll belongs to codegen.
+        if (self.metrics.optimize_ns == null) return false;
+        self.codegen_polls += 1;
+        return !self.by_deadline and self.codegen_polls == self.stop_after;
+    }
+
+    fn now(context: ?*anyopaque) error{ClockFailed}!u64 {
+        const self: *Interrupter = @ptrCast(@alignCast(context.?));
+        return if (self.by_deadline and self.codegen_polls >= self.stop_after) deadline else 1;
+    }
+
+    fn control(self: *Interrupter) Control {
+        return .{
+            .context = self,
+            .cancelled = cancelled,
+            .monotonic_ns = now,
+            .deadline_ns = deadline,
+            .remaining_polls = 1_000_000,
+        };
+    }
+};
+
+test "a control interrupts codegen between functions at any job count" {
+    var wasm = try buildModule();
+    defer wasm.deinit(allocator);
+    Interrupter.is_caller = true;
+    defer Interrupter.is_caller = false;
+    const compile = wamr.component_aot_compile.compileCoreWasm;
+    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| for ([_]u32{ 1, 8 }) |jobs| {
+        for ([_]bool{ false, true }) |by_deadline| {
+            var interrupter: Interrupter = .{ .stop_after = 5, .by_deadline = by_deadline };
+            var control = interrupter.control();
+            try testing.expectError(error.CompileCancelled, compile(allocator, wasm.items, .{
+                .target_arch = target,
+                .jobs = jobs,
+                .control = &control,
+                .metrics = &interrupter.metrics,
+            }));
+            try testing.expectEqual(5, interrupter.codegen_polls);
+            try testing.expectEqual(0, interrupter.metrics.code_bytes);
+            try testing.expectEqual(0, interrupter.strays);
+        }
+
+        var plain: Interrupter = .{ .stop_after = std.math.maxInt(u32), .by_deadline = false };
+        var generous = plain.control();
+        const expected = try compile(allocator, wasm.items, .{ .target_arch = target });
+        defer allocator.free(expected);
+        const actual = try compile(allocator, wasm.items, .{
+            .target_arch = target,
+            .jobs = jobs,
+            .control = &generous,
+            .metrics = &plain.metrics,
+        });
+        defer allocator.free(actual);
+        try testing.expectEqualSlices(u8, expected, actual);
+        try testing.expectEqual(0, plain.strays);
+
+        var small = plain.control();
+        small.max_code_bytes = plain.metrics.code_bytes / 2;
+        try testing.expectError(error.CodeLimitExceeded, compile(allocator, wasm.items, .{ .target_arch = target, .jobs = jobs, .control = &small }));
+        var brief: Control = .{ .remaining_polls = 1 };
+        try testing.expectError(error.CompileLimitExceeded, compile(allocator, wasm.items, .{ .target_arch = target, .jobs = jobs, .control = &brief }));
+    };
+}

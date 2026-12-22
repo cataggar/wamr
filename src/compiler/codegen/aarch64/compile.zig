@@ -587,6 +587,8 @@ pub const CallPatch = struct {
 };
 
 pub const CompileOptions = struct {
+    /// Polled before each function; also bounds the size of the emitted code.
+    control: ?*@import("../../control.zig").Control = null,
     /// #616/#963: emit a `VmCtx.cancel_flag` poll at function entry and every
     /// loop header so recursive and iterative guest work both have an
     /// interruption point when the thread group terminates. Enabled only for
@@ -645,8 +647,8 @@ pub const CompileOptions = struct {
     /// hardware page faults trap out-of-bounds accesses.
     guard_page_bounds_elision: bool = false,
     /// Threads that may compile functions side by side, including the calling
-    /// one. More than one requires a thread-safe allocator. Diagnostic options
-    /// keep all work on the calling thread.
+    /// one. More than one requires a thread-safe allocator. `control` and
+    /// diagnostic options keep all work on the calling thread.
     jobs: u32 = 1,
     /// #778: native-codegen timing diagnostics. aarch64 reports per-function
     /// totals + a module summary (no x86_64-style setup/liveness/regalloc
@@ -12414,6 +12416,7 @@ pub fn compileModuleCachedWithOptions(
     var scratch = ScratchArena.init(allocator);
     defer scratch.deinit();
     for (ir_module.functions.items, 0..) |func, fi| {
+        if (options.control) |c| try c.function(&func);
         const func_base: u32 = @intCast(all_code.items.len);
         try offsets.append(allocator, func_base);
         const frame_attr_live = options.frame_attribution.shouldEmit(
@@ -12487,6 +12490,10 @@ pub fn compileModuleCachedWithOptions(
             stats.reused += 1;
             mod_reused += 1;
         } else {
+            if (options.control) |c| {
+                if (entry.code.len > c.max_code_bytes or all_code.items.len > c.max_code_bytes - entry.code.len)
+                    return error.CodeLimitExceeded;
+            }
             stats.recompiled += 1;
             mod_compiled += 1;
         }
