@@ -338,6 +338,30 @@ test "AOT trap order: hoisted loop loads" {
     );
 }
 
+test "AOT trap order: values hoisted out of nested loops" {
+    try expectScriptPasses("nested-loops",
+        \\;; An inner loop entered from both arms of an if shares a constant with the
+        \\;; rest of the outer loop.
+        \\(module (memory 1 1)
+        \\  (func (export "nest") (param $p i32) (param $n i32) (param $m i32) (result i32)
+        \\    (local $i i32) (local $s i32)
+        \\    (loop $outer
+        \\      (if (i32.and (local.get $n) (i32.const 1))
+        \\        (then (local.set $i (i32.const 0)) (i32.store offset=100 (local.get $p) (i32.const 1)))
+        \\        (else (local.set $i (i32.const 1)) (i32.store offset=104 (local.get $p) (i32.const 1)) (i32.store offset=108 (local.get $p) (i32.const 1))))
+        \\      (loop $inner
+        \\        (local.set $s (i32.add (local.get $s) (i32.xor (local.get $i) (i32.const 24))))
+        \\        (i32.store offset=200 (local.get $p) (local.get $s))
+        \\        (br_if $inner (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $m))))
+        \\      (i32.store (i32.mul (local.get $p) (i32.const 24)) (local.get $s))
+        \\      (br_if $outer (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load (local.get 0))))
+        \\(assert_return (invoke "nest" (i32.const 16) (i32.const 3) (i32.const 2)) (i32.const 123))
+        \\(assert_return (invoke "peek" (i32.const 384)) (i32.const 123))
+    );
+}
+
 test "AOT trap order: dead stores" {
     try expectScriptPasses("dead-stores",
         \\;; A trap between the two stores exposes the first.

@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const ir = @import("ir.zig");
+const analysis = @import("analysis.zig");
 const passes = @import("passes.zig");
+const verifier = @import("verifier.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
 
 /// A function whose entry block starts by reading its parameters into `p` and `q`.
@@ -107,6 +109,45 @@ test "hoistLoopInvariantCode: a plain load stays behind an atomic load" {
     try f.add(1, .{ .br_if = .{ .cond = flag, .then_block = 2, .else_block = 1 } });
     try f.add(2, .{ .ret = null });
     try std.testing.expect(!try passes.hoistLoopInvariantCode(&f.func, allocator));
+}
+
+test "hoistLoopInvariantCode: nothing leaves an unreachable loop block" {
+    // Tail duplication leaves blocks like the last one behind. Its operand is
+    // defined after the loop, so hoisting its `add` would use an unset vreg.
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 5);
+    defer f.func.deinit();
+    try f.add(0, .{ .br = 1 });
+    try f.add(1, .{ .br = 2 });
+    try f.add(2, .{ .br_if = .{ .cond = Fixture.q, .then_block = 1, .else_block = 3 } });
+    const after = try f.def(3, .{ .iconst_32 = 1 });
+    try f.add(3, .{ .ret = null });
+    _ = try f.def(4, .{ .add = .{ .lhs = after, .rhs = after } });
+    try f.add(4, .{ .br = 2 });
+    try std.testing.expect(!try passes.hoistLoopInvariantCode(&f.func, allocator));
+}
+
+test "hoistLoopInvariantCode: an inner loop's new preheader is part of the outer loop" {
+    // The constant moves from the inner loop (block 4) to a preheader created
+    // inside the outer loop. It is still not available before the outer loop,
+    // so the `add` in block 5 has to stay.
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 7);
+    defer f.func.deinit();
+    try f.add(0, .{ .br = 1 });
+    try f.add(1, .{ .br_if = .{ .cond = Fixture.q, .then_block = 2, .else_block = 3 } });
+    try f.add(2, .{ .br = 4 });
+    try f.add(3, .{ .br = 4 });
+    const eight = try f.def(4, .{ .iconst_32 = 8 });
+    try f.add(4, .{ .br_if = .{ .cond = Fixture.q, .then_block = 4, .else_block = 5 } });
+    const address = try f.def(5, .{ .add = .{ .lhs = Fixture.p, .rhs = eight } });
+    try f.add(5, .{ .store = .{ .base = address, .offset = 0, .size = 4, .val = Fixture.q } });
+    try f.add(5, .{ .br_if = .{ .cond = Fixture.q, .then_block = 1, .else_block = 6 } });
+    try f.add(6, .{ .ret = null });
+
+    try std.testing.expect(try passes.hoistLoopInvariantCode(&f.func, allocator));
+    try analysis.refreshBlockPredecessors(&f.func, allocator);
+    try verifier.verifyFunction(&f.func, 0, .after_each_pass, allocator);
 }
 
 test "load forwarding keeps a load whose check covers later accesses" {

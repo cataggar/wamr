@@ -4620,6 +4620,9 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
         hoist_loop: while (any) {
             any = false;
             for (loop.blocks) |bid| {
+                // A dead block that still branches into the loop belongs to
+                // it, but its operands need not dominate the preheader.
+                if (dom.idom[bid] == null) continue;
                 var block = &func.blocks.items[bid];
                 var on_entry_path = std.mem.indexOfScalar(ir.BlockId, entry_path.items, bid) != null;
                 var i: usize = 0;
@@ -4694,7 +4697,10 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                     const ph_block = &func.blocks.items[ph];
                     try ph_block.instructions.insert(ph_block.allocator, ph_block.instructions.items.len - 1, inst);
                     _ = block.instructions.orderedRemove(i);
-                    if (inst.dest) |d| try def_block.put(d, ph);
+                    // A synthesized preheader is in no loop's block list, not
+                    // even an enclosing one's. Record the header's immediate
+                    // dominator: it is in every loop the preheader is in.
+                    if (inst.dest) |d| try def_block.put(d, dom.idom[loop.header].?);
                     any = true;
                     changed = true;
                 }

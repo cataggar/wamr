@@ -85,3 +85,45 @@ test "SSA codegen: a loop phi does not overwrite its initial value used after th
         \\  (local.get $init) (local.get $last)))
     , &.{ 1, 5 }, &.{ 63, 7 });
 }
+
+test "SSA codegen: LICM does not hoist a use above a definition outside the loop" {
+    // Folding `(if (i32.const 1))` leaves the second `i64.ctz` in an unreachable
+    // block of the loop, while its operand is defined on the path that returns.
+    try expectRun(
+        \\(module (func (export "run") (param $x i64) (param $n i64) (result i64)
+        \\  (local $y i64) (local $acc i64)
+        \\  (loop $l
+        \\    (if (i64.eqz (i64.rem_u (local.get $n) (i64.const 3)))
+        \\      (then
+        \\        (local.set $y (i64.popcnt (local.get $x)))
+        \\        (if (i32.const 1) (then (return (i64.ctz (local.get $y)))))
+        \\        (local.set $acc (i64.ctz (local.get $y)))))
+        \\    (br_if $l (i32.wrap_i64 (local.tee $n (i64.sub (local.get $n) (i64.const 1))))))
+        \\  (local.get $acc)))
+    , &.{ 0xf0, 5 }, &.{2});
+}
+
+test "SSA codegen: LICM keeps values of a nested loop's new preheader below it" {
+    // The f64 constant is hoisted out of the inner loop first; its use after
+    // that loop must not then be hoisted above it.
+    try expectRun(
+        \\(module (memory 1) (global $g i32 (i32.const 1))
+        \\  (func (export "run") (param $x i64) (result i64)
+        \\    (local $n i32) (local $out i64) (local $f f64) (local $p i32)
+        \\    (local.set $n (i32.const 107))
+        \\    (loop $outer
+        \\      (if (global.get $g)
+        \\        (then
+        \\          (i32.const 0)
+        \\          (loop $mid (param i32)
+        \\            (loop $inner
+        \\              (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        \\              (local.set $f (f64.const -49177478.03125))
+        \\              (if (i32.load8_u offset=33 (local.get $p)) (then))
+        \\              (br_if $inner (local.get $n)))
+        \\            (drop)
+        \\            (local.set $out (i64.trunc_sat_f64_s (local.get $f))))))
+        \\      (br_if $outer (local.get $n)))
+        \\    (i64.add (local.get $out) (local.get $x))))
+    , &.{8}, &.{-49177470});
+}
