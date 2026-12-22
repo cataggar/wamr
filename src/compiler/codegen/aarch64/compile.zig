@@ -5816,17 +5816,14 @@ fn compileInst(
         // Phi must be lowered before codegen.
         .phi => unreachable,
         .parallel_copy => |pairs| try emitParallelCopy(code, pairs, reg_map, fctx, fctx.allocator),
-        // #672 EH ops — commit 3:
-        //   * try_table_begin / try_table_end: no-op. In-function catch
-        //     dispatch is deferred to a later commit; for now the catch
-        //     handler block is reached via normal br targets only (any
-        //     `throw` inside the region escapes as an uncaught trap).
+        // #672 EH ops:
+        //   * try_table_begin / try_table_end: no-op. Catching is not
+        //     implemented: a `throw` inside the region still escapes as an
+        //     uncaught trap, and handlers are reached by normal `br` only.
         //   * throw: spill payload into vmctx, call `aot_throw_uncaught`
         //     trampoline (noreturn).
-        //   * throw_ref: route through the unreachable trap helper. The
-        //     exnref state lives in ExecEnv (interp-only); cross-arch
-        //     AOT exnref support arrives with cross-function unwind in
-        //     commit 5.
+        //   * throw_ref: trap. An exnref is always null here, because only
+        //     a catch clause can produce one.
         .try_table_begin, .try_table_end => {},
         .throw => |th| try emitThrow(code, th, reg_map),
         .throw_ref => try emitTrapHelperCall(code, vmctx_trap_unreachable_fn_slot),

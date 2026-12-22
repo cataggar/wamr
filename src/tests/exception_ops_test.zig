@@ -1,0 +1,229 @@
+//! Functions with `try_table`, `throw` or `throw_ref` in compiled code.
+//!
+//! The backends do not implement catching, so every throw must end the call
+//! with an uncaught-exception trap: execution never continues past it, and what
+//! happened before it stays visible. The optimizer leaves these functions
+//! alone, so all compiler configurations must agree with `-O0`.
+//!
+//! Part of the `trap_order_test.zig` binary.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const wamr = @import("wamr");
+const wabt = @import("wabt");
+const aot_harness = @import("aot_harness.zig");
+const wast_runner = @import("wast_runner.zig");
+const spec_json_runner = @import("spec_json_runner.zig");
+
+const aot_runtime = wamr.aot_runtime;
+const Value = wamr.types.Value;
+const allocator = std.testing.allocator;
+
+const Config = enum {
+    unoptimized,
+    optimized,
+    baseline,
+    tiered,
+
+    const all: []const Config = if (builtin.cpu.arch == .x86_64)
+        &.{ .unoptimized, .optimized, .baseline, .tiered }
+    else
+        &.{ .unoptimized, .optimized };
+
+    fn select(self: Config) void {
+        aot_harness.g_optimize = self != .unoptimized;
+        aot_harness.g_jit_tier = switch (self) {
+            .unoptimized, .optimized => .ssa,
+            .baseline => .baseline,
+            .tiered => .tiered,
+        };
+    }
+
+    fn reset() void {
+        Config.optimized.select();
+    }
+};
+
+/// Caller owns the result. The text parser leaks the parameter types of tags,
+/// so it gets an arena.
+fn compileText(wat: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var module = try wabt.text.Parser.parseModule(arena.allocator(), wat);
+    return allocator.dupe(u8, try wabt.binary.writer.writeModule(arena.allocator(), &module));
+}
+
+fn expectScriptPasses(script: []const u8, mode: spec_json_runner.Mode) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator); // as in `compileText`
+    defer arena.deinit();
+    const result = wast_runner.runMode(arena.allocator(), script, "exceptions", std.testing.io, mode);
+    errdefer std.debug.print("{s}: {any}\n", .{ @tagName(mode), result });
+    try std.testing.expectEqual(@as(u32, 0), result.failed + result.skipped);
+    try std.testing.expect(result.passed > 0);
+}
+
+test "exception ops: uncaught throws end the call" {
+    const script =
+        \\(module
+        \\  (memory 1)
+        \\  (global $g (mut i32) (i32.const 0))
+        \\  (tag $e)
+        \\  (tag $i32 (param i32))
+        \\  (tag $mixed (param i32 i64 f32 f64))
+        \\  (func (export "g") (result i32) (global.get $g))
+        \\  (func (export "loaded") (if (i32.eqz (i32.load (i32.const 0))) (then (throw $i32 (i32.const 7)))))
+        \\  (func (export "effects") (param i32) (result i32)
+        \\    (global.set $g (i32.const 1))
+        \\    (if (local.get 0) (then (global.set $g (i32.const 2)) (throw $e)))
+        \\    (global.set $g (i32.const 3))
+        \\    (i32.const 5))
+        \\  (func (export "mixed") (param i32 i64 f32 f64)
+        \\    (local $x i32)
+        \\    (local.set $x (i32.add (local.get 0) (i32.const 1)))
+        \\    (throw $mixed (local.get $x) (local.get 1) (local.get 2) (local.get 3)))
+        \\  (func (export "last block") (param i32) (result i32)
+        \\    (block (br_if 0 (local.get 0)) (throw $e))
+        \\    (i32.const 9))
+        \\  (func (export "loop") (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (local.set $s (i32.add (local.get $s) (local.get $n)))
+        \\      (if (i32.eq (local.get $n) (i32.const 3)) (then (throw $i32 (local.get $s))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func $throws (param i32) (if (local.get 0) (then (throw $i32 (local.get 0)))))
+        \\  (func (export "callee") (param i32) (result i32)
+        \\    (global.set $g (i32.const 10))
+        \\    (call $throws (local.get 0))
+        \\    (global.set $g (i32.const 11))
+        \\    (i32.const 1))
+        \\  (func (export "tail callee") (param i32) (result i32)
+        \\    (block $h (try_table (catch_all $h) (return_call $tail (local.get 0))) (unreachable))
+        \\    (i32.const 1))
+        \\  (func $tail (param i32) (result i32) (throw $i32 (local.get 0)))
+        \\  (func $rethrow (throw_ref (ref.null exn)))
+        \\  (func (export "throw_ref") (param i32) (result i32)
+        \\    (if (local.get 0) (then (call $rethrow)))
+        \\    (i32.const 4)))
+        \\(assert_exception (invoke "loaded"))
+        \\(assert_exception (invoke "effects" (i32.const 1)))
+        \\(assert_return (invoke "g") (i32.const 2))
+        \\(assert_return (invoke "effects" (i32.const 0)) (i32.const 5))
+        \\(assert_return (invoke "g") (i32.const 3))
+        \\(assert_exception (invoke "mixed" (i32.const 1) (i64.const 2) (f32.const 3) (f64.const 4)))
+        \\(assert_exception (invoke "last block" (i32.const 0)))
+        \\(assert_return (invoke "last block" (i32.const 1)) (i32.const 9))
+        \\(assert_exception (invoke "loop" (i32.const 5)))
+        \\(assert_return (invoke "loop" (i32.const 2)) (i32.const 3))
+        \\(assert_exception (invoke "callee" (i32.const 1)))
+        \\(assert_return (invoke "g") (i32.const 10))
+        \\(assert_return (invoke "callee" (i32.const 0)) (i32.const 1))
+        \\(assert_return (invoke "g") (i32.const 11))
+        \\(assert_exception (invoke "tail callee" (i32.const 1)))
+        \\(assert_trap (invoke "throw_ref" (i32.const 1)) "null exception reference")
+        \\(assert_return (invoke "throw_ref" (i32.const 0)) (i32.const 4))
+        \\;; Across modules, through an imported function and an imported tag.
+        \\(module (tag $e (export "e")) (func (export "throw") (throw $e)) (func (export "six") (result i32) (i32.const 6)))
+        \\(register "test")
+        \\(module
+        \\  (tag $e (import "test" "e"))
+        \\  (func $throw (import "test" "throw"))
+        \\  (func $six (import "test" "six") (result i32))
+        \\  (func (export "six") (result i32) (call $six))
+        \\  (func (export "imported function") (result i32) (call $throw) (i32.const 1))
+        \\  (func (export "imported tag") (throw $e)))
+        \\(assert_return (invoke "six") (i32.const 6))
+        \\(assert_exception (invoke "imported function"))
+        \\(assert_exception (invoke "imported tag"))
+    ;
+    try expectScriptPasses(script, .interp);
+    if (comptime !aot_harness.can_exec_aot) return;
+    defer Config.reset();
+    for (Config.all) |config| {
+        errdefer std.debug.print("{s}\n", .{@tagName(config)});
+        config.select();
+        try expectScriptPasses(script, .aot);
+    }
+}
+
+test "exception ops: try_table with every clause kind" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const wasm = try compileText(
+        \\(module
+        \\  (tag $t (param i32))
+        \\  (func $f (param i32) (result i32)
+        \\    (if (local.get 0) (then (throw $t (local.get 0))))
+        \\    (i32.const 1))
+        \\  (func (export "catch") (param i32) (result i32)
+        \\    (block $h (result i32) (try_table (result i32) (catch $t $h) (call $f (local.get 0)))))
+        \\  (func (export "catch_ref") (param i32) (result i32)
+        \\    (block $h (result i32 exnref)
+        \\      (return (try_table (result i32) (catch_ref $t $h) (call $f (local.get 0)))))
+        \\    (drop))
+        \\  (func (export "catch_all") (param i32) (result i32)
+        \\    (block $h (return (try_table (result i32) (catch_all $h) (call $f (local.get 0)))))
+        \\    (i32.const 2))
+        \\  (func (export "catch_all_ref") (param i32) (result i32)
+        \\    (block $h (result exnref)
+        \\      (return (try_table (result i32) (catch_all_ref $h) (call $f (local.get 0)))))
+        \\    (throw_ref))
+        \\  (func (export "same function") (param i32) (result i32)
+        \\    (block $h
+        \\      (return (try_table (result i32) (catch_all $h)
+        \\        (if (local.get 0) (then (throw $t (i32.const 3))))
+        \\        (i32.const 1))))
+        \\    (i32.const 2))
+        \\  (func (export "loop") (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (try_table (catch_all $l)
+        \\        (local.set $s (i32.add (local.get $s) (i32.const 1)))
+        \\        (if (local.get $n) (then (throw $t (local.get $s))))))
+        \\    (local.get $s)))
+    );
+    defer allocator.free(wasm);
+    defer Config.reset();
+    for (Config.all) |config| {
+        config.select();
+        const h = try aot_harness.Harness.init(allocator, wasm);
+        defer h.deinit();
+        for ([_][]const u8{ "catch", "catch_ref", "catch_all", "catch_all_ref", "same function", "loop" }) |name| {
+            errdefer std.debug.print("{s}: {s}\n", .{ @tagName(config), name });
+            const func = h.findFuncExport(name).?;
+            var buffer: [1]Value = undefined;
+            const results = try h.callValues(func, &.{.{ .i32 = 0 }}, &buffer);
+            try std.testing.expectEqual(@as(i32, 1), results[0].i32);
+            try std.testing.expectError(error.WasmTrap, h.callValues(func, &.{.{ .i32 = 7 }}, &buffer));
+            try std.testing.expectEqual(.uncaught_exception, aot_runtime.lastTrapReason(h.inst));
+        }
+    }
+}
+
+test "exception ops: the optimizer leaves such functions alone" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    // `$leaf` is an inlining candidate, and so would be the callees that throw.
+    const wasm = try compileText(
+        \\(module
+        \\  (tag $t (param i32))
+        \\  (func $leaf (result i32) (i32.const 3))
+        \\  (func $throws (param i32) (if (local.get 0) (then (throw $t (local.get 0)))))
+        \\  (func $catches (param i32) (block $h (try_table (catch_all $h) (call $throws (local.get 0)))))
+        \\  (func $rethrows (param exnref) (throw_ref (local.get 0)))
+        \\  (func (export "f") (param i32) (result i32)
+        \\    (local $x i32)
+        \\    (local.set $x (i32.add (call $leaf) (i32.const 0)))
+        \\    (call $throws (local.get $x))
+        \\    (call $catches (local.get $x))
+        \\    (try_table (call $rethrows (ref.null exn)))
+        \\    (local.get $x)))
+    );
+    defer allocator.free(wasm);
+    defer Config.reset();
+    Config.unoptimized.select();
+    const unoptimized = try aot_harness.compileWasmToAot(allocator, wasm);
+    defer allocator.free(unoptimized);
+    Config.optimized.select();
+    const optimized = try aot_harness.compileWasmToAot(allocator, wasm);
+    defer allocator.free(optimized);
+    try std.testing.expectEqualSlices(u8, unoptimized, optimized);
+}

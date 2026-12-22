@@ -1326,10 +1326,9 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
         // operands. `throw`'s args are popped at lowering time; their
         // widths are derived from the tag's func_type so we don't try
         // to re-typecheck them here in commit 2. `throw_ref` carries a
-        // single exnref which we model as i32 for now (no dedicated
-        // exnref width yet).
+        // single exnref, 64 bits wide like every reference.
         .try_table_begin, .try_table_end, .throw => {},
-        .throw_ref => |v| try ctx.expect(v, .i32, "exnref"),
+        .throw_ref => |v| try ctx.expect(v, .i64, "exnref"),
     }
 }
 
