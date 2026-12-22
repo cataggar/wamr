@@ -273,3 +273,67 @@ test "AOT trap order: shared memory and atomics" {
         try std.testing.expectEqual(@as(i32, 7), after[0].i32);
     }
 }
+
+test "AOT trap order: hoisted loop loads" {
+    try expectScriptPasses("loop-loads",
+        \\;; global.set before an invariant load.
+        \\(module (memory 1 1) (global $g (mut i32) (i32.const 0))
+        \\  (func (export "eff") (param $p i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (global.set $g (local.get $n))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "g") (result i32) (global.get $g)))
+        \\(assert_trap (invoke "eff" (i32.const 70000) (i32.const 3)) "out of bounds memory access")
+        \\(assert_return (invoke "g") (i32.const 3))
+        \\;; table.set before an invariant load.
+        \\(module (memory 1 1) (table $t 4 funcref) (func $f) (elem declare func $f)
+        \\  (func (export "eff") (param $p i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (table.set $t (local.get $n) (ref.func $f))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "isnull") (param i32) (result i32) (ref.is_null (table.get $t (local.get 0)))))
+        \\(assert_trap (invoke "eff" (i32.const 70000) (i32.const 3)) "out of bounds memory access")
+        \\(assert_return (invoke "isnull" (i32.const 3)) (i32.const 0))
+        \\(assert_return (invoke "isnull" (i32.const 2)) (i32.const 1))
+        \\;; table.grow before an invariant load.
+        \\(module (memory 1 1) (table $t 1 100 funcref)
+        \\  (func (export "eff") (param $p i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (drop (table.grow $t (ref.null func) (i32.const 1)))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "size") (result i32) (table.size $t)))
+        \\(assert_trap (invoke "eff" (i32.const 70000) (i32.const 3)) "out of bounds memory access")
+        \\(assert_return (invoke "size") (i32.const 2))
+        \\;; A division trap before an invariant load.
+        \\(module (memory 1 1)
+        \\  (func (export "div") (param $p i32) (param $n i32) (param $d i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (local.set $s (i32.div_u (local.get $n) (local.get $d)))
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s)))
+        \\(assert_trap (invoke "div" (i32.const 70000) (i32.const 3) (i32.const 0)) "integer divide by zero")
+        \\;; data.drop before an invariant load.
+        \\(module (memory 1 1) (data $d "abcd")
+        \\  (func (export "eff") (param $p i32) (param $n i32) (result i32)
+        \\    (local $s i32)
+        \\    (loop $l
+        \\      (data.drop $d)
+        \\      (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s))
+        \\  (func (export "init") (memory.init $d (i32.const 0) (i32.const 0) (i32.const 4))))
+        \\(assert_trap (invoke "eff" (i32.const 70000) (i32.const 3)) "out of bounds memory access")
+        \\(assert_trap (invoke "init") "out of bounds memory access")
+    );
+}

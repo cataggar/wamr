@@ -4524,11 +4524,10 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
 /// `local_get` only needs `local_set` exclusion.
 ///
 /// Trapping wasm loads (`load`, `v128_load*`) are speculatively hoisted
-/// when (a) the loop body contains no memory-mutating op or call, and
-/// (b) the load lives in the loop header. Condition (b) guarantees the
-/// load executes on every loop entry (since the header runs on every
-/// entry and each block has exactly one terminator at its tail, so any
-/// load in the header precedes the exit check), making the hoist
+/// when (a) the loop body contains no memory-mutating op, call or atomic, and
+/// (b) the load lies on the loop's entry path (`trap_order.loopEntryPath`).
+/// Condition (b) guarantees that every loop entry executes the load before
+/// the loop can exit or do anything observable, making the hoist
 /// trap-equivalent: the hoisted load traps in the preheader at the same
 /// input the original would have on iteration 1.
 ///
@@ -4599,38 +4598,22 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                     .local_set => |ls| try set_locals.put(ls.idx, {}),
                     .global_set => |gs| try set_globals.put(gs.idx, {}),
                     .call, .call_indirect, .call_ref => loop_has_call = true,
-                    .store,
-                    .v128_store,
-                    .v128_store_lane,
-                    .memory_copy,
-                    .memory_fill,
-                    .memory_init,
-                    .memory_grow,
-                    .atomic_store,
-                    .atomic_rmw,
-                    .atomic_cmpxchg,
-                    .atomic_notify,
-                    .atomic_wait,
-                    => loop_has_memory_write = true,
-                    else => {},
+                    .store, .v128_store, .v128_store_lane => loop_has_memory_write = true,
+                    // Atomics count even when they only read: a plain load
+                    // must not move across the synchronization they provide.
+                    else => if (opIsLoadBarrier(inst.op)) {
+                        loop_has_memory_write = true;
+                    },
                 }
             }
         }
-        const loop_can_hoist_load = !loop_has_call and !loop_has_memory_write;
 
-        // Speculation anchors for `load` hoisting (Stage C extension, #494).
-        // A speculative load in block B is safe iff B dominates every
-        // anchor: every latch (so the load runs before each back-edge) and
-        // every exiting block (so the load runs before each loop exit).
-        // Together these guarantee the load runs once on every iteration,
-        // preserving the original trap point.
-        var anchors: std.ArrayList(ir.BlockId) = .empty;
-        defer anchors.deinit(allocator);
-        if (loop_can_hoist_load) {
-            for (loop.latches) |latch| try anchors.append(allocator, latch);
-            for (loop.blocks) |bid| {
-                if (isLoopExitingBlock(func, loop, bid)) try anchors.append(allocator, bid);
-            }
+        // Loads may be hoisted from these blocks only (#494), and only from
+        // ahead of the first opaque instruction in the last one.
+        var entry_path: std.ArrayList(ir.BlockId) = .empty;
+        defer entry_path.deinit(allocator);
+        if (!loop_has_call and !loop_has_memory_write) {
+            try trap_order.loopEntryPath(func, loop, dom, allocator, &entry_path);
         }
 
         var any = true;
@@ -4638,9 +4621,11 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
             any = false;
             for (loop.blocks) |bid| {
                 var block = &func.blocks.items[bid];
+                var on_entry_path = std.mem.indexOfScalar(ir.BlockId, entry_path.items, bid) != null;
                 var i: usize = 0;
                 while (i < block.instructions.items.len) {
                     const inst = block.instructions.items[i];
+                    on_entry_path = on_entry_path and trap_order.isTransparent(inst);
 
                     // local_get / global_get are not in `isPure` because
                     // they read external state, but are safe to hoist
@@ -4658,22 +4643,10 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                     //  (a) the loop body has no memory-mutating op and
                     //      no call (else the load could observe a
                     //      different value across iterations);
-                    //  (b) the load's containing block dominates every
-                    //      loop latch AND every exiting block — i.e.,
-                    //      every iteration must transit through it
-                    //      before either looping back or leaving the
-                    //      loop. The header is the common special case
-                    //      (it dominates every block in the loop by
-                    //      definition); we short-circuit it to avoid
-                    //      the per-anchor loop.
-                    //      In both cases the load runs on every entered
-                    //      iteration (including the 0-iter early-exit
-                    //      path), so hoisting preserves the trap point.
-                    const speculation_safe = loop_can_hoist_load and (bid == loop.header or blk: {
-                        for (anchors.items) |x| if (!dom.dominates(bid, x)) break :blk false;
-                        break :blk true;
-                    });
-                    const is_speculative_load = speculation_safe and switch (inst.op) {
+                    //  (b) every loop entry reaches it before the loop can
+                    //      exit or do anything observable, so hoisting
+                    //      preserves the trap point.
+                    const is_speculative_load = on_entry_path and switch (inst.op) {
                         .load,
                         .v128_load,
                         .v128_load_splat,

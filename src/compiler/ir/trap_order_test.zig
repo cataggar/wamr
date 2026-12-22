@@ -92,6 +92,20 @@ test "hoistLoopBoundsChecks: access behind an inner loop is not hoisted" {
     try f.add(3, .{ .br_if = .{ .cond = Fixture.q, .then_block = 1, .else_block = 4 } });
     try f.add(4, .{ .ret = null });
     try std.testing.expect(!try passes.hoistLoopBoundsChecks(&f.func, allocator));
+    try std.testing.expect(!try passes.hoistLoopInvariantCode(&f.func, allocator));
+}
+
+test "hoistLoopInvariantCode: a plain load stays behind an atomic load" {
+    // The loop polls a flag, then reads data that another thread published.
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 3);
+    defer f.func.deinit();
+    try f.add(0, .{ .br = 1 });
+    const flag = try f.def(1, .{ .atomic_load = .{ .base = Fixture.q, .offset = 0, .size = 4 } });
+    try f.load(1, 0);
+    try f.add(1, .{ .br_if = .{ .cond = flag, .then_block = 2, .else_block = 1 } });
+    try f.add(2, .{ .ret = null });
+    try std.testing.expect(!try passes.hoistLoopInvariantCode(&f.func, allocator));
 }
 
 test "load forwarding keeps a load whose check covers later accesses" {
