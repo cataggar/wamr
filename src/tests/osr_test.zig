@@ -664,6 +664,10 @@ test "OSR variants are shared by threads racing through the same loop" {
         failures: u32 = 0,
 
         fn main(self: *@This()) void {
+            // Without a context of its own a thread borrows the instance's.
+            var context: wamr.execution_context.ThreadExecutionContext = .{};
+            const scope = context.enter();
+            defer scope.deinit();
             for (0..8) |round| {
                 const n = self.n + @as(i32, @intCast(round));
                 const got = execute(self.inst, self.wasm, "run", &.{.{ .i32 = n }}) catch null;
@@ -705,6 +709,51 @@ test "destroying an instance with an OSR compile pending reclaims everything" {
         try std.testing.expectEqual(hash(n), (try execute(run.inst, wasm, "run", &.{.{ .i32 = n }})).?[0]);
     }
     try check.verify();
+}
+
+test "forced OSR waits for the compile of another loop in the same function" {
+    if (comptime !supported or builtin.single_threaded) return error.SkipZigTest;
+    const wasm = try assemble(
+        \\(module (func (export "run") (param $which i32) (result i32) (local $i i32) (local $s i32)
+        \\  (local.set $i (i32.const 50))
+        \\  (if (local.get $which)
+        \\    (then (loop $a
+        \\      (local.set $s (i32.add (local.get $s) (local.get $i)))
+        \\      (br_if $a (local.tee $i (i32.sub (local.get $i) (i32.const 1))))))
+        \\    (else (loop $b
+        \\      (local.set $s (i32.sub (local.get $s) (local.get $i)))
+        \\      (br_if $b (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))))
+        \\  (local.get $s)))
+    );
+    defer gpa.free(wasm);
+    const Caller = struct {
+        inst: *aot_runtime.AotInstance,
+        wasm: []const u8,
+        which: i32,
+        ok: bool = false,
+
+        fn main(self: *@This()) void {
+            var context: wamr.execution_context.ThreadExecutionContext = .{};
+            const scope = context.enter();
+            defer scope.deinit();
+            const got = execute(self.inst, self.wasm, "run", &.{.{ .i32 = self.which }}) catch return;
+            const want: i32 = if (self.which != 0) 1275 else -1275;
+            self.ok = got != null and got.?[0] == @as(u32, @bitCast(want));
+        }
+    };
+    for (0..10) |_| {
+        var run = try Run.init(wasm, 5, .force, .{});
+        defer run.deinit();
+        var callers: [6]Caller = undefined;
+        var threads: [callers.len]std.Thread = undefined;
+        for (&callers, &threads, 0..) |*caller, *thread, i| {
+            caller.* = .{ .inst = run.inst, .wasm = wasm, .which = @intCast(i % 2) };
+            thread.* = try std.Thread.spawn(.{}, Caller.main, .{caller});
+        }
+        for (threads) |thread| thread.join();
+        for (callers) |caller| try std.testing.expect(caller.ok);
+        try std.testing.expectEqual(@as(u32, callers.len), run.transfers());
+    }
 }
 
 test "OSR reserves nothing in a function without loops" {

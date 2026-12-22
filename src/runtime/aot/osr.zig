@@ -78,6 +78,11 @@ const Variants = struct {
         }
         return false;
     }
+
+    /// Another header's compile keeps this one from being requested.
+    fn blocks(self: *const Variants, loop_offset: u32) bool {
+        return self.find(loop_offset) == null and self.compiling();
+    }
 };
 
 pub const Job = struct { local_idx: u32, loop_offset: u32 };
@@ -127,8 +132,13 @@ pub fn poll(ts: *TieringState, local_idx: u32, loop_offset: u32, activation: *Ac
 
     ts.queue_mutex.lock();
     defer ts.queue_mutex.unlock();
-    const entry = ts.osr.functions.getOrPutValue(allocator, local_idx, .{}) catch return 0;
-    const variants = entry.value_ptr;
+    _ = ts.osr.functions.getOrPutValue(allocator, local_idx, .{}) catch return 0;
+    if (force) {
+        while (ts.osr.functions.getPtr(local_idx).?.blocks(loop_offset) and !ts.shutting_down.load(.acquire)) {
+            ts.osr.settled.wait(&ts.queue_mutex);
+        }
+    }
+    const variants = ts.osr.functions.getPtr(local_idx).?;
 
     if (variants.find(loop_offset) == null) {
         activation.countdown = poll_interval;
