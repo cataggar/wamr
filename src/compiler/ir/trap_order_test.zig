@@ -136,3 +136,23 @@ test "deadStoreElimination: the surviving store takes over the bounds check" {
     try std.testing.expectEqual(@as(usize, 4), f.insts(0).len);
     try std.testing.expect(!f.insts(0)[2].op.store.bounds_known);
 }
+
+test "unrollSmallFixedLoops: a step computed before the loop is not an induction" {
+    // Every iteration stores the same `next`, so the loop never reaches the
+    // limit and must not be given a trip count.
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 3);
+    defer f.func.deinit();
+    const zero = try f.def(0, .{ .iconst_32 = 0 });
+    const one = try f.def(0, .{ .iconst_32 = 1 });
+    const limit = try f.def(0, .{ .iconst_32 = 4 });
+    try f.add(0, .{ .local_set = .{ .idx = 0, .val = zero } });
+    const before = try f.def(0, .{ .local_get = 0 });
+    const next = try f.def(0, .{ .add = .{ .lhs = before, .rhs = one } });
+    try f.add(0, .{ .br = 1 });
+    try f.add(1, .{ .local_set = .{ .idx = 0, .val = next } });
+    const cond = try f.def(1, .{ .lt_s = .{ .lhs = next, .rhs = limit } });
+    try f.add(1, .{ .br_if = .{ .cond = cond, .then_block = 1, .else_block = 2 } });
+    try f.add(2, .{ .ret = null });
+    try std.testing.expect(!try passes.unrollSmallFixedLoops(&f.func, allocator));
+}

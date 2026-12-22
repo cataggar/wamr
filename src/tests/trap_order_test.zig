@@ -404,3 +404,95 @@ test "AOT trap order: dead stores" {
         \\(assert_return (invoke "peek" (i32.const 16)) (i32.const 0))
     );
 }
+
+test "AOT trap order: unrolled loops run every iteration" {
+    try expectScriptPasses("unroll",
+        \\;; The exit test reads $old, the value from before the update.
+        \\(module (memory 1)
+        \\  (func (export "run") (param $base i32) (result i32)
+        \\    (local $i i32) (local $old i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $base) (local.get $i)) (i32.const 1))
+        \\      (i32.store8 offset=16 (i32.add (local.get $base) (local.get $i)) (i32.const 2))
+        \\      (local.set $old (local.get $i))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $l (i32.lt_s (local.get $old) (i32.const 4))))
+        \\    (local.get $i))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "run" (i32.const 100)) (i32.const 5))
+        \\(assert_return (invoke "peek" (i32.const 104)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 105)) (i32.const 0))
+        \\(assert_return (invoke "peek" (i32.const 120)) (i32.const 2))
+        \\(assert_return (invoke "peek" (i32.const 121)) (i32.const 0))
+        \\(module (memory 1 1)
+        \\  ;; Two updates, exit test on the value between them.
+        \\  (func (export "two") (param $b i32) (result i32)
+        \\    (local $i i32) (local $m i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $b) (local.get $i)) (i32.const 1))
+        \\      (local.set $m (local.tee $i (i32.add (local.get $i) (i32.const 1))))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $l (i32.lt_s (local.get $m) (i32.const 6))))
+        \\    (local.get $i))
+        \\  ;; Loops that repeat while the comparison is false.
+        \\  (func (export "inv") (param $b i32) (result i32)
+        \\    (local $i i32)
+        \\    (block $x (loop $l
+        \\      (i32.store8 (i32.add (local.get $b) (local.get $i)) (i32.const 1))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $x (i32.lt_s (local.get $i) (i32.const 4)))
+        \\      (br $l)))
+        \\    (local.get $i))
+        \\  (func (export "inv2") (param $b i32) (result i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $b) (local.get $i)) (i32.const 1))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $l (i32.eqz (i32.lt_s (local.get $i) (i32.const 4)))))
+        \\    (local.get $i))
+        \\  ;; Exit test computed before the update; old and new values live out.
+        \\  (func (export "pre") (param $b i32) (result i32)
+        \\    (local $i i32) (local $c i32) (local $o i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $b) (local.get $i)) (i32.const 1))
+        \\      (local.set $o (local.get $i))
+        \\      (local.set $c (i32.lt_s (local.get $i) (i32.const 4)))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $l (local.get $c)))
+        \\    (i32.add (i32.mul (local.get $o) (i32.const 100)) (local.get $i)))
+        \\  ;; The body reads the counter after the update.
+        \\  (func (export "post") (param $b i32) (result i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (i32.store8 (i32.add (local.get $b) (local.get $i)) (local.get $i))
+        \\      (br_if $l (i32.lt_s (local.get $i) (i32.const 4))))
+        \\    (local.get $i))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "two" (i32.const 100)) (i32.const 8))
+        \\(assert_return (invoke "peek" (i32.const 106)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 101)) (i32.const 0))
+        \\(assert_return (invoke "inv" (i32.const 200)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 201)) (i32.const 0))
+        \\(assert_return (invoke "inv2" (i32.const 300)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 301)) (i32.const 0))
+        \\(assert_return (invoke "pre" (i32.const 400)) (i32.const 405))
+        \\(assert_return (invoke "peek" (i32.const 404)) (i32.const 1))
+        \\(assert_return (invoke "peek" (i32.const 405)) (i32.const 0))
+        \\(assert_return (invoke "post" (i32.const 500)) (i32.const 4))
+        \\(assert_return (invoke "peek" (i32.const 500)) (i32.const 0))
+        \\(assert_return (invoke "peek" (i32.const 504)) (i32.const 4))
+        \\(module (memory 1 1)
+        \\  (func (export "pol") (param $b i32) (result i32)
+        \\    (local $i i32) (local $c i32)
+        \\    (loop $l
+        \\      (i32.store8 (i32.add (local.get $b) (local.get $i)) (i32.const 1))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (local.set $c (i32.lt_s (local.get $i) (i32.const 4)))
+        \\      (br_if $l (i32.eqz (local.get $c))))
+        \\    (i32.add (local.get $i) (i32.mul (i32.const 100) (local.get $c))))
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "pol" (i32.const 100)) (i32.const 101))
+        \\(assert_return (invoke "peek" (i32.const 101)) (i32.const 0))
+    );
+}

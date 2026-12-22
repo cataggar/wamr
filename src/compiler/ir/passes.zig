@@ -4885,9 +4885,17 @@ fn constI32Of(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, 
     };
 }
 
-fn localGetIdxOf(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, DefSite), v: ir.VReg) ?u32 {
-    const inst = defInst(func, defs, v) orelse return null;
-    return switch (inst.op) {
+/// Local read by the `local_get` in `loop` that defines `v`. A read outside
+/// the loop is ignored: its value does not follow the loop's updates.
+fn loopLocalGetIdxOf(
+    func: *const ir.IrFunction,
+    loop: *const analysis.Loop,
+    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    v: ir.VReg,
+) ?u32 {
+    const site = defs.get(v) orelse return null;
+    if (!loop.containsBlock(site.block)) return null;
+    return switch (func.blocks.items[site.block].instructions.items[site.inst].op) {
         .local_get => |idx| idx,
         else => null,
     };
@@ -4928,6 +4936,9 @@ const Induction = struct {
     update_index: usize,
 };
 
+/// Find `local_set i, i + const` in `loop`, where that is the only write to
+/// `i` in the loop: `i` then changes only at the returned position, and always
+/// by one step.
 fn findPrimaryInduction(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
@@ -4948,15 +4959,16 @@ fn findPrimaryInduction(
             };
 
             var step_vreg: ir.VReg = undefined;
-            if (localGetIdxOf(func, defs, add.lhs) == ls.idx and constI32Of(func, defs, add.rhs) != null) {
+            if (loopLocalGetIdxOf(func, loop, defs, add.lhs) == ls.idx and constI32Of(func, defs, add.rhs) != null) {
                 step_vreg = add.rhs;
-            } else if (localGetIdxOf(func, defs, add.rhs) == ls.idx and constI32Of(func, defs, add.lhs) != null) {
+            } else if (loopLocalGetIdxOf(func, loop, defs, add.rhs) == ls.idx and constI32Of(func, defs, add.lhs) != null) {
                 step_vreg = add.lhs;
             } else {
                 continue;
             }
             const step = constI32Of(func, defs, step_vreg) orelse continue;
             if (step == 0) continue;
+            if (countLocalSets(func, loop, ls.idx) != 1) continue;
 
             var init: ?i32 = null;
             for (func.blocks.items[preheader].instructions.items) |ph_inst| {
@@ -4982,6 +4994,16 @@ fn findPrimaryInduction(
     return null;
 }
 
+fn countLocalSets(func: *const ir.IrFunction, loop: *const analysis.Loop, idx: u32) usize {
+    var n: usize = 0;
+    for (loop.blocks) |bid| {
+        for (func.blocks.items[bid].instructions.items) |inst| {
+            if (inst.op == .local_set and inst.op.local_set.idx == idx) n += 1;
+        }
+    }
+    return n;
+}
+
 fn currentInductionUpdateIndex(func: *const ir.IrFunction, ind: Induction) usize {
     const block = func.blocks.items[ind.update_block];
     for (block.instructions.items, 0..) |inst, ii| {
@@ -5002,8 +5024,8 @@ fn invariantAddressBase(
         .add => |a| a,
         else => return null,
     };
-    const lhs_is_iv = localGetIdxOf(func, defs, add.lhs) == induction_local;
-    const rhs_is_iv = localGetIdxOf(func, defs, add.rhs) == induction_local;
+    const lhs_is_iv = loopLocalGetIdxOf(func, loop, defs, add.lhs) == induction_local;
+    const rhs_is_iv = loopLocalGetIdxOf(func, loop, defs, add.rhs) == induction_local;
     const base = if (lhs_is_iv and !rhs_is_iv) add.rhs else if (rhs_is_iv and !lhs_is_iv) add.lhs else return null;
     const base_def = defs.get(base) orelse return null;
     if (loop.containsBlock(base_def.block)) return null;
@@ -5195,10 +5217,9 @@ fn findLoopExit(func: *const ir.IrFunction, loop: *const analysis.Loop) ?struct 
         .br_if => |bi| bi,
         else => return null,
     };
-    const then_loop = isLoopTarget(loop, bi.then_block);
-    const else_loop = isLoopTarget(loop, bi.else_block);
-    if (then_loop == else_loop) return null;
-    return .{ .exit = if (then_loop) bi.else_block else bi.then_block, .cond = bi.cond };
+    // The trip count assumes the loop repeats while the condition holds.
+    if (!isLoopTarget(loop, bi.then_block) or isLoopTarget(loop, bi.else_block)) return null;
+    return .{ .exit = bi.else_block, .cond = bi.cond };
 }
 
 fn inductionValueAt(init: i32, step: i32, iter: u32) ?i32 {
@@ -5208,6 +5229,7 @@ fn inductionValueAt(init: i32, step: i32, iter: u32) ?i32 {
 
 fn tripCountForLoop(
     func: *const ir.IrFunction,
+    loop: *const analysis.Loop,
     defs: *const std.AutoHashMap(ir.VReg, DefSite),
     ind: Induction,
     cond: ir.VReg,
@@ -5219,13 +5241,14 @@ fn tripCountForLoop(
         .lt_s => |c| c,
         // Unsigned bottom-tested loops require modular wraparound analysis;
         // signed distance is unsound for negative i32 bit patterns.
-        .lt_u => return null,
         else => return null,
     };
-    const lhs_is_iv =
-        localGetIdxOf(func, defs, cmp.lhs) == ind.local_idx or
-        cmp.lhs == ind.update_val;
-    if (!lhs_is_iv) return null;
+    // What counts is the value the compare observes, not how it is spelled: a
+    // `local_get` placed after the update reads the updated value.
+    const tests_updated = cmp.lhs == ind.update_val or blk: {
+        if (loopLocalGetIdxOf(func, loop, defs, cmp.lhs) != ind.local_idx) return null;
+        break :blk defs.get(cmp.lhs).?.inst > ind.update_index;
+    };
     const limit = constI32Of(func, defs, cmp.rhs) orelse return null;
     // The recognized CFG is bottom-tested: the body executes before the
     // compare. A non-positive distance therefore still executes once, not
@@ -5233,13 +5256,13 @@ fn tripCountForLoop(
     if (limit <= init) return null;
     const distance: u64 = @intCast(@as(i64, limit) - @as(i64, init));
     const step: u64 = @intCast(ind.step);
-    const trips = (distance + step - 1) / step;
-    if (trips > std.math.maxInt(u32)) return null;
-    const trip_count: u32 = @intCast(trips);
+    // Updates needed to reach the limit. The final compare observes that value,
+    // right after the last update or one iteration later.
+    const crossing: u32 = @intCast((distance + step - 1) / step);
     // A wrapping signed update can make the loop continue after the
     // mathematical crossing. Only accept the non-wrapping progression.
-    _ = inductionValueAt(init, ind.step, trip_count) orelse return null;
-    return trip_count;
+    _ = inductionValueAt(init, ind.step, crossing) orelse return null;
+    return if (tests_updated) crossing else crossing +| 1;
 }
 
 const VRegRemap = struct { from: ir.VReg, to: ir.VReg };
@@ -5305,7 +5328,7 @@ pub fn unrollSmallFixedLoops(func: *ir.IrFunction, allocator: std.mem.Allocator)
         defer defs.deinit();
         const ind = findPrimaryInduction(func, loop, ph, &defs) orelse continue;
         const exit_info = findLoopExit(func, loop) orelse continue;
-        const trips = tripCountForLoop(func, &defs, ind, exit_info.cond) orelse continue;
+        const trips = tripCountForLoop(func, loop, &defs, ind, exit_info.cond) orelse continue;
         if (trips > 8) continue;
 
         var iteration_values: [8]i32 = undefined;
@@ -5340,6 +5363,13 @@ pub fn unrollSmallFixedLoops(func: *ir.IrFunction, allocator: std.mem.Allocator)
                     .call,
                     .call_indirect,
                     .call_ref,
+                    // Depend on the predecessor block or own heap slices.
+                    .phi,
+                    .parallel_copy,
+                    .try_table_begin,
+                    .try_table_end,
+                    .throw,
+                    .throw_ref,
                     => {
                         unsupported = true;
                         break;
@@ -5362,7 +5392,8 @@ pub fn unrollSmallFixedLoops(func: *ir.IrFunction, allocator: std.mem.Allocator)
             const iter_value = iteration_values[@intCast(iter)];
             final_map.clearRetainingCapacity();
 
-            for (templates.items) |tmpl| {
+            // Templates keep the loop block's instruction indices.
+            for (templates.items, 0..) |tmpl, ii| {
                 var cloned = tmpl;
                 if (cloned.dest) |old_dest| {
                     const new_dest = func.newVReg();
@@ -5371,7 +5402,7 @@ pub fn unrollSmallFixedLoops(func: *ir.IrFunction, allocator: std.mem.Allocator)
                 }
                 remapCloneVRegs(&cloned, final_map.items);
                 if (cloned.op == .local_get and cloned.op.local_get == ind.local_idx) {
-                    cloned.op = .{ .iconst_32 = iter_value };
+                    cloned.op = .{ .iconst_32 = if (ii > ind.update_index) iter_value +% ind.step else iter_value };
                 }
                 try ph_block.instructions.insert(func.allocator, insert_at, cloned);
                 insert_at += 1;
