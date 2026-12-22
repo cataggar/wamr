@@ -259,6 +259,7 @@ comptime {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("compiler/ir/loop_exit_values.zig");
 }
 
 test "version string comes from build config" {
