@@ -129,7 +129,7 @@ const uncacheable_option_fields = [_][]const u8{
 /// when active); `cache_dir` is ignored by `compileCoreWasm`;
 /// `lazy_defer_passes` only applies with `lazy_jit`; `tier1_threshold` is
 /// consumed at instantiation, not compile time.
-const ignored_option_fields = [_][]const u8{ "cache_dir", "module_idx", "lazy_defer_passes", "tier1_threshold" };
+const ignored_option_fields = [_][]const u8{ "cache_dir", "module_idx", "lazy_defer_passes", "tier1_threshold", "jobs" };
 
 comptime {
     @setEvalBranchQuota(10_000);

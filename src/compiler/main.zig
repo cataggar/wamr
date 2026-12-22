@@ -18,6 +18,8 @@ const codegen_cache = wamr.codegen_cache;
 const TargetArch = passes.TargetArch;
 
 const verify_mod = @import("verify.zig");
+const usage = @import("usage.zig");
+const jobs_option = @import("jobs_option.zig");
 // Bring the unit tests in `verify.zig` and `verify_args.zig` into the
 // `wamrc_unit_tests` test runner's reachable set. Without this they
 // would only execute if some non-test code path imported them — which
@@ -26,6 +28,7 @@ const verify_mod = @import("verify.zig");
 // explicit anchor.
 comptime {
     _ = @import("verify_args.zig");
+    _ = @import("jobs_option.zig");
 }
 
 const Subcommand = enum { compile, compile_component, run, serve, verify, version, help };
@@ -98,7 +101,7 @@ fn runVersion(io: std.Io, args: []const []const u8) !void {
 
 fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
     if (sub_args.len == 1 and std.mem.eql(u8, sub_args[0], "help")) {
-        writeStdout(init.io, compile_usage);
+        writeStdout(init.io, usage.compile);
         return;
     }
     var input_path: ?[]const u8 = null;
@@ -110,6 +113,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     var fuel_points = false;
     var cancel_points = false;
     var native_profile = false;
+    var jobs = jobs_option.default();
     var target_arch: TargetArch = switch (builtin.cpu.arch) {
         .aarch64 => .aarch64,
         else => .x86_64,
@@ -146,6 +150,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             output_path = sub_args[i];
         } else if (std.mem.eql(u8, a, "-O0")) {
             optimize = false;
+        } else if (jobs_option.parse(sub_args, &i, &jobs)) {
+            continue;
         } else if (std.mem.eql(u8, a, "--profile=unikraft-x86_64")) {
             native_profile = true;
         } else if (std.mem.eql(u8, a, "--target") and i + 1 < sub_args.len) {
@@ -254,7 +260,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     });
 
     // 3. Lower to IR
-    var ir_module = wamr.frontend.lowerModule(&module, allocator) catch |err| {
+    var ir_module = wamr.frontend.lowerModuleControlled(&module, allocator, null, jobs) catch |err| {
         std.debug.print("Error lowering to IR: {}\n", .{err});
         std.process.exit(1);
     };
@@ -354,6 +360,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             .analysis_timing = passes.analysisTimingOptionsFromEnv(init.environ_map),
             .tail_duplication = passes.tailDuplicationOptionsFromEnv(init.environ_map),
             .phi_spill_measure = ssa_spill_measure,
+            .jobs = jobs,
         };
         const opt_changes = passes.runPassesWithOptions(&ir_module, passes.defaultPassesForTarget(target_arch), allocator, run_opts) catch |err| {
             // If the IR verifier tripped, surface its diagnostic before
@@ -393,7 +400,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     // shared with the component/JIT compile pipeline (`aot_compile.zig`) and
     // the in-process AOT harness via `passes.applyPostOptCodegenLowering` so
     // all codegen paths stay aligned (#808, #1144).
-    passes.applyPostOptCodegenLowering(&ir_module, target_arch, allocator) catch |err| {
+    passes.applyPostOptCodegenLoweringWithSkipControlled(&ir_module, target_arch, &.{}, null, jobs, allocator) catch |err| {
         std.debug.print("Error lowering phi parallel-copies: {}\n", .{err});
         std.process.exit(1);
     };
@@ -472,6 +479,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         builtin.os.tag != .freestanding;
     const compiled: codegen_cache.CompileResultCached = switch (target_arch) {
         .x86_64 => x86_64_compile.compileModuleCachedWithOptions(&ir_module, reuse_ptr, allocator, .{
+            .jobs = jobs,
             .fuel_points = fuel_points,
             .cancel_points = cancel_points,
             .codegen_timing = codegen_timing,
@@ -483,6 +491,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             std.process.exit(1);
         },
         .aarch64 => aarch64_compile.compileModuleCachedWithOptions(&ir_module, reuse_ptr, allocator, .{
+            .jobs = jobs,
             .cancel_points = cancel_points,
             .fuel_points = fuel_points,
             .enable_scheduler = enable_aarch64_scheduler,
@@ -932,7 +941,7 @@ fn writeStdout(io: std.Io, text: []const u8) void {
 
 fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
     if (sub_args.len == 1 and std.mem.eql(u8, sub_args[0], "help")) {
-        writeStdout(init.io, compile_component_usage);
+        writeStdout(init.io, usage.compile_component);
         return;
     }
     var input_path: ?[]const u8 = null;
@@ -947,6 +956,7 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
     var verify_mode = verifyModeFromEnvOrDefault(init.environ_map);
     var fuel_points = false;
     var cancel_points = false;
+    var jobs = jobs_option.default();
 
     var i: usize = 0;
     while (i < sub_args.len) : (i += 1) {
@@ -960,6 +970,8 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
             output_manifest = sub_args[i];
         } else if (std.mem.eql(u8, a, "-O0")) {
             optimize = false;
+        } else if (jobs_option.parse(sub_args, &i, &jobs)) {
+            continue;
         } else if (std.mem.eql(u8, a, "--fuel-points")) {
             fuel_points = true;
         } else if (std.mem.eql(u8, a, "--cancel-points")) {
@@ -1023,6 +1035,7 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
     }
 
     var result = wamr.component_aot_compile.precompileComponent(allocator, component_data, manifest_path, .{
+        .jobs = jobs,
         .target_arch = target_arch,
         .optimize = optimize,
         .cache_dir = cache_dir,
@@ -1172,6 +1185,7 @@ fn compileAndSpawn(
         if (!fresh) {
             if (debug_log) std.debug.print("wamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
             var result = wamr.component_aot_compile.precompileComponent(allocator, wasm_data, artifact_path, .{
+                .jobs = jobs_option.default(),
                 .target_arch = target_arch,
                 .pass_timing = passes.passTimingOptionsFromEnv(init.environ_map),
                 .analysis_timing = passes.analysisTimingOptionsFromEnv(init.environ_map),
@@ -1192,6 +1206,7 @@ fn compileAndSpawn(
         if (!fresh) {
             if (debug_log) std.debug.print("wamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
             const cwasm = wamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{
+                .jobs = jobs_option.default(),
                 .target_arch = target_arch,
                 .pass_timing = passes.passTimingOptionsFromEnv(init.environ_map),
                 .analysis_timing = passes.analysisTimingOptionsFromEnv(init.environ_map),
@@ -1676,83 +1691,6 @@ const top_usage =
     \\
 ;
 
-const compile_usage =
-    \\Usage: wamrc compile [options] <input.wasm> [-o <output.cwasm>]
-    \\
-    \\Compile a .wasm module to a .cwasm AOT binary. If `-o` is omitted,
-    \\the output filename is derived by replacing the `.wasm` suffix on the
-    \\input with `.cwasm` (or appending `.cwasm` if no `.wasm` suffix).
-    \\
-    \\Options:
-    \\  -o <path>                     Output .cwasm path (default: <input>.cwasm)
-    \\  --target=<x86_64|aarch64>     Target architecture (default: host)
-    \\  --profile=unikraft-x86_64    Validate and emit the native embedding contract
-    \\  -O0                           Disable IR optimizations
-    \\  --fuel-points                 Emit deterministic fuel polls (for `wamr run --fuel` / `--timeout`)
-    \\  --cancel-points               Emit cooperative cancel polls (for `wamr run --timeout`)
-    \\  --aarch64-no-scheduler        Disable AArch64 instruction scheduler
-    \\  --aarch64-no-xreg-alloc       Disable AArch64 X-register allocator
-    \\  --benchmark-disable-cancel-points
-    \\                                 Suppress entry/loop cancel polls only
-    \\                                 in a wamrc built with
-    \\                                 -Dbenchmark-cancel-point-toggle=true.
-    \\
-    \\IR diagnostics (post-frontend IR snapshots; one snapshot per
-    \\matching function-pass pair, last-write-wins on repeated runs):
-    \\  --dump-ir-after=<name>        Dump IR after the named pass. Use
-    \\                                 `initial` for the post-frontend
-    \\                                 pre-opt state and `final` for the
-    \\                                 fully-optimised state. Pass names
-    \\                                 are the Zig pipeline function
-    \\                                 names (e.g. `forwardLocalGet`,
-    \\                                 `forwardRedundantLoads`,
-    \\                                 `lowerPhisToLocals`). Repeat to
-    \\                                 dump after multiple passes.
-    \\  --dump-ir-functions=<glob>    Restrict dumps to functions whose
-    \\                                 wasm name matches the glob.
-    \\                                 Supports `*` wildcards. Repeat to
-    \\                                 union multiple globs. Default: `*`.
-    \\                                 Each function is tried against the
-    \\                                 glob under three names: its IR
-    \\                                 name (currently only set via
-    \\                                 frontend name-section parsing —
-    \\                                 not yet implemented), the first
-    \\                                 matching wasm export, and the
-    \\                                 synthetic `func<N>` /
-    \\                                 `func<0N>` (zero-padded) indices.
-    \\  --dump-ir-out=<dir>           Directory to write dumps into
-    \\                                 (created if missing). Default:
-    \\                                 stdout, one snapshot per pass per
-    \\                                 function preceded by a header
-    \\                                 comment.
-    \\  --verify-ir[=<mode>]          Run the IR invariant checker (#624)
-    \\                                 after every pass that mutated the
-    \\                                 function. Modes:
-    \\                                   off
-    \\                                   after-each-pass (default with --verify-ir)
-    \\                                   load-forwarding (adds the #738/#794
-    \\                                                    load-forwarding
-    \\                                                    soundness check)
-    \\                                   paranoid        (adds operand-width
-    \\                                                    sanity check, #628)
-    \\                                 Default: on for safety builds, off
-    \\                                 for release builds; overridden by
-    \\                                 WAMR_AOT_VERIFY_IR when set.
-    \\  --no-verify-ir                Disable the IR verifier (overrides
-    \\                                 the safety-build default).
-    \\  --cache <path>                #761 Phase 2 codegen cache sidecar.
-    \\                                 Read on entry (if exists) to reuse
-    \\                                 cached native code per function
-    \\                                 whose IR hash still matches; write
-    \\                                 the (possibly-updated) cache back
-    \\                                 to <path> after a successful emit.
-    \\                                 Cache is invalidated wholesale on
-    \\                                 any header mismatch (build id,
-    \\                                 target arch+abi, module-level
-    \\                                 codegen invariants, func count).
-    \\
-;
-
 const CancelPointToggleError = error{
     BenchmarkToggleUnavailable,
     NotThreadedModule,
@@ -1768,62 +1706,6 @@ fn resolveCancelPoints(
     if (!spawns_threads) return error.NotThreadedModule;
     return false;
 }
-
-const compile_component_usage =
-    \\Usage: wamrc compile-component [options] <component.wasm> [-o <manifest.json>]
-    \\
-    \\Precompile every embedded core module of a component, writing each
-    \\as `<stem>.<N>.cwasm` next to the source `.wasm` and a versioned
-    \\`<stem>.cwasm.json` manifest sidecar (with build-id and component
-    \\sha256; rejected on mismatch). If `-o` is omitted, the manifest
-    \\path is derived from the input by stripping `.wasm` and appending
-    \\`.cwasm.json`; per-core artifacts land in the manifest's directory.
-    \\
-    \\Options:
-    \\  -o <manifest.json>            Manifest path (default: <input>.cwasm.json)
-    \\  --target=<x86_64|aarch64>     Target architecture (default: host)
-    \\  -O0                           Disable IR optimizations (every core)
-    \\  --fuel-points                 Emit deterministic fuel polls in every core
-    \\  --cancel-points               Emit cooperative cancel polls in every core
-    \\  --verify-ir[=<mode>]          Run the IR verifier after optimized IR
-    \\                                 passes. Modes: off, after-each-pass,
-    \\                                 load-forwarding, paranoid, default.
-    \\                                 Default: on for safety builds, off for
-    \\                                 release builds; overridden by
-    \\                                 WAMR_AOT_VERIFY_IR when set.
-    \\  --no-verify-ir                Disable the IR verifier.
-    \\  --cache-dir <dir>             #761 Phase 2 codegen cache root. Per
-    \\                                 core: read/write `<dir>/core<N>.cache`
-    \\                                 to reuse cached native code for any
-    \\                                 function whose IR hash still matches.
-    \\                                 Header-incompatible caches fall back
-    \\                                 to full recompile of that core
-    \\                                 (warn-only, never errors).
-    \\
-    \\Diagnostics env:
-    \\  WAMR_AOT_PASS_TIMING=1        Log slow pass and verifier phases
-    \\                                 (existing pass-timing diagnostics).
-    \\  WAMR_AOT_PASS_TIMING_THRESHOLD_MS=<ms>
-    \\                                 Pass/verifier threshold (default: 100).
-    \\  WAMR_AOT_ANALYSIS_TIMING=1    Log slow buildSuccessors /
-    \\                                 computeDominators calls.
-    \\  WAMR_AOT_ANALYSIS_TIMING_THRESHOLD_MS=<ms>
-    \\                                 Slow-call threshold (default: 100).
-    \\  WAMR_AOT_ANALYSIS_TIMING_MODULE=<N>
-    \\  WAMR_AOT_ANALYSIS_TIMING_FUNC=<N>
-    \\                                 Optional module/function filters.
-    \\  WAMR_AOT_CODEGEN_TIMING=1     Log native-codegen cost per function
-    \\                                 (x86_64: setup/liveness/regalloc/emit
-    \\                                 sub-phases + hash; module summary).
-    \\  WAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS=<ms>
-    \\                                 Per-function threshold (default: 100).
-    \\  WAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS=<N>
-    \\                                 Also log every Nth function.
-    \\  WAMR_AOT_CODEGEN_TIMING_MODULE=<N>
-    \\  WAMR_AOT_CODEGEN_TIMING_FUNC=<N>
-    \\                                 Optional module/function filters.
-    \\
-;
 
 const run_usage =
     \\Usage: wamrc run [options] <input.wasm> [-- <wamr args...>]

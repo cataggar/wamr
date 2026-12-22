@@ -31,6 +31,7 @@ const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
 const RangeBuilder = @import("../../ir/live_ranges.zig").RangeBuilder;
 const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
+const function_jobs = @import("../function_jobs.zig");
 const local_init = @import("../../ir/local_init.zig");
 
 /// Simple VReg → physical register mapping.
@@ -643,6 +644,10 @@ pub const CompileOptions = struct {
     /// 32-bit linear memory, elide explicit software bounds checks and let
     /// hardware page faults trap out-of-bounds accesses.
     guard_page_bounds_elision: bool = false,
+    /// Threads that may compile functions side by side, including the calling
+    /// one. More than one requires a thread-safe allocator. Diagnostic options
+    /// keep all work on the calling thread.
+    jobs: u32 = 1,
     /// #778: native-codegen timing diagnostics. aarch64 reports per-function
     /// totals + a module summary (no x86_64-style setup/liveness/regalloc
     /// sub-phase breakdown — the #778 bottleneck is the x86_64 host path).
@@ -12278,6 +12283,80 @@ pub fn compileModuleCached(
     return compileModuleCachedWithOptions(ir_module, reuse, allocator, .{});
 }
 
+const FunctionDiagnostics = struct {
+    timer: ?*codegen_timing.Aarch64FuncTimer = null,
+    /// Receives the frame-attribution report; needs room for one more.
+    frame_reports: ?*std.ArrayList(PendingFrameAttribution) = null,
+    func_start: u32 = 0,
+};
+
+/// Compile local function `fi` into memory owned by `allocator`.
+pub fn compileForCache(
+    ir_module: *const ir.IrModule,
+    fi: usize,
+    ir_sha: [32]u8,
+    options: CompileOptions,
+    diagnostics: FunctionDiagnostics,
+    scratch: *ScratchArena,
+    allocator: std.mem.Allocator,
+) !codegen_cache.CachedFunction {
+    defer scratch.reset();
+    // A frame-attribution report outlives this call.
+    const func_allocator = if (diagnostics.frame_reports != null) allocator else scratch.allocator();
+    var func_patches: std.ArrayListUnmanaged(CallPatch) = .empty;
+    defer func_patches.deinit(func_allocator);
+    var pending_frame_attribution: ?PendingFrameAttribution = null;
+    errdefer if (pending_frame_attribution) |*report| report.deinit(allocator);
+
+    const func_code = try compileFunctionImpl(&ir_module.functions.items[fi], .{
+        .import_count = ir_module.import_count,
+        .has_memory64 = ir_module.has_memory64,
+        .has_shared_memory = ir_module.has_shared_memory,
+        .call_patches = &func_patches,
+        .global_types = ir_module.global_types,
+        .global_offsets = ir_module.global_offsets,
+        .func_types = ir_module.func_types.items,
+        .func_type_indices = ir_module.func_type_indices.items,
+        .result_types = moduleLocalResultTypes(ir_module, fi),
+        .options = blk: {
+            var per_func = options;
+            // Threaded modules need interruption points at function
+            // entry and in every guest loop; everything else compiles
+            // unchanged (#616/#963).
+            per_func.cancel_points =
+                per_func.cancel_points or ir_module.spawns_threads;
+            break :blk per_func;
+        },
+        .codegen_timer = diagnostics.timer,
+        .frame_attribution_ctx = if (diagnostics.frame_reports != null) .{
+            .output_prefix = options.frame_attribution.output_prefix.?,
+            .module_idx = options.module_idx,
+            .func_idx = @intCast(fi),
+            .cwasm_aot_version = options.frame_attribution.cwasm_aot_version,
+            .compiler_build_id = options.frame_attribution.compiler_build_id,
+        } else null,
+        .frame_attribution_out = if (diagnostics.frame_reports != null)
+            &pending_frame_attribution
+        else
+            null,
+        .func_idx = @intCast(fi),
+        .allocator = func_allocator,
+    }, func_allocator);
+    defer func_allocator.free(func_code);
+
+    const call_patches = try allocator.alloc(codegen_cache.FuncCallPatch, func_patches.items.len);
+    errdefer allocator.free(call_patches);
+    for (func_patches.items, call_patches) |src, *dst| {
+        dst.* = .{ .patch_offset = @intCast(src.patch_offset), .target_func_idx = src.target_func_idx };
+    }
+    const code = try allocator.dupe(u8, func_code);
+    if (pending_frame_attribution) |*report| {
+        report.function_offset = diagnostics.func_start;
+        diagnostics.frame_reports.?.appendAssumeCapacity(report.*);
+    }
+    return .{ .ir_sha256 = ir_sha, .code = code, .call_patches = call_patches };
+}
+
 pub fn compileModuleCachedWithOptions(
     ir_module: *const ir.IrModule,
     reuse: ?*const codegen_cache.Cache,
@@ -12330,6 +12409,8 @@ pub fn compileModuleCachedWithOptions(
     var mod_reused: usize = 0;
     codegen_timing.printModuleBegin(ct, options.module_idx, func_count);
 
+    var ahead = try function_jobs.compileAhead(@This(), ir_module, reuse, allocator, options);
+    defer if (ahead) |*a| a.deinit();
     var scratch = ScratchArena.init(allocator);
     defer scratch.deinit();
     for (ir_module.functions.items, 0..) |func, fi| {
@@ -12357,6 +12438,7 @@ pub fn compileModuleCachedWithOptions(
 
         var hash_ns: u64 = 0;
         const ir_sha = blk: {
+            if (ahead) |*a| break :blk a.functions[fi].ir_sha256;
             if (ct_live) {
                 const t0 = codegen_timing.nowNs();
                 const sha = codegen_cache.hashFunction(&func);
@@ -12367,25 +12449,9 @@ pub fn compileModuleCachedWithOptions(
             break :blk codegen_cache.hashFunction(&func);
         };
 
-        var reused = false;
-        var hit_code: []const u8 = undefined;
-        var hit_patches: []const codegen_cache.FuncCallPatch = undefined;
-        if (!frame_attr_live and
-            !(options.allocator_trace_func10 and options.module_idx == 0 and fi == 10))
-        {
-            if (reuse) |r| {
-                if (fi < r.functions.len and
-                    std.mem.eql(u8, &r.functions[fi].ir_sha256, &ir_sha))
-                {
-                    hit_code = r.functions[fi].code;
-                    hit_patches = r.functions[fi].call_patches;
-                    reused = true;
-                }
-            }
-        }
-
-        var cache_code_owned: []u8 = undefined;
-        var cache_patches_owned: []codegen_cache.FuncCallPatch = undefined;
+        const traced = options.allocator_trace_func10 and options.module_idx == 0 and fi == 10;
+        const hit = if (frame_attr_live or traced) null else codegen_cache.findReusable(reuse, fi, &ir_sha);
+        const reused = hit != null;
         var compile_ns: u64 = 0;
         // #781: per-function sub-phase stopwatch, live only when timing is
         // enabled for this module. Declared per-iteration so it stays valid
@@ -12394,64 +12460,14 @@ pub fn compileModuleCachedWithOptions(
         var func_timer: ?codegen_timing.Aarch64FuncTimer =
             if (ct_live) codegen_timing.Aarch64FuncTimer.start() else null;
 
-        if (reused) {
-            cache_code_owned = try allocator.dupe(u8, hit_code);
-            errdefer allocator.free(cache_code_owned);
-            cache_patches_owned = try allocator.dupe(codegen_cache.FuncCallPatch, hit_patches);
-            try all_code.appendSlice(allocator, hit_code);
-            for (hit_patches) |p| {
-                try global_call_patches.append(allocator, .{
-                    .patch_offset = @as(usize, func_base) + @as(usize, p.patch_offset),
-                    .target_func_idx = p.target_func_idx,
-                });
-            }
-            stats.reused += 1;
-            mod_reused += 1;
-        } else {
-            // A frame-attribution report outlives this iteration.
-            const func_allocator = if (frame_attr_live) allocator else scratch.allocator();
-            defer scratch.reset();
-            var func_patches: std.ArrayListUnmanaged(CallPatch) = .empty;
-            defer func_patches.deinit(func_allocator);
-            var pending_frame_attribution: ?PendingFrameAttribution = null;
-            errdefer if (pending_frame_attribution) |*report| report.deinit(allocator);
-
-            const ctx: FuncCompileCtx = .{
-                .import_count = ir_module.import_count,
-                .has_memory64 = ir_module.has_memory64,
-                .has_shared_memory = ir_module.has_shared_memory,
-                .call_patches = &func_patches,
-                .global_types = ir_module.global_types,
-                .global_offsets = ir_module.global_offsets,
-                .func_types = ir_module.func_types.items,
-                .func_type_indices = ir_module.func_type_indices.items,
-                .result_types = moduleLocalResultTypes(ir_module, fi),
-                .options = blk: {
-                    var per_func = options;
-                    // Threaded modules need interruption points at function
-                    // entry and in every guest loop; everything else compiles
-                    // unchanged (#616/#963).
-                    per_func.cancel_points =
-                        per_func.cancel_points or ir_module.spawns_threads;
-                    break :blk per_func;
-                },
-                .codegen_timer = if (func_timer) |*t| t else null,
-                .frame_attribution_ctx = if (frame_attr_live) .{
-                    .output_prefix = options.frame_attribution.output_prefix.?,
-                    .module_idx = options.module_idx,
-                    .func_idx = @intCast(fi),
-                    .cwasm_aot_version = options.frame_attribution.cwasm_aot_version,
-                    .compiler_build_id = options.frame_attribution.compiler_build_id,
-                } else null,
-                .frame_attribution_out = if (frame_attr_live)
-                    &pending_frame_attribution
-                else
-                    null,
-                .func_idx = @intCast(fi),
-                .allocator = func_allocator,
-            };
+        const entry = if (hit) |h| try h.clone(allocator) else fresh: {
             const compile_t0: u64 = if (ct_live) codegen_timing.nowNs() else 0;
-            const func_code = compileFunctionImpl(&func, ctx, func_allocator) catch |err| {
+            const compiled = if (ahead) |*a| a.take(fi) else compileForCache(ir_module, fi, ir_sha, options, .{
+                .timer = if (func_timer) |*t| t else null,
+                .frame_reports = if (frame_attr_live) &frame_reports else null,
+                .func_start = func_base,
+            }, &scratch, allocator);
+            const fresh = compiled catch |err| {
                 std.debug.print("Error compiling function {d} ({d} blocks, {d} vregs): {}\n", .{
                     fi,
                     func.blocks.items.len,
@@ -12464,35 +12480,22 @@ pub fn compileModuleCachedWithOptions(
                 compile_ns = codegen_timing.nowNs() -| compile_t0;
                 mod_compile_ns += compile_ns;
             }
-
-            const new_patches = try allocator.alloc(codegen_cache.FuncCallPatch, func_patches.items.len);
-            errdefer allocator.free(new_patches);
-            for (func_patches.items, new_patches) |src, *dst| {
-                dst.* = .{
-                    .patch_offset = @intCast(src.patch_offset),
-                    .target_func_idx = src.target_func_idx,
-                };
-            }
-            defer func_allocator.free(func_code);
-            cache_code_owned = try allocator.dupe(u8, func_code);
-            errdefer allocator.free(cache_code_owned);
-            cache_patches_owned = new_patches;
-            if (pending_frame_attribution) |report_value| {
-                var report = report_value;
-                report.function_offset = func_base;
-                frame_reports.appendAssumeCapacity(report);
-                pending_frame_attribution = null;
-            }
-
-            for (func_patches.items) |p| {
-                try global_call_patches.append(allocator, .{
-                    .patch_offset = p.patch_offset + func_base,
-                    .target_func_idx = p.target_func_idx,
-                });
-            }
-            try all_code.appendSlice(allocator, func_code);
+            break :fresh fresh;
+        };
+        errdefer entry.deinit(allocator);
+        if (reused) {
+            stats.reused += 1;
+            mod_reused += 1;
+        } else {
             stats.recompiled += 1;
             mod_compiled += 1;
+        }
+        try all_code.appendSlice(allocator, entry.code);
+        for (entry.call_patches) |p| {
+            try global_call_patches.append(allocator, .{
+                .patch_offset = @as(usize, func_base) + @as(usize, p.patch_offset),
+                .target_func_idx = p.target_func_idx,
+            });
         }
 
         if (ct_live and codegen_timing.shouldLogFunc(ct, options.module_idx, @intCast(fi), compile_ns)) {
@@ -12518,11 +12521,7 @@ pub fn compileModuleCachedWithOptions(
             });
         }
 
-        cache_funcs[fi] = .{
-            .ir_sha256 = ir_sha,
-            .code = cache_code_owned,
-            .call_patches = cache_patches_owned,
-        };
+        cache_funcs[fi] = entry;
         cache_init += 1;
     }
 

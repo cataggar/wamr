@@ -170,6 +170,11 @@ pub const PrecompileOptions = struct {
     /// Optional per-local deferral mask for baseline/tiered lazy compilation.
     baseline_lazy_skip: []const bool = &.{},
     baseline_lazy_entry_stubs: []const bool = &.{},
+    /// Threads the optimizer and codegen may use, the calling one included.
+    /// More than one requires a thread-safe allocator. Never changes the
+    /// output. A non-null `control` or active diagnostics keep all work on the
+    /// calling thread.
+    jobs: u32 = 1,
 };
 
 /// #862 lazy-JIT design-spike: retained state a caller needs to compile
@@ -367,7 +372,7 @@ pub fn compileCoreWasmCached(
         return cwasm;
     }
 
-    var ir_module = frontend.lowerModuleControlled(&module, allocator, opts.control) catch |err| switch (err) {
+    var ir_module = frontend.lowerModuleControlled(&module, allocator, opts.control, opts.jobs) catch |err| switch (err) {
         error.CompileCancelled, error.CompileLimitExceeded, error.CodeLimitExceeded, error.ClockFailed => return @errorCast(err),
         else => return error.CoreCompileFailed,
     };
@@ -450,6 +455,7 @@ pub fn compileCoreWasmCached(
                 .pass_timing = opts.pass_timing,
                 .analysis_timing = opts.analysis_timing,
                 .tail_duplication = opts.tail_duplication,
+                .jobs = opts.jobs,
             },
         ) catch |err| {
             if (err == error.CompileCancelled) return error.CompileCancelled;
@@ -468,6 +474,7 @@ pub fn compileCoreWasmCached(
         target_arch,
         pass_lazy_skip,
         opts.control,
+        opts.jobs,
         allocator,
     );
     try finishPhase(opts, &phase_start, "optimize_ns");
@@ -512,6 +519,7 @@ pub fn compileCoreWasmCached(
         builtin.os.tag != .freestanding;
     const compiled: codegen_cache.CompileResultCached = switch (target_arch) {
         .aarch64 => aarch64_compile.compileModuleCachedWithOptions(&ir_module, if (opts.fuel_points or opts.cancel_points) null else cache_ctx.reuse, allocator, .{
+            .jobs = opts.jobs,
             .cancel_points = opts.cancel_points,
             .fuel_points = opts.fuel_points,
             .codegen_timing = opts.codegen_timing,
@@ -523,6 +531,7 @@ pub fn compileCoreWasmCached(
         }) catch
             return error.CoreCompileFailed,
         .x86_64 => x86_64_compile.compileModuleCachedWithOptions(&ir_module, if (opts.fuel_points or opts.cancel_points) null else cache_ctx.reuse, allocator, .{
+            .jobs = opts.jobs,
             .control = opts.control,
             .native_fuel = config.unikraft_jit,
             .fuel_points = !config.unikraft_jit and opts.fuel_points,

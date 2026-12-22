@@ -22,6 +22,7 @@ const PassGate = @import("pass_gate.zig").PassGate;
 const OpSet = @import("pass_gate.zig").OpSet;
 const ScratchArena = @import("../scratch_arena.zig").ScratchArena;
 const verifier = @import("verifier.zig");
+const pass_jobs = @import("pass_jobs.zig");
 
 pub const LoadFrameStack = @import("load_frames.zig").LoadFrameStack;
 
@@ -3370,6 +3371,10 @@ pub const RunOptions = struct {
     /// by `wamrc` from `WAMR_SSA_REGALLOC_MEASURE`; null in normal builds so
     /// release codegen pays nothing.
     phi_spill_measure: ?*const fn (*const ir.IrFunction, std.mem.Allocator) void = null,
+    /// Threads that may optimize functions side by side, including the calling
+    /// one. More than one requires a thread-safe allocator. Options that report
+    /// in function order, and `control`, keep all work on the calling thread.
+    jobs: u32 = 1,
 };
 
 pub const AnalysisTimingOptions = analysis.TimingOptions;
@@ -3388,15 +3393,15 @@ pub const TailDuplicationOptions = struct {
 
 threadlocal var tail_duplication_options: TailDuplicationOptions = .{};
 
-const TailDuplicationOptionsScope = struct {
+pub const TailDuplicationOptionsScope = struct {
     previous: TailDuplicationOptions,
 
-    fn deinit(self: *TailDuplicationOptionsScope) void {
+    pub fn deinit(self: *TailDuplicationOptionsScope) void {
         tail_duplication_options = self.previous;
     }
 };
 
-fn pushTailDuplicationOptions(options: TailDuplicationOptions) TailDuplicationOptionsScope {
+pub fn pushTailDuplicationOptions(options: TailDuplicationOptions) TailDuplicationOptionsScope {
     const previous = tail_duplication_options;
     tail_duplication_options = options;
     return .{ .previous = previous };
@@ -6706,11 +6711,16 @@ fn shiftBlockIdsInInst(inst: *ir.Inst, offset: ir.BlockId) void {
 /// result, its (single) `ret` value is translated through local renames
 /// (to cover the `local.get; ret` identity case) and the call's dest is
 /// rewritten to it.
+///
+/// An eligible callee contains no calls and shares no operands with its copies,
+/// so this pass never changes it, and callers can be processed in any order or
+/// side by side.
 fn inlineSmallFunctionsCount(
     module: *ir.IrModule,
     allocator: std.mem.Allocator,
     inlined_callers: ?*std.DynamicBitSet,
     lazy_skip: []const bool,
+    jobs: u32,
 ) !u32 {
     if (inlined_callers) |dirty| std.debug.assert(dirty.capacity() == module.functions.items.len);
 
@@ -6721,287 +6731,293 @@ fn inlineSmallFunctionsCount(
             isInlinable(f, inline_small_max_insts, inline_small_max_blocks);
     }
 
-    var caller_changed = try std.DynamicBitSet.initEmpty(allocator, module.functions.items.len);
-    defer caller_changed.deinit();
-
+    const counts = try allocator.alloc(u32, module.functions.items.len);
+    defer allocator.free(counts);
+    try pass_jobs.inlineIntoCallers(module, eligible, lazy_skip, counts, jobs, allocator);
     var inlined_count: u32 = 0;
-    for (module.functions.items, 0..) |*caller, caller_idx| {
-        if (caller_idx < lazy_skip.len and lazy_skip[caller_idx]) continue;
-        // Only scan blocks that existed at the start of this pass. Newly
-        // created clone blocks can't contain eligible calls (isInlinable
-        // excludes all calls), and B_after inherits only post-call IR
-        // from the caller which the fixpoint loop will revisit.
-        const original_block_count = caller.blocks.items.len;
-        // Argument and result renames of every call inlined into this caller.
-        var rewrites = DeferredRewrites.init(caller, allocator);
-        defer rewrites.deinit();
-        var b: usize = 0;
-        while (b < original_block_count) : (b += 1) {
-            // Find the first inlinable call in this block.
-            var call_idx: ?usize = null;
-            {
-                const block = &caller.blocks.items[b];
-                var i: usize = 0;
-                while (i < block.instructions.items.len) : (i += 1) {
-                    const inst = block.instructions.items[i];
-                    // Stop scanning at the block's terminator. Anything past
-                    // it is dead code — splitting at a call there would
-                    // leave the original terminator stranded as a non-final
-                    // terminator (issue #631 MultipleTerminators).
-                    if (verifier.isTerminator(inst.op)) break;
-                    const call = switch (inst.op) {
-                        .call => |c| c,
-                        else => continue,
-                    };
-                    if (call.tail) continue;
-                    if (call.extra_results != 0) continue;
-                    if (call.func_idx < module.import_count) continue;
-                    const c_idx: usize = @intCast(call.func_idx - module.import_count);
-                    if (c_idx == caller_idx) continue;
-                    if (c_idx >= module.functions.items.len) continue;
-                    if (!eligible[c_idx]) continue;
-                    const callee = &module.functions.items[c_idx];
-                    if (call.args.len != callee.param_count) continue;
-                    call_idx = i;
+    for (counts, 0..) |count, caller_idx| {
+        if (count == 0) continue;
+        inlined_count += count;
+        if (inlined_callers) |dirty| dirty.set(caller_idx);
+    }
+    return inlined_count;
+}
+
+/// Inline the calls of one function to `eligible` callees and return how many
+/// there were.
+pub fn inlineIntoCaller(module: *ir.IrModule, caller_idx: usize, eligible: []const bool, allocator: std.mem.Allocator) !u32 {
+    const caller = &module.functions.items[caller_idx];
+    var inlined_count: u32 = 0;
+    // Only scan blocks that existed at the start of this pass. Newly
+    // created clone blocks can't contain eligible calls (isInlinable
+    // excludes all calls), and B_after inherits only post-call IR
+    // from the caller which the fixpoint loop will revisit.
+    const original_block_count = caller.blocks.items.len;
+    // Argument and result renames of every call inlined into this caller.
+    var rewrites = DeferredRewrites.init(caller, allocator);
+    defer rewrites.deinit();
+    var b: usize = 0;
+    while (b < original_block_count) : (b += 1) {
+        // Find the first inlinable call in this block.
+        var call_idx: ?usize = null;
+        {
+            const block = &caller.blocks.items[b];
+            var i: usize = 0;
+            while (i < block.instructions.items.len) : (i += 1) {
+                const inst = block.instructions.items[i];
+                // Stop scanning at the block's terminator. Anything past
+                // it is dead code — splitting at a call there would
+                // leave the original terminator stranded as a non-final
+                // terminator (issue #631 MultipleTerminators).
+                if (verifier.isTerminator(inst.op)) break;
+                const call = switch (inst.op) {
+                    .call => |c| c,
+                    else => continue,
+                };
+                if (call.tail) continue;
+                if (call.extra_results != 0) continue;
+                if (call.func_idx < module.import_count) continue;
+                const c_idx: usize = @intCast(call.func_idx - module.import_count);
+                if (c_idx == caller_idx) continue;
+                if (c_idx >= module.functions.items.len) continue;
+                if (!eligible[c_idx]) continue;
+                const callee = &module.functions.items[c_idx];
+                if (call.args.len != callee.param_count) continue;
+                call_idx = i;
+                break;
+            }
+        }
+        if (call_idx == null) continue;
+
+        const ci = call_idx.?;
+        const call_inst = caller.blocks.items[b].instructions.items[ci];
+        const call = call_inst.op.call;
+        const call_dest = call_inst.dest;
+        const call_args = call.args;
+        for (@constCast(call_args)) |*arg| arg.* = rewrites.resolve(arg.*);
+        const callee_ref_idx: usize = @intCast(call.func_idx - module.import_count);
+        const callee = &module.functions.items[callee_ref_idx];
+        const needs_synthetic_locals = callee.local_count != callee.param_count or hasLocalSet(callee);
+
+        const vreg_offset: ir.VReg = caller.next_vreg;
+        caller.next_vreg += callee.next_vreg;
+
+        var local_map: []u32 = &.{};
+        defer if (local_map.len != 0) allocator.free(local_map);
+        if (needs_synthetic_locals) {
+            const local_base = try extendCallerLocalsForInline(caller, callee);
+            local_map = try allocator.alloc(u32, callee.local_count);
+            for (local_map, 0..) |*mapped, local_idx| {
+                mapped.* = local_base + @as(u32, @intCast(local_idx));
+            }
+        }
+
+        // Allocate clone blocks, then B_after last, so storage order
+        // matches execution order (B → clones → B_after). `computeLiveRanges`
+        // numbers instructions by storage-order traversal; placing B_after
+        // after the clones is essential for cross-block live ranges of the
+        // inlined ret value to be computed correctly.
+        const clone_offset = try caller.newBlock();
+        var kb: usize = 1;
+        while (kb < callee.blocks.items.len) : (kb += 1) {
+            _ = try caller.newBlock();
+        }
+        const b_after_id = try caller.newBlock();
+        // Caller.blocks may have re-allocated; all block pointers
+        // taken before now are invalid. Always index via
+        // `caller.blocks.items[...]` from here on.
+
+        // Move post-call instructions into B_after, truncate B,
+        // and append `br clone_offset` as B's new terminator.
+        //
+        // #784: stop moving at (and including) the first terminator in
+        // the post-call region. The module-level inliner runs on outer-0
+        // before any per-function `scrubUnreachableBlocks`, so the caller
+        // block may still carry frontend-emitted dead code after its
+        // terminator. Moving that dead tail into B_after would leave
+        // B_after with a terminator that is not its last instruction
+        // (MultipleTerminators). The clone-block paths already break at
+        // the first terminator for the same reason (#631); B_after was
+        // the remaining gap.
+        {
+            const post_start = ci + 1;
+            const src_len = caller.blocks.items[b].instructions.items.len;
+            try caller.blocks.items[b_after_id].instructions.ensureTotalCapacityPrecise(caller.allocator, src_len - post_start);
+            var k = post_start;
+            while (k < src_len) : (k += 1) {
+                const moved = caller.blocks.items[b].instructions.items[k];
+                try caller.blocks.items[b_after_id].instructions.append(caller.allocator, moved);
+                if (verifier.isTerminator(moved.op)) {
+                    // Free owned slices of any dead instructions that
+                    // followed this terminator — they are dropped rather
+                    // than moved, so BasicBlock.deinit will never see them.
+                    // `Inst.freeOwnedSlices` mirrors deinit and correctly
+                    // leaves `br_table` targets alone (function-owned).
+                    var d = k + 1;
+                    while (d < src_len) : (d += 1) {
+                        caller.blocks.items[b].instructions.items[d].freeOwnedSlices(caller.allocator);
+                    }
                     break;
                 }
             }
-            if (call_idx == null) continue;
-
-            const ci = call_idx.?;
-            const call_inst = caller.blocks.items[b].instructions.items[ci];
-            const call = call_inst.op.call;
-            const call_dest = call_inst.dest;
-            const call_args = call.args;
-            for (@constCast(call_args)) |*arg| arg.* = rewrites.resolve(arg.*);
-            const callee_ref_idx: usize = @intCast(call.func_idx - module.import_count);
-            const callee = &module.functions.items[callee_ref_idx];
-            const needs_synthetic_locals = callee.local_count != callee.param_count or hasLocalSet(callee);
-
-            const vreg_offset: ir.VReg = caller.next_vreg;
-            caller.next_vreg += callee.next_vreg;
-
-            var local_map: []u32 = &.{};
-            defer if (local_map.len != 0) allocator.free(local_map);
-            if (needs_synthetic_locals) {
-                const local_base = try extendCallerLocalsForInline(caller, callee);
-                local_map = try allocator.alloc(u32, callee.local_count);
-                for (local_map, 0..) |*mapped, local_idx| {
-                    mapped.* = local_base + @as(u32, @intCast(local_idx));
-                }
-            }
-
-            // Allocate clone blocks, then B_after last, so storage order
-            // matches execution order (B → clones → B_after). `computeLiveRanges`
-            // numbers instructions by storage-order traversal; placing B_after
-            // after the clones is essential for cross-block live ranges of the
-            // inlined ret value to be computed correctly.
-            const clone_offset = try caller.newBlock();
-            var kb: usize = 1;
-            while (kb < callee.blocks.items.len) : (kb += 1) {
-                _ = try caller.newBlock();
-            }
-            const b_after_id = try caller.newBlock();
-            // Caller.blocks may have re-allocated; all block pointers
-            // taken before now are invalid. Always index via
-            // `caller.blocks.items[...]` from here on.
-
-            // Move post-call instructions into B_after, truncate B,
-            // and append `br clone_offset` as B's new terminator.
-            //
-            // #784: stop moving at (and including) the first terminator in
-            // the post-call region. The module-level inliner runs on outer-0
-            // before any per-function `scrubUnreachableBlocks`, so the caller
-            // block may still carry frontend-emitted dead code after its
-            // terminator. Moving that dead tail into B_after would leave
-            // B_after with a terminator that is not its last instruction
-            // (MultipleTerminators). The clone-block paths already break at
-            // the first terminator for the same reason (#631); B_after was
-            // the remaining gap.
-            {
-                const post_start = ci + 1;
-                const src_len = caller.blocks.items[b].instructions.items.len;
-                try caller.blocks.items[b_after_id].instructions.ensureTotalCapacityPrecise(caller.allocator, src_len - post_start);
-                var k = post_start;
-                while (k < src_len) : (k += 1) {
-                    const moved = caller.blocks.items[b].instructions.items[k];
-                    try caller.blocks.items[b_after_id].instructions.append(caller.allocator, moved);
-                    if (verifier.isTerminator(moved.op)) {
-                        // Free owned slices of any dead instructions that
-                        // followed this terminator — they are dropped rather
-                        // than moved, so BasicBlock.deinit will never see them.
-                        // `Inst.freeOwnedSlices` mirrors deinit and correctly
-                        // leaves `br_table` targets alone (function-owned).
-                        var d = k + 1;
-                        while (d < src_len) : (d += 1) {
-                            caller.blocks.items[b].instructions.items[d].freeOwnedSlices(caller.allocator);
-                        }
-                        break;
-                    }
-                }
-                caller.blocks.items[b].instructions.shrinkRetainingCapacity(ci);
-                try caller.blocks.items[b].instructions.append(caller.allocator, .{ .op = .{ .br = clone_offset } });
-            }
-
-            // Clone callee blocks, shifting vregs and block ids.
-            var local_renames = std.ArrayList(struct { from: ir.VReg, to: ir.VReg }).empty;
-            defer local_renames.deinit(allocator);
-            var ret_val_shifted: ?ir.VReg = null;
-
-            for (callee.blocks.items, 0..) |callee_block, cidx| {
-                const clone_id: ir.BlockId = clone_offset + @as(ir.BlockId, @intCast(cidx));
-                if (needs_synthetic_locals and cidx == 0) {
-                    for (0..callee.param_count) |param_idx| {
-                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
-                            .op = .{ .local_set = .{
-                                .idx = local_map[param_idx],
-                                .val = call_args[param_idx],
-                            } },
-                        });
-                    }
-                    for (callee.param_count..callee.local_count) |local_idx| {
-                        const local_type = localTypeOf(callee, @intCast(local_idx));
-                        const zero = caller.newVReg();
-                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
-                            .op = zeroOpForType(local_type),
-                            .dest = zero,
-                            .type = local_type,
-                        });
-                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
-                            .op = .{ .local_set = .{
-                                .idx = local_map[local_idx],
-                                .val = zero,
-                            } },
-                        });
-                    }
-                }
-                for (callee_block.instructions.items) |citem| {
-                    switch (citem.op) {
-                        .local_get => |idx| {
-                            if (needs_synthetic_locals) {
-                                var cloned = citem;
-                                cloned.op = .{ .local_get = local_map[idx] };
-                                shiftVRegsInInst(&cloned, vreg_offset);
-                                try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
-                            } else {
-                                const shifted_dest = (citem.dest orelse continue) + vreg_offset;
-                                try local_renames.append(allocator, .{
-                                    .from = shifted_dest,
-                                    .to = call_args[idx],
-                                });
-                            }
-                        },
-                        .ret => |maybe_v| {
-                            if (maybe_v) |v| {
-                                // Only one ret is allowed when result_count==1,
-                                // so this is the single ret value.
-                                ret_val_shifted = v + vreg_offset;
-                            }
-                            try caller.blocks.items[clone_id].instructions.append(
-                                caller.allocator,
-                                .{ .op = .{ .br = b_after_id } },
-                            );
-                            // Drop any unreachable code that followed the `ret`
-                            // in the callee block. Leaving it would produce a
-                            // clone with multiple terminators (or a clone whose
-                            // *last* instruction is a non-terminator, which
-                            // hides the true successor edge from
-                            // `forEachSuccessor` and surfaces later as
-                            // `MissingPredecessor` once `promoteLocalsToSSA`
-                            // strips the trailing junk). See issue #631.
-                            break;
-                        },
-                        else => {
-                            var cloned = citem;
-                            if (needs_synthetic_locals and cloned.op == .local_set) {
-                                cloned.op.local_set.idx = local_map[cloned.op.local_set.idx];
-                            }
-                            shiftVRegsInInst(&cloned, vreg_offset);
-                            if (cloned.op == .br_table) {
-                                const old_targets = cloned.op.br_table.targets;
-                                const new_targets = try caller.allocator.alloc(ir.BlockId, old_targets.len);
-                                var targets_owned = false;
-                                errdefer if (!targets_owned) caller.allocator.free(new_targets);
-                                for (old_targets, 0..) |target, target_idx| {
-                                    new_targets[target_idx] = target + clone_offset;
-                                }
-                                try caller.owned_br_table_targets.append(caller.allocator, new_targets);
-                                targets_owned = true;
-                                cloned.op.br_table.targets = new_targets;
-                                cloned.op.br_table.default += clone_offset;
-                            } else {
-                                shiftBlockIdsInInst(&cloned, clone_offset);
-                            }
-                            const is_terminator = switch (cloned.op) {
-                                .br, .br_if, .br_table, .ret_multi, .@"unreachable" => true,
-                                else => false,
-                            };
-                            try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
-                            if (is_terminator) {
-                                // Same reasoning as the `.ret` arm above: drop
-                                // any callee instructions that followed a
-                                // terminator so the clone has exactly one
-                                // terminator and it is the block's last
-                                // instruction. See issue #631.
-                                break;
-                            }
-                        },
-                    }
-                }
-            }
-
-            // Apply local_get renames across the whole caller.
-            for (local_renames.items) |r| {
-                try rewrites.record(caller, r.from, r.to);
-            }
-
-            // Translate ret value through local renames: covers the case
-            // where the callee's ret references a local_get's dest that
-            // was never emitted (`local.get 0; ret`).
-            if (ret_val_shifted) |rv| {
-                for (local_renames.items) |r| {
-                    if (rv == r.from) {
-                        ret_val_shifted = r.to;
-                        break;
-                    }
-                }
-            }
-
-            // Rewrite the call's dest (now only present in the copied
-            // B_after) to the shifted ret value.
-            if (call_dest) |d| {
-                if (ret_val_shifted) |rv| {
-                    try rewrites.record(caller, d, rv);
-                }
-            }
-
-            // The original call inst was dropped from caller via
-            // `shrinkRetainingCapacity(ci)` above, so BasicBlock.deinit
-            // can no longer free its args slice; release it here.
-            if (call_args.len > 0) caller.allocator.free(call_args);
-
-            caller_changed.set(caller_idx);
-            if (inlined_callers) |dirty| dirty.set(caller_idx);
-            inlined_count += 1;
+            caller.blocks.items[b].instructions.shrinkRetainingCapacity(ci);
+            try caller.blocks.items[b].instructions.append(caller.allocator, .{ .op = .{ .br = clone_offset } });
         }
-        rewrites.flush(caller);
+
+        // Clone callee blocks, shifting vregs and block ids.
+        var local_renames = std.ArrayList(struct { from: ir.VReg, to: ir.VReg }).empty;
+        defer local_renames.deinit(allocator);
+        var ret_val_shifted: ?ir.VReg = null;
+
+        for (callee.blocks.items, 0..) |callee_block, cidx| {
+            const clone_id: ir.BlockId = clone_offset + @as(ir.BlockId, @intCast(cidx));
+            if (needs_synthetic_locals and cidx == 0) {
+                for (0..callee.param_count) |param_idx| {
+                    try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
+                        .op = .{ .local_set = .{
+                            .idx = local_map[param_idx],
+                            .val = call_args[param_idx],
+                        } },
+                    });
+                }
+                for (callee.param_count..callee.local_count) |local_idx| {
+                    const local_type = localTypeOf(callee, @intCast(local_idx));
+                    const zero = caller.newVReg();
+                    try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
+                        .op = zeroOpForType(local_type),
+                        .dest = zero,
+                        .type = local_type,
+                    });
+                    try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
+                        .op = .{ .local_set = .{
+                            .idx = local_map[local_idx],
+                            .val = zero,
+                        } },
+                    });
+                }
+            }
+            for (callee_block.instructions.items) |citem| {
+                switch (citem.op) {
+                    .local_get => |idx| {
+                        if (needs_synthetic_locals) {
+                            var cloned = citem;
+                            cloned.op = .{ .local_get = local_map[idx] };
+                            shiftVRegsInInst(&cloned, vreg_offset);
+                            try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
+                        } else {
+                            const shifted_dest = (citem.dest orelse continue) + vreg_offset;
+                            try local_renames.append(allocator, .{
+                                .from = shifted_dest,
+                                .to = call_args[idx],
+                            });
+                        }
+                    },
+                    .ret => |maybe_v| {
+                        if (maybe_v) |v| {
+                            // Only one ret is allowed when result_count==1,
+                            // so this is the single ret value.
+                            ret_val_shifted = v + vreg_offset;
+                        }
+                        try caller.blocks.items[clone_id].instructions.append(
+                            caller.allocator,
+                            .{ .op = .{ .br = b_after_id } },
+                        );
+                        // Drop any unreachable code that followed the `ret`
+                        // in the callee block. Leaving it would produce a
+                        // clone with multiple terminators (or a clone whose
+                        // *last* instruction is a non-terminator, which
+                        // hides the true successor edge from
+                        // `forEachSuccessor` and surfaces later as
+                        // `MissingPredecessor` once `promoteLocalsToSSA`
+                        // strips the trailing junk). See issue #631.
+                        break;
+                    },
+                    else => {
+                        var cloned = citem;
+                        if (needs_synthetic_locals and cloned.op == .local_set) {
+                            cloned.op.local_set.idx = local_map[cloned.op.local_set.idx];
+                        }
+                        shiftVRegsInInst(&cloned, vreg_offset);
+                        if (cloned.op == .br_table) {
+                            const old_targets = cloned.op.br_table.targets;
+                            const new_targets = try caller.allocator.alloc(ir.BlockId, old_targets.len);
+                            var targets_owned = false;
+                            errdefer if (!targets_owned) caller.allocator.free(new_targets);
+                            for (old_targets, 0..) |target, target_idx| {
+                                new_targets[target_idx] = target + clone_offset;
+                            }
+                            try caller.owned_br_table_targets.append(caller.allocator, new_targets);
+                            targets_owned = true;
+                            cloned.op.br_table.targets = new_targets;
+                            cloned.op.br_table.default += clone_offset;
+                        } else {
+                            shiftBlockIdsInInst(&cloned, clone_offset);
+                        }
+                        const is_terminator = switch (cloned.op) {
+                            .br, .br_if, .br_table, .ret_multi, .@"unreachable" => true,
+                            else => false,
+                        };
+                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
+                        if (is_terminator) {
+                            // Same reasoning as the `.ret` arm above: drop
+                            // any callee instructions that followed a
+                            // terminator so the clone has exactly one
+                            // terminator and it is the block's last
+                            // instruction. See issue #631.
+                            break;
+                        }
+                    },
+                }
+            }
+        }
+
+        // Apply local_get renames across the whole caller.
+        for (local_renames.items) |r| {
+            try rewrites.record(caller, r.from, r.to);
+        }
+
+        // Translate ret value through local renames: covers the case
+        // where the callee's ret references a local_get's dest that
+        // was never emitted (`local.get 0; ret`).
+        if (ret_val_shifted) |rv| {
+            for (local_renames.items) |r| {
+                if (rv == r.from) {
+                    ret_val_shifted = r.to;
+                    break;
+                }
+            }
+        }
+
+        // Rewrite the call's dest (now only present in the copied
+        // B_after) to the shifted ret value.
+        if (call_dest) |d| {
+            if (ret_val_shifted) |rv| {
+                try rewrites.record(caller, d, rv);
+            }
+        }
+
+        // The original call inst was dropped from caller via
+        // `shrinkRetainingCapacity(ci)` above, so BasicBlock.deinit
+        // can no longer free its args slice; release it here.
+        if (call_args.len > 0) caller.allocator.free(call_args);
+
+        inlined_count += 1;
     }
+    rewrites.flush(caller);
 
     // The inliner mutates the CFG (new `br` terminators on caller blocks,
     // cloned callee terminators referencing shifted block ids, post-call
     // IR moved into `b_after_id` whose successors now have `b_after_id`
     // as a predecessor instead of `b`) without updating the on-block
-    // `BasicBlock.predecessors` field. Refresh it for every caller we
-    // touched so the IR verifier (check 6, `MissingPredecessor` /
-    // `StalePredecessor`) sees a consistent view. See issue #630.
-    for (module.functions.items, 0..) |*f, i| {
-        if (caller_changed.isSet(i)) try analysis.refreshBlockPredecessors(f, allocator);
-    }
+    // `BasicBlock.predecessors` field. Refresh it if the caller changed so
+    // the IR verifier (check 6, `MissingPredecessor` / `StalePredecessor`)
+    // sees a consistent view. See issue #630.
+    if (inlined_count != 0) try analysis.refreshBlockPredecessors(caller, allocator);
     return inlined_count;
 }
 
 pub fn inlineSmallFunctions(module: *ir.IrModule, allocator: std.mem.Allocator) !bool {
-    return (try inlineSmallFunctionsCount(module, allocator, null, &.{})) != 0;
+    return (try inlineSmallFunctionsCount(module, allocator, null, &.{}, 1)) != 0;
 }
 
 /// Truncate every block at its first terminator, dropping any trailing
@@ -7778,24 +7794,22 @@ pub fn applyPostOptCodegenLoweringWithSkip(
     lazy_skip: []const bool,
     allocator: std.mem.Allocator,
 ) !void {
-    if (target != .aarch64 and target != .x86_64) return;
-    for (module.functions.items, 0..) |*f, fi| {
-        if (fi < lazy_skip.len and lazy_skip[fi]) continue;
-        try applyFunctionPostOptCodegenLowering(f, target, allocator);
-    }
+    return pass_jobs.applyPostOptCodegenLowering(module, target, lazy_skip, 1, allocator);
 }
 
 /// #540/#1144: Apply post-optimization codegen lowering to every function in
 /// `module` not marked skipped in `lazy_skip`, enforcing cooperative
 /// compilation limits when `ctrl` is provided.
+/// Without `ctrl` the work may use up to `jobs` threads.
 pub fn applyPostOptCodegenLoweringWithSkipControlled(
     module: *ir.IrModule,
     target: TargetArch,
     lazy_skip: []const bool,
     ctrl: ?*@import("../control.zig").Control,
+    jobs: u32,
     allocator: std.mem.Allocator,
 ) !void {
-    const c = ctrl orelse return applyPostOptCodegenLoweringWithSkip(module, target, lazy_skip, allocator);
+    const c = ctrl orelse return pass_jobs.applyPostOptCodegenLowering(module, target, lazy_skip, jobs, allocator);
     if (target != .aarch64 and target != .x86_64) return;
     for (module.functions.items, 0..) |*f, fi| {
         if (fi < lazy_skip.len and lazy_skip[fi]) continue;
@@ -9354,7 +9368,7 @@ pub fn runFunctionPassesWithOptions(
 
 /// `scratch` holds each pass's temporary tables; memory owned by `func` always
 /// comes from `func.allocator`.
-fn runFunctionPassPipeline(
+pub fn runFunctionPassPipeline(
     func: *ir.IrFunction,
     func_idx: u32,
     module_import_count: u32,
@@ -9817,7 +9831,7 @@ fn runPassesWithOptionsScoped(
                         .pass_name = "inlineSmallFunctions",
                     });
                     defer timing_context.deinit();
-                    break :blk try inlineSmallFunctionsCount(module, allocator, &inlined_callers, opts.lazy_skip);
+                    break :blk try inlineSmallFunctionsCount(module, allocator, &inlined_callers, opts.lazy_skip, pass_jobs.jobsFor(opts));
                 };
                 if (iter_inlined == 0) break;
                 inlined_count += iter_inlined;
@@ -9859,33 +9873,15 @@ fn runPassesWithOptionsScoped(
             break;
         }
 
-        for (module.functions.items, 0..) |*func, func_idx_usize| {
-            const func_idx: u32 = @intCast(func_idx_usize);
-            if (scope_outer_after_inlining and outer_iter >= 1 and !inlined_callers.isSet(func_idx_usize)) {
-                // The outer >0 per-function round exists only to clean up IR
-                // exposed by inlining in this same outer round. Inlining mutates
-                // caller bodies only; callees used as inline sources and unrelated
-                // functions have no new per-function opportunities to settle.
-                continue;
-            }
-            if (func_idx_usize < opts.lazy_skip.len and opts.lazy_skip[func_idx_usize]) {
-                // #892 lazy-JIT: defer the entire per-function pipeline for
-                // this local function. `runFunctionPassesWithOptions` runs the
-                // exact same promote/lower/fixpoint/scrub sequence later on
-                // first call, using the same `RunOptions` snapshot.
-                continue;
-            }
-            total_changes += try runFunctionPassPipeline(
-                func,
-                func_idx,
-                module.import_count,
-                passes,
-                allocator,
-                &scratch,
-                opts,
-                outer_iter,
-            );
-        }
+        // The outer >0 per-function round exists only to clean up IR exposed by
+        // inlining in this same outer round. Inlining mutates caller bodies
+        // only; callees used as inline sources and unrelated functions have no
+        // new per-function opportunities to settle.
+        const only = if (scope_outer_after_inlining and outer_iter >= 1) &inlined_callers else null;
+        // #892 lazy-JIT: functions in `lazy_skip` run the exact same
+        // promote/lower/fixpoint/scrub sequence later, on first call, through
+        // `runFunctionPassesWithOptions` with the same `RunOptions` snapshot.
+        total_changes += try pass_jobs.runFunctionPipelines(module, passes, allocator, &scratch, opts, outer_iter, only);
     }
     return total_changes;
 }
@@ -14727,66 +14723,73 @@ test "isInlinable rejects ops whose operand slices a copy would share" {
     try std.testing.expect(!(ir.Inst{ .op = .{ .ret = 1 } }).hasSliceOperand());
 }
 
-test "inlining leaves callees with exception operands alone" {
+test "inlining on several threads leaves callees with exception operands alone" {
     const allocator = std.testing.allocator;
     const CatchClause = ir.Inst.CatchClause;
-    var module = ir.IrModule.init(allocator);
-    defer module.deinit();
-    {
-        // (func (param i32) (if (local.get 0) (then (throw 0 (local.get 0)))))
-        var thrower = ir.IrFunction.init(allocator, 1, 0, 1);
-        errdefer thrower.deinit();
-        _ = thrower.newVReg();
-        for (0..3) |_| _ = try thrower.newBlock();
-        const cond = thrower.newVReg();
-        try thrower.getBlock(0).append(.{ .op = .{ .local_get = 0 }, .dest = cond });
-        try thrower.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = 1, .else_block = 2 } } });
-        const payload = thrower.newVReg();
-        try thrower.getBlock(1).append(.{ .op = .{ .local_get = 0 }, .dest = payload });
-        try thrower.getBlock(1).append(.{ .op = .{ .throw = .{ .tag_idx = 0, .args = try allocator.dupe(ir.VReg, &.{payload}) } } });
-        try thrower.getBlock(2).append(.{ .op = .{ .ret = null } });
-        _ = try module.addFunction(thrower);
+    for ([_]u32{ 1, 8 }) |jobs| {
+        var module = ir.IrModule.init(allocator);
+        defer module.deinit();
+        {
+            // (func (param i32) (if (local.get 0) (then (throw 0 (local.get 0)))))
+            var thrower = ir.IrFunction.init(allocator, 1, 0, 1);
+            errdefer thrower.deinit();
+            _ = thrower.newVReg();
+            for (0..3) |_| _ = try thrower.newBlock();
+            const cond = thrower.newVReg();
+            try thrower.getBlock(0).append(.{ .op = .{ .local_get = 0 }, .dest = cond });
+            try thrower.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = 1, .else_block = 2 } } });
+            const payload = thrower.newVReg();
+            try thrower.getBlock(1).append(.{ .op = .{ .local_get = 0 }, .dest = payload });
+            try thrower.getBlock(1).append(.{ .op = .{ .throw = .{ .tag_idx = 0, .args = try allocator.dupe(ir.VReg, &.{payload}) } } });
+            try thrower.getBlock(2).append(.{ .op = .{ .ret = null } });
+            _ = try module.addFunction(thrower);
 
-        // (func (param i32) (try_table (catch_all 0)))
-        var catcher = ir.IrFunction.init(allocator, 1, 0, 1);
-        errdefer catcher.deinit();
-        _ = catcher.newVReg();
-        for (0..2) |_| _ = try catcher.newBlock();
-        try catcher.getBlock(0).append(.{ .op = .{ .try_table_begin = .{
-            .result_arity = 0,
-            .clauses = try allocator.dupe(CatchClause, &.{.{ .kind = 2, .handler = 1 }}),
-        } } });
-        try catcher.getBlock(0).append(.{ .op = .try_table_end });
-        try catcher.getBlock(0).append(.{ .op = .{ .br = 1 } });
-        try catcher.getBlock(1).append(.{ .op = .{ .ret = null } });
-        _ = try module.addFunction(catcher);
-    }
-    const caller_count = 80;
-    for (0..caller_count) |i| {
-        var caller = ir.IrFunction.init(allocator, 0, 0, 0);
-        errdefer caller.deinit();
-        const block = caller.getBlock(try caller.newBlock());
-        const arg = caller.newVReg();
-        try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = arg });
-        for (0..1700 + 2 * i) |k| try block.append(.{ .op = .{ .iconst_32 = @intCast(k) }, .dest = caller.newVReg() });
-        for (0..2) |callee| try block.append(.{ .op = .{ .call = .{ .func_idx = @intCast(callee), .args = try allocator.dupe(ir.VReg, &.{arg}) } } });
-        try block.append(.{ .op = .{ .ret = null } });
-        _ = try module.addFunction(caller);
-    }
-    _ = try inlineSmallFunctionsCount(&module, allocator, null, &.{});
+            // (func (param i32) (try_table (catch_all 0)))
+            var catcher = ir.IrFunction.init(allocator, 1, 0, 1);
+            errdefer catcher.deinit();
+            _ = catcher.newVReg();
+            for (0..2) |_| _ = try catcher.newBlock();
+            try catcher.getBlock(0).append(.{ .op = .{ .try_table_begin = .{
+                .result_arity = 0,
+                .clauses = try allocator.dupe(CatchClause, &.{.{ .kind = 2, .handler = 1 }}),
+            } } });
+            try catcher.getBlock(0).append(.{ .op = .try_table_end });
+            try catcher.getBlock(0).append(.{ .op = .{ .br = 1 } });
+            try catcher.getBlock(1).append(.{ .op = .{ .ret = null } });
+            _ = try module.addFunction(catcher);
+        }
+        const caller_count = 80;
+        for (0..caller_count) |i| {
+            var caller = ir.IrFunction.init(allocator, 0, 0, 0);
+            errdefer caller.deinit();
+            const block = caller.getBlock(try caller.newBlock());
+            const arg = caller.newVReg();
+            try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = arg });
+            for (0..1700 + 2 * i) |k| try block.append(.{ .op = .{ .iconst_32 = @intCast(k) }, .dest = caller.newVReg() });
+            for (0..2) |callee| try block.append(.{ .op = .{ .call = .{ .func_idx = @intCast(callee), .args = try allocator.dupe(ir.VReg, &.{arg}) } } });
+            try block.append(.{ .op = .{ .ret = null } });
+            _ = try module.addFunction(caller);
+        }
+        var weights: [caller_count + 2]u32 = undefined;
+        for (module.functions.items, &weights) |*func, *weight| weight.* = pass_jobs.inlineWeightOf(func);
+        const parallel = @import("../parallel.zig");
+        if (parallel.supported) try std.testing.expectEqual(jobs, parallel.workerCount(&weights, jobs));
 
-    try std.testing.expectEqualSlices(ir.VReg, &.{2}, module.functions.items[0].blocks.items[1].instructions.items[1].op.throw.args);
-    try std.testing.expectEqual(1, module.functions.items[1].blocks.items[0].instructions.items[0].op.try_table_begin.clauses[0].handler);
-    var owners = std.AutoHashMap(usize, void).init(allocator);
-    defer owners.deinit();
-    for (module.functions.items) |*func| for (func.blocks.items) |*block| for (block.instructions.items) |inst| {
-        const address = switch (inst.op) {
-            .throw => |th| @intFromPtr(th.args.ptr),
-            .try_table_begin => |tt| @intFromPtr(tt.clauses.ptr),
-            else => continue,
+        _ = try inlineSmallFunctionsCount(&module, allocator, null, &.{}, jobs);
+
+        try std.testing.expectEqualSlices(ir.VReg, &.{2}, module.functions.items[0].blocks.items[1].instructions.items[1].op.throw.args);
+        try std.testing.expectEqual(1, module.functions.items[1].blocks.items[0].instructions.items[0].op.try_table_begin.clauses[0].handler);
+        var owners = std.AutoHashMap(usize, void).init(allocator);
+        defer owners.deinit();
+        for (module.functions.items) |*func| for (func.blocks.items) |*block| for (block.instructions.items) |inst| {
+            const address = switch (inst.op) {
+                .throw => |th| @intFromPtr(th.args.ptr),
+                .try_table_begin => |tt| @intFromPtr(tt.clauses.ptr),
+                else => continue,
+            };
+            try std.testing.expect(!(try owners.getOrPut(address)).found_existing);
         };
-        try std.testing.expect(!(try owners.getOrPut(address)).found_existing);
-    };
+    }
 }
 
 test "runPasses: non-matching mod filter preserves second inlining round" {
@@ -19230,7 +19233,7 @@ test "#1144: applyPostOptCodegenLoweringWithSkip and applyFunctionPostOptCodegen
         var exhausted: control_mod.Control = .{ .remaining_polls = 0 };
         try std.testing.expectError(
             error.CompileLimitExceeded,
-            applyPostOptCodegenLoweringWithSkipControlled(&module, target, &.{ true, false }, &exhausted, allocator),
+            applyPostOptCodegenLoweringWithSkipControlled(&module, target, &.{ true, false }, &exhausted, 1, allocator),
         );
         try std.testing.expect(!testFuncHasParallelCopy(&module.functions.items[1]));
 

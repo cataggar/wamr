@@ -146,7 +146,7 @@ fn elapsedTimingNsSince(start_ns: u64) u64 {
     return if (now_ns >= start_ns) now_ns - start_ns else 0;
 }
 
-fn countInstructions(func: *const ir.IrFunction) usize {
+pub fn countInstructions(func: *const ir.IrFunction) usize {
     var total: usize = 0;
     for (func.blocks.items) |*block| total += block.instructions.items.len;
     return total;
