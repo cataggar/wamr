@@ -2396,6 +2396,20 @@ pub fn build(b: *std.Build) void {
     });
     simd_nan_step.dependOn(&b.addRunArtifact(simd_nan_tests).step);
 
+    const fp_differential_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/fp_differential_test.zig"),
+        .target = target,
+        // As for ssa_codegen_test.zig, Debug builds need LLVM.
+        .optimize = .safe,
+    });
+    fp_differential_module.addImport("wamr", lib_module);
+    fp_differential_module.addImport("wabt", wabt_module);
+    const fp_differential_tests = b.addTest(.{ .root_module = fp_differential_module });
+    const run_fp_differential_tests = b.addRunArtifact(fp_differential_tests);
+    test_step.dependOn(&run_fp_differential_tests.step);
+    const fp_differential_step = b.step("test-fp-differential", "Compare scalar float AOT code with the interpreter");
+    fp_differential_step.dependOn(&run_fp_differential_tests.step);
+
     const simd_aot_spec_module = b.createModule(.{
         .root_source_file = b.path("src/tests/simd_aot_spec_test.zig"),
         .target = target,

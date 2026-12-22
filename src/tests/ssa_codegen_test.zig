@@ -59,3 +59,29 @@ test "SSA codegen: float min, max and copysign preserve live integer registers" 
         }
     }
 }
+
+test "SSA codegen: a constant that seeds a loop counter keeps its value" {
+    try expectRun(
+        \\(module (memory 1)
+        \\  (func (export "run") (param $x i64) (result i64)
+        \\    (local $n i32)
+        \\    (loop $l
+        \\      (local.set $x (i64.add (local.get $x) (i64.extend_i32_u (memory.grow (i32.const 0)))))
+        \\      (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 5))))
+        \\    (local.get $x)))
+    , &.{10}, &.{15});
+}
+
+test "SSA codegen: a loop phi does not overwrite its initial value used after the loop" {
+    try expectRun(
+        \\(module (func (export "run") (param $x i64) (param $n i64) (result i64 i64)
+        \\  (local $init i64) (local $last i64)
+        \\  (local.tee $init (i64.clz (local.get $x)))
+        \\  (loop $l (param i64)
+        \\    (local.set $last)
+        \\    (i64.const 7)
+        \\    (br_if $l (i32.wrap_i64 (local.tee $n (i64.sub (local.get $n) (i64.const 1)))))
+        \\    (drop))
+        \\  (local.get $init) (local.get $last)))
+    , &.{ 1, 5 }, &.{ 63, 7 });
+}

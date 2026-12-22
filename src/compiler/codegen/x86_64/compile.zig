@@ -4389,8 +4389,10 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         var normal_pc_hints: std.ArrayList(regalloc.CopyHint) = .empty;
         defer normal_pc_hints.deinit(allocator);
 
+        var block_start: u32 = 0;
         for (block_order) |bo_bid| {
             const insts = func.blocks.items[bo_bid].instructions.items;
+            defer block_start += @intCast(insts.len);
             for (insts, 0..) |ci, copy_idx| {
                 if (ci.op != .parallel_copy) continue;
                 const pairs = ci.op.parallel_copy;
@@ -4420,7 +4422,10 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                                 .select => true,
                                 else => false,
                             };
-                            if (def_2addr_safe and src_range.end <= dest_range.end) {
+                            // `p.src` must die at this copy: a constant that
+                            // also seeds a loop counter stays live in the loop
+                            // while the counter changes.
+                            if (def_2addr_safe and src_range.end == block_start + @as(u32, @intCast(copy_idx))) {
                                 allow_overlap = true;
                                 for (insts[def_idx + 1 .. copy_idx]) |mid_inst| {
                                     if (mid_inst.dest) |d| {
