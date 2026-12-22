@@ -13,6 +13,27 @@ pub const threads_feature = @import("threads_feature.zig");
 
 /// Product version string supplied by `zig build -Dversion=...`.
 pub const version: []const u8 = if (@hasDecl(build_options, "version")) build_options.version else "dev";
+/// Hex SHA-256 of the wamr sources this build compiled (`src/`, `build.zig`,
+/// `build.zig.zon`), computed by build.zig; empty when built without it.
+pub const compiler_source_digest: []const u8 = if (@hasDecl(build_options, "compiler_source_digest")) build_options.compiler_source_digest else "";
+/// Every build option as `name=value;` text, so caches keyed on the
+/// compiler build (`cwasm_cache`) observe any `-D` flag change.
+pub const build_options_fingerprint: []const u8 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var text: []const u8 = "";
+    for (@typeInfo(build_options).@"struct".decl_names) |name| {
+        const value = @field(build_options, name);
+        const T = @TypeOf(value);
+        const rendered = if (T == type)
+            @typeName(value)
+        else if (T == []const u8)
+            value
+        else
+            @import("std").fmt.comptimePrint("{any}", .{value});
+        text = text ++ name ++ "=" ++ rendered ++ ";";
+    }
+    break :blk text;
+};
 /// Explicit isolated in-memory compiler profile; never enables hosted JIT.
 pub const unikraft_jit = opt("unikraft_jit", false);
 
