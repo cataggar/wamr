@@ -12,6 +12,7 @@ const std = @import("std");
 const spec_json_runner = @import("spec_json_runner.zig");
 const aot_skiplist = @import("aot_skiplist.zig");
 const aot_harness = @import("aot_harness.zig");
+const wamr = @import("wamr");
 var g_aot_run_wast: bool = false;
 
 const Dir = std.Io.Dir;
@@ -27,6 +28,16 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("WAMR_JIT_TIER")) |t| {
         if (std.mem.eql(u8, t, "baseline")) aot_harness.g_jit_tier = .baseline else if (std.mem.eql(u8, t, "tiered")) aot_harness.g_jit_tier = .tiered else aot_harness.g_jit_tier = .ssa;
     }
+    // Only an explicit setting attaches the tiering driver to every instance.
+    if (init.environ_map.get("WAMR_JIT_OSR") != null) {
+        aot_harness.g_osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map);
+        aot_harness.g_osr_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map);
+        if (aot_harness.g_osr != .off and !wamr.types.table_mutex_enabled) {
+            print("WAMR_JIT_OSR needs a build with tiering: -Djit=true\n", .{});
+            std.process.exit(1);
+        }
+    }
+    defer if (aot_harness.g_osr != .off) print("OSR transfers: {d}, refused variants: {d}\n", .{ aot_harness.g_osr_transfers, aot_harness.g_osr_failed });
 
     // Parse `--mode=interp|aot` (optional; default interp). Remaining
     // positional arg is the test path.

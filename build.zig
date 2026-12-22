@@ -2563,7 +2563,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_baseline_jit_tests.step);
     test_jit_step.dependOn(&run_baseline_jit_tests.step);
     test_lazy_jit_step.dependOn(&run_baseline_jit_tests.step);
-    b.step("test-baseline-jit", "Run Tier-0 baseline & Tier-1 tiering JIT tests").dependOn(&run_baseline_jit_tests.step);
+    const osr_jit_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/osr_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    osr_jit_module.addImport("wamr", lib_module);
+    osr_jit_module.addImport("wabt", wabt_module);
+    const run_osr_jit_tests = b.addRunArtifact(b.addTest(.{ .root_module = osr_jit_module }));
+    test_step.dependOn(&run_osr_jit_tests.step);
+    test_jit_step.dependOn(&run_osr_jit_tests.step);
+    test_lazy_jit_step.dependOn(&run_osr_jit_tests.step);
+
+    const test_baseline_jit_step = b.step("test-baseline-jit", "Run Tier-0 baseline, Tier-1 tiering & OSR JIT tests");
+    test_baseline_jit_step.dependOn(&run_baseline_jit_tests.step);
+    test_baseline_jit_step.dependOn(&run_osr_jit_tests.step);
 
     // #862/#890: lazy-JIT design-spike prototype (leaf functions only,
     // x86_64/aarch64). Self-skips via `config.lazy_jit`/arch checks when

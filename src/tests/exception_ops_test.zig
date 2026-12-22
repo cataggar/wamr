@@ -25,9 +25,11 @@ const Config = enum {
     optimized,
     baseline,
     tiered,
+    /// `tiered`, moving to optimized code at the second loop header.
+    osr,
 
     const all: []const Config = if (builtin.cpu.arch == .x86_64)
-        &.{ .unoptimized, .optimized, .baseline, .tiered }
+        &.{ .unoptimized, .optimized, .baseline, .tiered, .osr }
     else
         &.{ .unoptimized, .optimized };
 
@@ -36,8 +38,10 @@ const Config = enum {
         aot_harness.g_jit_tier = switch (self) {
             .unoptimized, .optimized => .ssa,
             .baseline => .baseline,
-            .tiered => .tiered,
+            .tiered, .osr => .tiered,
         };
+        aot_harness.g_osr = if (self == .osr) .force else .off;
+        aot_harness.g_osr_threshold = 2;
     }
 
     fn reset() void {
@@ -98,6 +102,13 @@ test "exception ops: uncaught throws end the call" {
         \\    (call $throws (local.get 0))
         \\    (global.set $g (i32.const 11))
         \\    (i32.const 1))
+        \\  (func (export "loop callee") (param $n i32) (result i32)
+        \\    (local $i i32)
+        \\    (loop $l
+        \\      (global.set $g (local.get $i))
+        \\      (call $throws (i32.eq (local.get $i) (local.get $n)))
+        \\      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 6))))
+        \\    (local.get $i))
         \\  (func (export "tail callee") (param i32) (result i32)
         \\    (block $h (try_table (catch_all $h) (return_call $tail (local.get 0))) (unreachable))
         \\    (i32.const 1))
@@ -120,6 +131,9 @@ test "exception ops: uncaught throws end the call" {
         \\(assert_return (invoke "g") (i32.const 10))
         \\(assert_return (invoke "callee" (i32.const 0)) (i32.const 1))
         \\(assert_return (invoke "g") (i32.const 11))
+        \\(assert_exception (invoke "loop callee" (i32.const 4)))
+        \\(assert_return (invoke "g") (i32.const 4))
+        \\(assert_return (invoke "loop callee" (i32.const 9)) (i32.const 6))
         \\(assert_exception (invoke "tail callee" (i32.const 1)))
         \\(assert_trap (invoke "throw_ref" (i32.const 1)) "null exception reference")
         \\(assert_return (invoke "throw_ref" (i32.const 0)) (i32.const 4))
@@ -143,7 +157,9 @@ test "exception ops: uncaught throws end the call" {
     for (Config.all) |config| {
         errdefer std.debug.print("{s}\n", .{@tagName(config)});
         config.select();
+        const transfers = aot_harness.g_osr_transfers;
         try expectScriptPasses(script, .aot);
+        try std.testing.expectEqual(config == .osr, aot_harness.g_osr_transfers > transfers);
     }
 }
 
