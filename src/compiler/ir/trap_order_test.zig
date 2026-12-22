@@ -4,6 +4,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const passes = @import("passes.zig");
+const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
 
 /// A function whose entry block starts by reading its parameters into `p` and `q`.
 const Fixture = struct {
@@ -122,4 +123,16 @@ test "load forwarding keeps a load whose check covers later accesses" {
     try std.testing.expect(!try forwardDominator(&f.func, allocator));
     f.insts(0)[3].op.load.checked_end = 0;
     try std.testing.expect(try forward(&f.func, allocator));
+}
+
+test "deadStoreElimination: the surviving store takes over the bounds check" {
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 1);
+    defer f.func.deinit();
+    for (0..2) |_| try f.add(0, .{ .store = .{ .base = Fixture.p, .offset = 4, .size = 4, .val = Fixture.q } });
+    try f.add(0, .{ .ret = null });
+    f.insts(0)[3].op.store.bounds_known = true;
+    try std.testing.expect(try deadStoreElimination(&f.func, allocator));
+    try std.testing.expectEqual(@as(usize, 4), f.insts(0).len);
+    try std.testing.expect(!f.insts(0)[2].op.store.bounds_known);
 }
