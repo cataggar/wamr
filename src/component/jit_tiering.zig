@@ -375,6 +375,9 @@ pub const TieringAttachOptions = struct {
     skip_tier1_for: []const bool = &.{},
     enable_tier1: bool = true,
     verify_mode: verifier.VerifyMode = if (std.debug.runtime_safety) .after_each_pass else .off,
+    /// The caller keeps `wasm_bytes` until the instance is destroyed; do not copy
+    /// them. Most runs are over before the background compiler looks at them.
+    borrow_wasm_bytes: bool = false,
     /// Optional non-arena backing allocator for per-job Tier-0/Tier-1 compile
     /// scratch arenas (prevents long-lived component arenas in `wamr serve`
     /// from retaining temporary IR/pass memory across promotions). Defaults to
@@ -385,7 +388,8 @@ pub const TieringAttachOptions = struct {
 pub const TieringDriver = struct {
     allocator: std.mem.Allocator,
     scratch_allocator: std.mem.Allocator,
-    wasm_bytes: []u8,
+    wasm_bytes: []const u8,
+    owns_wasm_bytes: bool,
     verify_mode: verifier.VerifyMode,
     enable_tier1: bool,
     shutting_down: *const std.atomic.Value(bool),
@@ -417,7 +421,7 @@ pub const TieringDriver = struct {
         if (self.tier0_module != null) return;
         var arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
         errdefer arena.deinit();
-        const mod = core_loader.load(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
+        const mod = core_loader.loadValidated(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
         const goffs = baseline_x86_64.computeGlobalOffsets(&mod, self.scratch_allocator) catch return error.OutOfMemory;
         self.tier0_arena = arena;
         self.tier0_module = mod;
@@ -431,7 +435,7 @@ pub const TieringDriver = struct {
         if (self.worker_module != null) return;
         var arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
         errdefer arena.deinit();
-        const mod = core_loader.load(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
+        const mod = core_loader.loadValidated(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
         if (self.isShuttingDown()) return error.CodeMappingFailed;
         const goffs = baseline_x86_64.computeGlobalOffsets(&mod, self.scratch_allocator) catch return error.OutOfMemory;
         self.worker_arena = arena;
@@ -544,7 +548,7 @@ pub const TieringDriver = struct {
         if (self.tier0_arena) |*a| a.deinit();
         if (self.worker_global_offsets.len > 0) self.scratch_allocator.free(self.worker_global_offsets);
         if (self.worker_arena) |*a| a.deinit();
-        self.allocator.free(self.wasm_bytes);
+        if (self.owns_wasm_bytes) self.allocator.free(self.wasm_bytes);
         self.allocator.destroy(self);
     }
 };
@@ -575,15 +579,16 @@ pub fn attachTiering(
 
     const scratch_alloc = opts.scratch_allocator orelse allocator;
 
-    const bytes_copy = try allocator.dupe(u8, wasm_bytes);
-    errdefer allocator.free(bytes_copy);
+    const bytes = if (opts.borrow_wasm_bytes) wasm_bytes else try allocator.dupe(u8, wasm_bytes);
+    errdefer if (!opts.borrow_wasm_bytes) allocator.free(bytes);
 
     const driver = try allocator.create(TieringDriver);
     errdefer allocator.destroy(driver);
     driver.* = .{
         .allocator = allocator,
         .scratch_allocator = scratch_alloc,
-        .wasm_bytes = bytes_copy,
+        .wasm_bytes = bytes,
+        .owns_wasm_bytes = !opts.borrow_wasm_bytes,
         .verify_mode = opts.verify_mode,
         .enable_tier1 = allow_tier1,
         .shutting_down = &inst.tiering.shutting_down,

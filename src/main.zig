@@ -2013,6 +2013,7 @@ fn runAotReal(
         if (jit_tier_wasm) |raw_wasm| {
             wamr.component_jit_tiering.attachTiering(aot_inst, raw_wasm, .{
                 .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(environ_map),
+                .borrow_wasm_bytes = true,
             }, allocator) catch |err| {
                 std.debug.print("Error: failed to attach tiered JIT: {s}\n", .{@errorName(err)});
                 return 1;
