@@ -122,3 +122,21 @@ test "AOT values: bitfields that end at bit 63 and the smallest immediate" {
         \\(assert_return (invoke "sub" (i64.const 1)) (i64.const 0x8000000000000001))
     );
 }
+
+test "AOT values: a product added to itself" {
+    try expectScriptPasses("double-product",
+        \\(module
+        \\  (type $t (func (param i64) (result i64)))
+        \\  (table funcref (elem $id))
+        \\  (func $id (type $t) (local.get 0))
+        \\  (func (export "twice") (param $s i64) (param $m i64) (result i64) (local $c i64)
+        \\    (local.set $c (i64.mul (local.get $m) (local.get $s)))
+        \\    (local.set $c (i64.add (local.get $c) (local.get $c)))
+        \\    (loop $l
+        \\      (local.set $c (select (local.get $c) (i64.const 0) (i32.wrap_i64 (local.get $s))))
+        \\      (local.set $c (call_indirect (type $t) (local.get $c) (i32.const 0)))
+        \\      (br_if $l (i32.const 0)))
+        \\    (local.get $c)))
+        \\(assert_return (invoke "twice" (i64.const -7) (i64.const 3)) (i64.const -42))
+    );
+}
