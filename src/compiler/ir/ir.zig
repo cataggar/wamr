@@ -55,6 +55,16 @@ pub const Inst = struct {
     dest: ?VReg = null,
     type: IrType = .i32,
 
+    /// The type of the value in `dest`. A comparison records the type of its
+    /// operands in `type`, but yields an i32.
+    pub fn resultType(self: Inst) IrType {
+        return switch (self.op) {
+            .eq, .ne, .lt_s, .lt_u, .gt_s, .gt_u, .le_s, .le_u, .ge_s, .ge_u, .eqz => .i32,
+            .f_eq, .f_ne, .f_lt, .f_gt, .f_le, .f_ge => .i32,
+            else => self.type,
+        };
+    }
+
     /// Free heap slices owned directly by this instruction's `op`. Mirrors
     /// the per-op `free` arms in `BasicBlock.deinit` so callers that drop an
     /// instruction out of a block's list (e.g. the inliner discarding dead

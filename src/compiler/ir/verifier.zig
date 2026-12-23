@@ -926,7 +926,7 @@ threadlocal var detail_buf: [512]u8 = undefined;
 /// Build a dense `[]?ir.IrType` keyed by VReg. Params (vregs
 /// `0..param_count`) get types from `func.local_types` when present;
 /// otherwise their slot stays `null` and operand checks against them
-/// are skipped. Defs from `Inst.dest` use `inst.type`; `parallel_copy`
+/// are skipped. Defs from `Inst.dest` use `inst.resultType()`; `parallel_copy`
 /// dsts use the per-pair `ParallelCopy.ty`.
 fn buildVRegTypeMap(
     func: *const ir.IrFunction,
@@ -945,7 +945,7 @@ fn buildVRegTypeMap(
     for (func.blocks.items) |block| {
         for (block.instructions.items) |inst| {
             if (inst.dest) |d| {
-                if (@as(usize, @intCast(d)) < n) types[@intCast(d)] = inst.type;
+                if (@as(usize, @intCast(d)) < n) types[@intCast(d)] = inst.resultType();
             }
             switch (inst.op) {
                 .parallel_copy => |pairs| for (pairs) |p| {

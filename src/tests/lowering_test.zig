@@ -31,3 +31,19 @@ test "AOT lowering: tail calls that return several values" {
         \\(assert_return (invoke "ref" (i64.const 50) (i64.const 8)) (i64.const 42))
     );
 }
+
+test "AOT lowering: comparisons as scalar operands of SIMD instructions" {
+    try expectScriptPasses("simd-comparison-operands",
+        \\(module
+        \\  (func (export "splat") (param i64) (result v128) (i32x4.splat (i64.eqz (local.get 0))))
+        \\  (func (export "lane") (param f64 i32) (result v128)
+        \\    (i8x16.replace_lane 1 (v128.const i64x2 0 0)
+        \\      (select (f64.lt (local.get 0) (f64.const 0)) (f64.gt (local.get 0) (f64.const 0)) (local.get 1))))
+        \\  (func (export "shift") (param i64) (result v128)
+        \\    (i64x2.shl (v128.const i64x2 3 4) (i64.gt_s (local.get 0) (i64.const 0)))))
+        \\(assert_return (invoke "splat" (i64.const 0)) (v128.const i32x4 1 1 1 1))
+        \\(assert_return (invoke "lane" (f64.const -1) (i32.const 1)) (v128.const i64x2 256 0))
+        \\(assert_return (invoke "lane" (f64.const -1) (i32.const 0)) (v128.const i64x2 0 0))
+        \\(assert_return (invoke "shift" (i64.const 9)) (v128.const i64x2 6 8))
+    );
+}
