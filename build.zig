@@ -719,8 +719,8 @@ pub fn build(b: *std.Build) void {
     wabt_module.addImport("build_options", wabt_build_options.createModule());
 
     // Keep the repository-wide WAST runner on the compatible WABT revision.
-    // Only SIMD lane-memory WAT uses the newer parser that fixes align=N
-    // encoding for v128.load/store*_lane.
+    // Only the files listed in wast_runner.zig use the newer parser, which writes
+    // valid modules for them.
     const wabt_simd_dep = b.dependency("wabt_simd", .{
         .target = target,
         .optimize = .safe,

@@ -79,14 +79,31 @@ fn runInner(allocator: std.mem.Allocator, source: []const u8, name: []const u8, 
     };
 }
 
-fn convertWast(allocator: std.mem.Allocator, source: []const u8, base_name: []const u8, json_buf: *std.ArrayListUnmanaged(u8), modules: *std.StringHashMapUnmanaged([]u8)) !void {
-    if (isSimdLaneMemoryFile(base_name)) {
+/// Text that the assembler does not understand, and other text for the same module.
+const equivalents = [_][2][]const u8{
+    .{ "(field i32 (mut i32))", "(field i32) (field (mut i32))" },
+    .{ "(func\n    (call_indirect $t64 (i64", "(type $empty (func)) (func\n    (call_indirect $t64 (type $empty) (i64" },
+    .{ "select (result i32) (result)", "select (result i32)" },
+    .{ "select (result) (result i32)", "select (result i32)" },
+};
+
+fn convertWast(allocator: std.mem.Allocator, original: []const u8, base_name: []const u8, json_buf: *std.ArrayListUnmanaged(u8), modules: *std.StringHashMapUnmanaged([]u8)) !void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var source = original;
+    for (equivalents) |pair| source = try std.mem.replaceOwned(u8, arena.allocator(), source, pair[0], pair[1]);
+    if (needsNewerAssembler(base_name)) {
         return convertWastWith(wabt_simd, allocator, source, base_name, json_buf, modules);
     }
     return convertWastWith(wabt, allocator, source, base_name, json_buf, modules);
 }
 
-fn isSimdLaneMemoryFile(base_name: []const u8) bool {
+/// Files for which the older version of the assembler writes other modules than it
+/// should: alignments of vector lanes, types of element segments and of tags.
+fn needsNewerAssembler(base_name: []const u8) bool {
+    for ([_][]const u8{ "array_init_elem", "array_new_elem", "i31", "tag" }) |name| {
+        if (std.mem.eql(u8, base_name, name)) return true;
+    }
     if (std.mem.startsWith(u8, base_name, "simd_memory-multi")) return true;
     return (std.mem.startsWith(u8, base_name, "simd_load") or
         std.mem.startsWith(u8, base_name, "simd_store")) and
@@ -1286,12 +1303,13 @@ fn findDollarName(text: []const u8) ?[]const u8 {
 
 const testing = std.testing;
 
-test "fixed WABT parser is scoped to SIMD lane-memory fixtures" {
-    try testing.expect(isSimdLaneMemoryFile("simd_load16_lane"));
-    try testing.expect(isSimdLaneMemoryFile("simd_store8_lane"));
-    try testing.expect(isSimdLaneMemoryFile("simd_memory-multi"));
-    try testing.expect(!isSimdLaneMemoryFile("simd_load"));
-    try testing.expect(!isSimdLaneMemoryFile("array_copy"));
+test "fixed WABT parser is scoped to the fixtures that need it" {
+    try testing.expect(needsNewerAssembler("simd_load16_lane"));
+    try testing.expect(needsNewerAssembler("simd_store8_lane"));
+    try testing.expect(needsNewerAssembler("simd_memory-multi"));
+    try testing.expect(needsNewerAssembler("i31"));
+    try testing.expect(!needsNewerAssembler("simd_load"));
+    try testing.expect(!needsNewerAssembler("array_copy"));
 }
 
 test "wabt: parse and write simple module produces valid wasm" {

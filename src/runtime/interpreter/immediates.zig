@@ -8,18 +8,37 @@
 const std = @import("std");
 const leb128 = @import("../../shared/utils/leb128.zig");
 const opcode = @import("opcode.zig");
+const ValType = @import("../common/types.zig").ValType;
 
 pub const Error = leb128.Error || error{ IllegalOpcode, InvalidValType };
 
-/// In `Instruction.index`: the heap type is an abstract one.
-pub const abstract_heap_type = std.math.maxInt(u32);
+/// `Type.tidx` of a type that is not given by its index.
+pub const no_index: u32 = 0xFFFF_FFFF;
+/// `Type.tidx` of `nofunc` and `none`.
+pub const bottom_func: u32 = 0xFFFF_FFFE;
+/// `Type.tidx` of `noextern` and `noexn`.
+pub const bottom_extern: u32 = 0xFFFF_FFFD;
+const first_reserved_index = 0xFFFF_FFF0;
+
+/// A value type. A reference to a type of the module has the `vt` of a function
+/// reference and the index of the type, whatever kind of type it is.
+pub const Type = struct {
+    vt: ValType,
+    tidx: u32 = no_index,
+    /// The width of a field or an element: 1 for i8, 2 for i16, 0 for all others.
+    pack: u8 = 0,
+
+    pub fn isIndexed(self: Type) bool {
+        return self.tidx < first_reserved_index;
+    }
+};
 
 pub const Instruction = struct {
     /// The opcode, or the prefix byte of `sub`.
     op: u8,
     sub: u32 = 0,
     /// Function, type, local, global, table, segment, tag or label index, or
-    /// the type index of a heap type.
+    /// the `Type.tidx` of a heap type.
     index: u32 = 0,
     /// The second index of an instruction that has two.
     index2: u32 = 0,
@@ -199,14 +218,14 @@ inline fn read(comptime wanted: enum { everything, position }, code: []const u8,
         .i64_const => _ = try signed(i64, code, pos),
         .f32_const => _ = try fixed(code, pos, 4),
         .f64_const => _ = try fixed(code, pos, 8),
-        .heap_type => result.index = try heapType(code, pos),
+        .heap_type => result.index = (try heapType(code, pos)).tidx,
         .br_table => {
             var labels = @as(u64, try unsigned(u32, code, pos)) + 1;
             while (labels > 0) : (labels -= 1) _ = try unsigned(u32, code, pos);
         },
         .value_types => {
             var count = try unsigned(u32, code, pos);
-            while (count > 0) : (count -= 1) try valueType(code, pos);
+            while (count > 0) : (count -= 1) _ = try valueType(code, pos);
         },
         .try_table => {
             try blockType(code, pos);
@@ -251,14 +270,14 @@ fn gc(code: []const u8, pos: *usize) Error!Instruction {
             result.index2 = try unsigned(u32, code, pos);
         },
         // ref.test, ref.cast
-        0x14...0x17 => result.index = try heapType(code, pos),
+        0x14...0x17 => result.index = try castTarget(code, pos),
         // br_on_cast, br_on_cast_fail: label, flags and target, which is what
         // the interpreter and the bundled text parser agree on. The standard
         // has the flags first and a source type before the target.
         0x18, 0x19 => {
             result.index2 = try unsigned(u32, code, pos);
             _ = try unsigned(u32, code, pos);
-            result.index = try heapType(code, pos);
+            result.index = try castTarget(code, pos);
         },
         // array.len, any.convert_extern, extern.convert_any, i31 operations
         0x0F, 0x1A...0x1E => {},
@@ -327,24 +346,92 @@ inline fn blockType(code: []const u8, pos: *usize) Error!void {
     if (pos.* >= code.len) return error.UnexpectedEnd;
     switch (code[pos.*]) {
         0x40 => pos.* += 1, // no result
-        0x41...0x7F => try valueType(code, pos),
+        0x41...0x7F => _ = try valueType(code, pos),
         else => if (try signed(i64, code, pos) < 0) return error.InvalidValType,
     }
 }
 
-inline fn valueType(code: []const u8, pos: *usize) Error!void {
+/// Reads the type of a value.
+pub fn valueType(code: []const u8, pos: *usize) Error!Type {
     if (pos.* >= code.len) return error.UnexpectedEnd;
-    const byte = code[pos.*];
+    const vt: ValType = switch (code[pos.*]) {
+        0x7F => .i32,
+        0x7E => .i64,
+        0x7D => .f32,
+        0x7C => .f64,
+        0x7B => .v128,
+        0x63 => { // ref null
+            pos.* += 1;
+            return heapType(code, pos);
+        },
+        0x64 => { // ref
+            pos.* += 1;
+            var result = try heapType(code, pos);
+            result.vt = switch (result.vt) {
+                .funcref => .nonfuncref,
+                .externref => .nonexternref,
+                else => |vt| vt,
+            };
+            return result;
+        },
+        0x65...0x7A => return heapType(code, pos), // short for ref null
+        else => return error.InvalidValType,
+    };
     pos.* += 1;
-    if (byte <= 0x40 or byte >= 0x80) return error.InvalidValType;
-    if (byte == 0x63 or byte == 0x64) _ = try heapType(code, pos);
+    return .{ .vt = vt };
 }
 
-fn heapType(code: []const u8, pos: *usize) Error!u32 {
-    const value = try signed(i64, code, pos);
-    if (value < 0) return abstract_heap_type;
-    if (value >= abstract_heap_type) return error.Overflow;
-    return @intCast(value);
+/// Reads the type of a field or of the elements of an array.
+pub fn storageType(code: []const u8, pos: *usize) Error!Type {
+    if (pos.* >= code.len) return error.UnexpectedEnd;
+    // The bundled text assembler writes 0x7A and 0x79.
+    const pack: u8 = switch (code[pos.*]) {
+        0x78, 0x7A => 1,
+        0x77, 0x79 => 2,
+        else => return valueType(code, pos),
+    };
+    pos.* += 1;
+    return .{ .vt = .i32, .pack = pack };
+}
+
+/// Reads a heap type and returns the type of a reference to it that may be null.
+pub fn heapType(code: []const u8, pos: *usize) Error!Type {
+    if (pos.* >= code.len) return error.UnexpectedEnd;
+    const byte = code[pos.*];
+    if (byte < 0x40 or byte >= 0x80) {
+        const index = try signed(i64, code, pos);
+        if (index < 0 or index >= first_reserved_index) return error.InvalidValType;
+        return .{ .vt = .funcref, .tidx = @intCast(index) };
+    }
+    pos.* += 1;
+    return abstractHeapType(byte) orelse error.InvalidValType;
+}
+
+/// The abstract heap types. The bundled text assembler writes 0x65 for `none` and
+/// 0x68 for `noexn`.
+fn abstractHeapType(byte: u32) ?Type {
+    return switch (byte) {
+        0x65, 0x71 => .{ .vt = .nullref, .tidx = bottom_func },
+        0x68, 0x74 => .{ .vt = .exnref, .tidx = bottom_extern },
+        0x69 => .{ .vt = .exnref },
+        0x6A => .{ .vt = .arrayref },
+        0x6B => .{ .vt = .structref },
+        0x6C => .{ .vt = .i31ref },
+        0x6D => .{ .vt = .eqref },
+        0x6E => .{ .vt = .anyref },
+        0x6F => .{ .vt = .externref },
+        0x70 => .{ .vt = .funcref },
+        0x72 => .{ .vt = .externref, .tidx = bottom_extern },
+        0x73 => .{ .vt = .funcref, .tidx = bottom_func },
+        else => null,
+    };
+}
+
+/// Reads the heap type of a cast or test and returns its `Type.tidx`. The bundled
+/// text assembler writes an abstract one like a type index, so this can be both.
+fn castTarget(code: []const u8, pos: *usize) Error!u32 {
+    const value = try unsigned(u32, code, pos);
+    return if (abstractHeapType(value) != null) no_index else value;
 }
 
 inline fn skipNumber(code: []const u8, pos: *usize) void {

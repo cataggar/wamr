@@ -276,7 +276,10 @@ pub const Values = struct {
             else
                 // The loader has compared the type of a null.
                 try self.evaluate(expr orelse continue);
-            if (value != .reference or !value.reference.hasType(expected, self.module)) return error.UnsupportedElementSegment;
+            if (value != .reference) return error.UnsupportedElementSegment;
+            // `gc_ref` stands for exceptions too.
+            const is_exception = value.reference.ref_type.val_type == .exnref and segment.is_passive and segment.kind == .gc_ref;
+            if (!is_exception and !value.reference.hasType(expected, self.module)) return error.UnsupportedElementSegment;
             if (value.reference.function) |function| index.* = function;
         }
         return .{ .table_idx = segment.table_idx, .offset = offset, .func_indices = indices };

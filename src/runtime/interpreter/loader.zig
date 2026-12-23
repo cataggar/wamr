@@ -70,10 +70,25 @@ const BinaryReader = struct {
     }
 
     fn readBytes(self: *BinaryReader, n: usize) LoadError![]const u8 {
-        if (self.pos + n > self.data.len) return error.UnexpectedEnd;
-        const slice = self.data[self.pos .. self.pos + n];
+        if (n > self.remaining()) return error.UnexpectedEnd;
+        const slice = self.data[self.pos..][0..n];
         self.pos += n;
         return slice;
+    }
+
+    /// A reader for the next `n` bytes, which this one steps over.
+    fn readPart(self: *BinaryReader, n: usize) LoadError!BinaryReader {
+        const start = self.pos;
+        _ = try self.readBytes(n);
+        return .{ .data = self.data[0..self.pos], .pos = start };
+    }
+
+    /// The number of entries that follow. Each takes at least a byte, so what is
+    /// allocated for them stays in proportion to the size of the file.
+    fn readCount(self: *BinaryReader) LoadError!u32 {
+        const count = try self.readU32();
+        if (count > self.remaining()) return error.UnexpectedEnd;
+        return count;
     }
 
     fn readU32(self: *BinaryReader) LoadError!u32 {
@@ -137,25 +152,20 @@ const BinaryReader = struct {
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         return bytes;
     }
-
-    fn skip(self: *BinaryReader, n: usize) LoadError!void {
-        if (self.pos + n > self.data.len) return error.UnexpectedEnd;
-        self.pos += n;
-    }
 };
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 /// Sentinel for "no concrete type index" (abstract type).
-const NO_TIDX: u32 = 0xFFFF_FFFF;
+const NO_TIDX = immediates.no_index;
 
 /// Sentinel tidx for bottom of func ref hierarchy (nullfuncref / nullref).
 /// A value with this tidx is a subtype of any funcref regardless of concrete tidx.
-const BOTTOM_FUNC_TIDX: u32 = 0xFFFF_FFFE;
+const BOTTOM_FUNC_TIDX = immediates.bottom_func;
 
 /// Sentinel tidx for bottom of extern ref hierarchy (nullexternref / nullexnref).
 /// A value with this tidx is a subtype of any externref regardless of concrete tidx.
-const BOTTOM_EXTERN_TIDX: u32 = 0xFFFF_FFFD;
+const BOTTOM_EXTERN_TIDX = immediates.bottom_extern;
 
 fn isBottomTidx(tidx: u32) bool {
     return tidx == BOTTOM_FUNC_TIDX or tidx == BOTTOM_EXTERN_TIDX;
@@ -179,7 +189,7 @@ fn typeIdxEquivalent(module_types: []const types.FuncType, rec_groups: []const t
         const ai = ga.group_start + i;
         const bi = gb.group_start + i;
         if (ai >= module_types.len or bi >= module_types.len) return false;
-        if (!funcTypesStructurallyMatch(module_types, rec_groups, module_types[ai], module_types[bi], ga.group_start, gb.group_start)) return false;
+        if (!funcTypesStructurallyMatch(rec_groups, module_types[ai], module_types[bi], ga.group_start, gb.group_start)) return false;
     }
     return true;
 }
@@ -215,11 +225,11 @@ fn isSubtypeWithCanonical(module: *const types.WasmModule, sub_idx: u32, super_i
     return false;
 }
 
-fn funcTypesStructurallyMatch(module_types: []const types.FuncType, rec_groups: []const types.RecGroupInfo, a: types.FuncType, b: types.FuncType, ga_start: u32, gb_start: u32) bool {
+fn funcTypesStructurallyMatch(rec_groups: []const types.RecGroupInfo, a: types.FuncType, b: types.FuncType, ga_start: u32, gb_start: u32) bool {
     if (a.kind != b.kind) return false;
     // Supertype and finality must match for iso-recursive equivalence
     if (a.is_final != b.is_final) return false;
-    if (!tidxEquivalent(module_types, rec_groups, a.supertype_idx, b.supertype_idx, ga_start, gb_start)) return false;
+    if (!tidxEquivalent(rec_groups, a.supertype_idx, b.supertype_idx, ga_start, gb_start)) return false;
     if (a.params.len != b.params.len or a.results.len != b.results.len) return false;
     for (a.params, b.params) |pa, pb| if (pa != pb) return false;
     for (a.results, b.results) |ra, rb| if (ra != rb) return false;
@@ -227,22 +237,22 @@ fn funcTypesStructurallyMatch(module_types: []const types.FuncType, rec_groups: 
     for (0..a.params.len) |pi| {
         const ta = if (pi < a.param_tidxs.len) a.param_tidxs[pi] else NO_TIDX;
         const tb = if (pi < b.param_tidxs.len) b.param_tidxs[pi] else NO_TIDX;
-        if (!tidxEquivalent(module_types, rec_groups, ta, tb, ga_start, gb_start)) return false;
+        if (!tidxEquivalent(rec_groups, ta, tb, ga_start, gb_start)) return false;
     }
     for (0..a.results.len) |ri| {
         const ta = if (ri < a.result_tidxs.len) a.result_tidxs[ri] else NO_TIDX;
         const tb = if (ri < b.result_tidxs.len) b.result_tidxs[ri] else NO_TIDX;
-        if (!tidxEquivalent(module_types, rec_groups, ta, tb, ga_start, gb_start)) return false;
+        if (!tidxEquivalent(rec_groups, ta, tb, ga_start, gb_start)) return false;
     }
     // Compare struct/array field type indices
     if (a.field_tidxs.len != b.field_tidxs.len) return false;
     for (a.field_tidxs, b.field_tidxs) |fa, fb| {
-        if (!tidxEquivalent(module_types, rec_groups, fa, fb, ga_start, gb_start)) return false;
+        if (!tidxEquivalent(rec_groups, fa, fb, ga_start, gb_start)) return false;
     }
     return true;
 }
 
-fn tidxEquivalent(_: []const types.FuncType, rec_groups: []const types.RecGroupInfo, ta: u32, tb: u32, ga_start: u32, gb_start: u32) bool {
+fn tidxEquivalent(rec_groups: []const types.RecGroupInfo, ta: u32, tb: u32, ga_start: u32, gb_start: u32) bool {
     if (ta == tb) {
         // Same absolute index — but must check both are internal or both external
         const ga_size = if (ga_start < rec_groups.len) rec_groups[ga_start].group_size else 1;
@@ -270,11 +280,11 @@ fn tidxEquivalent(_: []const types.FuncType, rec_groups: []const types.RecGroupI
 
 /// Build a canonical type index mapping so structurally equivalent types share
 /// the same canonical index. This allows exact-match comparison in validators.
-fn canonicalizeTypeIndices(module: *types.WasmModule, allocator: std.mem.Allocator) void {
+fn canonicalizeTypeIndices(module: *types.WasmModule, allocator: std.mem.Allocator) LoadError!void {
     const n: u32 = @intCast(module.types.len);
     if (n == 0) return;
     // canonical[i] = the lowest type index equivalent to i
-    const canonical = allocator.alloc(u32, n) catch return;
+    const canonical = try allocator.alloc(u32, n);
     for (canonical, 0..) |*c, i| c.* = @intCast(i);
 
     // Iterate until convergence: rewrite tidxs using current canonical map,
@@ -327,138 +337,34 @@ fn canonicalizeTypeIndices(module: *types.WasmModule, allocator: std.mem.Allocat
     module.canonical_type_map = canonical;
 }
 
-/// A value type paired with its concrete type index.
-const ValTypeTidx = struct { vt: types.ValType, tidx: u32, pack: u8 = 0 };
-
-fn readValType(reader: *BinaryReader) LoadError!types.ValType {
-    return (try readValTypeWithTidx(reader, null)).vt;
-}
-
-/// Read a value type, validating concrete type indices against max_types if provided.
-fn readValTypeChecked(reader: *BinaryReader, max_types: ?u32) LoadError!types.ValType {
-    return (try readValTypeWithTidx(reader, max_types)).vt;
+/// Read the type of a value, a field or a reference; an index of a type has to
+/// be less than `max_types`.
+fn readType(
+    comptime decode: fn ([]const u8, *usize) immediates.Error!immediates.Type,
+    reader: *BinaryReader,
+    max_types: u32,
+) LoadError!immediates.Type {
+    const result = try decode(reader.data, &reader.pos);
+    if (result.isIndexed() and result.tidx >= max_types) return error.InvalidValType;
+    return result;
 }
 
 /// Read a value type together with its concrete type index.
-fn readValTypeWithTidx(reader: *BinaryReader, max_types: ?u32) LoadError!ValTypeTidx {
-    const byte = try reader.readByte();
-    return switch (byte) {
-        0x7F => .{ .vt = .i32, .tidx = NO_TIDX },
-        0x7E => .{ .vt = .i64, .tidx = NO_TIDX },
-        0x7D => .{ .vt = .f32, .tidx = NO_TIDX },
-        0x7C => .{ .vt = .f64, .tidx = NO_TIDX },
-        0x7B => .{ .vt = .v128, .tidx = NO_TIDX },
-        // GC packed storage types (used in struct/array fields, treated as i32 at runtime)
-        0x7A => .{ .vt = .i32, .tidx = NO_TIDX, .pack = 1 }, // i8 storage type (legacy encoding)
-        0x79 => .{ .vt = .i32, .tidx = NO_TIDX, .pack = 2 }, // i16 storage type (legacy encoding)
-        0x78 => .{ .vt = .i32, .tidx = NO_TIDX, .pack = 1 }, // i8 storage type
-        0x77 => .{ .vt = .i32, .tidx = NO_TIDX, .pack = 2 }, // i16 storage type
-        0x70 => .{ .vt = .funcref, .tidx = NO_TIDX },
-        0x6F => .{ .vt = .externref, .tidx = NO_TIDX },
-        // GC proposal shorthand types (single-byte nullable ref types)
-        0x6E => .{ .vt = .anyref, .tidx = NO_TIDX },
-        0x6D => .{ .vt = .eqref, .tidx = NO_TIDX },
-        0x6C => .{ .vt = .i31ref, .tidx = NO_TIDX },
-        0x6B => .{ .vt = .structref, .tidx = NO_TIDX },
-        0x6A => .{ .vt = .arrayref, .tidx = NO_TIDX },
-        0x69 => .{ .vt = .exnref, .tidx = NO_TIDX },
-        // Bottom types
-        0x68 => .{ .vt = .exnref, .tidx = BOTTOM_EXTERN_TIDX }, // nullexnref
-        0x65 => .{ .vt = .nullref, .tidx = BOTTOM_FUNC_TIDX }, // nullref (ref null none)
-        0x71 => .{ .vt = .funcref, .tidx = BOTTOM_FUNC_TIDX }, // nullfuncref (ref null nofunc)
-        0x74 => .{ .vt = .externref, .tidx = BOTTOM_EXTERN_TIDX },
-        0x73 => .{ .vt = .funcref, .tidx = BOTTOM_FUNC_TIDX },
-        0x72 => .{ .vt = .externref, .tidx = BOTTOM_EXTERN_TIDX },
-        // Typed reference types: ref null <heaptype> or ref <heaptype>
-        0x63, 0x64 => {
-            const is_nullable = (byte == 0x63);
-            const heap_byte = try reader.readByte();
-            return switch (heap_byte) {
-                0x70 => .{ .vt = if (is_nullable) .funcref else .nonfuncref, .tidx = NO_TIDX },
-                0x6F => .{ .vt = if (is_nullable) .externref else .nonexternref, .tidx = NO_TIDX },
-                // GC abstract heap types
-                0x6E => .{ .vt = if (is_nullable) .anyref else .anyref, .tidx = NO_TIDX },
-                0x6D => .{ .vt = if (is_nullable) .eqref else .eqref, .tidx = NO_TIDX },
-                0x6C => .{ .vt = if (is_nullable) .i31ref else .i31ref, .tidx = NO_TIDX },
-                0x6B => .{ .vt = if (is_nullable) .structref else .structref, .tidx = NO_TIDX },
-                0x6A => .{ .vt = if (is_nullable) .arrayref else .arrayref, .tidx = NO_TIDX },
-                0x69 => .{ .vt = if (is_nullable) .exnref else .exnref, .tidx = NO_TIDX },
-                // Bottom heap types — use sentinel tidx
-                0x65 => .{ .vt = if (is_nullable) .nullref else .nullref, .tidx = BOTTOM_FUNC_TIDX }, // none → nullref
-                0x71, 0x73 => .{ .vt = if (is_nullable) .funcref else .nonfuncref, .tidx = BOTTOM_FUNC_TIDX }, // nofunc
-                0x68 => .{ .vt = if (is_nullable) .exnref else .exnref, .tidx = BOTTOM_EXTERN_TIDX }, // noexn
-                0x72, 0x74 => .{ .vt = if (is_nullable) .externref else .nonexternref, .tidx = BOTTOM_EXTERN_TIDX }, // noextern
-                else => {
-                    // Concrete type index (LEB128)
-                    var type_idx: u32 = heap_byte & 0x7F;
-                    if (heap_byte & 0x80 != 0) {
-                        var shift: u5 = 7;
-                        while (true) {
-                            const b = try reader.readByte();
-                            type_idx |= @as(u32, b & 0x7F) << shift;
-                            if (b & 0x80 == 0) break;
-                            shift +|= 7;
-                        }
-                    }
-                    if (max_types) |mt| {
-                        if (type_idx >= mt) {
-                            if (!@import("../../config.zig").unikraft_jit) std.debug.print("InvalidValType: byte=0x{x:0>2} heap=0x{x:0>2} tidx={d} max={d}\n", .{ byte, heap_byte, type_idx, mt });
-                            return error.InvalidValType;
-                        }
-                    }
-                    return .{ .vt = if (is_nullable) .funcref else .nonfuncref, .tidx = type_idx };
-                },
-            };
-        },
-        else => {
-            // Concrete type indices (small values 0x00-0x3F) may appear
-            // as heap types in certain contexts; treat as nonfuncref
-            if (byte < 0x40) {
-                if (max_types) |mt| {
-                    if (byte >= mt) return error.InvalidValType;
-                }
-                // Consume any LEB128 continuation bytes
-                if (byte & 0x80 != 0) {
-                    while (true) {
-                        const b = try reader.readByte();
-                        if (b & 0x80 == 0) break;
-                    }
-                }
-                return .{ .vt = .nonfuncref, .tidx = byte };
-            }
-            return error.InvalidValType;
-        },
-    };
+fn readValTypeWithTidx(reader: *BinaryReader, max_types: u32) LoadError!immediates.Type {
+    return readType(immediates.valueType, reader, max_types);
 }
 
-/// Read a heap type and map to ValType. Heap types are: 0x70 (func), 0x6F (extern),
-/// 0x73 (nofunc), 0x72 (noextern), or a concrete type index (unsigned LEB128).
+/// Read the type of the elements of a table or an element segment.
+fn readRefType(reader: *BinaryReader, max_types: u32) LoadError!immediates.Type {
+    const result = try readValTypeWithTidx(reader, max_types);
+    if (!result.vt.isRef()) return error.InvalidValType;
+    return result;
+}
+
+/// Read a heap type and map to ValType.
 fn readHeapTypeAsValType(reader: *BinaryReader) LoadError!types.ValType {
-    const byte = try reader.readByte();
-    return switch (byte) {
-        0x70, 0x73 => .funcref,
-        0x6F, 0x72 => .externref,
-        0x6E => .anyref,
-        0x6D => .eqref,
-        0x6C => .i31ref,
-        0x6B => .structref,
-        0x6A => .arrayref,
-        0x65 => .nullref,
-        0x71 => .funcref, // nofunc
-        0x69 => .exnref,
-        0x68 => .exnref, // noexn → bottom of exn hierarchy
-        0x74 => .externref, // noextern
-        else => {
-            // Concrete type index: consume remaining LEB128 bytes
-            if (byte & 0x80 != 0) {
-                while (true) {
-                    const b = try reader.readByte();
-                    if (b & 0x80 == 0) break;
-                }
-            }
-            return .nonfuncref;
-        },
-    };
+    const result = try immediates.heapType(reader.data, &reader.pos);
+    return if (result.isIndexed()) .nonfuncref else result.vt;
 }
 
 const LimitsResult = struct {
@@ -503,7 +409,7 @@ fn readTableType(reader: *BinaryReader, type_count: u32, _: u32) LoadError!types
     // Table with init expression: 0x40 0x00 reftype limits expr
     if (first_byte == 0x40) {
         _ = try reader.readByte(); // reserved byte (must be 0)
-        const info = try readValTypeWithTidx(reader, type_count);
+        const info = try readRefType(reader, type_count);
         const lr = try readLimitsEx(reader);
         const init_expr = try parseInitExprChecked(reader, type_count, null);
         // Validate init_expr type against elem_type nullability.
@@ -523,55 +429,10 @@ fn readTableType(reader: *BinaryReader, type_count: u32, _: u32) LoadError!types
     }
 
     // Standard table: reftype limits
-    var elem_tidx: u32 = NO_TIDX;
-    const elem_type: types.ValType = switch (first_byte) {
-        0x70 => .funcref,
-        0x6F => .externref,
-        0x6E => .anyref,
-        0x6D => .eqref,
-        0x6C => .i31ref,
-        0x6B => .structref,
-        0x6A => .arrayref,
-        0x63, 0x64 => blk: {
-            const is_nullable = (first_byte == 0x63);
-            const heap_byte = try reader.readByte();
-            break :blk switch (heap_byte) {
-                0x70, 0x73 => if (is_nullable) types.ValType.funcref else types.ValType.nonfuncref,
-                0x6F, 0x72 => if (is_nullable) types.ValType.externref else types.ValType.nonexternref,
-                0x6E => types.ValType.anyref,
-                0x6D => types.ValType.eqref,
-                0x6C => types.ValType.i31ref,
-                0x6B => types.ValType.structref,
-                0x6A => types.ValType.arrayref,
-                0x65 => types.ValType.nullref,
-                0x69 => types.ValType.exnref,
-                else => {
-                    var type_idx: u32 = heap_byte & 0x7F;
-                    if (heap_byte & 0x80 != 0) {
-                        var shift: u5 = 7;
-                        while (true) {
-                            const b = try reader.readByte();
-                            type_idx |= @as(u32, b & 0x7F) << shift;
-                            if (b & 0x80 == 0) break;
-                            shift +|= 7;
-                        }
-                    }
-                    if (type_idx >= type_count) {
-                        if (!@import("../../config.zig").unikraft_jit) std.debug.print("InvalidValType(readTableType-concrete): tidx={d} tc={d}\n", .{ type_idx, type_count });
-                        return error.InvalidValType;
-                    }
-                    elem_tidx = type_idx;
-                    break :blk if (is_nullable) types.ValType.funcref else types.ValType.nonfuncref;
-                },
-            };
-        },
-        else => {
-            if (!@import("../../config.zig").unikraft_jit) std.debug.print("InvalidValType(readTableType): byte=0x{x:0>2}\n", .{first_byte});
-            return error.InvalidValType;
-        },
-    };
+    reader.pos -= 1;
+    const info = try readRefType(reader, type_count);
     const lr = try readLimitsEx(reader);
-    return .{ .elem_type = elem_type, .limits = lr.limits, .elem_tidx = elem_tidx, .is_table64 = lr.is_64 };
+    return .{ .elem_type = info.vt, .limits = lr.limits, .elem_tidx = info.tidx, .is_table64 = lr.is_64 };
 }
 
 fn readMemoryType(reader: *BinaryReader) LoadError!types.MemoryType {
@@ -586,7 +447,7 @@ fn readMemoryType(reader: *BinaryReader) LoadError!types.MemoryType {
     return .{ .limits = result.limits, .is_shared = result.is_shared, .is_memory64 = result.is_64 };
 }
 
-fn readGlobalType(reader: *BinaryReader, type_count: ?u32) LoadError!types.GlobalType {
+fn readGlobalType(reader: *BinaryReader, type_count: u32) LoadError!types.GlobalType {
     const info = try readValTypeWithTidx(reader, type_count);
     const mut_byte = try reader.readByte();
     const mutability: types.GlobalType.Mutability = switch (mut_byte) {
@@ -779,33 +640,35 @@ const TypeSectionResult = struct {
 };
 
 fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!TypeSectionResult {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return .{ .types = &.{}, .rec_groups = &.{} };
 
     // GC proposal: type entries may be rec groups (0x4E) containing sub types (0x50/0x4F)
     // We flatten them all into a single FuncType array.
     var func_types_list: std.ArrayList(types.FuncType) = .empty;
     var rec_groups_list: std.ArrayList(types.RecGroupInfo) = .empty;
+    // The number of supertypes above each type.
+    var depths: std.ArrayList(u8) = .empty;
+    defer depths.deinit(allocator);
     var entries_parsed: u32 = 0;
     while (entries_parsed < count) : (entries_parsed += 1) {
         const tag = try reader.readByte();
         if (tag == 0x4E) {
             // rec group: count of sub-entries, then sub-entries
-            const rec_count = try reader.readU32();
+            const rec_count = try reader.readCount();
             const group_start: u32 = @intCast(func_types_list.items.len);
-            const max_type_in_group: u32 = @intCast(func_types_list.items.len + rec_count);
             var ri: u32 = 0;
             while (ri < rec_count) : (ri += 1) {
-                const ft = try parseOneType(reader, allocator, @max(max_type_in_group, @as(u32, @intCast(func_types_list.items.len)) + count));
+                const ft = try parseOneType(reader, allocator, group_start + rec_count);
+                try depths.append(allocator, try supertypeDepth(ft.supertype_idx, depths.items));
                 func_types_list.append(allocator, ft) catch return error.OutOfMemory;
                 rec_groups_list.append(allocator, .{ .group_start = group_start, .group_size = rec_count }) catch return error.OutOfMemory;
             }
         } else {
             // Single type entry (0x60 func, 0x50 sub, 0x4F sub final)
             reader.pos -= 1; // unread the tag
-            const ft = parseOneType(reader, allocator, @intCast(func_types_list.items.len + count)) catch |err| {
-                return err;
-            };
+            const ft = try parseOneType(reader, allocator, @intCast(func_types_list.items.len + 1));
+            try depths.append(allocator, try supertypeDepth(ft.supertype_idx, depths.items));
             func_types_list.append(allocator, ft) catch return error.OutOfMemory;
             rec_groups_list.append(allocator, .{ .group_start = @intCast(func_types_list.items.len - 1), .group_size = 1 }) catch return error.OutOfMemory;
         }
@@ -816,18 +679,29 @@ fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
     };
 }
 
+/// What other engines allow, too. Looking for a common supertype takes this many steps.
+const max_supertype_depth = 63;
+
+/// The depth of the type that follows those with `depths`.
+fn supertypeDepth(supertype: u32, depths: []const u8) LoadError!u8 {
+    if (supertype == NO_TIDX) return 0;
+    if (supertype >= depths.len) return error.InvalidTypeIndex;
+    if (depths[supertype] == max_supertype_depth) return error.InvalidFuncType;
+    return depths[supertype] + 1;
+}
+
+/// Reads a type that may refer to the first `max_types` types.
 fn parseOneType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: u32) LoadError!types.FuncType {
     const tag = try reader.readByte();
     if (tag == 0x50 or tag == 0x4F) {
         // sub type: 0x50 <num_supers> <super_idx*> <comptype>
         // sub final type: 0x4F <num_supers> <super_idx*> <comptype>
         const is_final = (tag == 0x4F);
-        const num_supers = try reader.readU32();
-        var supertype_idx: u32 = NO_TIDX;
-        var si: u32 = 0;
-        while (si < num_supers) : (si += 1) {
-            supertype_idx = try reader.readU32();
-        }
+        const supertype_idx: u32 = switch (try reader.readU32()) {
+            0 => NO_TIDX,
+            1 => @min(try reader.readU32(), NO_TIDX - 1),
+            else => return error.InvalidFuncType,
+        };
         const comp_tag = try reader.readByte();
         var ft: types.FuncType = undefined;
         if (comp_tag == 0x60) {
@@ -837,7 +711,7 @@ fn parseOneType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: 
         } else if (comp_tag == 0x5E) {
             ft = try parseArrayType(reader, allocator, max_types);
         } else {
-            ft = .{ .params = &.{}, .results = &.{} };
+            return error.InvalidFuncType;
         }
         ft.supertype_idx = supertype_idx;
         ft.is_final = is_final;
@@ -856,25 +730,25 @@ fn parseOneType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: 
 }
 
 fn parseStructType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: u32) LoadError!types.FuncType {
-    const field_count = try reader.readU32();
+    const field_count = try reader.readCount();
     var ftidxs = if (field_count > 0) try allocator.alloc(u32, field_count) else @as([]u32, &.{});
     var ftypes = if (field_count > 0) try allocator.alloc(types.ValType, field_count) else @as([]types.ValType, &.{});
     var fmuts = if (field_count > 0) try allocator.alloc(u8, field_count) else @as([]u8, &.{});
     var fi: u32 = 0;
     while (fi < field_count) : (fi += 1) {
-        const info = try readValTypeWithTidx(reader, max_types);
+        const info = try readType(immediates.storageType, reader, max_types);
         ftidxs[fi] = info.tidx;
         ftypes[fi] = info.vt;
         const mut_byte = try reader.readByte(); // mutability (bit 0)
         if (mut_byte & 0x01 != mut_byte) return error.MalformedMutability;
         // Encode packed type in high bits: bit 4 = i8, bit 5 = i16
-        fmuts[fi] = mut_byte | (@as(u8, info.pack) << 4);
+        fmuts[fi] = mut_byte | (info.pack << 4);
     }
     return .{ .params = &.{}, .results = &.{}, .kind = .struct_, .field_tidxs = ftidxs, .field_types = ftypes, .field_muts = fmuts };
 }
 
 fn parseArrayType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: u32) LoadError!types.FuncType {
-    const info = try readValTypeWithTidx(reader, max_types);
+    const info = try readType(immediates.storageType, reader, max_types);
     const mut_byte = try reader.readByte(); // mutability
     if (mut_byte & 0x01 != mut_byte) return error.MalformedMutability; // must be 0 or 1
     var ftidxs = try allocator.alloc(u32, 1);
@@ -882,12 +756,12 @@ fn parseArrayType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types
     var ftypes = try allocator.alloc(types.ValType, 1);
     ftypes[0] = info.vt;
     var fmuts = try allocator.alloc(u8, 1);
-    fmuts[0] = mut_byte | (@as(u8, info.pack) << 4);
+    fmuts[0] = mut_byte | (info.pack << 4);
     return .{ .params = &.{}, .results = &.{}, .kind = .array, .field_tidxs = ftidxs, .field_types = ftypes, .field_muts = fmuts };
 }
 
 fn parseFuncType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: u32) LoadError!types.FuncType {
-    const param_count = try reader.readU32();
+    const param_count = try reader.readCount();
     var params: []types.ValType = &.{};
     var param_tidxs: []u32 = &.{};
     if (param_count > 0) {
@@ -900,7 +774,7 @@ fn parseFuncType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types:
         }
     }
 
-    const result_count = try reader.readU32();
+    const result_count = try reader.readCount();
     var results: []types.ValType = &.{};
     var result_tidxs: []u32 = &.{};
     if (result_count > 0) {
@@ -916,8 +790,18 @@ fn parseFuncType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types:
     return .{ .params = params, .results = results, .param_tidxs = param_tidxs, .result_tidxs = result_tidxs };
 }
 
-fn parseImportSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_count: u32, tag_count: *u32) LoadError![]const types.ImportDesc {
-    const count = try reader.readU32();
+/// Reads the type index of a tag. The type is that of a function without results.
+fn readTagType(reader: *BinaryReader, module_types: []const types.FuncType) LoadError!u32 {
+    if (try reader.readByte() != 0) return error.UnknownTag; // attribute
+    const index = try reader.readU32();
+    if (index >= module_types.len or module_types[index].kind != .func) return error.InvalidTypeIndex;
+    if (module_types[index].results.len != 0) return error.TypeMismatch;
+    return index;
+}
+
+fn parseImportSection(reader: *BinaryReader, allocator: std.mem.Allocator, module_types: []const types.FuncType, tag_count: *u32) LoadError![]const types.ImportDesc {
+    const type_count: u32 = @intCast(module_types.len);
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     var imports_list: std.ArrayList(types.ImportDesc) = .empty;
     var i: u32 = 0;
@@ -926,38 +810,12 @@ fn parseImportSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_
         const field_name = try reader.readName();
         const kind_byte = try reader.readByte();
 
-        // Tag imports (0x04) from exception handling — store with kind = .tag
-        if (kind_byte == 0x04) {
-            _ = try reader.readByte(); // tag attribute
-            const tag_tidx = try reader.readU32(); // type index
-            tag_count.* += 1;
-            imports_list.append(allocator, .{
-                .module_name = module_name,
-                .field_name = field_name,
-                .kind = .tag,
-                .tag_type_idx = tag_tidx,
-            }) catch return error.OutOfMemory;
-            continue;
-        }
-
         const kind: types.ExternalKind = switch (kind_byte) {
             0x00 => .function,
             0x01 => .table,
             0x02 => .memory,
             0x03 => .global,
-            0x04 => {
-                // Tag import (exception handling) — store
-                _ = try reader.readByte(); // attribute
-                const tag_tidx = try reader.readU32(); // type index
-                tag_count.* += 1;
-                imports_list.append(allocator, .{
-                    .module_name = module_name,
-                    .field_name = field_name,
-                    .kind = .tag,
-                    .tag_type_idx = tag_tidx,
-                }) catch return error.OutOfMemory;
-                continue;
-            },
+            0x04 => .tag,
             else => return error.InvalidImportKind,
         };
 
@@ -972,15 +830,18 @@ fn parseImportSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_
             .table => imp.table_type = try readTableType(reader, type_count, 0),
             .memory => imp.memory_type = try readMemoryType(reader),
             .global => imp.global_type = try readGlobalType(reader, type_count),
-            .tag => {}, // tag imports handled above
+            .tag => {
+                imp.tag_type_idx = try readTagType(reader, module_types);
+                tag_count.* += 1;
+            },
         }
-        imports_list.append(allocator, imp) catch return error.InvalidImportKind;
+        try imports_list.append(allocator, imp);
     }
-    return imports_list.toOwnedSlice(allocator) catch return error.InvalidImportKind;
+    return imports_list.toOwnedSlice(allocator);
 }
 
 fn parseFunctionSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError![]u32 {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &[_]u32{};
     const indices = try allocator.alloc(u32, count);
     for (indices) |*idx| {
@@ -990,7 +851,7 @@ fn parseFunctionSection(reader: *BinaryReader, allocator: std.mem.Allocator) Loa
 }
 
 fn parseTableSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_count: u32, import_global_count: u32) LoadError![]const types.TableType {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     const tables = try allocator.alloc(types.TableType, count);
     for (tables) |*t| {
@@ -1000,7 +861,7 @@ fn parseTableSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_c
 }
 
 fn parseMemorySection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError![]const types.MemoryType {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     const memories = try allocator.alloc(types.MemoryType, count);
     for (memories) |*m| {
@@ -1010,7 +871,7 @@ fn parseMemorySection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadE
 }
 
 fn parseGlobalSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_count: u32, module_types: ?[]const types.FuncType) LoadError![]const types.WasmGlobal {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     const globals = try allocator.alloc(types.WasmGlobal, count);
     for (globals) |*g| {
@@ -1022,7 +883,7 @@ fn parseGlobalSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_
 }
 
 fn parseExportSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError![]const types.ExportDesc {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     var exports_list: std.ArrayList(types.ExportDesc) = .empty;
     // Track ALL export names (including tags) for duplicate checking
@@ -1037,7 +898,7 @@ fn parseExportSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadE
         for (seen_names.items) |prev| {
             if (std.mem.eql(u8, prev, name)) return error.DuplicateExportName;
         }
-        seen_names.append(allocator, name) catch return error.InvalidExportKind;
+        try seen_names.append(allocator, name);
         const kind: ?types.ExternalKind = switch (kind_byte) {
             0x00 => .function,
             0x01 => .table,
@@ -1047,16 +908,15 @@ fn parseExportSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadE
             else => return error.InvalidExportKind,
         };
         if (kind) |k| {
-            exports_list.append(allocator, .{ .name = name, .kind = k, .index = index }) catch
-                return error.InvalidExportKind;
+            try exports_list.append(allocator, .{ .name = name, .kind = k, .index = index });
         }
     }
-    return exports_list.toOwnedSlice(allocator) catch return error.InvalidExportKind;
+    return exports_list.toOwnedSlice(allocator);
 }
 
 fn parseElementSection(reader: *BinaryReader, allocator: std.mem.Allocator, module_types: []const types.FuncType) LoadError![]const types.ElemSegment {
     const type_count: u32 = @intCast(module_types.len);
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     const elements = try allocator.alloc(types.ElemSegment, count);
     for (elements) |*elem| {
@@ -1085,45 +945,12 @@ fn parseElementSection(reader: *BinaryReader, allocator: std.mem.Allocator, modu
             var seg_tidx: u32 = NO_TIDX;
             var is_nullable_elem = true; // default for flags=4 (no explicit reftype)
             if (flags != 4) {
-                const ref_byte = try reader.readByte();
-                // 0x70 (funcref) and 0x6F (externref) are nullable
-                // 0x63 (ref null) is nullable, 0x64 (ref) is non-nullable
-                is_nullable_elem = (ref_byte != 0x64);
-                kind = switch (ref_byte) {
-                    0x70 => .func_ref,
-                    0x6F => .extern_ref,
-                    // GC shorthand types
-                    0x6E, 0x6D, 0x6C, 0x6B, 0x6A => .gc_ref,
-                    // Typed reference: ref null/ref + heaptype
-                    0x63, 0x64 => blk: {
-                        const ht = try reader.readByte();
-                        if (ht == 0x6F or ht == 0x72) break :blk .extern_ref;
-                        // func, nofunc → funcref
-                        if (ht == 0x70 or ht == 0x73) break :blk .func_ref;
-                        // GC abstract heap types
-                        if (ht == 0x6E or ht == 0x6D or ht == 0x6C or ht == 0x6B or ht == 0x6A or ht == 0x65) break :blk .gc_ref;
-                        // Concrete type index — validate and consume LEB128
-                        var ht_idx: u32 = ht & 0x7F;
-                        if (ht & 0x80 != 0) {
-                            var shift: u5 = 7;
-                            while (true) {
-                                const b = try reader.readByte();
-                                ht_idx |= @as(u32, b & 0x7F) << shift;
-                                if (b & 0x80 == 0) break;
-                                shift +|= 7;
-                            }
-                        }
-                        if (ht_idx >= type_count) {
-                            if (!@import("../../config.zig").unikraft_jit) std.debug.print("InvalidValType(elemSection): ht={d} tc={d}\n", .{ ht_idx, type_count });
-                            return error.InvalidValType;
-                        }
-                        seg_tidx = ht_idx;
-                        break :blk .func_ref;
-                    },
-                    else => return error.InvalidElemSegment,
-                };
+                const info = try readRefType(reader, type_count);
+                is_nullable_elem = info.vt != .nonfuncref and info.vt != .nonexternref;
+                kind = if (info.vt.isFuncRef()) .func_ref else if (info.vt.isExternRef()) .extern_ref else .gc_ref;
+                if (info.isIndexed()) seg_tidx = info.tidx;
             }
-            const num_elems = try reader.readU32();
+            const num_elems = try reader.readCount();
             var func_indices_list: std.ArrayList(?u32) = .empty;
             var elem_exprs_list: std.ArrayList(?types.InitExpr) = .empty;
             var has_runtime_exprs = false;
@@ -1176,7 +1003,7 @@ fn parseElementSection(reader: *BinaryReader, allocator: std.mem.Allocator, modu
                 // Flags 1,2,3 have an explicit elemkind byte
                 _ = try reader.readByte(); // elemkind (0x00 = funcref)
             }
-            const num_elems = try reader.readU32();
+            const num_elems = try reader.readCount();
             const func_indices: []const ?u32 = if (num_elems > 0) blk: {
                 const fi = try allocator.alloc(?u32, num_elems);
                 for (fi) |*f| f.* = try reader.readU32();
@@ -1202,22 +1029,21 @@ fn parseCodeSection(
     module_types: []const types.FuncType,
     allocator: std.mem.Allocator,
 ) LoadError![]const types.WasmFunction {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     if (count != func_type_indices.len) return error.InvalidSectionSize;
 
     const functions = try allocator.alloc(types.WasmFunction, count);
     for (functions, 0..) |*func, i| {
-        const body_size = try reader.readU32();
-        const body_start = reader.pos;
+        var body = try reader.readPart(try reader.readU32());
 
-        const local_decl_count = try reader.readU32();
+        const local_decl_count = try body.readCount();
         var total_locals: u64 = 0;
         const locals: []const types.LocalDecl = if (local_decl_count > 0) blk: {
             const l = try allocator.alloc(types.LocalDecl, local_decl_count);
             for (l) |*ld| {
-                const lcount = try reader.readU32();
-                const info = try readValTypeWithTidx(reader, @intCast(module_types.len));
+                const lcount = try body.readU32();
+                const info = try readValTypeWithTidx(&body, @intCast(module_types.len));
                 ld.* = .{ .count = lcount, .val_type = info.vt, .type_idx = info.tidx };
                 total_locals += lcount;
                 if (total_locals > std.math.maxInt(u32)) return error.TooManyLocals;
@@ -1225,10 +1051,7 @@ fn parseCodeSection(
             break :blk l;
         } else &[_]types.LocalDecl{};
 
-        const code_end = body_start + body_size;
-        if (code_end > reader.data.len) return error.UnexpectedEnd;
-        const code = reader.data[reader.pos..code_end];
-        reader.pos = code_end;
+        const code = body.data[body.pos..];
 
         // Function body must end with END (0x0B) opcode
         if (code.len == 0 or code[code.len - 1] != 0x0B) return error.InvalidSectionSize;
@@ -1249,7 +1072,7 @@ fn parseCodeSection(
 }
 
 fn parseDataSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError![]const types.DataSegment {
-    const count = try reader.readU32();
+    const count = try reader.readCount();
     if (count == 0) return &.{};
     const segments = try allocator.alloc(types.DataSegment, count);
     for (segments) |*seg| {
@@ -1308,48 +1131,41 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
     if (version != types.wasm_version) return error.InvalidVersion;
 
     var module = types.WasmModule{};
-    var last_section_id: ?u8 = null;
+    var last_place: u8 = 0;
     var func_type_indices: []const u32 = &[_]u32{};
 
     while (reader.remaining() > 0) {
         const section_id = try reader.readByte();
         const section_size = try reader.readU32();
 
-        // Enforce section ordering (custom sections can appear anywhere)
-        if (section_id != 0) {
-            if (section_id > @backingInt(types.SectionId.tag)) {
-                return error.MalformedSectionId;
-            }
-            // Tag section (13) and data count section (12) don't participate in strict ordering
-            if (section_id != @backingInt(types.SectionId.tag) and
-                section_id != @backingInt(types.SectionId.data_count))
-            {
-                if (last_section_id) |last| {
-                    if (section_id <= last) return error.InvalidSectionOrder;
-                }
-                last_section_id = section_id;
-            }
-        }
+        // Custom sections can appear anywhere, each other section once and in its place.
+        const place = switch (std.enums.fromInt(types.SectionId, section_id) orelse return error.MalformedSectionId) {
+            .custom => last_place,
+            .type, .import, .function, .table, .memory => |id| 2 * @backingInt(id),
+            .tag => 2 * @backingInt(types.SectionId.memory) + 1,
+            .global, .@"export", .start, .element => |id| 2 * @backingInt(id),
+            .data_count => 2 * @backingInt(types.SectionId.element) + 1,
+            .code, .data => |id| 2 * @backingInt(id),
+        };
+        if (section_id != 0 and place <= last_place) return error.InvalidSectionOrder;
+        last_place = place;
 
-        const section_start = reader.pos;
-        if (section_start + section_size > reader.data.len) return error.InvalidSectionSize;
+        var section = reader.readPart(section_size) catch return error.InvalidSectionSize;
 
         switch (@as(types.SectionId, @fromBackingInt(@intCast(section_id)))) {
             .custom => {
                 // Parse the custom section name to validate UTF-8
-                _ = try reader.readName();
-                if (reader.pos > section_start + section_size) return error.InvalidSectionSize;
-                reader.pos = section_start + section_size;
+                _ = try section.readName();
+                continue;
             },
             .type => {
-                const type_result = try parseTypeSection(&reader, allocator);
+                const type_result = try parseTypeSection(&section, allocator);
                 module.types = type_result.types;
                 module.rec_groups = type_result.rec_groups;
-                canonicalizeTypeIndices(&module, allocator);
+                try canonicalizeTypeIndices(&module, allocator);
             },
             .import => {
-                const tc: u32 = @intCast(module.types.len);
-                module.imports = try parseImportSection(&reader, allocator, tc, &module.import_tag_count);
+                module.imports = try parseImportSection(&section, allocator, module.types, &module.import_tag_count);
                 for (module.imports) |imp| {
                     switch (imp.kind) {
                         .function => module.import_function_count += 1,
@@ -1360,32 +1176,24 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
                     }
                 }
             },
-            .function => func_type_indices = try parseFunctionSection(&reader, allocator),
-            .table => module.tables = try parseTableSection(&reader, allocator, @intCast(module.types.len), module.import_global_count),
-            .memory => module.memories = try parseMemorySection(&reader, allocator),
-            .global => module.globals = try parseGlobalSection(&reader, allocator, @intCast(module.types.len), module.types),
-            .@"export" => module.exports = try parseExportSection(&reader, allocator),
-            .start => module.start_function = try reader.readU32(),
-            .element => module.elements = try parseElementSection(&reader, allocator, module.types),
-            .code => module.functions = try parseCodeSection(&reader, func_type_indices, module.types, allocator),
-            .data => module.data_segments = try parseDataSection(&reader, allocator),
-            .data_count => module.data_count = try reader.readU32(),
+            .function => func_type_indices = try parseFunctionSection(&section, allocator),
+            .table => module.tables = try parseTableSection(&section, allocator, @intCast(module.types.len), module.import_global_count),
+            .memory => module.memories = try parseMemorySection(&section, allocator),
+            .global => module.globals = try parseGlobalSection(&section, allocator, @intCast(module.types.len), module.types),
+            .@"export" => module.exports = try parseExportSection(&section, allocator),
+            .start => module.start_function = try section.readU32(),
+            .element => module.elements = try parseElementSection(&section, allocator, module.types),
+            .code => module.functions = try parseCodeSection(&section, func_type_indices, module.types, allocator),
+            .data => module.data_segments = try parseDataSection(&section, allocator),
+            .data_count => module.data_count = try section.readU32(),
             .tag => {
-                // Tag section (exception handling): count + (attribute, type_idx)*
-                const tag_count = try reader.readU32();
-                if (tag_count > 0) {
-                    const tag_types = allocator.alloc(u32, tag_count) catch return error.OutOfMemory;
-                    for (tag_types) |*tt| {
-                        _ = try reader.readByte(); // attribute (0 = exception)
-                        tt.* = try reader.readU32(); // type index
-                    }
-                    module.tag_types = tag_types;
-                }
+                const tag_types = try allocator.alloc(u32, try section.readCount());
+                for (tag_types) |*tag_type| tag_type.* = try readTagType(&section, module.types);
+                module.tag_types = tag_types;
             },
         }
 
-        // Verify we consumed exactly section_size bytes
-        if (reader.pos != section_start + section_size) return error.InvalidSectionSize;
+        if (section.remaining() != 0) return error.InvalidSectionSize;
     }
 
     // Function section count must match code section count
@@ -1396,30 +1204,27 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
         if (type_idx >= module.types.len) return error.InvalidTypeIndex;
     }
 
-    // Infer local tag count from tag exports when tag section is missing.
-    // Some binary writers (e.g., wabt) emit tag exports but no tag section.
-    if (module.tag_types.len == 0) {
-        var max_tag_idx: ?u32 = null;
-        for (module.exports) |exp| {
-            if (exp.kind == .tag) {
-                if (max_tag_idx == null or exp.index > (max_tag_idx orelse 0))
-                    max_tag_idx = exp.index;
-            }
-        }
-        if (max_tag_idx) |max_idx| {
-            const local_count = if (max_idx >= module.import_tag_count) max_idx - module.import_tag_count + 1 else 0;
-            if (local_count > 0) {
-                if (allocator.alloc(u32, local_count)) |tag_types| {
-                    for (tag_types) |*tt| tt.* = 0xFFFFFFFF;
-                    module.tag_types = tag_types;
-                } else |_| {}
-            }
-        }
-    }
+    if (module.tag_types.len == 0) module.tag_types = try undeclaredTags(&module, allocator);
 
     try validateModule(&module, allocator);
 
     return module;
+}
+
+/// The bundled text assembler can leave out the tag section. The tags are known
+/// from their exports then, so there are at most as many tags as exports.
+fn undeclaredTags(module: *const types.WasmModule, allocator: std.mem.Allocator) LoadError![]const u32 {
+    var exported: u32 = 0;
+    var count: u32 = 0;
+    for (module.exports) |exp| {
+        if (exp.kind != .tag or exp.index < module.import_tag_count) continue;
+        exported += 1;
+        count = @max(count, exp.index - module.import_tag_count +| 1);
+    }
+    if (count > exported) return error.UnknownTag;
+    const tag_types = try allocator.alloc(u32, count);
+    @memset(tag_types, NO_TIDX);
+    return tag_types;
 }
 
 /// Post-parse module validation per WebAssembly MVP spec.
@@ -1428,6 +1233,7 @@ fn validateModule(module: *const types.WasmModule, allocator: std.mem.Allocator)
     const total_tables: u32 = module.import_table_count + @as(u32, @intCast(module.tables.len));
     const total_memories: u32 = module.import_memory_count + @as(u32, @intCast(module.memories.len));
     const total_globals: u32 = module.import_global_count + @as(u32, @intCast(module.globals.len));
+    const total_tags: u32 = module.import_tag_count + @as(u32, @intCast(module.tag_types.len));
 
     // Validate memory limits
     for (module.memories) |mem| {
@@ -1494,7 +1300,9 @@ fn validateModule(module: *const types.WasmModule, allocator: std.mem.Allocator)
             .global => {
                 if (exp.index >= total_globals) return error.UnknownGlobal;
             },
-            .tag => {},
+            .tag => {
+                if (exp.index >= total_tags) return error.UnknownTag;
+            },
         }
     }
 
@@ -1882,7 +1690,7 @@ fn validateFunctionBody(
             0x20...0x22 => if (ins.index >= total_locals) return error.UnknownFunction, // reuse error for unknown local
             0x23, 0x24 => if (ins.index >= spaces.globals) return error.UnknownGlobal,
             0x25, 0x26 => if (ins.index >= spaces.tables) return error.UnknownTable,
-            0xD0 => if (ins.index != immediates.abstract_heap_type and ins.index >= spaces.types) return error.InvalidTypeIndex,
+            0xD0 => try checkHeapType(ins, spaces),
             0xD2 => {
                 if (ins.index >= spaces.functions) return error.UnknownFunction;
                 if (!declared.isSet(ins.index)) return error.UndeclaredFuncRef;
@@ -1897,8 +1705,7 @@ fn validateFunctionBody(
                         else => {},
                     }
                 },
-                // The bundled text parser writes the abstract heap types of
-                // ref.test, ref.cast and br_on_cast like type indices.
+                0x14...0x19 => try checkHeapType(ins, spaces),
                 else => {},
             },
             0xFC => switch (ins.sub) {
@@ -1925,6 +1732,11 @@ fn validateFunctionBody(
             else => {},
         }
     }
+}
+
+fn checkHeapType(ins: immediates.Instruction, spaces: IndexSpaces) LoadError!void {
+    const heap: immediates.Type = .{ .vt = .funcref, .tidx = ins.index };
+    if (heap.isIndexed() and ins.index >= spaces.types) return error.InvalidTypeIndex;
 }
 
 fn validateMemoryOperand(module: *const types.WasmModule, ins: immediates.Instruction, total_memories: u32) LoadError!void {
@@ -2029,91 +1841,12 @@ fn readBlockType(code: []const u8, pos: *usize, module_types: []const types.Func
         pos.* += 1;
         return .{ .results = &.{} };
     }
-    if (bt == 0x7F or bt == 0x7E or bt == 0x7D or bt == 0x7C or bt == 0x7B or bt == 0x70 or bt == 0x6F or
-        bt == 0x6E or bt == 0x6D or bt == 0x6C or bt == 0x6B or bt == 0x6A or bt == 0x65 or bt == 0x71 or
-        bt == 0x69 or bt == 0x68 or bt == 0x74)
-    {
-        pos.* += 1;
-        return switch (bt) {
-            0x7F => .{ .results = &[_]VT{.i32} },
-            0x7E => .{ .results = &[_]VT{.i64} },
-            0x7D => .{ .results = &[_]VT{.f32} },
-            0x7C => .{ .results = &[_]VT{.f64} },
-            0x7B => .{ .results = &[_]VT{.v128} },
-            0x70 => .{ .results = &[_]VT{.funcref} },
-            0x6F => .{ .results = &[_]VT{.externref} },
-            // GC abstract ref types
-            0x6E => .{ .results = &[_]VT{.anyref} },
-            0x6D => .{ .results = &[_]VT{.eqref} },
-            0x6C => .{ .results = &[_]VT{.i31ref} },
-            0x6B => .{ .results = &[_]VT{.structref} },
-            0x6A => .{ .results = &[_]VT{.arrayref} },
-            0x65 => .{ .results = &[_]VT{.nullref} },
-            0x71 => .{ .results = &[_]VT{.funcref} },
-            0x69 => .{ .results = &[_]VT{.exnref} },
-            0x68, 0x74 => .{ .results = &[_]VT{.externref} },
-            else => .{ .results = &.{} },
+    if (bt > 0x40 and bt < 0x80) {
+        const result = try immediates.valueType(code, pos);
+        if (result.isIndexed() and result.tidx >= module_types.len) return error.InvalidValType;
+        return switch (result.vt) {
+            inline else => |vt| .{ .results = &[_]VT{vt}, .single_result_tidx = if (result.isIndexed()) result.tidx else NO_TIDX },
         };
-    }
-    // Typed reference block types: ref null/ref + heaptype
-    if (bt == 0x63 or bt == 0x64) {
-        const is_nullable = (bt == 0x63);
-        pos.* += 1; // consume 0x63/0x64
-        if (pos.* >= code.len) return error.TypeMismatch;
-        const ht = code[pos.*];
-        if (ht == 0x70 or ht == 0x73) {
-            pos.* += 1;
-            return .{ .results = if (is_nullable) &[_]VT{.funcref} else &[_]VT{.nonfuncref} };
-        }
-        if (ht == 0x6F or ht == 0x72) {
-            pos.* += 1;
-            return .{ .results = if (is_nullable) &[_]VT{.externref} else &[_]VT{.nonexternref} };
-        }
-        // GC abstract heap types
-        if (ht == 0x6E) {
-            pos.* += 1;
-            return .{ .results = &[_]VT{.anyref} };
-        }
-        if (ht == 0x6D) {
-            pos.* += 1;
-            return .{ .results = &[_]VT{.eqref} };
-        }
-        if (ht == 0x6C) {
-            pos.* += 1;
-            return .{ .results = &[_]VT{.i31ref} };
-        }
-        if (ht == 0x6B) {
-            pos.* += 1;
-            return .{ .results = &[_]VT{.structref} };
-        }
-        if (ht == 0x6A) {
-            pos.* += 1;
-            return .{ .results = &[_]VT{.arrayref} };
-        }
-        if (ht == 0x65) {
-            pos.* += 1;
-            return .{ .results = &[_]VT{.nullref} };
-        }
-        if (ht == 0x71) {
-            pos.* += 1;
-            return .{ .results = if (is_nullable) &[_]VT{.funcref} else &[_]VT{.nonfuncref} };
-        }
-        if (ht == 0x69) {
-            pos.* += 1;
-            return .{ .results = &[_]VT{.exnref} };
-        }
-        if (ht == 0x68 or ht == 0x74) {
-            pos.* += 1;
-            return .{ .results = if (is_nullable) &[_]VT{.externref} else &[_]VT{.nonexternref} };
-        }
-        // Concrete type index (LEB128) — validate and treat as funcref/nonfuncref result
-        const tir = leb128_mod.readUnsigned(u32, code[pos.*..]) catch return error.TypeMismatch;
-        pos.* += tir.bytes_read;
-        if (tir.value >= module_types.len) {
-            if (!@import("../../config.zig").unikraft_jit) std.debug.print("InvalidValType(readBlockType): tidx={d} types={d}\n", .{ tir.value, module_types.len });
-            return error.InvalidValType;
-        }
-        return .{ .results = if (is_nullable) &[_]VT{.funcref} else &[_]VT{.nonfuncref}, .single_result_tidx = tir.value };
     }
     const r = leb128_mod.readSigned(i64, code[pos.*..]) catch return error.TypeMismatch;
     pos.* += r.bytes_read;
@@ -3183,62 +2916,11 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
             0xC2, 0xC3, 0xC4 => doUnop(&stack_buf, &sp, .i64, .i64, ctrl_top.get(&ctrl_buf, ctrl_sp), &stack_tidx) catch return error.TypeMismatch,
 
             // Reference ops
-            0xD0 => { // ref.null: skip heap type, push ref type with concrete tidx
-                if (i < code.len) {
-                    const ht = code[i];
-                    i += 1;
-                    if (ht == 0x6F) {
-                        // extern → abstract externref
-                        pushType(&stack_buf, &sp, .externref, &stack_tidx);
-                    } else if (ht == 0x72 or ht == 0x74) {
-                        // noextern, noexn(alt) → bottom of extern hierarchy
-                        pushV(&stack_buf, &sp, .externref, &stack_tidx, BOTTOM_EXTERN_TIDX);
-                    } else if (ht == 0x69) {
-                        // exn → abstract exnref
-                        pushType(&stack_buf, &sp, .exnref, &stack_tidx);
-                    } else if (ht == 0x68) {
-                        // noexn → bottom of extern hierarchy
-                        pushV(&stack_buf, &sp, .externref, &stack_tidx, BOTTOM_EXTERN_TIDX);
-                    } else if (ht == 0x70) {
-                        // func → abstract funcref
-                        pushType(&stack_buf, &sp, .funcref, &stack_tidx);
-                    } else if (ht == 0x73 or ht == 0x71) {
-                        // nofunc → bottom of func hierarchy
-                        pushV(&stack_buf, &sp, .funcref, &stack_tidx, BOTTOM_FUNC_TIDX);
-                    } else if (ht == 0x6E) {
-                        pushType(&stack_buf, &sp, .anyref, &stack_tidx);
-                    } else if (ht == 0x6D) {
-                        pushType(&stack_buf, &sp, .eqref, &stack_tidx);
-                    } else if (ht == 0x6C) {
-                        pushType(&stack_buf, &sp, .i31ref, &stack_tidx);
-                    } else if (ht == 0x6B) {
-                        pushType(&stack_buf, &sp, .structref, &stack_tidx);
-                    } else if (ht == 0x6A) {
-                        pushType(&stack_buf, &sp, .arrayref, &stack_tidx);
-                    } else if (ht == 0x65) {
-                        // none → nullref (bottom of any hierarchy)
-                        pushV(&stack_buf, &sp, .nullref, &stack_tidx, BOTTOM_FUNC_TIDX);
-                    } else {
-                        // Concrete type index: parse LEB128 and track it
-                        var concrete_tidx: u32 = ht & 0x7F;
-                        if (ht & 0x80 != 0) {
-                            var shift: u5 = 7;
-                            while (i < code.len) {
-                                const cb = code[i];
-                                concrete_tidx |= @as(u32, cb & 0x7F) << shift;
-                                i += 1;
-                                if (cb & 0x80 == 0) break;
-                                shift +|= 7;
-                            }
-                        }
-                        // Canonicalize the type index for iso-recursive equivalence
-                        const canon_tidx = if (concrete_tidx < module.canonical_type_map.len)
-                            module.canonical_type_map[concrete_tidx]
-                        else
-                            concrete_tidx;
-                        pushV(&stack_buf, &sp, .funcref, &stack_tidx, canon_tidx);
-                    }
-                }
+            0xD0 => {
+                const ref = try immediates.heapType(code, &i);
+                // Canonicalize the type index for iso-recursive equivalence
+                const tidx = if (ref.tidx < module.canonical_type_map.len) module.canonical_type_map[ref.tidx] else ref.tidx;
+                pushV(&stack_buf, &sp, ref.vt, &stack_tidx, tidx);
             },
             0xD1 => {
                 _ = popAny(&stack_buf, &sp, ctrl_top.get(&ctrl_buf, ctrl_sp));
@@ -4552,4 +4234,135 @@ test "undeclared functions are found in a large module" {
     for (1..count) |_| try data.appendSlice(arena.allocator(), &.{ 0x02, 0x00, 0x0B });
     try data.appendSlice(arena.allocator(), &last);
     try testing.expectError(error.UndeclaredFuncRef, load(data.items, arena.allocator()));
+}
+
+test "locals are declared inside of their function" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const head = wasm_header ++ [_]u8{ 0x01, 0x04, 0x01, 0x60, 0x00, 0x00 };
+    const one_function = head ++ [_]u8{ 0x03, 0x02, 0x01, 0x00, 0x0A, 0x06, 0x01, 0x01, 0x01, 0x00, 0x7F, 0x0B };
+    try testing.expectError(error.UnexpectedEnd, load(&one_function, arena.allocator()));
+    const two_functions = head ++ [_]u8{
+        0x03, 0x03, 0x02, 0x00, 0x00, // functions
+        0x0A, 0x09, 0x02, 0x03, 0x01, 0x01, 0x0B, 0x03, 0x01, 0x7F, 0x0B, // code
+    };
+    try testing.expectError(error.InvalidValType, load(&two_functions, arena.allocator()));
+}
+
+test "a section ends where its size says" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{ 0x01, 0x02, 0x01, 0x60, 0x00, 0x00 };
+    try testing.expectError(error.UnexpectedEnd, load(&data, arena.allocator()));
+    const custom = wasm_header ++ [_]u8{ 0x00, 0x02, 0x04, 'a', 0x00, 0x02, 0x01, 'b' };
+    try testing.expectError(error.UnexpectedEnd, load(&custom, arena.allocator()));
+}
+
+test "the number of entries fits the size of the file" {
+    var buffer: [4096]u8 = undefined;
+    const many = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0x0F };
+    inline for (.{ 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 13 }) |section| {
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const data = wasm_header ++ [_]u8{ section, many.len } ++ many;
+        try testing.expectError(error.UnexpectedEnd, load(&data, fixed.allocator()));
+    }
+    const types_with_counts = [_][]const u8{
+        &([_]u8{ 0x01, 0x07, 0x01, 0x4E } ++ many), // rec
+        &([_]u8{ 0x01, 0x07, 0x01, 0x5F } ++ many), // fields
+        &([_]u8{ 0x01, 0x07, 0x01, 0x60 } ++ many), // parameters
+        &([_]u8{ 0x01, 0x08, 0x01, 0x60, 0x00 } ++ many), // results
+        &([_]u8{ 0x09, 0x08, 0x01, 0x01, 0x00 } ++ many), // functions of an element segment
+        &([_]u8{ 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x0A, 0x07, 0x01, 0x05 } ++ many), // locals
+    };
+    for (types_with_counts) |sections| {
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const data = try std.mem.concat(fixed.allocator(), u8, &.{ &wasm_header, sections });
+        try testing.expectError(error.UnexpectedEnd, load(data, fixed.allocator()));
+    }
+}
+
+test "a supertype comes before its subtypes" {
+    const cases = [_]struct { LoadError, []const u8 }{
+        .{ error.InvalidTypeIndex, &.{ 0x02, 0x50, 0x01, 0x00, 0x60, 0x00, 0x00, 0x60, 0x00, 0x00 } },
+        .{ error.InvalidTypeIndex, &.{ 0x01, 0x4E, 0x02, 0x50, 0x01, 0x01, 0x60, 0x00, 0x00, 0x50, 0x01, 0x00, 0x60, 0x00, 0x00 } },
+        .{ error.InvalidTypeIndex, &.{ 0x01, 0x50, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x60, 0x00, 0x00 } },
+        .{ error.InvalidFuncType, &.{ 0x03, 0x60, 0x00, 0x00, 0x60, 0x00, 0x00, 0x50, 0x02, 0x00, 0x01, 0x60, 0x00, 0x00 } }, // two of them
+        .{ error.InvalidFuncType, &.{ 0x01, 0x50, 0x00, 0x7F } },
+        .{ error.InvalidValType, &.{ 0x02, 0x60, 0x01, 0x63, 0x01, 0x00, 0x60, 0x00, 0x00 } }, // parameter of a later type
+    };
+    for (cases) |case| try testing.expectError(case[0], loadTypes(case[1]));
+    try loadTypes(&.{ 0x01, 0x4E, 0x02, 0x60, 0x01, 0x63, 0x01, 0x00, 0x50, 0x01, 0x00, 0x60, 0x01, 0x63, 0x01, 0x00 });
+
+    // Types 1 to 64, each a subtype of the one before: the last chain is too long.
+    var chain: std.ArrayList(u8) = .empty;
+    defer chain.deinit(testing.allocator);
+    try chain.appendSlice(testing.allocator, &.{ 64, 0x50, 0x00, 0x60, 0x00, 0x00 });
+    for (0..63) |i| try chain.appendSlice(testing.allocator, &.{ 0x50, 0x01, @intCast(i), 0x60, 0x00, 0x00 });
+    try loadTypes(chain.items);
+    chain.items[0] = 65;
+    try chain.appendSlice(testing.allocator, &.{ 0x50, 0x01, 63, 0x60, 0x00, 0x00 });
+    try testing.expectError(error.InvalidFuncType, loadTypes(chain.items));
+}
+
+fn loadTypes(section: []const u8) LoadError!void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const data = try std.mem.concat(arena.allocator(), u8, &.{ &wasm_header, &.{0x01}, &twoByteLeb(section.len), section });
+    _ = try load(data, arena.allocator());
+}
+
+test "types that do not exist are refused" {
+    for ([_]u8{ 0x40, 0x62, 0x66, 0x67, 0x75, 0x76, 0x77, 0x78 }) |byte| {
+        try testing.expectError(error.InvalidValType, loadTypes(&.{ 0x01, 0x60, 0x01, byte, 0x00 }));
+        if (byte != 0x77 and byte != 0x78) try testing.expectError(error.InvalidValType, loadTypes(&.{ 0x01, 0x5E, byte, 0x00 }));
+        try testing.expectError(error.InvalidValType, loadBody(&.{ 0xD0, byte, 0x1A, 0x0B })); // ref.null
+        try testing.expectError(error.InvalidValType, loadBody(&.{ 0x00, 0x02, 0x63, byte, 0x00, 0x0B, 0x0B })); // block (result (ref null ..))
+    }
+    const cases = [_]struct { LoadError, []const u8 }{
+        .{ error.InvalidValType, &.{ 0xD0, 0xF0, 0x7F, 0x1A, 0x0B } }, // -16 in two bytes
+        .{ error.InvalidValType, &.{ 0xD0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x1A, 0x0B } },
+        .{ error.InvalidTypeIndex, &.{ 0x00, 0xFB, 0x14, 0x07, 0x1A, 0x0B } }, // ref.test (ref 7)
+        .{ error.InvalidTypeIndex, &.{ 0x00, 0xFB, 0x17, 0x07, 0x1A, 0x0B } }, // ref.cast (ref null 7)
+        .{ error.InvalidTypeIndex, &.{ 0x00, 0xFB, 0x16, 0x40, 0x1A, 0x0B } },
+    };
+    for (cases) |case| try testing.expectError(case[0], loadBody(case[1]));
+    try loadBody(&.{ 0x00, 0xFB, 0x14, 0x6B, 0x1A, 0x0B }); // ref.test (ref struct)
+}
+
+test "tables and element segments of every reference type" {
+    for (0x69..0x75) |byte| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const data = wasm_header ++ [_]u8{
+            0x04, 0x04, 0x01, @intCast(byte), 0x00, 0x01, // table
+            0x09, 0x04, 0x01, 0x05, @intCast(byte), 0x00, // passive element segment
+        };
+        _ = try load(&data, arena.allocator());
+        try testing.expectError(error.InvalidValType, load(&(wasm_header ++ [_]u8{ 0x04, 0x04, 0x01, 0x7F, 0x00, 0x01 }), arena.allocator()));
+    }
+}
+
+test "tags are declared with a type and in range" {
+    const type_section = [_]u8{ 0x01, 0x09, 0x02, 0x60, 0x01, 0x7F, 0x00, 0x60, 0x00, 0x01, 0x7F }; // [i32] -> [], [] -> [i32]
+    const cases = [_]struct { ?LoadError, []const u8 }{
+        .{ null, &.{ 0x0D, 0x03, 0x01, 0x00, 0x00, 0x07, 0x05, 0x01, 0x01, 't', 0x04, 0x00 } },
+        .{ error.InvalidTypeIndex, &.{ 0x0D, 0x03, 0x01, 0x00, 0x02 } },
+        .{ error.TypeMismatch, &.{ 0x0D, 0x03, 0x01, 0x00, 0x01 } },
+        .{ error.UnknownTag, &.{ 0x0D, 0x03, 0x01, 0x01, 0x00 } }, // attribute
+        .{ error.InvalidTypeIndex, &.{ 0x02, 0x08, 0x01, 0x01, 'm', 0x01, 't', 0x04, 0x00, 0x02 } }, // import
+        .{ error.UnknownTag, &.{ 0x0D, 0x03, 0x01, 0x00, 0x00, 0x07, 0x05, 0x01, 0x01, 't', 0x04, 0x01 } }, // export
+        .{ error.UnknownTag, &.{ 0x07, 0x09, 0x01, 0x01, 't', 0x04, 0xFF, 0xFF, 0xFF, 0xFF, 0x07 } }, // export
+        .{ error.InvalidSectionOrder, &.{ 0x0D, 0x01, 0x00, 0x0D, 0x01, 0x00 } }, // twice
+        .{ error.InvalidSectionOrder, &.{ 0x07, 0x01, 0x00, 0x0D, 0x01, 0x00 } }, // behind the exports
+        .{ error.InvalidSectionOrder, &.{ 0x0C, 0x01, 0x00, 0x0C, 0x01, 0x00 } }, // data count
+        .{ error.InvalidSectionOrder, &.{ 0x0B, 0x01, 0x00, 0x0C, 0x01, 0x00 } },
+    };
+    var buffer: [8192]u8 = undefined;
+    for (cases) |case| {
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const data = try std.mem.concat(fixed.allocator(), u8, &.{ &wasm_header, &type_section, case[1] });
+        if (case[0]) |expected| {
+            try testing.expectError(expected, load(data, fixed.allocator()));
+        } else _ = try load(data, fixed.allocator());
+    }
 }
