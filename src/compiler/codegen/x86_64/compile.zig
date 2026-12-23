@@ -620,10 +620,7 @@ fn isRet(op: ir.Inst.Op) bool {
     };
 }
 
-const BranchPatch = struct {
-    patch_offset: usize,
-    target_block: ir.BlockId,
-};
+const BranchPatch = code_layout.BranchPatch;
 
 const CallPatch = struct {
     patch_offset: usize,
@@ -4308,20 +4305,11 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             }
             ir_position += 1;
         }
-        // C3 fall-through peephole: if the block's terminator emitted a
-        // trailing `E9 disp32` (br, or br_if's unconditional else) whose
-        // target is the next block, drop those 5 bytes and the stale patch.
-        // Works for br_if because the else branch is emitted last.
         if (next_block_id) |nb| {
-            if (branch_patches.items.len > 0) {
-                const last = branch_patches.items[branch_patches.items.len - 1];
-                if (last.target_block == nb and last.patch_offset + 4 == code.len()) {
-                    code.truncate(code.len() - 5);
-                    if (frame_attr_ctx != null and emitted_ir_ranges.items.len > 0) {
-                        emitted_ir_ranges.items[emitted_ir_ranges.items.len - 1].native_end = @intCast(code.len());
-                    }
-                    _ = branch_patches.pop();
-                }
+            if (code_layout.fallThrough(&code, &branch_patches, block_offsets.get(block_id).?, nb) and
+                frame_attr_ctx != null and emitted_ir_ranges.items.len > 0)
+            {
+                emitted_ir_ranges.items[emitted_ir_ranges.items.len - 1].native_end = @intCast(code.len());
             }
         }
     }
