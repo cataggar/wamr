@@ -273,3 +273,42 @@ test "initializers that cannot be computed are refused" {
         try std.testing.expectError(case[0], compile.compileCoreWasm(allocator, wasm, .{}));
     }
 }
+
+test "damaged compiled modules are refused without leaks" {
+    const wasm = try assemble(
+        \\(module $named
+        \\  (import "e" "f" (func $imported (param i32) (result i64))) (import "e" "t" (table 2 funcref))
+        \\  (import "e" "m" (memory 1 2)) (import "e" "g" (global $g i32)) (import "e" "tag" (tag (param i32)))
+        \\  (table 3 9 funcref (ref.func $run)) (tag $tag (param i64))
+        \\  (global i32 (i32.add (global.get $g) (i32.const 1))) (global (mut v128) (v128.const i32x4 1 2 3 4))
+        \\  (data (global.get $g) "active") (data $passive "passive")
+        \\  (elem (global.get $g) func $run $start) (elem declare func $start) (elem $e funcref (ref.func $run) (ref.null func))
+        \\  (func $start) (start $start)
+        \\  (func $run (export "run") (param f32) (result f64) (f64.const 1)))
+    );
+    defer allocator.free(wasm);
+    const cwasm = try compile.compileCoreWasm(allocator, wasm, .{});
+    defer allocator.free(cwasm);
+    for (0..cwasm.len) |len| {
+        const module = wamr.aot_loader.load(cwasm[0..len], allocator) catch continue;
+        wamr.aot_loader.unload(&module, allocator);
+    }
+    const changed = try allocator.dupe(u8, cwasm);
+    defer allocator.free(changed);
+    for (changed, cwasm) |*byte, original| {
+        defer byte.* = original;
+        for ([_]u8{ 1, 2, 0x80, 0xff }) |bits| {
+            byte.* = original ^ bits;
+            const module = wamr.aot_loader.load(changed, allocator) catch continue;
+            wamr.aot_loader.unload(&module, allocator);
+        }
+    }
+    // Larger counts than there are bytes.
+    var limited: std.heap.FixedBufferAllocator = .init(changed);
+    for ([_]u32{ 3, 4, 5, 7, 8, 9, 10, 11, 13, 14, 15 }) |section| {
+        var file: [20]u8 = undefined;
+        for ([_]u32{ types.aot_magic, types.aot_version, section, 4, std.math.maxInt(u32) }, 0..) |word, i|
+            std.mem.writeInt(u32, file[4 * i ..][0..4], word, .little);
+        try std.testing.expectError(error.UnexpectedEnd, wamr.aot_loader.load(&file, limited.allocator()));
+    }
+}
