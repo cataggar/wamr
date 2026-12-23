@@ -8658,7 +8658,7 @@ pub const WasiCliAdapter = struct {
     /// Captured stdin buffer. Defaults to empty; callers populate via
     /// `setStdinBytes` before running the component. The slice is
     /// borrowed — keep it alive for as long as the component runs.
-    stdin: streams.InputStream = .{ .source = .closed },
+    stdin: streams.InputStream = .{ .source = .{ .buffer = .{ .data = "" } }, .is_stdin = true },
     stdout_operation_claim: stable_resource.ConditionalOperationClaim = .init,
     stderr_operation_claim: stable_resource.ConditionalOperationClaim = .init,
     stdin_operation_claim: stable_resource.ConditionalOperationClaim = .init,

@@ -22,6 +22,9 @@ test "standard input accepts length 0 after its end, whatever is behind it" {
 
     var adapter = WasiCliAdapter.init(gpa);
     defer adapter.deinit();
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(streams.StreamResult.closed, adapter.stdin.read(&buf));
+    try std.testing.expectEqual(streams.StreamResult{ .ok = 0 }, adapter.stdin.read(buf[0..0]));
     adapter.setStdinBytes("ab");
     var providers: std.StringHashMapUnmanaged(instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
