@@ -943,6 +943,7 @@ fn publishCancellationContextLocked(
 ) void {
     vmctx.thread_context = context_ptr;
     vmctx.wasi_ctx = wasi_ctx;
+    inst.context_publisher = currentNativeThread();
     const ext_cancel = inst.cancel_requested.load(.acquire);
     if (inst.fuel_metered) {
         if (comptime config.lib_wasi_threads) @atomicStore(u32, &vmctx.cancel_group_token, token, .release);
@@ -987,10 +988,18 @@ const FuelCallScope = struct {
     }
 };
 
+threadlocal var native_thread_mark: u8 = 0;
+
+/// Tells the live native threads apart.
+fn currentNativeThread() usize {
+    return @intFromPtr(&native_thread_mark);
+}
+
 const VmCtxExecutionScope = struct {
     inst: *AotInstance,
     vmctx: *VmCtx,
     published_thread_context: usize,
+    previous_publisher: usize,
     previous_thread_context: usize,
     previous_wasi_ctx: usize,
     previous_cancel_group_token: u32,
@@ -1007,6 +1016,7 @@ const VmCtxExecutionScope = struct {
             .inst = inst,
             .vmctx = vmctx,
             .published_thread_context = context_ptr,
+            .previous_publisher = inst.context_publisher,
             .previous_thread_context = vmctx.thread_context,
             .previous_wasi_ctx = vmctx.wasi_ctx,
             .previous_cancel_group_token = if (config.lib_wasi_threads)
@@ -1036,6 +1046,12 @@ const VmCtxExecutionScope = struct {
         // live thread's context directly and must not be clobbered by a
         // non-LIFO exiting worker restoring another exited worker's stack.
         if (self.vmctx.thread_context != self.published_thread_context) return;
+        // The context of another thread may be gone with its stack. If that thread
+        // still waits inside of a call, it publishes its context when it continues.
+        if (self.previous_publisher != currentNativeThread()) {
+            publishDefaultContextLocked(self.inst);
+            return;
+        }
         publishCancellationContextLocked(
             self.inst,
             self.vmctx,
@@ -2260,6 +2276,8 @@ pub const AotInstance = struct {
     /// One execution-local context per AOT instance/thread. Only its retained
     /// process-state reference is shared with sibling instances.
     thread_context: execution_context.ThreadExecutionContext = .{},
+    /// The native thread that published `vmctx.thread_context`.
+    context_publisher: usize = 0,
     /// Serializes cancellation identity changes with targeted flag
     /// publication. Kept outside VmCtx so compiled-code offsets stay stable.
     cancellation_context_mutex: if (config.lib_wasi_threads)
@@ -3051,17 +3069,20 @@ fn refreshVmCtxForInstance(inst: *AotInstance) void {
 }
 
 fn installDefaultVmCtxExecutionContext(inst: *AotInstance) void {
-    const vmctx = &inst.vmctx;
+    inst.lockCancellationContext();
+    defer inst.unlockCancellationContext();
+    publishDefaultContextLocked(inst);
+}
+
+fn publishDefaultContextLocked(inst: *AotInstance) void {
     const context_ptr = @intFromPtr(&inst.thread_context);
     const wasi_ctx = if (inst.thread_context.process_state) |state|
         @intFromPtr(state.ptr)
     else
         0;
-    inst.lockCancellationContext();
-    defer inst.unlockCancellationContext();
     publishCancellationContextLocked(
         inst,
-        vmctx,
+        &inst.vmctx,
         context_ptr,
         wasi_ctx,
         inst.thread_context.cancellationGroupToken(),
@@ -3371,6 +3392,37 @@ test "AOT thread cancellation scope restores outer identity and recomputes state
     try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &inst.vmctx.cancel_flag, .acquire));
     try std.testing.expectEqual(@as(?u32, 7), terminal.exitCode());
     process_outer_scope.deinit();
+}
+
+test "AOT thread: a call does not bring back the execution context of a finished thread" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const module = aot_loader.AotModule{};
+    const inst = try instantiate(&module, std.testing.allocator);
+    defer destroy(inst);
+
+    const Caller = struct {
+        fn run(instance: *AotInstance, step: *std.atomic.Value(u32)) void {
+            var context: execution_context.ThreadExecutionContext = .{};
+            const scope = VmCtxExecutionScope.enter(instance, &context);
+            step.store(1, .release);
+            while (step.load(.acquire) != 2) std.atomic.spinLoopHint();
+            scope.deinit();
+        }
+    };
+    var step: std.atomic.Value(u32) = .init(0);
+    const thread = try std.Thread.spawn(.{}, Caller.run, .{ inst, &step });
+    while (step.load(.acquire) != 1) std.atomic.spinLoopHint();
+
+    var outer: execution_context.ThreadExecutionContext = .{};
+    var inner: execution_context.ThreadExecutionContext = .{};
+    const outer_scope = VmCtxExecutionScope.enter(inst, &outer);
+    const inner_scope = VmCtxExecutionScope.enter(inst, &inner);
+    step.store(2, .release);
+    thread.join(); // and with it the context
+    inner_scope.deinit();
+    try std.testing.expectEqual(@intFromPtr(&outer), inst.vmctx.thread_context);
+    outer_scope.deinit();
+    try std.testing.expectEqual(@intFromPtr(&inst.thread_context), inst.vmctx.thread_context);
 }
 
 test "AOT thread targeted cancellation publication serializes with scope transition" {
