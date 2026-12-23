@@ -2734,7 +2734,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     cross_core_trap_module.addImport("wamr", lib_module);
-    for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async", "exit", "start-exit", "run-exit", "values" }) |name| {
+    for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async", "exit", "start-exit", "run-exit", "values", "cancel", "thread" }) |name| {
         cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.wasm", .{name})),
         });
@@ -2747,6 +2747,11 @@ pub fn build(b: *std.Build) void {
     test_jit_step.dependOn(&run_cross_core_trap_tests.step);
     test_lazy_jit_step.dependOn(&run_cross_core_trap_tests.step);
     cross_core_trap_step.dependOn(&run_cross_core_trap_tests.step);
+    // Cancelling a task only interrupts a guest in these builds.
+    if (lib_wasi_threads) {
+        aot_thread_spawn_step.dependOn(&run_cross_core_trap_tests.step);
+        thread_lifecycle_test_step.dependOn(&run_cross_core_trap_tests.step);
+    }
 
     // WASI v0.3.3 cumulative component conformance suite (map<K, V>,
     // implements/@external-id, wasi:http/filter@0.3.3, wasi:clocks/timezone@0.3.3,

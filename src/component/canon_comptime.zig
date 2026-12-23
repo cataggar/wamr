@@ -3597,7 +3597,7 @@ pub fn callTypedExportByLocal(
         return error.FunctionNotFound;
     };
     defer frame.deinit();
-    errdefer if (frame.guestTrapped()) owner_inst.markTrapped();
+    errdefer if (frame.guestEntered()) owner_inst.markTrapped();
     var active_ctx_scope = if (acquired_call_env) |ace|
         ace.env.thread_context.enter()
     else if (core_entry.aot_inst) |ai|

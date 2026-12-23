@@ -294,7 +294,7 @@ pub const AotFrame = struct {
     /// Any other error than a trap or a cancellation comes before guest code runs.
     fn guestCallFailed(self: *AotFrame, err: aot_runtime.ScalarCallError) void {
         self.last_error = err;
-        if (err == error.WasmTrap) self.entered = true;
+        if (err == error.WasmTrap or err == error.ThreadCancelled) self.entered = true;
     }
 
     pub fn realloc(
@@ -458,18 +458,19 @@ pub const CallFrame = union(enum) {
         };
     }
 
-    /// Whether a lifted call that fails now has to count as a trap: everything
-    /// after the first guest call does. Cancelling a task ends its guest call
-    /// too, but the instance stays usable.
-    pub fn guestTrapped(self: *const CallFrame) bool {
+    /// Whether guest code ran. If the lifted call fails after that, the guest stopped
+    /// in the middle of something and its memory is in an unknown state, so the
+    /// instance must not be entered again. It does not matter what stopped the guest:
+    /// a trap, a failed import, an exit, the end of its fuel or time, or the host
+    /// that cancelled its task. A task that ends itself after `task.cancel` or
+    /// `subtask.cancel` returns and does not fail. wasmtime has the same rule.
+    pub fn guestEntered(self: *const CallFrame) bool {
         return switch (self.*) {
-            inline else => |f| f.entered and (f.last_error == null or f.last_error.? != error.ThreadCancelled),
+            inline else => |f| f.entered,
         };
     }
 
     /// Whether the last guest call ended because the guest called `wasi:cli/exit`.
-    /// Like a trap that stops the guest in the middle of its call, so the instance
-    /// cannot be entered again (wasmtime does the same).
     pub fn exited(self: *const CallFrame) bool {
         return switch (self.*) {
             .interp => |f| if (f.env.host_trap) |trap| std.mem.eql(u8, trap.err_name, "WasiExit") else false,
@@ -497,20 +498,14 @@ pub const CallFrame = union(enum) {
 // the AOT-side ops are stubbed in this commit, and instantiating a
 // real `ExecEnv` requires a full module pipeline.
 
-test "a lifted call counts as a trap from its first guest call on, unless it was cancelled" {
-    const cases = [_]struct { entered: bool, last_error: ?aot_runtime.ScalarCallError, trapped: bool }{
-        .{ .entered = false, .last_error = null, .trapped = false },
-        .{ .entered = false, .last_error = error.UnsupportedSignature, .trapped = false },
-        .{ .entered = false, .last_error = error.WasmTrap, .trapped = true },
-        .{ .entered = false, .last_error = error.ThreadCancelled, .trapped = false },
-        .{ .entered = true, .last_error = null, .trapped = true },
-        .{ .entered = true, .last_error = error.UnsupportedSignature, .trapped = true },
-        .{ .entered = true, .last_error = error.ThreadCancelled, .trapped = false },
-    };
-    for (cases) |case| {
+test "an error stops the guest in the middle of its call unless the call did not begin" {
+    for ([_]struct { aot_runtime.ScalarCallError, bool }{
+        .{ error.UnsupportedSignature, false },
+        .{ error.WasmTrap, true },
+        .{ error.ThreadCancelled, true },
+    }) |case| {
         var frame: CallFrame = .{ .aot = AotFrame.init(undefined, std.testing.allocator) };
-        frame.aot.entered = case.entered;
-        if (case.last_error) |err| frame.aot.guestCallFailed(err);
-        try std.testing.expectEqual(case.trapped, frame.guestTrapped());
+        frame.aot.guestCallFailed(case[0]);
+        try std.testing.expectEqual(case[1], frame.guestEntered());
     }
 }

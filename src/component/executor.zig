@@ -1456,7 +1456,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
         }
         frame.deinit();
     }
-    errdefer if (frame.guestTrapped()) owner_inst.markTrapped();
+    errdefer if (frame.guestEntered()) owner_inst.markTrapped();
     const thread_ctx = frameThreadContext(&frame);
     var frame_context_scope = enterFrameThreadContext(&frame);
     defer frame_context_scope.deinit();
@@ -1887,7 +1887,7 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
         }
         frame.deinit();
     }
-    errdefer if (frame.guestTrapped()) owner_inst.markTrapped();
+    errdefer if (frame.guestEntered()) owner_inst.markTrapped();
     const thread_ctx = frameThreadContext(&frame);
     // Nested lifts must resolve canon task state from this frame, not from an
     // outer AOT call that happens to be active on the same native thread.
@@ -4744,6 +4744,7 @@ fn runSharedComponentWorker(ctx: *SharedComponentWorkerCtx) void {
             defer ctx_scope.deinit();
             b.worker_env.pushI32(ctx.context_arg) catch return sharedWorkerTrapped(comp_inst);
             interp.executeFunction(b.worker_env, ctx.func_idx) catch |err| {
+                comp_inst.markTrapped();
                 if (!isIntentionalSharedWorkerStop(comp_inst, &b.worker_env.thread_context, err)) sharedWorkerTrapped(comp_inst);
                 return;
             };
@@ -4762,6 +4763,7 @@ fn runSharedComponentWorker(ctx: *SharedComponentWorkerCtx) void {
                 &args,
                 &results_buf,
             ) catch |err| {
+                comp_inst.markTrapped();
                 if (!isIntentionalSharedWorkerStop(comp_inst, &b.inst.thread_context, err)) sharedWorkerTrapped(comp_inst);
                 return;
             };
@@ -5942,7 +5944,7 @@ fn executeAsyncLiftCallback(
         if (owned_env) |env| env.destroy();
         frame.deinit();
     }
-    errdefer if (frame.guestTrapped()) owner_inst.markTrapped();
+    errdefer if (frame.guestEntered()) owner_inst.markTrapped();
     const thread_ctx = frameThreadContext(&frame);
     // The callback can target a different AOT instance than the suspended
     // lift; install that frame before any canon builtin re-enters the host.
@@ -5979,8 +5981,8 @@ fn executeAsyncLiftCallback(
     return @bitCast(status.i32);
 }
 
-/// A task that breaks the rules of `canon lift async` between two callbacks has
-/// trapped, although no guest code is running.
+/// A task that breaks the rules of `canon lift async` between two callbacks, or runs
+/// out of time there, has trapped although no guest code is running.
 fn asyncLiftFailed(owner_inst: *const ComponentInstance, err: ExecutionError) ExecutionError {
     owner_inst.markTrapped();
     return err;
@@ -6009,7 +6011,7 @@ fn driveAsyncLiftCallbacks(
 
     var status = initial_status;
     while (task_manager.getState(task_handle) == .started) {
-        if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
+        if (owner_inst.isSandboxCancelled()) return asyncLiftFailed(owner_inst, error.ExecutionTimedOut);
         const action = decodeAsyncLiftCallbackStatus(status) catch |err| return asyncLiftFailed(owner_inst, err);
         const event: AsyncLiftCallbackEvent = switch (action) {
             .exit => return asyncLiftFailed(owner_inst, error.TrapInCoreFunction),
@@ -6027,7 +6029,7 @@ fn driveAsyncLiftCallbacks(
             .wait => |waitable_set_handle| blk: {
                 const mutable_inst = @constCast(owner_inst);
                 while (true) {
-                    if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
+                    if (owner_inst.isSandboxCancelled()) return asyncLiftFailed(owner_inst, error.ExecutionTimedOut);
                     var waitable_lease = mutable_inst.waitable_sets.acquire(
                         waitable_set_handle,
                     ) orelse return asyncLiftFailed(owner_inst, error.TrapInCoreFunction);
@@ -6048,7 +6050,7 @@ fn driveAsyncLiftCallbacks(
                         10 * std.time.ns_per_ms,
                         allocator,
                     );
-                    if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
+                    if (owner_inst.isSandboxCancelled()) return asyncLiftFailed(owner_inst, error.ExecutionTimedOut);
                 }
             },
         };

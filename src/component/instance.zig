@@ -1295,8 +1295,8 @@ pub const ComponentInstance = struct {
         }
     }
 
-    /// A trap stops guest code at an arbitrary point, so no component of the tree
-    /// may be entered again. The embedder has to instantiate it anew.
+    /// Guest code stopped in the middle of a call (see `CallFrame.guestEntered`), so no
+    /// component of the tree may be entered again. The embedder has to instantiate it anew.
     pub fn markTrapped(self: *const ComponentInstance) void {
         @constCast(self.outermost()).trapped.store(true, .release);
     }
@@ -1327,9 +1327,9 @@ pub const ComponentInstance = struct {
         }
     }
 
-    /// Signal cooperative cancellation to all AOT cores in this component tree.
-    /// Does not call `thread_manager.signalTrap()` because that permanently
-    /// poisons long-lived `wamr serve` instances for subsequent requests.
+    /// Stop the guest calls of all AOT cores in this component tree. A call that this
+    /// stops counts as a trap. The request does not: if it comes too late, the instance
+    /// stays usable after `clearSandboxCancel`, which `signalTrap()` would prevent.
     pub fn requestSandboxCancel(self: *ComponentInstance) void {
         self.sandbox_cancelled.store(true, .release);
         for (self.core_instances) |entry| {
@@ -1676,7 +1676,7 @@ pub const ComponentInstance = struct {
     }
 
     fn reallocFailed(self: *const ComponentInstance, frame: *const call_frame_mod.CallFrame) ?u32 {
-        if (frame.guestTrapped()) self.markTrapped();
+        if (frame.guestEntered()) self.markTrapped();
         return null;
     }
 

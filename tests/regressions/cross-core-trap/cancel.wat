@@ -1,0 +1,32 @@
+;; The host cancels the task of "loop" and "wait" while they run, and "give-up" ends its
+;; own task with `task.cancel` and returns.
+(component
+  (import "t:h/h" (instance $h (export "cancel" (func))))
+  (core func $cancel (canon lower (func $h "cancel")))
+  (core func $task_cancel (canon task.cancel))
+  (core module $M
+    (import "h" "cancel" (func $cancel))
+    (import "canon" "task.cancel" (func $task_cancel))
+    (memory 1 1 shared)
+    (func (export "ok") (result i32) (i32.const 7))
+    (func (export "loop") (result i32) (local i32)
+      (call $cancel)
+      (loop $again (br_if $again (i32.ne (i32.const 100000) (local.tee 0 (i32.add (local.get 0) (i32.const 1))))))
+      (i32.const 0))
+    (func (export "wait") (result i32)
+      (call $cancel)
+      (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+      (i32.const 0))
+    (func (export "give up") (result i32) (call $task_cancel) (i32.const 0))
+    (func (export "callback") (param i32 i32 i32) (result i32) (unreachable)))
+  (core instance $m (instantiate $M
+    (with "h" (instance (export "cancel" (func $cancel))))
+    (with "canon" (instance (export "task.cancel" (func $task_cancel))))))
+  (func (export "ok") (result u32) (canon lift (core func $m "ok")))
+  (func (export "loop") async (result u32)
+    (canon lift (core func $m "loop") async (callback (func $m "callback"))))
+  (func (export "wait") async (result u32)
+    (canon lift (core func $m "wait") async (callback (func $m "callback"))))
+  (func (export "give-up") async (result u32)
+    (canon lift (core func $m "give up") async (callback (func $m "callback"))))
+)

@@ -298,13 +298,14 @@ test "an async lift that fails between two callbacks counts as a trap" {
     const gpa = std.testing.allocator;
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
-        for ([_][]const u8{ "returns", "code", "set", "wait", "exit" }) |name| {
+        for ([_][]const u8{ "returns", "code", "set", "wait", "time", "exit" }) |name| {
             errdefer std.debug.print("export {s}\n", .{name});
             var fixture = try Fixture.init(@embedFile("cross_core_trap_async"), if (mode) |m| m.options else null);
             defer fixture.deinit();
             var tasks: wamr.component_async.TaskManager = .{};
             defer tasks.deinit(gpa);
-            const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
+            if (std.mem.eql(u8, name, "time")) fixture.inst.requestSandboxCancel();
+            const task = executor.callComponentFuncAsync(fixture.inst, if (std.mem.eql(u8, name, "time")) "wait" else name, &.{}, &tasks, null, gpa);
             if (std.mem.eql(u8, name, "returns")) {
                 try std.testing.expectEqual(.returned, tasks.getState(try task).?);
                 try std.testing.expectEqual(7, try fixture.call("ok"));
@@ -420,6 +421,65 @@ test "a component cannot pass on an invalid value" {
                     try fixture.inst.linkImports(providers);
                 }
             }
+        }
+    }
+}
+
+test "cancelling a task leaves the component usable only if the guest returns" {
+    if (comptime !aot_harness.can_exec_aot or !config.lib_wasi_threads) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Host = struct {
+        fn cancel(_: ?*anyopaque, _: *ComponentInstance, _: []const InterfaceValue, _: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+            const tasks = wamr.execution_context.current().?.taskManager(wamr.component_async.TaskManager).?;
+            try std.testing.expect(tasks.tryCancelTask(tasks.currentTask().?));
+        }
+    };
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    try host.members.put(gpa, "cancel", .{ .func = .{ .call = &Host.cancel } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
+
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        for ([_][]const u8{ "loop", "wait", "give-up" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.load(@embedFile("cross_core_trap_cancel"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            try fixture.inst.linkImports(providers);
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
+            const returned = !std.meta.isError(task);
+            if (returned) try std.testing.expectEqual(.cancelled, tasks.getState(try task).?);
+            // Native code does not look for a cancelled task in a loop.
+            const returns = std.mem.eql(u8, name, "give-up") or (mode != null and std.mem.eql(u8, name, "loop"));
+            try std.testing.expectEqual(returns, returned);
+            if (returned) {
+                try std.testing.expectEqual(7, try fixture.call("ok"));
+            } else {
+                try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+            }
+        }
+    }
+}
+
+test "a trap in another thread of the component counts, also after the first one returned" {
+    if (comptime !aot_harness.can_exec_aot or builtin.single_threaded) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        for ([_][]const u8{ "waits", "leaves" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.init(@embedFile("cross_core_trap_thread"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
+            if (std.mem.eql(u8, name, "waits")) try std.testing.expect(std.meta.isError(task));
+            try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
         }
     }
 }
