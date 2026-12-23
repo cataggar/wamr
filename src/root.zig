@@ -200,6 +200,7 @@ pub const component_coro = @import("component/coro.zig");
 
 /// Component composition and linking.
 pub const component_compose = @import("component/compose.zig");
+pub const component_stream_error = @import("component/stream_error.zig");
 
 /// Minimal WASI cli/run-style host adapter for component instances.
 pub const wasi_cli_adapter = @import("component/wasi_cli_adapter.zig");

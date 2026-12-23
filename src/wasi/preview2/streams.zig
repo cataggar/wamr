@@ -16,6 +16,8 @@ pub const InputStream = struct {
     /// Optional cooperative cancellation flag polled in <= 10 ms slices before
     /// blocking `.fd` / `.tcp_stream` reads (e.g. under `--timeout`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// Standard input, whatever is behind it.
+    is_stdin: bool = false,
     /// The end was reported. Only requests of length 0 depend on it.
     ended: bool = false,
 
@@ -90,7 +92,7 @@ pub const InputStream = struct {
     }
 
     fn reportEnd(self: *InputStream) void {
-        self.ended = self.source != .fd;
+        self.ended = !self.is_stdin;
     }
 
     fn readSource(self: *InputStream, buf: []u8, cancel_flag: ?*const std.atomic.Value(bool)) StreamResult {
@@ -969,7 +971,8 @@ test "InputStream: a request of length 0 is not the end" {
         _ = linux.close(peer);
     }
 
-    var sources = [_]InputStream{ .fromBuffer("ab"), .fromHostFile(file, 0), .fromTcpStream(pair[0]), .fromFd(pipe[0]) };
+    var sources = [_]InputStream{ .fromBuffer("ab"), .fromHostFile(file, 0), .fromTcpStream(pair[0]), .fromFd(pipe[0]), .fromBuffer("ab") };
+    sources[4].is_stdin = true;
     var nothing: [0]u8 = .{};
     var buf: [8]u8 = undefined;
     for (&sources) |*source| {
@@ -980,7 +983,7 @@ test "InputStream: a request of length 0 is not the end" {
         try testing.expectEqual(StreamResult{ .ok = 0 }, source.read(&nothing));
         for (0..2) |_| {
             try testing.expectEqual(StreamResult.closed, source.read(&buf));
-            const after: StreamResult = if (source.source == .fd) .{ .ok = 0 } else .closed;
+            const after: StreamResult = if (source.is_stdin) .{ .ok = 0 } else .closed;
             try testing.expectEqual(after, source.read(&nothing));
         }
     }

@@ -9180,7 +9180,7 @@ pub const WasiCliAdapter = struct {
             .http_worker_io = .init(allocator, .{}),
             .stdout = streams.OutputStream.toFd(stdout_fd),
             .stderr = streams.OutputStream.toFd(stderr_fd),
-            .stdin = streams.InputStream.fromFd(stdin_fd),
+            .stdin = .{ .source = .{ .fd = stdin_fd }, .is_stdin = true },
             .stream_table = OutputStreamTable.init(allocator, allocator),
             .input_stream_table = InputStreamTable.init(allocator, allocator),
             .fs_descriptor_table = FsDescriptorTable.init(allocator, allocator),
@@ -9513,7 +9513,7 @@ pub const WasiCliAdapter = struct {
     pub fn setStdinBytes(self: *WasiCliAdapter, bytes: []const u8) void {
         self.stdin_operation_claim.acquire();
         defer self.stdin_operation_claim.release();
-        self.stdin = streams.InputStream.fromBuffer(bytes);
+        self.stdin = .{ .source = .{ .buffer = .{ .data = bytes } }, .is_stdin = true };
     }
 
     /// Forward argv to `wasi:cli/environment.get-arguments`. The slices
