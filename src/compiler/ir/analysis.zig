@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const ir = @import("ir.zig");
+const RangeBuilder = @import("live_ranges.zig").RangeBuilder;
+pub const BlockLists = @import("block_lists.zig").BlockLists;
 
 pub const TimingOptions = struct {
     enabled: bool = false,
@@ -144,7 +146,7 @@ fn elapsedTimingNsSince(start_ns: u64) u64 {
     return if (now_ns >= start_ns) now_ns - start_ns else 0;
 }
 
-fn countInstructions(func: *const ir.IrFunction) usize {
+pub fn countInstructions(func: *const ir.IrFunction) usize {
     var total: usize = 0;
     for (func.blocks.items) |*block| total += block.instructions.items.len;
     return total;
@@ -201,9 +203,9 @@ fn printAnalysisTiming(
 pub fn buildSuccessors(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+) !BlockLists {
     if (currentCfgAnalysisCache()) |cache| {
-        return cloneBlockIdMap(try cache.getSuccessors(func), allocator);
+        return (try cache.getSuccessors(func)).clone(allocator);
     }
     return buildSuccessorsFresh(func, allocator);
 }
@@ -211,52 +213,11 @@ pub fn buildSuccessors(
 fn buildSuccessorsFresh(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+) !BlockLists {
     const timing = beginTiming(.build_successors);
     defer timing.finish(func);
 
-    var successors = std.AutoHashMap(ir.BlockId, []const ir.BlockId).init(allocator);
-
-    for (func.blocks.items, 0..) |block, idx| {
-        var succs: std.ArrayList(ir.BlockId) = .empty;
-        for (block.instructions.items) |inst| {
-            switch (inst.op) {
-                .br => |target| try succs.append(allocator, target),
-                .br_if => |bi| {
-                    try succs.append(allocator, bi.then_block);
-                    try succs.append(allocator, bi.else_block);
-                },
-                .br_table => |bt| {
-                    for (bt.targets) |t| try succs.append(allocator, t);
-                    try succs.append(allocator, bt.default);
-                },
-                else => {},
-            }
-        }
-        try successors.put(@intCast(idx), try succs.toOwnedSlice(allocator));
-    }
-    return successors;
-}
-
-pub fn freeBlockIdMap(map: *std.AutoHashMap(ir.BlockId, []const ir.BlockId), allocator: std.mem.Allocator) void {
-    var it = map.iterator();
-    while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-    map.deinit();
-}
-
-pub fn cloneBlockIdMap(
-    source: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
-    var result = std.AutoHashMap(ir.BlockId, []const ir.BlockId).init(allocator);
-    errdefer freeBlockIdMap(&result, allocator);
-
-    var it = @constCast(source).iterator();
-    while (it.next()) |entry| {
-        const owned = try allocator.dupe(ir.BlockId, entry.value_ptr.*);
-        try result.put(entry.key_ptr.*, owned);
-    }
-    return result;
+    return BlockLists.successors(func, allocator);
 }
 
 fn consumeCachedSuccessor(cached: []const ir.BlockId, index: *usize, target: ir.BlockId) bool {
@@ -290,9 +251,9 @@ fn cachedBlockSuccessorsMatch(block: *const ir.BasicBlock, cached: []const ir.Bl
 
 fn cachedSuccessorsStillMatch(
     func: *const ir.IrFunction,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const BlockLists,
 ) bool {
-    if (@as(usize, @intCast(successors.count())) != func.blocks.items.len) return false;
+    if (successors.count() != func.blocks.items.len) return false;
     for (0..func.blocks.items.len) |idx| {
         const bid: ir.BlockId = @intCast(idx);
         const cached = successors.get(bid) orelse return false;
@@ -303,26 +264,18 @@ fn cachedSuccessorsStillMatch(
 
 // ── Liveness analysis ───────────────────────────────────────────────────
 
-/// Per-block liveness sets.
-pub const BlockLiveness = struct {
-    /// VRegs live at the start of the block.
-    live_in: std.AutoHashMap(ir.VReg, void),
-    /// VRegs live at the end of the block.
-    live_out: std.AutoHashMap(ir.VReg, void),
-};
+const liveness_solver = @import("liveness.zig");
+pub const Liveness = liveness_solver.Liveness;
+pub const BlockLiveness = liveness_solver.BlockLiveness;
 
-/// Compute liveness information for all blocks using backward dataflow analysis.
-/// Returns a map from BlockId to BlockLiveness.
+/// Compute liveness information for all blocks.
 ///
 /// Treats a `phi` instruction's edge values as plain in-block uses (the
 /// legacy handling). This is correct for the post-`lowerPhisToLocals` IR
 /// the register allocator consumes (no phis present); use
 /// `computeSsaLiveness` when analysing phi-form IR.
-pub fn computeLiveness(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, BlockLiveness) {
-    return computeLivenessImpl(func, allocator, null);
+pub fn computeLiveness(func: *const ir.IrFunction, allocator: std.mem.Allocator) !Liveness {
+    return liveness_solver.compute(func, allocator, .in_block);
 }
 
 /// SSA-aware liveness (#392 step 1). A `phi` contributes no in-block uses;
@@ -330,363 +283,12 @@ pub fn computeLiveness(
 /// `edge.block` — the value travels on that CFG edge to the join. The phi
 /// dest is killed at the top of the join block. Use this on phi-form IR
 /// (before `lowerPhisToLocals`).
-pub fn computeSsaLiveness(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, BlockLiveness) {
-    var phi_arms = try buildPhiArmsByPred(func, allocator);
-    defer {
-        var it = phi_arms.iterator();
-        while (it.next()) |e| allocator.free(e.value_ptr.*);
-        phi_arms.deinit();
-    }
-    return computeLivenessImpl(func, allocator, &phi_arms);
-}
-
-/// Group every phi-arm value by the predecessor block it travels out of.
-/// For `dest = phi [(B0,v0),(B1,v1),...]` (in any block) this records that
-/// `vi` is live-out of `Bi`. Returns a map predecessor-BlockId → owned
-/// slice of VRegs (caller frees each slice). Duplicate arms are fine — the
-/// liveness set union dedups.
-fn buildPhiArmsByPred(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.VReg) {
-    var lists = std.AutoHashMap(ir.BlockId, std.ArrayListUnmanaged(ir.VReg)).init(allocator);
-    defer {
-        var it = lists.iterator();
-        while (it.next()) |e| e.value_ptr.deinit(allocator);
-        lists.deinit();
-    }
-    for (func.blocks.items) |block| {
-        for (block.instructions.items) |inst| {
-            if (inst.op == .phi) {
-                for (inst.op.phi) |edge| {
-                    const gop = try lists.getOrPut(edge.block);
-                    if (!gop.found_existing) gop.value_ptr.* = .empty;
-                    try gop.value_ptr.append(allocator, edge.val);
-                }
-            }
-        }
-    }
-
-    var out = std.AutoHashMap(ir.BlockId, []const ir.VReg).init(allocator);
-    errdefer {
-        var it = out.iterator();
-        while (it.next()) |e| allocator.free(e.value_ptr.*);
-        out.deinit();
-    }
-    var it = lists.iterator();
-    while (it.next()) |e| {
-        try out.put(e.key_ptr.*, try e.value_ptr.toOwnedSlice(allocator));
-    }
-    return out;
-}
-
-/// Backward-dataflow liveness solver. When `phi_arms_by_pred` is non-null,
-/// phi instructions are handled with SSA edge semantics (see
-/// `computeSsaLiveness`); when null, the legacy in-block phi-use handling
-/// is used and behaviour is byte-identical to the historical
-/// `computeLiveness` (pinned by the round-robin differential test).
-fn computeLivenessImpl(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-    phi_arms_by_pred: ?*const std.AutoHashMap(ir.BlockId, []const ir.VReg),
-) !std.AutoHashMap(ir.BlockId, BlockLiveness) {
-    const ssa = phi_arms_by_pred != null;
-    const successors = try buildSuccessors(func, allocator);
-    defer {
-        var it = successors.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        @constCast(&successors).deinit();
-    }
-
-    var liveness = std.AutoHashMap(ir.BlockId, BlockLiveness).init(allocator);
-    for (0..func.blocks.items.len) |idx| {
-        try liveness.put(@intCast(idx), .{
-            .live_in = std.AutoHashMap(ir.VReg, void).init(allocator),
-            .live_out = std.AutoHashMap(ir.VReg, void).init(allocator),
-        });
-    }
-
-    // Predecessors drive the worklist: when a block's live_in grows, its
-    // predecessors' live_out may grow, so they must be revisited.
-    var predecessors = try buildPredecessorsFromSuccessors(func, allocator, &successors);
-    defer {
-        var it = predecessors.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        predecessors.deinit();
-    }
-
-    // Worklist solver for the backward liveness dataflow. Converges to the
-    // same least fixpoint as a round-robin iterate-until-stable sweep, but
-    // only re-visits blocks whose successors changed instead of rescanning
-    // every block each round (issue #778: liveness dominated codegen on
-    // functions with thousands of blocks). `computeLivenessRoundRobin` is
-    // the reference implementation a differential test pins this to.
-    const nblocks = func.blocks.items.len;
-    var in_queue = try allocator.alloc(bool, nblocks);
-    defer allocator.free(in_queue);
-    @memset(in_queue, false);
-
-    // Tracks whether a block's transfer has run at least once. The first
-    // visit must always recompute live_in (to seed use[B]); on later visits
-    // an unchanged live_out means live_in cannot change, so the transfer
-    // walk can be skipped (issue #782).
-    var visited = try allocator.alloc(bool, nblocks);
-    defer allocator.free(visited);
-    @memset(visited, false);
-
-    var worklist: std.ArrayList(ir.BlockId) = .empty;
-    defer worklist.deinit(allocator);
-    // Seed in reverse-postorder of the forward CFG so the LIFO worklist pops
-    // blocks in postorder — each block after its successors — the order that
-    // lets a backward-liveness sweep propagate furthest before re-enqueues,
-    // minimizing total block visits to converge (issue #782). Seed order
-    // only affects convergence speed, never the fixpoint (pinned by the
-    // `computeLivenessRoundRobin` differential test).
-    {
-        const postorder = try forwardPostorder(func, allocator, &successors);
-        defer allocator.free(postorder);
-        var i: usize = postorder.len;
-        while (i > 0) {
-            i -= 1;
-            const bid = postorder[i];
-            try worklist.append(allocator, bid);
-            in_queue[bid] = true;
-        }
-    }
-
-    // Single reusable scratch set for the per-block transfer, cleared (not
-    // freed) each visit to avoid allocator churn on the hot path (issue #782).
-    var live = std.AutoHashMap(ir.VReg, void).init(allocator);
-    defer live.deinit();
-
-    while (worklist.pop()) |bid| {
-        in_queue[bid] = false;
-        const block = &func.blocks.items[bid];
-        const bl = liveness.getPtr(bid).?;
-
-        // live_out ∪= live_in[succ]  (monotone accumulate); note whether the
-        // union added anything new.
-        var live_out_grew = false;
-        if (successors.get(bid)) |succs| {
-            for (succs) |succ_id| {
-                if (liveness.getPtr(succ_id)) |succ_bl| {
-                    var sit = succ_bl.live_in.iterator();
-                    while (sit.next()) |entry| {
-                        const result = try bl.live_out.getOrPut(entry.key_ptr.*);
-                        if (!result.found_existing) {
-                            result.value_ptr.* = {};
-                            live_out_grew = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // SSA edge semantics (#392): every phi-arm whose edge leaves THIS
-        // block is live-out here, regardless of the join's live_in (the
-        // join killed the phi dest and never lists the arm). This term is
-        // constant across iterations; it must still flag `live_out_grew` on
-        // first add so the new value propagates back to predecessors.
-        if (phi_arms_by_pred) |pa| {
-            if (pa.get(bid)) |arms| {
-                for (arms) |val| {
-                    const result = try bl.live_out.getOrPut(val);
-                    if (!result.found_existing) {
-                        result.value_ptr.* = {};
-                        live_out_grew = true;
-                    }
-                }
-            }
-        }
-
-        // live_in depends only on live_out and the fixed use/def of this
-        // block, so once the block has been visited an unchanged live_out
-        // means live_in cannot change — skip the transfer walk entirely.
-        if (visited[bid] and !live_out_grew) continue;
-        visited[bid] = true;
-
-        // live_in = use[B] ∪ (live_out[B] - def[B]) — recomputed by the same
-        // backward instruction walk the reference uses, so the per-block
-        // transfer function (and therefore the fixpoint) is identical.
-        live.clearRetainingCapacity();
-        var lit = bl.live_out.iterator();
-        while (lit.next()) |entry| try live.put(entry.key_ptr.*, {});
-
-        var inst_idx: usize = block.instructions.items.len;
-        while (inst_idx > 0) {
-            inst_idx -= 1;
-            const inst = block.instructions.items[inst_idx];
-            if (inst.dest) |dest| _ = live.remove(dest);
-            if (inst.op == .parallel_copy) {
-                for (inst.op.parallel_copy) |p| _ = live.remove(p.dst);
-            }
-            // SSA mode: a phi contributes no in-block uses — its arms are
-            // accounted on the predecessor edges above. Legacy mode keeps
-            // the historical in-block phi-use handling.
-            if (!(ssa and inst.op == .phi)) try addInstUses(&live, inst);
-        }
-
-        // Merge into live_in; if it grew, revisit predecessors so their
-        // live_out picks up the new entries.
-        var grew = false;
-        var wit = live.iterator();
-        while (wit.next()) |entry| {
-            const result = try bl.live_in.getOrPut(entry.key_ptr.*);
-            if (!result.found_existing) {
-                result.value_ptr.* = {};
-                grew = true;
-            }
-        }
-        if (grew) {
-            if (predecessors.get(bid)) |preds| {
-                for (preds) |p| {
-                    if (!in_queue[p]) {
-                        in_queue[p] = true;
-                        try worklist.append(allocator, p);
-                    }
-                }
-            }
-        }
-    }
-
-    return liveness;
-}
-
-/// Compute a postorder of the forward CFG covering every block (length
-/// `func.blocks.items.len`). A DFS is started from the entry block and then
-/// from any still-unvisited block, in index order, so unreachable components
-/// are included deterministically. Iterative (explicit stack) because IR
-/// functions can have tens of thousands of blocks. Used only to seed the
-/// liveness worklist; ordering affects convergence speed, not the result.
-fn forwardPostorder(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-) ![]ir.BlockId {
-    const nblocks = func.blocks.items.len;
-    const order = try allocator.alloc(ir.BlockId, nblocks);
-    errdefer allocator.free(order);
-    if (nblocks == 0) return order;
-
-    var visited = try allocator.alloc(bool, nblocks);
-    defer allocator.free(visited);
-    @memset(visited, false);
-
-    const Frame = struct { bid: ir.BlockId, next: usize };
-    var stack: std.ArrayList(Frame) = .empty;
-    defer stack.deinit(allocator);
-
-    var count: usize = 0;
-    for (0..nblocks) |start| {
-        if (visited[start]) continue;
-        visited[start] = true;
-        try stack.append(allocator, .{ .bid = @intCast(start), .next = 0 });
-        while (stack.items.len > 0) {
-            const ti = stack.items.len - 1;
-            const bid = stack.items[ti].bid;
-            const succs: []const ir.BlockId = successors.get(bid) orelse &[_]ir.BlockId{};
-            if (stack.items[ti].next < succs.len) {
-                const succ = succs[stack.items[ti].next];
-                stack.items[ti].next += 1;
-                if (succ < nblocks and !visited[succ]) {
-                    visited[succ] = true;
-                    try stack.append(allocator, .{ .bid = succ, .next = 0 });
-                }
-            } else {
-                order[count] = bid;
-                count += 1;
-                _ = stack.pop();
-            }
-        }
-    }
-    std.debug.assert(count == nblocks);
-    return order;
-}
-
-/// Reference round-robin liveness solver retained as the differential
-/// oracle for `computeLiveness` (the worklist version). Both compute the
-/// same least fixpoint of the backward liveness dataflow; this one simply
-/// sweeps every block in reverse index order until a full pass makes no
-/// change. Used by tests only — do not call from codegen.
-fn computeLivenessRoundRobin(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, BlockLiveness) {
-    const successors = try buildSuccessors(func, allocator);
-    defer {
-        var it = successors.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        @constCast(&successors).deinit();
-    }
-
-    var liveness = std.AutoHashMap(ir.BlockId, BlockLiveness).init(allocator);
-    for (0..func.blocks.items.len) |idx| {
-        try liveness.put(@intCast(idx), .{
-            .live_in = std.AutoHashMap(ir.VReg, void).init(allocator),
-            .live_out = std.AutoHashMap(ir.VReg, void).init(allocator),
-        });
-    }
-
-    var changed = true;
-    while (changed) {
-        changed = false;
-        var block_idx: usize = func.blocks.items.len;
-        while (block_idx > 0) {
-            block_idx -= 1;
-            const bid: ir.BlockId = @intCast(block_idx);
-            const block = &func.blocks.items[block_idx];
-            const bl = liveness.getPtr(bid).?;
-
-            if (successors.get(bid)) |succs| {
-                for (succs) |succ_id| {
-                    if (liveness.getPtr(succ_id)) |succ_bl| {
-                        var sit = succ_bl.live_in.iterator();
-                        while (sit.next()) |entry| {
-                            const result = try bl.live_out.getOrPut(entry.key_ptr.*);
-                            if (!result.found_existing) {
-                                result.value_ptr.* = {};
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            var live = std.AutoHashMap(ir.VReg, void).init(allocator);
-            defer live.deinit();
-            var lit = bl.live_out.iterator();
-            while (lit.next()) |entry| try live.put(entry.key_ptr.*, {});
-
-            var inst_idx: usize = block.instructions.items.len;
-            while (inst_idx > 0) {
-                inst_idx -= 1;
-                const inst = block.instructions.items[inst_idx];
-                if (inst.dest) |dest| _ = live.remove(dest);
-                if (inst.op == .parallel_copy) {
-                    for (inst.op.parallel_copy) |p| _ = live.remove(p.dst);
-                }
-                try addInstUses(&live, inst);
-            }
-
-            var wit = live.iterator();
-            while (wit.next()) |entry| {
-                const result = try bl.live_in.getOrPut(entry.key_ptr.*);
-                if (!result.found_existing) {
-                    result.value_ptr.* = {};
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    return liveness;
+pub fn computeSsaLiveness(func: *const ir.IrFunction, allocator: std.mem.Allocator) !Liveness {
+    return liveness_solver.compute(func, allocator, .on_edges);
 }
 
 /// Add all VReg uses of an instruction to a live set.
-fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) !void {
+pub fn addInstUses(live: anytype, inst: ir.Inst) !void {
     switch (inst.op) {
         .iconst_32, .iconst_64, .fconst_32, .fconst_64, .v128_const => {},
         .local_get, .global_get => {},
@@ -727,112 +329,112 @@ fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) !void {
         .f_le,
         .f_ge,
         => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
 
         .lea => |l| {
-            live.put(l.base, {}) catch {};
-            live.put(l.index, {}) catch {};
+            try live.put(l.base, {});
+            try live.put(l.index, {});
         },
 
         inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
         .simd_relaxed_binary => |bin| {
             try live.put(bin.lhs, {});
             try live.put(bin.rhs, {});
         },
         .v128_bitselect => |sel| {
-            live.put(sel.a, {}) catch {};
-            live.put(sel.b, {}) catch {};
-            live.put(sel.mask, {}) catch {};
+            try live.put(sel.a, {});
+            try live.put(sel.b, {});
+            try live.put(sel.mask, {});
         },
         .simd_relaxed_ternary => |t| {
             try live.put(t.a, {});
             try live.put(t.b, {});
             try live.put(t.c, {});
         },
-        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8 => |op| live.put(op.vector, {}) catch {},
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8 => |op| try live.put(op.vector, {}),
         .simd_relaxed_unary => |op| try live.put(op.vector, {}),
-        .i32x4_extend_i16x8 => |op| live.put(op.vector, {}) catch {},
+        .i32x4_extend_i16x8 => |op| try live.put(op.vector, {}),
         .f32x4_binop => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
-        .f32x4_unop => |un| live.put(un.vector, {}) catch {},
-        .f32x4_convert_i32x4 => |op| live.put(op.vector, {}) catch {},
-        .i32x4_trunc_sat => |op| live.put(op.vector, {}) catch {},
-        .f32x4_demote_f64x2_zero => |op| live.put(op.vector, {}) catch {},
+        .f32x4_unop => |un| try live.put(un.vector, {}),
+        .f32x4_convert_i32x4 => |op| try live.put(op.vector, {}),
+        .i32x4_trunc_sat => |op| try live.put(op.vector, {}),
+        .f32x4_demote_f64x2_zero => |op| try live.put(op.vector, {}),
         .i32x4_extmul_i16x8 => |op| {
-            live.put(op.lhs, {}) catch {};
-            live.put(op.rhs, {}) catch {};
+            try live.put(op.lhs, {});
+            try live.put(op.rhs, {});
         },
         .i8x16_binop => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
         .i8x16_shuffle => |op| {
-            live.put(op.lhs, {}) catch {};
-            live.put(op.rhs, {}) catch {};
+            try live.put(op.lhs, {});
+            try live.put(op.rhs, {});
         },
         .i8x16_swizzle => |op| {
-            live.put(op.vector, {}) catch {};
-            live.put(op.indices, {}) catch {};
+            try live.put(op.vector, {});
+            try live.put(op.indices, {});
         },
         .i8x16_narrow_i16x8 => |op| {
-            live.put(op.lhs, {}) catch {};
-            live.put(op.rhs, {}) catch {};
+            try live.put(op.lhs, {});
+            try live.put(op.rhs, {});
         },
-        .i8x16_unop => |un| live.put(un.vector, {}) catch {},
+        .i8x16_unop => |un| try live.put(un.vector, {}),
         .i8x16_shift => |shift| {
-            live.put(shift.vector, {}) catch {};
-            live.put(shift.count, {}) catch {};
+            try live.put(shift.vector, {});
+            try live.put(shift.count, {});
         },
         .i16x8_binop => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
-        .i16x8_unop => |un| live.put(un.vector, {}) catch {},
-        .i16x8_extadd_pairwise_i8x16 => |op| live.put(op.vector, {}) catch {},
-        .i16x8_extend_i8x16 => |op| live.put(op.vector, {}) catch {},
+        .i16x8_unop => |un| try live.put(un.vector, {}),
+        .i16x8_extadd_pairwise_i8x16 => |op| try live.put(op.vector, {}),
+        .i16x8_extend_i8x16 => |op| try live.put(op.vector, {}),
         .i16x8_extmul_i8x16 => |op| {
-            live.put(op.lhs, {}) catch {};
-            live.put(op.rhs, {}) catch {};
+            try live.put(op.lhs, {});
+            try live.put(op.rhs, {});
         },
         .i16x8_narrow_i32x4 => |op| {
-            live.put(op.lhs, {}) catch {};
-            live.put(op.rhs, {}) catch {};
+            try live.put(op.lhs, {});
+            try live.put(op.rhs, {});
         },
         .i64x2_binop => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
         .f64x2_binop => |bin| {
-            live.put(bin.lhs, {}) catch {};
-            live.put(bin.rhs, {}) catch {};
+            try live.put(bin.lhs, {});
+            try live.put(bin.rhs, {});
         },
-        .f64x2_unop => |un| live.put(un.vector, {}) catch {},
-        .f64x2_convert_low_i32x4 => |op| live.put(op.vector, {}) catch {},
-        .f64x2_promote_low_f32x4 => |op| live.put(op.vector, {}) catch {},
-        .i64x2_unop => |un| live.put(un.vector, {}) catch {},
-        .i64x2_extend_i32x4 => |op| live.put(op.vector, {}) catch {},
+        .f64x2_unop => |un| try live.put(un.vector, {}),
+        .f64x2_convert_low_i32x4 => |op| try live.put(op.vector, {}),
+        .f64x2_promote_low_f32x4 => |op| try live.put(op.vector, {}),
+        .i64x2_unop => |un| try live.put(un.vector, {}),
+        .i64x2_extend_i32x4 => |op| try live.put(op.vector, {}),
         .i64x2_extmul_i32x4 => |op| {
-            live.put(op.lhs, {}) catch {};
-            live.put(op.rhs, {}) catch {};
+            try live.put(op.lhs, {});
+            try live.put(op.rhs, {});
         },
         .i64x2_shift => |shift| {
-            live.put(shift.vector, {}) catch {};
-            live.put(shift.count, {}) catch {};
+            try live.put(shift.vector, {});
+            try live.put(shift.count, {});
         },
         .i32x4_shift => |shift| {
-            live.put(shift.vector, {}) catch {};
-            live.put(shift.count, {}) catch {};
+            try live.put(shift.vector, {});
+            try live.put(shift.count, {});
         },
         .i16x8_shift => |shift| {
-            live.put(shift.vector, {}) catch {};
-            live.put(shift.count, {}) catch {};
+            try live.put(shift.vector, {});
+            try live.put(shift.count, {});
         },
 
         .clz,
@@ -877,161 +479,161 @@ fn addInstUses(live: *std.AutoHashMap(ir.VReg, void), inst: ir.Inst) !void {
         .i16x8_splat,
         .i64x2_splat,
         .f64x2_splat,
-        => |vreg| live.put(vreg, {}) catch {},
-        .simd_all_true => |op| live.put(op.vector, {}) catch {},
-        .simd_bitmask => |op| live.put(op.vector, {}) catch {},
-        .i32x4_extract_lane => |lane| live.put(lane.vector, {}) catch {},
-        .f32x4_extract_lane => |lane| live.put(lane.vector, {}) catch {},
-        .i8x16_extract_lane => |lane| live.put(lane.vector, {}) catch {},
-        .i16x8_extract_lane => |lane| live.put(lane.vector, {}) catch {},
-        .i64x2_extract_lane => |lane| live.put(lane.vector, {}) catch {},
-        .f64x2_extract_lane => |lane| live.put(lane.vector, {}) catch {},
+        => |vreg| try live.put(vreg, {}),
+        .simd_all_true => |op| try live.put(op.vector, {}),
+        .simd_bitmask => |op| try live.put(op.vector, {}),
+        .i32x4_extract_lane => |lane| try live.put(lane.vector, {}),
+        .f32x4_extract_lane => |lane| try live.put(lane.vector, {}),
+        .i8x16_extract_lane => |lane| try live.put(lane.vector, {}),
+        .i16x8_extract_lane => |lane| try live.put(lane.vector, {}),
+        .i64x2_extract_lane => |lane| try live.put(lane.vector, {}),
+        .f64x2_extract_lane => |lane| try live.put(lane.vector, {}),
         .i32x4_replace_lane => |lane| {
-            live.put(lane.vector, {}) catch {};
-            live.put(lane.val, {}) catch {};
+            try live.put(lane.vector, {});
+            try live.put(lane.val, {});
         },
         .f32x4_replace_lane => |lane| {
-            live.put(lane.vector, {}) catch {};
-            live.put(lane.val, {}) catch {};
+            try live.put(lane.vector, {});
+            try live.put(lane.val, {});
         },
         .i8x16_replace_lane => |lane| {
-            live.put(lane.vector, {}) catch {};
-            live.put(lane.val, {}) catch {};
+            try live.put(lane.vector, {});
+            try live.put(lane.val, {});
         },
         .i16x8_replace_lane => |lane| {
-            live.put(lane.vector, {}) catch {};
-            live.put(lane.val, {}) catch {};
+            try live.put(lane.vector, {});
+            try live.put(lane.val, {});
         },
         .i64x2_replace_lane => |lane| {
-            live.put(lane.vector, {}) catch {};
-            live.put(lane.val, {}) catch {};
+            try live.put(lane.vector, {});
+            try live.put(lane.val, {});
         },
         .f64x2_replace_lane => |lane| {
-            live.put(lane.vector, {}) catch {};
-            live.put(lane.val, {}) catch {};
+            try live.put(lane.vector, {});
+            try live.put(lane.val, {});
         },
 
-        .local_set => |ls| live.put(ls.val, {}) catch {},
-        .global_set => |gs| live.put(gs.val, {}) catch {},
-        .load => |ld| live.put(ld.base, {}) catch {},
-        .v128_load => |ld| live.put(ld.base, {}) catch {},
-        .v128_load_splat => |ld| live.put(ld.base, {}) catch {},
-        .v128_load_zero => |ld| live.put(ld.base, {}) catch {},
-        .v128_load_extend => |ld| live.put(ld.base, {}) catch {},
+        .local_set => |ls| try live.put(ls.val, {}),
+        .global_set => |gs| try live.put(gs.val, {}),
+        .load => |ld| try live.put(ld.base, {}),
+        .v128_load => |ld| try live.put(ld.base, {}),
+        .v128_load_splat => |ld| try live.put(ld.base, {}),
+        .v128_load_zero => |ld| try live.put(ld.base, {}),
+        .v128_load_extend => |ld| try live.put(ld.base, {}),
         .v128_load_lane => |ld| {
-            live.put(ld.base, {}) catch {};
-            live.put(ld.vector, {}) catch {};
+            try live.put(ld.base, {});
+            try live.put(ld.vector, {});
         },
         .store => |st| {
-            live.put(st.base, {}) catch {};
-            live.put(st.val, {}) catch {};
+            try live.put(st.base, {});
+            try live.put(st.val, {});
         },
         .v128_store => |st| {
-            live.put(st.base, {}) catch {};
-            live.put(st.val, {}) catch {};
+            try live.put(st.base, {});
+            try live.put(st.val, {});
         },
         .v128_store_lane => |st| {
-            live.put(st.base, {}) catch {};
-            live.put(st.vector, {}) catch {};
+            try live.put(st.base, {});
+            try live.put(st.vector, {});
         },
-        .br_if => |bi| live.put(bi.cond, {}) catch {},
-        .br_table => |bt| live.put(bt.index, {}) catch {},
-        .ret => |maybe_vreg| if (maybe_vreg) |v| live.put(v, {}) catch {},
+        .br_if => |bi| try live.put(bi.cond, {}),
+        .br_table => |bt| try live.put(bt.index, {}),
+        .ret => |maybe_vreg| if (maybe_vreg) |v| try live.put(v, {}),
         .ret_multi => |vregs| {
-            for (vregs) |v| live.put(v, {}) catch {};
+            for (vregs) |v| try live.put(v, {});
         },
         .call_result => {},
         .call => |cl| {
-            for (cl.args) |arg| live.put(arg, {}) catch {};
+            for (cl.args) |arg| try live.put(arg, {});
         },
         .call_indirect => |ci| {
-            live.put(ci.elem_idx, {}) catch {};
-            for (ci.args) |arg| live.put(arg, {}) catch {};
+            try live.put(ci.elem_idx, {});
+            for (ci.args) |arg| try live.put(arg, {});
         },
         .call_ref => |cr| {
-            live.put(cr.func_ref, {}) catch {};
-            for (cr.args) |arg| live.put(arg, {}) catch {};
+            try live.put(cr.func_ref, {});
+            for (cr.args) |arg| try live.put(arg, {});
         },
         .select => |sel| {
-            live.put(sel.cond, {}) catch {};
-            live.put(sel.if_true, {}) catch {};
-            live.put(sel.if_false, {}) catch {};
+            try live.put(sel.cond, {});
+            try live.put(sel.if_true, {});
+            try live.put(sel.if_false, {});
         },
 
-        .atomic_load => |al| live.put(al.base, {}) catch {},
+        .atomic_load => |al| try live.put(al.base, {}),
         .atomic_store => |ast| {
-            live.put(ast.base, {}) catch {};
-            live.put(ast.val, {}) catch {};
+            try live.put(ast.base, {});
+            try live.put(ast.val, {});
         },
         .atomic_rmw => |ar| {
-            live.put(ar.base, {}) catch {};
-            live.put(ar.val, {}) catch {};
+            try live.put(ar.base, {});
+            try live.put(ar.val, {});
         },
         .atomic_cmpxchg => |ac| {
-            live.put(ac.base, {}) catch {};
-            live.put(ac.expected, {}) catch {};
-            live.put(ac.replacement, {}) catch {};
+            try live.put(ac.base, {});
+            try live.put(ac.expected, {});
+            try live.put(ac.replacement, {});
         },
         .atomic_notify => |an| {
-            live.put(an.base, {}) catch {};
-            live.put(an.count, {}) catch {};
+            try live.put(an.base, {});
+            try live.put(an.count, {});
         },
         .atomic_wait => |aw| {
-            live.put(aw.base, {}) catch {};
-            live.put(aw.expected, {}) catch {};
-            live.put(aw.timeout, {}) catch {};
+            try live.put(aw.base, {});
+            try live.put(aw.expected, {});
+            try live.put(aw.timeout, {});
         },
         .memory_copy => |mc| {
-            live.put(mc.dst, {}) catch {};
-            live.put(mc.src, {}) catch {};
-            live.put(mc.len, {}) catch {};
+            try live.put(mc.dst, {});
+            try live.put(mc.src, {});
+            try live.put(mc.len, {});
         },
         .memory_fill => |mf| {
-            live.put(mf.dst, {}) catch {};
-            live.put(mf.val, {}) catch {};
-            live.put(mf.len, {}) catch {};
+            try live.put(mf.dst, {});
+            try live.put(mf.val, {});
+            try live.put(mf.len, {});
         },
         .memory_size => {},
         .memory_grow => |pages| {
-            live.put(pages, {}) catch {};
+            try live.put(pages, {});
         },
         .table_size => {},
         .table_get => |tg| {
-            live.put(tg.idx, {}) catch {};
+            try live.put(tg.idx, {});
         },
         .table_set => |ts| {
-            live.put(ts.idx, {}) catch {};
-            live.put(ts.val, {}) catch {};
+            try live.put(ts.idx, {});
+            try live.put(ts.val, {});
         },
         .table_grow => |tg| {
-            live.put(tg.init, {}) catch {};
-            live.put(tg.delta, {}) catch {};
+            try live.put(tg.init, {});
+            try live.put(tg.delta, {});
         },
         .ref_func => {},
         .memory_init => |mi| {
-            live.put(mi.dst, {}) catch {};
-            live.put(mi.src, {}) catch {};
-            live.put(mi.len, {}) catch {};
+            try live.put(mi.dst, {});
+            try live.put(mi.src, {});
+            try live.put(mi.len, {});
         },
         .data_drop => {},
         .table_init => |ti| {
-            live.put(ti.dst, {}) catch {};
-            live.put(ti.src, {}) catch {};
-            live.put(ti.len, {}) catch {};
+            try live.put(ti.dst, {});
+            try live.put(ti.src, {});
+            try live.put(ti.len, {});
         },
         .elem_drop => {},
         .phi => |edges| {
-            for (edges) |edge| live.put(edge.val, {}) catch {};
+            for (edges) |edge| try live.put(edge.val, {});
         },
         .parallel_copy => |pairs| {
-            for (pairs) |p| live.put(p.src, {}) catch {};
+            for (pairs) |p| try live.put(p.src, {});
         },
 
         // #672 EH ops. `throw`'s args are the live uses; `throw_ref`'s
         // exnref is a single live use. `try_table_*` carry no vregs.
         .try_table_begin, .try_table_end => {},
-        .throw => |th| for (th.args) |a| live.put(a, {}) catch {},
-        .throw_ref => |v| live.put(v, {}) catch {},
+        .throw => |th| for (th.args) |a| try live.put(a, {}),
+        .throw_ref => |v| try live.put(v, {}),
     }
 }
 
@@ -1098,43 +700,32 @@ fn computeLiveRangesImpl(
     allocator: std.mem.Allocator,
     ssa: bool,
 ) ![]LiveRange {
-    const liveness = if (ssa)
+    var liveness = if (ssa)
         try computeSsaLiveness(func, allocator)
     else
         try computeLiveness(func, allocator);
-    defer {
-        var it = @constCast(&liveness).iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        @constCast(&liveness).deinit();
-    }
+    defer liveness.deinit();
+    return liveRangesFromLiveness(func, &liveness, block_order, allocator, ssa);
+}
 
-    // Global instruction numbering — follows block_order if provided.
-    var def_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer def_pos.deinit();
-    var def_type = std.AutoHashMap(ir.VReg, ir.IrType).init(allocator);
-    defer def_type.deinit();
-    var last_use_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer last_use_pos.deinit();
-    var max_access_depth = std.AutoHashMap(ir.VReg, u8).init(allocator);
-    defer max_access_depth.deinit();
-    var max_depth_hits = std.AutoHashMap(ir.VReg, u8).init(allocator);
-    defer max_depth_hits.deinit();
-    // Earliest block-start position at which each vreg is live-in. A value
-    // that is live-in to a block is live from that block's start, so its
-    // range must begin no later than there — even when its only textual
-    // def is positioned *after* that point. This is the loop-carried case:
-    // a value defined on a back-edge predecessor (e.g. a `parallel_copy`
-    // dst from #540 phi lowering, after the join's `local_get` was removed)
-    // is used at the loop header, which precedes the latch def in linear
-    // order. Without this the range would collapse to ≈[latch, latch] and
-    // the allocator would reuse the register inside the loop, clobbering
-    // the loop-carried value (#818 / #540 self-loop hang).
-    var first_live_in_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer first_live_in_pos.deinit();
+/// `computeLiveRangesWithOrder` for callers that already hold the liveness
+/// solution of `func`.
+pub fn computeLiveRangesFrom(
+    func: *const ir.IrFunction,
+    liveness: *const Liveness,
+    block_order: []const ir.BlockId,
+    allocator: std.mem.Allocator,
+) ![]LiveRange {
+    return liveRangesFromLiveness(func, liveness, block_order, allocator, false);
+}
 
+fn liveRangesFromLiveness(
+    func: *const ir.IrFunction,
+    liveness: *const Liveness,
+    block_order: ?[]const ir.BlockId,
+    allocator: std.mem.Allocator,
+    ssa: bool,
+) ![]LiveRange {
     // Build default sequential order if none provided.
     const nblocks = func.blocks.items.len;
     var owns_order = false;
@@ -1156,126 +747,40 @@ fn computeLiveRangesImpl(
     defer allocator.free(loop_depth_by_block);
 
     // Per-order-position flat-index span: block at order position `i`
-    // covers [block_starts[i], block_starts[i+1]). Used after the main
-    // pass to annotate each live range with the max loop-nest depth of
-    // any block it overlaps.
+    // covers [block_starts[i], block_starts[i+1]).
     const block_starts = try allocator.alloc(u32, effective_order.len + 1);
     defer allocator.free(block_starts);
 
+    var builder = try RangeBuilder.init(allocator, liveness.nvregs);
+    defer builder.deinit();
+
+    // Global instruction numbering — follows block_order if provided.
     var global_idx: u32 = 0;
     for (effective_order, 0..) |bid, oi| {
         block_starts[oi] = global_idx;
-        const block = func.blocks.items[bid];
+        const block = &func.blocks.items[bid];
         const block_depth: u8 = if (bid < loop_depth_by_block.len) loop_depth_by_block[bid] else 0;
+        const bl = liveness.get(bid).?;
 
-        // VRegs in live_in are used before defined in this block — extend their range
-        if (liveness.getPtr(bid)) |bl| {
-            var lit = bl.live_in.iterator();
-            while (lit.next()) |entry| {
-                const vreg = entry.key_ptr.*;
-                // Extend last use to at least this block's start
-                const existing = last_use_pos.get(vreg) orelse 0;
-                try last_use_pos.put(vreg, @max(existing, global_idx));
-                // Record the earliest block-start where it is live-in so the
-                // range start can be pulled back to cover a pre-def use.
-                const prev_li = first_live_in_pos.get(vreg) orelse std.math.maxInt(u32);
-                try first_live_in_pos.put(vreg, @min(prev_li, global_idx));
-            }
-        }
-
-        const use_recorder = LastUseRecorder{
-            .last_use_pos = &last_use_pos,
-            .max_access_depth = &max_access_depth,
-            .max_depth_hits = &max_depth_hits,
-            .block_depth = block_depth,
-        };
-        for (block.instructions.items) |inst| {
-            // Record definition position
-            if (inst.dest) |dest| {
-                if (!def_pos.contains(dest)) {
-                    try def_pos.put(dest, global_idx);
-                    try def_type.put(dest, inst.type);
-                } else {
-                    const existing = last_use_pos.get(dest) orelse 0;
-                    try last_use_pos.put(dest, @max(existing, global_idx));
-                }
-                try recordAccessDepth(&max_access_depth, &max_depth_hits, dest, block_depth);
-            }
+        for (bl.live_in.items) |vreg| try builder.liveIn(vreg, global_idx);
+        for (block.instructions.items) |*inst| {
+            if (inst.dest) |dest| try builder.define(dest, inst.type, global_idx, block_depth);
             if (inst.op == .parallel_copy) {
-                for (inst.op.parallel_copy) |p| {
-                    if (!def_pos.contains(p.dst)) {
-                        try def_pos.put(p.dst, global_idx);
-                        try def_type.put(p.dst, p.ty);
-                    } else {
-                        const existing = last_use_pos.get(p.dst) orelse 0;
-                        try last_use_pos.put(p.dst, @max(existing, global_idx));
-                    }
-                    try recordAccessDepth(&max_access_depth, &max_depth_hits, p.dst, block_depth);
-                }
+                for (inst.op.parallel_copy) |p| try builder.define(p.dst, p.ty, global_idx, block_depth);
             }
-            // Record last use position. In SSA mode a phi contributes no
-            // in-block use; each arm's last use is the terminator of its
-            // predecessor, applied via the live_out extension below.
-            if (!(ssa and inst.op == .phi)) try updateLastUse(use_recorder, inst, global_idx);
+            // In SSA mode a phi contributes no in-block use; each arm's last
+            // use is the terminator of its predecessor, applied via the
+            // live_out extension below.
+            if (!(ssa and inst.op == .phi)) {
+                try updateLastUse(LastUseRecorder{ .builder = &builder, .block_depth = block_depth }, inst.*, global_idx);
+            }
             global_idx += 1;
         }
-
-        // VRegs in live_out extend to end of block
-        if (liveness.getPtr(bid)) |bl| {
-            var lit = bl.live_out.iterator();
-            while (lit.next()) |entry| {
-                const vreg = entry.key_ptr.*;
-                const existing = last_use_pos.get(vreg) orelse 0;
-                try last_use_pos.put(vreg, @max(existing, global_idx -| 1));
-            }
-        }
+        for (bl.live_out.items) |vreg| try builder.liveOut(vreg, global_idx -| 1);
     }
     block_starts[effective_order.len] = global_idx;
 
-    // Build sorted live ranges
-    var ranges: std.ArrayList(LiveRange) = .empty;
-    var dit = def_pos.iterator();
-    while (dit.next()) |entry| {
-        const vreg = entry.key_ptr.*;
-        const def_p = entry.value_ptr.*;
-        // A loop-carried value is live-in to its loop header before its
-        // (back-edge) def; pull the range start back to that live-in point
-        // so the interval spans the whole loop, not just [def, def]. For
-        // forward values the def dominates every use, so first_live_in_pos
-        // >= def_p and this is a no-op.
-        const start = if (first_live_in_pos.get(vreg)) |li| @min(def_p, li) else def_p;
-        const end = last_use_pos.get(vreg) orelse start;
-        const final_end = @max(start, end);
-        const span_depth = maxLoopDepthOverSpan(
-            start,
-            final_end,
-            effective_order,
-            block_starts,
-            loop_depth_by_block,
-        );
-        const access_depth = max_access_depth.get(vreg) orelse 0;
-        const hits = max_depth_hits.get(vreg) orelse 0;
-        const depth: u8 = if (span_depth >= 2)
-            @intCast(@min(@as(u16, 255), @as(u16, 2) + (@as(u16, access_depth) * 32) + @as(u16, @min(hits, 31))))
-        else
-            span_depth;
-        try ranges.append(allocator, .{
-            .vreg = vreg,
-            .start = start,
-            .end = final_end,
-            .type = def_type.get(vreg) orelse .i32,
-            .max_loop_depth = depth,
-        });
-    }
-
-    // Sort by start position
-    std.mem.sort(LiveRange, ranges.items, {}, struct {
-        fn lessThan(_: void, a: LiveRange, b: LiveRange) bool {
-            return a.start < b.start;
-        }
-    }.lessThan);
-
-    return try ranges.toOwnedSlice(allocator);
+    return builder.finish(effective_order, block_starts, loop_depth_by_block);
 }
 
 /// Build the dominator tree and loop forest for `func` and return the
@@ -1300,6 +805,7 @@ fn computeLoopDepthByBlockForFunc(
     const nblocks = func.blocks.items.len;
     if (nblocks == 0) return try allocator.alloc(u8, 0);
 
+    if (currentCfgAnalysisCache()) |cache| return computeLoopDepthByBlock(func, try cache.getLoops(func), allocator);
     var dom = try computeDominators(func, allocator);
     defer dom.deinit();
     var forest = try computeLoops(func, &dom, allocator);
@@ -1307,64 +813,12 @@ fn computeLoopDepthByBlockForFunc(
     return try computeLoopDepthByBlock(func, &forest, allocator);
 }
 
-/// Walk the blocks whose flat-index spans overlap `[start, end]` and
-/// return the largest `depth_by_block` value encountered. `block_starts`
-/// is the sentinel-terminated array produced by
-/// `computeLiveRangesWithOrder`. Falls back to depth 0 if the range
-/// spans no recognized block (defensive — shouldn't happen for ranges
-/// produced by this pass).
-///
-/// Exposed publicly so the aarch64 scheduler-aware live-range builder
-/// can reuse the same overlap-walk logic.
-pub fn maxLoopDepthOverSpan(
-    start: u32,
-    end: u32,
-    block_order: []const ir.BlockId,
-    block_starts: []const u32,
-    depth_by_block: []const u8,
-) u8 {
-    if (block_order.len == 0) return 0;
-    var max_depth: u8 = 0;
-    for (block_order, 0..) |bid, oi| {
-        const blk_begin = block_starts[oi];
-        const blk_end = block_starts[oi + 1]; // exclusive
-        // Range is [start, end] inclusive; block is [blk_begin, blk_end).
-        // No overlap if blk_end <= start or blk_begin > end.
-        if (blk_end <= start) continue;
-        if (blk_begin > end) break; // block_starts is monotonic; rest are later
-        if (bid < depth_by_block.len) {
-            const d = depth_by_block[bid];
-            if (d > max_depth) max_depth = d;
-        }
-    }
-    return max_depth;
-}
-
-fn recordAccessDepth(
-    max_access_depth: *std.AutoHashMap(ir.VReg, u8),
-    max_depth_hits: *std.AutoHashMap(ir.VReg, u8),
-    v: ir.VReg,
-    block_depth: u8,
-) !void {
-    const prev_d = max_access_depth.get(v) orelse 0;
-    if (block_depth > prev_d) {
-        try max_access_depth.put(v, block_depth);
-        try max_depth_hits.put(v, 1);
-    } else if (block_depth == prev_d) {
-        const prev_h = max_depth_hits.get(v) orelse 0;
-        try max_depth_hits.put(v, @min(@as(u8, 31), prev_h +| 1));
-    }
-}
-
 const LastUseRecorder = struct {
-    last_use_pos: *std.AutoHashMap(ir.VReg, u32),
-    max_access_depth: *std.AutoHashMap(ir.VReg, u8),
-    max_depth_hits: *std.AutoHashMap(ir.VReg, u8),
+    builder: *RangeBuilder,
     block_depth: u8,
 
     pub fn put(self: LastUseRecorder, v: ir.VReg, pos: u32) !void {
-        try self.last_use_pos.put(v, pos);
-        try recordAccessDepth(self.max_access_depth, self.max_depth_hits, v, self.block_depth);
+        try self.builder.use(v, pos, self.block_depth);
     }
 };
 
@@ -1388,32 +842,43 @@ pub fn populateClobberLiveVregs(
     allocator: std.mem.Allocator,
 ) !void {
     if (clobbers.len == 0 or block_order.len == 0) return;
+    var liveness = try computeLiveness(func, allocator);
+    defer liveness.deinit();
+    return populateClobberLiveVregsFrom(func, &liveness, block_order, clobbers, allocator);
+}
 
-    var max_vreg: ir.VReg = func.next_vreg;
-    for (func.blocks.items) |*block| {
-        for (block.instructions.items) |inst| {
-            if (inst.dest) |d| {
-                if (d >= max_vreg) max_vreg = d + 1;
-            }
-            if (inst.op == .parallel_copy) {
-                for (inst.op.parallel_copy) |p| {
-                    if (p.dst >= max_vreg) max_vreg = p.dst + 1;
-                    if (p.src >= max_vreg) max_vreg = p.src + 1;
-                }
-            }
+/// `populateClobberLiveVregs` for callers that already hold the liveness
+/// solution of `func`.
+pub fn populateClobberLiveVregsFrom(
+    func: *const ir.IrFunction,
+    liveness: *const Liveness,
+    block_order: []const ir.BlockId,
+    clobbers: anytype,
+    allocator: std.mem.Allocator,
+) !void {
+    const Context = struct {
+        clobbers: @TypeOf(clobbers),
+        allocator: std.mem.Allocator,
+        fn store(self: @This(), index: usize, live: std.DynamicBitSetUnmanaged) !void {
+            self.clobbers[index].live_vregs = try live.clone(self.allocator);
         }
-    }
-    if (max_vreg == 0) return;
+    };
+    const context: Context = .{ .clobbers = clobbers, .allocator = allocator };
+    return visitClobberLiveSets(func, liveness, block_order, clobbers, allocator, context, Context.store);
+}
 
-    const liveness = try computeLiveness(func, allocator);
-    defer {
-        var it = @constCast(&liveness).iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        @constCast(&liveness).deinit();
-    }
+/// Pass the vregs live across each clobber to `visit(context, index, live)`.
+/// `clobbers` must be sorted by position.
+pub fn visitClobberLiveSets(
+    func: *const ir.IrFunction,
+    liveness: *const Liveness,
+    block_order: []const ir.BlockId,
+    clobbers: anytype,
+    allocator: std.mem.Allocator,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), usize, std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void,
+) !void {
+    if (clobbers.len == 0 or block_order.len == 0 or liveness.nvregs == 0) return;
 
     const block_starts = try allocator.alloc(u32, block_order.len + 1);
     defer allocator.free(block_starts);
@@ -1424,7 +889,7 @@ pub fn populateClobberLiveVregs(
     }
     block_starts[block_order.len] = global_idx;
 
-    var live_bs = try std.DynamicBitSetUnmanaged.initEmpty(allocator, max_vreg);
+    var live_bs = try std.DynamicBitSetUnmanaged.initEmpty(allocator, liveness.nvregs);
     defer live_bs.deinit(allocator);
     const bit_recorder = BitSetUseRecorder{ .bs = &live_bs };
 
@@ -1439,13 +904,7 @@ pub fn populateClobberLiveVregs(
         while (block_cp_end < clobbers.len and clobbers[block_cp_end].pos < b_end) : (block_cp_end += 1) {}
 
         live_bs.unsetAll();
-        if (liveness.getPtr(bid)) |bl| {
-            var lit = bl.live_out.iterator();
-            while (lit.next()) |entry| {
-                const v = entry.key_ptr.*;
-                if (v < live_bs.bit_length) live_bs.set(v);
-            }
-        }
+        for (liveness.get(bid).?.live_out.items) |v| live_bs.set(v);
 
         const insts = func.blocks.items[bid].instructions.items;
         var cur_cp: usize = block_cp_end;
@@ -1464,7 +923,7 @@ pub fn populateClobberLiveVregs(
             }
             while (cur_cp > cp_idx and clobbers[cur_cp - 1].pos == pos) {
                 cur_cp -= 1;
-                clobbers[cur_cp].live_vregs = try live_bs.clone(allocator);
+                try visit(context, cur_cp, live_bs);
             }
             if (inst.op != .phi) {
                 try updateLastUse(bit_recorder, inst, pos);
@@ -1515,112 +974,112 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) !void {
         .f_le,
         .f_ge,
         => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
 
         .lea => |l| {
-            last_use.put(l.base, pos) catch {};
-            last_use.put(l.index, pos) catch {};
+            try last_use.put(l.base, pos);
+            try last_use.put(l.index, pos);
         },
 
         inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
         .simd_relaxed_binary => |bin| {
             try last_use.put(bin.lhs, pos);
             try last_use.put(bin.rhs, pos);
         },
         .v128_bitselect => |sel| {
-            last_use.put(sel.a, pos) catch {};
-            last_use.put(sel.b, pos) catch {};
-            last_use.put(sel.mask, pos) catch {};
+            try last_use.put(sel.a, pos);
+            try last_use.put(sel.b, pos);
+            try last_use.put(sel.mask, pos);
         },
         .simd_relaxed_ternary => |t| {
             try last_use.put(t.a, pos);
             try last_use.put(t.b, pos);
             try last_use.put(t.c, pos);
         },
-        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8 => |op| last_use.put(op.vector, pos) catch {},
+        inline .i32x4_unop, .i32x4_extadd_pairwise_i16x8 => |op| try last_use.put(op.vector, pos),
         .simd_relaxed_unary => |op| try last_use.put(op.vector, pos),
-        .i32x4_extend_i16x8 => |op| last_use.put(op.vector, pos) catch {},
+        .i32x4_extend_i16x8 => |op| try last_use.put(op.vector, pos),
         .f32x4_binop => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
-        .f32x4_unop => |un| last_use.put(un.vector, pos) catch {},
-        .f32x4_convert_i32x4 => |op| last_use.put(op.vector, pos) catch {},
-        .i32x4_trunc_sat => |op| last_use.put(op.vector, pos) catch {},
-        .f32x4_demote_f64x2_zero => |op| last_use.put(op.vector, pos) catch {},
+        .f32x4_unop => |un| try last_use.put(un.vector, pos),
+        .f32x4_convert_i32x4 => |op| try last_use.put(op.vector, pos),
+        .i32x4_trunc_sat => |op| try last_use.put(op.vector, pos),
+        .f32x4_demote_f64x2_zero => |op| try last_use.put(op.vector, pos),
         .i32x4_extmul_i16x8 => |op| {
-            last_use.put(op.lhs, pos) catch {};
-            last_use.put(op.rhs, pos) catch {};
+            try last_use.put(op.lhs, pos);
+            try last_use.put(op.rhs, pos);
         },
         .i8x16_binop => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
         .i8x16_shuffle => |op| {
-            last_use.put(op.lhs, pos) catch {};
-            last_use.put(op.rhs, pos) catch {};
+            try last_use.put(op.lhs, pos);
+            try last_use.put(op.rhs, pos);
         },
         .i8x16_swizzle => |op| {
-            last_use.put(op.vector, pos) catch {};
-            last_use.put(op.indices, pos) catch {};
+            try last_use.put(op.vector, pos);
+            try last_use.put(op.indices, pos);
         },
         .i8x16_narrow_i16x8 => |op| {
-            last_use.put(op.lhs, pos) catch {};
-            last_use.put(op.rhs, pos) catch {};
+            try last_use.put(op.lhs, pos);
+            try last_use.put(op.rhs, pos);
         },
-        .i8x16_unop => |un| last_use.put(un.vector, pos) catch {},
+        .i8x16_unop => |un| try last_use.put(un.vector, pos),
         .i8x16_shift => |shift| {
-            last_use.put(shift.vector, pos) catch {};
-            last_use.put(shift.count, pos) catch {};
+            try last_use.put(shift.vector, pos);
+            try last_use.put(shift.count, pos);
         },
         .i16x8_binop => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
-        .i16x8_unop => |un| last_use.put(un.vector, pos) catch {},
-        .i16x8_extadd_pairwise_i8x16 => |op| last_use.put(op.vector, pos) catch {},
-        .i16x8_extend_i8x16 => |op| last_use.put(op.vector, pos) catch {},
+        .i16x8_unop => |un| try last_use.put(un.vector, pos),
+        .i16x8_extadd_pairwise_i8x16 => |op| try last_use.put(op.vector, pos),
+        .i16x8_extend_i8x16 => |op| try last_use.put(op.vector, pos),
         .i16x8_extmul_i8x16 => |op| {
-            last_use.put(op.lhs, pos) catch {};
-            last_use.put(op.rhs, pos) catch {};
+            try last_use.put(op.lhs, pos);
+            try last_use.put(op.rhs, pos);
         },
         .i16x8_narrow_i32x4 => |op| {
-            last_use.put(op.lhs, pos) catch {};
-            last_use.put(op.rhs, pos) catch {};
+            try last_use.put(op.lhs, pos);
+            try last_use.put(op.rhs, pos);
         },
         .i64x2_binop => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
         .f64x2_binop => |bin| {
-            last_use.put(bin.lhs, pos) catch {};
-            last_use.put(bin.rhs, pos) catch {};
+            try last_use.put(bin.lhs, pos);
+            try last_use.put(bin.rhs, pos);
         },
-        .f64x2_unop => |un| last_use.put(un.vector, pos) catch {},
-        .f64x2_convert_low_i32x4 => |op| last_use.put(op.vector, pos) catch {},
-        .f64x2_promote_low_f32x4 => |op| last_use.put(op.vector, pos) catch {},
-        .i64x2_unop => |un| last_use.put(un.vector, pos) catch {},
-        .i64x2_extend_i32x4 => |op| last_use.put(op.vector, pos) catch {},
+        .f64x2_unop => |un| try last_use.put(un.vector, pos),
+        .f64x2_convert_low_i32x4 => |op| try last_use.put(op.vector, pos),
+        .f64x2_promote_low_f32x4 => |op| try last_use.put(op.vector, pos),
+        .i64x2_unop => |un| try last_use.put(un.vector, pos),
+        .i64x2_extend_i32x4 => |op| try last_use.put(op.vector, pos),
         .i64x2_extmul_i32x4 => |op| {
-            last_use.put(op.lhs, pos) catch {};
-            last_use.put(op.rhs, pos) catch {};
+            try last_use.put(op.lhs, pos);
+            try last_use.put(op.rhs, pos);
         },
         .i64x2_shift => |shift| {
-            last_use.put(shift.vector, pos) catch {};
-            last_use.put(shift.count, pos) catch {};
+            try last_use.put(shift.vector, pos);
+            try last_use.put(shift.count, pos);
         },
         .i32x4_shift => |shift| {
-            last_use.put(shift.vector, pos) catch {};
-            last_use.put(shift.count, pos) catch {};
+            try last_use.put(shift.vector, pos);
+            try last_use.put(shift.count, pos);
         },
         .i16x8_shift => |shift| {
-            last_use.put(shift.vector, pos) catch {};
-            last_use.put(shift.count, pos) catch {};
+            try last_use.put(shift.vector, pos);
+            try last_use.put(shift.count, pos);
         },
 
         .clz,
@@ -1665,160 +1124,160 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) !void {
         .i16x8_splat,
         .i64x2_splat,
         .f64x2_splat,
-        => |vreg| last_use.put(vreg, pos) catch {},
-        .simd_all_true => |op| last_use.put(op.vector, pos) catch {},
-        .simd_bitmask => |op| last_use.put(op.vector, pos) catch {},
-        .i32x4_extract_lane => |lane| last_use.put(lane.vector, pos) catch {},
-        .f32x4_extract_lane => |lane| last_use.put(lane.vector, pos) catch {},
-        .i8x16_extract_lane => |lane| last_use.put(lane.vector, pos) catch {},
-        .i16x8_extract_lane => |lane| last_use.put(lane.vector, pos) catch {},
-        .i64x2_extract_lane => |lane| last_use.put(lane.vector, pos) catch {},
-        .f64x2_extract_lane => |lane| last_use.put(lane.vector, pos) catch {},
+        => |vreg| try last_use.put(vreg, pos),
+        .simd_all_true => |op| try last_use.put(op.vector, pos),
+        .simd_bitmask => |op| try last_use.put(op.vector, pos),
+        .i32x4_extract_lane => |lane| try last_use.put(lane.vector, pos),
+        .f32x4_extract_lane => |lane| try last_use.put(lane.vector, pos),
+        .i8x16_extract_lane => |lane| try last_use.put(lane.vector, pos),
+        .i16x8_extract_lane => |lane| try last_use.put(lane.vector, pos),
+        .i64x2_extract_lane => |lane| try last_use.put(lane.vector, pos),
+        .f64x2_extract_lane => |lane| try last_use.put(lane.vector, pos),
         .i32x4_replace_lane => |lane| {
-            last_use.put(lane.vector, pos) catch {};
-            last_use.put(lane.val, pos) catch {};
+            try last_use.put(lane.vector, pos);
+            try last_use.put(lane.val, pos);
         },
         .f32x4_replace_lane => |lane| {
-            last_use.put(lane.vector, pos) catch {};
-            last_use.put(lane.val, pos) catch {};
+            try last_use.put(lane.vector, pos);
+            try last_use.put(lane.val, pos);
         },
         .i8x16_replace_lane => |lane| {
-            last_use.put(lane.vector, pos) catch {};
-            last_use.put(lane.val, pos) catch {};
+            try last_use.put(lane.vector, pos);
+            try last_use.put(lane.val, pos);
         },
         .i16x8_replace_lane => |lane| {
-            last_use.put(lane.vector, pos) catch {};
-            last_use.put(lane.val, pos) catch {};
+            try last_use.put(lane.vector, pos);
+            try last_use.put(lane.val, pos);
         },
         .i64x2_replace_lane => |lane| {
-            last_use.put(lane.vector, pos) catch {};
-            last_use.put(lane.val, pos) catch {};
+            try last_use.put(lane.vector, pos);
+            try last_use.put(lane.val, pos);
         },
         .f64x2_replace_lane => |lane| {
-            last_use.put(lane.vector, pos) catch {};
-            last_use.put(lane.val, pos) catch {};
+            try last_use.put(lane.vector, pos);
+            try last_use.put(lane.val, pos);
         },
 
-        .local_set => |ls| last_use.put(ls.val, pos) catch {},
-        .global_set => |gs| last_use.put(gs.val, pos) catch {},
-        .load => |ld| last_use.put(ld.base, pos) catch {},
-        .v128_load => |ld| last_use.put(ld.base, pos) catch {},
-        .v128_load_splat => |ld| last_use.put(ld.base, pos) catch {},
-        .v128_load_zero => |ld| last_use.put(ld.base, pos) catch {},
-        .v128_load_extend => |ld| last_use.put(ld.base, pos) catch {},
+        .local_set => |ls| try last_use.put(ls.val, pos),
+        .global_set => |gs| try last_use.put(gs.val, pos),
+        .load => |ld| try last_use.put(ld.base, pos),
+        .v128_load => |ld| try last_use.put(ld.base, pos),
+        .v128_load_splat => |ld| try last_use.put(ld.base, pos),
+        .v128_load_zero => |ld| try last_use.put(ld.base, pos),
+        .v128_load_extend => |ld| try last_use.put(ld.base, pos),
         .v128_load_lane => |ld| {
-            last_use.put(ld.base, pos) catch {};
-            last_use.put(ld.vector, pos) catch {};
+            try last_use.put(ld.base, pos);
+            try last_use.put(ld.vector, pos);
         },
         .store => |st| {
-            last_use.put(st.base, pos) catch {};
-            last_use.put(st.val, pos) catch {};
+            try last_use.put(st.base, pos);
+            try last_use.put(st.val, pos);
         },
         .v128_store => |st| {
-            last_use.put(st.base, pos) catch {};
-            last_use.put(st.val, pos) catch {};
+            try last_use.put(st.base, pos);
+            try last_use.put(st.val, pos);
         },
         .v128_store_lane => |st| {
-            last_use.put(st.base, pos) catch {};
-            last_use.put(st.vector, pos) catch {};
+            try last_use.put(st.base, pos);
+            try last_use.put(st.vector, pos);
         },
-        .br_if => |bi| last_use.put(bi.cond, pos) catch {},
-        .br_table => |bt| last_use.put(bt.index, pos) catch {},
-        .ret => |maybe_vreg| if (maybe_vreg) |v| last_use.put(v, pos) catch {},
+        .br_if => |bi| try last_use.put(bi.cond, pos),
+        .br_table => |bt| try last_use.put(bt.index, pos),
+        .ret => |maybe_vreg| if (maybe_vreg) |v| try last_use.put(v, pos),
         .ret_multi => |vregs| {
-            for (vregs) |v| last_use.put(v, pos) catch {};
+            for (vregs) |v| try last_use.put(v, pos);
         },
         .call_result => {},
         .call => |cl| {
-            for (cl.args) |arg| last_use.put(arg, pos) catch {};
+            for (cl.args) |arg| try last_use.put(arg, pos);
         },
         .call_indirect => |ci| {
-            last_use.put(ci.elem_idx, pos) catch {};
-            for (ci.args) |arg| last_use.put(arg, pos) catch {};
+            try last_use.put(ci.elem_idx, pos);
+            for (ci.args) |arg| try last_use.put(arg, pos);
         },
         .call_ref => |cr| {
-            last_use.put(cr.func_ref, pos) catch {};
-            for (cr.args) |arg| last_use.put(arg, pos) catch {};
+            try last_use.put(cr.func_ref, pos);
+            for (cr.args) |arg| try last_use.put(arg, pos);
         },
         .select => |sel| {
-            last_use.put(sel.cond, pos) catch {};
-            last_use.put(sel.if_true, pos) catch {};
-            last_use.put(sel.if_false, pos) catch {};
+            try last_use.put(sel.cond, pos);
+            try last_use.put(sel.if_true, pos);
+            try last_use.put(sel.if_false, pos);
         },
 
-        .atomic_load => |al| last_use.put(al.base, pos) catch {},
+        .atomic_load => |al| try last_use.put(al.base, pos),
         .atomic_store => |ast| {
-            last_use.put(ast.base, pos) catch {};
-            last_use.put(ast.val, pos) catch {};
+            try last_use.put(ast.base, pos);
+            try last_use.put(ast.val, pos);
         },
         .atomic_rmw => |ar| {
-            last_use.put(ar.base, pos) catch {};
-            last_use.put(ar.val, pos) catch {};
+            try last_use.put(ar.base, pos);
+            try last_use.put(ar.val, pos);
         },
         .atomic_cmpxchg => |ac| {
-            last_use.put(ac.base, pos) catch {};
-            last_use.put(ac.expected, pos) catch {};
-            last_use.put(ac.replacement, pos) catch {};
+            try last_use.put(ac.base, pos);
+            try last_use.put(ac.expected, pos);
+            try last_use.put(ac.replacement, pos);
         },
         .atomic_notify => |an| {
-            last_use.put(an.base, pos) catch {};
-            last_use.put(an.count, pos) catch {};
+            try last_use.put(an.base, pos);
+            try last_use.put(an.count, pos);
         },
         .atomic_wait => |aw| {
-            last_use.put(aw.base, pos) catch {};
-            last_use.put(aw.expected, pos) catch {};
-            last_use.put(aw.timeout, pos) catch {};
+            try last_use.put(aw.base, pos);
+            try last_use.put(aw.expected, pos);
+            try last_use.put(aw.timeout, pos);
         },
         .memory_copy => |mc| {
-            last_use.put(mc.dst, pos) catch {};
-            last_use.put(mc.src, pos) catch {};
-            last_use.put(mc.len, pos) catch {};
+            try last_use.put(mc.dst, pos);
+            try last_use.put(mc.src, pos);
+            try last_use.put(mc.len, pos);
         },
         .memory_fill => |mf| {
-            last_use.put(mf.dst, pos) catch {};
-            last_use.put(mf.val, pos) catch {};
-            last_use.put(mf.len, pos) catch {};
+            try last_use.put(mf.dst, pos);
+            try last_use.put(mf.val, pos);
+            try last_use.put(mf.len, pos);
         },
         .memory_size => {},
         .memory_grow => |pages| {
-            last_use.put(pages, pos) catch {};
+            try last_use.put(pages, pos);
         },
         .table_size => {},
         .table_get => |tg| {
-            last_use.put(tg.idx, pos) catch {};
+            try last_use.put(tg.idx, pos);
         },
         .table_set => |ts| {
-            last_use.put(ts.idx, pos) catch {};
-            last_use.put(ts.val, pos) catch {};
+            try last_use.put(ts.idx, pos);
+            try last_use.put(ts.val, pos);
         },
         .table_grow => |tg| {
-            last_use.put(tg.init, pos) catch {};
-            last_use.put(tg.delta, pos) catch {};
+            try last_use.put(tg.init, pos);
+            try last_use.put(tg.delta, pos);
         },
         .ref_func => {},
         .memory_init => |mi| {
-            last_use.put(mi.dst, pos) catch {};
-            last_use.put(mi.src, pos) catch {};
-            last_use.put(mi.len, pos) catch {};
+            try last_use.put(mi.dst, pos);
+            try last_use.put(mi.src, pos);
+            try last_use.put(mi.len, pos);
         },
         .data_drop => {},
         .table_init => |ti| {
-            last_use.put(ti.dst, pos) catch {};
-            last_use.put(ti.src, pos) catch {};
-            last_use.put(ti.len, pos) catch {};
+            try last_use.put(ti.dst, pos);
+            try last_use.put(ti.src, pos);
+            try last_use.put(ti.len, pos);
         },
         .elem_drop => {},
         .phi => |edges| {
-            for (edges) |edge| last_use.put(edge.val, pos) catch {};
+            for (edges) |edge| try last_use.put(edge.val, pos);
         },
         .parallel_copy => |pairs| {
-            for (pairs) |p| last_use.put(p.src, pos) catch {};
+            for (pairs) |p| try last_use.put(p.src, pos);
         },
 
         // #672 EH ops.
         .try_table_begin, .try_table_end => {},
-        .throw => |th| for (th.args) |a| last_use.put(a, pos) catch {},
-        .throw_ref => |v| last_use.put(v, pos) catch {},
+        .throw => |th| for (th.args) |a| try last_use.put(a, pos),
+        .throw_ref => |v| try last_use.put(v, pos),
     }
 }
 
@@ -1845,12 +1304,17 @@ pub const DomTree = struct {
     post_num: []?u32,
     /// Reachable blocks in DFS post-order from entry (length ≤ nblocks).
     post_order: []ir.BlockId,
+    /// Preorder interval each reachable block's subtree occupies in this tree.
+    subtrees: []Subtree,
     allocator: std.mem.Allocator,
+
+    pub const Subtree = struct { first: u32 = 0, len: u32 = 0 };
 
     pub fn deinit(self: *DomTree) void {
         self.allocator.free(self.idom);
         self.allocator.free(self.post_num);
         self.allocator.free(self.post_order);
+        self.allocator.free(self.subtrees);
     }
 
     /// Returns true if `a` dominates `b` (reflexive: every block dominates
@@ -1858,14 +1322,10 @@ pub const DomTree = struct {
     pub fn dominates(self: *const DomTree, a: ir.BlockId, b: ir.BlockId) bool {
         if (a == b) return true;
         if (self.idom[b] == null) return false;
-        var cur: ir.BlockId = b;
-        while (true) {
-            const next = self.idom[cur] orelse return false;
-            if (next == a) return true;
-            // Entry's idom is itself; stop to avoid infinite loop.
-            if (next == cur) return false;
-            cur = next;
-        }
+        // Blocks added after this tree was built dominate nothing in it, and an
+        // unreachable `a` has an empty interval.
+        if (a >= self.subtrees.len) return false;
+        return self.subtrees[b].first -% self.subtrees[a].first < self.subtrees[a].len;
     }
 };
 
@@ -1876,10 +1336,13 @@ pub fn cloneDomTree(source: *const DomTree, allocator: std.mem.Allocator) !DomTr
     errdefer allocator.free(post_num);
     const post_order = try allocator.dupe(ir.BlockId, source.post_order);
     errdefer allocator.free(post_order);
+    const subtrees = try allocator.dupe(DomTree.Subtree, source.subtrees);
+    errdefer allocator.free(subtrees);
     return .{
         .idom = idom,
         .post_num = post_num,
         .post_order = post_order,
+        .subtrees = subtrees,
         .allocator = allocator,
     };
 }
@@ -1888,9 +1351,10 @@ pub const CfgAnalysisCache = struct {
     allocator: std.mem.Allocator,
     cached_func: ?*const ir.IrFunction = null,
     dirty: bool = false,
-    successors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null,
-    predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null,
+    successors: ?BlockLists = null,
+    predecessors: ?BlockLists = null,
     dominators: ?DomTree = null,
+    loops: ?LoopForest = null,
 
     pub fn init(allocator: std.mem.Allocator) CfgAnalysisCache {
         return .{ .allocator = allocator };
@@ -1901,16 +1365,20 @@ pub const CfgAnalysisCache = struct {
     }
 
     fn clear(self: *CfgAnalysisCache) void {
+        if (self.loops) |*loops| {
+            loops.deinit();
+            self.loops = null;
+        }
         if (self.dominators) |*dom| {
             dom.deinit();
             self.dominators = null;
         }
         if (self.predecessors) |*preds| {
-            freeBlockIdMap(preds, self.allocator);
+            preds.deinit();
             self.predecessors = null;
         }
         if (self.successors) |*succs| {
-            freeBlockIdMap(succs, self.allocator);
+            succs.deinit();
             self.successors = null;
         }
         self.cached_func = null;
@@ -1946,7 +1414,7 @@ pub const CfgAnalysisCache = struct {
     pub fn getSuccessors(
         self: *CfgAnalysisCache,
         func: *const ir.IrFunction,
-    ) !*const std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+    ) !*const BlockLists {
         self.ensureFresh(func);
         if (self.successors == null) {
             self.successors = try buildSuccessorsFresh(func, self.allocator);
@@ -1959,11 +1427,11 @@ pub const CfgAnalysisCache = struct {
     pub fn getPredecessors(
         self: *CfgAnalysisCache,
         func: *const ir.IrFunction,
-    ) !*const std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+    ) !*const BlockLists {
         self.ensureFresh(func);
         if (self.predecessors == null) {
             const successors = try self.getSuccessors(func);
-            self.predecessors = try buildPredecessorsFromSuccessors(func, self.allocator, successors);
+            self.predecessors = try BlockLists.predecessors(successors, self.allocator);
         }
         return &self.predecessors.?;
     }
@@ -1981,6 +1449,17 @@ pub const CfgAnalysisCache = struct {
             self.dominators = try computeDominatorsFromCfg(func, self.allocator, successors, predecessors);
         }
         return &self.dominators.?;
+    }
+
+    pub fn getLoops(self: *CfgAnalysisCache, func: *const ir.IrFunction) !*const LoopForest {
+        self.ensureFresh(func);
+        if (self.loops == null) {
+            const dominators = try self.getDominators(func);
+            const successors = try self.getSuccessors(func);
+            const predecessors = try self.getPredecessors(func);
+            self.loops = try computeLoopsFromCfg(func, dominators, self.allocator, successors, predecessors);
+        }
+        return &self.loops.?;
     }
 };
 
@@ -2010,60 +1489,14 @@ pub fn currentCfgAnalysisCache() ?*CfgAnalysisCache {
 pub fn buildPredecessors(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
+) !BlockLists {
     if (currentCfgAnalysisCache()) |cache| {
-        return cloneBlockIdMap(try cache.getPredecessors(func), allocator);
+        return (try cache.getPredecessors(func)).clone(allocator);
     }
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
+    defer successors.deinit();
 
-    return buildPredecessorsFromSuccessors(func, allocator, &successors);
-}
-
-fn buildPredecessorsFromSuccessors(
-    func: *const ir.IrFunction,
-    allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-) !std.AutoHashMap(ir.BlockId, []const ir.BlockId) {
-    var lists = std.AutoHashMap(ir.BlockId, std.ArrayList(ir.BlockId)).init(allocator);
-    defer {
-        var it = lists.iterator();
-        while (it.next()) |entry| entry.value_ptr.deinit(allocator);
-        lists.deinit();
-    }
-    for (0..func.blocks.items.len) |idx| {
-        try lists.put(@intCast(idx), .empty);
-    }
-
-    var sit = @constCast(successors).iterator();
-    while (sit.next()) |entry| {
-        const from = entry.key_ptr.*;
-        for (entry.value_ptr.*) |to| {
-            const list_ptr = lists.getPtr(to).?;
-            // Deduplicate (br_table may list a target more than once).
-            var already = false;
-            for (list_ptr.items) |p| {
-                if (p == from) {
-                    already = true;
-                    break;
-                }
-            }
-            if (!already) try list_ptr.append(allocator, from);
-        }
-    }
-
-    var result = std.AutoHashMap(ir.BlockId, []const ir.BlockId).init(allocator);
-    errdefer {
-        var it = result.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        result.deinit();
-    }
-    var lit = lists.iterator();
-    while (lit.next()) |entry| {
-        const owned = try entry.value_ptr.toOwnedSlice(allocator);
-        try result.put(entry.key_ptr.*, owned);
-    }
-    return result;
+    return BlockLists.predecessors(&successors, allocator);
 }
 
 /// Recompute each block's on-block `predecessors` field from the
@@ -2084,9 +1517,9 @@ pub fn refreshBlockPredecessors(
     allocator: std.mem.Allocator,
 ) !void {
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
-    var preds = try buildPredecessorsFromSuccessors(func, allocator, &successors);
-    defer freeBlockIdMap(&preds, allocator);
+    defer successors.deinit();
+    var preds = try BlockLists.predecessors(&successors, allocator);
+    defer preds.deinit();
 
     for (func.blocks.items, 0..) |*block, idx| {
         block.predecessors.clearRetainingCapacity();
@@ -2108,9 +1541,9 @@ pub fn computeDominators(
     defer timing.finish(func);
 
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
-    var predecessors = try buildPredecessorsFromSuccessors(func, allocator, &successors);
-    defer freeBlockIdMap(&predecessors, allocator);
+    defer successors.deinit();
+    var predecessors = try BlockLists.predecessors(&successors, allocator);
+    defer predecessors.deinit();
 
     return computeDominatorsFromCfg(func, allocator, &successors, &predecessors);
 }
@@ -2118,8 +1551,8 @@ pub fn computeDominators(
 fn computeDominatorsFromCfg(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const BlockLists,
+    predecessors: *const BlockLists,
 ) !DomTree {
     const nblocks = func.blocks.items.len;
 
@@ -2221,10 +1654,36 @@ fn computeDominatorsFromCfg(
         }
     }
 
+    // Number the tree in preorder. An immediate dominator comes later in
+    // post-order than the blocks it dominates, so one sweep each way sizes the
+    // subtrees and then places them.
+    const subtrees = try allocator.alloc(DomTree.Subtree, nblocks);
+    errdefer allocator.free(subtrees);
+    @memset(subtrees, .{});
+    const next_child = try allocator.alloc(u32, nblocks);
+    defer allocator.free(next_child);
+    for (post_order.items) |b| {
+        subtrees[b].len += 1;
+        const parent = idom[b].?;
+        if (parent != b) subtrees[parent].len += subtrees[b].len;
+    }
+    var order_i = post_order.items.len;
+    while (order_i > 0) {
+        order_i -= 1;
+        const b = post_order.items[order_i];
+        const parent = idom[b].?;
+        if (parent != b) {
+            subtrees[b].first = next_child[parent];
+            next_child[parent] += subtrees[b].len;
+        }
+        next_child[b] = subtrees[b].first + 1;
+    }
+
     return .{
         .idom = idom,
         .post_num = post_num,
         .post_order = try post_order.toOwnedSlice(allocator),
+        .subtrees = subtrees,
         .allocator = allocator,
     };
 }
@@ -2246,11 +1705,7 @@ pub fn computeDominanceFrontiers(
     const nblocks = func.blocks.items.len;
 
     var preds = try buildPredecessors(func, allocator);
-    defer {
-        var pit = preds.iterator();
-        while (pit.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     // Accumulate DF sets as ArrayLists, then convert to owned slices.
     var df_lists = try allocator.alloc(std.ArrayList(ir.BlockId), nblocks);
@@ -2344,6 +1799,23 @@ pub const LoopForest = struct {
         self.header_loop.deinit();
     }
 
+    pub fn clone(self: *const LoopForest, allocator: std.mem.Allocator) !LoopForest {
+        var out: LoopForest = .{
+            .loops = try allocator.alloc(Loop, self.loops.len),
+            .header_loop = .init(allocator),
+            .allocator = allocator,
+        };
+        for (out.loops) |*loop| loop.* = .{ .header = 0, .latches = &.{}, .blocks = &.{} };
+        errdefer out.deinit();
+        for (self.loops, out.loops, 0..) |*from, *to, i| {
+            to.header = from.header;
+            to.latches = try allocator.dupe(ir.BlockId, from.latches);
+            to.blocks = try allocator.dupe(ir.BlockId, from.blocks);
+            try out.header_loop.put(from.header, @intCast(i));
+        }
+        return out;
+    }
+
     /// Returns true if `bid` is the header of some loop in this forest.
     pub fn isHeader(self: *const LoopForest, bid: ir.BlockId) bool {
         return self.header_loop.contains(bid);
@@ -2371,9 +1843,9 @@ fn computeLoopsFresh(
     allocator: std.mem.Allocator,
 ) !LoopForest {
     var successors = try buildSuccessorsFresh(func, allocator);
-    defer freeBlockIdMap(&successors, allocator);
-    var predecessors = try buildPredecessorsFromSuccessors(func, allocator, &successors);
-    defer freeBlockIdMap(&predecessors, allocator);
+    defer successors.deinit();
+    var predecessors = try BlockLists.predecessors(&successors, allocator);
+    defer predecessors.deinit();
 
     return computeLoopsFromCfg(func, dom, allocator, &successors, &predecessors);
 }
@@ -2384,11 +1856,7 @@ pub fn computeLoopsCached(
     allocator: std.mem.Allocator,
     cache: ?*CfgAnalysisCache,
 ) !LoopForest {
-    if (cache) |c| {
-        const successors = try c.getSuccessors(func);
-        const predecessors = try c.getPredecessors(func);
-        return computeLoopsFromCfg(func, dom, allocator, successors, predecessors);
-    }
+    if (cache) |c| return (try c.getLoops(func)).clone(allocator);
     return computeLoopsFresh(func, dom, allocator);
 }
 
@@ -2396,8 +1864,8 @@ fn computeLoopsFromCfg(
     func: *const ir.IrFunction,
     dom: *const DomTree,
     allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const BlockLists,
+    predecessors: *const BlockLists,
 ) !LoopForest {
     const nblocks = func.blocks.items.len;
 
@@ -2446,11 +1914,13 @@ fn computeLoopsFromCfg(
     var header_loop = std.AutoHashMap(ir.BlockId, u32).init(allocator);
     errdefer header_loop.deinit();
 
-    // Scratch buffers reused across headers.
-    var in_loop = try allocator.alloc(bool, nblocks);
-    defer allocator.free(in_loop);
-    var worklist: std.ArrayList(ir.BlockId) = .empty;
-    defer worklist.deinit(allocator);
+    // Scratch buffers reused across headers. `member_of[b]` is one more than
+    // the index of the latest loop found to contain `b`.
+    const member_of = try allocator.alloc(u32, nblocks);
+    defer allocator.free(member_of);
+    @memset(member_of, 0);
+    var body: std.ArrayList(ir.BlockId) = .empty;
+    defer body.deinit(allocator);
 
     var hit = latches_by_header.iterator();
     while (hit.next()) |entry| {
@@ -2458,40 +1928,29 @@ fn computeLoopsFromCfg(
         const latch_list = entry.value_ptr.*;
 
         // Standard natural-loop body computation: start from header, add
-        // each latch, then walk predecessors but never past the header.
-        @memset(in_loop, false);
-        in_loop[header] = true;
-        worklist.clearRetainingCapacity();
+        // each latch, then walk predecessors but never past the header. The
+        // body list doubles as the worklist.
+        const stamp: u32 = @intCast(loops.items.len + 1);
+        body.clearRetainingCapacity();
+        try body.append(allocator, header);
+        member_of[header] = stamp;
         for (latch_list.items) |latch| {
-            if (!in_loop[latch]) {
-                in_loop[latch] = true;
-                try worklist.append(allocator, latch);
-            }
+            if (member_of[latch] == stamp) continue;
+            member_of[latch] = stamp;
+            try body.append(allocator, latch);
         }
-        while (worklist.pop()) |bid| {
-            const preds = predecessors.get(bid) orelse continue;
+        var next: usize = 1;
+        while (next < body.items.len) : (next += 1) {
+            const preds = predecessors.get(body.items[next]) orelse continue;
             for (preds) |p| {
-                if (!in_loop[p]) {
-                    in_loop[p] = true;
-                    try worklist.append(allocator, p);
-                }
+                if (member_of[p] == stamp) continue;
+                member_of[p] = stamp;
+                try body.append(allocator, p);
             }
         }
-
-        // Freeze in_loop → sorted blocks slice.
-        var count: usize = 0;
-        for (in_loop) |b| {
-            if (b) count += 1;
-        }
-        const blocks_slice = try allocator.alloc(ir.BlockId, count);
+        const blocks_slice = try allocator.dupe(ir.BlockId, body.items);
         errdefer allocator.free(blocks_slice);
-        var bi: usize = 0;
-        for (in_loop, 0..) |b, idx| {
-            if (b) {
-                blocks_slice[bi] = @intCast(idx);
-                bi += 1;
-            }
-        }
+        std.sort.pdq(ir.BlockId, blocks_slice, {}, std.sort.asc(ir.BlockId));
 
         // Sort latches ascending, no duplicates (duplicates already filtered above).
         const latches_slice = try allocator.dupe(ir.BlockId, latch_list.items);
@@ -2587,11 +2046,7 @@ pub fn computeBlockFrequencies(
 
     // Successors are required to push flow.
     var successors = try buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |entry| allocator.free(entry.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     // Dominators identify back-edges (target dominates source).
     var dom = try computeDominators(func, allocator);
@@ -2665,11 +2120,7 @@ test "buildSuccessors: linear block" {
     try block0.append(.{ .op = .{ .ret = null } });
 
     var succs = try buildSuccessors(&func, allocator);
-    defer {
-        var it = succs.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        succs.deinit();
-    }
+    defer succs.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), succs.get(b0).?.len);
 }
@@ -2690,11 +2141,7 @@ test "buildSuccessors: branch block" {
     try func.getBlock(b2).append(.{ .op = .{ .ret = null } });
 
     var succs = try buildSuccessors(&func, allocator);
-    defer {
-        var it = succs.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        succs.deinit();
-    }
+    defer succs.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), succs.get(b0).?.len);
     try std.testing.expectEqual(@as(usize, 0), succs.get(b1).?.len);
@@ -2716,14 +2163,7 @@ test "computeLiveness: simple def-use in one block" {
     try block0.append(.{ .op = .{ .ret = v2 } });
 
     var liveness = try computeLiveness(&func, allocator);
-    defer {
-        var it = liveness.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        liveness.deinit();
-    }
+    defer liveness.deinit();
 
     // Nothing should be live_in at the entry block
     try std.testing.expectEqual(@as(u32, 0), liveness.get(b0).?.live_in.count());
@@ -2869,14 +2309,7 @@ test "computeLiveness: cross-block value is live" {
     try block1.append(.{ .op = .{ .ret = v1 } });
 
     var liveness = try computeLiveness(&func, allocator);
-    defer {
-        var it = liveness.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        liveness.deinit();
-    }
+    defer liveness.deinit();
 
     // Block 0 should have nothing live_in (entry block)
     try std.testing.expectEqual(@as(u32, 0), liveness.get(b0).?.live_in.count());
@@ -2951,7 +2384,7 @@ test "computeSsaLiveness: diamond phi — arms live only out of their own predec
     const d = try buildDiamondPhi(&func, allocator);
 
     var liveness = try computeSsaLiveness(&func, allocator);
-    defer freeLiveness(&liveness);
+    defer liveness.deinit();
 
     const lo_b2 = liveness.get(d.b2).?.live_out;
     const lo_b3 = liveness.get(d.b3).?.live_out;
@@ -3146,233 +2579,6 @@ test "computeLiveRanges: multi-def parallel_copy dst extends end to all def site
     try std.testing.expect(r_phi.end >= 6);
 }
 
-fn expectLivenessEqual(
-    reference: *std.AutoHashMap(ir.BlockId, BlockLiveness),
-    actual: *std.AutoHashMap(ir.BlockId, BlockLiveness),
-) !void {
-    try std.testing.expectEqual(reference.count(), actual.count());
-    var it = reference.iterator();
-    while (it.next()) |entry| {
-        const bid = entry.key_ptr.*;
-        const ref_bl = entry.value_ptr.*;
-        const act_bl = actual.get(bid) orelse return error.MissingBlock;
-        try std.testing.expectEqual(ref_bl.live_in.count(), act_bl.live_in.count());
-        try std.testing.expectEqual(ref_bl.live_out.count(), act_bl.live_out.count());
-        var iit = ref_bl.live_in.iterator();
-        while (iit.next()) |e| try std.testing.expect(act_bl.live_in.contains(e.key_ptr.*));
-        var oit = ref_bl.live_out.iterator();
-        while (oit.next()) |e| try std.testing.expect(act_bl.live_out.contains(e.key_ptr.*));
-    }
-}
-
-fn freeLiveness(liveness: *std.AutoHashMap(ir.BlockId, BlockLiveness)) void {
-    var it = liveness.iterator();
-    while (it.next()) |entry| {
-        entry.value_ptr.live_in.deinit();
-        entry.value_ptr.live_out.deinit();
-    }
-    liveness.deinit();
-}
-
-test "computeLiveness: worklist matches round-robin reference across CFG shapes" {
-    const allocator = std.testing.allocator;
-
-    // Each builder constructs a distinct CFG that stresses backward
-    // liveness propagation: a diamond merge, a natural loop with a value
-    // live across the backedge, a nested loop, and a long chain. The
-    // worklist solver must agree with the reference round-robin solver on
-    // live_in / live_out for every block.
-    const builders = [_]*const fn (std.mem.Allocator) anyerror!ir.IrFunction{
-        &buildDiamondLivenessFunc,
-        &buildLoopLivenessFunc,
-        &buildNestedLoopLivenessFunc,
-        &buildChainLivenessFunc,
-        &buildUnreachableBlockLivenessFunc,
-        &buildUnreachableIntoReachableLivenessFunc,
-        &buildMultiExitLivenessFunc,
-        &buildSelfLoopLivenessFunc,
-    };
-
-    for (builders) |build| {
-        var func = try build(allocator);
-        defer func.deinit();
-
-        var reference = try computeLivenessRoundRobin(&func, allocator);
-        defer freeLiveness(&reference);
-        var actual = try computeLiveness(&func, allocator);
-        defer freeLiveness(&actual);
-
-        try expectLivenessEqual(&reference, &actual);
-    }
-}
-
-fn buildDiamondLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const b0 = try func.newBlock();
-    const b1 = try func.newBlock();
-    const b2 = try func.newBlock();
-    const b3 = try func.newBlock();
-    const a = func.newVReg();
-    const c = func.newVReg();
-    const cond = func.newVReg();
-    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 1 }, .dest = a });
-    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 2 }, .dest = c });
-    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 0 }, .dest = cond });
-    try func.getBlock(b0).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = b1, .else_block = b2 } } });
-    const t1 = func.newVReg();
-    try func.getBlock(b1).append(.{ .op = .{ .add = .{ .lhs = a, .rhs = c } }, .dest = t1 });
-    try func.getBlock(b1).append(.{ .op = .{ .br = b3 } });
-    const t2 = func.newVReg();
-    try func.getBlock(b2).append(.{ .op = .{ .sub = .{ .lhs = a, .rhs = c } }, .dest = t2 });
-    try func.getBlock(b2).append(.{ .op = .{ .br = b3 } });
-    try func.getBlock(b3).append(.{ .op = .{ .ret = a } });
-    return func;
-}
-
-fn buildLoopLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const entry = try func.newBlock();
-    const header = try func.newBlock();
-    const body = try func.newBlock();
-    const exit = try func.newBlock();
-    const acc = func.newVReg();
-    const cond = func.newVReg();
-    // acc defined in entry, used in body and exit (live across the loop).
-    try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 10 }, .dest = acc });
-    try func.getBlock(entry).append(.{ .op = .{ .br = header } });
-    try func.getBlock(header).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
-    try func.getBlock(header).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = body, .else_block = exit } } });
-    const t = func.newVReg();
-    try func.getBlock(body).append(.{ .op = .{ .add = .{ .lhs = acc, .rhs = acc } }, .dest = t });
-    try func.getBlock(body).append(.{ .op = .{ .br = header } }); // backedge
-    try func.getBlock(exit).append(.{ .op = .{ .ret = acc } });
-    return func;
-}
-
-fn buildNestedLoopLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const entry = try func.newBlock();
-    const outer = try func.newBlock();
-    const inner = try func.newBlock();
-    const inner_body = try func.newBlock();
-    const outer_tail = try func.newBlock();
-    const exit = try func.newBlock();
-    const base = func.newVReg();
-    const c1 = func.newVReg();
-    const c2 = func.newVReg();
-    try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 7 }, .dest = base });
-    try func.getBlock(entry).append(.{ .op = .{ .br = outer } });
-    try func.getBlock(outer).append(.{ .op = .{ .iconst_32 = 1 }, .dest = c1 });
-    try func.getBlock(outer).append(.{ .op = .{ .br_if = .{ .cond = c1, .then_block = inner, .else_block = exit } } });
-    try func.getBlock(inner).append(.{ .op = .{ .iconst_32 = 1 }, .dest = c2 });
-    try func.getBlock(inner).append(.{ .op = .{ .br_if = .{ .cond = c2, .then_block = inner_body, .else_block = outer_tail } } });
-    const t = func.newVReg();
-    try func.getBlock(inner_body).append(.{ .op = .{ .add = .{ .lhs = base, .rhs = base } }, .dest = t });
-    try func.getBlock(inner_body).append(.{ .op = .{ .br = inner } }); // inner backedge
-    try func.getBlock(outer_tail).append(.{ .op = .{ .br = outer } }); // outer backedge
-    try func.getBlock(exit).append(.{ .op = .{ .ret = base } });
-    return func;
-}
-
-fn buildChainLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const v = func.newVReg();
-    var prev = try func.newBlock();
-    try func.getBlock(prev).append(.{ .op = .{ .iconst_32 = 3 }, .dest = v });
-    // Long chain so the value is live across many blocks — the case where
-    // reverse-index round-robin needs several sweeps but the worklist
-    // converges directly. Both must agree.
-    var i: u32 = 0;
-    while (i < 12) : (i += 1) {
-        const next = try func.newBlock();
-        try func.getBlock(prev).append(.{ .op = .{ .br = next } });
-        prev = next;
-    }
-    try func.getBlock(prev).append(.{ .op = .{ .ret = v } });
-    return func;
-}
-
-fn buildUnreachableBlockLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const entry = try func.newBlock();
-    const exit = try func.newBlock();
-    // Unreachable block with no predecessors; both solvers must still
-    // compute its liveness from its own instructions.
-    const unreachable_block = try func.newBlock();
-    const v = func.newVReg();
-    try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 5 }, .dest = v });
-    try func.getBlock(entry).append(.{ .op = .{ .br = exit } });
-    try func.getBlock(exit).append(.{ .op = .{ .ret = v } });
-    const w = func.newVReg();
-    const t = func.newVReg();
-    try func.getBlock(unreachable_block).append(.{ .op = .{ .iconst_32 = 9 }, .dest = w });
-    try func.getBlock(unreachable_block).append(.{ .op = .{ .add = .{ .lhs = w, .rhs = w } }, .dest = t });
-    try func.getBlock(unreachable_block).append(.{ .op = .{ .ret = t } });
-    return func;
-}
-
-fn buildUnreachableIntoReachableLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const entry = try func.newBlock();
-    const mid = try func.newBlock();
-    // Unreachable block that branches into a reachable block: `mid` lists it
-    // as a predecessor, so when `mid.live_in` grows the worklist must
-    // re-enqueue the unreachable block to grow its `live_out`.
-    const unreachable_block = try func.newBlock();
-    const a = func.newVReg();
-    try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 3 }, .dest = a });
-    try func.getBlock(entry).append(.{ .op = .{ .br = mid } });
-    try func.getBlock(mid).append(.{ .op = .{ .ret = a } });
-    const b = func.newVReg();
-    try func.getBlock(unreachable_block).append(.{ .op = .{ .iconst_32 = 4 }, .dest = b });
-    try func.getBlock(unreachable_block).append(.{ .op = .{ .br = mid } });
-    return func;
-}
-
-fn buildMultiExitLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const entry = try func.newBlock();
-    const e1 = try func.newBlock();
-    const e2 = try func.newBlock();
-    const x = func.newVReg();
-    const cond = func.newVReg();
-    // x is live into e1 (ret x) but not e2 — the two exits diverge.
-    try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 8 }, .dest = x });
-    try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
-    try func.getBlock(entry).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = e1, .else_block = e2 } } });
-    try func.getBlock(e1).append(.{ .op = .{ .ret = x } });
-    const y = func.newVReg();
-    try func.getBlock(e2).append(.{ .op = .{ .iconst_32 = 2 }, .dest = y });
-    try func.getBlock(e2).append(.{ .op = .{ .ret = y } });
-    return func;
-}
-
-fn buildSelfLoopLivenessFunc(allocator: std.mem.Allocator) !ir.IrFunction {
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    errdefer func.deinit();
-    const entry = try func.newBlock();
-    const loop = try func.newBlock();
-    const exit = try func.newBlock();
-    const acc = func.newVReg();
-    const cond = func.newVReg();
-    const t = func.newVReg();
-    // `loop` branches to itself; acc is live across the self-edge.
-    try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 6 }, .dest = acc });
-    try func.getBlock(entry).append(.{ .op = .{ .br = loop } });
-    try func.getBlock(loop).append(.{ .op = .{ .add = .{ .lhs = acc, .rhs = acc } }, .dest = t });
-    try func.getBlock(loop).append(.{ .op = .{ .iconst_32 = 1 }, .dest = cond });
-    try func.getBlock(loop).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = loop, .else_block = exit } } });
-    try func.getBlock(exit).append(.{ .op = .{ .ret = acc } });
-    return func;
-}
-
 test "buildSuccessors: loop backedge" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 0, 0);
@@ -3389,11 +2595,7 @@ test "buildSuccessors: loop backedge" {
     try block1.append(.{ .op = .{ .br_if = .{ .cond = v0, .then_block = b0, .else_block = b1 } } });
 
     var succs = try buildSuccessors(&func, allocator);
-    defer {
-        var it = succs.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        succs.deinit();
-    }
+    defer succs.deinit();
 
     // Block 0 has successor b1
     try std.testing.expectEqual(@as(usize, 1), succs.get(b0).?.len);
@@ -3419,16 +2621,50 @@ test "buildPredecessors: diamond" {
     try func.getBlock(b3).append(.{ .op = .{ .ret = null } });
 
     var preds = try buildPredecessors(&func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), preds.get(b0).?.len);
     try std.testing.expectEqual(@as(usize, 1), preds.get(b1).?.len);
     try std.testing.expectEqual(@as(usize, 1), preds.get(b2).?.len);
     try std.testing.expectEqual(@as(usize, 2), preds.get(b3).?.len);
+}
+
+test "DomTree.dominates agrees with walking immediate dominators" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xd0d0);
+    const random = prng.random();
+    for (0..200) |_| {
+        var func = ir.IrFunction.init(allocator, 0, 0, 0);
+        defer func.deinit();
+        const n = 1 + random.uintLessThan(u32, 14);
+        for (0..n) |_| _ = try func.newBlock();
+        for (func.blocks.items) |*block| {
+            const a = random.uintLessThan(u32, n);
+            const b = random.uintLessThan(u32, n);
+            try block.append(.{ .op = switch (random.uintLessThan(u8, 5)) {
+                0 => .{ .ret = null },
+                1 => .{ .br = a },
+                else => .{ .br_if = .{ .cond = 0, .then_block = a, .else_block = b } },
+            } });
+        }
+        var dom = try computeDominators(&func, allocator);
+        defer dom.deinit();
+        for (0..n) |bi| {
+            const b: ir.BlockId = @intCast(bi);
+            for (0..n + 2) |ai| {
+                const a: ir.BlockId = @intCast(ai);
+                var want = a == b;
+                var cur = b;
+                while (!want) {
+                    const parent = dom.idom[cur] orelse break;
+                    if (parent == cur) break;
+                    want = parent == a;
+                    cur = parent;
+                }
+                try std.testing.expectEqual(want, dom.dominates(a, b));
+            }
+        }
+    }
 }
 
 fn expectDomTreeEqual(expected: *const DomTree, actual: *const DomTree) !void {

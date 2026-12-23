@@ -21,6 +21,10 @@
 //! A local `i ≥ param_count` needs prologue init iff there exists a
 //! reachable block `b` such that `i ∈ kill[b]` and `i ∉ in[b]`.
 //!
+//! `computeNeedsInit` answers this per local by walking backwards from the
+//! blocks in `kill` until every path meets a block in `gen` or one of them
+//! reaches the entry; the dataflow above is kept as a test oracle.
+//!
 //! The dataflow is path-sensitive at merge points: a `local_set i` in
 //! only one arm of an `if/else` does NOT imply definite assignment.
 //! Unreachable blocks (no predecessors and not the entry) start at top
@@ -29,13 +33,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const analysis = @import("analysis.zig");
-
-/// Fixpoint solver selector for `computeNeedsInitImpl`. `worklist` is the
-/// production path; `round_robin` is the reference oracle a differential
-/// test pins the worklist to. Both compute the identical greatest fixpoint
-/// of the same monotone forward must-assigned framework, so the resulting
-/// needs-init bitmap is identical — only the iteration strategy differs.
-const SolverMode = enum { worklist, round_robin };
+const Rows = @import("liveness.zig").Rows;
 
 /// Compute the per-local "needs zero-init" bitmap for `func`.
 ///
@@ -49,25 +47,82 @@ pub fn computeNeedsInit(
     allocator: std.mem.Allocator,
     func: *const ir.IrFunction,
 ) ![]bool {
-    return computeNeedsInitImpl(allocator, func, .worklist);
+    const n_locals = func.local_count;
+    const result = try allocator.alloc(bool, n_locals);
+    errdefer allocator.free(result);
+    @memset(result, false);
+    if (n_locals <= func.param_count) return result;
+    if (func.blocks.items.len == 0) {
+        @memset(result[func.param_count..], true);
+        return result;
+    }
+
+    const Pair = Rows.Pair;
+    var reads: std.ArrayList(Pair) = .empty;
+    defer reads.deinit(allocator);
+    var sets: std.ArrayList(Pair) = .empty;
+    defer sets.deinit(allocator);
+    // One more than the latest block in which each local was observed.
+    const observed = try allocator.alloc(u32, n_locals);
+    defer allocator.free(observed);
+    @memset(observed, 0);
+    for (func.blocks.items, 1..) |*block, stamp| {
+        for (block.instructions.items) |*inst| {
+            const local, const list = switch (inst.op) {
+                .local_get => |idx| .{ idx, &reads },
+                .local_set => |ls| .{ ls.idx, &sets },
+                else => continue,
+            };
+            if (local < func.param_count or local >= n_locals or observed[local] == stamp) continue;
+            observed[local] = @intCast(stamp);
+            try list.append(allocator, .{ .key = local, .item = @intCast(stamp - 1) });
+        }
+    }
+    if (reads.items.len == 0) return result;
+
+    var read_blocks = try Rows.init(allocator, n_locals, reads.items);
+    defer read_blocks.deinit(allocator);
+    var set_blocks = try Rows.init(allocator, n_locals, sets.items);
+    defer set_blocks.deinit(allocator);
+    var preds = try analysis.buildPredecessors(func, allocator);
+    defer preds.deinit();
+    // `visited[b] == local + 1` once the walk for `local` is done with `b`.
+    const visited = try allocator.alloc(u32, func.blocks.items.len);
+    defer allocator.free(visited);
+    @memset(visited, 0);
+    var worklist: std.ArrayList(ir.BlockId) = .empty;
+    defer worklist.deinit(allocator);
+    for (func.param_count..n_locals) |i| {
+        const local: u32 = @intCast(i);
+        const stamp = local + 1;
+        for (set_blocks.row(local)) |b| visited[b] = stamp;
+        worklist.clearRetainingCapacity();
+        for (read_blocks.row(local)) |b| {
+            visited[b] = stamp;
+            try worklist.append(allocator, b);
+        }
+        while (worklist.pop()) |b| {
+            if (b == 0) {
+                result[local] = true;
+                break;
+            }
+            for (preds.get(b).?) |p| {
+                if (visited[p] == stamp) continue;
+                visited[p] = stamp;
+                try worklist.append(allocator, p);
+            }
+        }
+    }
+    return result;
 }
 
-/// Reference round-robin solver retained as the differential oracle for
-/// `computeNeedsInit` (the worklist version). Sweeps every block until a
-/// full pass makes no change; both compute the same greatest fixpoint.
+/// Reference round-robin dataflow retained as the differential oracle for
+/// `computeNeedsInit`. Sweeps every block until a full pass makes no change.
 /// Used by tests only — do not call from codegen (it rescans every block
 /// each round, which is super-linear in block count, issue #780).
 fn computeNeedsInitRoundRobin(
     allocator: std.mem.Allocator,
     func: *const ir.IrFunction,
-) ![]bool {
-    return computeNeedsInitImpl(allocator, func, .round_robin);
-}
-
-fn computeNeedsInitImpl(
-    allocator: std.mem.Allocator,
-    func: *const ir.IrFunction,
-    comptime mode: SolverMode,
 ) ![]bool {
     const n_locals: usize = func.local_count;
     const result = try allocator.alloc(bool, n_locals);
@@ -123,19 +178,11 @@ fn computeNeedsInitImpl(
 
     // Build predecessors using existing CFG helper.
     var preds = try analysis.buildPredecessors(func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |e| allocator.free(e.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     // Mark reachable blocks from entry (block 0) via BFS on successors.
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |e| allocator.free(e.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     const reachable = try allocator.alloc(bool, n_blocks);
     defer allocator.free(reachable);
@@ -182,163 +229,63 @@ fn computeNeedsInitImpl(
         }
     }
 
-    // Iterate to fixed point. `worklist` revisits a block only when a
-    // predecessor's `out_set` changed; `round_robin` (the reference oracle)
-    // sweeps every block each round. Both converge to the same greatest
-    // fixpoint of this monotone forward must-assigned framework.
-    switch (mode) {
-        .round_robin => {
-            // Simple round-robin over blocks in index order. Super-linear in
-            // block count on large functions (issue #780) — kept only as the
-            // differential oracle for the worklist solver below.
-            var changed = true;
-            var safety: usize = 0;
-            const max_iters: usize = (n_blocks + 4) * 8;
-            while (changed) {
-                changed = false;
-                safety += 1;
-                if (safety > max_iters) break; // safety net; lattice height is bounded
-                for (func.blocks.items, 0..) |_, bi| {
-                    if (bi == 0) continue;
-                    if (!reachable[bi]) continue;
-                    const new_in = try allocator.alloc(bool, stride);
-                    defer allocator.free(new_in);
-                    // Initialize to top (all true) then intersect with each
-                    // reachable predecessor's out_set.
-                    @memset(new_in, true);
-                    var have_pred = false;
-                    if (preds.get(@intCast(bi))) |ps| {
-                        for (ps) |p| {
-                            if (p >= n_blocks) continue;
-                            if (!reachable[p]) continue;
-                            have_pred = true;
-                            const pbase = @as(usize, p) * stride;
-                            var i: usize = 0;
-                            while (i < n_locals) : (i += 1) {
-                                new_in[i] = new_in[i] and out_set[pbase + i];
-                            }
-                        }
-                    }
-                    // Reachable block with no reachable predecessor (besides
-                    // entry which we already skipped) can only happen via the
-                    // implicit fallthrough from entry handled elsewhere; treat
-                    // such blocks as bottom-of-knowledge to stay conservative.
-                    if (!have_pred) {
-                        @memset(new_in, false);
-                        // params are still known-assigned everywhere.
-                        var i: usize = 0;
-                        while (i < func.param_count) : (i += 1) new_in[i] = true;
-                    }
-
-                    const base = bi * stride;
-                    var differs = false;
+    // Simple round-robin over blocks in index order.
+    var changed = true;
+    var safety: usize = 0;
+    const max_iters: usize = (n_blocks + 4) * 8;
+    const new_in = try allocator.alloc(bool, stride);
+    defer allocator.free(new_in);
+    while (changed) {
+        changed = false;
+        safety += 1;
+        if (safety > max_iters) break; // safety net; lattice height is bounded
+        for (func.blocks.items, 0..) |_, bi| {
+            if (bi == 0) continue;
+            if (!reachable[bi]) continue;
+            // Initialize to top (all true) then intersect with each
+            // reachable predecessor's out_set.
+            @memset(new_in, true);
+            var have_pred = false;
+            if (preds.get(@intCast(bi))) |ps| {
+                for (ps) |p| {
+                    if (p >= n_blocks) continue;
+                    if (!reachable[p]) continue;
+                    have_pred = true;
+                    const pbase = @as(usize, p) * stride;
                     var i: usize = 0;
                     while (i < n_locals) : (i += 1) {
-                        if (in_set[base + i] != new_in[i]) {
-                            in_set[base + i] = new_in[i];
-                            differs = true;
-                        }
-                    }
-                    if (differs) {
-                        changed = true;
-                        i = 0;
-                        while (i < n_locals) : (i += 1) {
-                            out_set[base + i] = in_set[base + i] or gen[base + i];
-                        }
+                        new_in[i] = new_in[i] and out_set[pbase + i];
                     }
                 }
             }
-        },
-        .worklist => {
-            // Worklist solver: only revisit a block when a predecessor's
-            // `out_set` changed, instead of rescanning every block each
-            // round. The entry block's in/out are fixed (params /
-            // params∪gen) and are never recomputed. A single reusable
-            // `new_in` buffer replaces the round-robin's per-block-per-round
-            // heap allocation.
-            var in_queue = try allocator.alloc(bool, n_blocks);
-            defer allocator.free(in_queue);
-            @memset(in_queue, false);
-
-            var worklist: std.ArrayList(ir.BlockId) = .empty;
-            defer worklist.deinit(allocator);
-
-            // Seed every reachable non-entry block, high index first; LIFO
-            // pop then visits low index first — i.e. ~reverse-postorder for
-            // the usual (roughly topological) block numbering, the fast
-            // order for a forward dataflow.
-            var seed: usize = n_blocks;
-            while (seed > 1) {
-                seed -= 1;
-                if (!reachable[seed]) continue;
-                try worklist.append(allocator, @intCast(seed));
-                in_queue[seed] = true;
-            }
-
-            const new_in = try allocator.alloc(bool, stride);
-            defer allocator.free(new_in);
-
-            while (worklist.pop()) |bi| {
-                in_queue[bi] = false;
-
-                // in[b] = ∩ out[reachable preds]; top when no preds processed.
-                @memset(new_in, true);
-                var have_pred = false;
-                if (preds.get(bi)) |ps| {
-                    for (ps) |p| {
-                        if (p >= n_blocks) continue;
-                        if (!reachable[p]) continue;
-                        have_pred = true;
-                        const pbase = @as(usize, p) * stride;
-                        var i: usize = 0;
-                        while (i < n_locals) : (i += 1) {
-                            new_in[i] = new_in[i] and out_set[pbase + i];
-                        }
-                    }
-                }
-                if (!have_pred) {
-                    @memset(new_in, false);
-                    var i: usize = 0;
-                    while (i < func.param_count) : (i += 1) new_in[i] = true;
-                }
-
-                const base = @as(usize, bi) * stride;
-                var differs = false;
+            // Reachable block with no reachable predecessor (besides
+            // entry which we already skipped) can only happen via the
+            // implicit fallthrough from entry handled elsewhere; treat
+            // such blocks as bottom-of-knowledge to stay conservative.
+            if (!have_pred) {
+                @memset(new_in, false);
+                // params are still known-assigned everywhere.
                 var i: usize = 0;
-                while (i < n_locals) : (i += 1) {
-                    if (in_set[base + i] != new_in[i]) {
-                        in_set[base + i] = new_in[i];
-                        differs = true;
-                    }
-                }
-                if (!differs) continue;
+                while (i < func.param_count) : (i += 1) new_in[i] = true;
+            }
 
-                // out[b] = in[b] ∪ gen[b]; if it changed, the block's
-                // successors must be revisited.
-                var out_changed = false;
+            const base = bi * stride;
+            var differs = false;
+            var i: usize = 0;
+            while (i < n_locals) : (i += 1) {
+                if (in_set[base + i] != new_in[i]) {
+                    in_set[base + i] = new_in[i];
+                    differs = true;
+                }
+            }
+            if (differs) {
+                changed = true;
                 i = 0;
                 while (i < n_locals) : (i += 1) {
-                    const nv = in_set[base + i] or gen[base + i];
-                    if (out_set[base + i] != nv) {
-                        out_set[base + i] = nv;
-                        out_changed = true;
-                    }
-                }
-                if (!out_changed) continue;
-
-                if (successors.get(bi)) |succs| {
-                    for (succs) |s| {
-                        if (s >= n_blocks) continue;
-                        if (s == 0) continue; // entry is never recomputed
-                        if (!reachable[s]) continue;
-                        if (!in_queue[s]) {
-                            in_queue[s] = true;
-                            try worklist.append(allocator, @intCast(s));
-                        }
-                    }
+                    out_set[base + i] = in_set[base + i] or gen[base + i];
                 }
             }
-        },
+        }
     }
 
     // A local needs init iff some reachable block reads it before any
@@ -487,7 +434,7 @@ test "computeNeedsInit: never-read local does not need init" {
 
 // ── #780: worklist vs round-robin differential ──────────────────────────────
 
-test "computeNeedsInit: worklist matches round-robin across CFG shapes" {
+test "computeNeedsInit: matches round-robin across CFG shapes" {
     const A = testing.allocator;
     const builders = [_]*const fn (std.mem.Allocator) anyerror!ir.IrFunction{
         &buildNI_oneArmIf,
@@ -508,7 +455,7 @@ test "computeNeedsInit: worklist matches round-robin across CFG shapes" {
     }
 }
 
-test "computeNeedsInit: worklist matches round-robin on large reverse chain" {
+test "computeNeedsInit: matches round-robin on large reverse chain" {
     // A reverse-ordered chain is the round-robin's worst case (info
     // propagates one block per full sweep), and the case the worklist solver
     // handles directly. Both must produce the identical needs-init bitmap.
@@ -684,4 +631,38 @@ fn buildNI_largeReverseChain(allocator: std.mem.Allocator, n: u32) !ir.IrFunctio
     try func.getBlock(1).append(.{ .op = .{ .local_get = 1 }, .dest = r1, .type = .i32 });
     try func.getBlock(1).append(.{ .op = .{ .ret = r0 } });
     return func;
+}
+
+test "computeNeedsInit: matches round-robin on random CFGs" {
+    const A = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x10ca1);
+    const random = prng.random();
+    for (0..500) |_| {
+        const n_locals = 1 + random.uintLessThan(u32, 5);
+        var func = ir.IrFunction.init(A, random.uintAtMost(u32, n_locals), 0, n_locals);
+        defer func.deinit();
+        const n_blocks = 1 + random.uintLessThan(u32, 10);
+        for (0..n_blocks) |_| _ = try func.newBlock();
+        for (func.blocks.items) |*block| {
+            for (0..random.uintLessThan(usize, 4)) |_| {
+                const local = random.uintLessThan(u32, n_locals);
+                try block.append(if (random.boolean())
+                    .{ .op = .{ .local_get = local }, .dest = func.newVReg() }
+                else
+                    .{ .op = .{ .local_set = .{ .idx = local, .val = 0 } } });
+            }
+            const a = random.uintLessThan(u32, n_blocks);
+            const b = random.uintLessThan(u32, n_blocks);
+            try block.append(.{ .op = switch (random.uintLessThan(u8, 4)) {
+                0 => .{ .ret = null },
+                1 => .{ .br = a },
+                else => .{ .br_if = .{ .cond = 0, .then_block = a, .else_block = b } },
+            } });
+        }
+        const reference = try computeNeedsInitRoundRobin(A, &func);
+        defer A.free(reference);
+        const actual = try computeNeedsInit(A, &func);
+        defer A.free(actual);
+        try testing.expectEqualSlices(bool, reference, actual);
+    }
 }

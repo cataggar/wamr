@@ -47,6 +47,12 @@ pub const Control = struct {
             if (count > self.max_instructions_per_function) return error.CompileLimitExceeded;
         }
     }
+
+    /// Admit `next` more bytes of machine code after `emitted`. Call it for
+    /// all code that is appended, wherever it comes from.
+    pub fn code(self: *const Control, emitted: usize, next: usize) Error!void {
+        if (next > self.max_code_bytes or emitted > self.max_code_bytes - next) return error.CodeLimitExceeded;
+    }
 };
 
 pub const Metrics = struct {

@@ -130,8 +130,8 @@ pub const VerifyError = error{
 /// "pass X broke invariant Y in func #N block #B" diagnostic without
 /// hand-decoding the error.
 ///
-/// Thread-local — the verifier is single-threaded (one IR module at a
-/// time inside `runPasses`).
+/// Thread-local. When functions are verified on several threads, `pass_jobs.zig`
+/// moves the report that matters to the calling thread.
 pub const LastFailure = struct {
     kind: VerifyError = error.OutOfMemory, // sentinel, overwritten on real failure
     func_index: ?u32 = null,
@@ -907,8 +907,8 @@ fn checkSsaDominance(
 // ── Check 7: operand-width sanity (paranoid only) ───────────────────────
 
 /// Thread-local scratch used to format dynamic detail strings (e.g.
-/// "operand %3 has type v128, expected i32"). The single-threaded
-/// verifier guarantees no two checks share this buffer concurrently.
+/// "operand %3 has type v128, expected i32"). A thread
+/// verifies one function at a time, so no two checks share this buffer.
 threadlocal var detail_buf: [512]u8 = undefined;
 
 /// Build a dense `[]?ir.IrType` keyed by VReg. Params (vregs
@@ -1616,8 +1616,8 @@ const LoadForwardingChecker = struct {
     func: *const ir.IrFunction,
     func_index: u32,
     allocator: std.mem.Allocator,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const analysis.BlockLists,
+    predecessors: *const analysis.BlockLists,
     /// Generation-stamped marker, length == block count. A block stamped with
     /// the current `gen` reaches the current use block without passing through
     /// the current def block.
@@ -1755,9 +1755,9 @@ fn verifyLoadForwardingSoundness(
     if (n_blocks == 0) return;
 
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer analysis.freeBlockIdMap(&successors, allocator);
+    defer successors.deinit();
     var predecessors = try analysis.buildPredecessors(func, allocator);
-    defer analysis.freeBlockIdMap(&predecessors, allocator);
+    defer predecessors.deinit();
 
     const reach_stamp = try allocator.alloc(u32, n_blocks);
     defer allocator.free(reach_stamp);

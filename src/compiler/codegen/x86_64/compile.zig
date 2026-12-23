@@ -1654,6 +1654,10 @@ pub const CompileOptions = struct {
     /// eager text.
     lazy_entry_stubs: []const bool = &.{},
     guard_page_bounds_elision: bool = false,
+    /// Threads that may compile functions side by side, including the calling
+    /// one. More than one requires a thread-safe allocator. `control` and the
+    /// diagnostics above keep all work on the calling thread.
+    jobs: u32 = 1,
 };
 
 pub fn compileLazyEntryStub(local_idx: u32, uses_v128: bool, allocator: std.mem.Allocator) ![]u8 {
@@ -1697,6 +1701,73 @@ pub fn compileLazyEntryStub(local_idx: u32, uses_v128: bool, allocator: std.mem.
     try code.jmpReg(.rax);
 
     return code.bytes.toOwnedSlice(allocator);
+}
+
+const FunctionDiagnostics = struct {
+    timer: ?*codegen_timing.FuncTimer = null,
+    /// Receives the frame-attribution report; needs room for one more.
+    frame_reports: ?*std.ArrayList(PendingFrameAttribution) = null,
+    func_start: u32 = 0,
+};
+
+/// Compile local function `fi` into memory owned by `allocator`.
+pub fn compileForCache(
+    ir_module: *const ir.IrModule,
+    fi: usize,
+    ir_sha: [32]u8,
+    options: CompileOptions,
+    diagnostics: FunctionDiagnostics,
+    scratch: *ScratchArena,
+    allocator: std.mem.Allocator,
+) !codegen_cache.CachedFunction {
+    defer scratch.reset();
+    // A frame-attribution report outlives this call.
+    const func_allocator = if (diagnostics.frame_reports != null) allocator else scratch.allocator();
+    var result = try compileFunctionRAWithGlobalOffsetsTimed(
+        &ir_module.functions.items[fi],
+        ir_module.import_count,
+        ir_module.global_offsets orelse &.{},
+        func_allocator,
+        diagnostics.timer,
+        if (options.spill_metric.enabled) SpillMetricCtx{
+            .opts = options.spill_metric,
+            .module_idx = options.module_idx,
+            .func_idx = @intCast(fi),
+        } else null,
+        if (diagnostics.frame_reports != null) FrameAttributionCtx{
+            .output_prefix = options.frame_attribution.output_prefix.?,
+            .module_idx = options.module_idx,
+            .func_idx = @intCast(fi),
+            .cwasm_aot_version = options.frame_attribution.cwasm_aot_version,
+            .compiler_build_id = options.frame_attribution.compiler_build_id,
+        } else null,
+        .{
+            .cancel_points = options.cancel_points or ir_module.spawns_threads,
+            .native_fuel = options.native_fuel,
+            .fuel_points = options.fuel_points,
+            .guard_page_bounds_elision = options.guard_page_bounds_elision,
+            .func_types = ir_module.func_types.items,
+            .func_type_indices = ir_module.func_type_indices.items,
+            .global_types = ir_module.global_types,
+            .declared_results = simd_abi.funcResultTypesOpt(
+                ir_module.func_types.items,
+                ir_module.func_type_indices.items,
+                ir_module.import_count + @as(u32, @intCast(fi)),
+            ),
+        },
+    );
+    defer func_allocator.free(result.code);
+    defer func_allocator.free(result.call_patches);
+    if (result.frame_attribution) |*report| {
+        report.function_offset = diagnostics.func_start;
+        diagnostics.frame_reports.?.appendAssumeCapacity(report.*);
+    }
+    const call_patches = try allocator.alloc(codegen_cache.FuncCallPatch, result.call_patches.len);
+    errdefer allocator.free(call_patches);
+    for (result.call_patches, call_patches) |src, *dst| {
+        dst.* = .{ .patch_offset = @intCast(src.patch_offset), .target_func_idx = src.target_func_idx };
+    }
+    return .{ .ir_sha256 = ir_sha, .code = try allocator.dupe(u8, result.code), .call_patches = call_patches };
 }
 
 pub fn compileModuleCachedWithOptions(
@@ -1753,6 +1824,10 @@ pub fn compileModuleCachedWithOptions(
     var mod_reused: usize = 0;
     codegen_timing.printModuleBegin(ct, options.module_idx, func_count);
 
+    var ahead = try function_jobs.compileAhead(@This(), ir_module, reuse, allocator, options);
+    defer if (ahead) |*a| a.deinit();
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
     for (ir_module.functions.items, 0..) |func, fi| {
         if (options.control) |c| try c.function(&func);
         const func_start: u32 = @intCast(all_code.items.len);
@@ -1772,6 +1847,7 @@ pub fn compileModuleCachedWithOptions(
             else
                 try allocator.dupe(u8, &.{});
             errdefer allocator.free(stub);
+            if (options.control) |c| try c.code(all_code.items.len, stub.len);
             cache_funcs[fi] = .{
                 .ir_sha256 = codegen_cache.hashFunction(&func),
                 .code = stub,
@@ -1784,6 +1860,7 @@ pub fn compileModuleCachedWithOptions(
 
         var hash_ns: u64 = 0;
         const ir_sha = blk: {
+            if (ahead) |*a| break :blk a.functions[fi].ir_sha256;
             if (ct_live) {
                 const t0 = codegen_timing.nowNs();
                 const sha = codegen_cache.hashFunction(&func);
@@ -1794,124 +1871,45 @@ pub fn compileModuleCachedWithOptions(
             break :blk codegen_cache.hashFunction(&func);
         };
 
-        // Cache lookup: by function position AND ir_sha256. Position
-        // alone is unsafe because two same-shape modules could share
-        // sha256 for fn[3] but reuse against a different module's fn[3]
-        // would still be wrong. Position is fine here because the
-        // outer epoch check (in the caller) guarantees `func_count`
-        // and codegen-relevant module metadata match before any
-        // per-fn reuse is considered.
-        var reused = false;
-        var hit_code: []const u8 = undefined;
-        var hit_patches: []const codegen_cache.FuncCallPatch = undefined;
-        if (!frame_attr_live) {
-            if (reuse) |r| {
-                if (fi < r.functions.len and
-                    std.mem.eql(u8, &r.functions[fi].ir_sha256, &ir_sha))
-                {
-                    hit_code = r.functions[fi].code;
-                    hit_patches = r.functions[fi].call_patches;
-                    reused = true;
-                }
-            }
-        }
-
-        var cache_code_owned: []u8 = undefined;
-        var cache_patches_owned: []codegen_cache.FuncCallPatch = undefined;
-
+        const hit = if (frame_attr_live) null else codegen_cache.findReusable(reuse, fi, &ir_sha);
+        const reused = hit != null;
         var compile_ns: u64 = 0;
         var func_timer: ?codegen_timing.FuncTimer = null;
-
-        if (reused) {
+        const entry = if (hit) |h|
             // Dup so the new cache owns its own memory independent of
             // the `reuse` lifetime.
-            cache_code_owned = try allocator.dupe(u8, hit_code);
-            errdefer allocator.free(cache_code_owned);
-            cache_patches_owned = try allocator.dupe(codegen_cache.FuncCallPatch, hit_patches);
-            errdefer allocator.free(cache_patches_owned);
-            try all_code.appendSlice(allocator, hit_code);
-            for (hit_patches) |p| {
-                try global_call_patches.append(allocator, .{
-                    .patch_offset = @as(usize, func_start) + @as(usize, p.patch_offset),
-                    .target_func_idx = p.target_func_idx,
-                });
-            }
-            stats.reused += 1;
-            mod_reused += 1;
-        } else {
+            try h.clone(allocator)
+        else if (ahead) |*a|
+            try a.take(fi)
+        else fresh: {
             if (ct_live) func_timer = codegen_timing.FuncTimer.start();
             const compile_t0: u64 = if (ct_live) codegen_timing.nowNs() else 0;
-            var result = try compileFunctionRAWithGlobalOffsetsTimed(
-                &func,
-                ir_module.import_count,
-                ir_module.global_offsets orelse &.{},
-                allocator,
-                if (func_timer) |*ft| ft else null,
-                if (options.spill_metric.enabled) SpillMetricCtx{
-                    .opts = options.spill_metric,
-                    .module_idx = options.module_idx,
-                    .func_idx = @intCast(fi),
-                } else null,
-                if (frame_attr_live) FrameAttributionCtx{
-                    .output_prefix = options.frame_attribution.output_prefix.?,
-                    .module_idx = options.module_idx,
-                    .func_idx = @intCast(fi),
-                    .cwasm_aot_version = options.frame_attribution.cwasm_aot_version,
-                    .compiler_build_id = options.frame_attribution.compiler_build_id,
-                } else null,
-                .{
-                    .cancel_points = options.cancel_points or ir_module.spawns_threads,
-                    .native_fuel = options.native_fuel,
-                    .fuel_points = options.fuel_points,
-                    .guard_page_bounds_elision = options.guard_page_bounds_elision,
-                    .func_types = ir_module.func_types.items,
-                    .func_type_indices = ir_module.func_type_indices.items,
-                    .global_types = ir_module.global_types,
-                    .declared_results = simd_abi.funcResultTypesOpt(
-                        ir_module.func_types.items,
-                        ir_module.func_type_indices.items,
-                        ir_module.import_count + @as(u32, @intCast(fi)),
-                    ),
-                },
-            );
-            errdefer allocator.free(result.code);
-            if (result.frame_attribution) |report_value| {
-                var report = report_value;
-                report.function_offset = func_start;
-                frame_reports.appendAssumeCapacity(report);
-                result.frame_attribution = null;
-            }
+            const fresh = try compileForCache(ir_module, fi, ir_sha, options, .{
+                .timer = if (func_timer) |*ft| ft else null,
+                .frame_reports = if (frame_attr_live) &frame_reports else null,
+                .func_start = func_start,
+            }, &scratch, allocator);
             if (ct_live) {
                 compile_ns = codegen_timing.nowNs() -| compile_t0;
                 mod_compile_ns += compile_ns;
             }
-            // `result.code` and `result.call_patches` are owned here.
-            // Convert internal CallPatch → public FuncCallPatch and
-            // hand both to the cache slot.
-            defer allocator.free(result.call_patches);
-            const new_patches = try allocator.alloc(codegen_cache.FuncCallPatch, result.call_patches.len);
-            errdefer allocator.free(new_patches);
-            for (result.call_patches, new_patches) |src, *dst| {
-                dst.* = .{
-                    .patch_offset = @intCast(src.patch_offset),
-                    .target_func_idx = src.target_func_idx,
-                };
-            }
-            cache_code_owned = result.code;
-            cache_patches_owned = new_patches;
-            if (options.control) |c| {
-                if (result.code.len > c.max_code_bytes or all_code.items.len > c.max_code_bytes - result.code.len)
-                    return error.CodeLimitExceeded;
-            }
-            try all_code.appendSlice(allocator, result.code);
-            for (result.call_patches) |patch| {
-                try global_call_patches.append(allocator, .{
-                    .patch_offset = func_start + patch.patch_offset,
-                    .target_func_idx = patch.target_func_idx,
-                });
-            }
+            break :fresh fresh;
+        };
+        errdefer entry.deinit(allocator);
+        if (options.control) |c| try c.code(all_code.items.len, entry.code.len);
+        if (reused) {
+            stats.reused += 1;
+            mod_reused += 1;
+        } else {
             stats.recompiled += 1;
             mod_compiled += 1;
+        }
+        try all_code.appendSlice(allocator, entry.code);
+        for (entry.call_patches) |p| {
+            try global_call_patches.append(allocator, .{
+                .patch_offset = @as(usize, func_start) + @as(usize, p.patch_offset),
+                .target_func_idx = p.target_func_idx,
+            });
         }
 
         if (ct_live) {
@@ -1920,7 +1918,7 @@ pub fn compileModuleCachedWithOptions(
                     .module_idx = options.module_idx,
                     .func_idx = @intCast(fi),
                     .blocks = func.blocks.items.len,
-                    .insts = countInstructions(&func),
+                    .insts = analysis.countInstructions(&func),
                     .reused = reused,
                     .hash_ns = hash_ns,
                     .total_ns = compile_ns,
@@ -1931,11 +1929,7 @@ pub fn compileModuleCachedWithOptions(
             }
         }
 
-        cache_funcs[fi] = .{
-            .ir_sha256 = ir_sha,
-            .code = cache_code_owned,
-            .call_patches = cache_patches_owned,
-        };
+        cache_funcs[fi] = entry;
         cache_init += 1;
     }
 
@@ -1985,19 +1979,16 @@ pub fn compileModuleCachedWithOptions(
 
 /// Sum of instructions across all blocks — reported in codegen timing
 /// lines so monster functions are easy to spot (#778).
-fn countInstructions(func: *const ir.IrFunction) usize {
-    var n: usize = 0;
-    for (func.blocks.items) |block| n += block.instructions.items.len;
-    return n;
-}
-
 pub const CompileResultCached = codegen_cache.CompileResultCached;
 
 // ── Register-Allocated Compilation ────────────────────────────────────
 
+const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
+const function_jobs = @import("../function_jobs.zig");
 const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
 const local_init = @import("../../ir/local_init.zig");
+const VRegMap = @import("../../ir/vreg_map.zig").VRegMap;
 const range_split = @import("../../ir/range_split.zig");
 
 /// x86-64 allocatable GPR set: rdx(2), rsi(6), rdi(7), r8(8), r9(9),
@@ -2378,14 +2369,14 @@ fn vregsInterfereX86(
     u: ir.VReg,
     v: ir.VReg,
     func: *const ir.IrFunction,
-    liveness: *const std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness: *const analysis.Liveness,
 ) bool {
     if (u == v) return false;
-    for (func.blocks.items, 0..) |block, bid| {
-        const bl = liveness.get(@intCast(bid)) orelse continue;
-        if (bl.live_in.contains(u) and bl.live_in.contains(v)) return true;
-
-        const insts = block.instructions.items;
+    if (liveness.bothLiveIn(u, v)) return true;
+    var shared = liveness.sharedBlocks(u, v);
+    while (shared.next()) |bid| {
+        const bl = liveness.get(bid).?;
+        const insts = func.blocks.items[bid].instructions.items;
         var maybe_equiv_copy_idx: ?usize = null;
         for (insts, 0..) |inst, c_idx| {
             if (inst.op == .parallel_copy) {
@@ -2468,7 +2459,7 @@ fn coalesceX86Moves(
     ranges: []const analysis.LiveRange,
     copy_hints: []const regalloc.CopyHint,
     func_opt: ?*const ir.IrFunction,
-    liveness_opt_ptr: ?*?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness_opt_ptr: ?*?analysis.Liveness,
 ) !void {
     if (copy_hints.len == 0) return;
 
@@ -2528,7 +2519,7 @@ fn coalesceX86Moves(
             to_reg: regalloc.PhysReg,
             allow_partner_overlap: bool,
             f_opt: ?*const ir.IrFunction,
-            lv_opt_ptr: ?*?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+            lv_opt_ptr: ?*?analysis.Liveness,
         ) !bool {
             const moving_ridx = ridx_map.get(moving_vreg) orelse return false;
             const moving_range = rngs[moving_ridx];
@@ -3818,9 +3809,13 @@ fn buildFrameAttribution(
 /// operand uses of `v_outer` inside `loop.blocks` to `v_loop`. Because `v_loop`
 /// is live only across `[ph_end .. loop_end]` (zero call clobbers), linear
 /// scan allocates `v_loop` to a caller-saved register for the entire loop.
+///
+/// If this has to solve liveness for `func_in`, the solution is left in
+/// `liveness_out` for the caller to own.
 fn localizeCallFreeLoopInvariants(
     func_in: *const ir.IrFunction,
     block_order: []const ir.BlockId,
+    liveness_out: *?analysis.Liveness,
     allocator: std.mem.Allocator,
 ) !?ir.IrFunction {
     if (comptime builtin.os.tag == .windows) return null;
@@ -3873,9 +3868,9 @@ fn localizeCallFreeLoopInvariants(
     }
     if (!has_candidate_loop) return null;
 
-    var vreg_types = std.AutoHashMap(ir.VReg, ir.IrType).init(allocator);
+    var vreg_types = VRegMap(ir.IrType).initHint(allocator, func_in.next_vreg);
     defer vreg_types.deinit();
-    var is_const = std.AutoHashMap(ir.VReg, void).init(allocator);
+    var is_const = VRegMap(void).initHint(allocator, func_in.next_vreg);
     defer is_const.deinit();
 
     for (func_in.blocks.items) |*blk| {
@@ -3898,12 +3893,7 @@ fn localizeCallFreeLoopInvariants(
     }
 
     var clobbers: std.ArrayList(regalloc.ClobberPoint) = .empty;
-    defer {
-        for (clobbers.items) |*cp| {
-            if (cp.live_vregs) |*bs| bs.deinit(allocator);
-        }
-        clobbers.deinit(allocator);
-    }
+    defer clobbers.deinit(allocator);
     {
         var pos: u32 = 0;
         for (block_order) |bid| {
@@ -3919,22 +3909,23 @@ fn localizeCallFreeLoopInvariants(
         }
     }
     if (clobbers.items.len == 0) return null;
-    try analysis.populateClobberLiveVregs(func_in, block_order, clobbers.items, allocator);
-
-    var clobber_spanning_vregs = std.AutoHashMap(ir.VReg, void).init(allocator);
-    defer clobber_spanning_vregs.deinit();
-    for (clobbers.items) |cp| {
-        if (cp.live_vregs) |bs| {
-            var bit_it = bs.iterator(.{});
-            while (bit_it.next()) |bit_idx| {
-                const v: ir.VReg = @intCast(bit_idx);
-                if (is_const.contains(v)) continue;
-                const ty = vreg_types.get(v) orelse continue;
-                if (ty == .i32 or ty == .i64) {
-                    try clobber_spanning_vregs.put(v, {});
-                }
-            }
+    liveness_out.* = try analysis.computeLiveness(func_in, allocator);
+    var spanning = try std.DynamicBitSetUnmanaged.initEmpty(allocator, liveness_out.*.?.nvregs);
+    defer spanning.deinit(allocator);
+    try analysis.visitClobberLiveSets(func_in, &liveness_out.*.?, block_order, clobbers.items, allocator, &spanning, struct {
+        fn merge(all: *std.DynamicBitSetUnmanaged, _: usize, live: std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void {
+            all.setUnion(live);
         }
+    }.merge);
+
+    var clobber_spanning_vregs = VRegMap(void).initHint(allocator, func_in.next_vreg);
+    defer clobber_spanning_vregs.deinit();
+    var bit_it = spanning.iterator(.{});
+    while (bit_it.next()) |bit_idx| {
+        const v: ir.VReg = @intCast(bit_idx);
+        if (is_const.contains(v)) continue;
+        const ty = vreg_types.get(v) orelse continue;
+        if (ty == .i32 or ty == .i64) try clobber_spanning_vregs.put(v, {});
     }
     if (clobber_spanning_vregs.count() <= x86_64_callee_saved_indices.len) return null;
 
@@ -4050,7 +4041,7 @@ fn localizeCallFreeLoopInvariants(
 
         const UseCollector = struct {
             loop_defs_ptr: *const std.AutoHashMap(ir.VReg, void),
-            clobber_spanning_ptr: *const std.AutoHashMap(ir.VReg, void),
+            clobber_spanning_ptr: *const VRegMap(void),
             seen_ptr: *std.AutoHashMap(ir.VReg, void),
             list_ptr: *std.ArrayList(ir.VReg),
             alloc: std.mem.Allocator,
@@ -4170,14 +4161,26 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     // Setup span: block ordering + const-fold table + clobber/hint walk.
     if (timer) |t| t.begin();
 
+    // Codegen never adds blocks or edges, so its analyses can share one CFG.
+    var cfg_cache = analysis.CfgAnalysisCache.init(allocator);
+    defer cfg_cache.deinit();
+    var cfg_cache_scope = analysis.pushCfgAnalysisCache(&cfg_cache);
+    defer cfg_cache_scope.deinit();
+
     // Compute block emission order ONCE, before anything that uses global
     // instruction numbering. Clobber points, live ranges, and code emission
     // all must use THIS order (same fix as aarch64 — see PR #195 / #203).
     const block_order = try passes.reorderBlocks(func_in, allocator);
     defer allocator.free(block_order);
 
-    var localized_func = try localizeCallFreeLoopInvariants(func_in, block_order, allocator);
+    var liveness_opt: ?analysis.Liveness = null;
+    defer if (liveness_opt) |*lv| lv.deinit();
+    var localized_func = try localizeCallFreeLoopInvariants(func_in, block_order, &liveness_opt, allocator);
     defer if (localized_func) |*lf| lf.deinit();
+    if (localized_func != null) if (liveness_opt) |*lv| {
+        lv.deinit();
+        liveness_opt = null;
+    };
     const func: *const ir.IrFunction = if (localized_func) |*lf| lf else func_in;
 
     var const_vals = try buildConstVals(func, allocator);
@@ -4355,7 +4358,8 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     // allocate registers with constant rematerialization (#542, #798).
     if (timer) |t| t.end(.setup);
     if (timer) |t| t.begin();
-    const live_ranges = try analysis.computeLiveRangesWithOrder(func, block_order, allocator);
+    if (liveness_opt == null) liveness_opt = try analysis.computeLiveness(func, allocator);
+    const live_ranges = try analysis.computeLiveRangesFrom(func, &liveness_opt.?, block_order, allocator);
     defer allocator.free(live_ranges);
     var alloc_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
     defer alloc_live_ranges.deinit(allocator);
@@ -4369,15 +4373,6 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             alloc_live_ranges.appendAssumeCapacity(range);
         }
     }
-    var liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-    defer if (liveness_opt) |*lv| {
-        var it = lv.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        lv.deinit();
-    };
     {
         var range_by_vreg = std.AutoHashMap(ir.VReg, analysis.LiveRange).init(allocator);
         defer range_by_vreg.deinit();
@@ -4455,9 +4450,6 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                                 }
                             }
                             if (!pair_conflict) {
-                                if (liveness_opt == null) {
-                                    liveness_opt = try analysis.computeLiveness(func, allocator);
-                                }
                                 if (!vregsInterfereX86(p.dst, p.src, func, &liveness_opt.?)) {
                                     allow_overlap = true;
                                     is_cross_block_overlap = true;
@@ -4498,7 +4490,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         try copy_hints.appendSlice(allocator, normal_pc_hints.items);
     }
     if (clobber_points.items.len > 0) {
-        try analysis.populateClobberLiveVregs(func, block_order, clobber_points.items, allocator);
+        try analysis.populateClobberLiveVregsFrom(func, &liveness_opt.?, block_order, clobber_points.items, allocator);
     }
     if (timer) |t| t.end(.liveness);
     if (timer) |t| t.begin();
@@ -4543,7 +4535,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             for (v128_clobbers.items) |*cp| if (cp.live_vregs) |*bs| bs.deinit(allocator);
             v128_clobbers.deinit(allocator);
         }
-        if (v128_clobbers.items.len > 0) try analysis.populateClobberLiveVregs(func, block_order, v128_clobbers.items, allocator);
+        if (v128_clobbers.items.len > 0) try analysis.populateClobberLiveVregsFrom(func, &liveness_opt.?, block_order, v128_clobbers.items, allocator);
         v128_alloc_opt = try regalloc.allocateFromRanges(allocator, simd_abi.v128RegSet(v128_spill_base), v128_clobbers.items, v128_live_ranges.items);
     }
     if (timer) |t| t.end(.regalloc);
@@ -4987,7 +4979,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             .module_idx = sc.module_idx,
             .func_idx = sc.func_idx,
             .func_name = func.name orelse "<anon>",
-            .insts = countInstructions(func),
+            .insts = analysis.countInstructions(func),
             .clobbers = @intCast(clobber_points.items.len),
             .spill_count = alloc_result.spill_count,
             .metric = spill_metric_value.?,
@@ -11800,7 +11792,9 @@ test "VmCtx layout: call-free loop localizes call-spanning outer VRegs into regi
 
     const block_order = try passes.reorderBlocks(&func, allocator);
     defer allocator.free(block_order);
-    var localized_opt = try localizeCallFreeLoopInvariants(&func, block_order, allocator);
+    var liveness: ?analysis.Liveness = null;
+    defer if (liveness) |*lv| lv.deinit();
+    var localized_opt = try localizeCallFreeLoopInvariants(&func, block_order, &liveness, allocator);
     defer if (localized_opt) |*lf| lf.deinit();
     try std.testing.expect(localized_opt != null);
     const localized = &localized_opt.?;

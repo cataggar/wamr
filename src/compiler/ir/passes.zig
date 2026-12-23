@@ -12,152 +12,19 @@ const alias_class = @import("alias_class.zig");
 const test_interp = @import("interp.zig");
 const deadStoreElimination = @import("dead_store_elimination.zig").deadStoreElimination;
 const trap_order = @import("trap_order.zig");
+pub const deadCodeElimination = @import("dead_code.zig").deadCodeElimination;
+pub const deadCodeAndLocalSetCleanup = @import("dead_code.zig").deadCodeAndLocalSetCleanup;
+const VRegMap = @import("vreg_map.zig").VRegMap;
+const vreg_rewrite = @import("vreg_rewrite.zig");
+const DeferredRewrites = vreg_rewrite.DeferredRewrites;
+const ValueTable = @import("value_table.zig").ValueTable;
+const PassGate = @import("pass_gate.zig").PassGate;
+const OpSet = @import("pass_gate.zig").OpSet;
+const ScratchArena = @import("../scratch_arena.zig").ScratchArena;
 const verifier = @import("verifier.zig");
+const pass_jobs = @import("pass_jobs.zig");
 
-pub const LoadKey = alias_class.LoadKey;
-
-/// Stack of per-dominator-level load value caches, shared by
-/// `commonSubexprElimination`, `globalValueNumbering`, and
-/// `forwardRedundantLoadsDominator` when handling `load` / `local_get` /
-/// `local_set` (issue #541).
-///
-/// Each frame keeps split memory/local maps. Memory entries carry the
-/// frame's memory epoch from the time they were recorded; memory stores bump
-/// the epoch in every active frame instead of scanning/removing entries.
-/// Lookup walks top→bottom (innermost scope wins) and ignores memory entries
-/// whose recorded epoch no longer matches the frame epoch. `local_set`
-/// invalidates only matching local-map entries. Barriers (calls, atomics,
-/// bulk-memory) clear both maps in every active frame.
-///
-/// Sibling-dominator-branch handling has two cases:
-///   * STORES bump memory epochs only in frames on the current DFS path.
-///     Popped sibling frames are not revisited or mutated.
-///   * BARRIERS on a sibling branch must wipe ancestor frames too,
-///     since a merge block dominated by the branch head IS reachable
-///     via the barrier-containing branch on some execution path
-///     (issue #719). To make `clearAll` see the right frames at the
-///     right time, callers walk dom-tree children through
-///     `BarrierOrderedDomChildren` so barrier subtrees are visited
-///     before their non-barrier siblings.
-pub const LoadFrameStack = struct {
-    const LoadEpoch = u64;
-
-    const MemEntry = struct {
-        vreg: ir.VReg,
-        epoch: LoadEpoch,
-    };
-
-    const Frame = struct {
-        mem: std.AutoHashMap(alias_class.MemKey, MemEntry),
-        locals: std.AutoHashMap(u32, ir.VReg),
-        mem_epoch: LoadEpoch = 0,
-
-        fn init(alloc: std.mem.Allocator) Frame {
-            return .{
-                .mem = std.AutoHashMap(alias_class.MemKey, MemEntry).init(alloc),
-                .locals = std.AutoHashMap(u32, ir.VReg).init(alloc),
-            };
-        }
-
-        fn deinit(self: *Frame) void {
-            self.mem.deinit();
-            self.locals.deinit();
-        }
-
-        fn bumpMemEpoch(self: *Frame) void {
-            if (self.mem_epoch == std.math.maxInt(LoadEpoch)) {
-                self.mem.clearRetainingCapacity();
-                self.mem_epoch = 0;
-            } else {
-                self.mem_epoch += 1;
-            }
-        }
-
-        fn clearAll(self: *Frame) void {
-            self.mem.clearRetainingCapacity();
-            self.locals.clearRetainingCapacity();
-            self.mem_epoch = 0;
-        }
-    };
-
-    frames: std.ArrayList(Frame),
-    alloc: std.mem.Allocator,
-
-    pub fn init(alloc: std.mem.Allocator) LoadFrameStack {
-        return .{
-            .frames = .empty,
-            .alloc = alloc,
-        };
-    }
-
-    pub fn deinit(self: *LoadFrameStack) void {
-        for (self.frames.items) |*f| f.deinit();
-        self.frames.deinit(self.alloc);
-    }
-
-    pub fn push(self: *LoadFrameStack) !void {
-        try self.frames.append(self.alloc, Frame.init(self.alloc));
-    }
-
-    pub fn pop(self: *LoadFrameStack) void {
-        var f = self.frames.pop().?;
-        f.deinit();
-    }
-
-    /// Search top→bottom for a current binding of `key`.
-    pub fn lookup(self: *LoadFrameStack, key: LoadKey) ?ir.VReg {
-        switch (key) {
-            .mem => |mem_key| {
-                var i = self.frames.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const frame = &self.frames.items[i];
-                    if (frame.mem.get(mem_key)) |entry| {
-                        if (entry.epoch == frame.mem_epoch) return entry.vreg;
-                    }
-                }
-                return null;
-            },
-            .local => |idx| {
-                var i = self.frames.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (self.frames.items[i].locals.get(idx)) |v| return v;
-                }
-                return null;
-            },
-        }
-    }
-
-    /// Add `(key -> vreg)` to the current (top) frame.
-    pub fn record(self: *LoadFrameStack, key: LoadKey, vreg: ir.VReg) !void {
-        const frame = &self.frames.items[self.frames.items.len - 1];
-        switch (key) {
-            .mem => |mem_key| try frame.mem.put(mem_key, .{ .vreg = vreg, .epoch = frame.mem_epoch }),
-            .local => |idx| try frame.locals.put(idx, vreg),
-        }
-    }
-
-    /// Invalidate memory entries in every active frame by bumping each frame's
-    /// memory epoch. `.local` entries are never affected.
-    pub fn invalidateMem(self: *LoadFrameStack, _: anytype) !void {
-        for (self.frames.items) |*frame| {
-            frame.bumpMemEpoch();
-        }
-    }
-
-    /// Drop `.local = idx` from every active frame.
-    pub fn invalidateLocal(self: *LoadFrameStack, idx: u32) void {
-        for (self.frames.items) |*frame| {
-            _ = frame.locals.remove(idx);
-        }
-    }
-
-    /// Coarse barrier (call, atomic, bulk-memory): clear all frames.
-    pub fn clearAll(self: *LoadFrameStack) void {
-        for (self.frames.items) |*frame| frame.clearAll();
-    }
-};
+pub const LoadFrameStack = @import("load_frames.zig").LoadFrameStack;
 
 /// Returns true iff `op` is a coarse barrier that invalidates every
 /// load (memory + local) tracked by the dominator-scoped CSE/GVN.
@@ -241,8 +108,8 @@ pub const LoadForwardingDomWalkInstructionResult = enum {
 fn loadForwardCrossesEffect(
     a: ir.BlockId,
     d: ir.BlockId,
-    successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    successors: *const analysis.BlockLists,
+    predecessors: *const analysis.BlockLists,
     effect: []const bool,
     fwd_stamp: []u32,
     bwd_stamp: []u32,
@@ -360,17 +227,17 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
             // the gap by verifying, at each forward, that no effecting block
             // lies on any CFG path between the value's defining block and the
             // use block (loop back-edges included).
-            var owned_successors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-            defer if (owned_successors) |*succs| analysis.freeBlockIdMap(succs, allocator);
-            const successors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+            var owned_successors: ?analysis.BlockLists = null;
+            defer if (owned_successors) |*succs| succs.deinit();
+            const successors: *const analysis.BlockLists = if (cfg_cache) |cache|
                 try cache.getSuccessors(func)
             else blk: {
                 owned_successors = try analysis.buildSuccessors(func, allocator);
                 break :blk &owned_successors.?;
             };
-            var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-            defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-            const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+            var owned_predecessors: ?analysis.BlockLists = null;
+            defer if (owned_predecessors) |*preds| preds.deinit();
+            const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
                 try cache.getPredecessors(func)
             else blk: {
                 owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -462,7 +329,7 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
                                 if (comptime @hasDecl(Visitor, "canonicalizeVReg")) {
                                     key_ld.base = visitor.canonicalizeVReg(key_ld.base);
                                 }
-                                const key: LoadKey = .{ .mem = alias_class.memKeyFromLoad(key_ld, inst.type) };
+                                const key = alias_class.memKeyFromLoad(key_ld, inst.type);
                                 const held_opt = load_frames.lookup(key);
                                 // #743: only forward when no aliasing memory
                                 // effect lies on any CFG path between the
@@ -509,11 +376,9 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
                                 }
                             }
                         },
-                        .store => |st| try load_frames.invalidateMem(st),
-                        .v128_store => |st| try load_frames.invalidateMem(alias_class.storeRangeFromV128Store(st)),
-                        .v128_store_lane => |st| try load_frames.invalidateMem(alias_class.storeRangeFromV128StoreLane(st)),
+                        .store, .v128_store, .v128_store_lane => load_frames.invalidate(),
                         else => {
-                            if (opIsLoadBarrier(inst.op)) load_frames.clearAll();
+                            if (opIsLoadBarrier(inst.op)) load_frames.invalidate();
                         },
                     }
 
@@ -547,7 +412,7 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
 /// (`commonSubexprElimination`, `globalValueNumbering`,
 /// `forwardRedundantLoadsDominator`):
 ///
-///   * A barrier's `clearAll` only invalidates frames that are
+///   * A barrier's invalidation only reaches frames that are
 ///     currently on the DFS stack at the moment the barrier
 ///     executes.
 ///   * If we visit a non-barrier sibling subtree BEFORE its
@@ -571,8 +436,8 @@ pub fn LoadForwardingDomWalk(comptime Visitor: type) type {
 /// without going through sib. Without this reordering, DFS visits
 /// `tail` before `sib` (tail has the higher block-id and is pushed
 /// later), forwards `v_tail` ← `v_dom`, and only later visits
-/// `sib` whose `clearAll` is now too late. After this reordering
-/// we visit `sib` first; its `clearAll` wipes entry's frame; then
+/// `sib` whose invalidation is now too late. After this reordering
+/// we visit `sib` first; its invalidation wipes entry's frame; then
 /// when `tail` is visited the cached `v_dom` is gone and `v_tail`
 /// is kept.
 ///
@@ -654,94 +519,10 @@ pub const CompileOptions = struct {
     enable_loop_unroll: bool = true,
 };
 
-// ── Use-Def Analysis ────────────────────────────────────────────────────────
-
-/// Tracks which instructions define and use each VReg.
-pub const UseDefInfo = struct {
-    /// Index of the instruction that defines this VReg (in the block's instruction list).
-    def_inst: ?usize = null,
-    /// Number of instructions that use this VReg as an operand.
-    use_count: u32 = 0,
-};
-
-/// Build use-def information for all VRegs in a function.
-pub fn buildUseDef(func: *const ir.IrFunction, allocator: std.mem.Allocator) !std.AutoHashMap(ir.VReg, UseDefInfo) {
-    var info = std.AutoHashMap(ir.VReg, UseDefInfo).init(allocator);
-
-    for (func.blocks.items) |block| {
-        for (block.instructions.items, 0..) |inst, idx| {
-            // Record definition
-            if (inst.dest) |dest| {
-                const entry = try info.getOrPut(dest);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
-                entry.value_ptr.def_inst = idx;
-            }
-            // Count uses from bounded list (most instructions)
-            const used_vregs = getUsedVRegs(inst);
-            for (used_vregs.slice()) |vreg| {
-                const entry = try info.getOrPut(vreg);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
-                entry.value_ptr.use_count += 1;
-            }
-            // Count uses from unbounded VReg lists (call args, ret_multi)
-            switch (inst.op) {
-                .call => |cl| {
-                    for (cl.args) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .call_indirect => |ci| {
-                    const ei_entry = try info.getOrPut(ci.elem_idx);
-                    if (!ei_entry.found_existing) ei_entry.value_ptr.* = .{};
-                    ei_entry.value_ptr.use_count += 1;
-                    for (ci.args) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .call_ref => |cr| {
-                    const fr_entry = try info.getOrPut(cr.func_ref);
-                    if (!fr_entry.found_existing) fr_entry.value_ptr.* = .{};
-                    fr_entry.value_ptr.use_count += 1;
-                    for (cr.args) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .ret_multi => |vregs| {
-                    for (vregs) |vreg| {
-                        const entry = try info.getOrPut(vreg);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .phi => |edges| {
-                    for (edges) |edge| {
-                        const entry = try info.getOrPut(edge.val);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                .parallel_copy => |pairs| {
-                    for (pairs) |p| {
-                        const entry = try info.getOrPut(p.src);
-                        if (!entry.found_existing) entry.value_ptr.* = .{};
-                        entry.value_ptr.use_count += 1;
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-    return info;
-}
+// ── Operand Queries ─────────────────────────────────────────────────────────
 
 /// Extract all VRegs used as operands by an instruction.
-fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
+pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
     var list = BoundedVRegList{};
     switch (inst.op) {
         .iconst_32, .iconst_64, .fconst_32, .fconst_64, .v128_const => {},
@@ -990,7 +771,7 @@ fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
         .br_table => |bt| list.append(bt.index),
         .ret => |maybe_vreg| if (maybe_vreg) |v| list.append(v),
         .ret_multi => {}, // multi-return VRegs handled separately (unbounded)
-        .call => {}, // call args handled separately in buildUseDef (unbounded)
+        .call => {}, // call args handled separately by callers (unbounded)
         .call_indirect => {}, // same
         .call_ref => {}, // same
         .call_result => {},
@@ -1090,7 +871,7 @@ const BoundedVRegList = struct {
         }
     }
 
-    fn slice(self: *const BoundedVRegList) []const ir.VReg {
+    pub fn slice(self: *const BoundedVRegList) []const ir.VReg {
         return self.items[0..self.len];
     }
 };
@@ -1117,7 +898,7 @@ pub fn replaceVRegCount(func: *ir.IrFunction, old: ir.VReg, new: ir.VReg) u32 {
     return replacements;
 }
 
-pub const VRegAliasMap = std.AutoHashMap(ir.VReg, ir.VReg);
+pub const VRegAliasMap = VRegMap(ir.VReg);
 
 fn canonicalVReg(aliases: *const VRegAliasMap, vreg: ir.VReg) ir.VReg {
     var cur = vreg;
@@ -1236,13 +1017,13 @@ pub fn countUsesOfVReg(func: *const ir.IrFunction, vreg: ir.VReg) u32 {
 /// large functions. The tally mirrors `countUsesInInst` exactly, so
 /// `useCounts.get(v) orelse 0` equals `countUsesOfVReg(func, v)` for the
 /// function in its current (unmutated) state.
-pub const VRegUseCounts = std.AutoHashMap(ir.VReg, u32);
+pub const VRegUseCounts = VRegMap(u32);
 
 pub fn buildVRegUseCounts(
     func: *const ir.IrFunction,
     allocator: std.mem.Allocator,
 ) !VRegUseCounts {
-    var counts = VRegUseCounts.init(allocator);
+    var counts = VRegUseCounts.initHint(allocator, func.next_vreg);
     errdefer counts.deinit();
 
     for (func.blocks.items) |block| {
@@ -1766,8 +1547,10 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
 /// Evaluate operations on constant operands at compile time.
 pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
+    var rewrites = DeferredRewrites.init(func, allocator);
+    defer rewrites.deinit();
 
     for (func.blocks.items) |*block| {
         for (block.instructions.items) |*inst| {
@@ -1805,8 +1588,10 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                 .rem_u,
                 => |bin| {
                     const dest = inst.dest orelse continue;
-                    const maybe_lhs = constants.get(bin.lhs);
-                    const maybe_rhs = constants.get(bin.rhs);
+                    const lhs = rewrites.resolve(bin.lhs);
+                    const rhs = rewrites.resolve(bin.rhs);
+                    const maybe_lhs = constants.get(lhs);
+                    const maybe_rhs = constants.get(rhs);
 
                     // Try full constant folding first.
                     if (maybe_lhs != null and maybe_rhs != null) {
@@ -1827,8 +1612,8 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     }
 
                     // Algebraic identities: reduce to a single-operand copy.
-                    if (algebraicIdentity(inst.op, maybe_lhs, maybe_rhs, inst.type, bin.lhs, bin.rhs)) |keep| {
-                        replaceVReg(func, dest, keep);
+                    if (algebraicIdentity(inst.op, maybe_lhs, maybe_rhs, inst.type, lhs, rhs)) |keep| {
+                        try rewrites.record(func, dest, keep);
                         // Turn into a dead iconst; DCE will remove it on the
                         // next pipeline iteration.
                         inst.op = .{ .iconst_32 = 0 };
@@ -1836,7 +1621,7 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     }
                 },
                 .eqz => |vreg| {
-                    const val = constants.get(vreg) orelse continue;
+                    const val = constants.get(rewrites.resolve(vreg)) orelse continue;
                     const result: i64 = if (val == 0) 1 else 0;
                     if (inst.dest) |d| {
                         try constants.put(d, result);
@@ -1846,9 +1631,9 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                 },
                 .select => |sel| {
                     const dest = inst.dest orelse continue;
-                    const cond = constants.get(sel.cond) orelse continue;
-                    const pick = if (cond != 0) sel.if_true else sel.if_false;
-                    replaceVReg(func, dest, pick);
+                    const cond = constants.get(rewrites.resolve(sel.cond)) orelse continue;
+                    const pick = rewrites.resolve(if (cond != 0) sel.if_true else sel.if_false);
+                    try rewrites.record(func, dest, pick);
                     inst.op = if (inst.type == .v128) .{ .v128_const = 0 } else .{ .iconst_32 = 0 };
                     changed = true;
                 },
@@ -1856,6 +1641,7 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
             }
         }
     }
+    rewrites.flush(func);
     return changed;
 }
 
@@ -2029,7 +1815,7 @@ fn powerOfTwoShift(c: i64, ir_type: ir.IrType) ?u6 {
 /// unused).
 pub fn strengthReduceMul(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2168,7 +1954,7 @@ fn shiftPlusMinusOne(c: i64, ir_type: ir.IrType) ?ShiftAddKind {
 /// win vs `imul`.
 pub fn strengthReduceMulShiftAdd(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2264,8 +2050,8 @@ const LeaShlInfo = struct { idx: ir.VReg, scale: u8 };
 /// and folding it here would only churn the IR.
 fn matchLeaShl(
     block: *ir.BasicBlock,
-    defs: *const std.AutoHashMap(ir.VReg, usize),
-    constants: *const std.AutoHashMap(ir.VReg, i64),
+    defs: *const VRegMap(usize),
+    constants: *const VRegMap(i64),
     use_counts: *const VRegUseCounts,
     v: ir.VReg,
 ) ?LeaShlInfo {
@@ -2322,15 +2108,15 @@ fn fitsSignedI32(c: i64) bool {
 /// non-constant (a `LEA` base/index is a register).
 pub fn foldCompoundLea(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var func_constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var func_constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer func_constants.deinit();
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
-    var defs = std.AutoHashMap(ir.VReg, usize).init(allocator);
+    var defs = VRegMap(usize).initHint(allocator, func.next_vreg);
     defer defs.deinit();
     var use_counts = try buildVRegUseCounts(func, allocator);
     defer use_counts.deinit();
-    var consumed = std.AutoHashMap(ir.VReg, void).init(allocator);
+    var consumed = VRegMap(void).initHint(allocator, func.next_vreg);
     defer consumed.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2533,7 +2319,7 @@ pub fn foldCompoundLea(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 /// integer, `powerOfTwoShift` returns null).
 pub fn strengthReduceDivRem(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var constants = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var constants = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer constants.deinit();
 
     for (func.blocks.items) |*block| {
@@ -2710,57 +2496,6 @@ fn computeMagicU32(d: u32) ?struct { magic: u64, shift: u6 } {
     return null;
 }
 
-/// Remove instructions whose dest VReg is never used.
-///
-/// Also sweeps dest-less side-effect-free instructions: passes like
-/// `promoteLocalsToSSA`, `foldWrapOfExtend`, `foldSignExtendingLoad`,
-/// and the `*Mul*` strength-reducers neutralise an instruction in
-/// place by setting `inst.op = .{ .iconst_32 = 0 }` (and sometimes
-/// `inst.dest = null`) after rewriting users via `replaceVReg`. With
-/// the old "dest required" check these placeholders survived the
-/// pipeline indefinitely — codegen filtered them out at emit time
-/// (`iconst_32` with `dest == null` returns early), but they cluttered
-/// the IR dumps and forced every subsequent pass to walk them. The
-/// dest-less sweep here treats `inst.dest == null` + `!hasSideEffect`
-/// as unconditionally dead, matching the semantics codegen already
-/// relies on.
-pub fn deadCodeElimination(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var changed = false;
-    var iterate = true;
-
-    while (iterate) {
-        iterate = false;
-        var use_def = try buildUseDef(func, allocator);
-        defer use_def.deinit();
-
-        for (func.blocks.items) |*block| {
-            var i: usize = 0;
-            while (i < block.instructions.items.len) {
-                const inst = block.instructions.items[i];
-                if (inst.dest) |dest| {
-                    if (!hasSideEffect(inst) and
-                        (use_def.get(dest) orelse UseDefInfo{}).use_count == 0)
-                    {
-                        _ = block.instructions.orderedRemove(i);
-                        changed = true;
-                        iterate = true;
-                        continue;
-                    }
-                } else if (!hasSideEffect(inst)) {
-                    // Dest-less placeholder (neutralised rewrite from an
-                    // earlier pass): no observable effect, drop it.
-                    _ = block.instructions.orderedRemove(i);
-                    changed = true;
-                    iterate = true;
-                    continue;
-                }
-                i += 1;
-            }
-        }
-    }
-    return changed;
-}
-
 /// Value-independent algebraic simplifications. Complements
 /// `constantFold` (which only fires when a concrete constant operand
 /// is visible) by exploiting the fact that `x op x` often reduces to
@@ -2934,6 +2669,8 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
         }
     }
 
+    var rewrites = DeferredRewrites.init(func, allocator);
+    defer rewrites.deinit();
     for (func.blocks.items) |*block| {
         for (block.instructions.items) |*inst| {
             const dest = inst.dest orelse continue;
@@ -2941,7 +2678,8 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
             if (!is_int) continue;
 
             switch (inst.op) {
-                .sub, .xor => |bin| {
+                .sub, .xor => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     if (inst.type == .i64) {
                         inst.op = .{ .iconst_64 = 0 };
@@ -2950,10 +2688,11 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                     }
                     changed = true;
                 },
-                .@"and" => |bin| {
+                .@"and" => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs == bin.rhs) {
                         const keep = bin.lhs;
-                        replaceVReg(func, dest, keep);
+                        try rewrites.record(func, dest, keep);
                         inst.op = if (inst.type == .i64) .{ .iconst_64 = 0 } else .{ .iconst_32 = 0 };
                         changed = true;
                         continue;
@@ -2963,7 +2702,7 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                         if (known_const[bin.rhs]) |c| {
                             const mask: u64 = @as(u64, @bitCast(c)) & type_mask;
                             if ((possible_ones[bin.lhs] & ~mask) == 0) {
-                                replaceVReg(func, dest, bin.lhs);
+                                try rewrites.record(func, dest, bin.lhs);
                                 inst.op = if (inst.type == .i64) .{ .iconst_64 = 0 } else .{ .iconst_32 = 0 };
                                 changed = true;
                                 continue;
@@ -2972,7 +2711,7 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                         if (known_const[bin.lhs]) |c| {
                             const mask: u64 = @as(u64, @bitCast(c)) & type_mask;
                             if ((possible_ones[bin.rhs] & ~mask) == 0) {
-                                replaceVReg(func, dest, bin.rhs);
+                                try rewrites.record(func, dest, bin.rhs);
                                 inst.op = if (inst.type == .i64) .{ .iconst_64 = 0 } else .{ .iconst_32 = 0 };
                                 changed = true;
                                 continue;
@@ -2980,14 +2719,16 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                         }
                     }
                 },
-                .@"or" => |bin| {
+                .@"or" => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     const keep = bin.lhs;
-                    replaceVReg(func, dest, keep);
+                    try rewrites.record(func, dest, keep);
                     inst.op = .{ .iconst_32 = 0 };
                     changed = true;
                 },
-                .eq, .le_s, .le_u, .ge_s, .ge_u => |bin| {
+                .eq, .le_s, .le_u, .ge_s, .ge_u => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     // Match `constantFold` convention: width is `inst.type`.
                     if (inst.type == .i64) {
@@ -2997,7 +2738,8 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                     }
                     changed = true;
                 },
-                .ne, .lt_s, .lt_u, .gt_s, .gt_u => |bin| {
+                .ne, .lt_s, .lt_u, .gt_s, .gt_u => |operands| {
+                    const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
                     if (inst.type == .i64) {
                         inst.op = .{ .iconst_64 = 0 };
@@ -3011,6 +2753,7 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
         }
     }
 
+    rewrites.flush(func);
     return changed;
 }
 
@@ -3284,7 +3027,7 @@ pub fn isPure(inst: ir.Inst) bool {
     };
 }
 
-fn sameOp(a: ir.Inst, b: ir.Inst) bool {
+pub fn sameOp(a: ir.Inst, b: ir.Inst) bool {
     const TagType = std.meta.Tag(ir.Inst.Op);
     if (@as(TagType, a.op) != @as(TagType, b.op)) return false;
     return switch (a.op) {
@@ -3439,17 +3182,6 @@ fn sameOp(a: ir.Inst, b: ir.Inst) bool {
 
 // ── Global Value Numbering (cross-block CSE) ────────────────────────────────
 
-const GvnForwardedLoad = struct { bid: ir.BlockId, index: usize };
-
-fn removeForwardedLoads(func: *ir.IrFunction, forwarded_loads: []const GvnForwardedLoad) void {
-    var i = forwarded_loads.len;
-    while (i > 0) {
-        i -= 1;
-        const loc = forwarded_loads[i];
-        _ = func.blocks.items[loc.bid].instructions.orderedRemove(loc.index);
-    }
-}
-
 /// Dominator-scoped GVN: deduplicate identical pure, non-trapping
 /// instructions across basic blocks using the dominator tree.
 ///
@@ -3462,20 +3194,18 @@ fn removeForwardedLoads(func: *ir.IrFunction, forwarded_loads: []const GvnForwar
 ///
 /// Subsumes block-local `commonSubexprElimination`.
 pub fn globalValueNumbering(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    const GvnEntry = struct { inst: ir.Inst, vreg: ir.VReg };
-
     const Visitor = struct {
-        table: std.ArrayList(GvnEntry),
+        table: ValueTable,
         aliases: VRegAliasMap,
-        forwarded_loads: std.ArrayList(GvnForwardedLoad),
+        forwarded_loads: std.ArrayList(vreg_rewrite.InstLoc),
         allocator: std.mem.Allocator,
 
         pub fn snapshot(self: *@This()) usize {
-            return self.table.items.len;
+            return self.table.snapshot();
         }
 
         pub fn restore(self: *@This(), snap_len: usize) void {
-            self.table.shrinkRetainingCapacity(snap_len);
+            self.table.restore(snap_len);
         }
 
         pub fn canonicalizeVReg(self: *@This(), vreg: ir.VReg) ir.VReg {
@@ -3531,38 +3261,27 @@ pub fn globalValueNumbering(func: *ir.IrFunction, allocator: std.mem.Allocator) 
             var canonical_inst = inst.*;
             _ = replaceAliasesInInstCount(&canonical_inst, &self.aliases);
 
-            var found: ?ir.VReg = null;
-            for (self.table.items) |entry| {
-                if (entry.inst.type == canonical_inst.type and sameOp(entry.inst, canonical_inst)) {
-                    found = entry.vreg;
-                    break;
-                }
-            }
-
-            if (found) |earlier_vreg| {
+            if (try self.table.findOrPut(canonical_inst, inst.dest.?)) |earlier_vreg| {
                 try self.recordAlias(inst.dest.?, earlier_vreg);
-                return .unchanged;
             }
-
-            try self.table.append(self.allocator, .{ .inst = canonical_inst, .vreg = inst.dest.? });
             return .unchanged;
         }
     };
 
     var visitor = Visitor{
-        .table = .empty,
-        .aliases = VRegAliasMap.init(allocator),
+        .table = .init(allocator),
+        .aliases = VRegAliasMap.initHint(allocator, func.next_vreg),
         .forwarded_loads = .empty,
         .allocator = allocator,
     };
-    defer visitor.table.deinit(allocator);
+    defer visitor.table.deinit();
     defer visitor.aliases.deinit();
     defer visitor.forwarded_loads.deinit(allocator);
 
     _ = try LoadForwardingDomWalk(Visitor).run(&visitor, func, allocator);
     const replacements = replaceVRegsCount(func, &visitor.aliases);
     if (replacements > 0) {
-        removeForwardedLoads(func, visitor.forwarded_loads.items);
+        vreg_rewrite.removeInstructions(func, visitor.forwarded_loads.items);
     }
     return replacements > 0;
 }
@@ -3652,6 +3371,10 @@ pub const RunOptions = struct {
     /// by `wamrc` from `WAMR_SSA_REGALLOC_MEASURE`; null in normal builds so
     /// release codegen pays nothing.
     phi_spill_measure: ?*const fn (*const ir.IrFunction, std.mem.Allocator) void = null,
+    /// Threads that may optimize functions side by side, including the calling
+    /// one. More than one requires a thread-safe allocator. Options that report
+    /// in function order, and `control`, keep all work on the calling thread.
+    jobs: u32 = 1,
 };
 
 pub const AnalysisTimingOptions = analysis.TimingOptions;
@@ -3670,15 +3393,15 @@ pub const TailDuplicationOptions = struct {
 
 threadlocal var tail_duplication_options: TailDuplicationOptions = .{};
 
-const TailDuplicationOptionsScope = struct {
+pub const TailDuplicationOptionsScope = struct {
     previous: TailDuplicationOptions,
 
-    fn deinit(self: *TailDuplicationOptionsScope) void {
+    pub fn deinit(self: *TailDuplicationOptionsScope) void {
         tail_duplication_options = self.previous;
     }
 };
 
-fn pushTailDuplicationOptions(options: TailDuplicationOptions) TailDuplicationOptionsScope {
+pub fn pushTailDuplicationOptions(options: TailDuplicationOptions) TailDuplicationOptionsScope {
     const previous = tail_duplication_options;
     tail_duplication_options = options;
     return .{ .previous = previous };
@@ -4292,7 +4015,17 @@ pub const PassBisectSpec = struct {
     }
 };
 
-const PassNameEntry = struct { fn_ptr: PassFn, name: []const u8 };
+const PassEntry = struct {
+    fn_ptr: PassFn,
+    name: []const u8,
+    /// Opcode sets the pass needs one member of each from to have any effect.
+    needs: []const OpSet = &.{},
+};
+
+fn anyOp(comptime ops: []const std.meta.Tag(ir.Inst.Op)) OpSet {
+    return comptime .initMany(ops);
+}
+const scalar_access = anyOp(&.{ .load, .v128_load_extend, .store });
 
 // Registry of every PassFn referenced from the default pipelines
 // (`default_passes`, `x86_64_default_passes`, and their `_no_iv` /
@@ -4301,46 +4034,50 @@ const PassNameEntry = struct { fn_ptr: PassFn, name: []const u8 };
 // worth the maintenance burden. New passes added to a pipeline MUST be
 // registered here so dump hooks see a stable name instead of
 // `"<unknown>"`.
-const pass_name_registry = [_]PassNameEntry{
-    .{ .fn_ptr = &forwardLocalGet, .name = "forwardLocalGet" },
+const pass_registry = [_]PassEntry{
+    .{ .fn_ptr = &forwardLocalGet, .name = "forwardLocalGet", .needs = &.{anyOp(&.{.local_get})} },
     .{ .fn_ptr = &constantFold, .name = "constantFold" },
     .{ .fn_ptr = &algebraicSimplify, .name = "algebraicSimplify" },
-    .{ .fn_ptr = &strengthReduceMul, .name = "strengthReduceMul" },
-    .{ .fn_ptr = &strengthReduceMulShiftAdd, .name = "strengthReduceMulShiftAdd" },
-    .{ .fn_ptr = &foldCompoundLea, .name = "foldCompoundLea" },
-    .{ .fn_ptr = &strengthReduceDivRem, .name = "strengthReduceDivRem" },
-    .{ .fn_ptr = &foldConstantBranches, .name = "foldConstantBranches" },
-    .{ .fn_ptr = &foldInverseCompareEqz, .name = "foldInverseCompareEqz" },
-    .{ .fn_ptr = &foldBranchOnEqz, .name = "foldBranchOnEqz" },
+    .{ .fn_ptr = &strengthReduceMul, .name = "strengthReduceMul", .needs = &.{anyOp(&.{.mul})} },
+    .{ .fn_ptr = &strengthReduceMulShiftAdd, .name = "strengthReduceMulShiftAdd", .needs = &.{anyOp(&.{.mul})} },
+    .{ .fn_ptr = &foldCompoundLea, .name = "foldCompoundLea", .needs = &.{anyOp(&.{.add})} },
+    .{ .fn_ptr = &strengthReduceDivRem, .name = "strengthReduceDivRem", .needs = &.{anyOp(&.{ .div_u, .rem_u })} },
+    .{ .fn_ptr = &foldConstantBranches, .name = "foldConstantBranches", .needs = &.{ anyOp(&.{.br_if}), anyOp(&.{.iconst_32}) } },
+    .{ .fn_ptr = &foldInverseCompareEqz, .name = "foldInverseCompareEqz", .needs = &.{anyOp(&.{.eqz})} },
+    .{ .fn_ptr = &foldBranchOnEqz, .name = "foldBranchOnEqz", .needs = &.{ anyOp(&.{.br_if}), anyOp(&.{ .eqz, .xor }) } },
     .{ .fn_ptr = &threadChainedConditionalBranches, .name = "threadChainedConditionalBranches" },
     .{ .fn_ptr = &tailDuplicateSmallJoins, .name = "tailDuplicateSmallJoins" },
-    .{ .fn_ptr = &foldSelectOnEqz, .name = "foldSelectOnEqz" },
-    .{ .fn_ptr = &foldSignExtendingLoad, .name = "foldSignExtendingLoad" },
-    .{ .fn_ptr = &foldFloatUnaryIdempotents, .name = "foldFloatUnaryIdempotents" },
-    .{ .fn_ptr = &foldWrapOfExtend, .name = "foldWrapOfExtend" },
+    .{ .fn_ptr = &foldSelectOnEqz, .name = "foldSelectOnEqz", .needs = &.{ anyOp(&.{.select}), anyOp(&.{.eqz}) } },
+    .{ .fn_ptr = &foldSignExtendingLoad, .name = "foldSignExtendingLoad", .needs = &.{ anyOp(&.{ .extend8_s, .extend16_s, .extend32_s }), anyOp(&.{.load}) } },
+    .{ .fn_ptr = &foldFloatUnaryIdempotents, .name = "foldFloatUnaryIdempotents", .needs = &.{anyOp(&.{ .f_neg, .f_abs })} },
+    .{ .fn_ptr = &foldWrapOfExtend, .name = "foldWrapOfExtend", .needs = &.{ anyOp(&.{.wrap_i64}), anyOp(&.{ .extend_i32_s, .extend_i32_u }) } },
     .{ .fn_ptr = &globalValueNumbering, .name = "globalValueNumbering" },
-    .{ .fn_ptr = &inductionVariableSimplification, .name = "inductionVariableSimplification" },
+    .{ .fn_ptr = &inductionVariableSimplification, .name = "inductionVariableSimplification", .needs = &.{ anyOp(&.{.local_set}), anyOp(&.{.add}), anyOp(&.{ .load, .store }) } },
     .{ .fn_ptr = &hoistLoopInvariantCode, .name = "hoistLoopInvariantCode" },
-    .{ .fn_ptr = &unrollSmallFixedLoops, .name = "unrollSmallFixedLoops" },
-    .{ .fn_ptr = &@import("forward_redundant_loads.zig").forwardRedundantLoads, .name = "forwardRedundantLoads" },
-    .{ .fn_ptr = &@import("forward_redundant_loads_dominator.zig").forwardRedundantLoadsDominator, .name = "forwardRedundantLoadsDominator" },
-    .{ .fn_ptr = &deadStoreElimination, .name = "deadStoreElimination" },
+    .{ .fn_ptr = &unrollSmallFixedLoops, .name = "unrollSmallFixedLoops", .needs = &.{ anyOp(&.{.local_set}), anyOp(&.{.add}), anyOp(&.{.lt_s}), anyOp(&.{.br_if}) } },
+    .{ .fn_ptr = &@import("forward_redundant_loads.zig").forwardRedundantLoads, .name = "forwardRedundantLoads", .needs = &.{anyOp(&.{ .load, .local_get })} },
+    .{ .fn_ptr = &@import("forward_redundant_loads_dominator.zig").forwardRedundantLoadsDominator, .name = "forwardRedundantLoadsDominator", .needs = &.{anyOp(&.{.load})} },
+    .{ .fn_ptr = &deadStoreElimination, .name = "deadStoreElimination", .needs = &.{anyOp(&.{.store})} },
     .{ .fn_ptr = &deadCodeElimination, .name = "deadCodeElimination" },
     .{ .fn_ptr = &deadLocalSetElimination, .name = "deadLocalSetElimination" },
     .{ .fn_ptr = &deadCodeAndLocalSetCleanup, .name = "deadCodeAndLocalSetCleanup" },
-    .{ .fn_ptr = &hoistLoopBoundsChecks, .name = "hoistLoopBoundsChecks" },
-    .{ .fn_ptr = &elideRedundantBoundsChecks, .name = "elideRedundantBoundsChecks" },
-    .{ .fn_ptr = &foldLoadStoreOffset, .name = "foldLoadStoreOffset" },
+    .{ .fn_ptr = &hoistLoopBoundsChecks, .name = "hoistLoopBoundsChecks", .needs = &.{scalar_access} },
+    .{ .fn_ptr = &elideRedundantBoundsChecks, .name = "elideRedundantBoundsChecks", .needs = &.{scalar_access} },
+    .{ .fn_ptr = &foldLoadStoreOffset, .name = "foldLoadStoreOffset", .needs = &.{ anyOp(&.{.add}), scalar_access } },
 };
 
 /// Map a `PassFn` to its canonical name (used by `DumpHook` callers to
 /// match `--dump-ir-after=<name>` selectors). Returns `"<unknown>"` for
 /// passes not in the registry — that indicates a missing entry above.
 pub fn passName(p: PassFn) []const u8 {
-    for (pass_name_registry) |entry| {
-        if (p == entry.fn_ptr) return entry.name;
+    return passEntry(p).name;
+}
+
+fn passEntry(p: PassFn) PassEntry {
+    for (pass_registry) |entry| {
+        if (p == entry.fn_ptr) return entry;
     }
-    return "<unknown>";
+    return .{ .fn_ptr = p, .name = "<unknown>" };
 }
 
 fn passMutatesCfg(p: PassFn) bool {
@@ -4399,9 +4136,9 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -4409,7 +4146,7 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
     };
 
     // Build def-block map: for each VReg, which block defines it?
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
     for (func.blocks.items, 0..) |block, idx| {
         for (block.instructions.items) |inst| {
@@ -4498,15 +4235,16 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
                 .dest = guard_dest,
                 .type = .i32,
             });
+        }
 
-            // Mark all loop-body accesses with this base that the guard covers.
-            for (loop.blocks) |bid| {
-                for (func.blocks.items[bid].instructions.items) |*inst| {
-                    const access = trap_order.memAccess(inst) orelse continue;
-                    if (access.base != base or access.bounds_known.* or access.end() > max_end) continue;
-                    access.bounds_known.* = true;
-                    changed = true;
-                }
+        // Mark all loop-body accesses that the guards cover.
+        for (loop.blocks) |bid| {
+            for (func.blocks.items[bid].instructions.items) |*inst| {
+                const access = trap_order.memAccess(inst) orelse continue;
+                const guarded_end = base_max.get(access.base) orelse continue;
+                if (access.bounds_known.* or access.end() > guarded_end) continue;
+                access.bounds_known.* = true;
+                changed = true;
             }
         }
     }
@@ -4558,16 +4296,16 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
         break :blk &owned_predecessors.?;
     };
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
     for (func.blocks.items, 0..) |block, idx| {
         for (block.instructions.items) |inst| {
@@ -4723,12 +4461,12 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
 fn obtainLoopPreheader(
     func: *ir.IrFunction,
     loop: *const analysis.Loop,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    owned_predecessors: *?std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
+    owned_predecessors: *?analysis.BlockLists,
     dom: *const analysis.DomTree,
     allocator: std.mem.Allocator,
 ) !?ir.BlockId {
-    const active_preds: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) =
+    const active_preds: *const analysis.BlockLists =
         if (owned_predecessors.*) |*owned| owned else predecessors;
     const header_preds = active_preds.get(loop.header) orelse return null;
 
@@ -4763,7 +4501,7 @@ fn obtainLoopPreheader(
     }
 
     if (owned_predecessors.* == null) {
-        owned_predecessors.* = try analysis.cloneBlockIdMap(predecessors, allocator);
+        owned_predecessors.* = try predecessors.clone(allocator);
     }
     const mutable_preds = &owned_predecessors.*.?;
     const mutable_header_preds = mutable_preds.get(loop.header) orelse return null;
@@ -4804,7 +4542,7 @@ fn synthesizeLoopPreheader(
     func: *ir.IrFunction,
     loop: *const analysis.Loop,
     header_preds: []const ir.BlockId,
-    predecessors: *std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *analysis.BlockLists,
     allocator: std.mem.Allocator,
 ) !?ir.BlockId {
     var non_loop_preds: std.ArrayList(ir.BlockId) = .empty;
@@ -4840,11 +4578,11 @@ fn synthesizeLoopPreheader(
                     }
                 }
                 if (has_header_target) {
-                    const new_targets = try allocator.alloc(ir.BlockId, bt.targets.len);
+                    const new_targets = try func.allocator.alloc(ir.BlockId, bt.targets.len);
                     for (bt.targets, 0..) |t, idx| {
                         new_targets[idx] = if (t == loop.header) ph_new else t;
                     }
-                    try func.owned_br_table_targets.append(allocator, new_targets);
+                    try func.owned_br_table_targets.append(func.allocator, new_targets);
                     bt.targets = new_targets;
                 }
             },
@@ -4852,9 +4590,7 @@ fn synthesizeLoopPreheader(
         }
     }
 
-    const ph_preds = try allocator.alloc(ir.BlockId, non_loop_preds.items.len);
-    @memcpy(ph_preds, non_loop_preds.items);
-    try predecessors.put(ph_new, ph_preds);
+    try predecessors.set(ph_new, &.{non_loop_preds.items});
 
     var header_remaining: std.ArrayList(ir.BlockId) = .empty;
     defer header_remaining.deinit(allocator);
@@ -4862,18 +4598,15 @@ fn synthesizeLoopPreheader(
         if (loop.containsBlock(p)) try header_remaining.append(allocator, p);
     }
     try header_remaining.append(allocator, ph_new);
-    const new_header_preds = try allocator.alloc(ir.BlockId, header_remaining.items.len);
-    @memcpy(new_header_preds, header_remaining.items);
-    if (predecessors.fetchRemove(loop.header)) |kv| allocator.free(kv.value);
-    try predecessors.put(loop.header, new_header_preds);
+    try predecessors.set(loop.header, &.{header_remaining.items});
 
     return ph_new;
 }
 
 const DefSite = struct { block: ir.BlockId, inst: usize };
 
-fn buildDefSites(func: *const ir.IrFunction, allocator: std.mem.Allocator) !std.AutoHashMap(ir.VReg, DefSite) {
-    var defs = std.AutoHashMap(ir.VReg, DefSite).init(allocator);
+fn buildDefSites(func: *const ir.IrFunction, allocator: std.mem.Allocator) !VRegMap(DefSite) {
+    var defs = VRegMap(DefSite).initHint(allocator, func.next_vreg);
     errdefer defs.deinit();
     for (func.blocks.items, 0..) |block, bid| {
         for (block.instructions.items, 0..) |inst, ii| {
@@ -4883,12 +4616,12 @@ fn buildDefSites(func: *const ir.IrFunction, allocator: std.mem.Allocator) !std.
     return defs;
 }
 
-fn defInst(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, DefSite), v: ir.VReg) ?ir.Inst {
+fn defInst(func: *const ir.IrFunction, defs: *const VRegMap(DefSite), v: ir.VReg) ?ir.Inst {
     const site = defs.get(v) orelse return null;
     return func.blocks.items[site.block].instructions.items[site.inst];
 }
 
-fn constI32Of(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, DefSite), v: ir.VReg) ?i32 {
+fn constI32Of(func: *const ir.IrFunction, defs: *const VRegMap(DefSite), v: ir.VReg) ?i32 {
     const inst = defInst(func, defs, v) orelse return null;
     return switch (inst.op) {
         .iconst_32 => |c| c,
@@ -4901,7 +4634,7 @@ fn constI32Of(func: *const ir.IrFunction, defs: *const std.AutoHashMap(ir.VReg, 
 fn loopLocalGetIdxOf(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
     v: ir.VReg,
 ) ?u32 {
     const site = defs.get(v) orelse return null;
@@ -4915,7 +4648,7 @@ fn loopLocalGetIdxOf(
 fn dedicatedPreheader(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
     dom: *const analysis.DomTree,
 ) ?ir.BlockId {
     const header_preds = predecessors.get(loop.header) orelse return null;
@@ -4954,7 +4687,7 @@ fn findPrimaryInduction(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
     preheader: ir.BlockId,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
 ) ?Induction {
     for (loop.blocks) |bid| {
         const block = func.blocks.items[bid];
@@ -5054,7 +4787,7 @@ fn inductionUnchanged(
 fn invariantAddressBase(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
     addr: ir.VReg,
     ind: Induction,
     use: DefSite,
@@ -5100,9 +4833,9 @@ pub fn inductionVariableSimplification(func: *ir.IrFunction, allocator: std.mem.
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -5271,7 +5004,7 @@ fn inductionValueAt(init: i32, step: i32, iter: u32) ?i32 {
 fn tripCountForLoop(
     func: *const ir.IrFunction,
     loop: *const analysis.Loop,
-    defs: *const std.AutoHashMap(ir.VReg, DefSite),
+    defs: *const VRegMap(DefSite),
     ind: Induction,
     cond: ir.VReg,
 ) ?u32 {
@@ -5350,9 +5083,9 @@ pub fn unrollSmallFixedLoops(func: *ir.IrFunction, allocator: std.mem.Allocator)
     defer lf.deinit();
     if (lf.loops.len == 0) return false;
 
-    var owned_predecessors: ?std.AutoHashMap(ir.BlockId, []const ir.BlockId) = null;
-    defer if (owned_predecessors) |*preds| analysis.freeBlockIdMap(preds, allocator);
-    const predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId) = if (cfg_cache) |cache|
+    var owned_predecessors: ?analysis.BlockLists = null;
+    defer if (owned_predecessors) |*preds| preds.deinit();
+    const predecessors: *const analysis.BlockLists = if (cfg_cache) |cache|
         try cache.getPredecessors(func)
     else blk: {
         owned_predecessors = try analysis.buildPredecessors(func, allocator);
@@ -5512,7 +5245,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
 
     // Largest end proven for each base on the current dominator path, and the
     // values to restore when the walk leaves a block (0 = nothing proven).
-    var proven = std.AutoHashMap(ir.VReg, u64).init(allocator);
+    var proven = VRegMap(u64).initHint(allocator, func.next_vreg);
     defer proven.deinit();
     var undo: std.ArrayList(BoundsEntry) = .empty;
     defer undo.deinit(allocator);
@@ -5527,7 +5260,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
     // The latest check emitted in this block for each base. It may be widened
     // while `epoch`, the count of opaque instructions so far, is unchanged.
     const Check = struct { checked_end: *u64, epoch: usize };
-    var checks = std.AutoHashMap(ir.VReg, Check).init(allocator);
+    var checks = VRegMap(Check).initHint(allocator, func.next_vreg);
     defer checks.deinit();
 
     var changed = false;
@@ -5645,9 +5378,9 @@ pub fn foldLoadStoreOffset(func: *ir.IrFunction, allocator: std.mem.Allocator) !
     defer stack.deinit(allocator);
     try stack.append(allocator, .{ .bid = 0, .phase = 0, .snap_len = 0, .snap_valid_start = 0 });
 
-    var iconst32 = std.AutoHashMap(ir.VReg, i32).init(allocator);
+    var iconst32 = VRegMap(i32).initHint(allocator, func.next_vreg);
     defer iconst32.deinit();
-    var add_info = std.AutoHashMap(ir.VReg, AddInfo).init(allocator);
+    var add_info = VRegMap(AddInfo).initHint(allocator, func.next_vreg);
     defer add_info.deinit();
     var block_checked = std.AutoHashMap(ir.VReg, u64).init(allocator);
     defer block_checked.deinit();
@@ -5806,18 +5539,20 @@ pub fn foldLoadStoreOffset(func: *ir.IrFunction, allocator: std.mem.Allocator) !
 /// everywhere `local_get`'s dest was consumed.
 pub fn forwardLocalGet(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
-    var last_set = std.AutoHashMap(u32, ir.VReg).init(allocator);
+    var last_set = VRegMap(ir.VReg).initHint(allocator, func.local_count);
     defer last_set.deinit();
+    var rewrites = DeferredRewrites.init(func, allocator);
+    defer rewrites.deinit();
 
     for (func.blocks.items) |*block| {
         last_set.clearRetainingCapacity();
         for (block.instructions.items) |inst| {
             switch (inst.op) {
-                .local_set => |ls| try last_set.put(ls.idx, ls.val),
+                .local_set => |ls| try last_set.put(ls.idx, rewrites.resolve(ls.val)),
                 .local_get => |idx| {
                     const dest = inst.dest orelse continue;
                     if (last_set.get(idx)) |val| {
-                        replaceVReg(func, dest, val);
+                        try rewrites.record(func, dest, val);
                         changed = true;
                     } else {
                         // First read of this local in the block — remember
@@ -5830,6 +5565,7 @@ pub fn forwardLocalGet(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
             }
         }
     }
+    rewrites.flush(func);
     return changed;
 }
 
@@ -5839,7 +5575,7 @@ pub fn forwardLocalGet(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 /// them. In practice this fires heavily after `forwardLocalGet` has
 /// rewritten all reads away.
 pub fn deadLocalSetElimination(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var live_locals = std.AutoHashMap(u32, void).init(allocator);
+    var live_locals = VRegMap(void).initHint(allocator, func.local_count);
     defer live_locals.deinit();
 
     for (func.blocks.items) |*block| {
@@ -5864,44 +5600,6 @@ pub fn deadLocalSetElimination(func: *ir.IrFunction, allocator: std.mem.Allocato
     return changed;
 }
 
-/// Run `deadCodeElimination` and `deadLocalSetElimination` to their
-/// **mutual** local fixpoint as a single pipeline slot.
-///
-/// The two cleanups expose work for each other: DCE drops dead
-/// value-producing insts (which can make a `local_set`'s last reader
-/// disappear, so the set becomes dead), and deadLocalSetElimination
-/// drops dead `local_set`s (whose operand value can then become dead
-/// for DCE). On very large functions (e.g. the keyvault component's
-/// `local_func=11396`, 10,900 blocks / ~549k insts) they micro-converge
-/// over many rounds — the last round may clean only a handful of insts.
-///
-/// When each cleanup is its own slot in the outer per-function pass
-/// fixpoint (`runPassesWithOptionsScoped`, cap 8), any tiny change here
-/// keeps the outer `changed` signal set and re-runs the entire ~25-pass
-/// pipeline (GVN, dominators, FRL, …) over the whole function. Folding
-/// the mutual fixpoint into one slot lets the outer fixpoint settle in a
-/// small, deterministic number of iterations instead of always hitting
-/// the cap (issue #813). Neither sub-pass mutates the CFG — they only
-/// remove instructions — so this slot is not registered in
-/// `passMutatesCfg` and does not invalidate the dominator/successor cache.
-pub fn deadCodeAndLocalSetCleanup(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    var changed = false;
-    // Safety net: the mutual fixpoint converges monotonically (each
-    // round only removes instructions), so this cap is never reached in
-    // practice; it bounds the worst case the way the outer fixpoint does.
-    var iter: u32 = 0;
-    while (iter < 16) : (iter += 1) {
-        const dce_changed = try deadCodeElimination(func, allocator);
-        const dls_changed = try deadLocalSetElimination(func, allocator);
-        if (dce_changed or dls_changed) {
-            changed = true;
-        } else {
-            break;
-        }
-    }
-    return changed;
-}
-
 /// Constant-fold `br_if` whose condition is a known `iconst_32`. If the
 /// condition is zero, rewrite to `br else_block`; otherwise rewrite to
 /// `br then_block`. Uses a per-block iconst_32 map (conditions are
@@ -5910,9 +5608,10 @@ pub fn deadCodeAndLocalSetCleanup(func: *ir.IrFunction, allocator: std.mem.Alloc
 /// optimizations.
 pub fn foldConstantBranches(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
+    var iconst32 = VRegMap(i32).initHint(allocator, func.next_vreg);
+    defer iconst32.deinit();
     for (func.blocks.items) |*block| {
-        var iconst32 = std.AutoHashMap(ir.VReg, i32).init(allocator);
-        defer iconst32.deinit();
+        iconst32.clearRetainingCapacity();
 
         for (block.instructions.items) |*inst| {
             switch (inst.op) {
@@ -6019,9 +5718,9 @@ pub fn foldBranchOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 
     // Build a vreg -> defining-instruction index so we can identify
     // producers that may be in a different block from the terminator.
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6100,9 +5799,9 @@ pub fn foldBranchOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6114,26 +5813,30 @@ pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !boo
         }
     }
 
-    // Rewrite in place: a producer's operand may be a value replaced earlier.
+    // In a chain, both operands may name values folded a moment ago, so read
+    // them through the pending renames.
+    var renames = DeferredRewrites.init(func, allocator);
+    defer renames.deinit();
     for (func.blocks.items) |block| {
         for (block.instructions.items) |*inst| {
             const wrap_dest = inst.dest orelse continue;
             const wrap_src = switch (inst.op) {
-                .wrap_i64 => |v| v,
+                .wrap_i64 => |v| renames.resolve(v),
                 else => continue,
             };
             const pb = def_block.get(wrap_src) orelse continue;
             const pi = def_idx.get(wrap_src) orelse continue;
             const producer = func.blocks.items[pb].instructions.items[pi];
             const inner_src = switch (producer.op) {
-                .extend_i32_s, .extend_i32_u => |v| v,
+                .extend_i32_s, .extend_i32_u => |v| renames.resolve(v),
                 else => continue,
             };
-            replaceVReg(func, wrap_dest, inner_src);
+            try renames.record(func, wrap_dest, inner_src);
             inst.op = .{ .iconst_32 = 0 };
             changed = true;
         }
     }
+    renames.flush(func);
     return changed;
 }
 
@@ -6160,9 +5863,9 @@ pub fn foldWrapOfExtend(func: *ir.IrFunction, allocator: std.mem.Allocator) !boo
 pub fn foldFloatUnaryIdempotents(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6228,9 +5931,9 @@ pub fn foldFloatUnaryIdempotents(func: *ir.IrFunction, allocator: std.mem.Alloca
 pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6301,6 +6004,8 @@ pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator)
         }
     }
 
+    var renames = DeferredRewrites.init(func, allocator);
+    defer renames.deinit();
     for (rewrites.items) |r| {
         // Flip the load to sign-extending.
         const load_inst = &func.blocks.items[r.load_blk].instructions.items[r.load_ii];
@@ -6309,12 +6014,13 @@ pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator)
             else => continue,
         }
         // Redirect consumers of the extend's dest to the load's dest.
-        replaceVReg(func, r.ext_dest, r.load_dest);
+        try renames.record(func, r.ext_dest, r.load_dest);
         // Neutralise the extend instruction so DCE removes it.
         const ext_inst = &func.blocks.items[r.ext_blk].instructions.items[r.ext_ii];
         ext_inst.op = .{ .iconst_32 = 0 };
         changed = true;
     }
+    renames.flush(func);
     return changed;
 }
 
@@ -6335,9 +6041,9 @@ pub fn foldSignExtendingLoad(func: *ir.IrFunction, allocator: std.mem.Allocator)
 pub fn foldSelectOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6414,9 +6120,9 @@ pub fn foldSelectOnEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool
 pub fn foldInverseCompareEqz(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     var changed = false;
 
-    var def_block = std.AutoHashMap(ir.VReg, ir.BlockId).init(allocator);
+    var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
-    var def_idx = std.AutoHashMap(ir.VReg, u32).init(allocator);
+    var def_idx = VRegMap(u32).initHint(allocator, func.next_vreg);
     defer def_idx.deinit();
 
     for (func.blocks.items, 0..) |block, bi| {
@@ -6906,6 +6612,10 @@ fn zeroOpForType(local_type: ir.IrType) ir.Inst.Op {
 ///   - Total instructions ≤ `max_insts`
 ///   - No calls (direct/indirect/ref), no call_result
 ///   - No memory_grow, no atomics, no bulk memory/table ops
+///   - No other operand slices, except the targets of `br_table`. The inliner
+///     copies instructions by value, so caller and callee would share the slice:
+///     renumbering the copy would change the callee, which other threads may be
+///     reading, and both functions would free it.
 ///   - No `ret_multi`
 ///   - Every `local_get`/`local_set` targets an existing callee local
 ///   - `result_count` ∈ {0, 1}
@@ -6953,7 +6663,8 @@ fn isInlinable(callee: *const ir.IrFunction, max_insts: u32, max_blocks: u32) bo
                 .local_get => |idx| if (idx >= callee.local_count) return false,
                 .local_set => |ls| if (ls.idx >= callee.local_count) return false,
                 .ret => ret_count += 1,
-                else => {},
+                .br_table => {}, // the inliner clones its targets
+                else => if (inst.hasSliceOperand()) return false,
             }
         }
     }
@@ -7000,11 +6711,16 @@ fn shiftBlockIdsInInst(inst: *ir.Inst, offset: ir.BlockId) void {
 /// result, its (single) `ret` value is translated through local renames
 /// (to cover the `local.get; ret` identity case) and the call's dest is
 /// rewritten to it.
+///
+/// An eligible callee contains no calls and shares no operands with its copies,
+/// so this pass never changes it, and callers can be processed in any order or
+/// side by side.
 fn inlineSmallFunctionsCount(
     module: *ir.IrModule,
     allocator: std.mem.Allocator,
     inlined_callers: ?*std.DynamicBitSet,
     lazy_skip: []const bool,
+    jobs: u32,
 ) !u32 {
     if (inlined_callers) |dirty| std.debug.assert(dirty.capacity() == module.functions.items.len);
 
@@ -7015,281 +6731,293 @@ fn inlineSmallFunctionsCount(
             isInlinable(f, inline_small_max_insts, inline_small_max_blocks);
     }
 
-    var caller_changed = try std.DynamicBitSet.initEmpty(allocator, module.functions.items.len);
-    defer caller_changed.deinit();
-
+    const counts = try allocator.alloc(u32, module.functions.items.len);
+    defer allocator.free(counts);
+    try pass_jobs.inlineIntoCallers(module, eligible, lazy_skip, counts, jobs, allocator);
     var inlined_count: u32 = 0;
-    for (module.functions.items, 0..) |*caller, caller_idx| {
-        if (caller_idx < lazy_skip.len and lazy_skip[caller_idx]) continue;
-        // Only scan blocks that existed at the start of this pass. Newly
-        // created clone blocks can't contain eligible calls (isInlinable
-        // excludes all calls), and B_after inherits only post-call IR
-        // from the caller which the fixpoint loop will revisit.
-        const original_block_count = caller.blocks.items.len;
-        var b: usize = 0;
-        while (b < original_block_count) : (b += 1) {
-            // Find the first inlinable call in this block.
-            var call_idx: ?usize = null;
-            {
-                const block = &caller.blocks.items[b];
-                var i: usize = 0;
-                while (i < block.instructions.items.len) : (i += 1) {
-                    const inst = block.instructions.items[i];
-                    // Stop scanning at the block's terminator. Anything past
-                    // it is dead code — splitting at a call there would
-                    // leave the original terminator stranded as a non-final
-                    // terminator (issue #631 MultipleTerminators).
-                    if (verifier.isTerminator(inst.op)) break;
-                    const call = switch (inst.op) {
-                        .call => |c| c,
-                        else => continue,
-                    };
-                    if (call.tail) continue;
-                    if (call.extra_results != 0) continue;
-                    if (call.func_idx < module.import_count) continue;
-                    const c_idx: usize = @intCast(call.func_idx - module.import_count);
-                    if (c_idx == caller_idx) continue;
-                    if (c_idx >= module.functions.items.len) continue;
-                    if (!eligible[c_idx]) continue;
-                    const callee = &module.functions.items[c_idx];
-                    if (call.args.len != callee.param_count) continue;
-                    call_idx = i;
+    for (counts, 0..) |count, caller_idx| {
+        if (count == 0) continue;
+        inlined_count += count;
+        if (inlined_callers) |dirty| dirty.set(caller_idx);
+    }
+    return inlined_count;
+}
+
+/// Inline the calls of one function to `eligible` callees and return how many
+/// there were.
+pub fn inlineIntoCaller(module: *ir.IrModule, caller_idx: usize, eligible: []const bool, allocator: std.mem.Allocator) !u32 {
+    const caller = &module.functions.items[caller_idx];
+    var inlined_count: u32 = 0;
+    // Only scan blocks that existed at the start of this pass. Newly
+    // created clone blocks can't contain eligible calls (isInlinable
+    // excludes all calls), and B_after inherits only post-call IR
+    // from the caller which the fixpoint loop will revisit.
+    const original_block_count = caller.blocks.items.len;
+    // Argument and result renames of every call inlined into this caller.
+    var rewrites = DeferredRewrites.init(caller, allocator);
+    defer rewrites.deinit();
+    var b: usize = 0;
+    while (b < original_block_count) : (b += 1) {
+        // Find the first inlinable call in this block.
+        var call_idx: ?usize = null;
+        {
+            const block = &caller.blocks.items[b];
+            var i: usize = 0;
+            while (i < block.instructions.items.len) : (i += 1) {
+                const inst = block.instructions.items[i];
+                // Stop scanning at the block's terminator. Anything past
+                // it is dead code — splitting at a call there would
+                // leave the original terminator stranded as a non-final
+                // terminator (issue #631 MultipleTerminators).
+                if (verifier.isTerminator(inst.op)) break;
+                const call = switch (inst.op) {
+                    .call => |c| c,
+                    else => continue,
+                };
+                if (call.tail) continue;
+                if (call.extra_results != 0) continue;
+                if (call.func_idx < module.import_count) continue;
+                const c_idx: usize = @intCast(call.func_idx - module.import_count);
+                if (c_idx == caller_idx) continue;
+                if (c_idx >= module.functions.items.len) continue;
+                if (!eligible[c_idx]) continue;
+                const callee = &module.functions.items[c_idx];
+                if (call.args.len != callee.param_count) continue;
+                call_idx = i;
+                break;
+            }
+        }
+        if (call_idx == null) continue;
+
+        const ci = call_idx.?;
+        const call_inst = caller.blocks.items[b].instructions.items[ci];
+        const call = call_inst.op.call;
+        const call_dest = call_inst.dest;
+        const call_args = call.args;
+        for (@constCast(call_args)) |*arg| arg.* = rewrites.resolve(arg.*);
+        const callee_ref_idx: usize = @intCast(call.func_idx - module.import_count);
+        const callee = &module.functions.items[callee_ref_idx];
+        const needs_synthetic_locals = callee.local_count != callee.param_count or hasLocalSet(callee);
+
+        const vreg_offset: ir.VReg = caller.next_vreg;
+        caller.next_vreg += callee.next_vreg;
+
+        var local_map: []u32 = &.{};
+        defer if (local_map.len != 0) allocator.free(local_map);
+        if (needs_synthetic_locals) {
+            const local_base = try extendCallerLocalsForInline(caller, callee);
+            local_map = try allocator.alloc(u32, callee.local_count);
+            for (local_map, 0..) |*mapped, local_idx| {
+                mapped.* = local_base + @as(u32, @intCast(local_idx));
+            }
+        }
+
+        // Allocate clone blocks, then B_after last, so storage order
+        // matches execution order (B → clones → B_after). `computeLiveRanges`
+        // numbers instructions by storage-order traversal; placing B_after
+        // after the clones is essential for cross-block live ranges of the
+        // inlined ret value to be computed correctly.
+        const clone_offset = try caller.newBlock();
+        var kb: usize = 1;
+        while (kb < callee.blocks.items.len) : (kb += 1) {
+            _ = try caller.newBlock();
+        }
+        const b_after_id = try caller.newBlock();
+        // Caller.blocks may have re-allocated; all block pointers
+        // taken before now are invalid. Always index via
+        // `caller.blocks.items[...]` from here on.
+
+        // Move post-call instructions into B_after, truncate B,
+        // and append `br clone_offset` as B's new terminator.
+        //
+        // #784: stop moving at (and including) the first terminator in
+        // the post-call region. The module-level inliner runs on outer-0
+        // before any per-function `scrubUnreachableBlocks`, so the caller
+        // block may still carry frontend-emitted dead code after its
+        // terminator. Moving that dead tail into B_after would leave
+        // B_after with a terminator that is not its last instruction
+        // (MultipleTerminators). The clone-block paths already break at
+        // the first terminator for the same reason (#631); B_after was
+        // the remaining gap.
+        {
+            const post_start = ci + 1;
+            const src_len = caller.blocks.items[b].instructions.items.len;
+            try caller.blocks.items[b_after_id].instructions.ensureTotalCapacityPrecise(caller.allocator, src_len - post_start);
+            var k = post_start;
+            while (k < src_len) : (k += 1) {
+                const moved = caller.blocks.items[b].instructions.items[k];
+                try caller.blocks.items[b_after_id].instructions.append(caller.allocator, moved);
+                if (verifier.isTerminator(moved.op)) {
+                    // Free owned slices of any dead instructions that
+                    // followed this terminator — they are dropped rather
+                    // than moved, so BasicBlock.deinit will never see them.
+                    // `Inst.freeOwnedSlices` mirrors deinit and correctly
+                    // leaves `br_table` targets alone (function-owned).
+                    var d = k + 1;
+                    while (d < src_len) : (d += 1) {
+                        caller.blocks.items[b].instructions.items[d].freeOwnedSlices(caller.allocator);
+                    }
                     break;
                 }
             }
-            if (call_idx == null) continue;
-
-            const ci = call_idx.?;
-            const call_inst = caller.blocks.items[b].instructions.items[ci];
-            const call = call_inst.op.call;
-            const call_dest = call_inst.dest;
-            const call_args = call.args;
-            const callee_ref_idx: usize = @intCast(call.func_idx - module.import_count);
-            const callee = &module.functions.items[callee_ref_idx];
-            const needs_synthetic_locals = callee.local_count != callee.param_count or hasLocalSet(callee);
-
-            const vreg_offset: ir.VReg = caller.next_vreg;
-            caller.next_vreg += callee.next_vreg;
-
-            var local_map: []u32 = &.{};
-            defer if (local_map.len != 0) allocator.free(local_map);
-            if (needs_synthetic_locals) {
-                const local_base = try extendCallerLocalsForInline(caller, callee);
-                local_map = try allocator.alloc(u32, callee.local_count);
-                for (local_map, 0..) |*mapped, local_idx| {
-                    mapped.* = local_base + @as(u32, @intCast(local_idx));
-                }
-            }
-
-            // Allocate clone blocks, then B_after last, so storage order
-            // matches execution order (B → clones → B_after). `computeLiveRanges`
-            // numbers instructions by storage-order traversal; placing B_after
-            // after the clones is essential for cross-block live ranges of the
-            // inlined ret value to be computed correctly.
-            const clone_offset = try caller.newBlock();
-            var kb: usize = 1;
-            while (kb < callee.blocks.items.len) : (kb += 1) {
-                _ = try caller.newBlock();
-            }
-            const b_after_id = try caller.newBlock();
-            // Caller.blocks may have re-allocated; all block pointers
-            // taken before now are invalid. Always index via
-            // `caller.blocks.items[...]` from here on.
-
-            // Move post-call instructions into B_after, truncate B,
-            // and append `br clone_offset` as B's new terminator.
-            //
-            // #784: stop moving at (and including) the first terminator in
-            // the post-call region. The module-level inliner runs on outer-0
-            // before any per-function `scrubUnreachableBlocks`, so the caller
-            // block may still carry frontend-emitted dead code after its
-            // terminator. Moving that dead tail into B_after would leave
-            // B_after with a terminator that is not its last instruction
-            // (MultipleTerminators). The clone-block paths already break at
-            // the first terminator for the same reason (#631); B_after was
-            // the remaining gap.
-            {
-                const post_start = ci + 1;
-                const src_len = caller.blocks.items[b].instructions.items.len;
-                var k = post_start;
-                while (k < src_len) : (k += 1) {
-                    const moved = caller.blocks.items[b].instructions.items[k];
-                    try caller.blocks.items[b_after_id].instructions.append(caller.allocator, moved);
-                    if (verifier.isTerminator(moved.op)) {
-                        // Free owned slices of any dead instructions that
-                        // followed this terminator — they are dropped rather
-                        // than moved, so BasicBlock.deinit will never see them.
-                        // `Inst.freeOwnedSlices` mirrors deinit and correctly
-                        // leaves `br_table` targets alone (function-owned).
-                        var d = k + 1;
-                        while (d < src_len) : (d += 1) {
-                            caller.blocks.items[b].instructions.items[d].freeOwnedSlices(caller.allocator);
-                        }
-                        break;
-                    }
-                }
-                caller.blocks.items[b].instructions.shrinkRetainingCapacity(ci);
-                try caller.blocks.items[b].instructions.append(caller.allocator, .{ .op = .{ .br = clone_offset } });
-            }
-
-            // Clone callee blocks, shifting vregs and block ids.
-            var local_renames = std.ArrayList(struct { from: ir.VReg, to: ir.VReg }).empty;
-            defer local_renames.deinit(allocator);
-            var ret_val_shifted: ?ir.VReg = null;
-
-            for (callee.blocks.items, 0..) |callee_block, cidx| {
-                const clone_id: ir.BlockId = clone_offset + @as(ir.BlockId, @intCast(cidx));
-                if (needs_synthetic_locals and cidx == 0) {
-                    for (0..callee.param_count) |param_idx| {
-                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
-                            .op = .{ .local_set = .{
-                                .idx = local_map[param_idx],
-                                .val = call_args[param_idx],
-                            } },
-                        });
-                    }
-                    for (callee.param_count..callee.local_count) |local_idx| {
-                        const local_type = localTypeOf(callee, @intCast(local_idx));
-                        const zero = caller.newVReg();
-                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
-                            .op = zeroOpForType(local_type),
-                            .dest = zero,
-                            .type = local_type,
-                        });
-                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
-                            .op = .{ .local_set = .{
-                                .idx = local_map[local_idx],
-                                .val = zero,
-                            } },
-                        });
-                    }
-                }
-                for (callee_block.instructions.items) |citem| {
-                    switch (citem.op) {
-                        .local_get => |idx| {
-                            if (needs_synthetic_locals) {
-                                var cloned = citem;
-                                cloned.op = .{ .local_get = local_map[idx] };
-                                shiftVRegsInInst(&cloned, vreg_offset);
-                                try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
-                            } else {
-                                const shifted_dest = (citem.dest orelse continue) + vreg_offset;
-                                try local_renames.append(allocator, .{
-                                    .from = shifted_dest,
-                                    .to = call_args[idx],
-                                });
-                            }
-                        },
-                        .ret => |maybe_v| {
-                            if (maybe_v) |v| {
-                                // Only one ret is allowed when result_count==1,
-                                // so this is the single ret value.
-                                ret_val_shifted = v + vreg_offset;
-                            }
-                            try caller.blocks.items[clone_id].instructions.append(
-                                caller.allocator,
-                                .{ .op = .{ .br = b_after_id } },
-                            );
-                            // Drop any unreachable code that followed the `ret`
-                            // in the callee block. Leaving it would produce a
-                            // clone with multiple terminators (or a clone whose
-                            // *last* instruction is a non-terminator, which
-                            // hides the true successor edge from
-                            // `forEachSuccessor` and surfaces later as
-                            // `MissingPredecessor` once `promoteLocalsToSSA`
-                            // strips the trailing junk). See issue #631.
-                            break;
-                        },
-                        else => {
-                            var cloned = citem;
-                            if (needs_synthetic_locals and cloned.op == .local_set) {
-                                cloned.op.local_set.idx = local_map[cloned.op.local_set.idx];
-                            }
-                            shiftVRegsInInst(&cloned, vreg_offset);
-                            if (cloned.op == .br_table) {
-                                const old_targets = cloned.op.br_table.targets;
-                                const new_targets = try caller.allocator.alloc(ir.BlockId, old_targets.len);
-                                var targets_owned = false;
-                                errdefer if (!targets_owned) caller.allocator.free(new_targets);
-                                for (old_targets, 0..) |target, target_idx| {
-                                    new_targets[target_idx] = target + clone_offset;
-                                }
-                                try caller.owned_br_table_targets.append(caller.allocator, new_targets);
-                                targets_owned = true;
-                                cloned.op.br_table.targets = new_targets;
-                                cloned.op.br_table.default += clone_offset;
-                            } else {
-                                shiftBlockIdsInInst(&cloned, clone_offset);
-                            }
-                            const is_terminator = switch (cloned.op) {
-                                .br, .br_if, .br_table, .ret_multi, .@"unreachable" => true,
-                                else => false,
-                            };
-                            try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
-                            if (is_terminator) {
-                                // Same reasoning as the `.ret` arm above: drop
-                                // any callee instructions that followed a
-                                // terminator so the clone has exactly one
-                                // terminator and it is the block's last
-                                // instruction. See issue #631.
-                                break;
-                            }
-                        },
-                    }
-                }
-            }
-
-            // Apply local_get renames across the whole caller.
-            for (local_renames.items) |r| {
-                replaceVReg(caller, r.from, r.to);
-            }
-
-            // Translate ret value through local renames: covers the case
-            // where the callee's ret references a local_get's dest that
-            // was never emitted (`local.get 0; ret`).
-            if (ret_val_shifted) |rv| {
-                for (local_renames.items) |r| {
-                    if (rv == r.from) {
-                        ret_val_shifted = r.to;
-                        break;
-                    }
-                }
-            }
-
-            // Rewrite the call's dest (now only present in the copied
-            // B_after) to the shifted ret value.
-            if (call_dest) |d| {
-                if (ret_val_shifted) |rv| {
-                    replaceVReg(caller, d, rv);
-                }
-            }
-
-            // The original call inst was dropped from caller via
-            // `shrinkRetainingCapacity(ci)` above, so BasicBlock.deinit
-            // can no longer free its args slice; release it here.
-            if (call_args.len > 0) caller.allocator.free(call_args);
-
-            caller_changed.set(caller_idx);
-            if (inlined_callers) |dirty| dirty.set(caller_idx);
-            inlined_count += 1;
+            caller.blocks.items[b].instructions.shrinkRetainingCapacity(ci);
+            try caller.blocks.items[b].instructions.append(caller.allocator, .{ .op = .{ .br = clone_offset } });
         }
+
+        // Clone callee blocks, shifting vregs and block ids.
+        var local_renames = std.ArrayList(struct { from: ir.VReg, to: ir.VReg }).empty;
+        defer local_renames.deinit(allocator);
+        var ret_val_shifted: ?ir.VReg = null;
+
+        for (callee.blocks.items, 0..) |callee_block, cidx| {
+            const clone_id: ir.BlockId = clone_offset + @as(ir.BlockId, @intCast(cidx));
+            if (needs_synthetic_locals and cidx == 0) {
+                for (0..callee.param_count) |param_idx| {
+                    try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
+                        .op = .{ .local_set = .{
+                            .idx = local_map[param_idx],
+                            .val = call_args[param_idx],
+                        } },
+                    });
+                }
+                for (callee.param_count..callee.local_count) |local_idx| {
+                    const local_type = localTypeOf(callee, @intCast(local_idx));
+                    const zero = caller.newVReg();
+                    try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
+                        .op = zeroOpForType(local_type),
+                        .dest = zero,
+                        .type = local_type,
+                    });
+                    try caller.blocks.items[clone_id].instructions.append(caller.allocator, .{
+                        .op = .{ .local_set = .{
+                            .idx = local_map[local_idx],
+                            .val = zero,
+                        } },
+                    });
+                }
+            }
+            for (callee_block.instructions.items) |citem| {
+                switch (citem.op) {
+                    .local_get => |idx| {
+                        if (needs_synthetic_locals) {
+                            var cloned = citem;
+                            cloned.op = .{ .local_get = local_map[idx] };
+                            shiftVRegsInInst(&cloned, vreg_offset);
+                            try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
+                        } else {
+                            const shifted_dest = (citem.dest orelse continue) + vreg_offset;
+                            try local_renames.append(allocator, .{
+                                .from = shifted_dest,
+                                .to = call_args[idx],
+                            });
+                        }
+                    },
+                    .ret => |maybe_v| {
+                        if (maybe_v) |v| {
+                            // Only one ret is allowed when result_count==1,
+                            // so this is the single ret value.
+                            ret_val_shifted = v + vreg_offset;
+                        }
+                        try caller.blocks.items[clone_id].instructions.append(
+                            caller.allocator,
+                            .{ .op = .{ .br = b_after_id } },
+                        );
+                        // Drop any unreachable code that followed the `ret`
+                        // in the callee block. Leaving it would produce a
+                        // clone with multiple terminators (or a clone whose
+                        // *last* instruction is a non-terminator, which
+                        // hides the true successor edge from
+                        // `forEachSuccessor` and surfaces later as
+                        // `MissingPredecessor` once `promoteLocalsToSSA`
+                        // strips the trailing junk). See issue #631.
+                        break;
+                    },
+                    else => {
+                        var cloned = citem;
+                        if (needs_synthetic_locals and cloned.op == .local_set) {
+                            cloned.op.local_set.idx = local_map[cloned.op.local_set.idx];
+                        }
+                        shiftVRegsInInst(&cloned, vreg_offset);
+                        if (cloned.op == .br_table) {
+                            const old_targets = cloned.op.br_table.targets;
+                            const new_targets = try caller.allocator.alloc(ir.BlockId, old_targets.len);
+                            var targets_owned = false;
+                            errdefer if (!targets_owned) caller.allocator.free(new_targets);
+                            for (old_targets, 0..) |target, target_idx| {
+                                new_targets[target_idx] = target + clone_offset;
+                            }
+                            try caller.owned_br_table_targets.append(caller.allocator, new_targets);
+                            targets_owned = true;
+                            cloned.op.br_table.targets = new_targets;
+                            cloned.op.br_table.default += clone_offset;
+                        } else {
+                            shiftBlockIdsInInst(&cloned, clone_offset);
+                        }
+                        const is_terminator = switch (cloned.op) {
+                            .br, .br_if, .br_table, .ret_multi, .@"unreachable" => true,
+                            else => false,
+                        };
+                        try caller.blocks.items[clone_id].instructions.append(caller.allocator, cloned);
+                        if (is_terminator) {
+                            // Same reasoning as the `.ret` arm above: drop
+                            // any callee instructions that followed a
+                            // terminator so the clone has exactly one
+                            // terminator and it is the block's last
+                            // instruction. See issue #631.
+                            break;
+                        }
+                    },
+                }
+            }
+        }
+
+        // Apply local_get renames across the whole caller.
+        for (local_renames.items) |r| {
+            try rewrites.record(caller, r.from, r.to);
+        }
+
+        // Translate ret value through local renames: covers the case
+        // where the callee's ret references a local_get's dest that
+        // was never emitted (`local.get 0; ret`).
+        if (ret_val_shifted) |rv| {
+            for (local_renames.items) |r| {
+                if (rv == r.from) {
+                    ret_val_shifted = r.to;
+                    break;
+                }
+            }
+        }
+
+        // Rewrite the call's dest (now only present in the copied
+        // B_after) to the shifted ret value.
+        if (call_dest) |d| {
+            if (ret_val_shifted) |rv| {
+                try rewrites.record(caller, d, rv);
+            }
+        }
+
+        // The original call inst was dropped from caller via
+        // `shrinkRetainingCapacity(ci)` above, so BasicBlock.deinit
+        // can no longer free its args slice; release it here.
+        if (call_args.len > 0) caller.allocator.free(call_args);
+
+        inlined_count += 1;
     }
+    rewrites.flush(caller);
 
     // The inliner mutates the CFG (new `br` terminators on caller blocks,
     // cloned callee terminators referencing shifted block ids, post-call
     // IR moved into `b_after_id` whose successors now have `b_after_id`
     // as a predecessor instead of `b`) without updating the on-block
-    // `BasicBlock.predecessors` field. Refresh it for every caller we
-    // touched so the IR verifier (check 6, `MissingPredecessor` /
-    // `StalePredecessor`) sees a consistent view. See issue #630.
-    for (module.functions.items, 0..) |*f, i| {
-        if (caller_changed.isSet(i)) try analysis.refreshBlockPredecessors(f, allocator);
-    }
+    // `BasicBlock.predecessors` field. Refresh it if the caller changed so
+    // the IR verifier (check 6, `MissingPredecessor` / `StalePredecessor`)
+    // sees a consistent view. See issue #630.
+    if (inlined_count != 0) try analysis.refreshBlockPredecessors(caller, allocator);
     return inlined_count;
 }
 
 pub fn inlineSmallFunctions(module: *ir.IrModule, allocator: std.mem.Allocator) !bool {
-    return (try inlineSmallFunctionsCount(module, allocator, null, &.{})) != 0;
+    return (try inlineSmallFunctionsCount(module, allocator, null, &.{}, 1)) != 0;
 }
 
 /// Truncate every block at its first terminator, dropping any trailing
@@ -7422,11 +7150,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
     defer analysis.freeDominanceFrontiers(df, allocator);
 
     var preds = try analysis.buildPredecessors(func, allocator);
-    defer {
-        var pit = preds.iterator();
-        while (pit.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
 
     const nblocks = func.blocks.items.len;
     const nlocals = func.local_count;
@@ -7550,7 +7274,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
                     // Insert phi at top of block y.
                     const phi_dest = func.newVReg();
                     const pred_list = preds.get(y) orelse &[_]ir.BlockId{};
-                    const edges = try allocator.alloc(ir.Inst.PhiEdge, pred_list.len);
+                    const edges = try func.allocator.alloc(ir.Inst.PhiEdge, pred_list.len);
                     // Initialize with sentinel VRegs; rename pass fills them.
                     for (edges, 0..) |*e, ei| {
                         e.* = .{ .block = pred_list[ei], .val = phi_dest };
@@ -7648,11 +7372,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
 
     // Compute successors for filling phi operands in successor blocks.
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |entry| allocator.free(entry.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     // DFS rename walk.
     const RenameFrame = struct {
@@ -7671,7 +7391,7 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
     // Entries are scoped to the dominator subtree: when the DFS backtracks,
     // entries added by the leaving block are removed to prevent stale
     // rewrites in non-dominated sibling blocks.
-    var rename_map = std.AutoHashMap(ir.VReg, ir.VReg).init(allocator);
+    var rename_map = VRegMap(ir.VReg).initHint(allocator, func.next_vreg);
     defer rename_map.deinit();
 
     // Track keys added to rename_map for each DFS level so we can undo them.
@@ -7888,7 +7608,7 @@ pub fn lowerPhisToLocals(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                 });
             }
 
-            allocator.free(edges);
+            func.allocator.free(edges);
 
             // Replace phi with local_get.  Re-index into the instruction list
             // because inserts above may have reallocated the backing array.
@@ -7955,7 +7675,7 @@ fn findTerminatorIndex(block: *const ir.BasicBlock) usize {
 fn synthCoalesceLostCopyUnsafe(
     func: *const ir.IrFunction,
     dom: *const analysis.DomTree,
-    preds: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    preds: *const analysis.BlockLists,
     join_block: ir.BlockId,
     dest: ir.VReg,
     allocator: std.mem.Allocator,
@@ -8074,24 +7794,22 @@ pub fn applyPostOptCodegenLoweringWithSkip(
     lazy_skip: []const bool,
     allocator: std.mem.Allocator,
 ) !void {
-    if (target != .aarch64 and target != .x86_64) return;
-    for (module.functions.items, 0..) |*f, fi| {
-        if (fi < lazy_skip.len and lazy_skip[fi]) continue;
-        try applyFunctionPostOptCodegenLowering(f, target, allocator);
-    }
+    return pass_jobs.applyPostOptCodegenLowering(module, target, lazy_skip, 1, allocator);
 }
 
 /// #540/#1144: Apply post-optimization codegen lowering to every function in
 /// `module` not marked skipped in `lazy_skip`, enforcing cooperative
 /// compilation limits when `ctrl` is provided.
+/// Without `ctrl` the work may use up to `jobs` threads.
 pub fn applyPostOptCodegenLoweringWithSkipControlled(
     module: *ir.IrModule,
     target: TargetArch,
     lazy_skip: []const bool,
     ctrl: ?*@import("../control.zig").Control,
+    jobs: u32,
     allocator: std.mem.Allocator,
 ) !void {
-    const c = ctrl orelse return applyPostOptCodegenLoweringWithSkip(module, target, lazy_skip, allocator);
+    const c = ctrl orelse return pass_jobs.applyPostOptCodegenLowering(module, target, lazy_skip, jobs, allocator);
     if (target != .aarch64 and target != .x86_64) return;
     for (module.functions.items, 0..) |*f, fi| {
         if (fi < lazy_skip.len and lazy_skip[fi]) continue;
@@ -8145,7 +7863,7 @@ const SynthPhiSlotInfo = struct {
 fn tryRescueLostCopyViaSibling(
     func: *ir.IrFunction,
     dom: *const analysis.DomTree,
-    preds: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    preds: *const analysis.BlockLists,
     info: []const SynthPhiSlotInfo,
     synth_start: u32,
     k_a: usize,
@@ -8413,11 +8131,7 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, allocator: std.mem.
         var dom = try analysis.computeDominators(func, allocator);
         defer dom.deinit();
         var preds = try analysis.buildPredecessors(func, allocator);
-        defer {
-            var pit = preds.iterator();
-            while (pit.next()) |entry| allocator.free(entry.value_ptr.*);
-            preds.deinit();
-        }
+        defer preds.deinit();
         const lost_copy_failed = try allocator.alloc(bool, synth_count);
         defer allocator.free(lost_copy_failed);
         @memset(lost_copy_failed, false);
@@ -8721,7 +8435,7 @@ fn sinkSingleUseAluToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Alloc
         }
     }
 
-    var const_vals = std.AutoHashMap(ir.VReg, i64).init(allocator);
+    var const_vals = VRegMap(i64).initHint(allocator, func.next_vreg);
     defer const_vals.deinit();
     for (func.blocks.items) |blk| {
         for (blk.instructions.items) |inst| {
@@ -8735,15 +8449,8 @@ fn sinkSingleUseAluToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Alloc
         }
     }
 
-    var liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-    defer if (liveness_opt) |*lv| {
-        var it = lv.iterator();
-        while (it.next()) |e| {
-            e.value_ptr.live_in.deinit();
-            e.value_ptr.live_out.deinit();
-        }
-        lv.deinit();
-    };
+    var liveness_opt: ?analysis.Liveness = null;
+    defer if (liveness_opt) |*lv| lv.deinit();
 
     for (0..nb) |b_idx| {
         var copy_idx_opt: ?usize = null;
@@ -8934,13 +8641,8 @@ fn sinkSingleUseAluToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Alloc
                 func.blocks.items[e_bid].instructions.items[adj_e_copy_idx - 1].op = .{ .parallel_copy = new_e_pc };
                 try use_counts.put(p.src, 1);
                 p_src_uses = 1;
-                if (liveness_opt) |*lmap| {
-                    var it = lmap.iterator();
-                    while (it.next()) |e| {
-                        e.value_ptr.live_in.deinit();
-                        e.value_ptr.live_out.deinit();
-                    }
-                    lmap.deinit();
+                if (liveness_opt) |*lv_stale| {
+                    lv_stale.deinit();
                     liveness_opt = null;
                 }
             }
@@ -9179,11 +8881,7 @@ fn tailDuplicateSmallJoinsWithOptions(
     }
 
     var predecessors = try analysis.buildPredecessors(func, allocator);
-    defer {
-        var it = predecessors.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        predecessors.deinit();
-    }
+    defer predecessors.deinit();
 
     const estimate = estimateTailDuplicationWork(func, &predecessors, stats);
     if (estimate.candidate_joins == 0) return false;
@@ -9209,7 +8907,7 @@ fn tailDuplicateSmallJoinsWithOptions(
             // rebuild) after every absorption. The per-absorption rebuild made
             // this pass O(joins * (blocks+edges)) and the dominant AOT
             // compile-time cost on large functions.
-            try applyTailDupToPredecessors(func, b_id, &predecessors, allocator);
+            try applyTailDupToPredecessors(func, b_id, &predecessors);
         }
     }
 
@@ -9237,11 +8935,9 @@ fn tailDuplicateSmallJoinsWithOptions(
 fn applyTailDupToPredecessors(
     func: *const ir.IrFunction,
     b_id: ir.BlockId,
-    predecessors: *std.AutoHashMap(ir.BlockId, []const ir.BlockId),
-    allocator: std.mem.Allocator,
+    predecessors: *analysis.BlockLists,
 ) !void {
-    const b_slot = predecessors.getPtr(b_id) orelse return;
-    const cloned_preds = b_slot.*;
+    const cloned_preds = predecessors.get(b_id) orelse return;
     if (cloned_preds.len == 0) return;
 
     const b = &func.blocks.items[b_id];
@@ -9268,20 +8964,12 @@ fn applyTailDupToPredecessors(
     }
 
     // `B` is never its own successor (self-loop joins are rejected by
-    // `tryAbsorbJoin`), so none of these slots alias `b_slot`, and overwriting
-    // existing values never rehashes the map — `b_slot` stays valid.
+    // `tryAbsorbJoin`), so `cloned_preds` stays valid throughout.
     for (succ_buf[0..succ_len]) |s_id| {
-        const slot = predecessors.getPtr(s_id) orelse continue;
-        const old = slot.*;
-        const updated = try allocator.alloc(ir.BlockId, old.len + cloned_preds.len);
-        @memcpy(updated[0..old.len], old);
-        @memcpy(updated[old.len..], cloned_preds);
-        allocator.free(old);
-        slot.* = updated;
+        const old = predecessors.get(s_id) orelse continue;
+        try predecessors.set(s_id, &.{ old, cloned_preds });
     }
-
-    allocator.free(cloned_preds);
-    b_slot.* = &.{};
+    try predecessors.set(b_id, &.{});
 }
 
 const TailDupWorkEstimate = struct {
@@ -9358,7 +9046,7 @@ fn logTailDupSkip(
 
 fn estimateTailDuplicationWork(
     func: *const ir.IrFunction,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
     stats: PassTimingStats,
 ) TailDupWorkEstimate {
     var out = TailDupWorkEstimate{};
@@ -9392,7 +9080,7 @@ const TailDupCandidateEstimate = struct {
 fn estimateTailDupCandidate(
     func: *const ir.IrFunction,
     b_id: ir.BlockId,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
 ) ?TailDupCandidateEstimate {
     const b = &func.blocks.items[b_id];
     if (b.instructions.items.len == 0) return null;
@@ -9457,7 +9145,7 @@ fn estimateTailDupCandidate(
 fn tryAbsorbJoin(
     func: *ir.IrFunction,
     b_id: ir.BlockId,
-    predecessors: *const std.AutoHashMap(ir.BlockId, []const ir.BlockId),
+    predecessors: *const analysis.BlockLists,
     allocator: std.mem.Allocator,
 ) !bool {
     const b = &func.blocks.items[b_id];
@@ -9673,15 +9361,20 @@ pub fn runFunctionPassesWithOptions(
     defer tail_dup_scope.deinit();
 
     _ = stripDeadCodeAfterFirstTerminator(func);
-    return runFunctionPassPipeline(func, func_idx, module_import_count, passes, allocator, opts, 0);
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
+    return runFunctionPassPipeline(func, func_idx, module_import_count, passes, allocator, &scratch, opts, 0);
 }
 
-fn runFunctionPassPipeline(
+/// `scratch` holds each pass's temporary tables; memory owned by `func` always
+/// comes from `func.allocator`.
+pub fn runFunctionPassPipeline(
     func: *ir.IrFunction,
     func_idx: u32,
     module_import_count: u32,
     passes: []const PassFn,
     allocator: std.mem.Allocator,
+    scratch: *ScratchArena,
     opts: RunOptions,
     outer_iter: u32,
 ) !u32 {
@@ -9740,8 +9433,9 @@ fn runFunctionPassPipeline(
                 .pass_name = "promoteLocalsToSSA",
             });
             defer timing_context.deinit();
-            break :blk try promoteLocalsToSSA(func, allocator);
+            break :blk try promoteLocalsToSSA(func, scratch.allocator());
         };
+        scratch.reset();
         if (promote_changed) cfg_cache.invalidate();
         if (timing_for_func) {
             maybePrintPassTiming(
@@ -9810,7 +9504,7 @@ fn runFunctionPassPipeline(
                         .pass_name = "lowerPhisToLocals",
                     });
                     defer timing_context.deinit();
-                    break :blk try lowerPhisToLocals(func, allocator);
+                    break :blk try lowerPhisToLocals(func, scratch.allocator());
                 };
                 if (timing_for_func) {
                     maybePrintPassTiming(
@@ -9876,6 +9570,7 @@ fn runFunctionPassPipeline(
         const cap = opts.bisect.effectiveLimit(opts.module_idx, func_idx) orelse break :blk passes.len;
         break :blk @min(@as(usize, cap), passes.len);
     };
+    var gate: PassGate = .{};
     var iter: u32 = 0;
     while (iter < 8) : (iter += 1) {
         var any_changed = false;
@@ -9883,13 +9578,14 @@ fn runFunctionPassPipeline(
             if (opts.control) |c| try c.function(func);
             const pass_idx: u32 = @intCast(pass_idx_usize);
             if (opts.bisect.shouldSkip(opts.module_idx, func_idx, pass_idx)) continue;
-            const pass_label = passName(pass);
+            const entry = passEntry(pass);
+            const pass_label = entry.name;
             const pass_start_ns = if (timing_for_func) passTimingNowNs() else 0;
             const pass_start_stats = if (timing_for_func) collectPassTimingStats(func) else PassTimingStats{};
             if (timing_for_func) {
                 printPassTimingStart(timing, "pass-start", module_import_count, opts.module_idx, func, func_idx, outer_iter, iter, pass_idx, pass_label);
             }
-            const changed = blk: {
+            const changed = if (gate.isIdle(func, pass_idx, entry.needs)) false else blk: {
                 var timing_context = analysis.pushTimingContext(.{
                     .module_idx = opts.module_idx,
                     .func_idx = func_idx,
@@ -9898,8 +9594,10 @@ fn runFunctionPassPipeline(
                     .pass_name = pass_label,
                 });
                 defer timing_context.deinit();
-                break :blk try pass(func, allocator);
+                break :blk try pass(func, scratch.allocator());
             };
+            gate.record(pass_idx, changed);
+            scratch.reset();
             if (changed and passMutatesCfg(pass)) cfg_cache.invalidate();
             if (opts.control) |c| try c.function(func);
             if (timing_for_func) {
@@ -9979,7 +9677,7 @@ fn runFunctionPassPipeline(
             .pass_name = "scrubUnreachableBlocks",
         });
         defer timing_context.deinit();
-        break :blk try scrubUnreachableBlocks(func, allocator);
+        break :blk try scrubUnreachableBlocks(func, scratch.allocator());
     };
     if (scrub_changed) cfg_cache.invalidate();
     if (timing_for_func) {
@@ -10097,6 +9795,8 @@ fn runPassesWithOptionsScoped(
     }
     var inlined_callers = try std.DynamicBitSet.initEmpty(allocator, module.functions.items.len);
     defer inlined_callers.deinit();
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
 
     // #784: normalize every function before the outer loop. The frontend
     // emits dead instructions after a block's terminator; that trailing junk
@@ -10131,7 +9831,7 @@ fn runPassesWithOptionsScoped(
                         .pass_name = "inlineSmallFunctions",
                     });
                     defer timing_context.deinit();
-                    break :blk try inlineSmallFunctionsCount(module, allocator, &inlined_callers, opts.lazy_skip);
+                    break :blk try inlineSmallFunctionsCount(module, allocator, &inlined_callers, opts.lazy_skip, pass_jobs.jobsFor(opts));
                 };
                 if (iter_inlined == 0) break;
                 inlined_count += iter_inlined;
@@ -10173,32 +9873,15 @@ fn runPassesWithOptionsScoped(
             break;
         }
 
-        for (module.functions.items, 0..) |*func, func_idx_usize| {
-            const func_idx: u32 = @intCast(func_idx_usize);
-            if (scope_outer_after_inlining and outer_iter >= 1 and !inlined_callers.isSet(func_idx_usize)) {
-                // The outer >0 per-function round exists only to clean up IR
-                // exposed by inlining in this same outer round. Inlining mutates
-                // caller bodies only; callees used as inline sources and unrelated
-                // functions have no new per-function opportunities to settle.
-                continue;
-            }
-            if (func_idx_usize < opts.lazy_skip.len and opts.lazy_skip[func_idx_usize]) {
-                // #892 lazy-JIT: defer the entire per-function pipeline for
-                // this local function. `runFunctionPassesWithOptions` runs the
-                // exact same promote/lower/fixpoint/scrub sequence later on
-                // first call, using the same `RunOptions` snapshot.
-                continue;
-            }
-            total_changes += try runFunctionPassPipeline(
-                func,
-                func_idx,
-                module.import_count,
-                passes,
-                allocator,
-                opts,
-                outer_iter,
-            );
-        }
+        // The outer >0 per-function round exists only to clean up IR exposed by
+        // inlining in this same outer round. Inlining mutates caller bodies
+        // only; callees used as inline sources and unrelated functions have no
+        // new per-function opportunities to settle.
+        const only = if (scope_outer_after_inlining and outer_iter >= 1) &inlined_callers else null;
+        // #892 lazy-JIT: functions in `lazy_skip` run the exact same
+        // promote/lower/fixpoint/scrub sequence later, on first call, through
+        // `runFunctionPassesWithOptions` with the same `RunOptions` snapshot.
+        total_changes += try pass_jobs.runFunctionPipelines(module, passes, allocator, &scratch, opts, outer_iter, only);
     }
     return total_changes;
 }
@@ -10579,11 +10262,7 @@ pub fn reorderBlocks(func: *const ir.IrFunction, allocator: std.mem.Allocator) !
     defer forest.deinit();
 
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var it = successors.valueIterator();
-        while (it.next()) |v| allocator.free(v.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     // Estimate static block frequencies. Used to (a) bias the DFS visit
     // order so the hottest sibling ends up adjacent to its parent in the
@@ -10617,8 +10296,8 @@ pub fn reorderBlocks(func: *const ir.IrFunction, allocator: std.mem.Allocator) !
         const bid: ir.BlockId = @intCast(idx);
         var exit_list: std.ArrayList(ir.BlockId) = .empty;
         defer exit_list.deinit(allocator);
-        for (forest.loops) |*loop| {
-            if (loop.header != bid) continue;
+        if (forest.header_loop.get(bid)) |loop_idx| {
+            const loop = &forest.loops[loop_idx];
             for (loop.blocks) |ub| {
                 const usuccs = successors.get(ub) orelse &[_]ir.BlockId{};
                 for (usuccs) |v| {
@@ -11891,26 +11570,6 @@ test "combined pipeline: fold + DCE" {
     try std.testing.expectEqual(ir.Inst.Op{ .iconst_32 = 7 }, block.instructions.items[0].op);
 }
 
-test "buildUseDef: counts uses correctly" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const block_id = try func.newBlock();
-    var block = &func.blocks.items[block_id];
-
-    const v0 = func.newVReg();
-    const v1 = func.newVReg();
-    try block.append(.{ .op = .{ .iconst_32 = 5 }, .dest = v0 });
-    try block.append(.{ .op = .{ .add = .{ .lhs = v0, .rhs = v0 } }, .dest = v1 }); // v0 used twice
-    try block.append(.{ .op = .{ .ret = v1 } });
-
-    var use_def = try buildUseDef(&func, allocator);
-    defer use_def.deinit();
-
-    try std.testing.expectEqual(@as(u32, 2), use_def.get(v0).?.use_count); // used twice in add
-    try std.testing.expectEqual(@as(u32, 1), use_def.get(v1).?.use_count); // used once in ret
-}
-
 test "replaceVReg: updates all uses" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
@@ -12755,6 +12414,13 @@ test "hoistLoopBoundsChecks: H5 body access in conditional (non-must-execute) bl
     // has no load, b1 has no load) — pass must NOT fire.
     try std.testing.expect(!changed);
     try std.testing.expect(!func.getBlock(b2).instructions.items[0].op.load.bounds_known);
+}
+
+test "bounds passes wait for exactly the accesses they understand" {
+    inline for (@typeInfo(ir.Inst.Op).@"union".field_names, @typeInfo(ir.Inst.Op).@"union".field_types) |name, Payload| {
+        var inst: ir.Inst = .{ .op = @unionInit(ir.Inst.Op, name, std.mem.zeroes(Payload)) };
+        try std.testing.expectEqual(trap_order.memAccess(&inst) != null, scalar_access.contains(inst.op));
+    }
 }
 
 test "elideRedundantBoundsChecks: back-to-back loads on same base" {
@@ -15030,6 +14696,102 @@ test "inlineSmallFunctions: br_table callee gets inlined with remapped targets" 
     try std.testing.expectEqual(module.functions.items[1].blocks.items[0].instructions.items[0].dest.?, bt.index);
 }
 
+test "isInlinable rejects ops whose operand slices a copy would share" {
+    const allocator = std.testing.allocator;
+    const Op = ir.Inst.Op;
+    const sharing = [_]Op{
+        .{ .call = .{ .func_idx = 0 } },
+        .{ .call_indirect = .{ .type_idx = 0, .elem_idx = 0 } },
+        .{ .call_ref = .{ .type_idx = 0, .func_ref = 0 } },
+        .{ .ret_multi = &.{} },
+        .{ .phi = &.{} },
+        .{ .parallel_copy = &.{} },
+        .{ .try_table_begin = .{ .result_arity = 0, .clauses = &.{} } },
+        .{ .throw = .{ .tag_idx = 0, .args = &.{} } },
+    };
+    const cloned_by_inliner: Op = .{ .br_table = .{ .index = 0, .targets = &.{}, .default = 0 } };
+    for (sharing ++ .{cloned_by_inliner}, 0..) |op, i| {
+        try std.testing.expect((ir.Inst{ .op = op }).hasSliceOperand());
+        var func = ir.IrFunction.init(allocator, 1, 0, 1);
+        defer func.deinit();
+        const block = func.getBlock(try func.newBlock());
+        try block.append(.{ .op = op });
+        try block.append(.{ .op = .{ .ret = null } });
+        try std.testing.expectEqual(i == sharing.len, isInlinable(&func, 64, 16));
+    }
+    try std.testing.expect(!(ir.Inst{ .op = .{ .iconst_32 = 0 } }).hasSliceOperand());
+    try std.testing.expect(!(ir.Inst{ .op = .{ .ret = 1 } }).hasSliceOperand());
+}
+
+test "inlining on several threads leaves callees with exception operands alone" {
+    const allocator = std.testing.allocator;
+    const CatchClause = ir.Inst.CatchClause;
+    for ([_]u32{ 1, 8 }) |jobs| {
+        var module = ir.IrModule.init(allocator);
+        defer module.deinit();
+        {
+            // (func (param i32) (if (local.get 0) (then (throw 0 (local.get 0)))))
+            var thrower = ir.IrFunction.init(allocator, 1, 0, 1);
+            errdefer thrower.deinit();
+            _ = thrower.newVReg();
+            for (0..3) |_| _ = try thrower.newBlock();
+            const cond = thrower.newVReg();
+            try thrower.getBlock(0).append(.{ .op = .{ .local_get = 0 }, .dest = cond });
+            try thrower.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = 1, .else_block = 2 } } });
+            const payload = thrower.newVReg();
+            try thrower.getBlock(1).append(.{ .op = .{ .local_get = 0 }, .dest = payload });
+            try thrower.getBlock(1).append(.{ .op = .{ .throw = .{ .tag_idx = 0, .args = try allocator.dupe(ir.VReg, &.{payload}) } } });
+            try thrower.getBlock(2).append(.{ .op = .{ .ret = null } });
+            _ = try module.addFunction(thrower);
+
+            // (func (param i32) (try_table (catch_all 0)))
+            var catcher = ir.IrFunction.init(allocator, 1, 0, 1);
+            errdefer catcher.deinit();
+            _ = catcher.newVReg();
+            for (0..2) |_| _ = try catcher.newBlock();
+            try catcher.getBlock(0).append(.{ .op = .{ .try_table_begin = .{
+                .result_arity = 0,
+                .clauses = try allocator.dupe(CatchClause, &.{.{ .kind = 2, .handler = 1 }}),
+            } } });
+            try catcher.getBlock(0).append(.{ .op = .try_table_end });
+            try catcher.getBlock(0).append(.{ .op = .{ .br = 1 } });
+            try catcher.getBlock(1).append(.{ .op = .{ .ret = null } });
+            _ = try module.addFunction(catcher);
+        }
+        const caller_count = 80;
+        for (0..caller_count) |i| {
+            var caller = ir.IrFunction.init(allocator, 0, 0, 0);
+            errdefer caller.deinit();
+            const block = caller.getBlock(try caller.newBlock());
+            const arg = caller.newVReg();
+            try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = arg });
+            for (0..1700 + 2 * i) |k| try block.append(.{ .op = .{ .iconst_32 = @intCast(k) }, .dest = caller.newVReg() });
+            for (0..2) |callee| try block.append(.{ .op = .{ .call = .{ .func_idx = @intCast(callee), .args = try allocator.dupe(ir.VReg, &.{arg}) } } });
+            try block.append(.{ .op = .{ .ret = null } });
+            _ = try module.addFunction(caller);
+        }
+        var weights: [caller_count + 2]u32 = undefined;
+        for (module.functions.items, &weights) |*func, *weight| weight.* = pass_jobs.inlineWeightOf(func);
+        const parallel = @import("../parallel.zig");
+        if (parallel.supported) try std.testing.expectEqual(jobs, parallel.workerCount(&weights, jobs));
+
+        _ = try inlineSmallFunctionsCount(&module, allocator, null, &.{}, jobs);
+
+        try std.testing.expectEqualSlices(ir.VReg, &.{2}, module.functions.items[0].blocks.items[1].instructions.items[1].op.throw.args);
+        try std.testing.expectEqual(1, module.functions.items[1].blocks.items[0].instructions.items[0].op.try_table_begin.clauses[0].handler);
+        var owners = std.AutoHashMap(usize, void).init(allocator);
+        defer owners.deinit();
+        for (module.functions.items) |*func| for (func.blocks.items) |*block| for (block.instructions.items) |inst| {
+            const address = switch (inst.op) {
+                .throw => |th| @intFromPtr(th.args.ptr),
+                .try_table_begin => |tt| @intFromPtr(tt.clauses.ptr),
+                else => continue,
+            };
+            try std.testing.expect(!(try owners.getOrPut(address)).found_existing);
+        };
+    }
+}
+
 test "runPasses: non-matching mod filter preserves second inlining round" {
     // Scenario: a caller invokes a small leaf callee with an argument that
     // is itself the result of a small chain (local.get → constant fold).
@@ -16662,7 +16424,7 @@ test "default pipelines enable bounded unroll but keep IV simplify off" {
 
 test "every default pipeline keeps DCE enabled (#116/#834)" {
     // `deadCodeElimination` was historically disabled from the default
-    // pipeline because `buildUseDef` ignored call-arg / ret_multi
+    // pipeline because use counting ignored call-arg / ret_multi
     // operands. Now that it counts every unbounded VReg use (and
     // `hasSideEffect` guards trapping ops), DCE must stay wired into
     // every target/option variant via `deadCodeAndLocalSetCleanup`.
@@ -18057,11 +17819,7 @@ test "tailDuplicateSmallJoins: 4-block diamond — join inlined into both arms" 
 
     // b3 must now be unreachable: its predecessor set is empty.
     var preds = try analysis.buildPredecessors(&func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
     if (preds.get(b3)) |p| {
         try std.testing.expectEqual(@as(usize, 0), p.len);
     }
@@ -18343,11 +18101,7 @@ test "tailDuplicateSmallJoins: triple predecessor with br terminator — all thr
 
     // b3 is unreachable: zero predecessors in the rebuilt map.
     var preds = try analysis.buildPredecessors(&func, allocator);
-    defer {
-        var it = preds.iterator();
-        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
-        preds.deinit();
-    }
+    defer preds.deinit();
     if (preds.get(b3)) |p| {
         try std.testing.expectEqual(@as(usize, 0), p.len);
     }
@@ -19479,7 +19233,7 @@ test "#1144: applyPostOptCodegenLoweringWithSkip and applyFunctionPostOptCodegen
         var exhausted: control_mod.Control = .{ .remaining_polls = 0 };
         try std.testing.expectError(
             error.CompileLimitExceeded,
-            applyPostOptCodegenLoweringWithSkipControlled(&module, target, &.{ true, false }, &exhausted, allocator),
+            applyPostOptCodegenLoweringWithSkipControlled(&module, target, &.{ true, false }, &exhausted, 1, allocator),
         );
         try std.testing.expect(!testFuncHasParallelCopy(&module.functions.items[1]));
 

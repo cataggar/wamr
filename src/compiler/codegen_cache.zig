@@ -152,7 +152,34 @@ pub const CachedFunction = struct {
     ir_sha256: [32]u8,
     code: []u8,
     call_patches: []FuncCallPatch,
+
+    pub fn clone(self: CachedFunction, allocator: std.mem.Allocator) !CachedFunction {
+        const code = try allocator.dupe(u8, self.code);
+        errdefer allocator.free(code);
+        return .{
+            .ir_sha256 = self.ir_sha256,
+            .code = code,
+            .call_patches = try allocator.dupe(FuncCallPatch, self.call_patches),
+        };
+    }
+
+    pub fn deinit(self: CachedFunction, allocator: std.mem.Allocator) void {
+        allocator.free(self.code);
+        allocator.free(self.call_patches);
+    }
 };
+
+/// The entry of `reuse` that can stand in for function `index`, if any.
+///
+/// The hash alone would not do, because codegen also looks up the declared type
+/// of a function by index. The caller has checked that the function count and
+/// the codegen-relevant module metadata match before offering `reuse`.
+pub fn findReusable(reuse: ?*const Cache, index: usize, ir_sha256: *const [32]u8) ?*const CachedFunction {
+    const cache = reuse orelse return null;
+    if (index >= cache.functions.len) return null;
+    const entry = &cache.functions[index];
+    return if (std.mem.eql(u8, &entry.ir_sha256, ir_sha256)) entry else null;
+}
 
 /// In-memory representation of a cache file. All slices are owned by
 /// the allocator passed to `deserialize` (or the builder that

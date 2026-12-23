@@ -76,6 +76,26 @@ pub const Inst = struct {
         }
     }
 
+    /// Whether the operands include a slice, which a by-value copy of the
+    /// instruction would share with the original.
+    pub fn hasSliceOperand(self: Inst) bool {
+        @setEvalBranchQuota(10_000);
+        return switch (self.op) {
+            inline else => |payload| comptime containsSlice(@TypeOf(payload)),
+        };
+    }
+
+    fn containsSlice(comptime T: type) bool {
+        return switch (@typeInfo(T)) {
+            .pointer => true,
+            .optional => |info| containsSlice(info.child),
+            .@"struct" => |info| for (info.field_types) |Field| {
+                if (containsSlice(Field)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
     pub const Op = union(enum) {
         // Constants
         iconst_32: i32,

@@ -18,6 +18,7 @@ const ir = @import("ir.zig");
 const analysis = @import("analysis.zig");
 const range_split = @import("range_split.zig");
 const passes = @import("passes.zig");
+const live_ranges = @import("live_ranges.zig");
 
 /// Physical register identifier. Widest architecture we target is aarch64
 /// with 0..30 (v0..v31 is separate). `u8` leaves headroom.
@@ -359,11 +360,7 @@ pub fn resolvePhiEdges(
     allocator: std.mem.Allocator,
 ) !PhiResolution {
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |e| allocator.free(e.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     var edges: std.ArrayListUnmanaged(EdgeResolution) = .empty;
     errdefer {
@@ -794,6 +791,7 @@ pub fn allocateFromRangesWithHintsRematTraced(
     trace: ?*AllocationTrace,
 ) !AllocResult {
     std.debug.assert(reg_set.alloc_regs.len <= max_alloc_regs);
+    if (std.debug.runtime_safety) std.debug.assert(live_ranges.areOrdered(clobbers));
 
     var assignments = std.AutoHashMap(ir.VReg, Allocation).init(allocator);
     var remat = std.AutoHashMap(ir.VReg, RematDef).init(allocator);
@@ -1410,7 +1408,8 @@ fn expireOldIntervals(
 /// where `vreg` is live across the clobber.
 fn regSafeForRange(reg_idx: u8, vreg: ir.VReg, start: u32, end: u32, clobbers: []const ClobberPoint) bool {
     const bit = @as(u64, 1) << @intCast(reg_idx);
-    for (clobbers) |cp| {
+    for (live_ranges.clobbersFrom(clobbers, start)) |cp| {
+        if (cp.pos >= end) break;
         if (cp.affectsVReg(vreg, start, end) and (cp.regs_clobbered & bit) != 0) return false;
     }
     return true;
@@ -1419,7 +1418,7 @@ fn regSafeForRange(reg_idx: u8, vreg: ir.VReg, start: u32, end: u32, clobbers: [
 /// Whether a vreg's live range spans any clobber point (e.g., a call).
 /// If so, callee-saved registers are preferred to avoid save/restore.
 fn spansClobber(vreg: ir.VReg, start: u32, end: u32, clobbers: []const ClobberPoint) bool {
-    for (clobbers) |cp| {
+    for (live_ranges.clobbersFrom(clobbers, start)) |cp| {
         if (cp.spansVReg(vreg, start, end)) return true;
         if (cp.pos >= end) break; // clobbers are position-ordered
     }

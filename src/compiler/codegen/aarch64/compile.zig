@@ -29,6 +29,9 @@ const range_split_debug = false;
 const trace_select: bool = false;
 const regalloc = @import("../../ir/regalloc.zig");
 const analysis = @import("../../ir/analysis.zig");
+const RangeBuilder = @import("../../ir/live_ranges.zig").RangeBuilder;
+const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
+const function_jobs = @import("../function_jobs.zig");
 const local_init = @import("../../ir/local_init.zig");
 
 /// Simple VReg → physical register mapping.
@@ -584,6 +587,8 @@ pub const CallPatch = struct {
 };
 
 pub const CompileOptions = struct {
+    /// Polled before each function; also bounds the size of the emitted code.
+    control: ?*@import("../../control.zig").Control = null,
     /// #616/#963: emit a `VmCtx.cancel_flag` poll at function entry and every
     /// loop header so recursive and iterative guest work both have an
     /// interruption point when the thread group terminates. Enabled only for
@@ -641,6 +646,10 @@ pub const CompileOptions = struct {
     /// 32-bit linear memory, elide explicit software bounds checks and let
     /// hardware page faults trap out-of-bounds accesses.
     guard_page_bounds_elision: bool = false,
+    /// Threads that may compile functions side by side, including the calling
+    /// one. More than one requires a thread-safe allocator. `control` and
+    /// diagnostic options keep all work on the calling thread.
+    jobs: u32 = 1,
     /// #778: native-codegen timing diagnostics. aarch64 reports per-function
     /// totals + a module summary (no x86_64-style setup/liveness/regalloc
     /// sub-phase breakdown — the #778 bottleneck is the x86_64 host path).
@@ -894,7 +903,11 @@ pub fn compileFunctionWithOptions(
     allocator: std.mem.Allocator,
     options: CompileOptions,
 ) ![]u8 {
-    return compileFunctionImpl(func, .{ .allocator = allocator, .options = options }, allocator);
+    if (options.control) |c| try c.function(func);
+    const code = try compileFunctionImpl(func, .{ .allocator = allocator, .options = options }, allocator);
+    errdefer allocator.free(code);
+    if (options.control) |c| try c.code(0, code.len);
+    return code;
 }
 
 /// #862 lazy-JIT design-spike: public per-function entry point matching
@@ -1992,6 +2005,12 @@ pub fn compileFunctionImpl(
     // #781: optional sub-phase stopwatch (null on the untimed path).
     const tmr = ctx.codegen_timer;
 
+    // Codegen never adds blocks or edges, so its analyses can share one CFG.
+    var cfg_cache = analysis.CfgAnalysisCache.init(allocator);
+    defer cfg_cache.deinit();
+    var cfg_cache_scope = analysis.pushCfgAnalysisCache(&cfg_cache);
+    defer cfg_cache_scope.deinit();
+
     // Drive scalar and SIMD virtual registers from linear-scan allocation when
     // enabled. `RegMap.assign` and V128StackMap/V128RegCache consult their
     // AllocResult first; disabling the options keeps legacy greedy/cache paths
@@ -3086,15 +3105,8 @@ pub fn compileFunctionImpl(
         // through `RegMap.assign` unchanged.
         if (ctx.options.enable_move_coalesce) {
             if (tmr) |t| t.begin();
-            var liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-            defer if (liveness_opt) |*lv| {
-                var it = lv.iterator();
-                while (it.next()) |entry| {
-                    entry.value_ptr.live_in.deinit();
-                    entry.value_ptr.live_out.deinit();
-                }
-                lv.deinit();
-            };
+            var liveness_opt: ?analysis.Liveness = null;
+            defer if (liveness_opt) |*lv| lv.deinit();
             var copy_hints = try collectCopyHints(
                 func,
                 block_order,
@@ -3116,7 +3128,7 @@ pub fn compileFunctionImpl(
             const InterfereCtx = struct {
                 func: *const ir.IrFunction,
                 scheduled: *const schedule.FunctionSchedule,
-                liveness_opt: *?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+                liveness_opt: *?analysis.Liveness,
                 mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
                 simd_mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
                 shift_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
@@ -4053,11 +4065,7 @@ fn computeLoopContiguousRpo(
     defer allocator.free(loop_depth);
 
     var successors = try analysis.buildSuccessors(func, allocator);
-    defer {
-        var sit = successors.iterator();
-        while (sit.next()) |entry| allocator.free(entry.value_ptr.*);
-        successors.deinit();
-    }
+    defer successors.deinit();
 
     const visit_succs = try allocator.alloc([]ir.BlockId, nblocks);
     defer {
@@ -4163,32 +4171,13 @@ fn computeLoopContiguousRpo(
 }
 
 const LastUseCtx = struct {
-    last_use_pos: *std.AutoHashMap(ir.VReg, u32),
-    max_access_depth: *std.AutoHashMap(ir.VReg, u8),
-    max_depth_hits: *std.AutoHashMap(ir.VReg, u8),
+    builder: *RangeBuilder,
     pos: u32,
     block_depth: u8,
 };
 
-fn recordAccessDepth(
-    max_access_depth: *std.AutoHashMap(ir.VReg, u8),
-    max_depth_hits: *std.AutoHashMap(ir.VReg, u8),
-    v: ir.VReg,
-    block_depth: u8,
-) !void {
-    const prev_d = max_access_depth.get(v) orelse 0;
-    if (block_depth > prev_d) {
-        try max_access_depth.put(v, block_depth);
-        try max_depth_hits.put(v, 1);
-    } else if (block_depth == prev_d) {
-        const prev_h = max_depth_hits.get(v) orelse 0;
-        try max_depth_hits.put(v, @min(@as(u8, 31), prev_h +| 1));
-    }
-}
-
 fn recordLastUse(ctx: *LastUseCtx, v: ir.VReg) !void {
-    try ctx.last_use_pos.put(v, ctx.pos);
-    try recordAccessDepth(ctx.max_access_depth, ctx.max_depth_hits, v, ctx.block_depth);
+    try ctx.builder.use(v, ctx.pos, ctx.block_depth);
 }
 
 fn setBitUse(bs: *std.DynamicBitSetUnmanaged, v: ir.VReg) !void {
@@ -4207,37 +4196,10 @@ fn computeLiveRangesScheduled(
     cbz_br_if_info: *const std.AutoHashMap(ir.VReg, CbzBrIfInfo),
     allocator: std.mem.Allocator,
 ) ![]analysis.LiveRange {
-    const liveness = try analysis.computeLiveness(func, allocator);
-    defer {
-        var it = @constCast(&liveness).iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        @constCast(&liveness).deinit();
-    }
-
-    var def_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer def_pos.deinit();
-    var def_type = std.AutoHashMap(ir.VReg, ir.IrType).init(allocator);
-    defer def_type.deinit();
-    var last_use_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer last_use_pos.deinit();
-    var max_access_depth = std.AutoHashMap(ir.VReg, u8).init(allocator);
-    defer max_access_depth.deinit();
-    var max_depth_hits = std.AutoHashMap(ir.VReg, u8).init(allocator);
-    defer max_depth_hits.deinit();
-    // Earliest block-start position at which each vreg is live-in. A value
-    // live-in to a block is live from that block's start, so its range must
-    // begin no later than there — even when its only textual def sits
-    // *after* that point in the linear order. This is the loop-carried
-    // case: a `parallel_copy` dst from #540 phi lowering is defined on the
-    // back-edge predecessor (latch) but used at the loop header, which
-    // precedes the latch. Without pulling `start` back, the interval
-    // collapses to ≈[latch, latch] and the allocator reuses the register
-    // inside the loop, clobbering the loop-carried value (#818 / #540).
-    var first_live_in_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer first_live_in_pos.deinit();
+    var liveness = try analysis.computeLiveness(func, allocator);
+    defer liveness.deinit();
+    var builder = try RangeBuilder.init(allocator, liveness.nvregs);
+    defer builder.deinit();
 
     // Per-block loop-nest depth. Kept as a separate helper so the
     // scheduler-aware path here and the canonical `computeLiveRanges`
@@ -4255,62 +4217,23 @@ fn computeLiveRangesScheduled(
     for (block_order, 0..) |bid, oi| {
         block_starts[oi] = global_idx;
         const block_depth: u8 = if (bid < loop_depth_by_block.len) loop_depth_by_block[bid] else 0;
-        if (liveness.getPtr(bid)) |bl| {
-            var lit = bl.live_in.iterator();
-            while (lit.next()) |entry| {
-                const vreg = entry.key_ptr.*;
-                const existing = last_use_pos.get(vreg) orelse 0;
-                try last_use_pos.put(vreg, @max(existing, global_idx));
-                const prev_li = first_live_in_pos.get(vreg) orelse std.math.maxInt(u32);
-                try first_live_in_pos.put(vreg, @min(prev_li, global_idx));
-            }
-        }
+        const bl = liveness.get(bid).?;
+        for (bl.live_in.items) |vreg| try builder.liveIn(vreg, global_idx);
 
         for (scheduled.instructions(bid)) |inst| {
-            if (inst.dest) |dest| {
-                if (!def_pos.contains(dest)) {
-                    try def_pos.put(dest, global_idx);
-                    try def_type.put(dest, inst.type);
-                } else {
-                    const existing = last_use_pos.get(dest) orelse 0;
-                    try last_use_pos.put(dest, @max(existing, global_idx));
-                }
-                try recordAccessDepth(&max_access_depth, &max_depth_hits, dest, block_depth);
-            }
+            if (inst.dest) |dest| try builder.define(dest, inst.type, global_idx, block_depth);
             // parallel_copy is a multi-def IR op (one def per pair).
             // Register each dst so it gets a live range and an
             // assignment from the allocator.
             if (inst.op == .parallel_copy) {
-                for (inst.op.parallel_copy) |p| {
-                    if (!def_pos.contains(p.dst)) {
-                        try def_pos.put(p.dst, global_idx);
-                        try def_type.put(p.dst, p.ty);
-                    } else {
-                        const existing = last_use_pos.get(p.dst) orelse 0;
-                        try last_use_pos.put(p.dst, @max(existing, global_idx));
-                    }
-                    try recordAccessDepth(&max_access_depth, &max_depth_hits, p.dst, block_depth);
-                }
+                for (inst.op.parallel_copy) |p| try builder.define(p.dst, p.ty, global_idx, block_depth);
             }
-            var use_ctx = LastUseCtx{
-                .last_use_pos = &last_use_pos,
-                .max_access_depth = &max_access_depth,
-                .max_depth_hits = &max_depth_hits,
-                .pos = global_idx,
-                .block_depth = block_depth,
-            };
+            var use_ctx = LastUseCtx{ .builder = &builder, .pos = global_idx, .block_depth = block_depth };
             try schedule.forEachUse(inst, &use_ctx, recordLastUse);
             global_idx += 1;
         }
 
-        if (liveness.getPtr(bid)) |bl| {
-            var lit = bl.live_out.iterator();
-            while (lit.next()) |entry| {
-                const vreg = entry.key_ptr.*;
-                const existing = last_use_pos.get(vreg) orelse 0;
-                try last_use_pos.put(vreg, @max(existing, global_idx -| 1));
-            }
-        }
+        for (bl.live_out.items) |vreg| try builder.liveOut(vreg, global_idx -| 1);
     }
     block_starts[block_order.len] = global_idx;
 
@@ -4329,12 +4252,8 @@ fn computeLiveRangesScheduled(
             while (block_cp_end < clobbers.len and clobbers[block_cp_end].pos < b_end) : (block_cp_end += 1) {}
 
             live_bs.unsetAll();
-            if (liveness.getPtr(bid)) |bl| {
-                var lit = bl.live_out.iterator();
-                while (lit.next()) |entry| {
-                    const v = entry.key_ptr.*;
-                    if (v < live_bs.bit_length) live_bs.set(v);
-                }
+            for (liveness.get(bid).?.live_out.items) |v| {
+                if (v < live_bs.bit_length) live_bs.set(v);
             }
 
             const insts = scheduled.instructions(bid);
@@ -4392,49 +4311,7 @@ fn computeLiveRangesScheduled(
         }
     }
 
-    var ranges: std.ArrayList(analysis.LiveRange) = .empty;
-    errdefer ranges.deinit(allocator);
-    var dit = def_pos.iterator();
-    while (dit.next()) |entry| {
-        const vreg = entry.key_ptr.*;
-        const def_p = entry.value_ptr.*;
-        // Pull the range start back to the earliest point where the value
-        // is live-in, covering a loop-carried use that precedes the
-        // back-edge def in linear order (#818). For forward values the def
-        // dominates every use, so first_live_in_pos >= def_p and this is a
-        // no-op.
-        const start = if (first_live_in_pos.get(vreg)) |li| @min(def_p, li) else def_p;
-        const end = last_use_pos.get(vreg) orelse start;
-        const final_end = @max(start, end);
-        const span_depth = analysis.maxLoopDepthOverSpan(
-            start,
-            final_end,
-            block_order,
-            block_starts,
-            loop_depth_by_block,
-        );
-        const access_depth = max_access_depth.get(vreg) orelse 0;
-        const hits = max_depth_hits.get(vreg) orelse 0;
-        const depth: u8 = if (span_depth >= 2)
-            @intCast(@min(@as(u16, 255), @as(u16, 2) + (@as(u16, access_depth) * 32) + @as(u16, @min(hits, 31))))
-        else
-            span_depth;
-        try ranges.append(allocator, .{
-            .vreg = vreg,
-            .start = start,
-            .end = final_end,
-            .type = def_type.get(vreg) orelse .i32,
-            .max_loop_depth = depth,
-        });
-    }
-
-    std.mem.sort(analysis.LiveRange, ranges.items, {}, struct {
-        fn lessThan(_: void, a: analysis.LiveRange, b: analysis.LiveRange) bool {
-            return a.start < b.start;
-        }
-    }.lessThan);
-
-    return ranges.toOwnedSlice(allocator);
+    return builder.finish(block_order, block_starts, loop_depth_by_block);
 }
 
 /// FP-relative slot offset (in bytes) for the VMContext pointer.
@@ -12323,6 +12200,7 @@ pub fn compileModuleWithOptions(
     defer global_call_patches.deinit(allocator);
 
     for (ir_module.functions.items, 0..) |func, func_idx| {
+        if (options.control) |c| try c.function(&func);
         const func_base: u32 = @intCast(all_code.items.len);
         try offsets.append(allocator, func_base);
 
@@ -12358,6 +12236,7 @@ pub fn compileModuleWithOptions(
             return err;
         };
         defer allocator.free(func_code);
+        if (options.control) |c| try c.code(all_code.items.len, func_code.len);
 
         // Globalize patch offsets to module code coordinates.
         for (func_patches.items) |p| {
@@ -12412,6 +12291,80 @@ pub fn compileModuleCached(
     return compileModuleCachedWithOptions(ir_module, reuse, allocator, .{});
 }
 
+const FunctionDiagnostics = struct {
+    timer: ?*codegen_timing.Aarch64FuncTimer = null,
+    /// Receives the frame-attribution report; needs room for one more.
+    frame_reports: ?*std.ArrayList(PendingFrameAttribution) = null,
+    func_start: u32 = 0,
+};
+
+/// Compile local function `fi` into memory owned by `allocator`.
+pub fn compileForCache(
+    ir_module: *const ir.IrModule,
+    fi: usize,
+    ir_sha: [32]u8,
+    options: CompileOptions,
+    diagnostics: FunctionDiagnostics,
+    scratch: *ScratchArena,
+    allocator: std.mem.Allocator,
+) !codegen_cache.CachedFunction {
+    defer scratch.reset();
+    // A frame-attribution report outlives this call.
+    const func_allocator = if (diagnostics.frame_reports != null) allocator else scratch.allocator();
+    var func_patches: std.ArrayListUnmanaged(CallPatch) = .empty;
+    defer func_patches.deinit(func_allocator);
+    var pending_frame_attribution: ?PendingFrameAttribution = null;
+    errdefer if (pending_frame_attribution) |*report| report.deinit(allocator);
+
+    const func_code = try compileFunctionImpl(&ir_module.functions.items[fi], .{
+        .import_count = ir_module.import_count,
+        .has_memory64 = ir_module.has_memory64,
+        .has_shared_memory = ir_module.has_shared_memory,
+        .call_patches = &func_patches,
+        .global_types = ir_module.global_types,
+        .global_offsets = ir_module.global_offsets,
+        .func_types = ir_module.func_types.items,
+        .func_type_indices = ir_module.func_type_indices.items,
+        .result_types = moduleLocalResultTypes(ir_module, fi),
+        .options = blk: {
+            var per_func = options;
+            // Threaded modules need interruption points at function
+            // entry and in every guest loop; everything else compiles
+            // unchanged (#616/#963).
+            per_func.cancel_points =
+                per_func.cancel_points or ir_module.spawns_threads;
+            break :blk per_func;
+        },
+        .codegen_timer = diagnostics.timer,
+        .frame_attribution_ctx = if (diagnostics.frame_reports != null) .{
+            .output_prefix = options.frame_attribution.output_prefix.?,
+            .module_idx = options.module_idx,
+            .func_idx = @intCast(fi),
+            .cwasm_aot_version = options.frame_attribution.cwasm_aot_version,
+            .compiler_build_id = options.frame_attribution.compiler_build_id,
+        } else null,
+        .frame_attribution_out = if (diagnostics.frame_reports != null)
+            &pending_frame_attribution
+        else
+            null,
+        .func_idx = @intCast(fi),
+        .allocator = func_allocator,
+    }, func_allocator);
+    defer func_allocator.free(func_code);
+
+    const call_patches = try allocator.alloc(codegen_cache.FuncCallPatch, func_patches.items.len);
+    errdefer allocator.free(call_patches);
+    for (func_patches.items, call_patches) |src, *dst| {
+        dst.* = .{ .patch_offset = @intCast(src.patch_offset), .target_func_idx = src.target_func_idx };
+    }
+    const code = try allocator.dupe(u8, func_code);
+    if (pending_frame_attribution) |*report| {
+        report.function_offset = diagnostics.func_start;
+        diagnostics.frame_reports.?.appendAssumeCapacity(report.*);
+    }
+    return .{ .ir_sha256 = ir_sha, .code = code, .call_patches = call_patches };
+}
+
 pub fn compileModuleCachedWithOptions(
     ir_module: *const ir.IrModule,
     reuse: ?*const codegen_cache.Cache,
@@ -12464,7 +12417,12 @@ pub fn compileModuleCachedWithOptions(
     var mod_reused: usize = 0;
     codegen_timing.printModuleBegin(ct, options.module_idx, func_count);
 
+    var ahead = try function_jobs.compileAhead(@This(), ir_module, reuse, allocator, options);
+    defer if (ahead) |*a| a.deinit();
+    var scratch = ScratchArena.init(allocator);
+    defer scratch.deinit();
     for (ir_module.functions.items, 0..) |func, fi| {
+        if (options.control) |c| try c.function(&func);
         const func_base: u32 = @intCast(all_code.items.len);
         try offsets.append(allocator, func_base);
         const frame_attr_live = options.frame_attribution.shouldEmit(
@@ -12489,6 +12447,7 @@ pub fn compileModuleCachedWithOptions(
 
         var hash_ns: u64 = 0;
         const ir_sha = blk: {
+            if (ahead) |*a| break :blk a.functions[fi].ir_sha256;
             if (ct_live) {
                 const t0 = codegen_timing.nowNs();
                 const sha = codegen_cache.hashFunction(&func);
@@ -12499,25 +12458,9 @@ pub fn compileModuleCachedWithOptions(
             break :blk codegen_cache.hashFunction(&func);
         };
 
-        var reused = false;
-        var hit_code: []const u8 = undefined;
-        var hit_patches: []const codegen_cache.FuncCallPatch = undefined;
-        if (!frame_attr_live and
-            !(options.allocator_trace_func10 and options.module_idx == 0 and fi == 10))
-        {
-            if (reuse) |r| {
-                if (fi < r.functions.len and
-                    std.mem.eql(u8, &r.functions[fi].ir_sha256, &ir_sha))
-                {
-                    hit_code = r.functions[fi].code;
-                    hit_patches = r.functions[fi].call_patches;
-                    reused = true;
-                }
-            }
-        }
-
-        var cache_code_owned: []u8 = undefined;
-        var cache_patches_owned: []codegen_cache.FuncCallPatch = undefined;
+        const traced = options.allocator_trace_func10 and options.module_idx == 0 and fi == 10;
+        const hit = if (frame_attr_live or traced) null else codegen_cache.findReusable(reuse, fi, &ir_sha);
+        const reused = hit != null;
         var compile_ns: u64 = 0;
         // #781: per-function sub-phase stopwatch, live only when timing is
         // enabled for this module. Declared per-iteration so it stays valid
@@ -12526,61 +12469,14 @@ pub fn compileModuleCachedWithOptions(
         var func_timer: ?codegen_timing.Aarch64FuncTimer =
             if (ct_live) codegen_timing.Aarch64FuncTimer.start() else null;
 
-        if (reused) {
-            cache_code_owned = try allocator.dupe(u8, hit_code);
-            errdefer allocator.free(cache_code_owned);
-            cache_patches_owned = try allocator.dupe(codegen_cache.FuncCallPatch, hit_patches);
-            try all_code.appendSlice(allocator, hit_code);
-            for (hit_patches) |p| {
-                try global_call_patches.append(allocator, .{
-                    .patch_offset = @as(usize, func_base) + @as(usize, p.patch_offset),
-                    .target_func_idx = p.target_func_idx,
-                });
-            }
-            stats.reused += 1;
-            mod_reused += 1;
-        } else {
-            var func_patches: std.ArrayListUnmanaged(CallPatch) = .empty;
-            defer func_patches.deinit(allocator);
-            var pending_frame_attribution: ?PendingFrameAttribution = null;
-            errdefer if (pending_frame_attribution) |*report| report.deinit(allocator);
-
-            const ctx: FuncCompileCtx = .{
-                .import_count = ir_module.import_count,
-                .has_memory64 = ir_module.has_memory64,
-                .has_shared_memory = ir_module.has_shared_memory,
-                .call_patches = &func_patches,
-                .global_types = ir_module.global_types,
-                .global_offsets = ir_module.global_offsets,
-                .func_types = ir_module.func_types.items,
-                .func_type_indices = ir_module.func_type_indices.items,
-                .result_types = moduleLocalResultTypes(ir_module, fi),
-                .options = blk: {
-                    var per_func = options;
-                    // Threaded modules need interruption points at function
-                    // entry and in every guest loop; everything else compiles
-                    // unchanged (#616/#963).
-                    per_func.cancel_points =
-                        per_func.cancel_points or ir_module.spawns_threads;
-                    break :blk per_func;
-                },
-                .codegen_timer = if (func_timer) |*t| t else null,
-                .frame_attribution_ctx = if (frame_attr_live) .{
-                    .output_prefix = options.frame_attribution.output_prefix.?,
-                    .module_idx = options.module_idx,
-                    .func_idx = @intCast(fi),
-                    .cwasm_aot_version = options.frame_attribution.cwasm_aot_version,
-                    .compiler_build_id = options.frame_attribution.compiler_build_id,
-                } else null,
-                .frame_attribution_out = if (frame_attr_live)
-                    &pending_frame_attribution
-                else
-                    null,
-                .func_idx = @intCast(fi),
-                .allocator = allocator,
-            };
+        const entry = if (hit) |h| try h.clone(allocator) else fresh: {
             const compile_t0: u64 = if (ct_live) codegen_timing.nowNs() else 0;
-            const func_code = compileFunctionImpl(&func, ctx, allocator) catch |err| {
+            const compiled = if (ahead) |*a| a.take(fi) else compileForCache(ir_module, fi, ir_sha, options, .{
+                .timer = if (func_timer) |*t| t else null,
+                .frame_reports = if (frame_attr_live) &frame_reports else null,
+                .func_start = func_base,
+            }, &scratch, allocator);
+            const fresh = compiled catch |err| {
                 std.debug.print("Error compiling function {d} ({d} blocks, {d} vregs): {}\n", .{
                     fi,
                     func.blocks.items.len,
@@ -12593,33 +12489,23 @@ pub fn compileModuleCachedWithOptions(
                 compile_ns = codegen_timing.nowNs() -| compile_t0;
                 mod_compile_ns += compile_ns;
             }
-
-            const new_patches = try allocator.alloc(codegen_cache.FuncCallPatch, func_patches.items.len);
-            errdefer allocator.free(new_patches);
-            for (func_patches.items, new_patches) |src, *dst| {
-                dst.* = .{
-                    .patch_offset = @intCast(src.patch_offset),
-                    .target_func_idx = src.target_func_idx,
-                };
-            }
-            cache_code_owned = func_code;
-            cache_patches_owned = new_patches;
-            if (pending_frame_attribution) |report_value| {
-                var report = report_value;
-                report.function_offset = func_base;
-                frame_reports.appendAssumeCapacity(report);
-                pending_frame_attribution = null;
-            }
-
-            for (func_patches.items) |p| {
-                try global_call_patches.append(allocator, .{
-                    .patch_offset = p.patch_offset + func_base,
-                    .target_func_idx = p.target_func_idx,
-                });
-            }
-            try all_code.appendSlice(allocator, func_code);
+            break :fresh fresh;
+        };
+        errdefer entry.deinit(allocator);
+        if (options.control) |c| try c.code(all_code.items.len, entry.code.len);
+        if (reused) {
+            stats.reused += 1;
+            mod_reused += 1;
+        } else {
             stats.recompiled += 1;
             mod_compiled += 1;
+        }
+        try all_code.appendSlice(allocator, entry.code);
+        for (entry.call_patches) |p| {
+            try global_call_patches.append(allocator, .{
+                .patch_offset = @as(usize, func_base) + @as(usize, p.patch_offset),
+                .target_func_idx = p.target_func_idx,
+            });
         }
 
         if (ct_live and codegen_timing.shouldLogFunc(ct, options.module_idx, @intCast(fi), compile_ns)) {
@@ -12645,11 +12531,7 @@ pub fn compileModuleCachedWithOptions(
             });
         }
 
-        cache_funcs[fi] = .{
-            .ir_sha256 = ir_sha,
-            .code = cache_code_owned,
-            .call_patches = cache_patches_owned,
-        };
+        cache_funcs[fi] = entry;
         cache_init += 1;
     }
 
@@ -13148,7 +13030,7 @@ fn vregsInterfere(
     v: ir.VReg,
     func: *const ir.IrFunction,
     scheduled: ?*const schedule.FunctionSchedule,
-    liveness: *const std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness: *const analysis.Liveness,
     mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     simd_mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     shift_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
@@ -13169,12 +13051,14 @@ fn vregsInterfere(
             if (operand == self.target_v) self.reads_v = true;
         }
     };
-    for (0..func.blocks.items.len) |bid| {
-        const bl = liveness.get(@intCast(bid)) orelse continue;
-        if (bl.live_in.contains(u) and bl.live_in.contains(v)) return true;
-
+    if (liveness.bothLiveIn(u, v)) return true;
+    // Fused operands are read in the block of the instruction they were
+    // folded from, so the IR occurrences cover them.
+    var shared = liveness.sharedBlocks(u, v);
+    while (shared.next()) |bid| {
+        const bl = liveness.get(bid).?;
         const insts = if (scheduled) |s|
-            s.instructions(@intCast(bid))
+            s.instructions(bid)
         else
             func.blocks.items[bid].instructions.items;
 
@@ -13319,7 +13203,7 @@ fn collectCopyHints(
     shift_alu_info_opt: ?*const std.AutoHashMap(ir.VReg, ShiftAluInfo),
     cbz_br_if_info_opt: ?*const std.AutoHashMap(ir.VReg, CbzBrIfInfo),
     suppress_iconst_opt: ?*const std.AutoHashMap(ir.VReg, void),
-    liveness_out_opt: ?*?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness),
+    liveness_out_opt: ?*?analysis.Liveness,
     allocator: std.mem.Allocator,
 ) !std.ArrayList(regalloc.CopyHint) {
     var hints: std.ArrayList(regalloc.CopyHint) = .empty;
@@ -13327,16 +13211,9 @@ fn collectCopyHints(
     var cross_block_hints: std.ArrayList(regalloc.CopyHint) = .empty;
     defer cross_block_hints.deinit(allocator);
 
-    var local_liveness_opt: ?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) = null;
-    defer if (local_liveness_opt) |*lv| {
-        var it = lv.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.live_in.deinit();
-            entry.value_ptr.live_out.deinit();
-        }
-        lv.deinit();
-    };
-    const liveness_opt_ptr: *?std.AutoHashMap(ir.BlockId, analysis.BlockLiveness) =
+    var local_liveness_opt: ?analysis.Liveness = null;
+    defer if (local_liveness_opt) |*lv| lv.deinit();
+    const liveness_opt_ptr: *?analysis.Liveness =
         liveness_out_opt orelse &local_liveness_opt;
 
     var range_map: std.AutoHashMap(ir.VReg, analysis.LiveRange) = .init(allocator);

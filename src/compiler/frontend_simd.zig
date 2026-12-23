@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ir = @import("ir/ir.zig");
+const frontend = @import("frontend.zig");
 const types = @import("../runtime/common/types.zig");
 const SimdOpcode = @import("../runtime/interpreter/opcode.zig").SimdOpcode;
 const isValidSimdSubopcode = @import("../runtime/interpreter/opcode.zig").isValidSimdSubopcode;
@@ -1362,7 +1363,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         else => {
-            if (!@import("../config.zig").unikraft_jit) std.debug.print("wamrc: unsupported SIMD opcode 0x{X}\n", .{@backingInt(simd_op)});
+            frontend.report("wamrc: unsupported SIMD opcode 0x{X}\n", .{@backingInt(simd_op)});
             return error.UnsupportedOpcode;
         },
     }

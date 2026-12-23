@@ -129,6 +129,9 @@ pub const lazy_jit = @import("compiler/lazy_jit.zig");
 /// previous build.
 pub const codegen_cache = @import("compiler/codegen_cache.zig");
 
+/// Fan-out of per-function compiler work over threads.
+pub const parallel = @import("compiler/parallel.zig");
+
 /// IR invariant checker run between passes (#624).
 pub const ir_verifier = @import("compiler/ir/verifier.zig");
 

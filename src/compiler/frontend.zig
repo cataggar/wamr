@@ -13,12 +13,21 @@ const leb128 = @import("../shared/utils/leb128.zig");
 const threads_feature = @import("../threads_feature.zig");
 const control = @import("control.zig");
 const frontend_simd = @import("frontend_simd.zig");
+const frontend_jobs = @import("frontend_jobs.zig");
 
 pub const LowerError = control.Error || error{
     OutOfMemory,
     InvalidBytecode,
     UnsupportedOpcode,
 };
+
+/// Set on threads whose failures are lowered again to be reported.
+pub threadlocal var suppress_reports = false;
+
+pub fn report(comptime format: []const u8, args: anytype) void {
+    if (@import("../config.zig").unikraft_jit or suppress_reports) return;
+    std.debug.print(format, args);
+}
 
 // Block signature (param/result type slices). Slices are borrowed and valid
 // for the duration of the compilation of the containing function.
@@ -197,10 +206,12 @@ fn alignForwardU32(value: u32, alignment: u32) u32 {
 
 /// Lower an entire Wasm module into IR.
 pub fn lowerModule(wasm_module: *const types.WasmModule, allocator: std.mem.Allocator) LowerError!ir.IrModule {
-    return lowerModuleControlled(wasm_module, allocator, null);
+    return lowerModuleControlled(wasm_module, allocator, null, 1);
 }
 
-pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: std.mem.Allocator, budget: ?*control.Control) LowerError!ir.IrModule {
+/// Without a `budget` the work may use up to `jobs` threads, which requires a
+/// thread-safe allocator if there is more than one.
+pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: std.mem.Allocator, budget: ?*control.Control, jobs: u32) LowerError!ir.IrModule {
     if (budget) |c| {
         try c.poll();
         if (wasm_module.functions.len > c.max_functions) return error.CompileLimitExceeded;
@@ -277,6 +288,7 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     ir_module.global_offsets = offsets;
     ir_module.global_storage_size = next;
 
+    if (budget == null and try frontend_jobs.lowerFunctions(wasm_module, &ir_module, jobs)) return ir_module;
     for (wasm_module.functions) |func| {
         const func_type = wasm_module.types[func.type_idx];
         if (budget) |c| try c.poll();
@@ -943,7 +955,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     }
                 }
                 current_block = frame.else_block orelse {
-                    if (!@import("../config.zig").unikraft_jit) std.debug.print("wamrc: else without else_block (if-frame state desync)\n", .{});
+                    report("wamrc: else without else_block (if-frame state desync)\n", .{});
                     return error.InvalidBytecode;
                 };
                 frame.else_block = null; // consumed
@@ -1855,7 +1867,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         try ir_func.getBlock(current_block).append(.{ .op = .{ .elem_drop = seg_idx } });
                     },
                     else => {
-                        if (!@import("../config.zig").unikraft_jit) std.debug.print("wamrc: unsupported misc opcode 0xFC 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
+                        report("wamrc: unsupported misc opcode 0xFC 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
                         return error.UnsupportedOpcode;
                     },
                 }
@@ -2051,7 +2063,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
 
                     else => {
-                        if (!@import("../config.zig").unikraft_jit) std.debug.print("wamrc: unsupported atomic opcode 0xFE 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
+                        report("wamrc: unsupported atomic opcode 0xFE 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
                         return error.UnsupportedOpcode;
                     },
                 }
@@ -2403,7 +2415,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             },
 
             else => {
-                if (!@import("../config.zig").unikraft_jit) std.debug.print("wamrc: unsupported opcode 0x{X:0>2}\n", .{byte});
+                report("wamrc: unsupported opcode 0x{X:0>2}\n", .{byte});
                 return error.UnsupportedOpcode;
             },
         }

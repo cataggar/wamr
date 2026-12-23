@@ -2649,6 +2649,18 @@ pub fn build(b: *std.Build) void {
     test_jit_step.dependOn(&run_cwasm_cache_tests.step);
     test_cwasm_cache_step.dependOn(&run_cwasm_cache_tests.step);
 
+    // Compiler output must not depend on the number of threads.
+    const compile_jobs_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/compile_jobs_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    compile_jobs_module.addImport("wamr", lib_module);
+    const compile_jobs_tests = b.addTest(.{
+        .root_module = compile_jobs_module,
+    });
+    test_step.dependOn(&b.addRunArtifact(compile_jobs_tests).step);
+
     // Phase 3: canon.lift dispatches onto AOT cores (#625).
     const component_aot_canonlift_module = b.createModule(.{
         .root_source_file = b.path("src/tests/component_aot_canonlift_test.zig"),

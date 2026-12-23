@@ -1,6 +1,8 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const trap_order = @import("trap_order.zig");
+const vreg_rewrite = @import("vreg_rewrite.zig");
+const InstLoc = vreg_rewrite.InstLoc;
 
 test {
     _ = @import("passes_dead_store_elim_test.zig");
@@ -27,33 +29,31 @@ test {
 /// The store at the end of a block is preserved, since successor blocks may
 /// read it.
 pub fn deadStoreElimination(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
-    _ = allocator;
-    var changed = false;
+    var removed: std.ArrayList(InstLoc) = .empty;
+    defer removed.deinit(allocator);
 
-    for (func.blocks.items) |*block| {
+    for (func.blocks.items, 0..) |*block, bid| {
+        const first_removed = removed.items.len;
         // The store that shadows the current position, if any. A single entry
         // suffices: a store is itself opaque, so it ends the search for others.
-        var shadow: ?usize = null;
+        var shadow: ?*@FieldType(ir.Inst.Op, "store") = null;
 
         var i: usize = block.instructions.items.len;
         while (i > 0) {
             i -= 1;
             const inst = &block.instructions.items[i];
             switch (inst.op) {
-                .store => |st| {
-                    if (shadow) |later_index| {
-                        const later = &block.instructions.items[later_index].op.store;
+                .store => |*st| {
+                    if (shadow) |later| {
                         if (later.base == st.base and later.offset == st.offset and later.size == st.size) {
                             // `later` now raises the trap for both stores.
                             later.bounds_known = later.bounds_known and st.bounds_known;
                             later.checked_end = @max(later.checked_end, st.checked_end);
-                            _ = block.instructions.orderedRemove(i);
-                            shadow = later_index - 1;
-                            changed = true;
+                            try removed.append(allocator, .{ .bid = @intCast(bid), .index = i });
                             continue;
                         }
                     }
-                    shadow = i;
+                    shadow = st;
                 },
                 .load,
                 .v128_load,
@@ -67,6 +67,8 @@ pub fn deadStoreElimination(func: *ir.IrFunction, allocator: std.mem.Allocator) 
                 },
             }
         }
+        std.mem.reverse(InstLoc, removed.items[first_removed..]);
     }
-    return changed;
+    vreg_rewrite.removeInstructions(func, removed.items);
+    return removed.items.len != 0;
 }
