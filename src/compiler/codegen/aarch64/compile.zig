@@ -8725,9 +8725,8 @@ fn emitFCopysign(
 ///   ADDV b0, v0.8b    ; horizontal sum of the 8 bytes into B0
 ///   FMOV Xd, d0       ; move the byte result back to GPR
 ///
-/// For i32 src, the frontend zero-extends to 64 bits in the source vreg
-/// (upper 32 bits are always zero in our codegen), so the 64-bit popcount
-/// equals the 32-bit one.
+/// An i32 vreg leaves bits 63:32 undefined, so i32 sources move through S0
+/// (which clears the rest of V0) instead of D0.
 fn emitPopcnt(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
@@ -8737,7 +8736,7 @@ fn emitPopcnt(
     const dest = inst.dest orelse return;
     const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    try code.fmovDFromGp64(0, src);
+    if (inst.type == .i32) try code.fmovSFromGp32(0, src) else try code.fmovDFromGp64(0, src);
     try code.cnt8b(0, 0);
     try code.addvB8b(0, 0);
     try code.fmovGpFromD64(info.reg, 0);
