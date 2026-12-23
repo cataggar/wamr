@@ -8682,38 +8682,17 @@ fn emitFCopysign(
     const dest = inst.dest orelse return;
     const lhs = try useInto(code, reg_map, bin.lhs, RegMap.tmp0);
     const rhs = try useInto(code, reg_map, bin.rhs, RegMap.tmp1);
-    const info = try destBegin(reg_map, dest, RegMap.tmp2);
+    const info = try destBegin(reg_map, dest, RegMap.tmp0);
 
-    const is32 = (inst.type == .f32);
-    const sign_mask: u64 = if (is32) @as(u64, 0x80000000) else @as(u64, 0x8000000000000000);
-    const magnitude_mask: u64 = if (is32) @as(u64, 0x7FFFFFFF) else @as(u64, 0x7FFFFFFFFFFFFFFF);
-
-    // tmp2 already holds dest scratch; we need one more scratch for the
-    // masked rhs. Reuse lhs's slot after we've consumed it: materialize
-    // the masks into info.reg and a helper, then combine.
-    //
-    // Sequence (using info.reg as dest, and one temp):
-    //   mov   temp, magnitude_mask
-    //   and   info.reg, lhs, temp
-    //   mov   temp, sign_mask
-    //   and   temp, rhs, temp
-    //   orr   info.reg, info.reg, temp
-    //
-    // Pick a scratch distinct from lhs, rhs, info.reg.
-    const scratch: emit.Reg = blk: {
-        const candidates = [_]emit.Reg{ RegMap.tmp0, RegMap.tmp1, RegMap.tmp2 };
-        for (candidates) |c| {
-            if (c != lhs and c != rhs and c != info.reg) break :blk c;
-        }
-        unreachable;
-    };
-
-    try code.movImm64(scratch, magnitude_mask);
-    try code.andRegReg(info.reg, lhs, scratch);
-    try code.movImm64(scratch, sign_mask);
-    try code.andRegReg(scratch, rhs, scratch);
-    try code.orrRegReg(info.reg, info.reg, scratch);
-
+    // Extract the sign first: dest may share a register with either operand.
+    if (inst.type == .f32) {
+        try code.andImm32(RegMap.tmp1, rhs, comptime emit.CodeBuffer.encodeLogicalImm32(0x80000000).?);
+        try code.andImm32(info.reg, lhs, comptime emit.CodeBuffer.encodeLogicalImm32(0x7FFFFFFF).?);
+    } else {
+        try code.andImm64(RegMap.tmp1, rhs, comptime emit.CodeBuffer.encodeLogicalImm64(0x8000000000000000).?);
+        try code.andImm64(info.reg, lhs, comptime emit.CodeBuffer.encodeLogicalImm64(0x7FFFFFFFFFFFFFFF).?);
+    }
+    try code.orrRegReg(info.reg, info.reg, RegMap.tmp1);
     try destCommit(code, reg_map, info);
 }
 

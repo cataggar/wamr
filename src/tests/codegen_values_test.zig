@@ -5,6 +5,8 @@
 //!
 //! Part of the `trap_order_test.zig` binary.
 
+const std = @import("std");
+
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
 
 test "AOT values: i32.popcnt ignores the upper half of its register" {
@@ -19,4 +21,61 @@ test "AOT values: i32.popcnt ignores the upper half of its register" {
         \\(assert_return (invoke "mul" (i32.const 0x10001)) (i32.const 2))
         \\(assert_return (invoke "i64" (i64.const 3)) (i64.const 63))
     );
+}
+
+/// `count` lines of `template`, with `#` replaced by the line number.
+fn repeat(comptime template: []const u8, comptime count: usize) []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        var out: []const u8 = "";
+        for (0..count) |i| {
+            for (template) |c| {
+                out = out ++ if (c == '#') std.fmt.comptimePrint("{d}", .{i}) else &[_]u8{c};
+            }
+            out = out ++ "\n";
+        }
+        return out;
+    }
+}
+
+test "AOT values: copysign with a shared result register and with spilled operands" {
+    try expectScriptPasses("copysign",
+        \\(module
+        \\  (type $t (func (param f64) (result f64)))
+        \\  (table funcref (elem $id))
+        \\  (func $id (type $t) (local.get 0))
+        \\  (func (export "shared") (param $s i32) (param $m i32) (result f64) (local $c f64)
+        \\    (local.set $c (f64.copysign (f64.convert_i32_s (local.get $m)) (f64.convert_i32_s (local.get $s))))
+        \\    (loop $l
+        \\      (local.set $c (select (local.get $c) (f64.const 0) (local.get $s)))
+        \\      (local.set $c (call_indirect (type $t) (local.get $c) (i32.const 0)))
+        \\      (br_if $l (i32.const 0)))
+        \\    (local.get $c)))
+        \\(assert_return (invoke "shared" (i32.const -7) (i32.const 1)) (f64.const -1))
+        \\(assert_return (invoke "shared" (i32.const 7) (i32.const -1)) (f64.const 1))
+    );
+    // More values live across a call than there are callee-saved registers.
+    const count = 24;
+    try expectScriptPasses("copysign-spilled", comptime "(module (global $g (mut i32) (i32.const 0))\n" ++
+        "(func $nop (if (global.get $g) (then (call $nop))))\n" ++
+        spilledCopysign("f64", "f64.convert_i32_s", count) ++ spilledCopysign("f32", "f32.convert_i32_s", count) ++ ")\n" ++
+        \\(assert_return (invoke "f64" (i32.const -5)) (f64.const -300))
+        \\(assert_return (invoke "f64" (i32.const 5)) (f64.const 300))
+        \\(assert_return (invoke "f32" (i32.const -5)) (f32.const -300))
+        \\(assert_return (invoke "f32" (i32.const 5)) (f32.const 300))
+    );
+}
+
+/// `ty` : (param i32) returning the sum of `count` copysigns of 1..count with
+/// the sign of the parameter, all of them live across calls.
+fn spilledCopysign(comptime ty: []const u8, comptime convert: []const u8, comptime count: usize) []const u8 {
+    return comptime "(func (export \"" ++ ty ++ "\") (param i32) (result " ++ ty ++ ")\n" ++
+        repeat("(local $m# " ++ ty ++ ") (local $s# " ++ ty ++ ") (local $r# " ++ ty ++ ")", count) ++
+        repeat("(local.set $m# (" ++ convert ++ " (i32.add (i32.eqz (local.get 0)) (i32.const #)))) (local.set $s# (" ++ convert ++
+            " (i32.mul (local.get 0) (i32.const 3))))", count) ++
+        "(call $nop)\n" ++
+        repeat("(local.set $r# (" ++ ty ++ ".copysign (" ++ ty ++ ".add (local.get $m#) (" ++ ty ++ ".const 1)) (local.get $s#)))", count) ++
+        "(call $nop)\n(" ++ ty ++ ".const 0)\n" ++
+        repeat("(" ++ ty ++ ".add (local.get $r#))", count) ++
+        ")\n";
 }
