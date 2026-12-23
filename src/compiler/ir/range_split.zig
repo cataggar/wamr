@@ -24,6 +24,8 @@ const std = @import("std");
 const ir = @import("ir.zig");
 const analysis = @import("analysis.zig");
 const passes = @import("passes.zig");
+const verifier = @import("verifier.zig");
+const DeferredRewrites = @import("vreg_rewrite.zig").DeferredRewrites;
 
 /// Result of a successful run.
 pub const SplitStats = struct {
@@ -817,11 +819,10 @@ fn collectUses(inst: ir.Inst, into: *VRegSet, allocator: std.mem.Allocator) !voi
     try forEachUseInst(inst, &ctx, visitUse);
 }
 
-/// Mirror of `schedule.forEachUse` (file-private switch over `ir.Inst.op`).
-/// Inlined here because importing `../codegen/aarch64/schedule.zig`
-/// breaches the `src/compiler/ir/` module path under Zig 0.16's strict
-/// per-module file-tree boundary. Stays in sync with that source — any
-/// new op variant must be added in both places.
+/// Calls `visit` for every vreg `inst` reads. Both register allocators, both
+/// backends' constant folding and the aarch64 scheduler rely on this: a use
+/// missing here is a value they consider dead. The switch has no `else` so
+/// that a new op has to be classified.
 pub fn forEachUseInst(
     inst: ir.Inst,
     context: anytype,
@@ -1150,11 +1151,127 @@ pub fn forEachUseInst(
         },
         .throw => |th| for (th.args) |a| try visit(context, a),
         .throw_ref => |v| try visit(context, v),
-        else => {},
+
+        .iconst_32,
+        .iconst_64,
+        .fconst_32,
+        .fconst_64,
+        .v128_const,
+        .local_get,
+        .global_get,
+        .br,
+        .@"unreachable",
+        .call_result,
+        .atomic_fence,
+        .memory_size,
+        .data_drop,
+        .table_size,
+        .elem_drop,
+        .ref_func,
+        .try_table_begin,
+        .try_table_end,
+        => {},
     }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
+
+/// Fills a payload with a different number in every field that could be a
+/// vreg, and two entries in every list.
+fn numberFields(comptime T: type, a: std.mem.Allocator, next: *u32) !T {
+    if (T == ir.VReg) {
+        next.* += 1;
+        return next.*;
+    }
+    return switch (@typeInfo(T)) {
+        .optional => |o| try numberFields(o.child, a, next),
+        .pointer => |p| blk: {
+            const items = try a.alloc(p.child, 2);
+            for (items) |*item| item.* = try numberFields(p.child, a, next);
+            break :blk items;
+        },
+        .@"struct" => |st| blk: {
+            var result: T = undefined;
+            inline for (st.field_names, st.field_types) |name, F| @field(result, name) = try numberFields(F, a, next);
+            break :blk result;
+        },
+        else => std.mem.zeroes(T),
+    };
+}
+
+test "the operand visitors agree on every op" {
+    const Seen = struct {
+        items: [16]ir.VReg = undefined,
+        len: usize = 0,
+
+        fn add(self: *@This(), v: ir.VReg) void {
+            self.items[self.len] = v;
+            self.len += 1;
+        }
+        fn tryAdd(self: *@This(), v: ir.VReg) anyerror!void {
+            self.add(v);
+        }
+        /// For `analysis.addInstUses`.
+        pub fn put(self: *@This(), v: ir.VReg, _: void) !void {
+            self.add(v);
+        }
+        fn sorted(self: *@This()) []const ir.VReg {
+            std.mem.sort(ir.VReg, self.items[0..self.len], {}, std.sort.asc(ir.VReg));
+            return self.items[0..self.len];
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const op = @typeInfo(ir.Inst.Op).@"union";
+    inline for (op.field_names, op.field_types) |name, Payload| {
+        errdefer std.debug.print("op {s}\n", .{name});
+        var next: u32 = 0;
+        var func = ir.IrFunction.init(arena.allocator(), 0, 0, 0);
+        func.next_vreg = 300;
+        const block = func.getBlock(try func.newBlock());
+        try block.append(.{ .op = @unionInit(ir.Inst.Op, name, try numberFields(Payload, arena.allocator(), &next)) });
+        const inst = &block.instructions.items[0];
+        var uses: Seen = .{};
+        try forEachUseInst(inst.*, &uses, Seen.tryAdd);
+        const expected = uses.sorted();
+        var operands: Seen = .{};
+        verifier.forEachOperand(inst.*, &operands, Seen.add);
+        try std.testing.expectEqualSlices(ir.VReg, expected, operands.sorted());
+        var live: Seen = .{};
+        try analysis.addInstUses(&live, inst.*);
+        try std.testing.expectEqualSlices(ir.VReg, expected, live.sorted());
+        var counts = try passes.buildVRegUseCounts(&func, arena.allocator());
+        try std.testing.expectEqual(expected.len, counts.count());
+        for (expected) |v| try std.testing.expectEqual(1, counts.get(v));
+
+        // Renaming, one by one and batched, reaches exactly those operands.
+        for (expected) |v| passes.replaceInInst(inst, v, v + 100);
+        var rewrites = DeferredRewrites.init(&func, arena.allocator());
+        for (expected) |v| try rewrites.record(&func, v + 100, v + 200);
+        for ([_]u32{ 100, 200 }) |offset| {
+            var renamed: Seen = .{};
+            try forEachUseInst(inst.*, &renamed, Seen.tryAdd);
+            for (expected, renamed.sorted()) |before, after| try std.testing.expectEqual(before + offset, after);
+            rewrites.flush(&func);
+        }
+    }
+}
+
+test "dead code elimination keeps the operands of throw" {
+    const a = std.testing.allocator;
+    var func = ir.IrFunction.init(a, 0, 0, 0);
+    defer func.deinit();
+    const block = func.getBlock(try func.newBlock());
+    const payload = func.newVReg();
+    const unused = func.newVReg();
+    try block.append(.{ .op = .{ .iconst_32 = 7 }, .dest = payload, .type = .i32 });
+    try block.append(.{ .op = .{ .iconst_32 = 8 }, .dest = unused, .type = .i32 });
+    try block.append(.{ .op = .{ .throw = .{ .tag_idx = 0, .args = try a.dupe(ir.VReg, &.{payload}) } } });
+    try std.testing.expect(try passes.deadCodeElimination(&func, a));
+    const left = func.getBlock(0).instructions.items;
+    try std.testing.expectEqual(2, left.len);
+    try std.testing.expectEqual(payload, left[0].dest.?);
+}
 //
 // `schedule.FunctionSchedule` lives outside this module's path, so the
 // tests construct a `MockSchedule` with the same duck-typed surface

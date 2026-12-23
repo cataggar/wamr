@@ -392,8 +392,10 @@ distinguishes the two workload classes directly.
   symbolizer that uses the same `func_offsets`; r15 mmap'd RX at
   `runtime.zig` `mprotect`.
 - `src/compiler/codegen/x86_64/compile.zig` — `x86_64_alloc_regs`
-  (8 allocatable GPRs; `rbx`=vmctx #465, `r15`=memory_base #466) for the
-  Step 6 sweep.
+  (10 allocatable GPRs; `rbx`=vmctx #465 and `r15`=memory_base #466 join them
+  in functions that do not need the pin) for the Step 6 sweep. `gpr_split.zig`
+  next to it plans registers and spill slots, splitting live ranges within
+  blocks, so one value can appear in several registers and in its slot.
 
 ## Companion skills
 

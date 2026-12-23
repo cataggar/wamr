@@ -7783,6 +7783,7 @@ pub fn applyFunctionPostOptCodegenLowering(
 ) !void {
     if (target != .aarch64 and target != .x86_64) return;
     _ = try coalescePhiLocalsToParallelCopy(func, allocator);
+    if (target == .x86_64) _ = try @import("loop_exit_values.zig").readLoopVariablesAtExits(func, allocator);
 }
 
 /// #540/#1144: Apply post-optimization codegen lowering to every function in
