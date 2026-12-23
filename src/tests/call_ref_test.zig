@@ -3,8 +3,10 @@
 //!
 //! Part of the `trap_order_test.zig` binary.
 
+const std = @import("std");
 const aot_harness = @import("aot_harness.zig");
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
+const expectScriptPassesIn = @import("trap_order_test.zig").expectScriptPassesIn;
 
 const script =
     \\(module
@@ -73,4 +75,92 @@ test "call_ref: valid, null and tail calls" {
     aot_harness.g_optimize = false;
     defer aot_harness.g_optimize = true;
     try expectScriptPasses("call-ref", script);
+}
+
+// The importer keeps values of its own at the places that the callee changes, so
+// it notices a call that runs on the wrong globals or memory.
+const imported_script =
+    \\(module $E
+    \\  (global $g (mut i32) (i32.const 10))
+    \\  (global (export "inc global") funcref (ref.func $inc))
+    \\  (memory 1)
+    \\  (func $inc (export "inc") (global.set $g (i32.add (global.get $g) (i32.const 1))))
+    \\  (func (export "get") (result i32) (global.get $g))
+    \\  (func (export "poke") (param i32) (i32.store (i32.const 0) (local.get 0)))
+    \\  (func (export "peek") (result i32) (i32.load (i32.const 0))))
+    \\(register "E" $E)
+    \\(module $R
+    \\  (import "E" "inc" (func $inc))
+    \\  (global $mine (mut i32) (i32.const 1000))
+    \\  (memory 1)
+    \\  (func (export "add") (param i32) (global.set $mine (i32.add (global.get $mine) (local.get 0))))
+    \\  (func (export "mine") (result i32) (global.get $mine))
+    \\  (export "inc" (func $inc)))
+    \\(register "R" $R)
+    \\(module
+    \\  (type $none (func))
+    \\  (type $i32 (func (result i32)))
+    \\  (type $take (func (param i32)))
+    \\  (import "E" "inc" (func $inc))
+    \\  (import "E" "get" (func $get (result i32)))
+    \\  (import "E" "poke" (func $poke (param i32)))
+    \\  (import "E" "peek" (func $peek (result i32)))
+    \\  (import "R" "inc" (func $again))
+    \\  (import "R" "add" (func $add (param i32)))
+    \\  (import "R" "mine" (func $theirs (result i32)))
+    \\  (import "E" "inc global" (global $inc funcref))
+    \\  (global $mine (mut i32) (i32.const 42))
+    \\  (memory 1)
+    \\  (table $t 8 funcref)
+    \\  (elem (table $t) (i32.const 0) func $inc $get $again)
+    \\  (elem (table $t) (i32.const 3) funcref (global.get $inc))
+    \\  (elem $later funcref (ref.func $inc))
+    \\  (elem declare func $inc $get $poke $peek $again $add)
+    \\  (func $start (call $inc) (i32.store (i32.const 0) (i32.const 7)))
+    \\  (start $start)
+    \\  (func (export "direct") (call $inc))
+    \\  (func (export "call_ref") (call_ref $none (ref.func $inc)))
+    \\  (func (export "call_ref get") (result i32) (call_ref $i32 (ref.func $get)))
+    \\  (func (export "tail") (return_call_ref $none (ref.func $inc)))
+    \\  (func (export "table") (param i32) (call_indirect $t (type $none) (local.get 0)))
+    \\  (func (export "table get") (result i32) (call_indirect $t (type $i32) (i32.const 1)))
+    \\  (func (export "fill")
+    \\    (table.init $later (i32.const 4) (i32.const 0) (i32.const 1))
+    \\    (table.set $t (i32.const 5) (ref.func $again))
+    \\    (table.set $t (i32.const 6) (table.get $t (i32.const 0))))
+    \\  (func (export "poke") (param i32) (call_ref $take (local.get 0) (ref.func $poke)))
+    \\  (func (export "peek") (result i32) (i32.add (i32.mul (call $peek) (i32.const 100)) (call_ref $i32 (ref.func $peek))))
+    \\  (func (export "add") (param i32) (result i32) (call_ref $take (local.get 0) (ref.func $add)) (call $theirs))
+    \\  (func (export "get") (result i32) (call $get))
+    \\  (func (export "mine") (result i32) (i32.add (i32.mul (global.get $mine) (i32.const 100)) (i32.load (i32.const 0)))))
+    \\(assert_return (invoke "get") (i32.const 11))
+    \\(assert_return (invoke "direct"))
+    \\(assert_return (invoke "call_ref"))
+    \\(assert_return (invoke "tail"))
+    \\(assert_return (invoke "get") (i32.const 14))
+    \\(assert_return (invoke "table" (i32.const 0)))
+    \\(assert_return (invoke "table" (i32.const 2)))
+    \\(assert_return (invoke "table" (i32.const 3)))
+    \\(assert_return (invoke "get") (i32.const 17))
+    \\(assert_return (invoke "fill"))
+    \\(assert_return (invoke "table" (i32.const 4)))
+    \\(assert_return (invoke "table" (i32.const 5)))
+    \\(assert_return (invoke "table" (i32.const 6)))
+    \\(assert_return (invoke "get") (i32.const 20))
+    \\(assert_return (invoke "call_ref get") (i32.const 20))
+    \\(assert_return (invoke "table get") (i32.const 20))
+    \\(assert_return (invoke "poke" (i32.const 9)))
+    \\(assert_return (invoke "peek") (i32.const 909))
+    \\(assert_return (invoke "add" (i32.const 5)) (i32.const 1005))
+    \\(assert_return (invoke "mine") (i32.const 4207))
+;
+
+test "call_ref and tables: an imported function runs in its own instance" {
+    // The interpreter runner leaks the globals it creates for funcref imports.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try expectScriptPassesIn(arena.allocator(), "imported-refs", imported_script);
+    aot_harness.g_optimize = false;
+    defer aot_harness.g_optimize = true;
+    try expectScriptPassesIn(arena.allocator(), "imported-refs", imported_script);
 }

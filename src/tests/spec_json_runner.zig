@@ -1890,12 +1890,6 @@ fn runSpecTestFileAot(
                 result.skipped += 1;
                 break :blk null;
             };
-            // Wire vmctx-switching trampolines for imported functions so
-            // cross-module calls (e.g. $Nt calling imported $Mt.call)
-            // run with the exporter's memory/tables/globals.
-            if (current) |h| {
-                h.wireImportTrampolines(&named_harnesses);
-            }
             if (current != null) result.passed += 1;
 
             // If the module was declared with a `$name` binding, retain the

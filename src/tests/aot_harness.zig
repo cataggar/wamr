@@ -229,10 +229,8 @@ pub const Harness = struct {
     aot_bin: []u8,
     aot_module: aot_loader.AotModule,
     inst: *aot_runtime.AotInstance,
-    /// Persistent VmCtx for cross-module trampolines. Built once after
-    /// full initialization; imported functions can jump through a
-    /// trampoline that loads this pointer so the callee sees the
-    /// exporter's memory/tables/globals instead of the caller's.
+    /// VmCtx that other instances' calls into this one run with, see
+    /// `publicFuncPtr`. Built once after full initialization.
     persistent_vmctx: ?*aot_runtime.VmCtx = null,
     persistent_globals: ?[]u128 = null,
     /// Executable trampoline stubs (mmap'd). Each stub loads
@@ -689,57 +687,35 @@ pub const Harness = struct {
         self.persistent_globals = globals_buf;
     }
 
-    /// Replace host_function entries with trampolines that switch to
-    /// the exporter's persistent VmCtx before jumping to the real function.
-    /// Call after initWithRegistry on the IMPORTER, passing a lookup
-    /// function that resolves import module names to exporter harnesses.
-    pub fn wireImportTrampolines(
-        self: *Harness,
-        resolve_exporter: anytype,
-    ) void {
+    /// Address at which other instances call function `func_idx`, or null if it
+    /// has none. Compiled code passes its own VmCtx to whatever it calls, through
+    /// a reference or a table as well as directly, so a local function is
+    /// published as a stub that switches to this instance's VmCtx. An imported
+    /// function already is one, or a host function.
+    fn publicFuncPtr(self: *Harness, func_idx: u32) !?usize {
+        if (func_idx >= self.inst.funcptrs.len or self.inst.funcptrs[func_idx] == 0) return null;
         const import_count = self.wasm_module.import_function_count;
-        if (import_count == 0) return;
+        if (func_idx < import_count) return self.inst.funcptrs[func_idx];
+        if (self.trampoline_pages == null) try self.buildTrampolines(self.inst.funcptrs[import_count..]);
+        return @intFromPtr(self.trampoline_pages.?) + (func_idx - import_count) * trampoline_len;
+    }
 
-        // Count how many trampolines we need.
-        var tramp_count: u32 = 0;
-        var func_import_idx2: u32 = 0;
-        for (self.wasm_module.imports) |imp| {
-            if (imp.kind != .function) continue;
-            defer func_import_idx2 += 1;
-            if (func_import_idx2 >= import_count) break;
-            const exp_h = resolve_exporter.get(imp.module_name) orelse continue;
-            if (exp_h.persistent_vmctx == null) continue;
-            tramp_count += 1;
-        }
-        if (tramp_count == 0) return;
+    // Trampoline stub on x86_64 (22 bytes):
+    //   movabs param_regs[0], <vmctx_ptr>   ; 10 bytes
+    //   movabs rax, <func_ptr>              ; 10 bytes
+    //   jmp rax                             ; 2 bytes
+    // On aarch64 (36 bytes): movz/movk x0, movz/movk x16, br x16.
+    const trampoline_len: usize = if (builtin.cpu.arch == .aarch64) 36 else 22;
 
-        // Trampoline stub (22 bytes each on x86_64):
-        //   movabs param_regs[0], <vmctx_ptr>   ; 10 bytes
-        //   movabs rax, <func_ptr>              ; 10 bytes
-        //   jmp rax                             ; 2 bytes
-        // On aarch64 (36 bytes): movz/movk x0, movz/movk x16, br x16.
-        const tramp_size: usize = if (builtin.cpu.arch == .aarch64) 36 else 22;
+    fn buildTrampolines(self: *Harness, funcs: []const usize) !void {
+        const vmctx_addr: u64 = @intFromPtr(self.persistent_vmctx orelse return error.OutOfMemory);
         const page_size: usize = 4096;
-        const total = ((tramp_count * tramp_size) + page_size - 1) & ~(page_size - 1);
-        const mem = platform.mmap(null, total, .{ .read = true, .write = true }, .{}) orelse return;
+        const total = ((funcs.len * trampoline_len) + page_size - 1) & ~(page_size - 1);
+        const mem = platform.mmap(null, total, .{ .read = true, .write = true }, .{}) orelse return error.OutOfMemory;
+        errdefer platform.munmap(mem, total);
 
-        var offset: usize = 0;
-        var func_import_idx3: u32 = 0;
-        const hf_mut = @as([]?*const anyopaque, @constCast(self.inst.host_functions));
-        for (self.wasm_module.imports) |imp| {
-            if (imp.kind != .function) continue;
-            defer func_import_idx3 += 1;
-            if (func_import_idx3 >= import_count) break;
-            const exp_h = resolve_exporter.get(imp.module_name) orelse continue;
-            const pvmctx = exp_h.persistent_vmctx orelse continue;
-            const real_ptr = if (func_import_idx3 < hf_mut.len)
-                (if (hf_mut[func_import_idx3]) |p| @intFromPtr(p) else continue)
-            else
-                continue;
-
-            const vmctx_addr: u64 = @intFromPtr(pvmctx);
-            const func_addr: u64 = @as(u64, real_ptr);
-            const stub = mem + offset;
+        for (funcs, 0..) |func_addr, n| {
+            const stub = mem + n * trampoline_len;
 
             if (comptime builtin.cpu.arch == .aarch64) {
                 const words: *align(1) [9]u32 = @ptrCast(stub);
@@ -765,15 +741,9 @@ pub const Harness = struct {
                 stub[20] = 0xFF;
                 stub[21] = 0xE0;
             }
-
-            hf_mut[func_import_idx3] = @ptrFromInt(@intFromPtr(stub));
-            offset += tramp_size;
         }
 
-        platform.mprotect(mem, total, .{ .read = true, .exec = true }) catch {
-            platform.munmap(mem, total);
-            return;
-        };
+        try platform.mprotect(mem, total, .{ .read = true, .exec = true });
         platform.icacheFlush(mem, total);
         self.trampoline_pages = mem;
         self.trampoline_size = total;
@@ -806,7 +776,7 @@ pub const Harness = struct {
     /// `<module_name>/<export_name>`. Used to expose a just-registered
     /// module's globals to subsequently-compiled modules that import them.
     pub fn exportGlobalsToRegistry(
-        self: *const Harness,
+        self: *Harness,
         registry: *ImportRegistry,
         module_name: []const u8,
     ) !void {
@@ -822,17 +792,14 @@ pub const Harness = struct {
             if (g.global_type.mutability == .mutable) {
                 try registry.putSharedGlobal(module_name, exp.name, g);
             }
-            // For funcref globals, also resolve to the exporter's native
-            // code pointer so importers can install it directly in their
-            // local tables (elem_exprs with `global.get <imported funcref>`).
+            // For funcref globals, also resolve to the function address so
+            // importers can install it directly in their local tables
+            // (elem_exprs with `global.get <imported funcref>`).
             switch (val) {
                 .funcref, .nonfuncref => |maybe| if (maybe) |fidx| {
-                    if (fidx < self.inst.funcptrs.len) {
-                        const ptr = self.inst.funcptrs[fidx];
-                        if (ptr != 0) {
-                            const sid: u32 = if (fidx < self.inst.func_sig_ids.len) self.inst.func_sig_ids[fidx] else 0;
-                            try registry.putFuncrefGlobal(module_name, exp.name, ptr, sid);
-                        }
+                    if (try self.publicFuncPtr(fidx)) |ptr| {
+                        const sid: u32 = if (fidx < self.inst.func_sig_ids.len) self.inst.func_sig_ids[fidx] else 0;
+                        try registry.putFuncrefGlobal(module_name, exp.name, ptr, sid);
                     }
                 },
                 else => {},
@@ -840,21 +807,19 @@ pub const Harness = struct {
         }
     }
 
-    /// Copy every exported function's native code pointer into `registry`
+    /// Record the address of every exported function in `registry`
     /// keyed by `<module_name>/<export_name>`. Must be called after
     /// `mapCodeExecutable`, which populates `inst.funcptrs`. Used to
     /// expose a just-registered module's functions to subsequently-compiled
     /// modules that import them (cross-module `call` / `ref.func`).
     pub fn exportFunctionsToRegistry(
-        self: *const Harness,
+        self: *Harness,
         registry: *ImportRegistry,
         module_name: []const u8,
     ) !void {
         for (self.wasm_module.exports) |exp| {
             if (exp.kind != .function) continue;
-            if (exp.index >= self.inst.funcptrs.len) continue;
-            const ptr = self.inst.funcptrs[exp.index];
-            if (ptr == 0) continue;
+            const ptr = try self.publicFuncPtr(exp.index) orelse continue;
             try registry.putFunction(module_name, exp.name, ptr);
         }
     }
