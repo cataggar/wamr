@@ -2717,7 +2717,7 @@ fn readI64Leb(code: []const u8, pos: *usize) i64 {
 fn skipMemImm(code: []const u8, pos: *usize) u32 {
     const align_flags = readU32Leb(code, pos);
     const mem_idx: u32 = if (align_flags & 0x40 != 0) readU32Leb(code, pos) else 0;
-    _ = readU32Leb(code, pos); // offset
+    pos.* += if (leb128_mod.readUnsigned(u64, code[pos.*..])) |offset| offset.bytes_read else |_| 0;
     return mem_idx;
 }
 

@@ -1,0 +1,107 @@
+//! Indices that need more than 32 bits: every access through a memory64 or
+//! table64 index beyond the end traps, also when its low half is in bounds.
+//!
+//! Part of the `trap_order_test.zig` binary.
+
+const std = @import("std");
+
+const expectModesPass = @import("trap_order_test.zig").expectModesPass;
+
+test "memory64: loads and stores keep all address bits" {
+    try expectModesPass(&.{.interp}, std.testing.allocator, "memory64-access",
+        \\(module
+        \\  (memory i64 1 1)
+        \\  (func (export "load") (param i64) (result i64) (i64.load (local.get 0)))
+        \\  (func (export "load8") (param i64) (result i32) (i32.load8_u (local.get 0)))
+        \\  (func (export "load+8") (param i64) (result i64) (i64.load offset=8 (local.get 0)))
+        \\  (func (export "load+4G") (param i64) (result i64) (i64.load offset=4294967296 (local.get 0)))
+        \\  (func (export "load+max") (param i64) (result i64) (i64.load offset=0xfffffffffffffff8 (local.get 0)))
+        \\  (func (export "sum") (param i64 i64) (result i64) (i64.load (i64.add (local.get 0) (local.get 1))))
+        \\  (func (export "twice") (param i64) (result i64)
+        \\    (i64.add (i64.load offset=8 (local.get 0)) (i64.load (local.get 0))))
+        \\  (func (export "constant") (result i64) (i64.load (i64.const 0x100000000)))
+        \\  (func (export "store") (param i64) (i64.store (local.get 0) (i64.const 7)))
+        \\  (func (export "store8") (param i64) (i32.store8 offset=1 (local.get 0) (i32.const 7)))
+        \\  (func (export "unreachable") (param i64) (result i64)
+        \\    (block $x (br $x) (drop (i64.load offset=0x8000000000 (local.get 0)))) (local.get 0)))
+        \\(assert_return (invoke "store" (i64.const 0)))
+        \\(assert_return (invoke "load" (i64.const 0)) (i64.const 7))
+        \\(assert_return (invoke "sum" (i64.const 0x100000008) (i64.const -0x100000008)) (i64.const 7))
+        \\(assert_return (invoke "unreachable" (i64.const 5)) (i64.const 5))
+        \\(assert_trap (invoke "load" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "load" (i64.const 0x7fffffff00000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "load" (i64.const -8)) "out of bounds memory access")
+        \\(assert_trap (invoke "load8" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "load8" (i64.const -1)) "out of bounds memory access")
+        \\(assert_trap (invoke "load+8" (i64.const -8)) "out of bounds memory access")
+        \\(assert_trap (invoke "load+4G" (i64.const 0)) "out of bounds memory access")
+        \\(assert_trap (invoke "load+4G" (i64.const -0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "load+max" (i64.const 8)) "out of bounds memory access")
+        \\(assert_trap (invoke "sum" (i64.const 0x80000000) (i64.const 0x80000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "twice" (i64.const -8)) "out of bounds memory access")
+        \\(assert_trap (invoke "constant") "out of bounds memory access")
+        \\(assert_trap (invoke "store" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "store8" (i64.const 0xffffffff)) "out of bounds memory access")
+        \\(assert_trap (invoke "store8" (i64.const -1)) "out of bounds memory access")
+        \\(assert_return (invoke "load" (i64.const 0)) (i64.const 7))
+    );
+}
+
+test "memory64: vectors, sizes and bulk operations keep all bits" {
+    try expectModesPass(&.{.interp}, std.testing.allocator, "memory64-bulk",
+        \\(module
+        \\  (memory i64 1 3)
+        \\  (data $d "abcd")
+        \\  (func (export "v128.load") (param i64) (result v128) (v128.load (local.get 0)))
+        \\  (func (export "v128.store") (param i64) (v128.store (local.get 0) (v128.const i64x2 1 2)))
+        \\  (func (export "splat") (param i64) (result v128) (v128.load8_splat (local.get 0)))
+        \\  (func (export "lane") (param i64) (v128.store8_lane 0 (local.get 0) (v128.const i64x2 1 2)))
+        \\  (func (export "size") (result i64) (memory.size))
+        \\  (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0)))
+        \\  (func (export "fill") (param i64 i64) (memory.fill (local.get 0) (i32.const 1) (local.get 1)))
+        \\  (func (export "copy") (param i64 i64 i64) (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+        \\  (func (export "init") (param i64) (memory.init $d (local.get 0) (i32.const 0) (i32.const 1))))
+        \\(assert_trap (invoke "v128.load" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "v128.store" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "splat" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "lane" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_return (invoke "grow" (i64.const 0x100000001)) (i64.const -1))
+        \\(assert_return (invoke "grow" (i64.const 1)) (i64.const 1))
+        \\(assert_return (invoke "size") (i64.const 2))
+        \\(assert_trap (invoke "fill" (i64.const 0x100000000) (i64.const 1)) "out of bounds memory access")
+        \\(assert_trap (invoke "fill" (i64.const 0) (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "copy" (i64.const 0x100000000) (i64.const 0) (i64.const 1)) "out of bounds memory access")
+        \\(assert_trap (invoke "copy" (i64.const 0) (i64.const 0x100000000) (i64.const 1)) "out of bounds memory access")
+        \\(assert_trap (invoke "copy" (i64.const 0) (i64.const 0) (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_trap (invoke "init" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(assert_return (invoke "v128.load" (i64.const 0)) (v128.const i64x2 0 0))
+        \\(assert_return (invoke "init" (i64.const 1)))
+        \\(assert_return (invoke "copy" (i64.const 2) (i64.const 1) (i64.const 1)))
+        \\(assert_return (invoke "fill" (i64.const 0) (i64.const 1)))
+        \\(assert_return (invoke "v128.load" (i64.const 0)) (v128.const i64x2 0x616101 0))
+    );
+}
+
+test "table64: indices keep all bits" {
+    try expectModesPass(&.{.interp}, std.testing.allocator, "table64",
+        \\(module
+        \\  (type $f (func (result i32)))
+        \\  (table $t i64 2 5 funcref)
+        \\  (func $seven (type $f) (i32.const 7))
+        \\  (elem declare func $seven)
+        \\  (func (export "set") (param i64) (table.set $t (local.get 0) (ref.func $seven)))
+        \\  (func (export "null") (param i64) (result i32) (ref.is_null (table.get $t (local.get 0))))
+        \\  (func (export "call") (param i64) (result i32) (call_indirect $t (type $f) (local.get 0)))
+        \\  (func (export "grow") (param i64) (result i64) (table.grow $t (ref.null func) (local.get 0)))
+        \\  (func (export "size") (result i64) (table.size $t)))
+        \\(assert_trap (invoke "set" (i64.const 0x100000000)) "out of bounds table access")
+        \\(assert_return (invoke "null" (i64.const 0)) (i32.const 1))
+        \\(assert_return (invoke "set" (i64.const 1)))
+        \\(assert_return (invoke "call" (i64.const 1)) (i32.const 7))
+        \\(assert_trap (invoke "call" (i64.const 0x100000001)) "undefined element")
+        \\(assert_trap (invoke "null" (i64.const 0x100000001)) "out of bounds table access")
+        \\(assert_return (invoke "grow" (i64.const 0x100000001)) (i64.const -1))
+        \\(assert_return (invoke "grow" (i64.const 1)) (i64.const 2))
+        \\(assert_return (invoke "size") (i64.const 3))
+    );
+}

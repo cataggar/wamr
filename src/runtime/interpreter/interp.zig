@@ -135,7 +135,7 @@ const Memarg = struct { mem_idx: u32, offset: u64 };
 inline fn readMemarg(code: []const u8, ip: *usize) Memarg {
     const align_flags = readU32(code, ip);
     const mem_idx: u32 = if (align_flags & 0x40 != 0) readU32(code, ip) else 0;
-    const offset = readU32(code, ip);
+    const offset = leb128.readUnsignedLossy(u64, code, ip);
     return .{ .mem_idx = mem_idx, .offset = offset };
 }
 
@@ -172,14 +172,14 @@ inline fn resolveMem(
             @bitCast(try env.popI64())
         else
             @as(u64, @as(u32, @bitCast(try env.popI32())));
-        return .{ .mem = mem, .addr = base_addr +% offset };
+        return .{ .mem = mem, .addr = base_addr +| offset };
     }
     const mem = env.module_inst.getMemory(mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     const base_addr: u64 = if (mem.memory_type.is_memory64)
         @bitCast(try env.popI64())
     else
         @as(u64, @as(u32, @bitCast(try env.popI32())));
-    return .{ .mem = mem, .addr = base_addr +% offset };
+    return .{ .mem = mem, .addr = base_addr +| offset };
 }
 
 /// Pop a table index, handling table64 (i64 index). Returns u32 or OutOfBoundsTableAccess.
@@ -1684,7 +1684,7 @@ const MAX_LABELS = @import("../common/exec_env.zig").max_labels_per_frame;
 /// Overflow-safe check that `[offset, offset + len)` lies within `limit`.
 ///
 /// memory64 hands wasm full 64-bit addresses, and `memarg` offsets are
-/// folded in with wrapping addition (`+%`), so the obvious
+/// folded in with saturating addition (`+|`), so the obvious
 /// `offset + len > limit` can itself wrap past the end and wrongly report
 /// "in bounds". The dispatch loop runs under `@setRuntimeSafety(false)`,
 /// so such a wrap is silent rather than a panic, and the caller then
@@ -3499,12 +3499,12 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
                 if (table_idx < env.module_inst.tables.len and env.module_inst.tables[table_idx].table_type.is_table64) try env.pushI64(-1) else try env.pushI32(-1);
                 return ip;
             };
-            const delta: u32 = try popTableIdx(env, table);
+            const delta: u64 = if (table.table_type.is_table64) @bitCast(try env.popI64()) else @as(u32, @bitCast(try env.popI32()));
             const init_ref = try env.pop();
             table.lock();
             defer table.unlock();
             const old_size: u32 = @intCast(table.elements.len);
-            const new_size = @as(u64, old_size) + delta;
+            const new_size = old_size +| delta;
             if (new_size > std.math.maxInt(u32)) {
                 if (table.table_type.is_table64) try env.pushI64(-1) else try env.pushI32(-1);
                 return ip;
@@ -3795,15 +3795,13 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
         0x4E => try atomicCmpxchg64(env, code, &ip, u32, 4),
         // wait/notify
         0x00 => { // memory.atomic.notify
-            _ = readU32(code, &ip); // align
-            const offset = readU32(code, &ip);
+            const ma = readMemarg(code, &ip);
             const count: u32 = @bitCast(try env.popI32());
-            const addr: u32 = @bitCast(try env.popI32());
-            const effective_addr = addr +% offset;
+            const effective_addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
             if (effective_addr & 3 != 0) return error.UnalignedAtomicAccess;
             const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
-            if (@as(u64, effective_addr) + 4 > mem.byteLen()) return error.OutOfBoundsMemoryAccess;
-            const woken = mem.notify(effective_addr, count) catch |err| switch (err) {
+            if (!memInBounds(effective_addr, 4, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
+            const woken = mem.notify(@intCast(effective_addr), count) catch |err| switch (err) {
                 error.NotShared => 0,
                 error.OutOfBounds => return error.OutOfBoundsMemoryAccess,
                 error.Unaligned => return error.UnalignedAtomicAccess,
@@ -3816,12 +3814,10 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
             try env.pushI32(@bitCast(woken));
         },
         0x01 => { // memory.atomic.wait32
-            _ = readU32(code, &ip); // align
-            const offset = readU32(code, &ip);
+            const ma = readMemarg(code, &ip);
             const timeout = try env.popI64();
             const expected = try env.popI32();
-            const addr: u32 = @bitCast(try env.popI32());
-            const effective_addr = addr +% offset;
+            const effective_addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
             if (effective_addr & 3 != 0) return error.UnalignedAtomicAccess;
             const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
             if (!memInBounds(effective_addr, 4, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -3832,7 +3828,7 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
                 if (tm.isTerminating()) return error.ThreadCancelled;
             }
             const result = mem.wait32Cancellable(
-                effective_addr,
+                @intCast(effective_addr),
                 @bitCast(expected),
                 timeout,
                 if (env.threadManager()) |tm|
@@ -3855,12 +3851,10 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
             }
         },
         0x02 => { // memory.atomic.wait64
-            _ = readU32(code, &ip); // align
-            const offset = readU32(code, &ip);
+            const ma = readMemarg(code, &ip);
             const timeout = try env.popI64();
             const expected = try env.popI64();
-            const addr: u32 = @bitCast(try env.popI32());
-            const effective_addr = addr +% offset;
+            const effective_addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
             if (effective_addr & 7 != 0) return error.UnalignedAtomicAccess;
             const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
             if (!memInBounds(effective_addr, 8, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -3871,7 +3865,7 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
                 if (tm.isTerminating()) return error.ThreadCancelled;
             }
             const result = mem.wait64Cancellable(
-                effective_addr,
+                @intCast(effective_addr),
                 @bitCast(expected),
                 timeout,
                 if (env.threadManager()) |tm|
@@ -3954,7 +3948,7 @@ inline fn doAtomicCmpxchg(comptime T: type, ptr: *T, expected: T, replacement: T
 
 inline fn getAtomicAddr(env: *ExecEnv, code: []const u8, ip: *usize, comptime size: u32) !struct { ptr: [*]u8, addr: usize } {
     const ma = readMemarg(code, ip);
-    const addr = try popMemAddr(env, ma.mem_idx) +% ma.offset;
+    const addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
     if (addr % size != 0) return error.UnalignedAtomicAccess;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     if (!memInBounds(addr, size, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -3978,7 +3972,7 @@ inline fn atomicLoad64(env: *ExecEnv, code: []const u8, ip: *usize, comptime T: 
 inline fn atomicStore(env: *ExecEnv, code: []const u8, ip: *usize, comptime T: type, comptime size: u32) !void {
     const ma = readMemarg(code, ip);
     const val: T = @truncate(@as(u32, @bitCast(try env.popI32())));
-    const addr = try popMemAddr(env, ma.mem_idx) +% ma.offset;
+    const addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
     if (addr % size != 0) return error.UnalignedAtomicAccess;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     if (!memInBounds(addr, size, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -3989,7 +3983,7 @@ inline fn atomicStore(env: *ExecEnv, code: []const u8, ip: *usize, comptime T: t
 inline fn atomicStore64(env: *ExecEnv, code: []const u8, ip: *usize, comptime T: type, comptime size: u32) !void {
     const ma = readMemarg(code, ip);
     const val: T = @truncate(@as(u64, @bitCast(try env.popI64())));
-    const addr = try popMemAddr(env, ma.mem_idx) +% ma.offset;
+    const addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
     if (addr % size != 0) return error.UnalignedAtomicAccess;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     if (!memInBounds(addr, size, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -4000,7 +3994,7 @@ inline fn atomicStore64(env: *ExecEnv, code: []const u8, ip: *usize, comptime T:
 inline fn atomicRmw(env: *ExecEnv, code: []const u8, ip: *usize, comptime T: type, comptime size: u32, comptime op: std.builtin.AtomicRmwOp) !void {
     const ma = readMemarg(code, ip);
     const val: T = @truncate(@as(u32, @bitCast(try env.popI32())));
-    const addr = try popMemAddr(env, ma.mem_idx) +% ma.offset;
+    const addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
     if (addr % size != 0) return error.UnalignedAtomicAccess;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     if (!memInBounds(addr, size, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -4012,7 +4006,7 @@ inline fn atomicRmw(env: *ExecEnv, code: []const u8, ip: *usize, comptime T: typ
 inline fn atomicRmw64(env: *ExecEnv, code: []const u8, ip: *usize, comptime T: type, comptime size: u32, comptime op: std.builtin.AtomicRmwOp) !void {
     const ma = readMemarg(code, ip);
     const val: T = @truncate(@as(u64, @bitCast(try env.popI64())));
-    const addr = try popMemAddr(env, ma.mem_idx) +% ma.offset;
+    const addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
     if (addr % size != 0) return error.UnalignedAtomicAccess;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     if (!memInBounds(addr, size, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -4025,7 +4019,7 @@ inline fn atomicCmpxchg(env: *ExecEnv, code: []const u8, ip: *usize, comptime T:
     const ma = readMemarg(code, ip);
     const replacement: T = @truncate(@as(u32, @bitCast(try env.popI32())));
     const expected: T = @truncate(@as(u32, @bitCast(try env.popI32())));
-    const addr = try popMemAddr(env, ma.mem_idx) +% ma.offset;
+    const addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
     if (addr % size != 0) return error.UnalignedAtomicAccess;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     if (!memInBounds(addr, size, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
@@ -4039,7 +4033,7 @@ inline fn atomicCmpxchg64(env: *ExecEnv, code: []const u8, ip: *usize, comptime 
     const ma = readMemarg(code, ip);
     const replacement: T = @truncate(@as(u64, @bitCast(try env.popI64())));
     const expected: T = @truncate(@as(u64, @bitCast(try env.popI64())));
-    const addr = try popMemAddr(env, ma.mem_idx) +% ma.offset;
+    const addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
     if (addr % size != 0) return error.UnalignedAtomicAccess;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
     if (!memInBounds(addr, size, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
