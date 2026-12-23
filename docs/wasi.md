@@ -347,6 +347,15 @@ while guest code runs. GOAWAY names the highest stream whose request went to the
 component. Lower streams with an incomplete request are reset with
 `REFUSED_STREAM`, so the client knows which requests it can send again.
 
+`wamr serve` does not use lazy JIT. An x86_64 build with
+`-Djit=true -Dlazy_jit=true` compiles functions on their first call for
+`wamr run`, but deferred code can belong to one component instance only, and
+`serve` needs a new instance after a trap. It therefore compiles all functions
+before it listens. This does not slow down the start: with the 3.4 MB Rust
+component `http-service.wasm` of wasi-testsuite, `serve` listens after 32 ms and
+sends its first response 1 ms later (x86_64, EPYC 7763). With lazy JIT it took
+72 ms and another 58 ms. `--cache` shortens later starts to 13 ms.
+
 #### Client-disconnect handling on the serve path (A8)
 
 `wamr serve` now distinguishes a client hanging up from a server-side

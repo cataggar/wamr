@@ -2391,6 +2391,11 @@ const serve_usage_intro_jit =
     \\otherwise every core module is JIT-compiled in memory and served
     \\directly — no manifest, no `.cwasm` files written to disk.
     \\
+    \\`serve` never uses lazy JIT (`-Dlazy_jit=true`): deferred code can
+    \\belong to one component instance only, and a trap makes `serve`
+    \\start a new instance. All functions are compiled before it
+    \\listens, about 30 ms for a 3 MB component; see --cache.
+    \\
     \\
 ;
 
