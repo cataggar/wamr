@@ -245,11 +245,11 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     for (wasm_module.globals) |g| {
         try global_types.append(allocator, valTypeToIr(g.global_type.val_type));
     }
+    // The module owns each slice from here on, also when lowering a function fails.
     const owned_types = try global_types.toOwnedSlice(allocator);
-    errdefer allocator.free(owned_types);
-
+    ir_module.global_types = owned_types;
     const offsets = try allocator.alloc(u32, owned_types.len);
-    errdefer allocator.free(offsets);
+    ir_module.global_offsets = offsets;
 
     var next: u32 = 0;
     for (owned_types, 0..) |ty, i| {
@@ -257,9 +257,6 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
         offsets[i] = next;
         next += globalSlotSize(ty);
     }
-
-    ir_module.global_types = owned_types;
-    ir_module.global_offsets = offsets;
     ir_module.global_storage_size = next;
 
     if (budget == null and try frontend_jobs.lowerFunctions(wasm_module, &ir_module, jobs)) return ir_module;
@@ -2989,6 +2986,27 @@ test "lower v128 globals preserve types and aligned wasm-flat layout" {
     try std.testing.expectEqual(@as(u32, 1), insts[0].op.global_get);
     try std.testing.expectEqual(ir.IrType.v128, insts[3].type);
     try std.testing.expectEqual(@as(u32, 1), insts[3].op.global_set.idx);
+}
+
+test "a function that fails to lower frees the module's globals once" {
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const func = types.WasmFunction{
+        .type_idx = 0,
+        .func_type = func_type,
+        .local_count = 0,
+        .locals = &.{},
+        .code = &.{0x0B},
+    };
+    const wasm_module = types.WasmModule{
+        .types = &.{func_type},
+        .globals = &.{.{
+            .global_type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr = .{ .i32_const = 0 },
+        }},
+        .functions = &.{func},
+    };
+    var budget: control.Control = .{ .remaining_polls = 2 };
+    try std.testing.expectError(error.CompileLimitExceeded, lowerModuleControlled(&wasm_module, std.testing.allocator, &budget, 1));
 }
 
 test "lower rejects out-of-range global indices" {
