@@ -278,7 +278,7 @@ pub fn printAotTrapError(
                 std.debug.print("Error: AOT execution failed: UncaughtException\n", .{});
                 return;
             },
-            .unknown => {},
+            .unknown, .guest_exit => {},
         }
     }
     std.debug.print("Error: AOT execution failed: {}\n", .{err});

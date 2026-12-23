@@ -76,7 +76,7 @@ const Fixture = struct {
 
     fn call(self: *Fixture, name: []const u8) !u32 {
         var buffer: [32]u8 = undefined;
-        const path = if (self.inst.sub_instances.len > 0)
+        const path = if (self.inst.getExport(name) == null)
             try std.fmt.bufPrint(&buffer, "t:c/c/{s}", .{name})
         else
             name;
@@ -312,6 +312,47 @@ test "an async lift that fails between two callbacks counts as a trap" {
                 try std.testing.expect(std.meta.isError(task));
                 try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
             }
+        }
+    }
+}
+
+test "the host can catch the exit of a component but not enter it again" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const adapter_mod = wamr.wasi_cli_adapter;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        const options = if (mode) |m| m.options else null;
+        for ([_][]const u8{ "exit", "async" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+            defer adapter.deinit();
+            var fixture = try Fixture.load(@embedFile("cross_core_trap_exit"), options);
+            defer fixture.deinit();
+            var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+            defer providers.deinit(gpa);
+            try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
+            try fixture.inst.linkImports(providers);
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            try std.testing.expectError(error.WasiExit, if (std.mem.eql(u8, name, "async"))
+                executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa)
+            else
+                fixture.call(name));
+            try std.testing.expectEqual(1, adapter.exit_code);
+            // Guest code runs neither after the exit nor in a second call.
+            try std.testing.expectEqual(2, entered(fixture.inst));
+            try expectNotEntered(&fixture);
+        }
+        for ([_][]const u8{ @embedFile("cross_core_trap_run-exit"), @embedFile("cross_core_trap_start-exit") }, [_]u32{ 7, 1 }) |bytes, code| {
+            var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+            defer adapter.deinit();
+            var fixture = try Fixture.load(bytes, options);
+            defer fixture.deinit();
+            const instantiation: wamr.component_core_backend.Options = if (fixture.precompiled) |*p| p.instantiationOptions() else .{};
+            const outcome = try adapter_mod.runLoadedComponent(fixture.inst.component, gpa, &adapter, instantiation);
+            try std.testing.expectEqual(code, outcome.exit_code);
         }
     }
 }

@@ -2496,7 +2496,7 @@ pub const ComponentInstance = struct {
             defer env.destroy();
             interp.executeFunction(env, start_idx) catch {
                 if (env.host_trap) |ht| {
-                    std.debug.print(
+                    if (!std.mem.eql(u8, ht.err_name, "WasiExit")) std.debug.print(
                         "[component init trap] core_func_idx={d} import='{s}.{s}' stage={s} error={s}\n",
                         .{ ht.core_func_idx, ht.import_module_name, ht.import_field_name, @tagName(ht.stage), ht.err_name },
                     );
@@ -2507,7 +2507,7 @@ pub const ComponentInstance = struct {
 
         for (self.pending_aot_starts.items) |entry| {
             aot_runtime.callFunc(entry.inst, entry.start_idx, void) catch |err| {
-                std.debug.print(
+                if (err != error.WasmTrap or aot_runtime.lastTrapReason(entry.inst) != .guest_exit) std.debug.print(
                     "[component init trap] aot start_func={d} error={s}\n",
                     .{ entry.start_idx, if (err == error.WasmTrap) aot_runtime.trapReasonText(aot_runtime.lastTrapReason(entry.inst)) else @errorName(err) },
                 );

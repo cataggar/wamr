@@ -48,6 +48,7 @@ const core_backend = @import("core_backend.zig");
 const debugAotEnabled = core_backend.debugAotEnabled;
 const adapter_resource = @import("../shared/adapter_resource.zig");
 const stable_resource = @import("../shared/stable_resource.zig");
+const aot_runtime = @import("../runtime/aot/runtime.zig");
 const execution_context = @import("../runtime/common/execution_context.zig");
 const timeout_watchdog = @import("../runtime/common/timeout_watchdog.zig");
 const task_cancellation = @import("../runtime/common/task_cancellation.zig");
@@ -57,44 +58,6 @@ pub const keyvalue_persistence = @import("keyvalue_persistence.zig");
 pub const http2 = @import("http2.zig");
 
 const tls = @import("tls");
-
-// ── Pending `wasi:cli/exit` code handoff to the AOT dispatcher (#760) ───────
-//
-// `WasiCliAdapter.cliExit` / `.cliExitWithCode` raise `error.WasiExit` after
-// stashing the requested exit code on `self.exit_code`. Under the
-// interpreter that error unwinds Zig-style to `runLoadedComponent`'s catch
-// arm, which reads `adapter.exit_code` and returns a normal `RunOutcome`.
-//
-// Under the AOT host-import dispatchers
-// (`executor.wamrAotDispatchComponentTrampoline{,Aot}`) the C calling
-// convention can't propagate a Zig error back to the AOT codegen caller.
-//
-// `cliExit` / `cliExitWithCode` pin the code in this thread-local
-// before returning; the AOT dispatcher reads (and clears) it on
-// `error.WasiExit` and calls `std.process.exit` directly. Raw-WASIp1
-// `aotProcExit` instead unwinds through the call-local trap state when one is
-// armed, so its parent-owned thread group can be joined before the CLI exits.
-//
-// Thread-local so multi-instance / multi-thread embeddings stay isolated.
-// Use `recordPendingWasiExit` / `takePendingWasiExitCode` rather than
-// touching the variable directly so a future raiser of `error.WasiExit`
-// can't forget the wiring (rubber-duck #3).
-pub threadlocal var pending_wasi_exit_code: ?u32 = null;
-
-/// Pin the exit code a `cliExit` / `cliExitWithCode` caller wants the AOT
-/// dispatcher to surface as the host process exit code. Always called
-/// *immediately* before returning `error.WasiExit`.
-pub fn recordPendingWasiExit(code: u32) void {
-    pending_wasi_exit_code = code;
-}
-
-/// Read and clear the pinned exit code. The clear is what keeps stale TLS
-/// from one test or one nested run leaking into the next.
-pub fn takePendingWasiExitCode() ?u32 {
-    const code = pending_wasi_exit_code;
-    pending_wasi_exit_code = null;
-    return code;
-}
 
 // ── Local TypeDef table for hand-lowered list<compound> shapes (#402) ───────
 //
@@ -9844,7 +9807,7 @@ pub const WasiCliAdapter = struct {
     }
 
     /// Register `wasi:cli/exit`. `exit` and `exit-with-code` set
-    /// `self.exit_code` and surface as `error.Trap`; `runLoadedComponent`
+    /// `self.exit_code` and surface as `error.WasiExit`; `runLoadedComponent`
     /// translates that into a normal `RunOutcome` carrying the code.
     pub fn populateWasiCliExit(
         self: *WasiCliAdapter,
@@ -14178,9 +14141,17 @@ pub const WasiCliAdapter = struct {
         results[0] = .{ .handle = handle };
     }
 
+    fn endGuest(self: *WasiCliAdapter, code: u32) error{WasiExit} {
+        self.exit_state_claim.acquire();
+        self.exit_code = code;
+        self.exit_state_claim.release();
+        aot_runtime.exitUnlessTrapsUnwind(@truncate(code));
+        return error.WasiExit;
+    }
+
     /// `wasi:cli/exit.exit: (result<_, _>) -> ()`. The arg is a
     /// `result<_, _>` discriminant where `0` (ok) → exit 0, `1` (err) →
-    /// exit 1. Sets `self.exit_code` then traps so the run unwinds.
+    /// exit 1. Sets `self.exit_code`, then fails so that the guest call ends.
     fn cliExit(
         ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
@@ -14193,18 +14164,7 @@ pub const WasiCliAdapter = struct {
             .result_val => |rv| if (rv.is_ok) @as(u32, 0) else 1,
             else => 0,
         } else 0;
-        self.exit_state_claim.acquire();
-        self.exit_code = code;
-        self.exit_state_claim.release();
-        // #760: pin the code in TLS so the AOT host-import dispatcher
-        // can call `std.process.exit(code)` on this `error.WasiExit`
-        // rather than writing the post-#714 sentinel into the guest's
-        // return slot (which causes the wit-bindgen WASIp1 adapter to
-        // trip its "host exit implementation didn't exit!" assertion).
-        // The interpreter path is unchanged — it keeps reading
-        // `self.exit_code` from `runLoadedComponent`'s catch arm.
-        recordPendingWasiExit(code);
-        return error.WasiExit;
+        return self.endGuest(code);
     }
 
     /// `wasi:cli/exit.exit-with-code: (u8) -> ()`. Sets the exit code
@@ -14224,12 +14184,7 @@ pub const WasiCliAdapter = struct {
             .u64 => |v| @truncate(v),
             else => 0,
         } else 0;
-        self.exit_state_claim.acquire();
-        self.exit_code = code;
-        self.exit_state_claim.release();
-        // #760: see `cliExit` above for the TLS handoff rationale.
-        recordPendingWasiExit(code);
-        return error.WasiExit;
+        return self.endGuest(code);
     }
 
     /// `wasi:cli/environment.get-environment: () -> list<tuple<string,string>>`.
@@ -36313,6 +36268,7 @@ pub fn runLoadedComponent(
     inst.linkImports(providers) catch |err| switch (err) {
         error.StartFunctionFailed => {
             wd.stop();
+            if (adapter.exit_code) |code| return .{ .is_ok = code == 0, .exit_code = code };
             if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
             if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
             return error.StartTrapped;
@@ -36482,6 +36438,7 @@ pub fn runLoadedComponentP3(
     inst.linkImports(providers) catch |err| switch (err) {
         error.StartFunctionFailed => {
             wd.stop();
+            if (adapter.exit_code) |code| return .{ .is_ok = code == 0, .exit_code = code };
             if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
             if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
             return error.StartTrapped;
@@ -51518,27 +51475,11 @@ test "populateWasiCliP3: cliExitWithCode(7) routes through P3 exit iface (#482)"
     const args: [1]InterfaceValue = .{.{ .u8 = 7 }};
     var ci: ComponentInstance = undefined;
 
-    // #760: reset the TLS so an earlier test (or a stale `recordPendingWasiExit`
-    // call from a prior cliExit invocation in this thread) can't fool the
-    // assertion below into thinking the call set it.
-    _ = takePendingWasiExitCode();
-    // And again on the way out so this test doesn't leave stale state
-    // for a sibling test in the same thread (rubber-duck #3).
-    defer _ = takePendingWasiExitCode();
-
     try testing.expectError(error.WasiExit, member.func.call.?(member.func.context, &ci, &args, &.{}, testing.allocator));
     try testing.expectEqual(@as(?u32, 7), adapter.exit_code);
-    // #760: the AOT host-import dispatcher reads the requested exit code
-    // from this TLS to drive `std.process.exit`; the historical bug was
-    // that `cliExitWithCode` only set `adapter.exit_code`, leaving the
-    // dispatcher to write a sentinel into the guest's return slot.
-    try testing.expectEqual(@as(?u32, 7), pending_wasi_exit_code);
 }
 
-// #760: companion coverage for the 0.2 / non-P3 `cliExit` (result-typed
-// arg form). Asserts both result discriminants pin the matching exit
-// code into the TLS the AOT host-import dispatcher consumes.
-test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" {
+test "wasi:cli/exit.exit records the exit code" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
@@ -51551,10 +51492,6 @@ test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" 
     const member = adapter.cli_exit_iface.members.get("exit") orelse return error.MissingMember;
     var ci: ComponentInstance = undefined;
 
-    // Drain any prior TLS pin so we can attribute observations to this test.
-    _ = takePendingWasiExitCode();
-    defer _ = takePendingWasiExitCode();
-
     // result<_, _>.ok → exit code 0.
     {
         const ok_args: [1]InterfaceValue = .{.{ .result_val = .{ .is_ok = true, .payload = null } }};
@@ -51563,11 +51500,7 @@ test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" 
             member.func.call.?(member.func.context, &ci, &ok_args, &.{}, testing.allocator),
         );
         try testing.expectEqual(@as(?u32, 0), adapter.exit_code);
-        try testing.expectEqual(@as(?u32, 0), pending_wasi_exit_code);
     }
-    // Drain between sub-cases — `takePendingWasiExitCode` clears, but
-    // we re-record below so the second assertion is meaningful.
-    _ = takePendingWasiExitCode();
 
     // result<_, _>.err → exit code 1.
     {
@@ -51577,20 +51510,7 @@ test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" 
             member.func.call.?(member.func.context, &ci, &err_args, &.{}, testing.allocator),
         );
         try testing.expectEqual(@as(?u32, 1), adapter.exit_code);
-        try testing.expectEqual(@as(?u32, 1), pending_wasi_exit_code);
     }
-}
-
-// #760: `takePendingWasiExitCode` must drain the TLS so it can't leak
-// across nested runs or sibling tests in the same thread.
-test "takePendingWasiExitCode drains the pinned code (#760)" {
-    const testing = std.testing;
-    _ = takePendingWasiExitCode(); // ensure clean entry
-    recordPendingWasiExit(42);
-    try testing.expectEqual(@as(?u32, 42), pending_wasi_exit_code);
-    try testing.expectEqual(@as(?u32, 42), takePendingWasiExitCode());
-    try testing.expectEqual(@as(?u32, null), pending_wasi_exit_code);
-    try testing.expectEqual(@as(?u32, null), takePendingWasiExitCode());
 }
 
 test "populateWasiCliP3: stdinReadViaStreamP3 attaches lazy host source (#482, #537)" {

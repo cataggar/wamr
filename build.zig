@@ -2183,12 +2183,13 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // A trap or a failed import behind another core module must reach the CLI:
-    // an error message and a non-zero exit code.
+    // A trap, a failed import or an exit behind another core module must reach the
+    // CLI: the message of the innermost cause and the exit code.
     if (aot_executable_target and target.result.os.tag != .windows) {
-        const fixtures = [_]struct { name: []const u8, message: []const u8 }{
+        const fixtures = [_]struct { name: []const u8, exit_code: u8 = 1, message: ?[]const u8 = null }{
             .{ .name = "run-divide.wasm", .message = "integer divide by zero" },
             .{ .name = "run-unlinked.wasm", .message = "import 'a.f' failed" },
+            .{ .name = "run-exit.wasm", .exit_code = 7 },
         };
         for (fixtures) |f| {
             const file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}", .{f.name}));
@@ -2198,16 +2199,16 @@ pub fn build(b: *std.Build) void {
             aot_run.addFileArg(file);
             @import("build/environment.zig").setPath(aot_run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
             aot_run.step.dependOn(b.getInstallStep());
-            aot_run.expectExitCode(1);
-            aot_run.expectStdErrMatch(f.message);
+            aot_run.expectExitCode(f.exit_code);
+            if (f.message) |message| aot_run.expectStdErrMatch(message);
             test_step.dependOn(&aot_run.step);
             cross_core_trap_step.dependOn(&aot_run.step);
             if (jit) {
                 const jit_run = b.addRunArtifact(exe);
                 jit_run.addArg("run");
                 jit_run.addFileArg(file);
-                jit_run.expectExitCode(1);
-                jit_run.expectStdErrMatch(f.message);
+                jit_run.expectExitCode(f.exit_code);
+                if (f.message) |message| jit_run.expectStdErrMatch(message);
                 test_step.dependOn(&jit_run.step);
                 test_jit_step.dependOn(&jit_run.step);
                 cross_core_trap_step.dependOn(&jit_run.step);
@@ -2733,7 +2734,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     cross_core_trap_module.addImport("wamr", lib_module);
-    for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async" }) |name| {
+    for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async", "exit", "start-exit", "run-exit" }) |name| {
         cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.wasm", .{name})),
         });

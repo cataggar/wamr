@@ -26,12 +26,6 @@ const core_backend = @import("core_backend.zig");
 const call_frame_mod = @import("call_frame.zig");
 const thread_manager_mod = @import("../wasi/thread_manager.zig");
 const parking_lot = @import("../platform/parking_lot.zig");
-// `wasi_cli_adapter` is imported solely for the
-// `takePendingWasiExitCode` handoff used by the AOT host-import
-// dispatchers below (#760). The two modules are otherwise mutually
-// dependent (`wasi_cli_adapter` already imports `executor`), but
-// neither side names the other at comptime, so the cyclic `@import`
-// resolves cleanly.
 const wasi_cli_adapter = @import("wasi_cli_adapter.zig");
 const debugAotEnabled = core_backend.debugAotEnabled;
 const Allocator = std.mem.Allocator;
@@ -168,7 +162,10 @@ pub const ExecutionError = error{
     Trap,
     ExecutionTimedOut,
     ThreadCancellationUnavailable,
-    /// Guest code of this component tree trapped before.
+    /// The guest called `wasi:cli/exit`, whose host function knows the exit code.
+    /// The component cannot be entered again, as after a trap.
+    WasiExit,
+    /// Guest code of this component tree trapped before, or called `wasi:cli/exit`.
     CannotEnterInstance,
     /// AOT-backed core hit a canon-ABI shape this PR doesn't yet
     /// support — only scalar primitive params and a single scalar
@@ -1677,17 +1674,13 @@ fn endTrappedLift(
     core_func_idx: u32,
 ) ExecutionError {
     switch (frame.*) {
-        .interp => |f| if (f.env.host_trap) |ht| {
-            // `wasi:cli/exit` unwinds this way too. That is not an error, and
-            // the host has recorded the exit code (#436 / #448).
-            if (!std.mem.eql(u8, ht.err_name, "WasiExit")) {
-                std.debug.print("[{s}] core_func_idx={d}", .{ what, ht.core_func_idx });
-                if (ht.component_func_idx != std.math.maxInt(u32))
-                    std.debug.print(" component_func_idx={d}", .{ht.component_func_idx});
-                if (ht.import_module_name.len > 0 or ht.import_field_name.len > 0)
-                    std.debug.print(" import='{s}.{s}'", .{ ht.import_module_name, ht.import_field_name });
-                std.debug.print(" stage={s} error={s}\n", .{ @tagName(ht.stage), ht.err_name });
-            }
+        .interp => |f| if (f.env.host_trap) |ht| if (!frame.exited()) {
+            std.debug.print("[{s}] core_func_idx={d}", .{ what, ht.core_func_idx });
+            if (ht.component_func_idx != std.math.maxInt(u32))
+                std.debug.print(" component_func_idx={d}", .{ht.component_func_idx});
+            if (ht.import_module_name.len > 0 or ht.import_field_name.len > 0)
+                std.debug.print(" import='{s}.{s}'", .{ ht.import_module_name, ht.import_field_name });
+            std.debug.print(" stage={s} error={s}\n", .{ @tagName(ht.stage), ht.err_name });
         },
         .aot => |f| if (f.trapDescription()) |reason| {
             std.debug.print("[{s}] core_func_idx={d} error={s}\n", .{ what, core_func_idx, reason });
@@ -1701,7 +1694,7 @@ fn endTrappedLift(
     const coop_trap = owner.threads.joinCoopWorkers(owner.allocator);
     const shared_trap = owner.threads.joinSharedThreads();
     if (had_shared_trap or shared_trap != null or coop_trap != null) return error.Trap;
-    return error.TrapInCoreFunction;
+    return if (frame.exited()) error.WasiExit else error.TrapInCoreFunction;
 }
 
 /// Map a single-flat-slot interface result type to its core wasm
@@ -6347,7 +6340,7 @@ fn executeAsyncLiftCallback(
             return error.InvalidFuncType,
     };
     frame.executeCore(callback_local, &.{}, result_types) catch
-        return error.TrapInCoreFunction;
+        return if (frame.exited()) error.WasiExit else error.TrapInCoreFunction;
     const status = frame.popSlot(.i32) catch return error.StackUnderflow;
     return @bitCast(status.i32);
 }
@@ -10903,27 +10896,6 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
     }
 }
 
-/// #760: special-case `error.WasiExit` from the AOT host-import
-/// dispatchers' catch arms.
-///
-/// `wasi:cli/exit.{exit,exit-with-code}` raises `error.WasiExit` after
-/// pinning the requested code in `wasi_cli_adapter.pending_wasi_exit_code`.
-/// On the interpreter path that error unwinds Zig-style to
-/// `runLoadedComponent`'s catch arm (`wasi_cli_adapter.zig:24145`), which
-/// reads `adapter.exit_code` and produces a normal `RunOutcome`. On the
-/// AOT path a C-ABI dispatcher sits between the host function and the guest.
-///
-/// Match `aotProcExit`'s precedent in `src/runtime/aot/host_bridge.zig` for
-/// raw-WASIp1 `proc_exit`: when the TLS is set, terminate the host process with
-/// the requested code directly. When it isn't set (which would mean a contract
-/// violation in some future `error.WasiExit` raiser), the import counts as
-/// failed and ends the guest call.
-fn handleWasiExitFromAotDispatch() void {
-    if (wasi_cli_adapter.takePendingWasiExitCode()) |code| {
-        std.process.exit(@intCast(code & 0xff));
-    }
-}
-
 pub export fn wamrAotDispatchComponentTrampoline(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
@@ -10940,7 +10912,6 @@ pub export fn wamrAotDispatchComponentTrampoline(
 ) callconv(.c) host_trampolines.DispatchResult {
     const ctx: *const ComponentTrampolineCtx = @ptrCast(@alignCast(ctx_opaque));
     const result = dispatchAotComponentTrampoline(ctx, lowered_sig.*, &.{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9 }, null) catch |err| {
-        if (err == error.WasiExit) handleWasiExitFromAotDispatch();
         if (debugAotEnabled()) {
             std.debug.print(
                 "[aot-dispatch] canon.lower trampoline failed: {s}\n",
@@ -10978,7 +10949,6 @@ pub export fn wamrAotDispatchComponentTrampolineAot(
 ) callconv(.c) host_trampolines.DispatchResult {
     const ctx: *const ComponentTrampolineCtx = @ptrCast(@alignCast(ctx_opaque));
     const result = dispatchAotComponentTrampoline(ctx, lowered_sig.*, &.{ a1, a2, a3, a4, a5, a6, a7, a8, a9 }, a0) catch |err| {
-        if (err == error.WasiExit) handleWasiExitFromAotDispatch();
         if (debugAotEnabled()) {
             std.debug.print(
                 "[aot-dispatch] canon.lower(aot) trampoline failed: {s}\n",
@@ -11021,7 +10991,6 @@ pub export fn wamrAotDispatchComponentTrampolineAotWide(
         &.{ a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 },
         a0,
     ) catch |err| {
-        if (err == error.WasiExit) handleWasiExitFromAotDispatch();
         if (debugAotEnabled()) {
             std.debug.print(
                 "[aot-dispatch] wide canon.lower(aot) trampoline failed: {s}\n",
@@ -11449,7 +11418,6 @@ pub export fn wamrAotDispatchCanonBuiltin(
         a0,
         .{ a1, a2, a3, a4, a5, a6, a7, a8, a9, 0 },
     ) catch |err| {
-        if (err == error.WasiExit) handleWasiExitFromAotDispatch();
         if (debugAotEnabled()) {
             std.debug.print(
                 "[aot-dispatch] canon-builtin '{s}' failed: {s}\n",

@@ -327,18 +327,20 @@ pub const Slot = struct {
 /// End the guest call that is waiting for this import. An import that fails has
 /// no result, so the guest must not go on: a made-up value would reach its
 /// control flow and memory. A trap in guest code that the import ran ends the
-/// caller for the same reason; any other failure is reported here.
+/// caller for the same reason; any other failure than `wasi:cli/exit` is reported
+/// here.
 fn trapGuest(packed_id: u64, kind: ?DispatchKind, err_name: ?[*:0]const u8) noreturn {
     if (!aot_runtime.nestedCallTrapped()) {
         const kind_name = if (kind) |k| @tagName(k) else "unknown";
         const cause = if (err_name) |name| std.mem.span(name) else "unknown";
+        if (std.mem.eql(u8, cause, "WasiExit")) aot_runtime.trapFromImport(.guest_exit);
         if (aot_runtime.activeImport(stubAddress(packed_id))) |import| {
             std.log.warn("[aot dispatch] import '{s}.{s}' failed, trapping: kind={s} err={s}", .{ import.module_name, import.field_name, kind_name, cause });
         } else {
             std.log.warn("[aot dispatch] function behind slot {d} failed, trapping: kind={s} err={s}", .{ @as(SlotId, @bitCast(packed_id)).slot, kind_name, cause });
         }
     }
-    aot_runtime.trapFromImport();
+    aot_runtime.trapFromImport(.host_import_failed);
 }
 
 pub fn genericDispatcher(packed_id: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) callconv(.c) u64 {

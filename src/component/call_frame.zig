@@ -208,7 +208,7 @@ pub const AotFrame = struct {
         if (err == error.ThreadCancelled) return null;
         if (err != error.WasmTrap) return @errorName(err);
         return switch (aot_runtime.lastTrapReason(self.ai)) {
-            .unknown, .fuel_exhausted, .timed_out => null,
+            .unknown, .fuel_exhausted, .timed_out, .guest_exit => null,
             else => |reason| aot_runtime.trapReasonText(reason),
         };
     }
@@ -460,6 +460,16 @@ pub const CallFrame = union(enum) {
     pub fn guestTrapped(self: *const CallFrame) bool {
         return switch (self.*) {
             inline else => |f| f.entered and (f.last_error == null or f.last_error.? != error.ThreadCancelled),
+        };
+    }
+
+    /// Whether the last guest call ended because the guest called `wasi:cli/exit`.
+    /// Like a trap that stops the guest in the middle of its call, so the instance
+    /// cannot be entered again (wasmtime does the same).
+    pub fn exited(self: *const CallFrame) bool {
+        return switch (self.*) {
+            .interp => |f| if (f.env.host_trap) |trap| std.mem.eql(u8, trap.err_name, "WasiExit") else false,
+            .aot => |f| (f.last_error orelse return false) == error.WasmTrap and aot_runtime.lastTrapReason(f.ai) == .guest_exit,
         };
     }
 

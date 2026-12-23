@@ -338,19 +338,20 @@ still run inline, so the zero-configuration path is unchanged.
 
 #### Component instances on the serve path
 
-`wamr serve` answers requests with one component instance, so state in guest
-globals and memory carries over from one request to the next. A trap ends that
-instance, as the component model requires: the request gets an error response,
-an HTTP/2 connection is closed with GOAWAY, and the next connection is served
-by a new instance. This includes requests that exceed `--timeout` or `--fuel`
-while guest code runs. GOAWAY names the highest stream whose request went to the
-component. Lower streams with an incomplete request are reset with
-`REFUSED_STREAM`, so the client knows which requests it can send again.
+`wamr serve` answers requests with one component instance, one request at a time,
+so state in guest globals and memory carries over from one request to the next. A
+trap ends that instance, as the component model requires: the request gets an error
+response, an HTTP/2 connection is closed with GOAWAY, and the next connection is
+served by a new instance. A request that exceeds `--timeout` or `--fuel` or calls
+`wasi:cli/exit` does the same, because whatever stops guest code in the middle of a
+call leaves its memory in an unknown state. GOAWAY names the highest stream whose
+request went to the component. Lower streams with an incomplete request are reset
+with `REFUSED_STREAM`, so the client knows which requests it can send again.
 
 `wamr serve` does not use lazy JIT. An x86_64 build with
 `-Djit=true -Dlazy_jit=true` compiles functions on their first call for
 `wamr run`, but deferred code can belong to one component instance only, and
-`serve` needs a new instance after a trap. It therefore compiles all functions
+`serve` needs a new instance after such an end. It therefore compiles all functions
 before it listens. This does not slow down the start: with the 3.4 MB Rust
 component `http-service.wasm` of wasi-testsuite, `serve` listens after 32 ms and
 sends its first response 1 ms later (x86_64, EPYC 7763). With lazy JIT it took

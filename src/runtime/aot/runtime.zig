@@ -868,6 +868,8 @@ pub const TrapReason = enum(u8) {
     fuel_exhausted,
     timed_out,
     uncaught_exception,
+    /// Not a trap in the guest: it called `wasi:cli/exit`.
+    guest_exit,
 };
 
 /// Per-native-call AOT bookkeeping. A stack-local instance is bound to the
@@ -1105,10 +1107,11 @@ pub fn activeImport(address: usize) ?aot_loader.AotImportDesc {
     return null;
 }
 
-/// End the guest call that is waiting for an import that failed. The unwind
-/// skips the frame of the caller, which must have nothing left to release.
-pub fn trapFromImport() noreturn {
-    const cause = nested_trap orelse NestedTrap{ .reason = .host_import_failed };
+/// End the guest call that is waiting for an import that failed for `reason`, or
+/// for the trap of guest code that the import ran. The unwind skips the frame of
+/// the caller, which must have nothing left to release.
+pub fn trapFromImport(reason: TrapReason) noreturn {
+    const cause = nested_trap orelse NestedTrap{ .reason = reason };
     nested_trap = null;
     noteTrapReason(cause.reason);
     if (cause.cancelled) {
@@ -1461,6 +1464,12 @@ pub fn aotTrapHost(vmctx: *VmCtx, fallback_exit_code: u8) noreturn {
     _ = vmctx;
     if (isTrapCatching()) trapLongjmp();
     std.process.exit(fallback_exit_code);
+}
+
+/// On a target where a trap ends the process, the guest's exit must do it too,
+/// before the failed import counts as a trap.
+pub fn exitUnlessTrapsUnwind(code: u8) void {
+    if (currentActiveInstance() != null and !isTrapCatching()) std.process.exit(code);
 }
 
 /// Host helper invoked from AOT-compiled `throw` when control flow

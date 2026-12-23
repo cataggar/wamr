@@ -22,16 +22,9 @@ didn't exit!` defensive assertion crashed the host.
 
 ## Fix
 
-`cliExit` / `cliExitWithCode` now also pin the requested exit code in
-`wasi_cli_adapter.pending_wasi_exit_code` before raising
-`error.WasiExit`. The AOT dispatcher catch arms read (and clear) it
-via `takePendingWasiExitCode()` and call `std.process.exit` directly,
-mirroring the existing `aotProcExit` precedent at
-`src/runtime/aot/host_bridge.zig:464` for raw-WASIp1 `proc_exit`.
-
-When the TLS is *not* set (a contract violation by a future raiser of
-`error.WasiExit`) the import counts as failed and ends the guest call, so
-the bug surfaces rather than silently exiting with code 0.
+A failed host import now ends the guest call, so `error.WasiExit` unwinds the
+guest as in the interpreter. `runLoadedComponent` then takes the exit code from the
+adapter. The first fix called `std.process.exit` in the dispatcher instead.
 
 ## Fixtures
 
