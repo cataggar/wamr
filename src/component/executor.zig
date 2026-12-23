@@ -10764,10 +10764,7 @@ pub fn componentTrampoline(env_opaque: *anyopaque, ctx_opaque: ?*anyopaque) core
     const results_heap: ?[]InterfaceValue = if (host_result_len <= results_stack_buf.len) null else (allocator.alloc(InterfaceValue, host_result_len) catch |err|
         return trampolineTrap(env, ctx, err, .lift_args));
     const results: []InterfaceValue = results_heap orelse results_stack_buf[0..host_result_len];
-    defer {
-        for (results) |r| r.deinit(allocator);
-        if (results_heap) |h| allocator.free(h);
-    }
+    defer if (results_heap) |h| allocator.free(h);
     if (is_async_no_result_lower) {
         // Phantom slot for the host's future/subtask handle. Initialise
         // to a sentinel so a host fn that forgets to write triggers a
@@ -10788,6 +10785,8 @@ pub fn componentTrampoline(env_opaque: *anyopaque, ctx_opaque: ?*anyopaque) core
     call(ctx.host_func.context, ctx.comp_inst, args, results, allocator) catch |err| {
         return trampolineTrap(env, ctx, err, .host_call);
     };
+    // A failed call may leave some of the results undefined.
+    defer for (results) |r| r.deinit(allocator);
 
     // Async-lower trampoline result path (#551, #564). Pack
     // `(handle << 4) | STATUS` and push it as the i32 status word. For
