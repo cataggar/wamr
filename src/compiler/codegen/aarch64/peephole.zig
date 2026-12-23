@@ -178,6 +178,8 @@ fn tryFuseMulAdd(mul_word: u32, add_word: u32) ?u32 {
     const mul = decodeMul(mul_word) orelse return null;
     const op = decodeAddSubReg(add_word) orelse return null;
     if (mul.width != op.width) return null;
+    // Both operands are the product, which MADD/MSUB never writes back.
+    if (op.rn == mul.rd and op.rm == mul.rd) return null;
 
     if (op.is_sub) {
         if (op.rm != mul.rd or op.rd != mul.rd) return null;
@@ -443,6 +445,16 @@ test "peephole: does not fuse mul plus add when mul result remains live in anoth
     const input = [_]u32{
         0x9B027C20, // mul x0, x1, x2
         0x8B000063, // add x3, x3, x0
+    };
+    try expectOptimized(&input, &input);
+}
+
+test "peephole: does not fuse mul plus add of the product to itself" {
+    const input = [_]u32{
+        0x9B027C20, // mul x0, x1, x2
+        0x8B000000, // add x0, x0, x0
+        0x9B027C20, // mul x0, x1, x2
+        0xCB000000, // sub x0, x0, x0
     };
     try expectOptimized(&input, &input);
 }

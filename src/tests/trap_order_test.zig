@@ -12,12 +12,14 @@ const std = @import("std");
 const wamr = @import("wamr");
 const aot_runtime = wamr.aot_runtime;
 const aot_harness = @import("aot_harness.zig");
+const spec_json_runner = @import("spec_json_runner.zig");
 const wast_runner = @import("wast_runner.zig");
 
 test {
     // Shares this binary, which links the whole runtime.
     _ = @import("integer_width_test.zig");
     _ = @import("call_ref_test.zig");
+    _ = @import("codegen_values_test.zig");
     _ = @import("exception_ops_test.zig");
     _ = @import("lowering_test.zig");
 }
@@ -27,7 +29,11 @@ pub fn expectScriptPasses(name: []const u8, script: []const u8) !void {
 }
 
 pub fn expectScriptPassesIn(allocator: std.mem.Allocator, name: []const u8, script: []const u8) !void {
-    inline for (.{ .interp, .aot }) |mode| {
+    return expectModesPass(&.{ .interp, .aot }, allocator, name, script);
+}
+
+pub fn expectModesPass(comptime modes: []const spec_json_runner.Mode, allocator: std.mem.Allocator, name: []const u8, script: []const u8) !void {
+    inline for (modes) |mode| {
         if (comptime mode == .aot and !aot_harness.can_exec_aot) continue;
         const result = wast_runner.runMode(allocator, script, name, std.testing.io, mode);
         errdefer std.debug.print("{s} ({s}): {any}\n", .{ name, @tagName(mode), result });

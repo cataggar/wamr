@@ -728,6 +728,8 @@ const FuncCompileCtx = struct {
     /// Total frame size (in bytes). Needed by tail-call emitters to
     /// tear down the frame before branching to the target.
     frame_size: u32 = 0,
+    /// Bytes of stack arguments this function was called with.
+    inbound_stack_size: u32 = 0,
     /// VReg → signed i64 value for `iconst_*` definitions in this function.
     /// Used to fold constants into immediate-form instructions (e.g.
     /// ADD/SUB imm). The iconst itself is still materialized into its home
@@ -3195,6 +3197,7 @@ pub fn compileFunctionImpl(
     fctx.hrp_save_off = hrp_save_off;
     fctx.scratch_base = scratch_base;
     fctx.frame_size = frame_size;
+    fctx.inbound_stack_size = inboundStackSize(func, fctx.local_types);
     fctx.uses_memory_base = funcUsesMemoryBase(func);
     fctx.uses_vmctx = if (ctx.options.enable_peephole and ctx.options.guard_page_bounds_elision and alloc_result_storage != null)
         funcUsesVmctx(func, &fctx)
@@ -4296,10 +4299,24 @@ const CallAbiPlan = struct {
     locs: []AbiArgLoc,
     hrp: ?AbiArgLoc = null,
     stack_size: u32 = 0,
+    /// Where outgoing stack arguments start: at SP after making room for them,
+    /// or over the caller's own stack arguments for a tail call.
+    stack_base: emit.Reg = .sp,
+    stack_bias: u32 = 0,
     allocator: std.mem.Allocator,
 
     fn deinit(self: *CallAbiPlan) void {
         self.allocator.free(self.locs);
+    }
+
+    /// Prepare for leaving through the callee. `emitEntrySpill` has copied the
+    /// caller's stack arguments, so the callee's may overwrite them if they fit.
+    /// Returns false if they do not; the call must then keep the frame.
+    fn reuseFrame(self: *CallAbiPlan, fctx: *const FuncCompileCtx) bool {
+        if (self.stack_size > fctx.inbound_stack_size) return false;
+        self.stack_base = .fp;
+        self.stack_bias = fctx.frame_size;
+        return true;
     }
 };
 
@@ -4354,6 +4371,17 @@ fn buildEntryAbiPlan(
         .stack_size = alignForwardU32(stack_next, 16),
         .allocator = allocator,
     };
+}
+
+fn inboundStackSize(func: *const ir.IrFunction, local_types: []const ir.IrType) u32 {
+    var scalar_idx: u32 = 0;
+    var v128_idx: u32 = 0;
+    var stack_next: u32 = 0;
+    for (0..func.param_count) |i| {
+        _ = classifyAbiArg(localTypeAt(local_types, @intCast(i)), &scalar_idx, &v128_idx, &stack_next);
+    }
+    if (func.result_count > 1) _ = classifyAbiArg(.i64, &scalar_idx, &v128_idx, &stack_next);
+    return alignForwardU32(stack_next, 16);
 }
 
 fn funcParamTypes(fctx: *const FuncCompileCtx, func_idx: u32) []const ir.IrType {
@@ -4869,14 +4897,15 @@ fn emitCalleeSaveRestore(code: *emit.CodeBuffer, callee_save_base: u32) ![callee
         code.peepholeBarrier();
         return offs;
     }
-    // Large frame (#916): mirror `emitCalleeSaveStore`. tmp0 (x16) is dead
-    // at the epilogue — the return value is already staged in x0/x1/v0.
+    // Large frame (#916): mirror `emitCalleeSaveStore`, but with tmp1 (x17):
+    // a tail call holds its target in tmp0 here. The return value or the
+    // arguments are already staged in their registers.
     code.peepholeBarrier();
-    try frameAddr(code, RegMap.tmp0, callee_save_base);
+    try frameAddr(code, RegMap.tmp1, callee_save_base);
     for (callee_saved_regs, 0..) |r, i| {
         code.peepholeBarrier();
         offs[i] = code.len();
-        try code.ldrImm(r, RegMap.tmp0, @intCast(i));
+        try code.ldrImm(r, RegMap.tmp1, @intCast(i));
     }
     code.peepholeBarrier();
     return offs;
@@ -4930,11 +4959,12 @@ fn emitCalleeSaveRestoreTracked(code: *emit.CodeBuffer, fctx: *FuncCompileCtx) !
             return;
         }
         code.peepholeBarrier();
-        try frameAddr(code, RegMap.tmp0, fctx.callee_save_base);
+        // tmp0 may hold the target of a tail call.
+        try frameAddr(code, RegMap.tmp1, fctx.callee_save_base);
         var slot_idx: u12 = 0;
         for (callee_saved_regs, 0..) |r, i| {
             if (((mask >> @intCast(i)) & 1) == 0) continue;
-            try code.ldrImm(r, RegMap.tmp0, slot_idx);
+            try code.ldrImm(r, RegMap.tmp1, slot_idx);
             slot_idx += 1;
         }
         code.peepholeBarrier();
@@ -5754,6 +5784,9 @@ fn destReg(code: *emit.CodeBuffer, reg_map: *RegMap, dest: ir.VReg) !?emit.Reg {
 /// Full-spill-aware dest allocation. Returns a writable register: the
 /// vreg's assigned physreg if any, else `scratch`. Caller must emit
 /// `destCommit` once the result has been written into `info.reg`.
+///
+/// Move coalescing lets a result share the register of an operand that dies
+/// at the same instruction, so read every operand before writing `info.reg`.
 const DestInfo = struct {
     reg: emit.Reg,
     spill_slot: ?u32 = null, // byte offset from spill_base if spilled
@@ -5838,20 +5871,17 @@ fn vregTypeKnown(fctx: *const FuncCompileCtx, vreg: ir.VReg) ?ir.IrType {
     return null;
 }
 
+/// `dst = base + offset`. `base` may be SP, which only the immediate forms take.
 fn addrFromBaseOffset(
     code: *emit.CodeBuffer,
     dst: emit.Reg,
     base: emit.Reg,
     offset: u32,
 ) !void {
-    if (offset <= 4095) {
-        try code.addImm(dst, base, @intCast(offset));
-    } else if ((offset & 0xFFF) == 0 and (offset >> 12) <= 4095) {
-        try code.addImmShift12(dst, base, @intCast(offset >> 12));
-    } else {
-        try emitMovImm64(code, dst, offset);
-        try code.addRegReg(dst, dst, base);
-    }
+    const high = std.math.cast(u12, offset >> 12) orelse return error.OffsetTooLarge;
+    const low: u12 = @truncate(offset);
+    if (high != 0) try code.addImmShift12(dst, base, high);
+    if (low != 0 or high == 0) try code.addImm(dst, if (high != 0) dst else base, low);
 }
 
 fn storeScalarToBaseOffset(
@@ -8682,38 +8712,17 @@ fn emitFCopysign(
     const dest = inst.dest orelse return;
     const lhs = try useInto(code, reg_map, bin.lhs, RegMap.tmp0);
     const rhs = try useInto(code, reg_map, bin.rhs, RegMap.tmp1);
-    const info = try destBegin(reg_map, dest, RegMap.tmp2);
+    const info = try destBegin(reg_map, dest, RegMap.tmp0);
 
-    const is32 = (inst.type == .f32);
-    const sign_mask: u64 = if (is32) @as(u64, 0x80000000) else @as(u64, 0x8000000000000000);
-    const magnitude_mask: u64 = if (is32) @as(u64, 0x7FFFFFFF) else @as(u64, 0x7FFFFFFFFFFFFFFF);
-
-    // tmp2 already holds dest scratch; we need one more scratch for the
-    // masked rhs. Reuse lhs's slot after we've consumed it: materialize
-    // the masks into info.reg and a helper, then combine.
-    //
-    // Sequence (using info.reg as dest, and one temp):
-    //   mov   temp, magnitude_mask
-    //   and   info.reg, lhs, temp
-    //   mov   temp, sign_mask
-    //   and   temp, rhs, temp
-    //   orr   info.reg, info.reg, temp
-    //
-    // Pick a scratch distinct from lhs, rhs, info.reg.
-    const scratch: emit.Reg = blk: {
-        const candidates = [_]emit.Reg{ RegMap.tmp0, RegMap.tmp1, RegMap.tmp2 };
-        for (candidates) |c| {
-            if (c != lhs and c != rhs and c != info.reg) break :blk c;
-        }
-        unreachable;
-    };
-
-    try code.movImm64(scratch, magnitude_mask);
-    try code.andRegReg(info.reg, lhs, scratch);
-    try code.movImm64(scratch, sign_mask);
-    try code.andRegReg(scratch, rhs, scratch);
-    try code.orrRegReg(info.reg, info.reg, scratch);
-
+    // Extract the sign first: dest may share a register with either operand.
+    if (inst.type == .f32) {
+        try code.andImm32(RegMap.tmp1, rhs, comptime emit.CodeBuffer.encodeLogicalImm32(0x80000000).?);
+        try code.andImm32(info.reg, lhs, comptime emit.CodeBuffer.encodeLogicalImm32(0x7FFFFFFF).?);
+    } else {
+        try code.andImm64(RegMap.tmp1, rhs, comptime emit.CodeBuffer.encodeLogicalImm64(0x8000000000000000).?);
+        try code.andImm64(info.reg, lhs, comptime emit.CodeBuffer.encodeLogicalImm64(0x7FFFFFFFFFFFFFFF).?);
+    }
+    try code.orrRegReg(info.reg, info.reg, RegMap.tmp1);
     try destCommit(code, reg_map, info);
 }
 
@@ -8725,9 +8734,8 @@ fn emitFCopysign(
 ///   ADDV b0, v0.8b    ; horizontal sum of the 8 bytes into B0
 ///   FMOV Xd, d0       ; move the byte result back to GPR
 ///
-/// For i32 src, the frontend zero-extends to 64 bits in the source vreg
-/// (upper 32 bits are always zero in our codegen), so the 64-bit popcount
-/// equals the 32-bit one.
+/// An i32 vreg leaves bits 63:32 undefined, so i32 sources move through S0
+/// (which clears the rest of V0) instead of D0.
 fn emitPopcnt(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
@@ -8737,7 +8745,7 @@ fn emitPopcnt(
     const dest = inst.dest orelse return;
     const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    try code.fmovDFromGp64(0, src);
+    if (inst.type == .i32) try code.fmovSFromGp32(0, src) else try code.fmovDFromGp64(0, src);
     try code.cnt8b(0, 0);
     try code.addvB8b(0, 0);
     try code.fmovGpFromD64(info.reg, 0);
@@ -9133,9 +9141,9 @@ fn emitShift(
             const src_scratch: emit.Reg = if (dst_info.spill_slot == null) RegMap.tmp0 else dst_info.reg;
             const src_reg = try useInto(code, reg_map, ui.src, src_scratch);
             if (inst.type == .i32) {
-                try code.sbfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + ui.width - 1));
+                try code.sbfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + (ui.width - 1)));
             } else {
-                try code.sbfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + ui.width - 1);
+                try code.sbfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + (ui.width - 1));
             }
             try destCommit(code, reg_map, dst_info);
             return;
@@ -9247,51 +9255,6 @@ fn callArgReg(i: u32) emit.Reg {
     };
 }
 
-fn emitSpAdjust(code: *emit.CodeBuffer, bytes: u32, kind: BinOpKind) !void {
-    if (bytes == 0) return;
-    const enc = encodeAddSubImm(@intCast(bytes)) orelse return error.StackArgAreaTooLarge;
-    try emitAddSubImm(code, .sp, .sp, enc, kind);
-}
-
-fn stackAddr(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
-    if (offset <= 4095) {
-        try code.addImm(dst, .sp, @intCast(offset));
-    } else if ((offset & 0xFFF) == 0 and (offset >> 12) <= 4095) {
-        try code.addImmShift12(dst, .sp, @intCast(offset >> 12));
-    } else {
-        try emitMovImm64(code, dst, offset);
-        try code.addRegReg(dst, dst, .sp);
-    }
-}
-
-fn storeOutgoingScalarArg(
-    code: *emit.CodeBuffer,
-    src: emit.Reg,
-    offset: u32,
-    addr_tmp: emit.Reg,
-) !void {
-    if (offset % 8 == 0 and offset / 8 <= 4095) {
-        try code.strImm(src, .sp, @intCast(offset / 8));
-    } else {
-        try stackAddr(code, addr_tmp, offset);
-        try code.strImm(src, addr_tmp, 0);
-    }
-}
-
-fn storeOutgoingV128Arg(
-    code: *emit.CodeBuffer,
-    vt: u5,
-    offset: u32,
-    addr_tmp: emit.Reg,
-) !void {
-    if (offset == 0) {
-        try code.strQ(vt, .sp);
-    } else {
-        try stackAddr(code, addr_tmp, offset);
-        try code.strQ(vt, addr_tmp);
-    }
-}
-
 fn loadV128ArgFromSaved(
     code: *emit.CodeBuffer,
     v128_map: *V128StackMap,
@@ -9306,6 +9269,50 @@ fn loadV128ArgFromSaved(
     const off = try v128_map.get(vreg);
     try frameAddr(code, addr_tmp, off);
     try code.ldrQ(vt, addr_tmp);
+}
+
+/// Move v128 arguments into v0..v7. Allocated values live in v3..v7 too, so a
+/// target can be the source of another argument: move registers only once
+/// nothing reads their target any more, and load spilled values last.
+fn emitStageV128Args(
+    code: *emit.CodeBuffer,
+    plan: *const CallAbiPlan,
+    args: []const ir.VReg,
+    v128_map: *V128StackMap,
+    addr_tmp: emit.Reg,
+) !void {
+    var source: [v128_arg_reg_count]?u5 = @splat(null);
+    for (args, plan.locs) |arg, loc| {
+        if (loc != .v128_reg) continue;
+        const reg = v128_map.reg(arg) orelse continue;
+        if (reg != loc.v128_reg) source[loc.v128_reg] = reg;
+    }
+    while (true) {
+        var blocked: ?u5 = null;
+        var progress = false;
+        for (&source, 0..) |*src, i| {
+            const target: u5 = @intCast(i);
+            const from = src.* orelse continue;
+            if (std.mem.findScalar(?u5, &source, target) != null) {
+                blocked = target;
+                continue;
+            }
+            try code.bitwise16b(.orr, target, from, from);
+            src.* = null;
+            progress = true;
+        }
+        if (progress) continue;
+        // Only cycles are left. Break one by reading its target from a copy.
+        const target = blocked orelse break;
+        try code.bitwise16b(.orr, v128_call_stack_tmp, target, target);
+        for (&source) |*src| {
+            if (src.* == target) src.* = v128_call_stack_tmp;
+        }
+    }
+    for (args, plan.locs) |arg, loc| {
+        if (loc != .v128_reg or v128_map.reg(arg) != null) continue;
+        try loadV128ArgFromSaved(code, v128_map, arg, loc.v128_reg, addr_tmp);
+    }
 }
 
 fn frameLoadWithScratch(
@@ -9327,6 +9334,7 @@ const HrpSource = enum { caller_scratch, forwarded };
 
 fn emitStageHrp(
     code: *emit.CodeBuffer,
+    plan: *const CallAbiPlan,
     loc: AbiArgLoc,
     fctx: *FuncCompileCtx,
     source: HrpSource,
@@ -9343,7 +9351,7 @@ fn emitStageHrp(
                 .caller_scratch => try frameAddr(code, scalar_tmp, fctx.scratch_base),
                 .forwarded => try frameLoadWithScratch(code, scalar_tmp, fctx.hrp_save_off, addr_tmp),
             }
-            try storeOutgoingScalarArg(code, scalar_tmp, stack.offset, addr_tmp);
+            try storeScalarToBaseOffset(code, plan.stack_base, plan.stack_bias + stack.offset, scalar_tmp, addr_tmp);
         },
         .v128_reg => unreachable,
     }
@@ -9368,7 +9376,7 @@ fn emitStageCallAbi(
     addr_tmp: emit.Reg,
     hrp_source: ?HrpSource,
 ) !u16 {
-    if (plan.stack_size > 0) try emitSpAdjust(code, plan.stack_size, .sub);
+    if (plan.stack_base == .sp) try code.emitSpAdjust(plan.stack_size, .sub);
 
     var clobbered = base_clobbered;
 
@@ -9379,10 +9387,10 @@ fn emitStageCallAbi(
             .stack => |stack| {
                 if (stack.ty == .v128) {
                     try loadV128ArgFromSaved(code, v128_map, arg_vreg, v128_call_stack_tmp, addr_tmp);
-                    try storeOutgoingV128Arg(code, v128_call_stack_tmp, stack.offset, addr_tmp);
+                    try storeV128ToBaseOffset(code, plan.stack_base, plan.stack_bias + stack.offset, v128_call_stack_tmp, addr_tmp);
                 } else {
                     try stageArgFromSaved(code, reg_map, fctx, scalar_tmp, arg_vreg, clobbered);
-                    try storeOutgoingScalarArg(code, scalar_tmp, stack.offset, addr_tmp);
+                    try storeScalarToBaseOffset(code, plan.stack_base, plan.stack_bias + stack.offset, scalar_tmp, addr_tmp);
                 }
             },
             else => {},
@@ -9391,7 +9399,7 @@ fn emitStageCallAbi(
     if (plan.hrp) |hrp_loc| {
         if (hrp_source) |src| {
             switch (hrp_loc) {
-                .stack => try emitStageHrp(code, hrp_loc, fctx, src, scalar_tmp, addr_tmp),
+                .stack => try emitStageHrp(code, plan, hrp_loc, fctx, src, scalar_tmp, addr_tmp),
                 else => {},
             }
         }
@@ -9403,15 +9411,15 @@ fn emitStageCallAbi(
                 try stageArgFromSaved(code, reg_map, fctx, target, arg_vreg, clobbered);
                 markScalarClobbered(&clobbered, target);
             },
-            .v128_reg => |vt| try loadV128ArgFromSaved(code, v128_map, arg_vreg, vt, addr_tmp),
-            .stack => {},
+            .v128_reg, .stack => {},
         }
     }
+    try emitStageV128Args(code, plan, args, v128_map, addr_tmp);
     if (plan.hrp) |hrp_loc| {
         if (hrp_source) |src| {
             switch (hrp_loc) {
                 .scalar_reg => |reg| {
-                    try emitStageHrp(code, hrp_loc, fctx, src, scalar_tmp, addr_tmp);
+                    try emitStageHrp(code, plan, hrp_loc, fctx, src, scalar_tmp, addr_tmp);
                     markScalarClobbered(&clobbered, reg);
                 },
                 .v128_reg => unreachable,
@@ -9421,6 +9429,13 @@ fn emitStageCallAbi(
     }
 
     return clobbered;
+}
+
+/// Return what the callee just returned: the rest of a tail call that could not
+/// reuse the frame.
+fn emitReturnFromCall(code: *emit.CodeBuffer, fctx: *FuncCompileCtx) !void {
+    try emitCalleeSaveRestoreTracked(code, fctx);
+    try code.emitEpilogue(fctx.frame_size);
 }
 
 /// Emit a direct wasm call.
@@ -9445,7 +9460,7 @@ fn emitCall(
 ) !void {
     var abi = try buildCallAbiPlan(fctx.allocator, fctx, cl.args, funcParamTypes(fctx, cl.func_idx), cl.extra_results > 0);
     defer abi.deinit();
-    if (cl.tail and abi.stack_size > 0) return error.UnsupportedTailCallStackArgs;
+    const reuses_frame = cl.tail and abi.reuseFrame(fctx);
 
     const is_import = cl.func_idx < fctx.import_count;
     // Imports are marshaled with the same native ABI as local AOT functions.
@@ -9490,7 +9505,7 @@ fn emitCall(
     // Load VMContext into x0 (pinned in x19, issue #465).
     try code.movRegReg(.x0, .x19);
 
-    if (cl.tail) {
+    if (reuses_frame) {
         // For imports the target lives in a vmctx slot; load it into
         // tmp0 BEFORE tearing down the frame (the callee-save restore
         // below will overwrite x19 with the caller's value, and x0 is
@@ -9498,8 +9513,7 @@ fn emitCall(
         // not touched by the epilogue, so it survives to the `br` below.
         if (is_import) {
             try code.ldrImm(RegMap.tmp0, .x0, vmctx_host_functions_slot);
-            const fn_slot: u12 = @intCast(cl.func_idx);
-            try code.ldrImm(RegMap.tmp0, RegMap.tmp0, fn_slot);
+            try loadIndexed(code, RegMap.tmp0, RegMap.tmp0, cl.func_idx, 8);
         }
         // Tear down frame. The epilogue restores FP/LR to the caller's
         // values and deallocates our stack, leaving the CPU state such
@@ -9528,8 +9542,7 @@ fn emitCall(
         // Use tmp0 for the function pointer chain so x0 (the vmctx arg)
         // survives.
         try code.ldrImm(RegMap.tmp0, .x0, vmctx_host_functions_slot);
-        const fn_slot: u12 = @intCast(cl.func_idx);
-        try code.ldrImm(RegMap.tmp0, RegMap.tmp0, fn_slot);
+        try loadIndexed(code, RegMap.tmp0, RegMap.tmp0, cl.func_idx, 8);
         try code.blr(RegMap.tmp0);
     } else {
         // BL 0 (placeholder); record a patch for module-level resolution.
@@ -9540,7 +9553,8 @@ fn emitCall(
             .target_func_idx = cl.func_idx - fctx.import_count,
         });
     }
-    if (abi.stack_size > 0) try emitSpAdjust(code, abi.stack_size, .add);
+    if (abi.stack_size > 0) try code.emitSpAdjust(abi.stack_size, .add);
+    if (cl.tail) return emitReturnFromCall(code, fctx);
 
     // Refresh the pinned memory_base in x20 (issue #466). The callee
     // may have invoked `memory.grow`, which reallocs the wasm linear
@@ -10049,6 +10063,23 @@ fn emitMemoryCopy(
     try emitVmctxHelperCall(code, &args, vmctx_mem_copy_fn_slot, reg_map, fctx, null);
 }
 
+/// Load element `index` of the array of 4- or 8-byte elements at `base`.
+/// Indices past the 12-bit immediate go through `dst`.
+fn loadIndexed(code: *emit.CodeBuffer, dst: emit.Reg, base: emit.Reg, index: u32, comptime size: u4) !void {
+    var from = base;
+    if (index > 0xFFF) {
+        const high = std.math.cast(u12, (index >> 12) * size) orelse return error.IndexTooLarge;
+        try code.addImmShift12(dst, base, high);
+        from = dst;
+    }
+    const low: u12 = @truncate(index);
+    switch (size) {
+        4 => try code.ldrImm32(dst, from, low),
+        8 => try code.ldrImm(dst, from, low),
+        else => comptime unreachable,
+    }
+}
+
 /// Load the address of table `idx`'s `TableInfo` record into `dest` reg
 /// via the `vmctx.tables_info_ptr` array (stride 24 bytes per table).
 /// Uses `RegMap.tmp0` internally if `dest` == vmctx register (it won't,
@@ -10353,8 +10384,7 @@ fn emitRefFunc(
     const dest = inst.dest orelse return;
     try code.ldrImm(RegMap.tmp0, .x19, vmctx_funcptrs_slot);
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    const slot: u12 = @intCast(func_idx);
-    try code.ldrImm(info.reg, RegMap.tmp0, slot);
+    try loadIndexed(code, info.reg, RegMap.tmp0, func_idx, 8);
     try destCommit(code, reg_map, info);
 }
 
@@ -10377,7 +10407,7 @@ fn emitCallIndirect(
 ) !void {
     var abi = try buildCallAbiPlan(fctx.allocator, fctx, ci.args, indexedParamTypes(fctx, ci.type_idx), ci.extra_results > 0);
     defer abi.deinit();
-    if (ci.tail and abi.stack_size > 0) return error.UnsupportedTailCallStackArgs;
+    const reuses_frame = ci.tail and abi.reuseFrame(fctx);
 
     // Snapshot live caller-save regs and spill to call_save.
     var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
@@ -10450,7 +10480,7 @@ fn emitCallIndirect(
     // Load expected_sig from vmctx.sig_table_ptr[type_idx] into tmp2 without
     // touching x0.
     try code.ldrImm(RegMap.tmp2, .x19, vmctx_sig_table_slot);
-    try code.ldrImm32(RegMap.tmp2, RegMap.tmp2, @intCast(ci.type_idx)); // scale 4
+    try loadIndexed(code, RegMap.tmp2, RegMap.tmp2, ci.type_idx, 4);
 
     try code.cmpRegReg32(RegMap.tmp1, RegMap.tmp2);
     const skip_sig = code.len();
@@ -10474,7 +10504,7 @@ fn emitCallIndirect(
         RegMap.tmp2,
         if (ci.extra_results > 0) (if (ci.tail) HrpSource.forwarded else HrpSource.caller_scratch) else null,
     );
-    if (ci.tail) {
+    if (reuses_frame) {
         try code.movRegReg(.x0, .x19);
         try emitCalleeSaveRestoreTracked(code, fctx);
         try code.emitEpilogueNoRet(fctx.frame_size);
@@ -10484,7 +10514,8 @@ fn emitCallIndirect(
 
     try code.movRegReg(.x0, .x19);
     try code.blr(RegMap.tmp0);
-    if (abi.stack_size > 0) try emitSpAdjust(code, abi.stack_size, .add);
+    if (abi.stack_size > 0) try code.emitSpAdjust(abi.stack_size, .add);
+    if (ci.tail) return emitReturnFromCall(code, fctx);
 
     // Refresh pinned memory_base in x20 (issue #466) — the called
     // function may have invoked `memory.grow`; see emitCall for
@@ -10519,7 +10550,7 @@ fn emitCallRef(
 ) !void {
     var abi = try buildCallAbiPlan(fctx.allocator, fctx, cr.args, indexedParamTypes(fctx, cr.type_idx), cr.extra_results > 0);
     defer abi.deinit();
-    if (cr.tail and abi.stack_size > 0) return error.UnsupportedTailCallStackArgs;
+    const reuses_frame = cr.tail and abi.reuseFrame(fctx);
 
     var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
     for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
@@ -10559,7 +10590,7 @@ fn emitCallRef(
         RegMap.tmp2,
         if (cr.extra_results > 0) (if (cr.tail) HrpSource.forwarded else HrpSource.caller_scratch) else null,
     );
-    if (cr.tail) {
+    if (reuses_frame) {
         try code.movRegReg(.x0, .x19);
         try emitCalleeSaveRestoreTracked(code, fctx);
         try code.emitEpilogueNoRet(fctx.frame_size);
@@ -10569,7 +10600,8 @@ fn emitCallRef(
 
     try code.movRegReg(.x0, .x19);
     try code.blr(RegMap.tmp0);
-    if (abi.stack_size > 0) try emitSpAdjust(code, abi.stack_size, .add);
+    if (abi.stack_size > 0) try code.emitSpAdjust(abi.stack_size, .add);
+    if (cr.tail) return emitReturnFromCall(code, fctx);
 
     // Refresh pinned memory_base in x20 (issue #466) — the called
     // function may have invoked `memory.grow`; see emitCall for
@@ -11438,7 +11470,8 @@ fn emitAtomicCmpxchg(
 ) !void {
     // ARMv8.1-A LSE CASAL: one instruction. Rs = expected (input) & old
     // value (output). So we load expected into the dest register and
-    // CASAL updates it in place.
+    // CASAL updates it in place. The replacement moves first because it may
+    // share a register with dest.
     switch (cx.size) {
         1, 2, 4, 8 => {},
         else => return error.UnimplementedAtomicSize,
@@ -11446,13 +11479,13 @@ fn emitAtomicCmpxchg(
     const dest = inst.dest orelse return error.AtomicCmpxchgMissingDest;
     try emitAtomicMemAddr(code, reg_map, cx.base, cx.offset, cx.size);
 
+    const rep_src = try useInto(code, reg_map, cx.replacement, RegMap.tmp2);
+    if (rep_src != RegMap.tmp2) try code.movRegReg(RegMap.tmp2, rep_src);
+
     // info.reg receives `expected`, then CASAL updates it in-place to old.
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
     const exp_src = try useInto(code, reg_map, cx.expected, info.reg);
     if (exp_src != info.reg) try code.movRegReg(info.reg, exp_src);
-
-    const rep_src = try useInto(code, reg_map, cx.replacement, RegMap.tmp2);
-    if (rep_src != RegMap.tmp2) try code.movRegReg(RegMap.tmp2, rep_src);
 
     try code.casAl(info.reg, RegMap.tmp2, RegMap.tmp0, cx.size);
     try destCommit(code, reg_map, info);
@@ -11740,7 +11773,7 @@ fn encodeLogicalImmForType(value: i64, ty: ir.IrType) ?emit.CodeBuffer.LogicalIm
 
 fn encodeAddSubImm(value: i64) ?AddSubImmEnc {
     const flip = value < 0;
-    const abs_val: u64 = if (flip) @intCast(-value) else @intCast(value);
+    const abs_val: u64 = @abs(value);
     if (abs_val <= 0xFFF) {
         return .{ .imm12 = @intCast(abs_val), .shift12 = false, .flip_op = flip };
     }
@@ -11821,9 +11854,9 @@ fn emitBinOp(
             const src_scratch: emit.Reg = if (dst_info.spill_slot == null) RegMap.tmp0 else dst_info.reg;
             const src_reg = try useInto(code, reg_map, ui.src, src_scratch);
             if (inst.type == .i32) {
-                try code.ubfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + ui.width - 1));
+                try code.ubfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + (ui.width - 1)));
             } else {
-                try code.ubfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + ui.width - 1);
+                try code.ubfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + (ui.width - 1));
             }
             try destCommit(code, reg_map, dst_info);
             return;
