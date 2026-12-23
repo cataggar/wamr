@@ -753,10 +753,6 @@ const FuncCompileCtx = struct {
     /// Map from add/sub dest vreg → (mul_lhs, mul_rhs, addend) source
     /// triple. Populated by the FMA pre-pass in lockstep with `mul_fused`.
     fma_info: ?*const std.AutoHashMap(ir.VReg, FmaInfo) = null,
-    /// SIMD f32x4/f64x2 mul dests consumed by a fused FMLA/FMLS.
-    simd_mul_fused: ?*const std.AutoHashMap(ir.VReg, void) = null,
-    /// SIMD add/sub dest vreg → fused FMLA/FMLS source triple.
-    simd_fma_info: ?*const std.AutoHashMap(ir.VReg, FmaInfo) = null,
     /// Set of scalar shift dest vregs absorbed into a later UBFX or shifted-register ALU op.
     shift_fused: ?*const std.AutoHashMap(ir.VReg, void) = null,
     /// Map from `.@"and"` dest vreg → UBFX (shr_u + contiguous low mask) parameters.
@@ -851,11 +847,6 @@ const ShiftAluInfo = struct {
     shifted_src: ir.VReg,
     shift_op: emit.CodeBuffer.ShiftOp,
     shift_amt: u6,
-};
-
-const SimdFmaBin = union(enum) {
-    f32: ir.Inst.F32x4BinOp,
-    f64: ir.Inst.F64x2BinOp,
 };
 
 const KillUseCtx = struct {
@@ -2238,12 +2229,6 @@ pub fn compileFunctionImpl(
     // them at the add position.
     var fma_add_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
     defer fma_add_pos.deinit();
-    var simd_mul_fused = std.AutoHashMap(ir.VReg, void).init(allocator);
-    defer simd_mul_fused.deinit();
-    var simd_fma_info = std.AutoHashMap(ir.VReg, FmaInfo).init(allocator);
-    defer simd_fma_info.deinit();
-    var simd_fma_add_pos = std.AutoHashMap(ir.VReg, u32).init(allocator);
-    defer simd_fma_add_pos.deinit();
     {
         var global_idx: u32 = 0;
         for (block_order) |bo_bid| {
@@ -2297,74 +2282,11 @@ pub fn compileFunctionImpl(
                         break;
                     }
                 }
-
-                const maybe_simd_bin: ?SimdFmaBin = switch (add_inst.op) {
-                    .f32x4_binop => |b| .{ .f32 = b },
-                    .f64x2_binop => |b| .{ .f64 = b },
-                    else => null,
-                };
-                const simd_bin = maybe_simd_bin orelse continue;
-                const simd_is_add, const simd_is_sub = switch (simd_bin) {
-                    .f32 => |b| .{ b.op == .add, b.op == .sub },
-                    .f64 => |b| .{ b.op == .add, b.op == .sub },
-                };
-                if (!simd_is_add and !simd_is_sub) continue;
-                const simd_lhs, const simd_rhs = switch (simd_bin) {
-                    .f32 => |b| .{ b.lhs, b.rhs },
-                    .f64 => |b| .{ b.lhs, b.rhs },
-                };
-                const simd_candidates: [2]?ir.VReg = if (simd_is_add)
-                    .{ simd_rhs, simd_lhs }
-                else
-                    .{ simd_rhs, null };
-                for (simd_candidates) |maybe_mul_dest| {
-                    const mul_dest = maybe_mul_dest orelse continue;
-                    const uc = use_counts.get(mul_dest) orelse continue;
-                    if (uc != 1) continue;
-                    var found_bin: ?ir.Inst.BinOp = null;
-                    var j: usize = i;
-                    while (j > 0) : (j -= 1) {
-                        const prev = insts[j - 1];
-                        if (prev.dest) |d| {
-                            if (d != mul_dest) continue;
-                            switch (simd_bin) {
-                                .f32 => {
-                                    if (prev.op == .f32x4_binop and prev.op.f32x4_binop.op == .mul) {
-                                        found_bin = .{ .lhs = prev.op.f32x4_binop.lhs, .rhs = prev.op.f32x4_binop.rhs };
-                                    }
-                                },
-                                .f64 => {
-                                    if (prev.op == .f64x2_binop and prev.op.f64x2_binop.op == .mul) {
-                                        found_bin = .{ .lhs = prev.op.f64x2_binop.lhs, .rhs = prev.op.f64x2_binop.rhs };
-                                    }
-                                },
-                            }
-                            break;
-                        }
-                    }
-                    const mul_bin = found_bin orelse continue;
-                    const addend = if (simd_is_add and mul_dest == simd_lhs)
-                        simd_rhs
-                    else
-                        simd_lhs;
-                    try simd_mul_fused.put(mul_dest, {});
-                    const dest = add_inst.dest orelse continue;
-                    try simd_fma_info.put(dest, .{
-                        .mul_lhs = mul_bin.lhs,
-                        .mul_rhs = mul_bin.rhs,
-                        .addend = addend,
-                        .is_sub = simd_is_sub,
-                    });
-                    try simd_fma_add_pos.put(dest, global_idx);
-                    break;
-                }
             }
         }
     }
     fctx.mul_fused = &mul_fused;
     fctx.fma_info = &fma_info;
-    fctx.simd_mul_fused = &simd_mul_fused;
-    fctx.simd_fma_info = &simd_fma_info;
 
     var shift_fused = std.AutoHashMap(ir.VReg, void).init(allocator);
     defer shift_fused.deinit();
@@ -2951,14 +2873,13 @@ pub fn compileFunctionImpl(
         &scheduled,
         clobbers.items,
         &fma_info,
-        &simd_fma_info,
         &ubfx_info,
         &shift_alu_info,
         &cbz_br_if_info,
         allocator,
     );
     defer allocator.free(live_ranges);
-    if (fma_info.count() > 0 or simd_fma_info.count() > 0 or ubfx_info.count() > 0 or shift_alu_info.count() > 0 or cbz_br_if_info.count() > 0) {
+    if (fma_info.count() > 0 or ubfx_info.count() > 0 or shift_alu_info.count() > 0 or cbz_br_if_info.count() > 0) {
         // Build a vreg→range-index lookup for the patch loop.
         var range_idx = std.AutoHashMap(ir.VReg, usize).init(allocator);
         defer range_idx.deinit();
@@ -2971,19 +2892,6 @@ pub fn compileFunctionImpl(
             const add_dest = entry.key_ptr.*;
             const fi = entry.value_ptr.*;
             const add_pos = fma_add_pos.get(add_dest) orelse continue;
-            inline for (.{ fi.mul_lhs, fi.mul_rhs, fi.addend }) |src| {
-                if (range_idx.get(src)) |idx| {
-                    if (live_ranges[idx].end < add_pos) {
-                        live_ranges[idx].end = add_pos;
-                    }
-                }
-            }
-        }
-        var sit = simd_fma_info.iterator();
-        while (sit.next()) |entry| {
-            const add_dest = entry.key_ptr.*;
-            const fi = entry.value_ptr.*;
-            const add_pos = simd_fma_add_pos.get(add_dest) orelse continue;
             inline for (.{ fi.mul_lhs, fi.mul_rhs, fi.addend }) |src| {
                 if (range_idx.get(src)) |idx| {
                     if (live_ranges[idx].end < add_pos) {
@@ -3114,9 +3022,7 @@ pub fn compileFunctionImpl(
                 &scheduled,
                 scalar_live_ranges.items,
                 &fma_info,
-                &simd_fma_info,
                 fctx.mul_fused,
-                fctx.simd_mul_fused,
                 fctx.shift_fused,
                 &ubfx_info,
                 &shift_alu_info,
@@ -3131,10 +3037,8 @@ pub fn compileFunctionImpl(
                 scheduled: *const schedule.FunctionSchedule,
                 liveness_opt: *?analysis.Liveness,
                 mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
-                simd_mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
                 shift_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
                 fma_info_opt: ?*const std.AutoHashMap(ir.VReg, FmaInfo),
-                simd_fma_info_opt: ?*const std.AutoHashMap(ir.VReg, FmaInfo),
                 ubfx_info_opt: ?*const std.AutoHashMap(ir.VReg, UbfxInfo),
                 shift_alu_info_opt: ?*const std.AutoHashMap(ir.VReg, ShiftAluInfo),
                 cbz_br_if_info_opt: ?*const std.AutoHashMap(ir.VReg, CbzBrIfInfo),
@@ -3152,10 +3056,8 @@ pub fn compileFunctionImpl(
                         self.scheduled,
                         &self.liveness_opt.*.?,
                         self.mul_fused_opt,
-                        self.simd_mul_fused_opt,
                         self.shift_fused_opt,
                         self.fma_info_opt,
-                        self.simd_fma_info_opt,
                         self.ubfx_info_opt,
                         self.shift_alu_info_opt,
                         self.cbz_br_if_info_opt,
@@ -3167,10 +3069,8 @@ pub fn compileFunctionImpl(
                 .scheduled = &scheduled,
                 .liveness_opt = &liveness_opt,
                 .mul_fused_opt = fctx.mul_fused,
-                .simd_mul_fused_opt = fctx.simd_mul_fused,
                 .shift_fused_opt = fctx.shift_fused,
                 .fma_info_opt = &fma_info,
-                .simd_fma_info_opt = &simd_fma_info,
                 .ubfx_info_opt = &ubfx_info,
                 .shift_alu_info_opt = &shift_alu_info,
                 .cbz_br_if_info_opt = &cbz_br_if_info,
@@ -3599,10 +3499,7 @@ pub fn compileFunctionImpl(
                 const is_fused_producer = if (inst.dest) |d|
                     (inst.op == .mul and mul_fused.contains(d)) or
                         ((inst.op == .shl or inst.op == .shr_u or inst.op == .shr_s) and shift_fused.contains(d)) or
-                        cbz_br_if_info.contains(d) or
-                        ((inst.op == .f32x4_binop and inst.op.f32x4_binop.op == .mul) or
-                            (inst.op == .f64x2_binop and inst.op.f64x2_binop.op == .mul)) and
-                            simd_mul_fused.contains(d)
+                        cbz_br_if_info.contains(d)
                 else
                     false;
                 if (is_fused_producer) continue;
@@ -3616,12 +3513,6 @@ pub fn compileFunctionImpl(
 
                 if (inst.dest) |d| {
                     if (fma_info.get(d)) |fi| {
-                        try recordKill(&seen, kill_lists, allocator, fi.mul_lhs, flat_idx);
-                        try recordKill(&seen, kill_lists, allocator, fi.mul_rhs, flat_idx);
-                        try recordKill(&seen, kill_lists, allocator, fi.addend, flat_idx);
-                        continue;
-                    }
-                    if (simd_fma_info.get(d)) |fi| {
                         try recordKill(&seen, kill_lists, allocator, fi.mul_lhs, flat_idx);
                         try recordKill(&seen, kill_lists, allocator, fi.mul_rhs, flat_idx);
                         try recordKill(&seen, kill_lists, allocator, fi.addend, flat_idx);
@@ -4192,7 +4083,6 @@ fn computeLiveRangesScheduled(
     scheduled: *const schedule.FunctionSchedule,
     clobbers: []regalloc.ClobberPoint,
     fma_info: *const std.AutoHashMap(ir.VReg, FmaInfo),
-    simd_fma_info: *const std.AutoHashMap(ir.VReg, FmaInfo),
     ubfx_info: *const std.AutoHashMap(ir.VReg, UbfxInfo),
     shift_alu_info: *const std.AutoHashMap(ir.VReg, ShiftAluInfo),
     cbz_br_if_info: *const std.AutoHashMap(ir.VReg, CbzBrIfInfo),
@@ -4291,11 +4181,6 @@ fn computeLiveRangesScheduled(
                 }
                 if (inst.dest) |d| {
                     if (fma_info.get(d)) |fi| {
-                        try setBitUse(&live_bs, fi.mul_lhs);
-                        try setBitUse(&live_bs, fi.mul_rhs);
-                        try setBitUse(&live_bs, fi.addend);
-                    }
-                    if (simd_fma_info.get(d)) |fi| {
                         try setBitUse(&live_bs, fi.mul_lhs);
                         try setBitUse(&live_bs, fi.mul_rhs);
                         try setBitUse(&live_bs, fi.addend);
@@ -7694,53 +7579,6 @@ fn emitSimdRelaxedTernaryInst(
     try simd_extra.emitSimdRelaxedTernary(code, op.op, dest_reg, simd_extra.v128_tmp2, b_reg, c_reg);
 }
 
-fn emitSimdFma(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    info: FmaInfo,
-    is_f32x4: bool,
-    v128_map: *V128StackMap,
-    v128_cache: *V128RegCache,
-    fctx: *const FuncCompileCtx,
-) !void {
-    const lhs_resident = if (info.mul_lhs == info.addend)
-        null
-    else
-        v128_cache.residentReg(v128_map, info.mul_lhs);
-    const rhs_resident = if (info.mul_rhs == info.mul_lhs)
-        lhs_resident
-    else if (info.mul_rhs == info.addend)
-        null
-    else
-        v128_cache.residentReg(v128_map, info.mul_rhs);
-    const addend_reg = try v128_cache.ensure2(code, v128_map, info.addend, lhs_resident, rhs_resident);
-    const dest_reg = try prepareV128UnaryDest(code, inst, info.addend, addend_reg, v128_map, v128_cache, fctx);
-    if (dest_reg != addend_reg) try code.bitwise16b(.orr, dest_reg, addend_reg, addend_reg);
-
-    const lhs_reg = if (info.mul_lhs == info.addend)
-        dest_reg
-    else
-        try v128_cache.ensure2(
-            code,
-            v128_map,
-            info.mul_lhs,
-            dest_reg,
-            if (info.mul_rhs == info.mul_lhs or info.mul_rhs == info.addend) null else v128_cache.residentReg(v128_map, info.mul_rhs),
-        );
-    const rhs_reg = if (info.mul_rhs == info.mul_lhs)
-        lhs_reg
-    else if (info.mul_rhs == info.addend)
-        dest_reg
-    else
-        try v128_cache.ensure2(code, v128_map, info.mul_rhs, dest_reg, lhs_reg);
-
-    if (is_f32x4) {
-        try code.fmla4s(info.is_sub, dest_reg, lhs_reg, rhs_reg);
-    } else {
-        try code.fmla2d(info.is_sub, dest_reg, lhs_reg, rhs_reg);
-    }
-}
-
 fn emitF32x4BinOp(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
@@ -7750,13 +7588,6 @@ fn emitF32x4BinOp(
     fctx: *const FuncCompileCtx,
 ) !void {
     const dest = inst.dest orelse return;
-    if (bin.op == .mul and fctx.simd_mul_fused != null and fctx.simd_mul_fused.?.contains(dest)) return;
-    if ((bin.op == .add or bin.op == .sub) and fctx.simd_fma_info != null) {
-        if (fctx.simd_fma_info.?.get(dest)) |info| {
-            try emitSimdFma(code, inst, info, true, v128_map, v128_cache, fctx);
-            return;
-        }
-    }
     const lhs_reg = try v128_cache.ensure(code, v128_map, bin.lhs, null);
     const rhs_reg = if (bin.rhs == bin.lhs)
         lhs_reg
@@ -7854,13 +7685,6 @@ fn emitF64x2BinOp(
     fctx: *const FuncCompileCtx,
 ) !void {
     const dest = inst.dest orelse return;
-    if (bin.op == .mul and fctx.simd_mul_fused != null and fctx.simd_mul_fused.?.contains(dest)) return;
-    if ((bin.op == .add or bin.op == .sub) and fctx.simd_fma_info != null) {
-        if (fctx.simd_fma_info.?.get(dest)) |info| {
-            try emitSimdFma(code, inst, info, false, v128_map, v128_cache, fctx);
-            return;
-        }
-    }
     const lhs_reg = try v128_cache.ensure(code, v128_map, bin.lhs, null);
     const rhs_reg = if (bin.rhs == bin.lhs)
         lhs_reg
@@ -13029,10 +12853,8 @@ fn vregsInterfere(
     scheduled: ?*const schedule.FunctionSchedule,
     liveness: *const analysis.Liveness,
     mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
-    simd_mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     shift_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     fma_info_opt: ?*const std.AutoHashMap(ir.VReg, FmaInfo),
-    simd_fma_info_opt: ?*const std.AutoHashMap(ir.VReg, FmaInfo),
     ubfx_info_opt: ?*const std.AutoHashMap(ir.VReg, UbfxInfo),
     shift_alu_info_opt: ?*const std.AutoHashMap(ir.VReg, ShiftAluInfo),
     cbz_br_if_info_opt: ?*const std.AutoHashMap(ir.VReg, CbzBrIfInfo),
@@ -13114,7 +12936,6 @@ fn vregsInterfere(
 
             if (inst.dest) |d| {
                 if (mul_fused_opt) |mf| if (mf.contains(d)) continue;
-                if (simd_mul_fused_opt) |smf| if (smf.contains(d)) continue;
                 if (shift_fused_opt) |sf| if (sf.contains(d)) continue;
                 if (cbz_br_if_info_opt) |cm| if (cm.contains(d)) continue;
             }
@@ -13136,16 +12957,6 @@ fn vregsInterfere(
                         rc.visit(fi.mul_rhs) catch unreachable;
                         rc.visit(fi.addend) catch unreachable;
                         used_fma = true;
-                    }
-                }
-                if (!used_fma) {
-                    if (simd_fma_info_opt) |sfma_map| {
-                        if (sfma_map.get(d)) |fi| {
-                            rc.visit(fi.mul_lhs) catch unreachable;
-                            rc.visit(fi.mul_rhs) catch unreachable;
-                            rc.visit(fi.addend) catch unreachable;
-                            used_fma = true;
-                        }
                     }
                 }
                 if (!used_fma) {
@@ -13192,9 +13003,7 @@ fn collectCopyHints(
     scheduled: ?*const schedule.FunctionSchedule,
     live_ranges_opt: ?[]const analysis.LiveRange,
     fma_info_opt: ?*const std.AutoHashMap(ir.VReg, FmaInfo),
-    simd_fma_info_opt: ?*const std.AutoHashMap(ir.VReg, FmaInfo),
     mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
-    simd_mul_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     shift_fused_opt: ?*const std.AutoHashMap(ir.VReg, void),
     ubfx_info_opt: ?*const std.AutoHashMap(ir.VReg, UbfxInfo),
     shift_alu_info_opt: ?*const std.AutoHashMap(ir.VReg, ShiftAluInfo),
@@ -13338,14 +13147,6 @@ fn collectCopyHints(
                                                 }
                                             }
                                         }
-                                        if (simd_fma_info_opt) |sfma_map| {
-                                            if (sfma_map.get(md)) |fi| {
-                                                if (fi.mul_lhs == p.dst or fi.mul_rhs == p.dst or fi.addend == p.dst) {
-                                                    hole_ok = false;
-                                                    break;
-                                                }
-                                            }
-                                        }
                                         if (ubfx_info_opt) |ubfx_map| {
                                             if (ubfx_map.get(md)) |ui| {
                                                 if (ui.src == p.dst) {
@@ -13407,10 +13208,8 @@ fn collectCopyHints(
                                         scheduled,
                                         &liveness_opt_ptr.*.?,
                                         mul_fused_opt,
-                                        simd_mul_fused_opt,
                                         shift_fused_opt,
                                         fma_info_opt,
-                                        simd_fma_info_opt,
                                         ubfx_info_opt,
                                         shift_alu_info_opt,
                                         cbz_br_if_info_opt,
@@ -15574,142 +15373,6 @@ test "compile: high-pressure bitselect keeps both data operands live" {
     try std.testing.expect(found);
 }
 
-test "compile: high-pressure SIMD FMA keeps both multiply operands live" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const bid = try func.newBlock();
-
-    const lhs = func.newVReg();
-    const rhs = func.newVReg();
-    const addend = func.newVReg();
-    const product = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3F80_0000 }, .dest = lhs, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4000_0000 }, .dest = rhs, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4040_0000 }, .dest = addend, .type = .v128 });
-    try func.getBlock(bid).append(.{
-        .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = lhs, .rhs = rhs } },
-        .dest = product,
-        .type = .v128,
-    });
-
-    var pressure: [16]ir.VReg = undefined;
-    for (&pressure, 0..) |*vreg, i| {
-        vreg.* = func.newVReg();
-        try func.getBlock(bid).append(.{
-            .op = .{ .v128_const = @as(u128, i + 1) << 64 },
-            .dest = vreg.*,
-            .type = .v128,
-        });
-    }
-
-    const fused = func.newVReg();
-    try func.getBlock(bid).append(.{
-        .op = .{ .f32x4_binop = .{ .op = .add, .lhs = product, .rhs = addend } },
-        .dest = fused,
-        .type = .v128,
-    });
-
-    var accumulated = fused;
-    for (pressure) |vreg| {
-        const next = func.newVReg();
-        try func.getBlock(bid).append(.{
-            .op = .{ .v128_bitwise = .{ .op = .xor, .lhs = accumulated, .rhs = vreg } },
-            .dest = next,
-            .type = .v128,
-        });
-        accumulated = next;
-    }
-    const lane = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .i32x4_extract_lane = .{ .vector = accumulated, .lane = 0 } }, .dest = lane, .type = .i32 });
-    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
-
-    const code = try compileFunctionWithOptions(&func, allocator, .{
-        .enable_scheduler = false,
-        .enable_vreg_alloc = false,
-    });
-    defer allocator.free(code);
-
-    var found = false;
-    var i: usize = 0;
-    while (i + 4 <= code.len) : (i += 4) {
-        const word = std.mem.readInt(u32, code[i..][0..4], .little);
-        if ((word & 0xFFE0FC00) != 0x4E20CC00) continue;
-        const lhs_reg: u5 = @truncate(word >> 5);
-        const rhs_reg: u5 = @truncate(word >> 16);
-        try std.testing.expect(lhs_reg != rhs_reg);
-        found = true;
-    }
-    try std.testing.expect(found);
-}
-
-test "compile: SIMD FMA preserves addend aliased with multiply operand" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const bid = try func.newBlock();
-
-    const x = func.newVReg();
-    const y = func.newVReg();
-    const product = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3F80_0000 }, .dest = x, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4000_0000 }, .dest = y, .type = .v128 });
-    try func.getBlock(bid).append(.{
-        .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = x, .rhs = y } },
-        .dest = product,
-        .type = .v128,
-    });
-
-    var pressure: [16]ir.VReg = undefined;
-    for (&pressure, 0..) |*vreg, i| {
-        vreg.* = func.newVReg();
-        try func.getBlock(bid).append(.{
-            .op = .{ .v128_const = @as(u128, i + 1) << 64 },
-            .dest = vreg.*,
-            .type = .v128,
-        });
-    }
-
-    const fused = func.newVReg();
-    try func.getBlock(bid).append(.{
-        .op = .{ .f32x4_binop = .{ .op = .add, .lhs = product, .rhs = x } },
-        .dest = fused,
-        .type = .v128,
-    });
-
-    var accumulated = fused;
-    for (pressure) |vreg| {
-        const next = func.newVReg();
-        try func.getBlock(bid).append(.{
-            .op = .{ .v128_bitwise = .{ .op = .xor, .lhs = accumulated, .rhs = vreg } },
-            .dest = next,
-            .type = .v128,
-        });
-        accumulated = next;
-    }
-    const lane = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .i32x4_extract_lane = .{ .vector = accumulated, .lane = 0 } }, .dest = lane, .type = .i32 });
-    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
-
-    const code = try compileFunctionWithOptions(&func, allocator, .{
-        .enable_scheduler = false,
-        .enable_vreg_alloc = false,
-    });
-    defer allocator.free(code);
-
-    var found = false;
-    var i: usize = 0;
-    while (i + 4 <= code.len) : (i += 4) {
-        const word = std.mem.readInt(u32, code[i..][0..4], .little);
-        if ((word & 0xFFE0FC00) != 0x4E20CC00) continue;
-        const dest_reg: u5 = @truncate(word);
-        const lhs_reg: u5 = @truncate(word >> 5);
-        try std.testing.expectEqual(dest_reg, lhs_reg);
-        found = true;
-    }
-    try std.testing.expect(found);
-}
-
 test "compile: v128 any_true emits UMAXV and scalar bool" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
@@ -17603,123 +17266,6 @@ test "compile: i32x4.dot_i16x8_s emits SMULL, SMULL2, ADDP" {
         }
         try std.testing.expect(found);
     }
-}
-
-fn codeContainsMaskedWord(code: []const u8, mask: u32, base: u32) bool {
-    var i: usize = 0;
-    while (i + 4 <= code.len) : (i += 4) {
-        const w = std.mem.readInt(u32, code[i..][0..4], .little);
-        if ((w & mask) == base) return true;
-    }
-    return false;
-}
-
-test "compile: f32x4 add of mul emits FMLA" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const bid = try func.newBlock();
-
-    const a = func.newVReg();
-    const b = func.newVReg();
-    const c = func.newVReg();
-    const mul = func.newVReg();
-    const add = func.newVReg();
-    const lane = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4080_0000_4040_0000_4000_0000_3F80_0000 }, .dest = a, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4100_0000_40E0_0000_40C0_0000_40A0_0000 }, .dest = b, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3F80_0000_3F80_0000_3F80_0000_3F80_0000 }, .dest = c, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = a, .rhs = b } }, .dest = mul, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_binop = .{ .op = .add, .lhs = mul, .rhs = c } }, .dest = add, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_extract_lane = .{ .vector = add, .lane = 0 } }, .dest = lane, .type = .f32 });
-    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
-
-    const code = try compileFunction(&func, allocator);
-    defer allocator.free(code);
-
-    try std.testing.expect(codeContainsMaskedWord(code, 0xFFE0FC00, 0x4E20CC00));
-    try std.testing.expect(!codeContainsMaskedWord(code, 0xFFE0FC00, 0x6E20DC00));
-}
-
-test "compile: f32x4 commuted add of mul emits FMLA" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const bid = try func.newBlock();
-
-    const a = func.newVReg();
-    const b = func.newVReg();
-    const c = func.newVReg();
-    const mul = func.newVReg();
-    const add = func.newVReg();
-    const lane = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4080_0000_4040_0000_4000_0000_3F80_0000 }, .dest = a, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4100_0000_40E0_0000_40C0_0000_40A0_0000 }, .dest = b, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3F80_0000_3F80_0000_3F80_0000_3F80_0000 }, .dest = c, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = a, .rhs = b } }, .dest = mul, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_binop = .{ .op = .add, .lhs = c, .rhs = mul } }, .dest = add, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_extract_lane = .{ .vector = add, .lane = 0 } }, .dest = lane, .type = .f32 });
-    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
-
-    const code = try compileFunction(&func, allocator);
-    defer allocator.free(code);
-
-    try std.testing.expect(codeContainsMaskedWord(code, 0xFFE0FC00, 0x4E20CC00));
-    try std.testing.expect(!codeContainsMaskedWord(code, 0xFFE0FC00, 0x6E20DC00));
-}
-
-test "compile: f32x4 sub of mul emits FMLS" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const bid = try func.newBlock();
-
-    const a = func.newVReg();
-    const b = func.newVReg();
-    const c = func.newVReg();
-    const mul = func.newVReg();
-    const sub = func.newVReg();
-    const lane = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4080_0000_4040_0000_4000_0000_3F80_0000 }, .dest = a, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4100_0000_40E0_0000_40C0_0000_40A0_0000 }, .dest = b, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3F80_0000_3F80_0000_3F80_0000_3F80_0000 }, .dest = c, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = a, .rhs = b } }, .dest = mul, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_binop = .{ .op = .sub, .lhs = c, .rhs = mul } }, .dest = sub, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f32x4_extract_lane = .{ .vector = sub, .lane = 0 } }, .dest = lane, .type = .f32 });
-    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
-
-    const code = try compileFunction(&func, allocator);
-    defer allocator.free(code);
-
-    try std.testing.expect(codeContainsMaskedWord(code, 0xFFE0FC00, 0x4EA0CC00));
-    try std.testing.expect(!codeContainsMaskedWord(code, 0xFFE0FC00, 0x6E20DC00));
-}
-
-test "compile: f64x2 add of mul emits FMLA" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-    const bid = try func.newBlock();
-
-    const a = func.newVReg();
-    const b = func.newVReg();
-    const c = func.newVReg();
-    const mul = func.newVReg();
-    const add = func.newVReg();
-    const lane = func.newVReg();
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4010_0000_0000_0000_4008_0000_0000_0000 }, .dest = a, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x4020_0000_0000_0000_401C_0000_0000_0000 }, .dest = b, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .v128_const = 0x3FF0_0000_0000_0000_3FF0_0000_0000_0000 }, .dest = c, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f64x2_binop = .{ .op = .mul, .lhs = a, .rhs = b } }, .dest = mul, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f64x2_binop = .{ .op = .add, .lhs = mul, .rhs = c } }, .dest = add, .type = .v128 });
-    try func.getBlock(bid).append(.{ .op = .{ .f64x2_extract_lane = .{ .vector = add, .lane = 0 } }, .dest = lane, .type = .f64 });
-    try func.getBlock(bid).append(.{ .op = .{ .ret = lane } });
-
-    const code = try compileFunction(&func, allocator);
-    defer allocator.free(code);
-
-    try std.testing.expect(codeContainsMaskedWord(code, 0xFFE0FC00, 0x4E60CC00));
-    try std.testing.expect(!codeContainsMaskedWord(code, 0xFFE0FC00, 0x6E60DC00));
 }
 
 test "compile: integer SIMD narrow saturating ops emit NEON instructions" {

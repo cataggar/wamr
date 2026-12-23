@@ -593,7 +593,7 @@ test "native AOT SIMD-128: overflowing memarg LEB is rejected by loader and fron
     try testing.expectError(error.InvalidBytecode, wamr.frontend.lowerModule(&stub_module, allocator));
 }
 
-test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect and FMA operands" {
+test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect operands and never fuses multiply-add" {
     const allocator = testing.allocator;
     var ir_mod = ir.IrModule.init(allocator);
     defer ir_mod.deinit();
@@ -633,9 +633,9 @@ test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect and 
     try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty0, .rhs = inputs[0] } }, .dest = dirty2, .type = .v128 });
     try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty1, .rhs = inputs[1] } }, .dest = dirty3, .type = .v128 });
     const product = func.newVReg();
-    const fused = func.newVReg();
+    const accumulated = func.newVReg();
     try func.getBlock(block).append(.{ .op = .{ .f32x4_binop = .{ .op = .mul, .lhs = inputs[6], .rhs = inputs[7] } }, .dest = product, .type = .v128 });
-    try func.getBlock(block).append(.{ .op = .{ .f32x4_binop = .{ .op = .add, .lhs = inputs[5], .rhs = product } }, .dest = fused, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .f32x4_binop = .{ .op = .add, .lhs = inputs[5], .rhs = product } }, .dest = accumulated, .type = .v128 });
     try func.getBlock(block).append(.{ .op = .{ .call = .{ .func_idx = 0 } }, .type = .void });
 
     const sum0 = func.newVReg();
@@ -646,7 +646,7 @@ test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect and 
     try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty0, .rhs = dirty1 } }, .dest = sum0, .type = .v128 });
     try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = dirty2, .rhs = dirty3 } }, .dest = sum1, .type = .v128 });
     try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = sum0, .rhs = sum1 } }, .dest = sum2, .type = .v128 });
-    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = selected, .rhs = fused } }, .dest = sum3, .type = .v128 });
+    try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = selected, .rhs = accumulated } }, .dest = sum3, .type = .v128 });
     try func.getBlock(block).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = sum2, .rhs = sum3 } }, .dest = sum4, .type = .v128 });
     try func.getBlock(block).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = sum4 } }, .type = .v128 });
     try func.getBlock(block).append(.{ .op = .{ .ret = null } });
@@ -668,13 +668,10 @@ test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect and 
             try testing.expect(dest != lhs and dest != rhs and lhs != rhs);
             bitselect_count += 1;
         }
-        if ((word & 0xFFE0_FC00) == 0x4E20_CC00) {
-            try testing.expect(dest != lhs and dest != rhs and lhs != rhs);
-            fma_count += 1;
-        }
+        if ((word & 0xFFE0_FC00) == 0x4E20_CC00) fma_count += 1;
     }
     try testing.expectEqual(@as(usize, 1), bitselect_count);
-    try testing.expectEqual(@as(usize, 1), fma_count);
+    try testing.expectEqual(@as(usize, 0), fma_count);
 }
 
 test "native AOT SIMD-128: AArch64 relaxed ternary a==b==c with spilled dest and disjoint v28-v31 spill cache" {
