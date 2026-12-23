@@ -423,6 +423,7 @@ test "a component cannot pass on an invalid value" {
                     if (std.mem.endsWith(u8, name, "/r-long")) try std.testing.expectEqual(args[0].u64, results[0].tuple_val[0].u64);
                     if (std.mem.endsWith(u8, name, "/r-bits")) try std.testing.expectEqual(7, results[0].flags_val[0]);
                     if (std.mem.eql(u8, name, "t:c/component/a-sum")) try std.testing.expectEqual(18, results[0].u32);
+                    if (std.mem.eql(u8, name, "t:c/component/a-wide")) try std.testing.expectEqual(args[3].u32, results[0].u32);
                 } else |err| if (valid) return err;
                 try std.testing.expectEqual(!valid, fixture.inst.hasTrapped());
                 if (!valid) {

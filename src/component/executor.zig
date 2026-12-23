@@ -1558,16 +1558,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
         const ptr = try callRealloc(&frame, realloc_idx, 0, 0, tuple_align, tuple_size);
         // Re-fetch memory: realloc may have grown it (relocating the slice).
         memory = frame.memory(default_mem_idx);
-        const mem = memory orelse return error.MemoryNotAvailable;
-
-        // Store each arg at its offset in the tuple
-        var offset: u32 = 0;
-        for (args, param_types) |arg, pt| {
-            const al = typeAlign(registry, pt);
-            offset = abi.alignUp(offset, al);
-            storeInterfaceValue(mem, offset, arg, pt, registry) catch return error.LowerError;
-            offset += typeSize(registry, pt);
-        }
+        try storeArguments(memory orelse return error.MemoryNotAvailable, ptr, args, param_types, registry);
 
         frame.pushSlot(.{ .i32 = @bitCast(ptr) }) catch return error.StackOverflow;
     }
@@ -1925,15 +1916,7 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
         defer @atomicStore(bool, &mut_owner_realloc.may_leave, saved_may_leave, .release);
         const ptr = try callRealloc(&frame, realloc_idx, 0, 0, tuple_align, tuple_size);
         memory = frame.memory(memory_idx);
-        const refreshed_mem = memory orelse return error.MemoryNotAvailable;
-
-        var offset: u32 = 0;
-        for (args, param_types) |arg, pt| {
-            const al = typeAlign(registry, pt);
-            offset = abi.alignUp(offset, al);
-            storeInterfaceValue(refreshed_mem, offset, arg, pt, registry) catch return error.LowerError;
-            offset += typeSize(registry, pt);
-        }
+        try storeArguments(memory orelse return error.MemoryNotAvailable, ptr, args, param_types, registry);
         frame.pushSlot(.{ .i32 = @bitCast(ptr) }) catch return error.StackOverflow;
     }
 
@@ -2013,6 +1996,24 @@ fn computeTupleSize(registry: TypeRegistry, types: []const ctypes.ValType) u32 {
         if (al > max_align) max_align = al;
     }
     return abi.alignUp(size, max_align);
+}
+
+/// Store arguments as a tuple at `ptr`, which `realloc` of the guest returned.
+fn storeArguments(
+    mem: []u8,
+    ptr: u32,
+    args: []const InterfaceValue,
+    types: []const ctypes.ValType,
+    registry: TypeRegistry,
+) ExecutionError!void {
+    if (ptr % computeTupleAlign(registry, types) != 0 or @as(u64, ptr) + computeTupleSize(registry, types) > mem.len)
+        return error.ReallocFailed;
+    var at = ptr;
+    for (args, types) |arg, t| {
+        at = abi.alignUp(at, typeAlign(registry, t));
+        storeInterfaceValue(mem, at, arg, t, registry) catch return error.LowerError;
+        at += typeSize(registry, t);
+    }
 }
 
 fn computeTupleAlign(registry: TypeRegistry, types: []const ctypes.ValType) u32 {
