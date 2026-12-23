@@ -534,6 +534,18 @@ pub fn isTerminator(op: ir.Inst.Op) bool {
     };
 }
 
+/// Fail if control could run off the end of a block made of `insts`. Cheap
+/// enough for codegen to call on every block: the terminator comes last unless
+/// dead code follows it.
+pub fn expectTerminated(insts: []const ir.Inst) error{MissingTerminator}!void {
+    var i = insts.len;
+    while (i > 0) {
+        i -= 1;
+        if (isTerminator(insts[i].op)) return;
+    }
+    return error.MissingTerminator;
+}
+
 /// Invoke `cb(ctx, target)` for every successor `BlockId` named by `op`.
 /// Non-terminators contribute no successors. Tail-calls have no in-function
 /// successors.
@@ -1326,10 +1338,9 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
         // operands. `throw`'s args are popped at lowering time; their
         // widths are derived from the tag's func_type so we don't try
         // to re-typecheck them here in commit 2. `throw_ref` carries a
-        // single exnref which we model as i32 for now (no dedicated
-        // exnref width yet).
+        // single exnref, 64 bits wide like every reference.
         .try_table_begin, .try_table_end, .throw => {},
-        .throw_ref => |v| try ctx.expect(v, .i32, "exnref"),
+        .throw_ref => |v| try ctx.expect(v, .i64, "exnref"),
     }
 }
 

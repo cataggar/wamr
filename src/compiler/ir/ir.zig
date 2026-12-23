@@ -1089,6 +1089,10 @@ pub const IrFunction = struct {
     /// Source feature retained even when lowering erases the instruction.
     /// Strict consumers must not infer support from the remaining scalar IR.
     has_ref_as_non_null: bool = false,
+    /// Contains `try_table`, `throw` or `throw_ref`. The optimizer passes do
+    /// not model them (operands, handler edges, throw as a terminator), so such
+    /// a function is compiled as at `-O0` and takes no part in inlining.
+    has_exception_ops: bool = false,
     param_count: u32,
     result_count: u32,
     local_count: u32,
@@ -1157,6 +1161,7 @@ pub const IrFunction = struct {
         errdefer out.deinit();
 
         out.name = self.name;
+        out.has_exception_ops = self.has_exception_ops;
         out.phi_synth_local_start = self.phi_synth_local_start;
         out.phi_synth_local_end = self.phi_synth_local_end;
         out.next_vreg = self.next_vreg;
@@ -1399,10 +1404,13 @@ test "IrFunction: clone deep-copies owned slices" {
     const throw_args = try allocator.dupe(VReg, &.{3});
     try func.getBlock(join).append(.{ .op = .{ .throw = .{ .tag_idx = 9, .args = throw_args } }, .type = .void });
 
+    func.has_exception_ops = true;
+
     var copy = try func.clone(allocator);
     defer copy.deinit();
 
     try std.testing.expectEqualStrings(func.name.?, copy.name.?);
+    try std.testing.expect(copy.has_exception_ops);
     try std.testing.expectEqual(func.param_count, copy.param_count);
     try std.testing.expectEqual(func.result_count, copy.result_count);
     try std.testing.expectEqual(func.local_count, copy.local_count);

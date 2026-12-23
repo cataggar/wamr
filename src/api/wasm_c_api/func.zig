@@ -279,6 +279,7 @@ pub fn trapMessageForAotError(reason: aot_runtime.TrapReason, err: anyerror) []c
         .unaligned_atomic => "wasm trap: unaligned atomic",
         .fuel_exhausted => "wasm trap: fuel exhausted",
         .timed_out => "wasm trap: execution timed out",
+        .uncaught_exception => "wasm trap: uncaught exception",
         .unknown => switch (err) {
             error.WasmTrap => "wasm trap",
             error.ArgCountMismatch => "argument count mismatch",

@@ -17,12 +17,18 @@ const wast_runner = @import("wast_runner.zig");
 test {
     // Shares this binary, which links the whole runtime.
     _ = @import("integer_width_test.zig");
+    _ = @import("call_ref_test.zig");
+    _ = @import("exception_ops_test.zig");
 }
 
 pub fn expectScriptPasses(name: []const u8, script: []const u8) !void {
+    return expectScriptPassesIn(std.testing.allocator, name, script);
+}
+
+pub fn expectScriptPassesIn(allocator: std.mem.Allocator, name: []const u8, script: []const u8) !void {
     inline for (.{ .interp, .aot }) |mode| {
         if (comptime mode == .aot and !aot_harness.can_exec_aot) continue;
-        const result = wast_runner.runMode(std.testing.allocator, script, name, std.testing.io, mode);
+        const result = wast_runner.runMode(allocator, script, name, std.testing.io, mode);
         errdefer std.debug.print("{s} ({s}): {any}\n", .{ name, @tagName(mode), result });
         try std.testing.expectEqual(@as(u32, 0), result.failed);
         try std.testing.expectEqual(@as(u32, 0), result.skipped);

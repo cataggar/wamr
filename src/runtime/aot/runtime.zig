@@ -850,6 +850,7 @@ pub const TrapReason = enum(u8) {
     unaligned_atomic,
     fuel_exhausted,
     timed_out,
+    uncaught_exception,
 };
 
 /// Per-native-call AOT bookkeeping. A stack-local instance is bound to the
@@ -1368,6 +1369,7 @@ pub fn aotTrapHost(vmctx: *VmCtx, fallback_exit_code: u8) noreturn {
 /// scheduled for later commits in PR #674; once they land, this helper
 /// becomes the leaf fallback only.
 pub fn aotThrowUncaught(vmctx: *VmCtx, tag_inst: *types.TagInstance) callconv(.c) noreturn {
+    noteTrapReason(.uncaught_exception);
     if (isTrapCatching()) trapLongjmp();
     std.debug.print(
         "wasm trap: uncaught exception (tag=0x{x}, payload_words={d})\n",

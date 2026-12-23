@@ -2789,6 +2789,10 @@ pub fn hasSideEffect(inst: ir.Inst) bool {
         .elem_drop,
         .table_set,
         .table_grow,
+        .throw,
+        .throw_ref,
+        .try_table_begin,
+        .try_table_end,
         => true,
         // Trapping ops: must not be removed even if result is unused.
         .load,
@@ -6617,6 +6621,7 @@ fn zeroOpForType(local_type: ir.IrType) ir.Inst.Op {
 ///     renumbering the copy would change the callee, which other threads may be
 ///     reading, and both functions would free it.
 ///   - No `ret_multi`
+///   - No exception operations
 ///   - Every `local_get`/`local_set` targets an existing callee local
 ///   - `result_count` ∈ {0, 1}
 ///   - If result_count == 1: exactly one `ret` (so the returned value
@@ -6624,6 +6629,7 @@ fn zeroOpForType(local_type: ir.IrType) ir.Inst.Op {
 ///   - If result_count == 0: ≥ 1 `ret` (so the continuation block is
 ///     reachable after inlining)
 fn isInlinable(callee: *const ir.IrFunction, max_insts: u32, max_blocks: u32) bool {
+    if (callee.has_exception_ops) return false;
     const nblocks = callee.blocks.items.len;
     if (nblocks == 0) return false;
     if (nblocks > max_blocks) return false;
@@ -6747,6 +6753,7 @@ fn inlineSmallFunctionsCount(
 /// there were.
 pub fn inlineIntoCaller(module: *ir.IrModule, caller_idx: usize, eligible: []const bool, allocator: std.mem.Allocator) !u32 {
     const caller = &module.functions.items[caller_idx];
+    if (caller.has_exception_ops) return 0;
     var inlined_count: u32 = 0;
     // Only scan blocks that existed at the start of this pass. Newly
     // created clone blocks can't contain eligible calls (isInlinable
@@ -7089,15 +7096,7 @@ pub fn scrubUnreachableBlocks(func: *ir.IrFunction, allocator: std.mem.Allocator
 
         // Free operand slices on instructions we are about to drop.
         for (block.instructions.items) |inst| {
-            switch (inst.op) {
-                .phi => |edges| block.allocator.free(edges),
-                .parallel_copy => |pairs| block.allocator.free(pairs),
-                .call => |cl| if (cl.args.len > 0) block.allocator.free(cl.args),
-                .call_indirect => |ci| if (ci.args.len > 0) block.allocator.free(ci.args),
-                .call_ref => |cr| if (cr.args.len > 0) block.allocator.free(cr.args),
-                .ret_multi => |vregs| if (vregs.len > 0) block.allocator.free(vregs),
-                else => {},
-            }
+            inst.freeOwnedSlices(block.allocator);
         }
         block.instructions.clearRetainingCapacity();
         try block.instructions.append(block.allocator, .{ .op = .{ .@"unreachable" = {} } });
@@ -9379,6 +9378,7 @@ pub fn runFunctionPassPipeline(
     outer_iter: u32,
 ) !u32 {
     if (opts.control) |c| try c.function(func);
+    if (func.has_exception_ops) return 0;
     var total_changes: u32 = 0;
     const timing = opts.pass_timing;
     const timing_for_func = timing.functionMatches(opts.module_idx, func_idx);

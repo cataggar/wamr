@@ -820,11 +820,11 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .param_locals = param_locals,
                     .result_locals = result_locals,
                 });
-                // Resolve each clause's label_idx against the current
-                // block_stack (which now includes the try_table frame at
-                // top — label 0 names the try_table itself). The handler
-                // BlockId is the target the labelled construct uses for
-                // `br` (same lookup as `br`). For loop labels this is the
+                // Resolve each clause's label_idx against the frames that
+                // enclose the try_table: a clause is outside the try body, so
+                // label 0 names the frame below the one just pushed. The
+                // handler BlockId is the target the labelled construct uses
+                // for `br` (same lookup as `br`). For loop labels this is the
                 // header (re-enters the loop); for block/if/try_table
                 // labels this is the end_block.
                 const clauses = try ir_func.allocator.alloc(ir.Inst.CatchClause, clause_count);
@@ -832,8 +832,9 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 while (ci < clause_count) : (ci += 1) {
                     const rc = raw_clauses[ci];
                     var handler: ir.BlockId = end_block;
-                    if (rc.label_idx < block_stack.items.len) {
-                        const target_frame = block_stack.items[block_stack.items.len - 1 - rc.label_idx];
+                    const enclosing = block_stack.items[0 .. block_stack.items.len - 1];
+                    if (rc.label_idx < enclosing.len) {
+                        const target_frame = enclosing[enclosing.len - 1 - rc.label_idx];
                         handler = target_frame.target_block;
                     }
                     clauses[ci] = .{
@@ -848,6 +849,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         .clauses = clauses,
                     } },
                 });
+                ir_func.has_exception_ops = true;
             },
             // #672 EH: throw — pop tag's params, emit terminator. Real
             // unwind dispatch lands in commit 3+.
@@ -863,6 +865,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 try ir_func.getBlock(current_block).append(.{
                     .op = .{ .throw = .{ .tag_idx = tag_idx, .args = args } },
                 });
+                ir_func.has_exception_ops = true;
                 dead_code = true;
             },
             // #672 EH: throw_ref — pop exnref, emit terminator.
@@ -871,6 +874,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 try ir_func.getBlock(current_block).append(.{
                     .op = .{ .throw_ref = exnref },
                 });
+                ir_func.has_exception_ops = true;
                 dead_code = true;
             },
             .@"if" => {
@@ -6735,6 +6739,7 @@ test "lower throw: emits throw IR op as terminator" {
         }
     }
     try std.testing.expect(saw_throw);
+    try std.testing.expect(ir_func.has_exception_ops);
 }
 
 test "lower throw_ref: emits throw_ref IR op as terminator" {
@@ -6775,6 +6780,7 @@ test "lower throw_ref: emits throw_ref IR op as terminator" {
         }
     }
     try std.testing.expect(saw_throw_ref);
+    try std.testing.expect(ir_func.has_exception_ops);
 }
 
 test "lower try_table: emits begin/end and records clauses" {
@@ -6783,17 +6789,19 @@ test "lower try_table: emits begin/end and records clauses" {
     const tag_ft = types.FuncType{ .params = &[_]types.ValType{.i32}, .results = &.{} };
     const func_ft = types.FuncType{ .params = &.{}, .results = &.{} };
 
-    // try_table (catch 0 0) nop end end
+    // loop try_table (catch 0 0) nop end end end
+    //   0x03 = loop, 0x40 = block type void
     //   0x1F = try_table
     //   0x40 = block type void
     //   0x01 = one clause
-    //     kind=0 (catch tag), tag_idx=0, label_idx=0
+    //     kind=0 (catch tag), tag_idx=0, label_idx=0 (the loop)
     //   0x01 = nop
     //   0x0B = end (try_table body)
+    //   0x0B = end (loop)
     //   0x0B = end (function)
     const code = [_]u8{
-        0x1F, 0x40, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x0B, 0x0B,
+        0x03, 0x40, 0x1F, 0x40, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x0B, 0x0B, 0x0B,
     };
     const func = types.WasmFunction{
         .type_idx = 1,
@@ -6821,6 +6829,8 @@ test "lower try_table: emits begin/end and records clauses" {
                     try std.testing.expectEqual(@as(usize, 1), tb.clauses.len);
                     try std.testing.expectEqual(@as(u8, 0), tb.clauses[0].kind);
                     try std.testing.expectEqual(@as(?u32, 0), tb.clauses[0].tag_idx);
+                    // The region opens in the loop header, which label 0 names.
+                    try std.testing.expectEqual(blk.id, tb.clauses[0].handler);
                     saw_begin = true;
                 },
                 .try_table_end => saw_end = true,
@@ -6830,4 +6840,5 @@ test "lower try_table: emits begin/end and records clauses" {
     }
     try std.testing.expect(saw_begin);
     try std.testing.expect(saw_end);
+    try std.testing.expect(ir_func.has_exception_ops);
 }
