@@ -10873,7 +10873,7 @@ pub const WasiCliAdapter = struct {
                 errdefer allocator.free(handles);
                 for (handles, 0..) |*handle, i| {
                     const off = i * 4;
-                    handle.* = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                    handle.* = abi.decodeResourceWireAbi(std.mem.readInt(u32, bytes[off..][0..4], .little));
                 }
                 break :blk handles;
             },
@@ -38267,10 +38267,10 @@ test "wasi:io/poll.poll returns ready indices and drops pollables (#199)" {
     try ci.enableTestMem(testing.allocator, 4096);
     defer ci.disableTestMem();
 
-    // Build the list<u32> arg in test_mem (each pollable handle is u32).
+    // Build the list of handles in test_mem, as the guest has them.
     var arg_bytes: [8]u8 = undefined;
-    std.mem.writeInt(u32, arg_bytes[0..4], pending_handle, .little);
-    std.mem.writeInt(u32, arg_bytes[4..8], ready_handle, .little);
+    std.mem.writeInt(u32, arg_bytes[0..4], abi.encodeResourceWireAbi(pending_handle), .little);
+    std.mem.writeInt(u32, arg_bytes[4..8], abi.encodeResourceWireAbi(ready_handle), .little);
     const arg_ptr = ci.hostAllocAndWrite(&arg_bytes, 1) orelse return error.OutOfMemory;
     const args: [1]InterfaceValue = .{.{ .list = .{ .ptr = arg_ptr, .len = 2 } }};
     var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
@@ -38300,7 +38300,7 @@ test "wasi:io/poll.poll advances deterministic clock for timers (#199)" {
     defer ci.disableTestMem();
 
     var arg_bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, arg_bytes[0..4], timer_handle, .little);
+    std.mem.writeInt(u32, arg_bytes[0..4], abi.encodeResourceWireAbi(timer_handle), .little);
     const arg_ptr = ci.hostAllocAndWrite(&arg_bytes, 1) orelse return error.OutOfMemory;
     const args: [1]InterfaceValue = .{.{ .list = .{ .ptr = arg_ptr, .len = 1 } }};
     var results: [1]InterfaceValue = .{.{ .u32 = 0 }};

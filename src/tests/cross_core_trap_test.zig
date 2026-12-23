@@ -437,6 +437,24 @@ test "a component cannot pass on an invalid value" {
     }
 }
 
+test "poll waits for the pollables in the list" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const adapter_mod = wamr.wasi_cli_adapter;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+        defer adapter.deinit();
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_poll"), if (mode) |m| m.options else null);
+        defer fixture.deinit();
+        var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+        defer providers.deinit(gpa);
+        try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
+        try fixture.inst.linkImports(providers);
+        try std.testing.expectEqual(11, try fixture.call("poll"));
+    }
+}
+
 test "cancelling a task leaves the component usable only if the guest returns" {
     if (comptime !aot_harness.can_exec_aot or !config.lib_wasi_threads) return error.SkipZigTest;
     const gpa = std.testing.allocator;
