@@ -8321,6 +8321,33 @@ fn tryRescueLostCopyViaSibling(
     return false;
 }
 
+/// `pairs` are copied right before `term`. When `term` reads a phi that they
+/// overwrite, as in `while (i--)`, it needs the value from before the copy:
+/// save that in the same simultaneous copy and read it from there.
+fn saveTerminatorOperands(
+    func: *ir.IrFunction,
+    term: *ir.Inst,
+    pairs: *std.ArrayListUnmanaged(ir.Inst.ParallelCopy),
+    allocator: std.mem.Allocator,
+) !void {
+    const Probe = struct {
+        target: ir.VReg,
+        found: *bool,
+        fn check(self: @This(), v: ir.VReg) void {
+            if (v == self.target) self.found.* = true;
+        }
+    };
+    for (0..pairs.items.len) |i| {
+        const pair = pairs.items[i];
+        var read = false;
+        verifier.forEachOperand(term.*, Probe{ .target = pair.dst, .found = &read }, Probe.check);
+        if (!read or pair.src == pair.dst) continue;
+        const saved = func.newVReg();
+        try pairs.append(allocator, .{ .dst = saved, .src = pair.dst, .ty = pair.ty });
+        replaceInInst(term, pair.dst, saved);
+    }
+}
+
 pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
     const synth_start = func.phi_synth_local_start orelse return false;
     const synth_end = func.phi_synth_local_end orelse return false;
@@ -8564,6 +8591,8 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, allocator: std.mem.
 
         if (pair_buf.items.len > 0) {
             const term_idx = findTerminatorIndex(block);
+            if (term_idx < block.instructions.items.len)
+                try saveTerminatorOperands(func, &block.instructions.items[term_idx], &pair_buf, allocator);
             const owned = try func.allocator.dupe(ir.Inst.ParallelCopy, pair_buf.items);
             try block.instructions.insert(func.allocator, term_idx, .{
                 .op = .{ .parallel_copy = owned },

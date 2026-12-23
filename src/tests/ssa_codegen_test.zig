@@ -140,3 +140,39 @@ test "SSA codegen: chains of widening and float sign folds keep their value" {
         \\  (i64.trunc_f64_s (f64.abs (f64.neg (f64.neg (f64.abs (f64.abs (local.get $f)))))))))
     , &.{-7}, &.{ -7, -7, 7, 7 });
 }
+
+test "SSA codegen: a loop branch sees the counter from before its update" {
+    try expectRun(
+        \\(module (memory 1) (func (export "run") (param $x i64) (result i64 i64 i64 i64)
+        \\  (local $i i32) (local $old i32) (local $j i32) (local $q i64) (local $wide i64) (local $k i32)
+        \\  (local $a i64) (local $b i64) (local $c i64) (local $d i64)
+        \\  (local.set $i (i32.wrap_i64 (local.get $x)))
+        \\  (loop $while
+        \\    (local.set $old (local.get $i))
+        \\    (local.set $a (i64.add (local.get $a) (i64.const 1)))
+        \\    (local.set $i (i32.add (local.get $old) (i32.const -1)))
+        \\    (br_if $while (local.get $old)))
+        \\  (local.set $i (i32.wrap_i64 (local.get $x)))
+        \\  (loop $outer
+        \\    (local.set $old (local.get $i))
+        \\    (local.set $j (i32.const 3))
+        \\    (loop $inner
+        \\      (local.set $b (i64.add (local.get $b) (i64.const 1)))
+        \\      (br_if $inner (local.tee $j (i32.sub (local.get $j) (i32.const 1)))))
+        \\    (local.set $i (i32.add (local.get $old) (i32.const -1)))
+        \\    (br_if $outer (local.get $old)))
+        \\  (local.set $q (local.get $x))
+        \\  (loop $wide
+        \\    (local.set $wide (local.get $q))
+        \\    (local.set $c (i64.add (local.get $c) (i64.const 1)))
+        \\    (local.set $q (i64.add (local.get $wide) (i64.const -1)))
+        \\    (br_if $wide (i64.ne (local.get $wide) (i64.const 0))))
+        \\  (block $done
+        \\    (loop $table
+        \\      (local.set $old (local.get $k))
+        \\      (local.set $d (i64.add (local.get $d) (i64.const 1)))
+        \\      (local.set $k (i32.add (local.get $old) (i32.const 1)))
+        \\      (br_table $table $table $done (local.get $old))))
+        \\  (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+    , &.{5}, &.{ 6, 18, 6, 3 });
+}
