@@ -271,6 +271,9 @@ test "the host does not run guest code of a trapped component" {
             try std.testing.expectEqual(2, entered(fixture.inst));
             try std.testing.expect(std.meta.isError(fixture.call(name)));
             try std.testing.expectEqual(3, entered(fixture.inst));
+            // The host function failed for another reason than the guest trapped.
+            if (mode != null and std.mem.eql(u8, name, "strings"))
+                try std.testing.expectEqual(.unreachable_or_invalid_table_use, aot_runtime.lastTrapReason(fixture.inst.core_instances[fixture.inst.core_instances.len - 1].aot_inst.?));
             try expectNotEntered(&fixture);
         }
         var fixture = try Fixture.load(@embedFile("cross_core_trap_start"), options);
