@@ -4605,6 +4605,14 @@ fn emitSmallMemoryFill(
     try emitUnrolledFill(code, .rax, len);
 }
 
+/// Load the address for a callee's extra results into `dst`: our own scratch
+/// area, or for a tail call the address our caller gave us.
+fn emitResultPointer(code: *emit.CodeBuffer, dst: emit.Reg, local_count: u32, tail: bool) !void {
+    if (tail) return code.movRegMem(dst, .rbp, -@as(i32, @intCast((local_count + 2) * 8)));
+    try code.movRegReg(dst, .rbp);
+    try code.addRegImm32(dst, -@as(i32, @intCast((local_count + 18) * 8)));
+}
+
 /// Emit parallel move of wasm call args into Win64/SysV param_regs[1..].
 /// `args[i]` is placed in `param_regs[i + 1]`. Handles arbitrary source/dest
 /// reg overlaps (including cycles) by:
@@ -5476,7 +5484,6 @@ fn compileInstRA(
             const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
             const stack_need: u32 = shadow + total_stack_args * 8;
             const stack_adjust: u32 = (stack_need + 15) & ~@as(u32, 15);
-            const scratch_base_off: i32 = -@as(i32, @intCast((local_count + 18) * 8));
             const is_import: bool = cl.func_idx < import_count;
             const lower_local_indirect: bool = !is_import and options.local_call_lowering == .via_funcptrs;
 
@@ -5491,11 +5498,7 @@ fn compileInstRA(
                 // emitCallRegArgMoves must consume. Loading vmctx earlier would
                 // clobber that vreg.
                 try code.movRegReg(param_regs[0], .rbx);
-                if (has_hrp) {
-                    const hrp_save_off: i32 = -@as(i32, @intCast((local_count + 2) * 8));
-                    const hrp_dst = param_regs[1 + n_args];
-                    try code.movRegMem(hrp_dst, .rbp, hrp_save_off);
-                }
+                if (has_hrp) try emitResultPointer(code, param_regs[1 + n_args], local_count, true);
                 if (lower_local_indirect) {
                     try code.movRegMem(.r11, .rbx, vmctx_funcptrs_field);
                     try code.movRegMem(.r11, .r11, @as(i32, @intCast(cl.func_idx * 8)));
@@ -5535,12 +5538,9 @@ fn compileInstRA(
                 try code.movRegReg(param_regs[0], .rbx);
                 if (has_hrp) {
                     if (hrp_in_reg) {
-                        const hrp_dst = param_regs[1 + n_args];
-                        try code.movRegReg(hrp_dst, .rbp);
-                        try code.addRegImm32(hrp_dst, scratch_base_off);
+                        try emitResultPointer(code, param_regs[1 + n_args], local_count, cl.tail);
                     } else {
-                        try code.movRegReg(.r10, .rbp);
-                        try code.addRegImm32(.r10, scratch_base_off);
+                        try emitResultPointer(code, .r10, local_count, cl.tail);
                         try code.movMemReg(.rsp, @intCast(shadow + hrp_stack_k * 8), .r10);
                     }
                 }
@@ -5563,12 +5563,9 @@ fn compileInstRA(
                 try code.movRegReg(param_regs[0], .rbx);
                 if (has_hrp) {
                     if (hrp_in_reg) {
-                        const hrp_dst = param_regs[1 + n_args];
-                        try code.movRegReg(hrp_dst, .rbp);
-                        try code.addRegImm32(hrp_dst, scratch_base_off);
+                        try emitResultPointer(code, param_regs[1 + n_args], local_count, cl.tail);
                     } else {
-                        try code.movRegReg(.r10, .rbp);
-                        try code.addRegImm32(.r10, scratch_base_off);
+                        try emitResultPointer(code, .r10, local_count, cl.tail);
                         try code.movMemReg(.rsp, @intCast(shadow + hrp_stack_k * 8), .r10);
                     }
                 }
@@ -5589,12 +5586,9 @@ fn compileInstRA(
                 try code.movRegReg(param_regs[0], .rbx);
                 if (has_hrp) {
                     if (hrp_in_reg) {
-                        const hrp_dst = param_regs[1 + n_args];
-                        try code.movRegReg(hrp_dst, .rbp);
-                        try code.addRegImm32(hrp_dst, scratch_base_off);
+                        try emitResultPointer(code, param_regs[1 + n_args], local_count, cl.tail);
                     } else {
-                        try code.movRegReg(.r10, .rbp);
-                        try code.addRegImm32(.r10, scratch_base_off);
+                        try emitResultPointer(code, .r10, local_count, cl.tail);
                         try code.movMemReg(.rsp, @intCast(shadow + hrp_stack_k * 8), .r10);
                     }
                 }
@@ -5717,7 +5711,6 @@ fn compileInstRA(
             const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
             const stack_need: u32 = shadow + total_stack_args * 8;
             const stack_adjust: u32 = (stack_need + 15) & ~@as(u32, 15);
-            const scratch_base_off: i32 = -@as(i32, @intCast((local_count + 18) * 8));
 
             // For real tail we jmp (no return address pushed) so shadow space
             // isn't needed; skip the rsp adjust entirely to match the working
@@ -5737,18 +5730,9 @@ fn compileInstRA(
             try code.movRegReg(param_regs[0], .rbx);
             if (has_hrp) {
                 if (hrp_in_reg) {
-                    const hrp_dst = param_regs[1 + n_args];
-                    if (ci.tail and total_stack_args == 0 and !hrp_on_stack) {
-                        // Real tail: pass-through our caller's HRP.
-                        const hrp_save_off: i32 = -@as(i32, @intCast((local_count + 2) * 8));
-                        try code.movRegMem(hrp_dst, .rbp, hrp_save_off);
-                    } else {
-                        try code.movRegReg(hrp_dst, .rbp);
-                        try code.addRegImm32(hrp_dst, scratch_base_off);
-                    }
+                    try emitResultPointer(code, param_regs[1 + n_args], local_count, ci.tail);
                 } else {
-                    try code.movRegReg(.r10, .rbp);
-                    try code.addRegImm32(.r10, scratch_base_off);
+                    try emitResultPointer(code, .r10, local_count, ci.tail);
                     try code.movMemReg(.rsp, @intCast(shadow + hrp_stack_k * 8), .r10);
                 }
             }
@@ -5817,7 +5801,6 @@ fn compileInstRA(
             const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
             const stack_need: u32 = shadow + total_stack_args * 8;
             const stack_adjust: u32 = (stack_need + 15) & ~@as(u32, 15);
-            const scratch_base_off: i32 = -@as(i32, @intCast((local_count + 18) * 8));
 
             const cr_can_real_tail: bool = cr.tail and total_stack_args == 0 and !hrp_on_stack;
             if (!cr_can_real_tail and stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
@@ -5833,17 +5816,9 @@ fn compileInstRA(
             try code.movRegReg(param_regs[0], .rbx);
             if (has_hrp) {
                 if (hrp_in_reg) {
-                    const hrp_dst = param_regs[1 + n_args];
-                    if (cr.tail and total_stack_args == 0 and !hrp_on_stack) {
-                        const hrp_save_off: i32 = -@as(i32, @intCast((local_count + 2) * 8));
-                        try code.movRegMem(hrp_dst, .rbp, hrp_save_off);
-                    } else {
-                        try code.movRegReg(hrp_dst, .rbp);
-                        try code.addRegImm32(hrp_dst, scratch_base_off);
-                    }
+                    try emitResultPointer(code, param_regs[1 + n_args], local_count, cr.tail);
                 } else {
-                    try code.movRegReg(.r10, .rbp);
-                    try code.addRegImm32(.r10, scratch_base_off);
+                    try emitResultPointer(code, .r10, local_count, cr.tail);
                     try code.movMemReg(.rsp, @intCast(shadow + hrp_stack_k * 8), .r10);
                 }
             }

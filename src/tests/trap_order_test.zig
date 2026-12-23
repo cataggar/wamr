@@ -19,6 +19,7 @@ test {
     _ = @import("integer_width_test.zig");
     _ = @import("call_ref_test.zig");
     _ = @import("exception_ops_test.zig");
+    _ = @import("lowering_test.zig");
 }
 
 pub fn expectScriptPasses(name: []const u8, script: []const u8) !void {
