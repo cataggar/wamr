@@ -677,6 +677,10 @@ test "#1138: concurrent racing callers on lazy Tier-0 function compile once and 
             ok: std.atomic.Value(bool) = .init(true),
 
             fn runWorker(self: *@This()) void {
+                // Without its own context, a thread borrows the instance's.
+                var context: wamr.execution_context.ThreadExecutionContext = .{};
+                const scope = context.enter();
+                defer scope.deinit();
                 self.barrier.wait(num_threads);
                 for (0..32) |_| {
                     const r = callI32(self.inst, "sum_loop", &.{.i32}, &.{.{ .i32 = 30 }}) catch {
