@@ -167,7 +167,10 @@ table bytes as instructions. A selected function bypasses codegen-cache reuse
 for that compile so metadata is regenerated from the exact current IR/emission;
 unselected functions may still reuse their cache entries.
 
-The current x86_64 sidecar remains schema v1 for compatibility. AArch64 uses
+The current x86_64 sidecar remains schema v1 for compatibility. Slots near
+`rsp` are encoded relative to it; their accesses keep the `rbp` offset in
+`frame_offset` and give the operand in `encoded_base` and `encoded_offset`.
+AArch64 uses
 schema v2, whose per-instruction `components` represent the two distinct frame
 values and encoded data-register identities in `ldp`/`stp` without counting one
 sampled instruction twice. Schema v2 records `bl` and direct-tail-call `b`

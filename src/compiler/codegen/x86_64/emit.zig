@@ -51,7 +51,11 @@ pub const FrameAccess = struct {
     base: Reg,
     displacement: i32,
     width: u8,
+    /// The operand in the instruction, if it is another form of this address.
+    encoded: ?StackOperand = null,
 };
+
+pub const StackOperand = struct { base: Reg, disp: i32 };
 
 pub const FrameTrace = struct {
     accesses: std.ArrayList(FrameAccess) = .empty,
@@ -73,6 +77,7 @@ pub const FrameTrace = struct {
         base: Reg,
         displacement: i32,
         width: u8,
+        encoded: ?StackOperand,
     ) !void {
         if (base != .rbp and base != .rsp) return;
         try self.accesses.append(self.allocator, .{
@@ -82,6 +87,7 @@ pub const FrameTrace = struct {
             .base = base,
             .displacement = displacement,
             .width = width,
+            .encoded = encoded,
         });
     }
 };
@@ -91,6 +97,20 @@ pub const CodeBuffer = struct {
     bytes: std.ArrayList(u8),
     allocator: std.mem.Allocator,
     frame_trace: ?*FrameTrace = null,
+    /// How far `rsp` is below `rbp` in the body of the function. When set,
+    /// operands based on `rbp` that lie within `near_rsp` bytes above `rsp` are
+    /// encoded relative to `rsp`: AMD Zen 3 hands a value stored there to a load
+    /// from the same place at once, without the latency of going through memory.
+    /// It goes by the displacement, so a slot must always have the same one;
+    /// while `rsp` is lowered for a call, its `rbp` form is used.
+    frame_depth: ?i32 = null,
+    /// How far `rsp` is below that at the end of `bytes`. This follows the order
+    /// of emission, so code must not branch while it has `rsp` lowered.
+    lowered: i32 = 0,
+
+    /// Zen 3 tells displacements apart modulo 1024 only. A load that got the
+    /// value of the wrong slot is repeated, at several times the usual cost.
+    const near_rsp = 1024;
 
     pub fn init(allocator: std.mem.Allocator) CodeBuffer {
         return .{ .bytes = .empty, .allocator = allocator };
@@ -135,7 +155,9 @@ pub const CodeBuffer = struct {
         width: u8,
     ) !void {
         if (self.frame_trace) |trace| {
-            try trace.record(native_start, self.len(), kind, base, displacement, width);
+            const operand = self.stackOperand(base, displacement);
+            const encoded = if (operand.base == base) null else operand;
+            try trace.record(native_start, self.len(), kind, base, displacement, width, encoded);
         }
     }
 
@@ -213,6 +235,7 @@ pub const CodeBuffer = struct {
 
     /// MOV dst, src (64-bit register-to-register).
     pub fn movRegReg(self: *CodeBuffer, dst: Reg, src: Reg) !void {
+        if (dst == .rsp) self.frame_depth = null;
         // Post-allocation peephole (B3): a self-move is a semantic no-op —
         // the 64-bit mov doesn't even clear upper bits (that's the 32-bit
         // form). Skip emission so allocator-introduced identity moves
@@ -450,6 +473,7 @@ pub const CodeBuffer = struct {
         const native_start = self.len();
         if (reg.isExtended()) try self.emitByte(0x41);
         try self.emitByte(0x50 | @as(u8, reg.low3()));
+        self.lowered += 8;
         try self.recordFrameAccess(native_start, .store, .rsp, -8, 8);
     }
 
@@ -458,6 +482,7 @@ pub const CodeBuffer = struct {
         const native_start = self.len();
         if (reg.isExtended()) try self.emitByte(0x41);
         try self.emitByte(0x58 | @as(u8, reg.low3()));
+        self.lowered -= 8;
         try self.recordFrameAccess(native_start, .load, .rsp, 0, 8);
     }
 
@@ -865,6 +890,7 @@ pub const CodeBuffer = struct {
     /// ADD reg, imm (64-bit). Uses the imm8 form (opcode 0x83) when imm fits
     /// in a signed byte, saving 3 bytes vs the imm32 form (opcode 0x81).
     pub fn addRegImm32(self: *CodeBuffer, dst: Reg, imm: i32) !void {
+        if (dst == .rsp) self.lowered -= imm;
         try self.rexW(.rax, dst);
         if (imm >= -128 and imm <= 127) {
             try self.emitByte(0x83);
@@ -879,6 +905,7 @@ pub const CodeBuffer = struct {
 
     /// SUB reg, imm (64-bit). Uses imm8 form when possible.
     pub fn subRegImm32(self: *CodeBuffer, dst: Reg, imm: i32) !void {
+        if (dst == .rsp) self.lowered += imm;
         try self.rexW(.rax, dst);
         if (imm >= -128 and imm <= 127) {
             try self.emitByte(0x83);
@@ -1068,9 +1095,19 @@ pub const CodeBuffer = struct {
         }
     }
 
+    /// The operand to encode for `[base + disp]`, see `frame_depth`.
+    pub fn stackOperand(self: *const CodeBuffer, base: Reg, disp: i32) StackOperand {
+        const depth = self.frame_depth orelse return .{ .base = base, .disp = disp };
+        const near = base == .rbp and self.lowered == 0 and disp >= -depth and disp + depth < near_rsp;
+        return if (near) .{ .base = .rsp, .disp = disp + depth } else .{ .base = base, .disp = disp };
+    }
+
     /// Emit ModR/M + optional SIB + shortest valid displacement (none / disp8 / disp32)
     /// for a [base + disp] memory operand.
-    pub fn emitMemOperand(self: *CodeBuffer, reg_op: u3, base: Reg, disp: i32) !void {
+    pub fn emitMemOperand(self: *CodeBuffer, reg_op: u3, frame_base: Reg, frame_disp: i32) !void {
+        const encoded = self.stackOperand(frame_base, frame_disp);
+        const base = encoded.base;
+        const disp = encoded.disp;
         if (disp == 0 and base.low3() != 5) {
             try self.modrm(0b00, reg_op, base.low3());
             if (base.low3() == 4) try self.emitByte(0x24); // SIB for RSP/R12-based
@@ -2160,6 +2197,40 @@ test "movRegReg still emits for distinct regs" {
     try hexEqual(buf.getCode(), &.{ 0x48, 0x89, 0xD0 });
 }
 
+test "slots near rsp are addressed through it, at one displacement each" {
+    const near = [_]u8{ 0x48, 0x8B, 0x44, 0x24, 0x08 }; // mov rax, [rsp + 8]
+    const same = [_]u8{ 0x48, 0x8B, 0x85, 0x08, 0xF0, 0xFF, 0xFF }; // mov rax, [rbp - 0xff8]
+    var buf = CodeBuffer.init(std.testing.allocator);
+    defer buf.deinit();
+    const Load = struct {
+        fn expect(b: *CodeBuffer, disp: i32, bytes: []const u8) !void {
+            const start = b.len();
+            try b.movRegMem(.rax, .rbp, disp);
+            try hexEqual(b.getCode()[start..], bytes);
+        }
+    };
+    try Load.expect(&buf, 8 - 0x1000, &same);
+    buf.frame_depth = 0x1000;
+    try Load.expect(&buf, 8 - 0x1000, &near);
+
+    // The first and the last slot in range, and their neighbors.
+    try Load.expect(&buf, -0x1008, &.{ 0x48, 0x8B, 0x85, 0xF8, 0xEF, 0xFF, 0xFF });
+    try Load.expect(&buf, -0x1000, &.{ 0x48, 0x8B, 0x04, 0x24 });
+    try Load.expect(&buf, 1016 - 0x1000, &.{ 0x48, 0x8B, 0x84, 0x24, 0xF8, 0x03, 0x00, 0x00 });
+    try Load.expect(&buf, 1024 - 0x1000, &.{ 0x48, 0x8B, 0x85, 0x00, 0xF4, 0xFF, 0xFF });
+
+    try buf.subRegImm32(.rsp, 32);
+    try Load.expect(&buf, 8 - 0x1000, &same);
+    try buf.addRegImm32(.rsp, 32);
+    try Load.expect(&buf, 8 - 0x1000, &near);
+    try buf.pushReg(.rcx);
+    try Load.expect(&buf, 8 - 0x1000, &same);
+    try buf.popReg(.rcx);
+    try Load.expect(&buf, 8 - 0x1000, &near);
+    try buf.movRegReg(.rsp, .rbp);
+    try Load.expect(&buf, 8 - 0x1000, &same);
+}
+
 test "FrameTrace records positive and negative rbp offsets plus rsp accesses" {
     var trace = FrameTrace.init(std.testing.allocator);
     defer trace.deinit();
@@ -2188,4 +2259,12 @@ test "FrameTrace records positive and negative rbp offsets plus rsp accesses" {
     try std.testing.expectEqual(FrameAccessKind.load, trace.accesses.items[4].kind);
     try std.testing.expectEqual(@as(i32, 0), trace.accesses.items[4].displacement);
     try std.testing.expect(trace.accesses.items[0].native_end <= trace.accesses.items[1].native_start);
+    for (trace.accesses.items) |access| try std.testing.expectEqual(null, access.encoded);
+
+    buf.frame_depth = 64;
+    try buf.movRegMem(.rax, .rbp, -24);
+    const near = trace.accesses.items[5];
+    try std.testing.expectEqual(Reg.rbp, near.base);
+    try std.testing.expectEqual(@as(i32, -24), near.displacement);
+    try std.testing.expectEqual(StackOperand{ .base = .rsp, .disp = 40 }, near.encoded.?);
 }

@@ -3083,6 +3083,8 @@ fn buildFrameAccesses(
             .base = @tagName(raw.base),
             .frame_offset = raw.displacement,
             .width = raw.width,
+            .encoded_base = if (raw.encoded) |operand| @tagName(operand.base) else null,
+            .encoded_offset = if (raw.encoded) |operand| operand.disp else null,
             .origin = .unknown,
             .detail = "unclassified_frame_access",
             .ir_position = if (owning_ir) |r| r.ir_position else null,
@@ -4146,6 +4148,13 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     if (!frameless) {
         try code.emitPrologue(frame_size);
     }
+    // Before anything is stored in the frame, see `CodeBuffer.frame_depth`.
+    for (callee_saved_alloc, 0..) |reg, i| {
+        if (used_callee_saved[i]) try code.pushReg(reg);
+    }
+    const frame_depth: ?i32 = if (frameless) null else @intCast(frame_size + 8 * callee_save_count);
+    code.frame_depth = frame_depth;
+    code.lowered = 0;
 
     const vmctx_reg = param_regs[0]; // rcx on Win64, rdi on SysV
 
@@ -4207,10 +4216,6 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
                 try code.movMemReg(.rbp, hrp_save_off, .rax);
             }
         }
-    }
-
-    for (callee_saved_alloc, 0..) |reg, i| {
-        if (used_callee_saved[i]) try code.pushReg(reg);
     }
 
     if (uses_vmctx) {
@@ -4290,6 +4295,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         for (block.instructions.items) |inst| {
             last_was_ret = isRet(inst.op);
             const native_start = code.len();
+            // What leaves the function takes the frame down, but only there.
+            code.frame_depth = frame_depth;
+            code.lowered = 0;
             try gpr_edits.applyThrough(&code, &alloc_result, 2 * ir_position);
             if (uses_xmm) try xmm_edits.applyThrough(&code, 2 * ir_position);
             try compileInstRA(&code, inst, &alloc_result, &const_vals, &suppress_iconst, &fused_cmp_br_if, &clean_u32_vregs, &branch_patches, &call_patches, &table_patches, import_count, &used_callee_saved, func.local_count, global_offsets, options, uses_memory_base, frameless, block_id == 0, &param_direct_reg, &fp_ctx, simd_ctx_ptr);
@@ -8637,6 +8645,37 @@ test "compileFunctionRA: br_if else==next drops trailing jmp (C3)" {
     try std.testing.expect(!has_trailing_e9);
 }
 
+test "compileFunctionRA: rsp has its final value before the frame is used" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 1, 1, 1);
+    defer func.deinit();
+    const b0 = try func.newBlock();
+    const b1 = try func.newBlock();
+    // A parameter read outside the entry block lives in the frame.
+    const called = func.newVReg();
+    try func.getBlock(b0).append(.{ .op = .{ .call = .{ .func_idx = 0 } }, .dest = called, .type = .i32 });
+    try func.getBlock(b0).append(.{ .op = .{ .br = b1 } });
+    const param = func.newVReg();
+    const sum = func.newVReg();
+    try func.getBlock(b1).append(.{ .op = .{ .local_get = 0 }, .dest = param, .type = .i32 });
+    try func.getBlock(b1).append(.{ .op = .{ .add = .{ .lhs = param, .rhs = called } }, .dest = sum, .type = .i32 });
+    try func.getBlock(b1).append(.{ .op = .{ .ret = sum } });
+
+    const compile_result = try compileFunctionRA(&func, 0, allocator);
+    const code = compile_result.code;
+    defer allocator.free(compile_result.call_patches);
+    defer allocator.free(code);
+
+    var at: usize = 11; // push rbp; mov rbp, rsp; sub rsp, imm32
+    try std.testing.expectEqual(@as(u8, 0x53), code[at]);
+    while (code[at] & 0xF8 == 0x50 or code[at] == 0x41) at += 1;
+    // mov [rsp + disp], reg; the later load has the same displacement.
+    try std.testing.expectEqualSlices(u8, &.{ 0x48, 0x89 }, code[at..][0..2]);
+    const operand_len: usize = if (code[at + 2] >> 6 == 1) 2 else 5;
+    try std.testing.expectEqual(@as(u8, 0x24), code[at + 3]);
+    try std.testing.expect(containsBytes(code[at + 3 + operand_len ..], code[at + 3 ..][0..operand_len]));
+}
+
 // ── Stack-argument ABI tests (wasm args beyond reg-param capacity) ──
 
 test "compileFunctionRA: callee with >3 params spills stack args on Win64" {
@@ -8656,10 +8695,17 @@ test "compileFunctionRA: callee with >3 params spills stack args on Win64" {
     defer allocator.free(code);
 
     // On Windows the prologue must load at least one stack-passed param from
-    // [rbp + 48] via rax (0x30 disp8). Look for the mov rax, [rbp+48]
-    // opcode sequence: REX.W=48, 8B (mov r64, r/m64), ModR/M=45 (mod=01, reg=000(rax), r/m=101(rbp)).
+    // [rbp + 48] via rax. `rsp` is below `rbp` by the frame (after push rbp;
+    // mov rbp, rsp; sub rsp, imm32) and the callee-saved registers.
     if (builtin.os.tag == .windows) {
-        try std.testing.expect(containsBytes(code, &.{ 0x48, 0x8B, 0x45, 0x30 }));
+        var depth = std.mem.readInt(i32, code[7..11], .little);
+        for (code[11..]) |byte| {
+            if (byte & 0xF8 == 0x50) depth += 8 else if (byte != 0x41) break;
+        }
+        var load = emit.CodeBuffer.init(allocator);
+        defer load.deinit();
+        try load.movRegMem(.rax, .rsp, depth + 48);
+        try std.testing.expect(containsBytes(code, load.getCode()));
     }
 }
 

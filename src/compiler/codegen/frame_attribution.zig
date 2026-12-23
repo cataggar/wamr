@@ -114,8 +114,9 @@ pub const AccessComponent = struct {
 
 /// A single compiler-emitted frame load/store instruction. Native ranges are
 /// function-relative and half-open. Schema v1 x86 sidecars use the legacy
-/// top-level semantic fields. Schema v2 additionally records the encoded
-/// address and one or two effective-address components.
+/// top-level semantic fields, and the encoded address if it differs. Schema v2
+/// always records the encoded address and one or two effective-address
+/// components.
 pub const Access = struct {
     native_start: u32,
     native_end: u32,
