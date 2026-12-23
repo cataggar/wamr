@@ -990,8 +990,8 @@ fn compileToAot(
                     .field_name = imp.field_name,
                     .kind = .table,
                     .table_elem_type = table_type.elem_type,
-                    .table_min = @intCast(table_type.limits.min),
-                    .table_max = if (table_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
+                    .table_min = std.math.lossyCast(u32, table_type.limits.min),
+                    .table_max = if (table_type.limits.max) |m| std.math.lossyCast(u32, m) else null,
                 });
             },
             .memory => {
@@ -1000,8 +1000,8 @@ fn compileToAot(
                     .module_name = imp.module_name,
                     .field_name = imp.field_name,
                     .kind = .memory,
-                    .memory_min = @intCast(memory_type.limits.min),
-                    .memory_max = if (memory_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
+                    .memory_min = std.math.lossyCast(u32, memory_type.limits.min),
+                    .memory_max = if (memory_type.limits.max) |m| std.math.lossyCast(u32, m) else null,
                     .memory_is64 = memory_type.is_memory64,
                     .memory_shared = memory_type.is_shared,
                 });
@@ -1040,8 +1040,8 @@ fn compileToAot(
     // runtime keeps imported slots at the front of `inst.memories`.
     for (module.memories) |mem| {
         try mem_entries.append(a, .{
-            .min_pages = @intCast(mem.limits.min),
-            .max_pages = if (mem.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .min_pages = std.math.lossyCast(u32, mem.limits.min),
+            .max_pages = if (mem.limits.max) |m| std.math.lossyCast(u32, m) else null,
             .is_shared = mem.is_shared,
         });
     }
@@ -1057,8 +1057,8 @@ fn compileToAot(
     for (module.tables) |t| {
         try table_entries.append(a, .{
             .elem_type = t.elem_type,
-            .min = @intCast(t.limits.min),
-            .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .min = std.math.lossyCast(u32, t.limits.min),
+            .max = if (t.limits.max) |m| std.math.lossyCast(u32, m) else null,
             .initial_function = try initial_values.tableFunction(t),
         });
     }

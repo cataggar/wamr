@@ -131,3 +131,20 @@ test "copies between 32-bit and 64-bit memories and tables count in 32 bits" {
         \\(assert_return (invoke "is_null" (i64.const 1)) (i32.const 1))
     );
 }
+
+test "compiled code takes element offsets and maxima of 64 bits" {
+    try expectModesPass(&.{ .interp, .aot }, std.testing.allocator, "wide-limits",
+        \\(module
+        \\  (type $f (func (result i32)))
+        \\  (memory i64 1 0x1000000000000)
+        \\  (table $t i64 3 0x100000001 funcref)
+        \\  (func $seven (result i32) (i32.const 7))
+        \\  (elem (table $t) (i64.const 1) func $seven)
+        \\  (func (export "call") (param i64) (result i32) (call_indirect $t (type $f) (local.get 0)))
+        \\  (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0))))
+        \\(assert_return (invoke "call" (i64.const 1)) (i32.const 7))
+        \\(assert_trap (invoke "call" (i64.const 0)) "uninitialized element")
+        \\(assert_trap (invoke "call" (i64.const 3)) "undefined element")
+        \\(assert_return (invoke "grow" (i64.const 1)) (i64.const 1))
+    );
+}
