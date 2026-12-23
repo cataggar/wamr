@@ -176,6 +176,25 @@ test "AOT values: copies whose results are never read" {
     );
 }
 
+test "AOT values: SIMD multiply and add round separately" {
+    // x*x needs more bits than a lane has; a fused multiply-add keeps them.
+    try expectScriptPasses("simd-mul-add",
+        \\(module
+        \\  (func (export "f32x4") (param $x f32) (param $y f32) (result v128)
+        \\    (f32x4.sub (f32x4.mul (f32x4.splat (local.get $x)) (f32x4.splat (local.get $x))) (f32x4.splat (local.get $y))))
+        \\  (func (export "f32x4 add") (param $x f32) (param $y f32) (result v128)
+        \\    (f32x4.add (f32x4.splat (local.get $y)) (f32x4.mul (f32x4.splat (local.get $x)) (f32x4.splat (local.get $x)))))
+        \\  (func (export "f64x2 sub") (param $x f64) (param $y f64) (result v128)
+        \\    (f64x2.sub (f64x2.splat (local.get $y)) (f64x2.mul (f64x2.splat (local.get $x)) (f64x2.splat (local.get $x)))))
+        \\  (func (export "f64x2 add") (param $x f64) (param $y f64) (result v128)
+        \\    (f64x2.add (f64x2.mul (f64x2.splat (local.get $x)) (f64x2.splat (local.get $x))) (f64x2.splat (local.get $y)))))
+        \\(assert_return (invoke "f32x4" (f32.const 0x1.001p0) (f32.const 0x1.002p0)) (v128.const f32x4 0 0 0 0))
+        \\(assert_return (invoke "f32x4 add" (f32.const 0x1.001p0) (f32.const -0x1.002p0)) (v128.const f32x4 0 0 0 0))
+        \\(assert_return (invoke "f64x2 sub" (f64.const 0x1.0000002p0) (f64.const 0x1.0000004p0)) (v128.const f64x2 0 0))
+        \\(assert_return (invoke "f64x2 add" (f64.const 0x1.0000002p0) (f64.const -0x1.0000004p0)) (v128.const f64x2 0 0))
+    );
+}
+
 test "AOT values: v128 arguments that trade places" {
     try expectScriptPasses("v128-arguments",
         \\(module
