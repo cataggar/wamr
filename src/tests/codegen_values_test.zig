@@ -103,3 +103,22 @@ test "AOT values: comparison results are i32 whatever they compare" {
         \\(assert_return (invoke "return two" (f64.const 0) (i32.const 1)) (i32.const 0) (i32.const 1))
     );
 }
+
+test "AOT values: bitfields that end at bit 63 and the smallest immediate" {
+    try expectScriptPasses("extreme-immediates",
+        \\(module
+        \\  (func (export "high u") (param i64) (result i64)
+        \\    (i64.and (i64.shr_u (local.get 0) (i64.const 32)) (i64.const 0xffffffff)))
+        \\  (func (export "high s") (param i64) (result i64)
+        \\    (i64.shr_s (i64.shl (local.get 0) (i64.const 1)) (i64.const 2)))
+        \\  (func (export "high u32") (param i32) (result i32)
+        \\    (i32.and (i32.shr_u (local.get 0) (i32.const 16)) (i32.const 0xffff)))
+        \\  (func (export "add") (param i64) (result i64) (i64.add (local.get 0) (i64.const 0x8000000000000000)))
+        \\  (func (export "sub") (param i64) (result i64) (i64.sub (local.get 0) (i64.const 0x8000000000000000))))
+        \\(assert_return (invoke "high u" (i64.const 0x8765432112345678)) (i64.const 0x87654321))
+        \\(assert_return (invoke "high s" (i64.const 0x4000000000000008)) (i64.const 0xe000000000000004))
+        \\(assert_return (invoke "high u32" (i32.const 0x87654321)) (i32.const 0x8765))
+        \\(assert_return (invoke "add" (i64.const 1)) (i64.const 0x8000000000000001))
+        \\(assert_return (invoke "sub" (i64.const 1)) (i64.const 0x8000000000000001))
+    );
+}

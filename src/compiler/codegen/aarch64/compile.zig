@@ -9111,9 +9111,9 @@ fn emitShift(
             const src_scratch: emit.Reg = if (dst_info.spill_slot == null) RegMap.tmp0 else dst_info.reg;
             const src_reg = try useInto(code, reg_map, ui.src, src_scratch);
             if (inst.type == .i32) {
-                try code.sbfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + ui.width - 1));
+                try code.sbfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + (ui.width - 1)));
             } else {
-                try code.sbfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + ui.width - 1);
+                try code.sbfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + (ui.width - 1));
             }
             try destCommit(code, reg_map, dst_info);
             return;
@@ -11718,7 +11718,7 @@ fn encodeLogicalImmForType(value: i64, ty: ir.IrType) ?emit.CodeBuffer.LogicalIm
 
 fn encodeAddSubImm(value: i64) ?AddSubImmEnc {
     const flip = value < 0;
-    const abs_val: u64 = if (flip) @intCast(-value) else @intCast(value);
+    const abs_val: u64 = @abs(value);
     if (abs_val <= 0xFFF) {
         return .{ .imm12 = @intCast(abs_val), .shift12 = false, .flip_op = flip };
     }
@@ -11799,9 +11799,9 @@ fn emitBinOp(
             const src_scratch: emit.Reg = if (dst_info.spill_slot == null) RegMap.tmp0 else dst_info.reg;
             const src_reg = try useInto(code, reg_map, ui.src, src_scratch);
             if (inst.type == .i32) {
-                try code.ubfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + ui.width - 1));
+                try code.ubfm32(dst_info.reg, src_reg, @intCast(ui.lsb), @intCast(ui.lsb + (ui.width - 1)));
             } else {
-                try code.ubfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + ui.width - 1);
+                try code.ubfm64(dst_info.reg, src_reg, ui.lsb, ui.lsb + (ui.width - 1));
             }
             try destCommit(code, reg_map, dst_info);
             return;
