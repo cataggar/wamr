@@ -10927,9 +10927,9 @@ pub const WasiCliAdapter = struct {
             .func = .{ .context = self, .call = &noopResourceDrop },
         });
         // `[method]error.to-debug-string: (borrow<error>) -> string` (#583
-        // audit arm). wamr does not maintain an io-error table — error
-        // handles surface only as canonical-ABI sentinels — so this is a
-        // best-effort opaque debug string. (Audit PR #604.)
+        // audit arm). wamr does not maintain an io-error table (see
+        // `stream_error.zig`), so this is a best-effort opaque debug
+        // string. (Audit PR #604.)
         try self.io_error_iface.members.put(self.allocator, "[method]error.to-debug-string", .{
             .func = .{ .context = self, .call = &ioErrorToDebugString },
         });
@@ -14181,20 +14181,20 @@ pub const WasiCliAdapter = struct {
         owner: *OutputStreamOwner,
         bytes: []const u8,
         flush: bool,
-    ) !void {
+    ) !streams.StreamResult {
         owner.operation_claim.acquire();
         const callback = switch (owner.stream.sink) {
             .callback => |value| value,
             else => null,
         };
         if (callback) |value| {
-            const retained = if (value.retain_context) |retain|
+            const retained = !owner.stream.isClosed() and if (value.retain_context) |retain|
                 retain(value.context)
             else
                 true;
             if (!retained) {
                 owner.operation_claim.release();
-                return error.IoError;
+                return .closed;
             }
             owner.operation_claim.release();
             defer if (value.retain_context != null) {
@@ -14202,23 +14202,14 @@ pub const WasiCliAdapter = struct {
                     release(value.context);
                 }
             };
-            switch (value.write(value.context, bytes)) {
-                .ok => {},
-                .err, .closed => return error.IoError,
-            }
-            return;
+            const written = value.write(value.context, bytes);
+            owner.operation_claim.acquire();
+            defer owner.operation_claim.release();
+            return owner.stream.noteFailure(written);
         }
         defer owner.operation_claim.release();
-        switch (try self.writeStream(owner.stream, bytes)) {
-            .ok => {},
-            .err, .closed => return error.IoError,
-        }
-        if (flush) {
-            switch (owner.stream.flush()) {
-                .ok => {},
-                .err, .closed => return error.IoError,
-            }
-        }
+        const written = try self.writeStream(owner.stream, bytes);
+        return if (flush and written == .ok) owner.stream.flush() else written;
     }
 
     fn blockingWriteAndFlush(
@@ -14226,7 +14217,7 @@ pub const WasiCliAdapter = struct {
         ci: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
         if (args.len < 2 or results.len == 0) return error.InvalidArgs;
@@ -14250,7 +14241,7 @@ pub const WasiCliAdapter = struct {
                 defer owner.release();
                 const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                     return error.OutOfBoundsMemory;
-                try self.writeOwnedHttpBodyStream(owner, bytes, true);
+                if (try stream_error.report(allocator, results, try self.writeOwnedHttpBodyStream(owner, bytes, true))) return;
                 results[0] = .{ .result_val = .{
                     .is_ok = true,
                     .payload = null,
@@ -14264,16 +14255,10 @@ pub const WasiCliAdapter = struct {
             const stream = resource.stream;
             const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                 return error.OutOfBoundsMemory;
-            switch (try self.writeStream(stream, bytes)) {
-                .ok => {},
-                .err, .closed => return error.IoError,
-            }
+            if (try stream_error.report(allocator, results, try self.writeStream(stream, bytes))) return;
             // `blocking-write-and-flush` semantically includes a flush.
             // Honor `descriptor-flags` sync bits for host-file sinks (#181).
-            switch (stream.flush()) {
-                .ok => {},
-                .err, .closed => return error.IoError,
-            }
+            if (try stream_error.report(allocator, results, stream.flush())) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14289,7 +14274,7 @@ pub const WasiCliAdapter = struct {
         ci: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
         if (args.len < 2 or results.len == 0) return error.InvalidArgs;
@@ -14313,7 +14298,7 @@ pub const WasiCliAdapter = struct {
                 defer owner.release();
                 const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                     return error.OutOfBoundsMemory;
-                try self.writeOwnedHttpBodyStream(owner, bytes, false);
+                if (try stream_error.report(allocator, results, try self.writeOwnedHttpBodyStream(owner, bytes, false))) return;
                 results[0] = .{ .result_val = .{
                     .is_ok = true,
                     .payload = null,
@@ -14327,10 +14312,7 @@ pub const WasiCliAdapter = struct {
             const stream = resource.stream;
             const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                 return error.OutOfBoundsMemory;
-            switch (try self.writeStream(stream, bytes)) {
-                .ok => {},
-                .err, .closed => return error.IoError,
-            }
+            if (try stream_error.report(allocator, results, try self.writeStream(stream, bytes))) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14366,7 +14348,15 @@ pub const WasiCliAdapter = struct {
                     var stream_lease = self.lookupStream(stream_handle) orelse
                         break :blk null;
                     defer stream_lease.release();
-                    break :blk stream_lease.value().http_outgoing_body_handle;
+                    const resource = stream_lease.value();
+                    const claim = resource.claim();
+                    claim.acquire();
+                    defer claim.release();
+                    if (resource.stream.isClosed()) {
+                        _ = try stream_error.report(allocator, results, @as(streams.StreamResult, .closed));
+                        return;
+                    }
+                    break :blk resource.http_outgoing_body_handle;
                 };
                 if (body_handle) |body| {
                     // `http_outgoing_body_handle` is set for *every*
@@ -14402,7 +14392,7 @@ pub const WasiCliAdapter = struct {
         _: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
         if (args.len == 0 or results.len == 0) return error.InvalidArgs;
@@ -14417,10 +14407,7 @@ pub const WasiCliAdapter = struct {
         claim.acquire();
         defer claim.release();
         const stream = resource.stream;
-        switch (stream.flush()) {
-            .ok => {},
-            .err, .closed => return error.IoError,
-        }
+        if (try stream_error.report(allocator, results, stream.flush())) return;
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
     }
 
@@ -14667,8 +14654,7 @@ pub const WasiCliAdapter = struct {
                 list_val.* = .{ .list = .{ .ptr = guest_ptr, .len = @intCast(n) } };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = list_val } };
             },
-            .closed => results[0] = try stream_error.closed(allocator),
-            .err => return error.IoError,
+            else => _ = try stream_error.report(allocator, results, read_res),
         }
     }
 
@@ -14750,8 +14736,7 @@ pub const WasiCliAdapter = struct {
                 payload.* = .{ .u64 = @intCast(n) };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = payload } };
             },
-            .closed => results[0] = try stream_error.closed(allocator),
-            .err => return error.IoError,
+            else => _ = try stream_error.report(allocator, results, read_res),
         }
     }
 
@@ -14799,10 +14784,7 @@ pub const WasiCliAdapter = struct {
             defer allocator.free(buf);
             @memset(buf, 0);
 
-            switch (try self.writeStream(stream, buf)) {
-                .ok => {},
-                .err, .closed => return error.IoError,
-            }
+            if (try stream_error.report(allocator, results, try self.writeStream(stream, buf))) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14853,17 +14835,11 @@ pub const WasiCliAdapter = struct {
                 @memset(buf, 0);
                 while (remaining > 0) {
                     const n = @min(remaining, chunk_sz);
-                    switch (try self.writeStream(stream, buf[0..n])) {
-                        .ok => {},
-                        .err, .closed => return error.IoError,
-                    }
+                    if (try stream_error.report(allocator, results, try self.writeStream(stream, buf[0..n]))) return;
                     remaining -= n;
                 }
             }
-            switch (stream.flush()) {
-                .ok => {},
-                .err, .closed => return error.IoError,
-            }
+            if (try stream_error.report(allocator, results, stream.flush())) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14949,11 +14925,10 @@ pub const WasiCliAdapter = struct {
                 .unsupported;
             break :blk switch (splice_res) {
                 .ok => |n| n,
-                .closed => {
-                    results[0] = try stream_error.closed(allocator);
+                .closed, .err => {
+                    _ = try stream_error.report(allocator, results, splice_res);
                     return;
                 },
-                .err => return error.IoError,
                 .unsupported => buffered: {
                     const buf = try allocator.alloc(u8, capped);
                     defer allocator.free(buf);
@@ -14962,17 +14937,13 @@ pub const WasiCliAdapter = struct {
                     if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
                     const n = switch (read_res) {
                         .ok => |read_n| read_n,
-                        .closed => {
-                            results[0] = try stream_error.closed(allocator);
+                        else => {
+                            _ = try stream_error.report(allocator, results, read_res);
                             return;
                         },
-                        .err => return error.IoError,
                     };
 
-                    switch (try self.writeStream(dst, buf[0..n])) {
-                        .ok => {},
-                        .err, .closed => return error.IoError,
-                    }
+                    if (try stream_error.report(allocator, results, try self.writeStream(dst, buf[0..n]))) return;
                     break :buffered n;
                 },
             };
@@ -14989,13 +14960,10 @@ pub const WasiCliAdapter = struct {
     /// `wasi:io/error.[method]error.to-debug-string:
     ///   (borrow<error>) -> string` (#583 audit arm; PR #604).
     ///
-    /// wamr does not maintain an io-error table — every host fn that
-    /// would surface a `wasi:io/error` instance currently returns
-    /// `error.IoError` at the Zig layer and is mapped to a canonical-ABI
-    /// trap rather than a real handle. The method is bound so a guest
-    /// importing it links cleanly; the body returns an opaque
-    /// host-side description that includes the raw handle bits as a
-    /// best-effort debug aid.
+    /// wamr does not maintain an io-error table: a failed stream operation
+    /// gives the guest a handle without details (`stream_error.zig`). The
+    /// body returns an opaque host-side description that includes the raw
+    /// handle bits as a best-effort debug aid.
     fn ioErrorToDebugString(
         _: ?*anyopaque,
         ci: *ComponentInstance,
@@ -17170,11 +17138,9 @@ pub const WasiCliAdapter = struct {
 
     /// `filesystem-error-code: (borrow<error>) -> option<error-code>` (#476).
     ///
-    /// Free function (not a descriptor method). Today the host never lifts
-    /// a real `io.error` resource into a guest `borrow<error>`, so the
-    /// only thing this can legitimately answer is `option::none`. The
-    /// shape is registered for completeness and to satisfy guests that
-    /// blindly imports this name.
+    /// Free function (not a descriptor method). The `io.error` resources of
+    /// this host carry no details (`stream_error.zig`), so the only thing
+    /// this can legitimately answer is `option::none`.
     fn fsFilesystemErrorCode(
         _: ?*anyopaque,
         _: *ComponentInstance,

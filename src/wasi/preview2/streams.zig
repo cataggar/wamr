@@ -217,6 +217,9 @@ pub fn isPeerDisconnectError(err: anyerror) bool {
 
 pub const OutputStream = struct {
     sink: Sink,
+    /// An operation failed or the other side is gone, which closes a stream
+    /// for good.
+    ended: bool = false,
 
     pub const Sink = union(enum) {
         /// Backed by a growable buffer (e.g., stdout capture).
@@ -276,6 +279,32 @@ pub const OutputStream = struct {
     /// Write bytes to the stream, aborting a wait for a nonblocking fd when
     /// `cancel_flag` is set.
     pub fn writeCancellable(
+        self: *OutputStream,
+        data: []const u8,
+        allocator: std.mem.Allocator,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) StreamResult {
+        if (self.ended) return .closed;
+        return self.noteFailure(self.writeSink(data, allocator, cancel_flag));
+    }
+
+    pub fn isClosed(self: *const OutputStream) bool {
+        return self.ended or self.sink == .closed;
+    }
+
+    /// Returns `result` and closes the stream if it is a failure for good.
+    pub fn noteFailure(self: *OutputStream, result: StreamResult) StreamResult {
+        switch (result) {
+            .ok => {},
+            .closed => self.ended = true,
+            .err => |err| if (err != .would_block) {
+                self.ended = true;
+            },
+        }
+        return result;
+    }
+
+    fn writeSink(
         self: *OutputStream,
         data: []const u8,
         allocator: std.mem.Allocator,
@@ -452,6 +481,11 @@ pub const OutputStream = struct {
     /// `sync_on_flush` set, this issues `file.sync()` so writes
     /// reach stable storage. Buffer / fd / closed sinks are no-ops.
     pub fn flush(self: *OutputStream) StreamResult {
+        if (self.ended) return .closed;
+        return self.noteFailure(self.flushSink());
+    }
+
+    fn flushSink(self: *OutputStream) StreamResult {
         switch (self.sink) {
             .host_file => |*hf| {
                 if (!hf.sync_on_flush) return .{ .ok = 0 };
@@ -579,7 +613,7 @@ pub const sigpipe_test_state = fd_io.sigpipe_test_state;
 /// guarantee nonblocking I/O on a non-pipe endpoint. The transfer is limited
 /// to one successful syscall, matching the short-read behavior of `read`.
 pub fn splice(src: *InputStream, dst: *OutputStream, len: usize, mode: SpliceMode) SpliceResult {
-    if (src.source == .closed or dst.sink == .closed) return .closed;
+    if (src.source == .closed or dst.isClosed()) return .closed;
     if (len == 0) return .{ .ok = 0 };
     if (comptime builtin.os.tag != .linux) return .unsupported;
 
@@ -629,11 +663,10 @@ pub fn splice(src: *InputStream, dst: *OutputStream, len: usize, mode: SpliceMod
                 return .{ .ok = n };
             },
             .INTR => continue,
-            // These errors describe an endpoint pair that splice(2) cannot
-            // handle. The syscall transferred nothing, so buffered I/O is
-            // still safe.
-            .INVAL, .NOSYS, .OPNOTSUPP, .SPIPE => return .unsupported,
-            .PIPE => return .closed,
+            .PIPE => {
+                dst.ended = true;
+                return .closed;
+            },
             .AGAIN => switch (mode) {
                 .nonblocking => return .{ .ok = 0 },
                 .blocking => switch (linuxSpliceReady(in.fd, out.fd, -1)) {
@@ -642,7 +675,10 @@ pub fn splice(src: *InputStream, dst: *OutputStream, len: usize, mode: SpliceMod
                     .err => return .{ .err = .io_error },
                 },
             },
-            else => return .{ .err = .io_error },
+            // Either splice(2) cannot handle this pair of endpoints, or one of
+            // them fails. It transferred nothing, so buffered I/O is still
+            // safe, and it knows which side has failed.
+            else => return .unsupported,
         }
     }
 }
