@@ -1197,27 +1197,9 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
         if (type_idx >= module.types.len) return error.InvalidTypeIndex;
     }
 
-    if (module.tag_types.len == 0) module.tag_types = try undeclaredTags(&module, allocator);
-
     try validateModule(&module, allocator);
 
     return module;
-}
-
-/// The bundled text assembler can leave out the tag section. The tags are known
-/// from their exports then, so there are at most as many tags as exports.
-fn undeclaredTags(module: *const types.WasmModule, allocator: std.mem.Allocator) LoadError![]const u32 {
-    var exported: u32 = 0;
-    var count: u32 = 0;
-    for (module.exports) |exp| {
-        if (exp.kind != .tag or exp.index < module.import_tag_count) continue;
-        exported += 1;
-        count = @max(count, exp.index - module.import_tag_count +| 1);
-    }
-    if (count > exported) return error.UnknownTag;
-    const tag_types = try allocator.alloc(u32, count);
-    @memset(tag_types, NO_TIDX);
-    return tag_types;
 }
 
 /// Post-parse module validation per WebAssembly MVP spec.
@@ -1676,7 +1658,7 @@ fn validateFunctionBody(
             0x20...0x22 => if (ins.index >= total_locals) return error.UnknownFunction, // reuse error for unknown local
             0x23, 0x24 => if (ins.index >= spaces.globals) return error.UnknownGlobal,
             0x25, 0x26 => if (ins.index >= spaces.tables) return error.UnknownTable,
-            0xD0 => try checkHeapType(ins, spaces),
+            0xD0 => try checkHeapType(ins.type, spaces),
             0xD2 => {
                 if (ins.index >= spaces.functions) return error.UnknownFunction;
                 if (!declared.isSet(ins.index)) return error.UndeclaredFuncRef;
@@ -1691,7 +1673,10 @@ fn validateFunctionBody(
                         else => {},
                     }
                 },
-                0x14...0x19 => try checkHeapType(ins, spaces),
+                0x14...0x19 => {
+                    try checkHeapType(ins.source, spaces);
+                    try checkHeapType(ins.type, spaces);
+                },
                 else => {},
             },
             0xFC => switch (ins.sub) {
@@ -1720,9 +1705,8 @@ fn validateFunctionBody(
     }
 }
 
-fn checkHeapType(ins: immediates.Instruction, spaces: IndexSpaces) LoadError!void {
-    const heap: immediates.Type = .{ .vt = .funcref, .tidx = ins.index };
-    if (heap.isIndexed() and ins.index >= spaces.types) return error.InvalidTypeIndex;
+fn checkHeapType(heap: immediates.Type, spaces: IndexSpaces) LoadError!void {
+    if (heap.isIndexed() and heap.tidx >= spaces.types) return error.InvalidTypeIndex;
 }
 
 fn validateMemoryOperand(module: *const types.WasmModule, ins: immediates.Instruction, total_memories: u32) LoadError!void {
@@ -2903,7 +2887,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
 
             // Reference ops
             0xD0 => {
-                const ref = try immediates.heapType(code, &i);
+                const ref = ins.type;
                 // Canonicalize the type index for iso-recursive equivalence
                 const tidx = if (ref.tidx < module.canonical_type_map.len) module.canonical_type_map[ref.tidx] else ref.tidx;
                 pushV(&stack_buf, &sp, ref.vt, &stack_tidx, tidx);
@@ -4309,7 +4293,8 @@ test "types that do not exist are refused" {
         .{ error.InvalidValType, &.{ 0xD0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x1A, 0x0B } },
         .{ error.InvalidTypeIndex, &.{ 0x00, 0xFB, 0x14, 0x07, 0x1A, 0x0B } }, // ref.test (ref 7)
         .{ error.InvalidTypeIndex, &.{ 0x00, 0xFB, 0x17, 0x07, 0x1A, 0x0B } }, // ref.cast (ref null 7)
-        .{ error.InvalidTypeIndex, &.{ 0x00, 0xFB, 0x16, 0x40, 0x1A, 0x0B } },
+        .{ error.InvalidValType, &.{ 0x00, 0xFB, 0x16, 0x40, 0x1A, 0x0B } },
+        .{ error.IllegalOpcode, &.{ 0x00, 0xFB, 0x18, 0x04, 0x00, 0x6E, 0x6E, 0x1A, 0x0B } }, // br_on_cast with an unknown flag
     };
     for (cases) |case| try testing.expectError(case[0], loadBody(case[1]));
     try loadBody(&.{ 0x00, 0xFB, 0x14, 0x6B, 0x1A, 0x0B }); // ref.test (ref struct)

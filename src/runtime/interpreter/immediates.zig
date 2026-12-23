@@ -31,14 +31,24 @@ pub const Type = struct {
     pub fn isIndexed(self: Type) bool {
         return self.tidx < first_reserved_index;
     }
+
+    /// The type without null, as far as `vt` can tell.
+    pub fn nonNull(self: Type) Type {
+        var result = self;
+        result.vt = switch (self.vt) {
+            .funcref => .nonfuncref,
+            .externref => .nonexternref,
+            else => |vt| vt,
+        };
+        return result;
+    }
 };
 
 pub const Instruction = struct {
     /// The opcode, or the prefix byte of `sub`.
     op: u8,
     sub: u32 = 0,
-    /// Function, type, local, global, table, segment, tag or label index, or
-    /// the `Type.tidx` of a heap type.
+    /// Function, type, local, global, table, segment, tag or label index.
     index: u32 = 0,
     /// The second index of an instruction that has two.
     index2: u32 = 0,
@@ -46,6 +56,10 @@ pub const Instruction = struct {
     /// Alignment and flag bits of a memory access, as encoded.
     align_flags: u32 = 0,
     offset: u64 = 0,
+    /// The type a `ref.null` has, or a test or cast looks for.
+    type: Type = .{ .vt = .anyref },
+    /// The type that `br_on_cast` and `br_on_cast_fail` begin with.
+    source: Type = .{ .vt = .anyref },
     /// The bytes of a v128.const, the lanes of a shuffle, or one lane index.
     bytes: []const u8 = &.{},
 
@@ -218,7 +232,7 @@ inline fn read(comptime wanted: enum { everything, position }, code: []const u8,
         .i64_const => _ = try signed(i64, code, pos),
         .f32_const => _ = try fixed(code, pos, 4),
         .f64_const => _ = try fixed(code, pos, 8),
-        .heap_type => result.index = (try heapType(code, pos)).tidx,
+        .heap_type => result.type = try heapType(code, pos),
         .br_table => {
             var labels = @as(u64, try unsigned(u32, code, pos)) + 1;
             while (labels > 0) : (labels -= 1) _ = try unsigned(u32, code, pos);
@@ -269,15 +283,20 @@ fn gc(code: []const u8, pos: *usize) Error!Instruction {
             result.index = try unsigned(u32, code, pos);
             result.index2 = try unsigned(u32, code, pos);
         },
-        // ref.test, ref.cast
-        0x14...0x17 => result.index = try castTarget(code, pos),
-        // br_on_cast, br_on_cast_fail: label, flags and target, which is what
-        // the interpreter and the bundled text parser agree on. The standard
-        // has the flags first and a source type before the target.
+        // ref.test, ref.cast, each without and with null
+        0x14...0x17 => {
+            const target = try heapType(code, pos);
+            result.type = if (result.sub & 1 == 0) target.nonNull() else target;
+        },
+        // br_on_cast, br_on_cast_fail
         0x18, 0x19 => {
-            result.index2 = try unsigned(u32, code, pos);
-            _ = try unsigned(u32, code, pos);
-            result.index = try castTarget(code, pos);
+            const flags = (try fixed(code, pos, 1))[0];
+            if (flags > 3) return error.IllegalOpcode;
+            result.index = try unsigned(u32, code, pos);
+            const source = try heapType(code, pos);
+            const target = try heapType(code, pos);
+            result.source = if (flags & 1 == 0) source.nonNull() else source;
+            result.type = if (flags & 2 == 0) target.nonNull() else target;
         },
         // array.len, any.convert_extern, extern.convert_any, i31 operations
         0x0F, 0x1A...0x1E => {},
@@ -366,15 +385,9 @@ pub fn valueType(code: []const u8, pos: *usize) Error!Type {
         },
         0x64 => { // ref
             pos.* += 1;
-            var result = try heapType(code, pos);
-            result.vt = switch (result.vt) {
-                .funcref => .nonfuncref,
-                .externref => .nonexternref,
-                else => |vt| vt,
-            };
-            return result;
+            return (try heapType(code, pos)).nonNull();
         },
-        0x65...0x7A => return heapType(code, pos), // short for ref null
+        0x69...0x74 => return heapType(code, pos), // short for ref null
         else => return error.InvalidValType,
     };
     pos.* += 1;
@@ -384,10 +397,9 @@ pub fn valueType(code: []const u8, pos: *usize) Error!Type {
 /// Reads the type of a field or of the elements of an array.
 pub fn storageType(code: []const u8, pos: *usize) Error!Type {
     if (pos.* >= code.len) return error.UnexpectedEnd;
-    // The bundled text assembler writes 0x7A and 0x79.
     const pack: u8 = switch (code[pos.*]) {
-        0x78, 0x7A => 1,
-        0x77, 0x79 => 2,
+        0x78 => 1,
+        0x77 => 2,
         else => return valueType(code, pos),
     };
     pos.* += 1;
@@ -404,15 +416,7 @@ pub fn heapType(code: []const u8, pos: *usize) Error!Type {
         return .{ .vt = .funcref, .tidx = @intCast(index) };
     }
     pos.* += 1;
-    return abstractHeapType(byte) orelse error.InvalidValType;
-}
-
-/// The abstract heap types. The bundled text assembler writes 0x65 for `none` and
-/// 0x68 for `noexn`.
-fn abstractHeapType(byte: u32) ?Type {
     return switch (byte) {
-        0x65, 0x71 => .{ .vt = .nullref, .tidx = bottom_func },
-        0x68, 0x74 => .{ .vt = .exnref, .tidx = bottom_extern },
         0x69 => .{ .vt = .exnref },
         0x6A => .{ .vt = .arrayref },
         0x6B => .{ .vt = .structref },
@@ -421,17 +425,12 @@ fn abstractHeapType(byte: u32) ?Type {
         0x6E => .{ .vt = .anyref },
         0x6F => .{ .vt = .externref },
         0x70 => .{ .vt = .funcref },
-        0x72 => .{ .vt = .externref, .tidx = bottom_extern },
-        0x73 => .{ .vt = .funcref, .tidx = bottom_func },
-        else => null,
+        0x71 => .{ .vt = .nullref, .tidx = bottom_func }, // none
+        0x72 => .{ .vt = .externref, .tidx = bottom_extern }, // noextern
+        0x73 => .{ .vt = .funcref, .tidx = bottom_func }, // nofunc
+        0x74 => .{ .vt = .exnref, .tidx = bottom_extern }, // noexn
+        else => error.InvalidValType,
     };
-}
-
-/// Reads the heap type of a cast or test and returns its `Type.tidx`. The bundled
-/// text assembler writes an abstract one like a type index, so this can be both.
-fn castTarget(code: []const u8, pos: *usize) Error!u32 {
-    const value = try unsigned(u32, code, pos);
-    return if (abstractHeapType(value) != null) no_index else value;
 }
 
 inline fn skipNumber(code: []const u8, pos: *usize) void {
@@ -479,7 +478,7 @@ test "every immediate is read to its end" {
         &.{ 0xD0, 0x70 }, // ref.null func
         &.{ 0xFB, 0x08, 0xD2, 0x01, 11 }, // array.new_fixed
         &.{ 0xFB, 0x14, 0xD2, 0x01 }, // ref.test
-        &.{ 0xFB, 0x18, 11, 3, 0xD2, 0x01 }, // br_on_cast
+        &.{ 0xFB, 0x18, 3, 11, 0x6E, 0xD2, 0x01 }, // br_on_cast 11 anyref (ref null 210)
         &.{ 0xFC, 0x08, 0xD2, 0x01, 11 }, // memory.init
         &.{ 0xFC, 0x09, 11 }, // data.drop
         &.{ 0xFC, 0x0A, 11, 2 }, // memory.copy

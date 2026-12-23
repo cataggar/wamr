@@ -198,6 +198,10 @@ inline fn readU32(code: []const u8, ip: *usize) u32 {
     return leb128.readUnsignedLossy(u32, code, ip);
 }
 
+fn readHeapType(code: []const u8, ip: *usize) immediates.Type {
+    return immediates.heapType(code, ip) catch unreachable; // the loader has read it before
+}
+
 inline fn readI32(code: []const u8, ip: *usize) i32 {
     return leb128.readSignedLossy(i32, code, ip);
 }
@@ -229,13 +233,13 @@ inline fn unwindBranchStack(env: *ExecEnv, label: Label) TrapError!void {
     return unwindBranchStackSlow(env, label);
 }
 
-/// Check if a ref value matches a target heap type for ref.test/ref.cast.
-/// heap_type is either an abstract type (0x6C=i31, 0x6D=eq, 0x6E=any, 0x6F=extern, 0x70=func)
-/// or a concrete type index.
-fn refTestMatch(ref: types.Value, heap_type: u32, module_inst: *types.ModuleInstance) i32 {
+/// Check if a ref value that is not null matches a target type for ref.test/ref.cast.
+fn refTestMatch(ref: types.Value, target: immediates.Type, module_inst: *types.ModuleInstance) i32 {
+    const heap_type = target.tidx;
+    if (heap_type == immediates.bottom_func or heap_type == immediates.bottom_extern) return 0;
     // Abstract heap types
-    switch (heap_type) {
-        0x6C => { // i31
+    if (!target.isIndexed()) switch (target.vt) {
+        .i31ref => {
             return switch (ref) {
                 .i31ref => |r| if (r != null) @as(i32, 1) else 0,
                 .anyref, .eqref => |r| blk: {
@@ -248,7 +252,7 @@ fn refTestMatch(ref: types.Value, heap_type: u32, module_inst: *types.ModuleInst
                 else => 0,
             };
         },
-        0x6D => { // eq
+        .eqref => {
             return switch (ref) {
                 .i31ref, .eqref, .structref, .arrayref => |r| if (r != null) @as(i32, 1) else 0,
                 .anyref => |r| blk: {
@@ -262,29 +266,27 @@ fn refTestMatch(ref: types.Value, heap_type: u32, module_inst: *types.ModuleInst
                 else => 0,
             };
         },
-        0x6E => { // any
+        .anyref => {
             return switch (ref) {
                 .i31ref, .eqref, .anyref, .structref, .arrayref => |r| if (r != null) @as(i32, 1) else 0,
                 .nullref => 0,
                 else => 0,
             };
         },
-        0x6F => { // extern
+        .externref, .nonexternref => {
             return switch (ref) {
                 .externref, .nonexternref => |r| if (r != null) @as(i32, 1) else 0,
                 else => 0,
             };
         },
-        0x70 => { // func
+        .funcref, .nonfuncref => {
             return switch (ref) {
                 .funcref, .nonfuncref => |r| if (r != null) @as(i32, 1) else 0,
                 else => 0,
             };
         },
-        0x73 => { // nofunc (bottom type — only null matches)
-            return 0;
-        },
-        0x6B => { // struct
+        .exnref => return @intFromBool(ref == .exnref),
+        .structref => {
             return switch (ref) {
                 .structref => |r| if (r != null) @as(i32, 1) else 0,
                 .anyref, .eqref => |r| blk: {
@@ -296,7 +298,7 @@ fn refTestMatch(ref: types.Value, heap_type: u32, module_inst: *types.ModuleInst
                 else => 0,
             };
         },
-        0x6A => { // array
+        .arrayref => {
             return switch (ref) {
                 .arrayref => |r| if (r != null) @as(i32, 1) else 0,
                 .anyref, .eqref => |r| blk: {
@@ -308,8 +310,8 @@ fn refTestMatch(ref: types.Value, heap_type: u32, module_inst: *types.ModuleInst
                 else => 0,
             };
         },
-        else => {},
-    }
+        else => return 0,
+    };
     // Concrete type index: check if ref's type is a subtype of heap_type
     switch (ref) {
         .funcref, .nonfuncref => |r| {
@@ -718,11 +720,11 @@ fn gcArrayCopy(env: *ExecEnv) TrapError!void {
 }
 
 fn handleBrOnCast(env: *ExecEnv, sub_op: u32, code: []const u8, ip: *usize, labels: []Label, label_sp: *u32) TrapError!void {
-    // Wabt encoding: labelidx(U32 LEB128) castflags(1 byte) target_heaptype(S32 LEB128)
-    const depth = readU32(code, ip);
     const castflags = readU32(code, ip); // bit 0 = source nullable, bit 1 = target nullable
-    const target_ht = readU32(code, ip);
-    const ref = try env.pop();
+    const depth = readU32(code, ip);
+    _ = readHeapType(code, ip);
+    const target = readHeapType(code, ip);
+    const ref = try env.peek();
     const is_null = switch (ref) {
         .funcref, .nonfuncref, .i31ref, .anyref, .eqref, .structref, .arrayref, .nullref => |r| r == null,
         .externref, .nonexternref => |r| r == null,
@@ -730,21 +732,18 @@ fn handleBrOnCast(env: *ExecEnv, sub_op: u32, code: []const u8, ip: *usize, labe
         else => true,
     };
     const target_nullable = (castflags & 0x02) != 0;
-    const matches = if (is_null) target_nullable else refTestMatch(ref, target_ht, env.module_inst) != 0;
+    const matches = if (is_null) target_nullable else refTestMatch(ref, target, env.module_inst) != 0;
     const should_branch = if (sub_op == 0x18) matches else !matches;
     if (should_branch) {
         if (depth >= label_sp.*) return error.StackUnderflow;
         const label = labels[label_sp.* - 1 - depth];
-        env.sp = label.stack_height;
-        try env.push(ref);
+        try unwindBranchStack(env, label);
         label_sp.* -= depth + 1;
         if (label.kind == .loop) {
             labels[label_sp.*] = label;
             label_sp.* += 1;
         }
         ip.* = label.target_ip;
-    } else {
-        try env.push(ref);
     }
 }
 
@@ -1131,9 +1130,10 @@ fn searchCatchHandler(
                 else => false,
             };
             if (matched) {
-                const target_label_idx = search_idx -| label_depth;
+                // Label 0 is that of the block around the try_table.
+                const target_label_idx = search_idx - 1 - label_depth;
                 const target_label = labels_slice[target_label_idx];
-                const result_label_sp = target_label_idx;
+                const result_label_sp = if (target_label.kind == .loop) target_label_idx + 1 else target_label_idx;
                 return CatchResult{
                     .stack_height = target_label.stack_height,
                     .label_sp = result_label_sp,
@@ -2507,27 +2507,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
 
             // ── Reference types ──
             .ref_null => {
-                const ref_type = readU32(code, &ip);
-                const ref_byte: u8 = @truncate(ref_type);
-                if (ref_byte == 0x6F or ref_byte == 0x72 or ref_byte == 0x68 or ref_byte == 0x74) {
-                    try env.push(.{ .externref = null });
-                } else if (ref_byte == 0x6E) {
-                    try env.push(.{ .anyref = null });
-                } else if (ref_byte == 0x6D) {
-                    try env.push(.{ .eqref = null });
-                } else if (ref_byte == 0x6C) {
-                    try env.push(.{ .i31ref = null });
-                } else if (ref_byte == 0x6B) {
-                    try env.push(.{ .structref = null });
-                } else if (ref_byte == 0x6A) {
-                    try env.push(.{ .arrayref = null });
-                } else if (ref_byte == 0x65 or ref_byte == 0x71) {
-                    try env.push(.{ .nullref = null });
-                } else if (ref_byte == 0x69) {
-                    try env.push(.{ .exnref = null });
-                } else {
-                    try env.push(.{ .funcref = null });
-                }
+                try env.push(defaultValue(readHeapType(code, &ip).vt));
             },
             .ref_is_null => {
                 const val = try env.pop();
@@ -3197,7 +3177,7 @@ fn executeGcPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, labels: []L
             try env.push(.{ .externref = val });
         },
         0x14, 0x15 => { // ref.test, ref.test_nullable: [ref] -> [i32]
-            const heap_type = readU32(code, &ip);
+            const target = readHeapType(code, &ip);
             const ref = try env.pop();
             const is_null = switch (ref) {
                 .funcref, .nonfuncref, .i31ref, .anyref, .eqref, .structref, .arrayref, .nullref => |r| r == null,
@@ -3208,11 +3188,11 @@ fn executeGcPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, labels: []L
             if (is_null) {
                 try env.pushI32(if (sub_op == 0x15) @as(i32, 1) else @as(i32, 0));
             } else {
-                try env.pushI32(refTestMatch(ref, heap_type, env.module_inst));
+                try env.pushI32(refTestMatch(ref, target, env.module_inst));
             }
         },
         0x16, 0x17 => { // ref.cast, ref.cast_nullable
-            const heap_type = readU32(code, &ip);
+            const target = readHeapType(code, &ip);
             const ref = try env.pop();
             const is_null = switch (ref) {
                 .funcref, .nonfuncref, .i31ref, .anyref, .eqref, .structref, .arrayref, .nullref => |r| r == null,
@@ -3222,7 +3202,7 @@ fn executeGcPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, labels: []L
             if (is_null) {
                 if (sub_op == 0x16) return error.Unreachable;
             } else {
-                if (refTestMatch(ref, heap_type, env.module_inst) == 0) return error.Unreachable;
+                if (refTestMatch(ref, target, env.module_inst) == 0) return error.Unreachable;
             }
             try env.push(ref);
         },

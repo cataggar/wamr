@@ -9,6 +9,7 @@ const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
 const interp = @import("interp.zig");
+const immediates = @import("immediates.zig");
 const config = @import("../../config.zig");
 
 pub const InstantiationError = error{
@@ -706,31 +707,9 @@ pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance
                 sp += 1;
             },
             0xD0 => { // ref.null
-                if (ip >= code.len) return error.InvalidInitExpr;
-                const ht = code[ip];
-                ip += 1;
-                // For concrete type indices, consume remaining LEB128 bytes
-                if (ht & 0x80 != 0) {
-                    while (ip < code.len) {
-                        if (code[ip] & 0x80 == 0) {
-                            ip += 1;
-                            break;
-                        }
-                        ip += 1;
-                    }
-                }
+                const ref = immediates.heapType(code, &ip) catch return error.InvalidInitExpr;
                 if (sp >= stack.len) return error.InvalidInitExpr;
-                stack[sp] = switch (ht) {
-                    0x6F, 0x72, 0x74 => .{ .externref = null },
-                    0x6E => .{ .anyref = null },
-                    0x6D => .{ .eqref = null },
-                    0x6C => .{ .i31ref = null },
-                    0x6B => .{ .structref = null },
-                    0x6A => .{ .arrayref = null },
-                    0x65 => .{ .nullref = null },
-                    0x69, 0x68 => .{ .exnref = null },
-                    else => .{ .funcref = null },
-                };
+                stack[sp] = try evalInitExpr(.{ .ref_null = ref.vt }, globals, inst);
                 sp += 1;
             },
             0xD2 => { // ref.func

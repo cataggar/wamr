@@ -1802,18 +1802,13 @@ fn runSpecTestFileAot(
     // import "spectest"/"memory" or "spectest"/"table" get the
     // canonical shared instances rather than fresh zero-page locals.
     const spectest_mem = makeSpectestMemory(allocator);
-    defer if (spectest_mem) |m| {
-        allocator.free(m.data);
-        allocator.destroy(m);
-    };
+    // Retained instances can hold them longer.
+    defer if (spectest_mem) |m| m.release(allocator);
     if (spectest_mem) |m| {
         import_registry.putMemory("spectest", "memory", m) catch {};
     }
     const spectest_tbl = makeSpectestTable(allocator, false);
-    defer if (spectest_tbl) |t| {
-        allocator.free(t.elements);
-        allocator.destroy(t);
-    };
+    defer if (spectest_tbl) |t| t.release(allocator);
     if (spectest_tbl) |t| {
         import_registry.putTable("spectest", "table", t) catch {};
     }
