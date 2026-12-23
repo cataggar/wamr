@@ -108,6 +108,9 @@ pub const CodeBuffer = struct {
     /// of emission, so code must not branch while it has `rsp` lowered.
     lowered: i32 = 0,
 
+    /// What the prologue subtracted from `rsp`, for `leaveFrame`.
+    frame_size: ?u32 = null,
+
     /// Zen 3 tells displacements apart modulo 1024 only. A load that got the
     /// value of the wrong slot is repeated, at several times the usual cost.
     const near_rsp = 1024;
@@ -1361,10 +1364,21 @@ pub const CodeBuffer = struct {
         }
     }
 
-    /// Emit standard function epilogue: mov rsp, rbp; pop rbp; ret.
-    pub fn emitEpilogue(self: *CodeBuffer) !void {
-        try self.movRegReg(.rsp, .rbp);
+    /// Take the frame down once the callee-saved registers are popped. After
+    /// `mov rsp, rbp` AMD Zen 3 has lost track of `rsp`, and the next load from
+    /// a slot of the caller goes through memory.
+    pub fn leaveFrame(self: *CodeBuffer) !void {
+        if (self.frame_size) |size| {
+            try self.addRegImm32(.rsp, @intCast(size));
+        } else {
+            try self.movRegReg(.rsp, .rbp);
+        }
         try self.popReg(.rbp);
+    }
+
+    /// Emit standard function epilogue: leave the frame; ret.
+    pub fn emitEpilogue(self: *CodeBuffer) !void {
+        try self.leaveFrame();
         try self.ret();
     }
 
@@ -1436,6 +1450,12 @@ test "emitEpilogue" {
     // pop rbp = 5D
     // ret = C3
     try hexEqual(buf.getCode(), &.{ 0x48, 0x89, 0xEC, 0x5D, 0xC3 });
+
+    // add rsp, 24 = 48 83 C4 18
+    buf.bytes.clearRetainingCapacity();
+    buf.frame_size = 24;
+    try buf.emitEpilogue();
+    try hexEqual(buf.getCode(), &.{ 0x48, 0x83, 0xC4, 0x18, 0x5D, 0xC3 });
 }
 
 test "movRegImm32 rax, 42" {

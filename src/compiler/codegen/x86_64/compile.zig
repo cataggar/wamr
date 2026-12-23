@@ -4167,6 +4167,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     const frame_depth: ?i32 = if (frameless) null else @intCast(frame_size + 8 * callee_save_count);
     code.frame_depth = frame_depth;
     code.lowered = 0;
+    code.frame_size = frame_size;
 
     const vmctx_reg = param_regs[0]; // rcx on Win64, rdi on SysV
 
@@ -5515,8 +5516,7 @@ fn compileInstRA(
                     try code.movRegMem(.r11, .r11, @as(i32, @intCast(cl.func_idx * 8)));
                 }
                 try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
-                try code.movRegReg(.rsp, .rbp);
-                try code.popReg(.rbp);
+                try code.leaveFrame();
                 if (lower_local_indirect) {
                     try code.jmpReg(.r11);
                 } else {
@@ -5751,8 +5751,7 @@ fn compileInstRA(
             const ci_real_tail: bool = ci.tail and total_stack_args == 0 and !hrp_on_stack;
             if (ci_real_tail) {
                 try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
-                try code.movRegReg(.rsp, .rbp);
-                try code.popReg(.rbp);
+                try code.leaveFrame();
                 try code.jmpReg(.r11);
                 return;
             }
@@ -5837,8 +5836,7 @@ fn compileInstRA(
             const cr_real_tail: bool = cr.tail and total_stack_args == 0 and !hrp_on_stack;
             if (cr_real_tail) {
                 try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
-                try code.movRegReg(.rsp, .rbp);
-                try code.popReg(.rbp);
+                try code.leaveFrame();
                 try code.jmpReg(.r11);
                 return;
             }
