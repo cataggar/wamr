@@ -2356,6 +2356,7 @@ pub const RuntimeError = error{
     DataSegmentOutOfBounds,
     ElemSegmentOutOfBounds,
     InvalidElementFunction,
+    InvalidGlobalInitializer,
     WasmTrap,
     ThreadCancelled,
     /// AOT execution is unavailable on this build's target architecture
@@ -5316,13 +5317,15 @@ fn allocateGlobals(
 
     for (module.global_inits, 0..) |ginit, i| {
         const slot = imports.len + i;
-        const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
         const vt: types.ValType = @fromBackingInt(@intCast(ginit.val_type));
         // Tag the stored Value per the declared val_type so later
         // packing/unpacking through globals_buf preserves ref types
         // (funcref idx ↔ native ptr conversion happens in
         // globalValueToI64 / globalValueFromI64).
-        const val: types.Value = switch (vt) {
+        const val: types.Value = if (ginit.source) |source| linked: {
+            const value = source.evaluate(globals[0..slot]) orelse return error.InvalidGlobalInitializer;
+            break :linked convertGlobalValue(value, vt) orelse return error.InvalidGlobalInitializer;
+        } else switch (vt) {
             .i32 => .{ .i32 = @as(i32, @truncate(ginit.init_i64)) },
             .i64 => .{ .i64 = ginit.init_i64 },
             .f32 => .{ .f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(ginit.init_i64))))) },
@@ -5334,6 +5337,7 @@ fn allocateGlobals(
             .nonexternref => .{ .nonexternref = if (ginit.init_i64 == 0) null else @as(u32, @truncate(@as(u64, @bitCast(ginit.init_i64)) - 1)) },
             else => .{ .i64 = ginit.init_i64 },
         };
+        const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
         g.* = .{
             .global_type = .{
                 .val_type = vt,
@@ -5347,6 +5351,20 @@ fn allocateGlobals(
     }
 
     return .{ .globals = globals, .owned = owned };
+}
+
+/// The value of a global of one type as the initial value of one of another type.
+fn convertGlobalValue(value: types.Value, vt: types.ValType) ?types.Value {
+    if (std.meta.activeTag(value) == vt) return value;
+    const handle = switch (value) {
+        .externref, .nonexternref => |handle| handle,
+        else => return null,
+    };
+    return switch (vt) {
+        .externref => .{ .externref = handle },
+        .nonexternref => if (handle != null) .{ .nonexternref = handle } else null,
+        else => null,
+    };
 }
 
 fn defaultGlobalZero(vt: types.ValType) types.Value {

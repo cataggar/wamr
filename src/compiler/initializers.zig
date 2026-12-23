@@ -1,4 +1,4 @@
-//! What a compiled module says about the initial contents of memories and tables.
+//! What a compiled module says about the initial values of globals, memories and tables.
 
 const std = @import("std");
 const types = @import("../runtime/common/types.zig");
@@ -177,6 +177,33 @@ pub const Values = struct {
             } else null_function;
         }
         return .{ .table_idx = segment.table_idx, .offset = offset, .func_indices = indices };
+    }
+
+    /// The globals of the module itself; imported ones get their values when it is linked.
+    /// The caller owns the result.
+    pub fn globalEntries(self: Values) error{ OutOfMemory, UnsupportedGlobalInitializer }![]emit_aot.GlobalEntry {
+        const entries = try self.allocator.alloc(emit_aot.GlobalEntry, self.module.globals.len);
+        errdefer self.allocator.free(entries);
+        for (entries, self.module.globals, self.globals[self.module.import_global_count..]) |*entry, global, initial| {
+            const vt = global.global_type.val_type;
+            entry.* = .{ .val_type = @backingInt(vt), .mutability = @intFromBool(global.global_type.mutability == .mutable) };
+            switch (initial) {
+                .float => |bits| entry.init_i64 = @bitCast(bits),
+                .vector => |bits| entry.init_v128 = bits,
+                .function => |function| if (function) |index| {
+                    entry.init_i64 = @as(i64, index) + 1;
+                },
+                .term => |term| if (term.global) |index| {
+                    // An imported function reference has a meaning only in the module it comes from.
+                    if (vt.isRef() and !vt.isExternRef()) return error.UnsupportedGlobalInitializer;
+                    entry.source = .{ .global = index, .factor = term.factor, .addend = term.addend };
+                } else {
+                    entry.init_i64 = if (term.is_64) @bitCast(term.addend) else @as(u32, @truncate(term.addend));
+                },
+                .unknown => return error.UnsupportedGlobalInitializer,
+            }
+        }
+        return entries;
     }
 };
 

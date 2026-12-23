@@ -133,6 +133,8 @@ pub const GlobalEntry = struct {
     mutability: u8,
     init_i64: i64 = 0,
     init_v128: u128 = 0,
+    /// Where the value comes from if it depends on an imported global.
+    source: ?link_values.GlobalExpression = null,
 };
 
 pub const ElemEntry = struct {
@@ -337,7 +339,7 @@ pub fn emit(
         }
     }
 
-    // Section 10: globals (val_type, mutability, init payload per entry).
+    // Section 10: globals of the module itself (val_type, flags, init payload per entry).
     // Scalar/reference globals carry 8 bytes; v128 globals carry 16 bytes.
     if (globals) |global_list| {
         if (global_list.len > 0) {
@@ -346,8 +348,10 @@ pub fn emit(
             try appendU32Le(&tmp, allocator, @intCast(global_list.len));
             for (global_list) |g| {
                 try tmp.append(allocator, g.val_type);
-                try tmp.append(allocator, g.mutability);
-                if (g.val_type == 0x7B) {
+                try tmp.append(allocator, g.mutability | @as(u8, if (g.source != null) 2 else 0));
+                if (g.source) |source| {
+                    try appendGlobalExpression(&tmp, allocator, source);
+                } else if (g.val_type == 0x7B) {
                     try tmp.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u128, g.init_v128)));
                 } else {
                     try tmp.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(i64, g.init_i64)));

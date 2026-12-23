@@ -1,5 +1,5 @@
-//! Active and passive segments of modules compiled the way `wamrc` and components do it. The spec
-//! tests build their modules in `aot_harness.zig` and compute offsets there.
+//! Initial values of globals, memories and tables of modules compiled the way `wamrc` and components
+//! do it. The spec tests build their modules in `aot_harness.zig` and compute these values there.
 
 const std = @import("std");
 const wamr = @import("wamr");
@@ -141,14 +141,40 @@ test "data offsets from extended constant expressions" {
     try std.testing.expectEqual(0, try instance.call(20));
 }
 
-test "segments that cannot be computed are refused" {
+test "globals of a module that imports one" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    // The arguments select $copy, $sum, $constant, $wide and the imported global.
+    const wat =
+        \\(module (import "e" "g" (global $g i32))
+        \\  (global $constant i32 (i32.const 5))
+        \\  (global $copy i32 (global.get $g))
+        \\  (global $vector v128 (v128.const i32x4 1 2 3 4))
+        \\  (global $sum (mut i32) (i32.sub (global.get $copy) (i32.const 10)))
+        \\  (global $wide i64 (i64.mul (i64.const 3) (i64.const 0x100000001)))
+        \\  (func (export "run") (param i32) (result i32)
+        \\    (global.set $sum (i32.add (global.get $sum) (i32.const 1)))
+        \\    (block (block (block (block (block (br_table 0 1 2 3 4 (local.get 0)))
+        \\      (return (global.get $copy))) (return (global.get $sum))) (return (global.get $constant)))
+        \\      (return (i32.wrap_i64 (i64.shr_u (global.get $wide) (i64.const 32)))))
+        \\    (i32.add (global.get $g) (i32x4.extract_lane 3 (global.get $vector)))))
+    ;
+    var instance: Instance = undefined;
+    try instance.init(wat, .{ .i32 = 3 });
+    defer instance.deinit();
+    for ([_]i32{ 3, -5, 5, 3, 7 }, 0..) |expected, i| try std.testing.expectEqual(expected, try instance.call(@intCast(i)));
+}
+
+test "initializers that cannot be computed are refused" {
     inline for (.{
         .{ error.UnsupportedElementSegment, "(import \"e\" \"r\" (global $r funcref)) (table 1 funcref) (elem (i32.const 0) funcref (global.get $r))" },
         .{ error.UnsupportedElementSegment, "(import \"e\" \"a\" (global $a i32)) (import \"e\" \"b\" (global $b i32)) (table 1 funcref) (func $f) (elem (offset (i32.add (global.get $a) (global.get $b))) func $f)" },
         // Only immutable globals are allowed in an initializer.
         .{ error.UnsupportedDataSegmentOffset, "(import \"e\" \"g\" (global $g (mut i32))) (memory 1) (data (offset (i32.add (global.get $g) (i32.const 1))) \"x\")" },
         .{ error.UnsupportedElementSegment, "(import \"e\" \"g\" (global $g (mut i32))) (table 1 funcref) (func $f) (elem (offset (i32.add (global.get $g) (i32.const 1))) func $f)" },
+        .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"g\" (global $g (mut i32))) (global i32 (i32.sub (global.get $g) (i32.const 1)))" },
         .{ error.UnsupportedDataSegmentOffset, "(memory i64 1) (data (i64.const 0) \"x\")" },
+        .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"r\" (global $r funcref)) (global funcref (global.get $r))" },
+        .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"a\" (global $a i32)) (global i32 (i32.mul (global.get $a) (global.get $a)))" },
         .{ error.UnsupportedDataSegmentOffset, "(import \"e\" \"a\" (global $a i32)) (import \"e\" \"b\" (global $b i32)) (memory 1) (data (offset (i32.add (global.get $a) (global.get $b))) \"x\")" },
     }) |case| {
         const wasm = try assemble("(module " ++ case[1] ++ ")");

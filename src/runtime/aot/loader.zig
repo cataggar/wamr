@@ -109,6 +109,8 @@ pub const AotGlobalInit = struct {
     mutability: u8,
     init_i64: i64 = 0,
     init_v128: u128 = 0,
+    /// Where the value comes from if it depends on an imported global.
+    source: ?link_values.GlobalExpression = null,
 };
 
 /// An element segment parsed from the AOT element section.
@@ -791,10 +793,14 @@ fn parseGlobalSection(reader: *BinaryReader, section_size: u32, module: *AotModu
 
     for (0..count) |i| {
         const val_type = try reader.readByte();
-        const mutability = try reader.readByte();
+        const flags = try reader.readByte();
+        if (flags > 3) return error.InvalidSection;
         var init_i64: i64 = 0;
         var init_v128: u128 = 0;
-        if (val_type == 0x7B) {
+        var source: ?link_values.GlobalExpression = null;
+        if (flags & 2 != 0) {
+            source = try readGlobalExpression(reader, try reader.readU32Le());
+        } else if (val_type == 0x7B) {
             const init_bytes = try reader.readBytes(16);
             init_v128 = std.mem.readInt(u128, init_bytes[0..16], .little);
         } else {
@@ -803,9 +809,10 @@ fn parseGlobalSection(reader: *BinaryReader, section_size: u32, module: *AotModu
         }
         inits[i] = .{
             .val_type = val_type,
-            .mutability = mutability,
+            .mutability = flags & 1,
             .init_i64 = init_i64,
             .init_v128 = init_v128,
+            .source = source,
         };
     }
 

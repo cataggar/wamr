@@ -655,41 +655,14 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         });
     }
 
-    // Build global entries in wasm-flat order (imported globals first, then
-    // local globals) so codegen offsets match runtime storage.
-    var global_entries: std.ArrayList(emit_aot.GlobalEntry) = .empty;
-    defer global_entries.deinit(allocator);
-    var tmp_globals: std.ArrayList(*wamr.types.GlobalInstance) = .empty;
-    defer {
-        for (tmp_globals.items) |g| allocator.destroy(g);
-        tmp_globals.deinit(allocator);
-    }
-    for (module.imports) |imp| {
-        if (imp.kind != .global) continue;
-        const gt = imp.global_type orelse continue;
-        const val = defaultZeroValue(gt.val_type);
-        const gi = try allocator.create(wamr.types.GlobalInstance);
-        gi.* = .{ .global_type = gt, .value = val };
-        try tmp_globals.append(allocator, gi);
-        try global_entries.append(allocator, .{
-            .val_type = @backingInt(gt.val_type),
-            .mutability = if (gt.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        });
-    }
-    for (module.globals) |g| {
-        const val = wamr.instance.evalInitExpr(g.init_expr, tmp_globals.items, null) catch defaultZeroValue(g.global_type.val_type);
-        const gi = try allocator.create(wamr.types.GlobalInstance);
-        gi.* = .{ .global_type = g.global_type, .value = val };
-        try tmp_globals.append(allocator, gi);
-        try global_entries.append(allocator, .{
-            .val_type = @backingInt(g.global_type.val_type),
-            .mutability = if (g.global_type.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        });
-    }
+    const global_entries = initial_values.globalEntries() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.UnsupportedGlobalInitializer => {
+            std.debug.print("Error: a global has an unsupported initializer\n", .{});
+            std.process.exit(1);
+        },
+    };
+    defer allocator.free(global_entries);
 
     // Build element segment entries. Each entry owns a freshly-allocated
     // `func_indices` slice (borrowed by `emit_aot.emit` for the duration of
@@ -782,7 +755,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         if (data_segs.items.len > 0) data_segs.items else null,
         if (import_entries.items.len > 0) import_entries.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,
-        if (global_entries.items.len > 0) global_entries.items else null,
+        if (global_entries.len > 0) global_entries else null,
         if (elem_entries.items.len > 0) elem_entries.items else null,
         module.start_function,
         if (func_type_entries.items.len > 0) func_type_entries.items else null,
@@ -895,40 +868,6 @@ fn loadCacheCompat(
         return null;
     }
     return cache;
-}
-
-fn defaultZeroValue(vt: wamr.types.ValType) wamr.types.Value {
-    return switch (vt) {
-        .i32 => .{ .i32 = 0 },
-        .i64 => .{ .i64 = 0 },
-        .f32 => .{ .f32 = 0 },
-        .f64 => .{ .f64 = 0 },
-        .v128 => .{ .v128 = 0 },
-        .funcref => .{ .funcref = null },
-        .externref => .{ .externref = null },
-        .nonfuncref => .{ .nonfuncref = null },
-        .nonexternref => .{ .nonexternref = null },
-        else => .{ .i64 = 0 },
-    };
-}
-
-fn valueToI64(v: wamr.types.Value) i64 {
-    return switch (v) {
-        .i32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .i64 => |x| x,
-        .f32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .f64 => |x| @as(i64, @bitCast(x)),
-        .funcref, .nonfuncref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        .externref, .nonexternref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        else => 0,
-    };
-}
-
-fn valueToV128(v: wamr.types.Value) u128 {
-    return switch (v) {
-        .v128 => |x| x,
-        else => 0,
-    };
 }
 
 fn writeStdout(io: std.Io, text: []const u8) void {

@@ -33,7 +33,6 @@ const emit_aot = @import("../compiler/emit_aot.zig");
 const initializers = @import("../compiler/initializers.zig");
 const name_section_mod = @import("../runtime/common/name_section.zig");
 const core_types = @import("../runtime/common/types.zig");
-const interp_instance = @import("../runtime/interpreter/instance.zig");
 const config = @import("../config.zig");
 const aot_bisect = @import("../compiler/aot_bisect.zig");
 const codegen_cache = @import("../compiler/codegen_cache.zig");
@@ -59,6 +58,7 @@ pub const PrecompileError = control.Error || error{
     UnsupportedFrameAttributionTarget,
     UnsupportedDataSegmentOffset,
     UnsupportedElementSegment,
+    UnsupportedGlobalInitializer,
     UnsupportedNativeFeature,
     UnsupportedOptions,
 };
@@ -981,49 +981,6 @@ pub fn setupLazyJit(
     return driver;
 }
 
-// ── Global / element entry builders ─────────────────────────────────────
-//
-// Mirrors `src/compiler/main.zig`'s `runCompile` so the in-process AOT
-// compile produces the same `.cwasm` layout the on-disk path does. The
-// helpers here are deliberately self-contained (no cross-imports of
-// file-private functions in `compiler/main.zig`) to keep this fix
-// surgical; the duplication can be deduplicated in a follow-up by
-// hoisting them into `emit_aot.zig` or a new shared file.
-
-fn defaultZeroValue(vt: core_types.ValType) core_types.Value {
-    return switch (vt) {
-        .i32 => .{ .i32 = 0 },
-        .i64 => .{ .i64 = 0 },
-        .f32 => .{ .f32 = 0 },
-        .f64 => .{ .f64 = 0 },
-        .v128 => .{ .v128 = 0 },
-        .funcref => .{ .funcref = null },
-        .externref => .{ .externref = null },
-        .nonfuncref => .{ .nonfuncref = null },
-        .nonexternref => .{ .nonexternref = null },
-        else => .{ .i64 = 0 },
-    };
-}
-
-fn valueToI64(v: core_types.Value) i64 {
-    return switch (v) {
-        .i32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .i64 => |x| x,
-        .f32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .f64 => |x| @as(i64, @bitCast(x)),
-        .funcref, .nonfuncref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        .externref, .nonexternref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        else => 0,
-    };
-}
-
-fn valueToV128(v: core_types.Value) u128 {
-    return switch (v) {
-        .v128 => |x| x,
-        else => 0,
-    };
-}
-
 /// Hex-encode a sha256 digest into a fresh allocator-owned string.
 fn hexSha256(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -1686,43 +1643,12 @@ pub fn emitModuleToCwasm(
         tag_entries.append(ea, .{ .type_idx = type_idx }) catch return error.OutOfMemory;
     }
 
-    var global_entries: std.ArrayList(emit_aot.GlobalEntry) = .empty;
-    var tmp_globals: std.ArrayList(*core_types.GlobalInstance) = .empty;
-    defer {
-        for (tmp_globals.items) |g| allocator.destroy(g);
-        tmp_globals.deinit(allocator);
-    }
-    for (module.imports) |imp| {
-        if (imp.kind != .global) continue;
-        const gt = imp.global_type orelse continue;
-        const val = defaultZeroValue(gt.val_type);
-        const gi = allocator.create(core_types.GlobalInstance) catch return error.OutOfMemory;
-        gi.* = .{ .global_type = gt, .value = val };
-        tmp_globals.append(allocator, gi) catch return error.OutOfMemory;
-        global_entries.append(ea, .{
-            .val_type = @backingInt(gt.val_type),
-            .mutability = if (gt.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        }) catch return error.OutOfMemory;
-    }
-    for (module.globals) |g| {
-        const val = if (comptime config.unikraft_jit) switch (g.init_expr) {
-            .i32_const => |v| core_types.Value{ .i32 = v },
-            .i64_const => |v| core_types.Value{ .i64 = v },
-            .f32_const => |v| core_types.Value{ .f32 = v },
-            .f64_const => |v| core_types.Value{ .f64 = v },
+    const global_entries = try initial_values.globalEntries();
+    if (comptime config.unikraft_jit) {
+        for (module.globals) |global| switch (global.init_expr) {
+            .i32_const, .i64_const, .f32_const, .f64_const => {},
             else => return error.UnsupportedNativeFeature,
-        } else interp_instance.evalInitExpr(g.init_expr, tmp_globals.items, null) catch defaultZeroValue(g.global_type.val_type);
-        const gi = allocator.create(core_types.GlobalInstance) catch return error.OutOfMemory;
-        gi.* = .{ .global_type = g.global_type, .value = val };
-        tmp_globals.append(allocator, gi) catch return error.OutOfMemory;
-        global_entries.append(ea, .{
-            .val_type = @backingInt(g.global_type.val_type),
-            .mutability = if (g.global_type.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        }) catch return error.OutOfMemory;
+        };
     }
 
     var elem_entries: std.ArrayList(emit_aot.ElemEntry) = .empty;
@@ -1760,7 +1686,7 @@ pub fn emitModuleToCwasm(
         if (data_segs.items.len > 0) data_segs.items else null,
         if (imports.items.len > 0) imports.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,
-        if (global_entries.items.len > 0) global_entries.items else null,
+        if (global_entries.len > 0) global_entries else null,
         if (elem_entries.items.len > 0) elem_entries.items else null,
         module.start_function,
         if (func_type_entries.items.len > 0) func_type_entries.items else null,
