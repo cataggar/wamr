@@ -28,7 +28,9 @@ pub const HttpInstance = struct {
     ) anyerror!HttpInstance {
         const gpa = adapter.allocator;
         const arena = try gpa.create(std.heap.ArenaAllocator);
-        arena.* = .init(gpa);
+        // `gpa` does not reuse all memory of earlier instances, so a component that
+        // traps often would make the server grow.
+        arena.* = .init(std.heap.page_allocator);
         errdefer {
             arena.deinit();
             gpa.destroy(arena);

@@ -389,48 +389,83 @@ test "GOAWAY after a trap tells which HTTP/2 requests the component did not see"
     }
 }
 
-test "serve continues with a new instance after a trap" {
-    if (comptime !aot_harness.can_exec_aot or builtin.os.tag == .windows) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const http_wasm = @embedFile("cross_core_trap_http");
-    var precompiled = try aot_compile.precompileComponentInMemory(gpa, http_wasm, .{});
-    defer precompiled.deinit();
-    var options = precompiled.instantiationOptions();
-    options.aot_only = true;
+/// `wamr serve` with the component http.wasm in a thread.
+const Server = struct {
+    address: std.Io.net.IpAddress,
+    precompiled: aot_compile.InMemoryPrecompiled,
+    allocator: std.mem.Allocator,
+    requests: usize,
+    thread: std.Thread = undefined,
+    result: anyerror!void = {},
 
-    const address = blk: {
+    const wasm = @embedFile("cross_core_trap_http");
+
+    fn init(allocator: std.mem.Allocator, requests: usize) !Server {
+        const io = std.testing.io;
         const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
         var probe = try any.listen(io, .{});
         defer probe.deinit(io);
-        break :blk probe.socket.address;
-    };
-    const Server = struct {
-        address: std.Io.net.IpAddress,
-        options: wamr.component_core_backend.Options,
-        result: anyerror!void = {},
-
-        fn run(self: *@This()) void {
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena.deinit();
-            var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(std.testing.allocator);
-            defer adapter.deinit();
-            self.result = wamr.wasi_cli_adapter.serveHttpComponentBytes(http_wasm, arena.allocator(), &adapter, .{
-                .listen_address = self.address,
-                .max_requests = 4,
-            }, self.options);
-        }
-    };
-    var server = Server{ .address = address, .options = options };
-    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
-    // An instance lets its first request through and traps at the second one.
-    for ([_][]const u8{ "did not set response", "trapped", "did not set response", "trapped" }) |expected| {
-        const response = try request(address, gpa);
-        defer gpa.free(response);
-        try std.testing.expect(std.mem.indexOf(u8, response, expected) != null);
+        return .{
+            .address = probe.socket.address,
+            .precompiled = try aot_compile.precompileComponentInMemory(std.testing.allocator, wasm, .{}),
+            .allocator = allocator,
+            .requests = requests,
+        };
     }
-    thread.join();
-    try server.result;
+
+    fn start(self: *Server) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *Server) void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(self.allocator);
+        defer adapter.deinit();
+        var options = self.precompiled.instantiationOptions();
+        options.aot_only = true;
+        self.result = wamr.wasi_cli_adapter.serveHttpComponentBytes(wasm, arena.allocator(), &adapter, .{
+            .listen_address = self.address,
+            .max_requests = self.requests,
+        }, options);
+    }
+
+    /// An instance lets its first request through and traps at the second one.
+    fn trap(self: *const Server) !void {
+        for ([_][]const u8{ "did not set response", "trapped" }) |expected| {
+            const response = try request(self.address, std.testing.allocator);
+            defer std.testing.allocator.free(response);
+            try std.testing.expect(std.mem.indexOf(u8, response, expected) != null);
+        }
+    }
+
+    fn deinit(self: *Server) !void {
+        self.thread.join();
+        self.precompiled.deinit();
+        try self.result;
+    }
+};
+
+test "serve continues with a new instance after a trap" {
+    if (comptime !aot_harness.can_exec_aot or builtin.os.tag == .windows) return error.SkipZigTest;
+    var server = try Server.init(std.testing.allocator, 4);
+    try server.start();
+    for (0..2) |_| try server.trap();
+    try server.deinit();
+}
+
+test "serve returns the memory of a replaced instance to the system" {
+    if (comptime !aot_harness.can_exec_aot or builtin.os.tag == .windows) return error.SkipZigTest;
+    // The allocator of `wamr` does not reuse all memory that it gets back. This one
+    // reuses nothing, so its size is all that the server ever took from it.
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const traps = 20;
+    var server = try Server.init(memory.allocator(), 2 * traps);
+    try server.start();
+    for (0..traps) |_| try server.trap();
+    try server.deinit();
+    try std.testing.expect(memory.queryCapacity() < traps * 64 * 1024);
 }
 
 fn request(address: std.Io.net.IpAddress, allocator: std.mem.Allocator) ![]u8 {
