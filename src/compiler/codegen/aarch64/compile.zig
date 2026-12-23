@@ -13955,11 +13955,11 @@ test "iconst suppress (#523): out-of-imm12 constant keeps its MOVZ" {
     const param = func.newVReg();
     const k = func.newVReg();
     const sum = func.newVReg();
-    // 0x1_0001 doesn't fit imm12 nor imm12<<12 — encodeAddSubImm returns
-    // null, the consumer falls through to reg/reg ADD which reads `k`
-    // as a real register, so the iconst must materialize.
+    // 0x1_2345 fits neither imm12 nor imm12<<12, so ADD reads `k` from a
+    // register. It takes MOVZ and MOVK: neither MOVN nor a logical immediate
+    // yields it.
     try block.append(.{ .op = .{ .local_get = 0 }, .dest = param, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 0x1_0001 }, .dest = k, .type = .i32 });
+    try block.append(.{ .op = .{ .iconst_32 = 0x1_2345 }, .dest = k, .type = .i32 });
     try block.append(.{ .op = .{ .add = .{ .lhs = param, .rhs = k } }, .dest = sum, .type = .i32 });
     try block.append(.{ .op = .{ .ret = sum } });
 
@@ -21113,5 +21113,6 @@ test {
     _ = fp_emit;
     _ = fp_lower;
     _ = @import("frame_reuse.zig");
+    _ = @import("int_const.zig");
     _ = @import("../float_vregs.zig");
 }

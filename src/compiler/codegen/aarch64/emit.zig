@@ -5,6 +5,7 @@
 //! than x86-64's variable-length encoding.
 
 const std = @import("std");
+const int_const = @import("int_const.zig");
 const fp_emit = @import("fp_emit.zig");
 const FrameReuse = @import("frame_reuse.zig").FrameReuse;
 const peephole = @import("peephole.zig");
@@ -598,21 +599,13 @@ pub const CodeBuffer = struct {
             (@as(u32, imm16) << 5) | rd.encoding());
     }
 
-    /// Load a 32-bit immediate into Xd (MOVZ, possibly + MOVK).
+    /// Set Xd to the zero-extended 32-bit value.
     pub fn movImm32(self: *CodeBuffer, rd: Reg, val: i32) !void {
-        const uval: u32 = @bitCast(val);
-        const lo: u16 = @truncate(uval);
-        const hi: u16 = @truncate(uval >> 16);
-        try self.movz(rd, lo, 0);
-        if (hi != 0) try self.movk(rd, hi, 1);
+        try int_const.materialize(self, rd, @as(u32, @bitCast(val)));
     }
 
-    /// Load a 64-bit immediate into Xd (MOVZ + up to 3 MOVK).
     pub fn movImm64(self: *CodeBuffer, rd: Reg, val: u64) !void {
-        try self.movz(rd, @truncate(val), 0);
-        if (val >> 16 != 0) try self.movk(rd, @truncate(val >> 16), 1);
-        if (val >> 32 != 0) try self.movk(rd, @truncate(val >> 32), 2);
-        if (val >> 48 != 0) try self.movk(rd, @truncate(val >> 48), 3);
+        try int_const.materialize(self, rd, val);
     }
 
     // ── Control Flow ────────────────────────────────────────────────
