@@ -36,7 +36,7 @@ pub const Xmm = enum(u4) {
 
 // ── Encoding primitives ───────────────────────────────────────────────
 
-inline fn emitRex(code: *CodeBuffer, w: bool, r_ext: bool, x_ext: bool, b_ext: bool) !void {
+pub inline fn emitRex(code: *CodeBuffer, w: bool, r_ext: bool, x_ext: bool, b_ext: bool) !void {
     if (!w and !r_ext and !x_ext and !b_ext) return;
     const byte: u8 = 0x40 |
         (if (w) @as(u8, 0x08) else 0) |
@@ -46,11 +46,11 @@ inline fn emitRex(code: *CodeBuffer, w: bool, r_ext: bool, x_ext: bool, b_ext: b
     try code.emitByte(byte);
 }
 
-inline fn emitModrm(code: *CodeBuffer, mod: u2, reg: u3, rm: u3) !void {
+pub inline fn emitModrm(code: *CodeBuffer, mod: u2, reg: u3, rm: u3) !void {
     try code.emitByte((@as(u8, mod) << 6) | (@as(u8, reg) << 3) | rm);
 }
 
-fn emitMemDisp(code: *CodeBuffer, reg_field: u3, base: Reg, disp: i32) !void {
+pub fn emitMemDisp(code: *CodeBuffer, reg_field: u3, base: Reg, disp: i32) !void {
     const base_low = base.low3();
     const needs_sib = (base_low == 4); // rsp or r12
     if (disp == 0 and base_low != 5) { // not rbp or r13
@@ -67,7 +67,7 @@ fn emitMemDisp(code: *CodeBuffer, reg_field: u3, base: Reg, disp: i32) !void {
     }
 }
 
-fn emitMemSIBDisp(code: *CodeBuffer, reg_field: u3, base: Reg, index: Reg, disp: i32) !void {
+pub fn emitMemSIBDisp(code: *CodeBuffer, reg_field: u3, base: Reg, index: Reg, disp: i32) !void {
     std.debug.assert(index != .rsp);
     const base_low = base.low3();
     const sib: u8 = (@as(u8, index.low3()) << 3) | base_low;

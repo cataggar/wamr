@@ -1,7 +1,7 @@
 //! Per-instruction register constraints for the x86-64 split allocator.
 //!
 //! `traits` is the single description of which allocatable registers an
-//! emitter in `compile.zig` / `simd*.zig` may write besides
+//! emitter in `compile.zig` / `fp_lower.zig` / `simd*.zig` may write besides
 //! its destination. It is deliberately deny-by-default: an op that is not
 //! listed is assumed to use every shared scratch register while reading its
 //! operands and while writing its result. Moving an op into the permissive
@@ -106,7 +106,8 @@ const SimdKind = union(enum) {
     memory: bool,
 };
 
-/// Vector ops. Their temporaries are registers this bank never allocates.
+/// Vector ops. Their emitters take temporaries only from the registers that
+/// are never allocated.
 fn simdKind(op: ir.Inst.Op) SimdKind {
     return switch (op) {
         .v128_const,
@@ -188,6 +189,11 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
     const tmp = env.mask(&.{ .r10, .r11 });
     const float = inst.type == .f32 or inst.type == .f64;
     const opaque_op: Traits = .{ .scratch = tmp, .late = .all };
+    switch (simdKind(inst.op)) {
+        .none => {},
+        .compute => return .{},
+        .memory => |bounds_known| return if (bounds_known or env.guard_page_bounds_elision) .{} else opaque_op,
+    }
     return switch (inst.op) {
         .iconst_32,
         .iconst_64,
@@ -196,11 +202,47 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         .br,
         .br_if,
         .parallel_copy,
+        .local_get,
+        .local_set,
+        .ret,
+        .memory_size,
+        .call_result,
         => .{},
-        .local_get, .local_set, .ret, .memory_size => if (inst.type == .v128) opaque_op else .{},
 
-        .add, .mul, .@"and", .@"or", .xor => if (float or inst.type == .v128) opaque_op else .{ .reuse = .any },
-        .sub => if (float or inst.type == .v128) opaque_op else .{ .late = .rhs, .reuse = .lhs },
+        // Float operands and results rarely are in this bank at all.
+        .add, .mul, .@"and", .@"or", .xor => if (float) .{} else .{ .reuse = .any },
+        .sub => if (float) .{} else .{ .late = .rhs, .reuse = .lhs },
+        .f_neg,
+        .f_abs,
+        .f_sqrt,
+        .f_ceil,
+        .f_floor,
+        .f_trunc,
+        .f_nearest,
+        .f_min,
+        .f_max,
+        .f_copysign,
+        .f_eq,
+        .f_ne,
+        .f_lt,
+        .f_gt,
+        .f_le,
+        .f_ge,
+        .demote_f64,
+        .promote_f32,
+        .convert_i32_s,
+        .convert_i32_u,
+        .convert_i64_s,
+        .convert_i64_u,
+        .trunc_f32_s,
+        .trunc_f32_u,
+        .trunc_f64_s,
+        .trunc_f64_u,
+        .trunc_sat_f32_s,
+        .trunc_sat_f32_u,
+        .trunc_sat_f64_s,
+        .trunc_sat_f64_u,
+        => .{},
         .shl, .shr_s, .shr_u, .rotl, .rotr => |b| .{ .reuse = if (consts.get(b.rhs) != null) .lhs else .none },
         .clz, .ctz, .popcnt => .{},
         .wrap_i64,
@@ -214,7 +256,7 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         .eqz => .{},
         .eq, .ne, .lt_s, .lt_u, .gt_s, .gt_u, .le_s, .le_u, .ge_s, .ge_u => .{},
         .lea => .{},
-        .select => if (inst.type == .v128) opaque_op else .{ .reuse = .any },
+        .select => .{ .reuse = .any },
         .global_get, .global_set, .table_size, .ref_func => .{ .scratch = env.mask(&.{.r10}) },
 
         .load => |ld| if ((ld.bounds_known or env.guard_page_bounds_elision) and ld.offset <= std.math.maxInt(i32))
@@ -228,7 +270,7 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
 
         // rdx:rax is the implicit dividend; r11 stages INT64_MIN.
         .div_s, .div_u, .rem_s, .rem_u => if (float)
-            opaque_op
+            .{}
         else
             .{ .scratch = tmp | env.mask(&.{.rdx}), .late = .all },
 
@@ -282,8 +324,8 @@ fn xmmTraits(env: *const Env, inst: ir.Inst) Traits {
         .atomic_wait,
         => .{ .clobber = env.call_clobbered },
 
-        // Any overlap is fine, but computing into the register of the right
-        // operand takes an extra copy.
+        // `fp_lower.zig` accepts any overlap, but computing into the register
+        // of the right operand takes an extra copy.
         .add, .sub, .mul, .div_s, .f_min, .f_max => .{ .late = .rhs, .reuse = .lhs },
         .f_neg,
         .f_abs,

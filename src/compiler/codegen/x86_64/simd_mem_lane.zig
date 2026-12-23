@@ -7,31 +7,27 @@ const regalloc = @import("../../ir/regalloc.zig");
 const emit = @import("emit.zig");
 const se = @import("simd_emit.zig");
 const abi = @import("simd_abi.zig");
+const fp_emit = @import("fp_emit.zig");
+const fp_regs = @import("fp_regs.zig");
 
 const Xmm = se.Xmm;
 const Reg = emit.Reg;
 
-pub const BoundsCheckFn = *const fn (*emit.CodeBuffer, u64) anyerror!void;
-
 pub const MemCtx = struct {
-    scalar_alloc: *const regalloc.AllocResult,
+    scalar: *const abi.ScalarCtx,
     v128_alloc: *const regalloc.AllocResult,
-    const_vals: *const std.AutoHashMap(ir.VReg, i64),
-    clean_u32_vregs: *const std.AutoHashMap(ir.VReg, void),
-    guard_page_bounds_elision: bool,
-    emit_bounds_check: BoundsCheckFn,
 };
 
-const MemAddr = union(enum) {
+pub const MemAddr = union(enum) {
     /// `[r15 + disp]`
     direct: i32,
     /// `[r15 + index + disp]`
     sib: struct { index: Reg, disp: i32 },
 };
 
-fn prepareMemAddr(
+pub fn prepareMemAddr(
     code: *emit.CodeBuffer,
-    ctx: *const MemCtx,
+    ctx: *const abi.ScalarCtx,
     base: ir.VReg,
     offset: u32,
     access_size: u8,
@@ -47,7 +43,7 @@ fn prepareMemAddr(
             }
         }
     }
-    const base_reg = try abi.useScalar(code, ctx.scalar_alloc, ctx.const_vals, base, .rax);
+    const base_reg = try abi.useScalar(code, ctx.alloc, ctx.const_vals, base, .rax);
     const idx_reg: Reg = if (elide_bounds and offset <= 0x7FFF_FFFF and ctx.clean_u32_vregs.contains(base))
         base_reg
     else blk: {
@@ -62,8 +58,8 @@ fn prepareMemAddr(
         return .{ .sib = .{ .index = idx_reg, .disp = @intCast(offset) } };
     }
     if (idx_reg != .rax) try code.movRegReg32(.rax, idx_reg);
-    try code.movRegImm64(.r10, @as(u64, offset));
-    try code.addRegReg(.rax, .r10);
+    try code.movRegImm64(.rcx, @as(u64, offset));
+    try code.addRegReg(.rax, .rcx);
     return .{ .sib = .{ .index = .rax, .disp = 0 } };
 }
 
@@ -85,7 +81,7 @@ fn storeScalarMem(code: *emit.CodeBuffer, addr: MemAddr, src: Reg, size: u8) !vo
 
 pub fn emitV128Load(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128Mem, ctx: *const MemCtx) !void {
     const dest = inst.dest orelse return;
-    const addr = try prepareMemAddr(code, ctx, ld.base, ld.offset, 16, ld.bounds_known, ld.checked_end);
+    const addr = try prepareMemAddr(code, ctx.scalar, ld.base, ld.offset, 16, ld.bounds_known, ld.checked_end);
     const dr = abi.destV128(ctx.v128_alloc, dest, abi.v128_tmp0);
     switch (addr) {
         .direct => |d| try se.movdquLoad(code, dr, .r15, d),
@@ -96,18 +92,18 @@ pub fn emitV128Load(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128Mem, 
 
 pub fn emitV128LoadSplat(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128LoadSplat, ctx: *const MemCtx) !void {
     const dest = inst.dest orelse return;
-    const addr = try prepareMemAddr(code, ctx, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
+    const addr = try prepareMemAddr(code, ctx.scalar, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
     const dr = abi.destV128(ctx.v128_alloc, dest, abi.v128_tmp0);
     switch (ld.width) {
         .i8x16 => {
-            try loadScalarMem(code, .r10, addr, 1);
-            try se.movdFromGpr(code, dr, .r10);
+            try loadScalarMem(code, .rax, addr, 1);
+            try se.movdFromGpr(code, dr, .rax);
             try se.pxor(code, abi.v128_tmp1, abi.v128_tmp1);
             try se.pshufb(code, dr, abi.v128_tmp1);
         },
         .i16x8 => {
-            try loadScalarMem(code, .r10, addr, 2);
-            try se.movdFromGpr(code, dr, .r10);
+            try loadScalarMem(code, .rax, addr, 2);
+            try se.movdFromGpr(code, dr, .rax);
             try se.pshuflw(code, dr, dr, 0x00);
             try se.pshufd(code, dr, dr, 0x00);
         },
@@ -131,7 +127,7 @@ pub fn emitV128LoadSplat(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128
 
 pub fn emitV128LoadZero(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128LoadZero, ctx: *const MemCtx) !void {
     const dest = inst.dest orelse return;
-    const addr = try prepareMemAddr(code, ctx, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
+    const addr = try prepareMemAddr(code, ctx.scalar, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
     const dr = abi.destV128(ctx.v128_alloc, dest, abi.v128_tmp0);
     switch (ld.width) {
         .i32 => switch (addr) {
@@ -148,7 +144,7 @@ pub fn emitV128LoadZero(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128L
 
 pub fn emitV128LoadExtend(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128LoadExtend, ctx: *const MemCtx) !void {
     const dest = inst.dest orelse return;
-    const addr = try prepareMemAddr(code, ctx, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
+    const addr = try prepareMemAddr(code, ctx.scalar, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
     const dr = abi.destV128(ctx.v128_alloc, dest, abi.v128_tmp0);
     const op_byte: u8 = switch (ld.src_width) {
         .i8x8 => if (ld.sign == .signed) 0x20 else 0x30,
@@ -164,22 +160,22 @@ pub fn emitV128LoadExtend(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V12
 
 pub fn emitV128LoadLane(code: *emit.CodeBuffer, inst: ir.Inst, ld: ir.Inst.V128LoadLane, ctx: *const MemCtx) !void {
     const dest = inst.dest orelse return;
-    const addr = try prepareMemAddr(code, ctx, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
-    try loadScalarMem(code, .r10, addr, ld.accessSize());
+    const addr = try prepareMemAddr(code, ctx.scalar, ld.base, ld.offset, ld.accessSize(), ld.bounds_known, ld.checked_end);
+    try loadScalarMem(code, .rax, addr, ld.accessSize());
     const vec_x = try abi.useV128(code, ctx.v128_alloc, ld.vector, abi.v128_tmp0);
     const dr = abi.destV128(ctx.v128_alloc, dest, abi.v128_tmp0);
     try se.movdqa(code, dr, vec_x);
     switch (ld.width) {
-        .i8 => try se.pinsrb(code, dr, .r10, @intCast(ld.lane)),
-        .i16 => try se.pinsrw(code, dr, .r10, @intCast(ld.lane)),
-        .i32 => try se.pinsrd(code, dr, .r10, @intCast(ld.lane)),
-        .i64 => try se.pinsrq(code, dr, .r10, @intCast(ld.lane)),
+        .i8 => try se.pinsrb(code, dr, .rax, @intCast(ld.lane)),
+        .i16 => try se.pinsrw(code, dr, .rax, @intCast(ld.lane)),
+        .i32 => try se.pinsrd(code, dr, .rax, @intCast(ld.lane)),
+        .i64 => try se.pinsrq(code, dr, .rax, @intCast(ld.lane)),
     }
     try abi.writeDefV128(code, ctx.v128_alloc, dest, dr);
 }
 
 pub fn emitV128Store(code: *emit.CodeBuffer, st: ir.Inst.V128Store, ctx: *const MemCtx) !void {
-    const addr = try prepareMemAddr(code, ctx, st.base, st.offset, 16, st.bounds_known, st.checked_end);
+    const addr = try prepareMemAddr(code, ctx.scalar, st.base, st.offset, 16, st.bounds_known, st.checked_end);
     const val_x = try abi.useV128(code, ctx.v128_alloc, st.val, abi.v128_tmp0);
     switch (addr) {
         .direct => |d| try se.movdquStore(code, .r15, d, val_x),
@@ -188,15 +184,15 @@ pub fn emitV128Store(code: *emit.CodeBuffer, st: ir.Inst.V128Store, ctx: *const 
 }
 
 pub fn emitV128StoreLane(code: *emit.CodeBuffer, st: ir.Inst.V128StoreLane, ctx: *const MemCtx) !void {
-    const addr = try prepareMemAddr(code, ctx, st.base, st.offset, st.accessSize(), st.bounds_known, st.checked_end);
+    const addr = try prepareMemAddr(code, ctx.scalar, st.base, st.offset, st.accessSize(), st.bounds_known, st.checked_end);
     const vec_x = try abi.useV128(code, ctx.v128_alloc, st.vector, abi.v128_tmp0);
     switch (st.width) {
-        .i8 => try se.pextrb(code, .r10, vec_x, @intCast(st.lane)),
-        .i16 => try se.pextrw(code, .r10, vec_x, @intCast(st.lane)),
-        .i32 => try se.pextrd(code, .r10, vec_x, @intCast(st.lane)),
-        .i64 => try se.pextrq(code, .r10, vec_x, @intCast(st.lane)),
+        .i8 => try se.pextrb(code, .rcx, vec_x, @intCast(st.lane)),
+        .i16 => try se.pextrw(code, .rcx, vec_x, @intCast(st.lane)),
+        .i32 => try se.pextrd(code, .rcx, vec_x, @intCast(st.lane)),
+        .i64 => try se.pextrq(code, .rcx, vec_x, @intCast(st.lane)),
     }
-    try storeScalarMem(code, addr, .r10, st.accessSize());
+    try storeScalarMem(code, addr, .rcx, st.accessSize());
 }
 
 // ── Constants, Shuffle, Swizzle ───────────────────────────────────────
@@ -204,7 +200,7 @@ pub fn emitV128StoreLane(code: *emit.CodeBuffer, st: ir.Inst.V128StoreLane, ctx:
 pub fn emitV128ConstInst(code: *emit.CodeBuffer, inst: ir.Inst, val: u128, v128_alloc: *const regalloc.AllocResult) !void {
     const dest = inst.dest orelse return;
     const dr = abi.destV128(v128_alloc, dest, abi.v128_tmp0);
-    try se.emitV128Const(code, dr, val, .r10);
+    try se.emitV128Const(code, dr, val, .rax);
     try abi.writeDefV128(code, v128_alloc, dest, dr);
 }
 
@@ -229,7 +225,7 @@ pub fn emitI8x16Shuffle(code: *emit.CodeBuffer, inst: ir.Inst, sh: ir.Inst.I8x16
     if (uses_l and !uses_r) {
         const lhs_x = try abi.useV128(code, v128_alloc, sh.lhs, abi.v128_tmp0);
         try se.movdqa(code, abi.v128_tmp0, lhs_x);
-        try se.emitV128Const(code, abi.v128_tmp1, mask_l, .r10);
+        try se.emitV128Const(code, abi.v128_tmp1, mask_l, .rax);
         try se.pshufb(code, abi.v128_tmp0, abi.v128_tmp1);
         try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
         return;
@@ -237,7 +233,7 @@ pub fn emitI8x16Shuffle(code: *emit.CodeBuffer, inst: ir.Inst, sh: ir.Inst.I8x16
     if (uses_r and !uses_l) {
         const rhs_x = try abi.useV128(code, v128_alloc, sh.rhs, abi.v128_tmp0);
         try se.movdqa(code, abi.v128_tmp0, rhs_x);
-        try se.emitV128Const(code, abi.v128_tmp1, mask_r, .r10);
+        try se.emitV128Const(code, abi.v128_tmp1, mask_r, .rax);
         try se.pshufb(code, abi.v128_tmp0, abi.v128_tmp1);
         try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
         return;
@@ -245,12 +241,12 @@ pub fn emitI8x16Shuffle(code: *emit.CodeBuffer, inst: ir.Inst, sh: ir.Inst.I8x16
 
     const lhs_x = try abi.useV128(code, v128_alloc, sh.lhs, abi.v128_tmp0);
     try se.movdqa(code, abi.v128_tmp0, lhs_x);
-    try se.emitV128Const(code, abi.v128_tmp2, mask_l, .r10);
+    try se.emitV128Const(code, abi.v128_tmp2, mask_l, .rax);
     try se.pshufb(code, abi.v128_tmp0, abi.v128_tmp2);
 
     const rhs_x = try abi.useV128(code, v128_alloc, sh.rhs, abi.v128_tmp1);
     try se.movdqa(code, abi.v128_tmp1, rhs_x);
-    try se.emitV128Const(code, abi.v128_tmp2, mask_r, .r10);
+    try se.emitV128Const(code, abi.v128_tmp2, mask_r, .rax);
     try se.pshufb(code, abi.v128_tmp1, abi.v128_tmp2);
 
     try se.por(code, abi.v128_tmp0, abi.v128_tmp1);
@@ -263,7 +259,7 @@ pub fn emitI8x16Swizzle(code: *emit.CodeBuffer, inst: ir.Inst, sw: ir.Inst.I8x16
     // 16..255 -> 0x80..0xFF (bit 7 = 1, so PSHUFB outputs 0).
     const idx_x = try abi.useV128(code, v128_alloc, sw.indices, abi.v128_tmp1);
     try se.movdqa(code, abi.v128_tmp1, idx_x);
-    try se.emitSplatU32(code, abi.v128_tmp2, 0x7070_7070, .r10);
+    try se.emitSplatU32(code, abi.v128_tmp2, 0x7070_7070, .rax);
     try se.paddusb(code, abi.v128_tmp1, abi.v128_tmp2);
 
     const vec_x = try abi.useV128(code, v128_alloc, sw.vector, abi.v128_tmp0);
@@ -376,6 +372,12 @@ pub fn emitSimdBitmask(
 
 // ── Splat / Extract Lane / Replace Lane ───────────────────────────────
 
+/// The XMM home of a scalar lane operand, for lane widths that can use it directly.
+fn floatLaneHome(ctx: *const MemCtx, vreg: ir.VReg, lane_bytes: u8) ?Xmm {
+    if (lane_bytes < 4) return null;
+    return fp_regs.xmmOf(ctx.scalar.alloc, vreg);
+}
+
 pub fn emitSplat(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
@@ -384,8 +386,12 @@ pub fn emitSplat(
     ctx: *const MemCtx,
 ) !void {
     const dest = inst.dest orelse return;
-    const src_r = try abi.useScalar(code, ctx.scalar_alloc, ctx.const_vals, val, .r10);
     const dr = abi.destV128(ctx.v128_alloc, dest, abi.v128_tmp0);
+    if (floatLaneHome(ctx, val, lane_bytes)) |src_x| {
+        try se.pshufd(code, dr, src_x, if (lane_bytes == 4) 0x00 else 0x44);
+        return abi.writeDefV128(code, ctx.v128_alloc, dest, dr);
+    }
+    const src_r = try abi.useScalar(code, ctx.scalar.alloc, ctx.scalar.const_vals, val, .rax);
     switch (lane_bytes) {
         1 => {
             try se.movdFromGpr(code, dr, src_r);
@@ -421,17 +427,22 @@ pub fn emitExtractLane(
 ) !void {
     const dest = inst.dest orelse return;
     const vec_x = try abi.useV128(code, ctx.v128_alloc, vec, abi.v128_tmp0);
-    const dr = abi.destScalar(ctx.scalar_alloc, dest);
+    if (floatLaneHome(ctx, dest, lane_bytes)) |dst_x| {
+        if (lane_bytes == 8) return se.pshufd(code, dst_x, vec_x, if (lane == 0) 0x44 else 0xEE);
+        // Zeroes the other lanes: an f32 home is clear above bit 31.
+        return fp_emit.insertps(code, dst_x, vec_x, @intCast(lane), 0, 0b1110);
+    }
+    const dr = abi.destScalar(ctx.scalar.alloc, dest);
     switch (lane_bytes) {
         1 => {
             try se.pextrb(code, dr, vec_x, @intCast(lane));
             if (signed) try se.movsxByteTo32(code, dr, dr);
-            try abi.writeDefScalar(code, ctx.scalar_alloc, dest, dr);
+            try abi.writeDefScalar(code, ctx.scalar.alloc, dest, dr);
         },
         2 => {
             try se.pextrw(code, dr, vec_x, @intCast(lane));
             if (signed) try se.movsxWordTo32(code, dr, dr);
-            try abi.writeDefScalar(code, ctx.scalar_alloc, dest, dr);
+            try abi.writeDefScalar(code, ctx.scalar.alloc, dest, dr);
         },
         4 => {
             if (lane == 0) {
@@ -439,7 +450,7 @@ pub fn emitExtractLane(
             } else {
                 try se.pextrd(code, dr, vec_x, @intCast(lane));
             }
-            try abi.writeDefScalar(code, ctx.scalar_alloc, dest, dr);
+            try abi.writeDefScalar(code, ctx.scalar.alloc, dest, dr);
         },
         8 => {
             if (lane == 0) {
@@ -447,7 +458,7 @@ pub fn emitExtractLane(
             } else {
                 try se.pextrq(code, dr, vec_x, @intCast(lane));
             }
-            try abi.writeDefScalar(code, ctx.scalar_alloc, dest, dr);
+            try abi.writeDefScalar(code, ctx.scalar.alloc, dest, dr);
         },
         else => unreachable,
     }
@@ -464,7 +475,18 @@ pub fn emitReplaceLane(
 ) !void {
     const dest = inst.dest orelse return;
     const vec_x = try abi.useV128(code, ctx.v128_alloc, vec, abi.v128_tmp0);
-    const val_r = try abi.useScalar(code, ctx.scalar_alloc, ctx.const_vals, val, .r10);
+    if (floatLaneHome(ctx, val, lane_bytes)) |val_x| {
+        // Built in a scratch so that `dest` may share a register with `val`.
+        try se.movdqa(code, abi.v128_tmp0, vec_x);
+        if (lane_bytes == 4)
+            try fp_emit.insertps(code, abi.v128_tmp0, val_x, 0, @intCast(lane), 0)
+        else if (lane == 0)
+            try fp_emit.mergeLow64(code, abi.v128_tmp0, val_x)
+        else
+            try se.punpcklqdq(code, abi.v128_tmp0, val_x);
+        return abi.writeDefV128(code, ctx.v128_alloc, dest, abi.v128_tmp0);
+    }
+    const val_r = try abi.useScalar(code, ctx.scalar.alloc, ctx.scalar.const_vals, val, .rax);
     const dr = abi.destV128(ctx.v128_alloc, dest, abi.v128_tmp0);
     try se.movdqa(code, dr, vec_x);
     switch (lane_bytes) {

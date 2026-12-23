@@ -20,7 +20,7 @@ pub fn emitF32x4UnOp(code: *emit.CodeBuffer, inst: ir.Inst, un: ir.Inst.F32x4UnO
         .abs => {
             const src_x = try abi.useV128(code, v128_alloc, un.vector, abi.v128_tmp0);
             const dr = abi.destV128(v128_alloc, dest, abi.v128_tmp0);
-            try se.emitSplatU32(code, abi.v128_tmp1, 0x7FFF_FFFF, .r10);
+            try se.emitSplatU32(code, abi.v128_tmp1, 0x7FFF_FFFF, .rax);
             try se.movdqa(code, dr, src_x);
             try se.pand(code, dr, abi.v128_tmp1);
             try abi.writeDefV128(code, v128_alloc, dest, dr);
@@ -28,7 +28,7 @@ pub fn emitF32x4UnOp(code: *emit.CodeBuffer, inst: ir.Inst, un: ir.Inst.F32x4UnO
         .neg => {
             const src_x = try abi.useV128(code, v128_alloc, un.vector, abi.v128_tmp0);
             const dr = abi.destV128(v128_alloc, dest, abi.v128_tmp0);
-            try se.emitSplatU32(code, abi.v128_tmp1, 0x8000_0000, .r10);
+            try se.emitSplatU32(code, abi.v128_tmp1, 0x8000_0000, .rax);
             try se.movdqa(code, dr, src_x);
             try se.pxor(code, dr, abi.v128_tmp1);
             try abi.writeDefV128(code, v128_alloc, dest, dr);
@@ -46,7 +46,7 @@ pub fn emitF32x4UnOp(code: *emit.CodeBuffer, inst: ir.Inst, un: ir.Inst.F32x4UnO
             try se.roundps(code, abi.v128_tmp0, src_x, imm);
             try se.movdqa(code, abi.v128_mask, abi.v128_tmp0);
             try se.cmpps(code, abi.v128_mask, abi.v128_tmp0, 3); // UNORD
-            try se.emitSplatU32(code, abi.v128_tmp1, 0x7FC0_0000, .r10);
+            try se.emitSplatU32(code, abi.v128_tmp1, 0x7FC0_0000, .rax);
             try se.blendvps(code, abi.v128_tmp0, abi.v128_tmp1);
             try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
         },
@@ -59,7 +59,7 @@ pub fn emitF64x2UnOp(code: *emit.CodeBuffer, inst: ir.Inst, un: ir.Inst.F64x2UnO
         .abs => {
             const src_x = try abi.useV128(code, v128_alloc, un.vector, abi.v128_tmp0);
             const dr = abi.destV128(v128_alloc, dest, abi.v128_tmp0);
-            try se.emitSplatU64(code, abi.v128_tmp1, 0x7FFF_FFFF_FFFF_FFFF, .r10);
+            try se.emitSplatU64(code, abi.v128_tmp1, 0x7FFF_FFFF_FFFF_FFFF, .rax);
             try se.movdqa(code, dr, src_x);
             try se.pand(code, dr, abi.v128_tmp1);
             try abi.writeDefV128(code, v128_alloc, dest, dr);
@@ -67,7 +67,7 @@ pub fn emitF64x2UnOp(code: *emit.CodeBuffer, inst: ir.Inst, un: ir.Inst.F64x2UnO
         .neg => {
             const src_x = try abi.useV128(code, v128_alloc, un.vector, abi.v128_tmp0);
             const dr = abi.destV128(v128_alloc, dest, abi.v128_tmp0);
-            try se.emitSplatU64(code, abi.v128_tmp1, 0x8000_0000_0000_0000, .r10);
+            try se.emitSplatU64(code, abi.v128_tmp1, 0x8000_0000_0000_0000, .rax);
             try se.movdqa(code, dr, src_x);
             try se.pxor(code, dr, abi.v128_tmp1);
             try abi.writeDefV128(code, v128_alloc, dest, dr);
@@ -85,7 +85,7 @@ pub fn emitF64x2UnOp(code: *emit.CodeBuffer, inst: ir.Inst, un: ir.Inst.F64x2UnO
             try se.roundpd(code, abi.v128_tmp0, src_x, imm);
             try se.movdqa(code, abi.v128_mask, abi.v128_tmp0);
             try se.cmppd(code, abi.v128_mask, abi.v128_tmp0, 3); // UNORD
-            try se.emitSplatU64(code, abi.v128_tmp1, 0x7FF8_0000_0000_0000, .r10);
+            try se.emitSplatU64(code, abi.v128_tmp1, 0x7FF8_0000_0000_0000, .rax);
             try se.blendvpd(code, abi.v128_tmp0, abi.v128_tmp1);
             try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
         },
@@ -123,7 +123,7 @@ fn emitFloatMinMax(
         }
         try se.movdqa(code, abi.v128_mask, a_x);
         try se.cmppd(code, abi.v128_mask, b_x, 3); // UNORD
-        try se.emitSplatU64(code, abi.v128_tmp1, 0x7FF8_0000_0000_0000, .r10);
+        try se.emitSplatU64(code, abi.v128_tmp1, 0x7FF8_0000_0000_0000, .rax);
         try se.blendvpd(code, abi.v128_tmp0, abi.v128_tmp1);
     } else {
         if (is_max) {
@@ -137,7 +137,7 @@ fn emitFloatMinMax(
         }
         try se.movdqa(code, abi.v128_mask, a_x);
         try se.cmpps(code, abi.v128_mask, b_x, 3); // UNORD
-        try se.emitSplatU32(code, abi.v128_tmp1, 0x7FC0_0000, .r10);
+        try se.emitSplatU32(code, abi.v128_tmp1, 0x7FC0_0000, .rax);
         try se.blendvps(code, abi.v128_tmp0, abi.v128_tmp1);
     }
     try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
@@ -227,11 +227,11 @@ pub fn emitF32x4ConvertI32x4(
     const src_x = try abi.useV128(code, v128_alloc, op.vector, abi.v128_tmp0);
     try se.movdqa(code, abi.v128_tmp1, src_x);
     try se.psrldImm(code, abi.v128_tmp1, 16);
-    try se.emitSplatU32(code, abi.v128_tmp2, 0x0000_FFFF, .r10);
+    try se.emitSplatU32(code, abi.v128_tmp2, 0x0000_FFFF, .rax);
     try se.movdqa(code, abi.v128_tmp0, src_x);
     try se.pand(code, abi.v128_tmp0, abi.v128_tmp2);
     try se.cvtdq2ps(code, abi.v128_tmp1, abi.v128_tmp1);
-    try se.emitSplatU32(code, abi.v128_tmp2, 0x4780_0000, .r10); // 65536.0f
+    try se.emitSplatU32(code, abi.v128_tmp2, 0x4780_0000, .rax); // 65536.0f
     try se.mulps(code, abi.v128_tmp1, abi.v128_tmp2);
     try se.cvtdq2ps(code, abi.v128_tmp0, abi.v128_tmp0);
     try se.addps(code, abi.v128_tmp0, abi.v128_tmp1);
@@ -252,9 +252,9 @@ pub fn emitF64x2ConvertLowI32x4(
     // u32 -> f64: build (2^52 + u32) directly in IEEE f64 bits, then subtract 2^52.
     const src_x = try abi.useV128(code, v128_alloc, op.vector, abi.v128_tmp0);
     try se.movdqa(code, abi.v128_tmp0, src_x);
-    try se.emitSplatU32(code, abi.v128_tmp1, 0x4330_0000, .r10);
+    try se.emitSplatU32(code, abi.v128_tmp1, 0x4330_0000, .rax);
     try se.punpckldq(code, abi.v128_tmp0, abi.v128_tmp1);
-    try se.emitSplatU64(code, abi.v128_tmp1, 0x4330_0000_0000_0000, .r10);
+    try se.emitSplatU64(code, abi.v128_tmp1, 0x4330_0000_0000_0000, .rax);
     try se.subpd(code, abi.v128_tmp0, abi.v128_tmp1);
     try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
 }
@@ -287,7 +287,7 @@ fn emitTruncSatF32x4S(code: *emit.CodeBuffer, dest: ir.VReg, vector: ir.VReg, v1
     try se.pand(code, abi.v128_tmp0, abi.v128_tmp1); // NaN -> +0.0
 
     // Lanes >= 2^31 produce 0x8000_0000 from CVTTPS2DQ; XOR with all-1s flips to 0x7FFF_FFFF.
-    try se.emitSplatU32(code, abi.v128_tmp2, 0x4F00_0000, .r10); // 2^31
+    try se.emitSplatU32(code, abi.v128_tmp2, 0x4F00_0000, .rax); // 2^31
     try se.cmpps(code, abi.v128_tmp2, abi.v128_tmp0, 2); // LE: 2^31 <= tmp0
     try se.cvttps2dq(code, abi.v128_tmp0, abi.v128_tmp0);
     try se.pxor(code, abi.v128_tmp0, abi.v128_tmp2);
@@ -300,7 +300,7 @@ fn emitTruncSatF32x4U(code: *emit.CodeBuffer, dest: ir.VReg, vector: ir.VReg, v1
     try se.pxor(code, abi.v128_tmp1, abi.v128_tmp1);
     try se.maxps(code, abi.v128_tmp0, abi.v128_tmp1); // NaN and <= 0.0 -> +0.0
 
-    try se.emitSplatU32(code, abi.v128_tmp1, 0x4F00_0000, .r10); // 2^31
+    try se.emitSplatU32(code, abi.v128_tmp1, 0x4F00_0000, .rax); // 2^31
     try se.movdqa(code, abi.v128_tmp2, abi.v128_tmp1);
     try se.cmpps(code, abi.v128_tmp2, abi.v128_tmp0, 2); // 2^31 <= tmp0
     try se.movdqa(code, abi.v128_tmp3, abi.v128_tmp1);
@@ -308,10 +308,10 @@ fn emitTruncSatF32x4U(code: *emit.CodeBuffer, dest: ir.VReg, vector: ir.VReg, v1
     try se.movdqa(code, abi.v128_mask, abi.v128_tmp0); // save clamped x for >= 2^32 test
     try se.subps(code, abi.v128_tmp0, abi.v128_tmp3);
     try se.cvttps2dq(code, abi.v128_tmp0, abi.v128_tmp0);
-    try se.emitSplatU32(code, abi.v128_tmp1, 0x8000_0000, .r10);
+    try se.emitSplatU32(code, abi.v128_tmp1, 0x8000_0000, .rax);
     try se.pand(code, abi.v128_tmp2, abi.v128_tmp1);
     try se.pxor(code, abi.v128_tmp0, abi.v128_tmp2);
-    try se.emitSplatU32(code, abi.v128_tmp1, 0x4F80_0000, .r10); // 2^32
+    try se.emitSplatU32(code, abi.v128_tmp1, 0x4F80_0000, .rax); // 2^32
     try se.cmpps(code, abi.v128_tmp1, abi.v128_mask, 2); // 2^32 <= x
     try se.por(code, abi.v128_tmp0, abi.v128_tmp1);
     try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
@@ -324,7 +324,7 @@ fn emitTruncSatF64x2SZero(code: *emit.CodeBuffer, dest: ir.VReg, vector: ir.VReg
     try se.movdqa(code, abi.v128_tmp0, src_x);
     try se.pand(code, abi.v128_tmp0, abi.v128_tmp1); // NaN -> +0.0
     // Clamp upper bound to i32.MAX (2147483647.0); CVTTPD2DQ saturates < -2^31 to i32.MIN and zeroes high 64 bits.
-    try se.emitSplatU64(code, abi.v128_tmp1, 0x41DF_FFFF_FFC0_0000, .r10);
+    try se.emitSplatU64(code, abi.v128_tmp1, 0x41DF_FFFF_FFC0_0000, .rax);
     try se.minpd(code, abi.v128_tmp0, abi.v128_tmp1);
     try se.cvttpd2dq(code, abi.v128_tmp0, abi.v128_tmp0);
     try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
@@ -335,10 +335,10 @@ fn emitTruncSatF64x2UZero(code: *emit.CodeBuffer, dest: ir.VReg, vector: ir.VReg
     try se.movdqa(code, abi.v128_tmp0, src_x);
     try se.pxor(code, abi.v128_tmp1, abi.v128_tmp1);
     try se.maxpd(code, abi.v128_tmp0, abi.v128_tmp1); // NaN and <= 0.0 -> +0.0
-    try se.emitSplatU64(code, abi.v128_tmp1, 0x41EF_FFFF_FFE0_0000, .r10); // 4294967295.0 (u32.MAX)
+    try se.emitSplatU64(code, abi.v128_tmp1, 0x41EF_FFFF_FFE0_0000, .rax); // 4294967295.0 (u32.MAX)
     try se.minpd(code, abi.v128_tmp0, abi.v128_tmp1);
     try se.roundpd(code, abi.v128_tmp0, abi.v128_tmp0, 0x0B); // trunc toward 0
-    try se.emitSplatU64(code, abi.v128_tmp1, 0x4330_0000_0000_0000, .r10); // 2^52
+    try se.emitSplatU64(code, abi.v128_tmp1, 0x4330_0000_0000_0000, .rax); // 2^52
     try se.addpd(code, abi.v128_tmp0, abi.v128_tmp1); // low 32 bits of each f64 lane == exact u32
     try se.pshufd(code, abi.v128_tmp0, abi.v128_tmp0, 0x08); // pack dwords [0, 2] into low 64 bits
     try se.movqReg(code, abi.v128_tmp0, abi.v128_tmp0); // zero high 64 bits
@@ -489,7 +489,7 @@ pub fn emitSimdRelaxedTernary(
             try se.movdqa(code, abi.v128_tmp0, b_x);
             const a_x = if (op.a == op.b) abi.v128_tmp0 else try abi.useV128(code, v128_alloc, op.a, abi.v128_tmp1);
             try se.pmaddubsw(code, abi.v128_tmp0, a_x);
-            try se.emitSplatU32(code, abi.v128_tmp1, 0x0001_0001, .r10);
+            try se.emitSplatU32(code, abi.v128_tmp1, 0x0001_0001, .rax);
             try se.pmaddwd(code, abi.v128_tmp0, abi.v128_tmp1);
             const c_x = try abi.useV128(code, v128_alloc, op.c, abi.v128_tmp1);
             try se.paddd(code, abi.v128_tmp0, c_x);
