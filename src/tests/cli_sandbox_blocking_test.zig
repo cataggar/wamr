@@ -818,11 +818,10 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
     const pcs = [_]wamr.component_core_backend.PrecompiledCore{
         .{ .module_idx = 0, .cwasm_bytes = cwasm, .core_wasm = &spin_core },
     };
-    const inst = try wamr.component_instance.instantiateWithOptions(&component, testing.allocator, .{
+    const options: wamr.component_instance.Options = .{
         .precompiled_cores = &pcs,
         .aot_only = true,
-    });
-    defer inst.deinit();
+    };
 
     // Minimal valid RFC 9113 h2c prior-knowledge client request:
     //   preface + empty SETTINGS + HEADERS(stream=1, END_STREAM|END_HEADERS, GET / http localhost)
@@ -833,6 +832,8 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
 
     // Case 1: HTTP/2 per-request fuel exhaustion -> 503 "fuel exhausted\n"
     {
+        const inst = try wamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
+        defer inst.deinit();
         var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
         defer adapter.deinit();
         adapter.http_request_fuel = 300;
@@ -845,6 +846,8 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
 
     // Case 2: HTTP/2 per-request timeout -> 504 "request timed out\n"
     {
+        const inst = try wamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
+        defer inst.deinit();
         var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
         defer adapter.deinit();
         adapter.http_request_fuel = null;
@@ -854,14 +857,18 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
         defer out_stream.deinit(testing.allocator);
         adapter.serveOneHttpConnectionStream(inst, "wasi:http/incoming-handler@0.2.6/handle", &in_stream, &out_stream);
         try testing.expect(std.mem.indexOf(u8, out_stream.getBufferContents(), "request timed out\n") != null);
+
+        // The timeout is a trap: it ends this instance, but not the process.
+        try testing.expect(inst.hasTrapped());
+        if (comptime wamr.config.lib_wasi_threads) {
+            try testing.expect(!inst.thread_manager.isProcessTerminating());
+        }
     }
 
-    // Case 3: A timed-out request must NOT permanently poison the shared
-    // ComponentInstance or its thread_manager for subsequent requests.
-    if (comptime wamr.config.lib_wasi_threads) {
-        try testing.expect(!inst.thread_manager.isProcessTerminating());
-    }
+    // Case 3: the instance that replaces the timed-out one serves the next request.
     {
+        const inst = try wamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
+        defer inst.deinit();
         var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
         defer adapter.deinit();
         adapter.http_request_fuel = 300;

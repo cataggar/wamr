@@ -663,6 +663,9 @@ pub const ComponentInstance = struct {
     /// `deinit()` path. `ComponentInstance.deinit` walks this slice
     /// before tearing down its own state. (Issue #355.)
     sub_instances: []?*ComponentInstance = &.{},
+    parent: ?*ComponentInstance = null,
+    /// Set on the outermost component, see `markTrapped`.
+    trapped: std.atomic.Value(bool) = .init(false),
     /// Forwarding-`HostFunc` contexts owned by THIS instance — i.e. the
     /// instance whose `imports` map borrows them. Created during
     /// `linkImports` when wiring sub-component imports back to a parent
@@ -1291,6 +1294,20 @@ pub const ComponentInstance = struct {
         }
     }
 
+    /// A trap stops guest code at an arbitrary point, so no component of the tree
+    /// may be entered again. The embedder has to instantiate it anew.
+    pub fn markTrapped(self: *const ComponentInstance) void {
+        @constCast(self.outermost()).trapped.store(true, .release);
+    }
+
+    pub fn hasTrapped(self: *const ComponentInstance) bool {
+        return self.outermost().trapped.load(.acquire);
+    }
+
+    fn outermost(self: *const ComponentInstance) *const ComponentInstance {
+        return if (self.parent) |parent| parent.outermost() else self;
+    }
+
     pub fn isSandboxCancelled(self: *const ComponentInstance) bool {
         return self.sandbox_cancelled.load(.acquire);
     }
@@ -1620,15 +1637,8 @@ pub const ComponentInstance = struct {
         return null;
     }
 
-    /// AOT analogue of `reallocOwner`. Walks `core_instances` looking
-    /// for an `aot_inst` that exports `cabi_realloc`. Required because
-    /// fully-precompiled components have no interp `module_inst` on any
-    /// `core_instances` entry, and `hostAllocGuest`'s interp fallback
-    /// otherwise returns null — surfacing as `error.IoError` from
-    /// `getEnvironment` / `read-via-stream` / any other adapter that
-    /// must materialise a host-built `list` / `string` into guest
-    /// memory before lowering. Pairs with the canon-lower-aot
-    /// dispatcher widening in this PR (issue #707).
+    /// AOT analogue of `reallocOwner`. Fully precompiled components have no
+    /// interpreter instance that could own `cabi_realloc` (issue #707).
     fn reallocOwnerAot(self: *const ComponentInstance) ?*aot_runtime.AotInstance {
         for (self.core_instances) |entry| {
             const ai = entry.aot_inst orelse continue;
@@ -1650,7 +1660,7 @@ pub const ComponentInstance = struct {
             defer env.destroy();
             var frame: executor.CallFrame = .{ .interp = executor.InterpFrame.init(env) };
             defer frame.deinit();
-            return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch null;
+            return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch self.reallocFailed(&frame);
         }
 
         if (self.realloc_env_owner != owner) {
@@ -1661,7 +1671,12 @@ pub const ComponentInstance = struct {
         const env = self.realloc_env orelse return null;
         var frame: executor.CallFrame = .{ .interp = executor.InterpFrame.init(env) };
         defer frame.deinit();
-        return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch null;
+        return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch self.reallocFailed(&frame);
+    }
+
+    fn reallocFailed(self: *const ComponentInstance, frame: *const call_frame_mod.CallFrame) ?u32 {
+        if (frame.guestTrapped()) self.markTrapped();
+        return null;
     }
 
     pub const AcquiredCallEnv = struct {
@@ -1744,7 +1759,7 @@ pub const ComponentInstance = struct {
                             .aot = call_frame_mod.AotFrame.init(t.ai, self.allocator),
                         };
                         defer frame.deinit();
-                        return executor.callRealloc(&frame, t.local_idx, 0, 0, a, size) catch null;
+                        return executor.callRealloc(&frame, t.local_idx, 0, 0, a, size) catch self.reallocFailed(&frame);
                     },
                     .interp => |t| {
                         return self.callInterpRealloc(t.mi, t.local_idx, a, size);
@@ -1766,7 +1781,7 @@ pub const ComponentInstance = struct {
             const aot_call_frame = @import("call_frame.zig");
             var frame: executor.CallFrame = .{ .aot = aot_call_frame.AotFrame.init(ai, self.allocator) };
             defer frame.deinit();
-            return executor.callRealloc(&frame, CoreFuncIdxLocal.from(realloc_idx), 0, 0, a, size) catch null;
+            return executor.callRealloc(&frame, CoreFuncIdxLocal.from(realloc_idx), 0, 0, a, size) catch self.reallocFailed(&frame);
         }
         const realloc_owner = self.reallocOwner() orelse return null;
         const realloc_local = realloc_owner.getExportFunc("cabi_realloc") orelse return null;
@@ -2255,18 +2270,9 @@ pub const ComponentInstance = struct {
                             // registry to the forwarding ctx as-is, the cross-
                             // memory rewriter's `valTypeHasPtrLen` walks the
                             // outer indexspace at the local index and gets back
-                            // garbage (e.g. the keyvault repro's tcgc.compile
-                            // result type — `result<string,string>` — resolved
-                            // through the OUTER registry to an `.instance`
-                            // TypeDef and `needs_rewrite` came back `false`).
-                            // That caused the lifted string ptr — which points
-                            // into TCGC's 31 MiB memory — to never get
-                            // translated into the caller's (codegen-cli's)
-                            // 22 MiB memory; canon-lift validation then tripped
-                            // and the AOT dispatcher returned a sentinel that
-                            // the guest tried to JSON.parse as a `len`, leading
-                            // to the `unreachable` crash. (#743 / sibling of
-                            // #719 / #729 — same instance-type-local index bug.)
+                            // garbage, so a lifted string ptr into the callee's
+                            // memory was not translated into the caller's
+                            // (#743 / sibling of #719 / #729).
                             //
                             // Build a per-trampoline extension that materializes
                             // the instance body's local type space at an absolute
@@ -3735,18 +3741,12 @@ pub fn instantiateWithOptions(
                         // path keeps handling them.
                         continue;
                     }
-                    // Propagate the parent's instantiation options
-                    // (precompiled_cores, aot_only) into the sub-
-                    // component so composed components produced by
-                    // `wabt component compose -d` — whose actual cores
-                    // live inside nested sub-components — pick up the
-                    // precompiled artifacts that `wamr run` emits for
-                    // them. `PrecompiledCore.component` scopes each
-                    // entry to a specific (sub-)component pointer so
-                    // sibling sub-components don't collide on shared
-                    // local `module_idx` values. (#662 phase D)
+                    // `PrecompiledCore.component` scopes the entries of
+                    // `precompiled_cores` to one (sub-)component each, so
+                    // siblings do not collide on `module_idx`. (#662 phase D)
                     subs[i] = instantiateWithOptions(subcomp, allocator, inst.options) catch
                         return error.SubComponentInstantiateFailed;
+                    subs[i].?.parent = inst;
                 },
             }
         }

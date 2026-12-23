@@ -168,6 +168,8 @@ pub const ExecutionError = error{
     Trap,
     ExecutionTimedOut,
     ThreadCancellationUnavailable,
+    /// Guest code of this component tree trapped before.
+    CannotEnterInstance,
     /// AOT-backed core hit a canon-ABI shape this PR doesn't yet
     /// support — only scalar primitive params and a single scalar
     /// result land on the fast path; compound types, memory-spilled
@@ -1392,6 +1394,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
     host_task_context: ?*anyopaque,
     allocator: Allocator,
 ) ExecutionError!void {
+    if (owner_inst.hasTrapped()) return error.CannotEnterInstance;
     if (exported.core_instance_idx >= owner_inst.core_instances.len)
         return error.CoreInstanceNotAvailable;
     const core_entry = owner_inst.core_instances[exported.core_instance_idx];
@@ -1448,6 +1451,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
         }
         frame.deinit();
     }
+    errdefer if (frame.guestTrapped()) owner_inst.markTrapped();
     const thread_ctx = frameThreadContext(&frame);
     var frame_context_scope = enterFrameThreadContext(&frame);
     defer frame_context_scope.deinit();
@@ -1814,6 +1818,7 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
 ) ExecutionError!void {
     out_status.* = 0;
 
+    if (owner_inst.hasTrapped()) return error.CannotEnterInstance;
     if (exported.core_instance_idx >= owner_inst.core_instances.len)
         return error.CoreInstanceNotAvailable;
     const core_entry = owner_inst.core_instances[exported.core_instance_idx];
@@ -1875,6 +1880,7 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
         }
         frame.deinit();
     }
+    errdefer if (frame.guestTrapped()) owner_inst.markTrapped();
     const thread_ctx = frameThreadContext(&frame);
     // Nested lifts must resolve canon task state from this frame, not from an
     // outer AOT call that happens to be active on the same native thread.
@@ -6275,6 +6281,7 @@ fn executeAsyncLiftCallback(
     host_task_context: ?*anyopaque,
     allocator: Allocator,
 ) ExecutionError!u32 {
+    if (owner_inst.hasTrapped()) return error.CannotEnterInstance;
     var owned_env: ?*ExecEnv = null;
     var callback_local: CoreFuncIdxLocal = undefined;
     var frame: CallFrame = blk: {
@@ -6312,6 +6319,7 @@ fn executeAsyncLiftCallback(
         if (owned_env) |env| env.destroy();
         frame.deinit();
     }
+    errdefer if (frame.guestTrapped()) owner_inst.markTrapped();
     const thread_ctx = frameThreadContext(&frame);
     // The callback can target a different AOT instance than the suspended
     // lift; install that frame before any canon builtin re-enters the host.
@@ -10583,9 +10591,14 @@ fn coreValueToFlatSlot(v: core_types.Value) u64 {
     };
 }
 
+/// Interpreter counterpart of `dispatchAotComponentTrampoline`.
 pub fn componentTrampoline(env_opaque: *anyopaque, ctx_opaque: ?*anyopaque) core_runtime_types.HostFnError!void {
-    const env: *ExecEnv = @ptrCast(@alignCast(env_opaque));
     const ctx: *ComponentTrampolineCtx = @ptrCast(@alignCast(ctx_opaque.?));
+    try runComponentTrampoline(@ptrCast(@alignCast(env_opaque)), ctx);
+    if (ctx.comp_inst.hasTrapped()) return error.Trap;
+}
+
+fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runtime_types.HostFnError!void {
     var context_scope = env.thread_context.enter();
     defer context_scope.deinit();
     const allocator = ctx.comp_inst.allocator;
@@ -11476,6 +11489,7 @@ fn dispatchAotCanonBuiltin(
         taskManagerFor(dispatch_thread_ctx),
         ctx.comp_inst.allocator,
     );
+    if (ctx.comp_inst.hasTrapped()) return error.CannotEnterInstance;
     return frame.finish(lowered_sig, regs);
 }
 
@@ -11764,7 +11778,19 @@ fn dispatchAotAsyncComponentTrampoline(
     return @as(u64, packAsyncLowerStatus(ctx.comp_inst, handle));
 }
 
+/// Run a lowered import. A host function may hide the trap of guest code that it
+/// ran, but the caller belongs to the same component tree and must end as well.
 fn dispatchAotComponentTrampoline(
+    ctx: *const ComponentTrampolineCtx,
+    lowered_sig: host_trampolines.LoweredSig,
+    regs: []const u64,
+    caller_vmctx: ?u64,
+) !u64 {
+    const result = try runAotComponentTrampoline(ctx, lowered_sig, regs, caller_vmctx);
+    return if (ctx.comp_inst.hasTrapped()) error.CannotEnterInstance else result;
+}
+
+fn runAotComponentTrampoline(
     ctx: *const ComponentTrampolineCtx,
     lowered_sig: host_trampolines.LoweredSig,
     regs: []const u64,
@@ -12154,6 +12180,7 @@ pub fn canonBuiltinTrampoline(env_opaque: *anyopaque, ctx_opaque: ?*anyopaque) c
         };
         return error.Trap;
     };
+    if (ctx.comp_inst.hasTrapped()) return error.Trap;
 }
 
 // ── Trampoline tests ────────────────────────────────────────────────────────

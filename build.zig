@@ -2733,7 +2733,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     cross_core_trap_module.addImport("wamr", lib_module);
-    for ([_][]const u8{ "cores", "components" }) |name| {
+    for ([_][]const u8{ "cores", "components", "http" }) |name| {
         cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.wasm", .{name})),
         });

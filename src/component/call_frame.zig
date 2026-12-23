@@ -76,6 +76,9 @@ pub const FrameError = error{
 /// and `interp.executeFunction` into the abstraction.
 pub const InterpFrame = struct {
     env: *ExecEnv,
+    /// Set when a guest call failed.
+    last_error: ?anyerror = null,
+    entered: bool = false,
 
     pub fn init(env: *ExecEnv) InterpFrame {
         return .{ .env = env };
@@ -129,7 +132,11 @@ pub const InterpFrame = struct {
         self.env.pushI32(@bitCast(old_size)) catch return error.StackOverflow;
         self.env.pushI32(@bitCast(alignment)) catch return error.StackOverflow;
         self.env.pushI32(@bitCast(new_size)) catch return error.StackOverflow;
-        interp.executeFunction(self.env, realloc_idx.value()) catch return error.ReallocFailed;
+        self.entered = true;
+        interp.executeFunction(self.env, realloc_idx.value()) catch |err| {
+            self.last_error = err;
+            return error.ReallocFailed;
+        };
         const result = self.env.popI32() catch return error.StackUnderflow;
         return @bitCast(result);
     }
@@ -148,7 +155,11 @@ pub const InterpFrame = struct {
     ) FrameError!void {
         _ = param_types;
         _ = result_types;
-        interp.executeFunction(self.env, func_idx.value()) catch return error.TrapInCoreFunction;
+        self.entered = true;
+        interp.executeFunction(self.env, func_idx.value()) catch |err| {
+            self.last_error = err;
+            return error.TrapInCoreFunction;
+        };
     }
 };
 
@@ -176,8 +187,10 @@ pub const AotFrame = struct {
     results_heap: bool = false,
     result_cursor: usize = 0,
     allocator: Allocator,
-    /// Set when the last `executeCore` failed.
+    /// Set when a guest call failed.
     last_error: ?aot_runtime.ScalarCallError = null,
+    /// Set when a guest call returned.
+    entered: bool = false,
 
     pub fn init(ai: *aot_runtime.AotInstance, allocator: Allocator) AotFrame {
         return .{
@@ -188,7 +201,7 @@ pub const AotFrame = struct {
         };
     }
 
-    /// Why the last `executeCore` failed, or null if whoever set the limit, the
+    /// Why the last guest call failed, or null if whoever set the limit, the
     /// deadline or the exit code reports it.
     pub fn trapDescription(self: *const AotFrame) ?[]const u8 {
         const err = self.last_error orelse return null;
@@ -298,7 +311,11 @@ pub const AotFrame = struct {
             &result_types,
             &args,
             &rbuf,
-        ) catch return error.ReallocFailed;
+        ) catch |err| {
+            self.last_error = err;
+            return error.ReallocFailed;
+        };
+        self.entered = true;
         return switch (rres[0]) {
             .i32 => |x| @bitCast(x),
             else => error.ReallocFailed,
@@ -355,6 +372,7 @@ pub const AotFrame = struct {
             self.last_error = err;
             return error.TrapInCoreFunction;
         };
+        self.entered = true;
 
         // Reset args for the next call (e.g. a subsequent post_return).
         self.inline_arg_len = 0;
@@ -427,6 +445,16 @@ pub const CallFrame = union(enum) {
         return switch (self.*) {
             .interp => |*f| f.realloc(realloc_idx, old_ptr, old_size, alignment, new_size),
             .aot => |*f| f.realloc(realloc_idx, old_ptr, old_size, alignment, new_size),
+        };
+    }
+
+    /// Whether a lifted call that fails now has to count as a trap: everything
+    /// after the first guest call does. Cancelling a task ends its guest call
+    /// too, but the instance stays usable.
+    pub fn guestTrapped(self: *const CallFrame) bool {
+        return switch (self.*) {
+            .interp => |f| f.entered and (f.last_error == null or f.last_error.? != error.ThreadCancelled),
+            .aot => |f| if (f.last_error) |err| err == error.WasmTrap else f.entered,
         };
     }
 

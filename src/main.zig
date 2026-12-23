@@ -1065,7 +1065,9 @@ fn loadComponentManifestOrPrint(
                     .jit_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map),
                     .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
                     .osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map),
-                    .lazy_jit = comptime wamr.config.lazy_jit and builtin.cpu.arch == .x86_64,
+                    // Deferred code attaches to one instance only, and a server
+                    // replaces its instance after a trap.
+                    .lazy_jit = (comptime wamr.config.lazy_jit and builtin.cpu.arch == .x86_64) and !std.mem.eql(u8, verb, "serve"),
                     .fuel_points = sandbox.fuel != null,
                     .cancel_points = sandbox.timeout_ms != null,
                 }, cache_session.handle()) catch |err| {

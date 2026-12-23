@@ -25,16 +25,19 @@ const modes = [_]Mode{
 } ++ (if (builtin.cpu.arch == .x86_64) [_]Mode{
     .{ .name = "baseline", .options = .{ .jit_tier = .baseline } },
     .{ .name = "tiered", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1 } },
-} else [_]Mode{}) ++ (if (config.lazy_jit) [_]Mode{
-    .{ .name = "lazy", .options = .{ .pass_preset = .fast, .lazy_jit = true } },
-} else [_]Mode{});
+} else [_]Mode{}) ++
+    // Like `wamr run`, which compiles components lazily on x86_64 only.
+    (if (config.lazy_jit and builtin.cpu.arch == .x86_64) [_]Mode{
+        .{ .name = "lazy", .options = .{ .pass_preset = .fast, .lazy_jit = true } },
+    } else [_]Mode{});
 
 const Fixture = struct {
     arena: *std.heap.ArenaAllocator,
-    precompiled: aot_compile.InMemoryPrecompiled,
+    precompiled: ?aot_compile.InMemoryPrecompiled,
     inst: *ComponentInstance,
 
-    fn init(bytes: []const u8, options: aot_compile.PrecompileOptions) !Fixture {
+    /// Without `options`, every core module runs in the interpreter.
+    fn init(bytes: []const u8, options: ?aot_compile.PrecompileOptions) !Fixture {
         const gpa = std.testing.allocator;
         const arena = try gpa.create(std.heap.ArenaAllocator);
         errdefer gpa.destroy(arena);
@@ -42,14 +45,17 @@ const Fixture = struct {
         errdefer arena.deinit();
         var self = Fixture{
             .arena = arena,
-            .precompiled = try aot_compile.precompileComponentInMemory(gpa, bytes, options),
+            .precompiled = if (options) |o| try aot_compile.precompileComponentInMemory(gpa, bytes, o) else null,
             .inst = undefined,
         };
-        errdefer self.precompiled.deinit();
+        errdefer if (self.precompiled) |*p| p.deinit();
         const component = try arena.allocator().create(wamr.component_types.Component);
         component.* = try wamr.component_loader.load(bytes, arena.allocator());
-        var instantiation = self.precompiled.instantiationOptions();
-        instantiation.aot_only = true;
+        var instantiation: wamr.component_core_backend.Options = .{};
+        if (self.precompiled) |*p| {
+            instantiation = p.instantiationOptions();
+            instantiation.aot_only = true;
+        }
         self.inst = try wamr.component_instance.instantiateWithOptions(component, gpa, instantiation);
         errdefer self.inst.deinit();
         try self.inst.linkImports(.empty);
@@ -58,7 +64,7 @@ const Fixture = struct {
 
     fn deinit(self: *Fixture) void {
         self.inst.deinit();
-        self.precompiled.deinit();
+        if (self.precompiled) |*p| p.deinit();
         self.arena.deinit();
         std.testing.allocator.destroy(self.arena);
     }
@@ -104,6 +110,7 @@ fn expectTrap(fixture: *Fixture, name: []const u8, reason: TrapReason) !void {
     try std.testing.expectEqual(reason, aot_runtime.lastTrapReason(ai));
     try std.testing.expectEqual(0, after(ai));
     try expectNoActiveCall(fixture.inst);
+    try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
 }
 
 const Case = struct { []const u8, TrapReason };
@@ -194,4 +201,81 @@ test "a trapped core instance has consistent state" {
         try std.testing.expectEqual(7, results[0].i32);
         try std.testing.expectEqual(TrapReason.unknown, aot_runtime.lastTrapReason(ai));
     }
+}
+
+test "the interpreter does not enter a trapped component again either" {
+    if (comptime !config.interp) return error.SkipZigTest;
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ cores_wasm, &.{ "div", "nested", "table" } },
+        .{ components_wasm, &.{ "div", "post", "string", "bad-string" } },
+    }) |fixture_cases| {
+        for (fixture_cases[1]) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.init(fixture_cases[0], null);
+            defer fixture.deinit();
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            try std.testing.expectError(error.TrapInCoreFunction, fixture.call(name));
+            try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+        }
+    }
+}
+
+test "serve continues with a new instance after a trap" {
+    if (comptime !aot_harness.can_exec_aot or builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const http_wasm = @embedFile("cross_core_trap_http");
+    var precompiled = try aot_compile.precompileComponentInMemory(gpa, http_wasm, .{});
+    defer precompiled.deinit();
+    var options = precompiled.instantiationOptions();
+    options.aot_only = true;
+
+    const address = blk: {
+        const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        var probe = try any.listen(io, .{});
+        defer probe.deinit(io);
+        break :blk probe.socket.address;
+    };
+    const Server = struct {
+        address: std.Io.net.IpAddress,
+        options: wamr.component_core_backend.Options,
+        result: anyerror!void = {},
+
+        fn run(self: *@This()) void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(std.testing.allocator);
+            defer adapter.deinit();
+            self.result = wamr.wasi_cli_adapter.serveHttpComponentBytes(http_wasm, arena.allocator(), &adapter, .{
+                .listen_address = self.address,
+                .max_requests = 4,
+            }, self.options);
+        }
+    };
+    var server = Server{ .address = address, .options = options };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    // An instance lets its first request through and traps at the second one.
+    for ([_][]const u8{ "did not set response", "trapped", "did not set response", "trapped" }) |expected| {
+        const response = try request(address, gpa);
+        defer gpa.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, expected) != null);
+    }
+    thread.join();
+    try server.result;
+}
+
+fn request(address: std.Io.net.IpAddress, allocator: std.mem.Allocator) ![]u8 {
+    const io = std.testing.io;
+    const stream = for (0..500) |_| {
+        break address.connect(io, .{ .mode = .stream }) catch {
+            try io.sleep(.fromMilliseconds(10), .awake);
+            continue;
+        };
+    } else return error.ServerNotListening;
+    defer stream.close(io);
+    var writer = stream.writer(io, &.{});
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    var buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &buffer);
+    return reader.interface.allocRemaining(allocator, .limited(4096));
 }

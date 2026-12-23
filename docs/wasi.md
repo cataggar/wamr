@@ -336,6 +336,15 @@ observed after the worker finished.
 Requests with neither a `request-options` budget nor a cancel flag
 still run inline, so the zero-configuration path is unchanged.
 
+#### Component instances on the serve path
+
+`wamr serve` answers requests with one component instance, so state in guest
+globals and memory carries over from one request to the next. A trap ends that
+instance, as the component model requires: the request gets an error response,
+an HTTP/2 connection is closed with GOAWAY, and the next connection is served
+by a new instance. This includes requests that exceed `--timeout` or `--fuel`
+while guest code runs.
+
 #### Client-disconnect handling on the serve path (A8)
 
 `wamr serve` now distinguishes a client hanging up from a server-side

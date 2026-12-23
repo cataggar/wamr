@@ -43,6 +43,7 @@ const ctypes = @import("types.zig");
 const abi = @import("canonical_abi.zig");
 const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
+const HttpInstance = @import("http_instance.zig").HttpInstance;
 const core_backend = @import("core_backend.zig");
 const debugAotEnabled = core_backend.debugAotEnabled;
 const adapter_resource = @import("../shared/adapter_resource.zig");
@@ -31210,6 +31211,11 @@ pub const WasiCliAdapter = struct {
         var continuation_stream_id: ?u31 = null;
 
         while (true) {
+            // Only a request can trap the component.
+            if (last_client_stream_id != 0 and ci.hasTrapped()) {
+                self.sendHttp2Goaway(output, last_client_stream_id, .internal_error, "component trapped");
+                return;
+            }
             const raw_frame = (reader.readHttp2Frame(
                 self.allocator,
                 http2.default_max_frame_size,
@@ -36199,11 +36205,11 @@ pub fn populateWasiProviders(
 /// `opts.aot_only = true` (set by `wamr run`) turns the legacy silent
 /// interp fallback into a typed `error.AotImportUnresolvable` instead
 /// (see issue #644).
-const ComponentWatchdogTarget = struct {
+pub const ComponentWatchdogTarget = struct {
     ci: *ComponentInstance,
     adapter: *WasiCliAdapter,
 
-    fn trigger(ctx: ?*anyopaque) void {
+    pub fn trigger(ctx: ?*anyopaque) void {
         const self: *ComponentWatchdogTarget = @ptrCast(@alignCast(ctx.?));
         self.adapter.sandbox_cancelled.store(true, .release);
         self.ci.requestSandboxCancel();
@@ -36896,74 +36902,19 @@ pub fn serveLoadedHttpComponent(
     if (serve_forever) blockHttpShutdownSignals();
     defer if (serve_forever) disarmHttpShutdown();
 
-    const inst = instance_mod.instantiateWithOptions(
-        component,
-        allocator,
-        opts,
-    ) catch |err| switch (err) {
-        error.AotImportUnresolvable => return error.AotImportUnresolvable,
-        error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
-        error.TableLimitExceeded => return error.TableLimitExceeded,
-        else => return error.InstantiateFailed,
-    };
-    defer inst.deinit();
-
-    if (options.request_fuel != null and !inst.allAotCoresFuelMetered()) return error.UnsupportedFuelArtifact;
-    if (options.request_timeout_ms != null and !inst.allAotCoresHaveCancelPoints()) return error.UnsupportedTimeoutArtifact;
     adapter.http_request_fuel = options.request_fuel;
     adapter.http_request_timeout_ms = options.request_timeout_ms;
-    inst.prepareSandboxRun(options.request_fuel);
-
-    var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
-    defer providers.deinit(adapter.allocator);
-
-    populateWasiProviders(adapter, component, &providers) catch return error.OutOfMemory;
-    {
-        adapter.sandbox_cancelled.store(false, .release);
-        adapter.sandbox_timeout_active.store(options.request_timeout_ms != null, .release);
-        inst.setSandboxTimeoutActive(options.request_timeout_ms != null);
-        var init_target = ComponentWatchdogTarget{ .ci = inst, .adapter = adapter };
-        var init_wd = timeout_watchdog.Watchdog.init(std.Io.Threaded.global_single_threaded.io());
-        init_wd.start(options.request_timeout_ms, ComponentWatchdogTarget.trigger, @ptrCast(&init_target), true) catch {
-            adapter.sandbox_timeout_active.store(false, .release);
-            inst.setSandboxTimeoutActive(false);
-            return error.OutOfMemory;
-        };
-        defer {
-            init_wd.stop();
-            adapter.sandbox_timeout_active.store(false, .release);
-            adapter.sandbox_cancelled.store(false, .release);
-            inst.clearSandboxCancel();
-        }
-        inst.linkImports(providers) catch |err| switch (err) {
-            error.StartFunctionFailed => {
-                init_wd.stop();
-                if (init_wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
-                if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
-                return error.StartTrapped;
-            },
-            else => return error.LinkFailed,
-        };
-    }
-
-    // Mirror the P3 cli/run path so `incoming-handler.handle` can use
-    // `wasi:clocks` timers / cancel propagation while servicing a
-    // request — the http-service fixture's handler does not exercise
-    // either today, but the wiring is essentially free and keeps the
-    // two dispatchers behaviourally aligned. (#570 / #551.)
-    inst.async_event_driver = &WasiCliAdapter.driveAsyncEvents;
-    inst.async_event_driver_ctx = adapter;
-    inst.async_cancel_driver = &WasiCliAdapter.cancelAllPendingTimers;
-    inst.async_future_drop_driver = &WasiCliAdapter.cancelPendingHttpFetchForFuture;
+    var served_instance = try HttpInstance.init(component, adapter, options, opts);
+    defer served_instance.deinit(adapter);
 
     // Prefer the P3 (`@0.3.x`) export when present; fall back to the
     // legacy 0.2 dispatch otherwise. The P3 path goes through
     // `serveOneHttpConnectionP3` → `dispatchHttpHandlerP3` (async-lifted
     // `result<response, error-code>`); the 0.2 path uses the
     // `response-outparam`-based ABI. (#570)
-    const handler_name_p3 = (try findHttpIncomingHandlerExportNameP3(component, inst, allocator));
+    const handler_name_p3 = (try findHttpIncomingHandlerExportNameP3(component, served_instance.inst, allocator));
     const handler_name = handler_name_p3 orelse
-        ((try findHttpIncomingHandlerExportName(component, inst, allocator)) orelse
+        ((try findHttpIncomingHandlerExportName(component, served_instance.inst, allocator)) orelse
             return error.NoIncomingHandlerExport);
     defer allocator.free(handler_name);
     const dispatch_p3 = handler_name_p3 != null;
@@ -37055,10 +37006,17 @@ pub fn serveLoadedHttpComponent(
         {
             defer accepted.close(io);
             if (dispatch_p3) {
-                serveOneHttpConnectionP3(adapter, inst, handler_name, accepted, options.tls_config);
+                serveOneHttpConnectionP3(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
             } else {
-                serveOneHttpConnectionWithTls(adapter, inst, handler_name, accepted, options.tls_config);
+                serveOneHttpConnectionWithTls(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
             }
+        }
+        // Until there is a new instance, every request is answered with an error.
+        if (served_instance.inst.hasTrapped()) {
+            if (HttpInstance.init(component, adapter, options, opts)) |fresh| {
+                served_instance.deinit(adapter);
+                served_instance = fresh;
+            } else |err| std.log.warn("cannot replace the trapped component instance: {s}", .{@errorName(err)});
         }
         served += 1;
     }
