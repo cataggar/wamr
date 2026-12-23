@@ -19,6 +19,7 @@ const View = gpr_split.View;
 const bit = constraints.bit;
 
 pub const Error = error{
+    UnknownRegister,
     ReadOfOmittedConstant,
     OperandNotAtLocation,
     OperandInScratchRegister,
@@ -33,6 +34,7 @@ pub const Error = error{
 };
 
 pub fn check(gpa: std.mem.Allocator, in: gpr_split.Input, p: *const gpr_split.Plan) !void {
+    try checkRegisters(in.env, p);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var c = try Checker.init(arena.allocator(), in, p);
@@ -47,6 +49,41 @@ pub fn check(gpa: std.mem.Allocator, in: gpr_split.Input, p: *const gpr_split.Pl
         @memcpy(c.view, p.initial);
         for (0..in.block_order.len) |oi| try c.checkBlock(oi);
     }
+}
+
+/// Whether the function may use every register that the plan names, also where
+/// no code path reaches it: the emitter indexes its tables with all of them.
+fn checkRegisters(env: *const constraints.Env, p: *const gpr_split.Plan) Error!void {
+    const Known = struct {
+        env: *const constraints.Env,
+
+        fn reg(k: @This(), r: u8) Error!void {
+            if (r >= k.env.regs.len or (k.env.callee_saved | k.env.call_clobbered) & bit(r) == 0) return error.UnknownRegister;
+        }
+
+        fn view(k: @This(), v: View) Error!void {
+            if (v == .reg) try k.reg(v.reg);
+        }
+    };
+    const known: Known = .{ .env = env };
+    if (p.used_regs & ~(env.callee_saved | env.call_clobbered) != 0) return error.UnknownRegister;
+    for (p.initial) |v| try known.view(v);
+    for (p.entry_defs) |r| if (r != gpr_split.no_reg) try known.reg(r);
+    for (p.moves) |m| {
+        try known.view(m.dst);
+        try known.view(m.src);
+    }
+    for (p.edits) |e| switch (e.op) {
+        .view => |v| try known.view(v),
+        .load => |l| try known.reg(l.reg),
+        .store => |st| try known.reg(st.reg),
+        .move => |m| {
+            try known.reg(m.dst);
+            try known.reg(m.src);
+        },
+        .remat => |r| try known.reg(r),
+        .copies => {},
+    };
 }
 
 const VregSet = std.DynamicBitSetUnmanaged;
@@ -681,5 +718,57 @@ test "a loop variable's next value is computed in the variable's location" {
     const latch = func.blocks.items[entry].instructions.items.len + vars.len;
     for (t.plan.edits) |e| {
         if (e.seq == 2 * latch) try testing.expect(e.op != .copies);
+    }
+}
+
+test "a plan that names a register outside the environment is rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var func = ir.IrFunction.init(a, 0, 1, 16);
+    const entry = try func.newBlock();
+    var values: [2]ir.VReg = undefined;
+    try testLoads(&func, entry, &values);
+    const sum = try testBinary(&func, entry, "add", values[0], values[1]);
+    try func.getBlock(entry).append(.{ .op = .{ .ret = sum }, .type = .i64 });
+
+    const t = try TestPlan.init(a, &func, &test_env, &.{0});
+    const in: gpr_split.Input = .{
+        .func = &func,
+        .block_order = t.order,
+        .env = &test_env,
+        .candidates = t.candidates,
+        .const_vals = &t.const_vals,
+        .block_depth = &.{0},
+    };
+    // The register file has indices 0 to 9. Pinning the last one leaves its
+    // index in range but out of reach.
+    var pinned = test_env;
+    pinned.callee_saved &= ~bit(9);
+    for ([_]u8{ 9, 10, 32, 200 }) |r| {
+        const loc: View = .{ .reg = r };
+        const used = t.plan.used_regs | if (r < 32) bit(@intCast(r)) else 0;
+        const initial = try a.dupe(View, t.plan.initial);
+        initial[sum] = loc;
+        const entry_defs = try a.dupe(u8, t.plan.entry_defs);
+        entry_defs[0] = r;
+        const Op = @FieldType(gpr_split.Edit, "op");
+        var bad: [10]gpr_split.Plan = @splat(t.plan);
+        bad[0].initial = initial;
+        bad[1].initial = initial;
+        bad[1].used_regs = used;
+        bad[2].entry_defs = entry_defs;
+        bad[3].moves = &.{.{ .dst = loc, .src = .{ .reg = 0 }, .vreg = sum }};
+        bad[4].moves = &.{.{ .dst = .{ .reg = 0 }, .src = loc, .vreg = sum }};
+        for (bad[5..], [_]Op{
+            .{ .view = loc },
+            .{ .load = .{ .reg = r, .slot = 0 } },
+            .{ .store = .{ .reg = r, .slot = 0 } },
+            .{ .move = .{ .dst = 0, .src = r } },
+            .{ .remat = r },
+        }) |*p, op| p.edits = try a.dupe(gpr_split.Edit, &.{.{ .seq = 0, .vreg = sum, .op = op }});
+        var with_env = in;
+        with_env.env = &pinned;
+        for (&bad) |*p| try testing.expectError(error.UnknownRegister, check(testing.allocator, with_env, p));
     }
 }
