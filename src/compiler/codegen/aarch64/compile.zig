@@ -5754,6 +5754,9 @@ fn destReg(code: *emit.CodeBuffer, reg_map: *RegMap, dest: ir.VReg) !?emit.Reg {
 /// Full-spill-aware dest allocation. Returns a writable register: the
 /// vreg's assigned physreg if any, else `scratch`. Caller must emit
 /// `destCommit` once the result has been written into `info.reg`.
+///
+/// Move coalescing lets a result share the register of an operand that dies
+/// at the same instruction, so read every operand before writing `info.reg`.
 const DestInfo = struct {
     reg: emit.Reg,
     spill_slot: ?u32 = null, // byte offset from spill_base if spilled
@@ -11460,7 +11463,8 @@ fn emitAtomicCmpxchg(
 ) !void {
     // ARMv8.1-A LSE CASAL: one instruction. Rs = expected (input) & old
     // value (output). So we load expected into the dest register and
-    // CASAL updates it in place.
+    // CASAL updates it in place. The replacement moves first because it may
+    // share a register with dest.
     switch (cx.size) {
         1, 2, 4, 8 => {},
         else => return error.UnimplementedAtomicSize,
@@ -11468,13 +11472,13 @@ fn emitAtomicCmpxchg(
     const dest = inst.dest orelse return error.AtomicCmpxchgMissingDest;
     try emitAtomicMemAddr(code, reg_map, cx.base, cx.offset, cx.size);
 
+    const rep_src = try useInto(code, reg_map, cx.replacement, RegMap.tmp2);
+    if (rep_src != RegMap.tmp2) try code.movRegReg(RegMap.tmp2, rep_src);
+
     // info.reg receives `expected`, then CASAL updates it in-place to old.
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
     const exp_src = try useInto(code, reg_map, cx.expected, info.reg);
     if (exp_src != info.reg) try code.movRegReg(info.reg, exp_src);
-
-    const rep_src = try useInto(code, reg_map, cx.replacement, RegMap.tmp2);
-    if (rep_src != RegMap.tmp2) try code.movRegReg(RegMap.tmp2, rep_src);
 
     try code.casAl(info.reg, RegMap.tmp2, RegMap.tmp0, cx.size);
     try destCommit(code, reg_map, info);

@@ -188,3 +188,22 @@ test "AOT values: v128 arguments that trade places" {
         \\(assert_return (invoke "run" (i32.const 1)) (i32.const 12341213))
     );
 }
+
+test "AOT values: cmpxchg whose replacement shares a register with the result" {
+    // The WABT text parser cannot spell atomics, so this is the binary of:
+    //   (module (memory 1 1 shared)
+    //     (func (export "run") (param $x i64) (result i64)
+    //       (drop (call $f (i32.const 0) (local.get $x))) (i64.load (i32.const 0)))
+    //     (func $f (param $p i32) (param $x i64) (result i64) (local $e i64)
+    //       (local.set $e (i64.load offset=8 (local.get $p)))
+    //       (i64.mul (local.get $e) (i64.extend_i32_u (i32.add
+    //         (i32.wrap_i64 (i64.atomic.rmw.cmpxchg (local.get $p) (local.get $e) (local.get $x)))
+    //         (i32.load offset=16 (local.get $p)))))))
+    try expectScriptPasses("cmpxchg",
+        \\(module binary
+        \\  "\00\61\73\6d\01\00\00\00\01\0c\02\60\01\7e\01\7e\60\02\7f\7e\01\7e\03\03\02\00\01\05\04\01\03\01"
+        \\  "\01\07\07\01\03\72\75\6e\00\00\0a\31\02\0e\00\41\00\20\00\10\01\1a\41\00\29\03\00\0b\20\01\01\7e"
+        \\  "\20\00\29\03\08\21\02\20\02\20\00\20\02\20\01\fe\49\03\00\a7\20\00\28\02\10\6a\ad\7e\0b")
+        \\(assert_return (invoke "run" (i64.const 5)) (i64.const 5))
+    );
+}
