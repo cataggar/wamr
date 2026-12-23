@@ -202,6 +202,10 @@ const LazyCallThreadResult = struct {
 
 fn callLazyExportThread(ctx: *const LazyCallThreadCtx, result: *LazyCallThreadResult) void {
     result.want = ctx.input + 1;
+    // Without its own context, a thread borrows the instance's.
+    var context: wamr.execution_context.ThreadExecutionContext = .{};
+    const scope = context.enter();
+    defer scope.deinit();
     ctx.barrier.wait(ThreadCount);
 
     var results_buf: [1]aot_runtime_mod.ScalarResult = undefined;
