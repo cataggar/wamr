@@ -28,14 +28,11 @@ const memory_component = ctypes.Component{
     .exports = &.{},
 };
 
-fn linuxMappingContainsAddress(allocator: std.mem.Allocator, addr: usize) !bool {
+fn linuxMappingContainsAddress(contents: []u8, addr: usize) !bool {
     if (builtin.os.tag != .linux) return true;
 
     const fd = try std.posix.openat(std.posix.AT.FDCWD, "/proc/self/maps", .{}, 0);
     defer _ = std.posix.system.close(fd);
-
-    const contents = try allocator.alloc(u8, 1 << 20);
-    defer allocator.free(contents);
 
     var total: usize = 0;
     while (total < contents.len) {
@@ -70,11 +67,15 @@ test "#648 phase 1: trampoline pool allocates mmap-backed stub slots" {
     if (builtin.os.tag == .windows or (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
+    // Allocated up front: memory mapped after the pool is freed could land on
+    // the address that must be unmapped.
+    const maps_buffer = try allocator.alloc(u8, 1 << 20);
+    defer allocator.free(maps_buffer);
     var pool = try host_trampolines.TrampolinePool.init(allocator);
 
     const base_addr = @intFromPtr(pool.memory.ptr);
     try std.testing.expectEqual(@as(usize, 0), base_addr & (std.heap.page_size_min - 1));
-    try std.testing.expect(try linuxMappingContainsAddress(allocator, base_addr));
+    try std.testing.expect(try linuxMappingContainsAddress(maps_buffer, base_addr));
 
     var fake_component_0: usize = 0x10;
     var fake_component_1: usize = 0x20;
@@ -120,7 +121,7 @@ test "#648 phase 1: trampoline pool allocates mmap-backed stub slots" {
 
     pool.deinit(allocator);
     if (builtin.os.tag == .linux) {
-        try std.testing.expect(!(try linuxMappingContainsAddress(allocator, base_addr)));
+        try std.testing.expect(!(try linuxMappingContainsAddress(maps_buffer, base_addr)));
     }
 }
 
