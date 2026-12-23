@@ -216,55 +216,21 @@ const LimitsResult = struct {
 
 fn readLimitsEx(reader: *BinaryReader) LoadError!LimitsResult {
     const flags = try reader.readByte();
-    const has_max = (flags & 0x01) != 0;
-    const is_shared = (flags & 0x02) != 0;
-    const is_64 = (flags & 0x04) != 0;
-    // Reject unknown flag bits
     if (flags & ~@as(u8, 0x07) != 0) return error.InvalidLimits;
-
-    if (is_64) {
-        const min = try reader.readU64();
-        if (has_max) {
-            const max = try reader.readU64();
-            if (min > max) return error.InvalidLimits;
-            return .{ .limits = .{ .min = min, .max = max }, .is_64 = true, .is_shared = is_shared };
-        }
-        return .{ .limits = .{ .min = min }, .is_64 = true, .is_shared = is_shared };
-    } else {
-        const min = try reader.readU32();
-        if (has_max) {
-            return .{ .limits = .{ .min = min, .max = try reader.readU32() }, .is_64 = false, .is_shared = is_shared };
-        }
-        return .{ .limits = .{ .min = min }, .is_64 = false, .is_shared = is_shared };
-    }
+    const is_64 = flags & 0x04 != 0;
+    // The numbers have 64 bits for every address type.
+    const min = try reader.readU64();
+    const max = if (flags & 0x01 != 0) try reader.readU64() else null;
+    if (min > max orelse min) return error.InvalidLimits;
+    if (!is_64 and (max orelse min) > std.math.maxInt(u32)) return error.InvalidLimits;
+    return .{ .limits = .{ .min = min, .max = max }, .is_64 = is_64, .is_shared = flags & 0x02 != 0 };
 }
 
-fn readLimits(reader: *BinaryReader) LoadError!types.Limits {
-    const result = try readLimitsEx(reader);
-    return result.limits;
-}
-
-fn readTableType(
-    reader: *BinaryReader,
-    allocator: std.mem.Allocator,
-    module: *const types.WasmModule,
-    pending: *Pending,
-) LoadError!types.TableType {
-    const type_count: u32 = @intCast(module.types.len);
-    // A table with an initializer begins with 0x40 0x00.
-    const has_initializer = reader.remaining() > 0 and reader.data[reader.pos] == 0x40;
-    if (has_initializer) {
-        reader.pos += 1;
-        if (try reader.readByte() != 0) return error.InvalidValType;
-    }
-    const element = try readRefType(reader, type_count);
+fn readTableType(reader: *BinaryReader, module: *const types.WasmModule) LoadError!types.TableType {
+    const element = try readRefType(reader, @intCast(module.types.len));
     const limits = try readLimitsEx(reader);
     if (limits.is_shared) return error.InvalidLimits;
-    const init_expr: ?types.InitExpr = if (has_initializer)
-        try parseInitExpr(reader, allocator, pending, .{ .value = element }, module.import_global_count)
-    else
-        null;
-    return .{ .elem_type = element.vt, .limits = limits.limits, .elem_tidx = element.tidx, .init_expr = init_expr, .is_table64 = limits.is_64 };
+    return .{ .elem_type = element.vt, .limits = limits.limits, .elem_tidx = element.tidx, .is_table64 = limits.is_64 };
 }
 
 fn readMemoryType(reader: *BinaryReader) LoadError!types.MemoryType {
@@ -492,7 +458,7 @@ fn readTagType(reader: *BinaryReader, module_types: []const types.FuncType) Load
     return index;
 }
 
-fn parseImportSection(reader: *BinaryReader, allocator: std.mem.Allocator, module: *const types.WasmModule, pending: *Pending) LoadError![]const types.ImportDesc {
+fn parseImportSection(reader: *BinaryReader, allocator: std.mem.Allocator, module: *const types.WasmModule) LoadError![]const types.ImportDesc {
     const count = try reader.readCount();
     if (count == 0) return &.{};
     var imports_list: std.ArrayList(types.ImportDesc) = .empty;
@@ -519,7 +485,7 @@ fn parseImportSection(reader: *BinaryReader, allocator: std.mem.Allocator, modul
 
         switch (kind) {
             .function => imp.func_type_idx = try reader.readU32(),
-            .table => imp.table_type = try readTableType(reader, allocator, module, pending),
+            .table => imp.table_type = try readTableType(reader, module),
             .memory => imp.memory_type = try readMemoryType(reader),
             .global => imp.global_type = try readGlobalType(reader, @intCast(module.types.len)),
             .tag => imp.tag_type_idx = try readTagType(reader, module.types),
@@ -544,7 +510,12 @@ fn parseTableSection(reader: *BinaryReader, allocator: std.mem.Allocator, module
     if (count == 0) return &.{};
     const tables = try allocator.alloc(types.TableType, count);
     for (tables) |*t| {
-        t.* = try readTableType(reader, allocator, module, pending);
+        // A table with an initializer begins with 0x40 0x00.
+        const has_initializer = reader.remaining() > 0 and reader.data[reader.pos] == 0x40;
+        if (has_initializer and !std.mem.eql(u8, try reader.readBytes(2), &.{ 0x40, 0x00 })) return error.InvalidValType;
+        t.* = try readTableType(reader, module);
+        const element: Type = .{ .vt = t.elem_type, .tidx = t.elem_tidx };
+        if (has_initializer) t.init_expr = try parseInitExpr(reader, allocator, pending, .{ .value = element }, module.import_global_count);
     }
     return tables;
 }
@@ -805,7 +776,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
                 }
             },
             .import => {
-                module.imports = try parseImportSection(&section, allocator, &module, &pending);
+                module.imports = try parseImportSection(&section, allocator, &module);
                 for (module.imports) |imp| {
                     switch (imp.kind) {
                         .function => module.import_function_count += 1,
@@ -1993,4 +1964,24 @@ test "a function has at most 2^20 operands at one time" {
     // One more, on the side where the list has grown by whole blocks.
     try body.insertSlice(testing.allocator, 1, &.{ 0x41, 0x00 });
     try testing.expectError(error.OutOfMemory, loadFunction(&type_section, body.items));
+}
+
+test "only a table of the module itself has an initializer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const table = [_]u8{ 0x40, 0x00, 0x70, 0x00, 0x00, 0xD0, 0x70, 0x0B };
+    _ = try load(&(wasm_header ++ [_]u8{ 0x04, 0x09, 0x01 } ++ table), arena.allocator());
+    const imported = wasm_header ++ [_]u8{ 0x02, 0x0C, 0x01, 0x00, 0x00, 0x01 } ++ table;
+    try testing.expectError(error.InvalidValType, load(&imported, arena.allocator()));
+}
+
+test "the numbers of limits have up to 64 bits" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The minimum 0 in six bytes, then 2^32.
+    _ = try load(&(wasm_header ++ [_]u8{ 0x05, 0x08, 0x01, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 }), arena.allocator());
+    for ([_][]const u8{ &.{ 0x05, 0x07, 0x01 }, &.{ 0x04, 0x08, 0x01, 0x70 } }) |section| {
+        const data = try std.mem.concat(arena.allocator(), u8, &.{ &wasm_header, section, &.{ 0x00, 0x80, 0x80, 0x80, 0x80, 0x10 } });
+        try testing.expectError(error.InvalidLimits, load(data, arena.allocator()));
+    }
 }
