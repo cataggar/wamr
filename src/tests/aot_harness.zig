@@ -14,14 +14,12 @@ const builtin = @import("builtin");
 const root = @import("wamr");
 const types = root.types;
 const loader_mod = root.loader;
-const instance_mod = root.instance;
 const sig_registry = root.sig_registry;
 const frontend = root.frontend;
 const passes = root.passes;
 const x86_64_compile = root.x86_64_compile;
 const aarch64_compile = root.aarch64_compile;
 const emit_aot = root.emit_aot;
-const SegmentOffset = root.initializers.SegmentOffset;
 const aot_loader = root.aot_loader;
 const aot_runtime = root.aot_runtime;
 const platform = root.platform;
@@ -341,7 +339,8 @@ pub const Harness = struct {
 
         // `&h.aot_module` is stable for the lifetime of the heap-allocated
         // Harness, so `inst.module` will remain valid until `deinit`.
-        h.inst = aot_runtime.instantiate(&h.aot_module, allocator) catch
+        const imported_globals = importedGlobals(a, &wasm_module, registry) catch return error.OutOfMemory;
+        h.inst = aot_runtime.instantiateWithOverrides(&h.aot_module, allocator, &.{}, &.{}, imported_globals, &.{}, &.{}) catch
             return error.InstantiateFailed;
         errdefer aot_runtime.destroy(h.inst);
 
@@ -379,25 +378,6 @@ pub const Harness = struct {
                 mem_mut[mem_import_idx].release(allocator);
                 shared.retain();
                 mem_mut[mem_import_idx] = shared;
-            }
-        }
-
-        // Swap in shared mutable globals for imported global slots.
-        // The wasm spec requires mutable global imports to alias the
-        // exporter's storage so cross-module mutations are visible.
-        if (registry) |reg| {
-            var glob_import_idx: u32 = 0;
-            for (wasm_module.imports) |imp| {
-                if (imp.kind != .global) continue;
-                defer glob_import_idx += 1;
-                const gt = imp.global_type orelse continue;
-                if (gt.mutability != .mutable) continue;
-                if (glob_import_idx >= h.inst.globals.len) break;
-                const shared = reg.getSharedGlobal(imp.module_name, imp.field_name) orelse continue;
-                const g_mut = @as([]*types.GlobalInstance, @constCast(h.inst.globals));
-                g_mut[glob_import_idx].release(allocator);
-                shared.retain();
-                g_mut[glob_import_idx] = shared;
             }
         }
 
@@ -536,63 +516,6 @@ pub const Harness = struct {
             // table. Now, with the registry populated, write the correct
             // native pointer directly into the per-table backing store.
             patchImportedFuncrefElems(a, h.inst, &wasm_module, reg) catch {};
-        }
-
-        // Apply table fill values (init_expr) for locally-declared tables.
-        // Tables may declare a fill expression like `(table 10 funcref (ref.func $f))`.
-        // patchTables null-initializes all elements; now that funcptrs are
-        // populated we can resolve funcref fill values to native pointers.
-        {
-            var import_table_count2: u32 = 0;
-            for (wasm_module.imports) |imp| {
-                if (imp.kind == .table) import_table_count2 += 1;
-            }
-            for (wasm_module.tables, 0..) |tt, ti| {
-                const tbl_idx = import_table_count2 + @as(u32, @intCast(ti));
-                const init_e = tt.init_expr orelse continue;
-                if (tbl_idx >= h.inst.tables.len) continue;
-                const tbl = h.inst.tables[tbl_idx];
-                // Resolve the fill value to a funcref index.
-                const fill_fidx: ?u32 = switch (init_e) {
-                    .ref_func => |fidx| fidx,
-                    .global_get => |gidx| blk: {
-                        if (gidx < h.inst.globals.len) {
-                            switch (h.inst.globals[gidx].value) {
-                                .funcref, .nonfuncref => |maybe| break :blk maybe,
-                                else => break :blk null,
-                            }
-                        }
-                        break :blk null;
-                    },
-                    .ref_null => continue,
-                    else => continue,
-                };
-                const fidx = fill_fidx orelse continue;
-                const native_ptr: usize = if (fidx < h.inst.funcptrs.len) h.inst.funcptrs[fidx] else 0;
-                if (native_ptr == 0) continue;
-                const sig_id: u32 = if (fidx < h.inst.func_sig_ids.len) h.inst.func_sig_ids[fidx] else 0;
-                // Fill native_backing, type_backing, and elements.
-                if (tbl_idx < h.inst.tables_info.len) {
-                    const info = &h.inst.tables_info[tbl_idx];
-                    if (info.ptr != 0) {
-                        const backing: [*]usize = @ptrFromInt(@as(usize, @intCast(info.ptr)));
-                        var k: u32 = 0;
-                        while (k < info.len) : (k += 1) {
-                            backing[k] = native_ptr;
-                        }
-                    }
-                    if (info.type_backing_ptr != 0) {
-                        const tb: [*]u32 = @ptrFromInt(@as(usize, @intCast(info.type_backing_ptr)));
-                        var k: u32 = 0;
-                        while (k < info.len) : (k += 1) {
-                            tb[k] = sig_id;
-                        }
-                    }
-                }
-                for (tbl.elements) |*e| {
-                    e.* = .{ .value = .{ .funcref = fidx } };
-                }
-            }
         }
 
         // Build persistent VmCtx for cross-module trampoline support.
@@ -975,9 +898,8 @@ fn patchImportedFuncrefElems(
     defer initial_values.deinit();
     for (wasm_module.elements) |seg| {
         if (seg.is_passive or seg.is_declarative) continue;
-        // Only offsets that do not depend on an imported global are handled here.
-        const offset_expr = seg.offset orelse continue;
-        const offset_val: u32 = try resolveSegmentOffset(initial_values, offset_expr, &.{}) orelse continue;
+        const offset = try initial_values.offsetEntry(seg.offset orelse continue) orelse continue;
+        const offset_val = offset.resolve(inst.globals) orelse continue;
 
         for (seg.elem_exprs, 0..) |maybe_expr, k| {
             const expr = maybe_expr orelse continue;
@@ -1190,132 +1112,29 @@ fn compileToAot(
     // dedicated section 15 added by #681. Without this, `module.tables`
     // is empty on the loader side and `findExport(name, .table)` against
     // a local table resolves to an unallocated `tables[i]` slot.
+    const initial_values: root.initializers.Values = try .init(a, module);
+    defer initial_values.deinit();
     var table_entries: std.ArrayList(emit_aot.TableEntry) = .empty;
     for (module.tables) |t| {
         try table_entries.append(a, .{
             .elem_type = t.elem_type,
             .min = @intCast(t.limits.min),
             .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .initial_function = try initial_values.tableFunction(t),
         });
     }
 
-    // Build the global entries with wasm-flat indexing. Imported globals
-    // are now emitted via `import_entries` (the #649-phase-4 path) so the
-    // runtime owns their slots at `inst.globals[0..import_count]`. Only
-    // locally-defined globals go into `global_entries`. We still maintain
-    // `tmp_globals` covering imports + locals so `evalInitExpr` for local
-    // inits and elem-segment offset evaluation observe the correct
-    // wasm-flat indexing. Imported globals' values are patched into
-    // `inst.globals[k].value` after instantiation via `patchGlobals`, and
-    // the per-call `writeGlobalsToStorage` then snapshots them into the
-    // codegen-addressable slab.
-    var global_entries: std.ArrayList(emit_aot.GlobalEntry) = .empty;
+    const global_entries = try initial_values.globalEntries();
 
-    // Temporary GlobalInstance list to feed evalInitExpr.
-    var tmp_globals: std.ArrayList(*types.GlobalInstance) = .empty;
-    defer {
-        for (tmp_globals.items) |g| a.destroy(g);
-        tmp_globals.deinit(a);
-    }
-
-    // Imports first (only globals; other kinds are skipped). Values are
-    // used only to seed `tmp_globals` so local-global init exprs can
-    // resolve `global.get`; the runtime will create fresh zero-valued
-    // GlobalInstance slots for these imports, and `patchGlobals` rewrites
-    // them post-instantiate with the registry / spectest value.
-    for (module.imports) |imp| {
-        if (imp.kind != .global) continue;
-        const gt = imp.global_type orelse continue;
-        const val: types.Value = blk: {
-            if (registry) |reg| {
-                if (reg.getGlobal(imp.module_name, imp.field_name)) |v| {
-                    break :blk v;
-                }
-            }
-            if (spectestGlobalInitValue(imp.module_name, imp.field_name, gt.val_type)) |v| {
-                break :blk v;
-            }
-            break :blk defaultZeroValue(gt.val_type);
-        };
-        const g = try a.create(types.GlobalInstance);
-        g.* = .{ .global_type = gt, .value = val };
-        try tmp_globals.append(a, g);
-    }
-
-    // Locals: evaluate init expressions against the preceding globals.
-    for (module.globals) |g| {
-        const val: types.Value = instance_mod.evalInitExpr(g.init_expr, tmp_globals.items, null) catch defaultZeroValue(g.global_type.val_type);
-        const gi = try a.create(types.GlobalInstance);
-        gi.* = .{ .global_type = g.global_type, .value = val };
-        try tmp_globals.append(a, gi);
-        try global_entries.append(a, .{
-            .val_type = @backingInt(g.global_type.val_type),
-            .mutability = if (g.global_type.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        });
-    }
-
-    // Unlike in `initializers.zig`, the offsets of segments are computed here, because imported
-    // globals get their values only after instantiation.
-    const initial_values: root.initializers.Values = try .init(a, module);
-    defer initial_values.deinit();
     var elem_entries: std.ArrayList(emit_aot.ElemEntry) = .empty;
     for (module.elements) |seg| {
-        if (seg.is_declarative) {
-            try elem_entries.append(a, try initial_values.elemEntry(seg));
-            continue;
-        }
-        const offset: SegmentOffset = if (seg.is_passive) .passive else .{
-            .constant = try resolveSegmentOffset(initial_values, seg.offset orelse continue, tmp_globals.items) orelse continue,
-        };
-        // Some elem segments (e.g. externref segments with `ref.null extern`
-        // or `ref.extern K` expressions) carry their values in `elem_exprs`
-        // rather than `func_indices`. Size the emitted index array to the
-        // larger of the two so expression-only entries still emit a slot
-        // (encoded as maxInt(u32) → null if unresolvable).
-        const entry_count = @max(seg.func_indices.len, seg.elem_exprs.len);
-        const indices = try a.alloc(u32, entry_count);
-        for (0..entry_count) |k| {
-            if (k < seg.func_indices.len) {
-                if (seg.func_indices[k]) |v| {
-                    indices[k] = v;
-                    continue;
-                }
-            }
-            // Fall back to resolving the init expression stored in
-            // elem_exprs (e.g. `global.get K` where global K holds a
-            // funcref produced by `ref.func N`). Unresolvable entries
-            // (including `ref.null extern`, `ref.extern K`) encode as
-            // maxInt(u32) → null slot at runtime.
-            if (k < seg.elem_exprs.len) {
-                if (seg.elem_exprs[k]) |expr| {
-                    if (resolveFuncIdxFromExpr(expr, tmp_globals.items, module.import_global_count)) |resolved| {
-                        indices[k] = resolved;
-                        continue;
-                    }
-                }
-            }
-            indices[k] = std.math.maxInt(u32);
-        }
-        try elem_entries.append(a, .{
-            .table_idx = seg.table_idx,
-            .offset = offset,
-            .func_indices = indices,
-        });
+        var entry = seg;
+        if (registry != null) entry.elem_exprs = try withoutImportedFunctions(a, module, seg.elem_exprs);
+        try elem_entries.append(a, try initial_values.elemEntry(entry));
     }
 
-    // Keep every data segment in source order so memory.init/data.drop
-    // indices stay in the original wasm index space.
     var data_entries: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
-    for (module.data_segments) |seg| {
-        var entry = try initial_values.dataEntry(seg);
-        if (entry.offset == .global) {
-            const offset = entry.offset.resolve(tmp_globals.items) orelse std.math.maxInt(u32);
-            entry.offset = .{ .constant = offset };
-        }
-        try data_entries.append(a, entry);
-    }
+    for (module.data_segments) |seg| try data_entries.append(a, try initial_values.dataEntry(seg));
 
     // Sig-check tables: per-module FuncType descriptors + per-local-func
     // type index. Required for call_indirect's inline sig equality check.
@@ -1351,7 +1170,7 @@ fn compileToAot(
         if (data_entries.items.len > 0) data_entries.items else null,
         if (import_entries.items.len > 0) import_entries.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,
-        if (global_entries.items.len > 0) global_entries.items else null,
+        if (global_entries.len > 0) global_entries else null,
         if (elem_entries.items.len > 0) elem_entries.items else null,
         module.start_function,
         if (ft_entries.items.len > 0) ft_entries.items else null,
@@ -1362,81 +1181,43 @@ fn compileToAot(
     );
 }
 
-// ─── Helpers for global init value resolution ──────────────────────────────
+// ─── Imported globals ──────────────────────────────────────────────────────
 
-/// Default zero value of the given wasm type. Used as a fallback when an
-/// imported global isn't resolvable or an init expression fails to evaluate.
-fn defaultZeroValue(vt: types.ValType) types.Value {
-    return switch (vt) {
-        .i32 => .{ .i32 = 0 },
-        .i64 => .{ .i64 = 0 },
-        .f32 => .{ .f32 = 0 },
-        .f64 => .{ .f64 = 0 },
-        .v128 => .{ .v128 = 0 },
-        else => .{ .i64 = 0 },
-    };
-}
-
-/// The offset of an active segment, given the values of the globals.
-fn resolveSegmentOffset(initial_values: root.initializers.Values, expr: types.InitExpr, globals: []const *types.GlobalInstance) error{OutOfMemory}!?u32 {
-    const offset = try initial_values.offsetEntry(expr) orelse return null;
-    return offset.resolve(globals);
-}
-
-/// Resolve an element segment item init expression to a wasm funcidx,
-/// or return null if the expression represents a null funcref or cannot
-/// be reduced at instantiation time.
-///
-/// NOTE: for `global.get K` we intentionally restrict to LOCAL globals
-/// (K >= module.import_global_count). Imported funcref globals hold a
-/// funcidx in the exporting module's index space, which is not
-/// meaningful in the importing module's table / call_indirect. Writing
-/// such a funcidx into a local table would install the wrong function
-/// pointer and can produce stack-overflow/crash at call time.
-fn resolveFuncIdxFromExpr(
-    expr: types.InitExpr,
-    tmp_globals: []const *types.GlobalInstance,
-    import_global_count: u32,
-) ?u32 {
-    return switch (expr) {
-        .ref_func => |idx| idx,
-        .ref_null => null,
-        .global_get => |gidx| blk: {
-            if (gidx < import_global_count) break :blk null;
-            if (gidx >= tmp_globals.len) break :blk null;
-            const gv = tmp_globals[gidx].value;
-            break :blk switch (gv) {
-                .funcref, .nonfuncref => |maybe| maybe,
-                else => null,
+/// The globals that an instance of `module` imports. Null for function references, which other
+/// modules know as addresses; elements that refer to them are written by `patchImportedFuncrefElems`.
+fn importedGlobals(a: std.mem.Allocator, module: *const types.WasmModule, registry: ?*const ImportRegistry) ![]const ?*types.GlobalInstance {
+    var globals: std.ArrayList(?*types.GlobalInstance) = .empty;
+    for (module.imports) |imp| {
+        if (imp.kind != .global) continue;
+        const global_type = imp.global_type.?;
+        if (global_type.mutability == .mutable) {
+            // Changes are visible in both modules.
+            if (registry) |reg| if (reg.getSharedGlobal(imp.module_name, imp.field_name)) |shared| {
+                try globals.append(a, shared);
+                continue;
             };
-        },
-        else => null,
-    };
+        }
+        const exported = if (registry) |reg| reg.getGlobal(imp.module_name, imp.field_name) else null;
+        const value = exported orelse spectestGlobalInitValue(imp.module_name, imp.field_name, global_type.val_type);
+        if (value == null or global_type.val_type.isFuncRef()) {
+            try globals.append(a, null);
+            continue;
+        }
+        const global = try a.create(types.GlobalInstance);
+        // The arena owns it, so that the count never becomes zero.
+        global.* = .{ .global_type = global_type, .value = value.? };
+        try globals.append(a, global);
+    }
+    return globals.items;
 }
 
-/// Pack a typed scalar/reference Value into the 8-byte global init payload.
-/// Must stay in sync with `globalValueToI64` in runtime/aot/runtime.zig.
-fn valueToI64(v: types.Value) i64 {
-    return switch (v) {
-        .i32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .i64 => |x| x,
-        .f32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .f64 => |x| @as(i64, @bitCast(x)),
-        // Reference types: store the wasm function/extern index as a
-        // plain i64 in the AOT binary with a +1 sentinel so `ref.func 0`
-        // is distinguishable from null (0). The runtime decodes via
-        // `allocateGlobals` with the matching `-1` shift.
-        .funcref, .nonfuncref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        .externref, .nonexternref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        else => 0,
-    };
-}
-
-fn valueToV128(v: types.Value) u128 {
-    return switch (v) {
-        .v128 => |x| x,
-        else => 0,
-    };
+/// Leaves out the elements that `patchImportedFuncrefElems` writes.
+fn withoutImportedFunctions(a: std.mem.Allocator, module: *const types.WasmModule, exprs: []const ?types.InitExpr) ![]const ?types.InitExpr {
+    const result = try a.dupe(?types.InitExpr, exprs);
+    for (result) |*expr| {
+        if (expr.* != null and expr.*.? == .global_get and expr.*.?.global_get < module.import_global_count) expr.* = null;
+    }
+    return result;
 }
 
 /// Resolve a `spectest.*` imported global to its canonical value. Mirrors
