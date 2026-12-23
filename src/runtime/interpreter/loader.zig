@@ -886,20 +886,15 @@ fn parseExportSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadE
     const count = try reader.readCount();
     if (count == 0) return &.{};
     var exports_list: std.ArrayList(types.ExportDesc) = .empty;
-    // Track ALL export names (including tags) for duplicate checking
-    var seen_names: std.ArrayList([]const u8) = .empty;
-    defer seen_names.deinit(allocator);
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(allocator);
     var i: u32 = 0;
     while (i < count) : (i += 1) {
         const name = try reader.readName();
         const kind_byte = try reader.readByte();
         const index = try reader.readU32();
-        // Check for duplicate export names before filtering
-        for (seen_names.items) |prev| {
-            if (std.mem.eql(u8, prev, name)) return error.DuplicateExportName;
-        }
-        try seen_names.append(allocator, name);
-        const kind: ?types.ExternalKind = switch (kind_byte) {
+        if ((try names.getOrPut(allocator, name)).found_existing) return error.DuplicateExportName;
+        const kind: types.ExternalKind = switch (kind_byte) {
             0x00 => .function,
             0x01 => .table,
             0x02 => .memory,
@@ -907,9 +902,7 @@ fn parseExportSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadE
             0x04 => .tag,
             else => return error.InvalidExportKind,
         };
-        if (kind) |k| {
-            try exports_list.append(allocator, .{ .name = name, .kind = k, .index = index });
-        }
+        try exports_list.append(allocator, .{ .name = name, .kind = kind, .index = index });
     }
     return exports_list.toOwnedSlice(allocator);
 }
@@ -1303,13 +1296,6 @@ fn validateModule(module: *const types.WasmModule, allocator: std.mem.Allocator)
             .tag => {
                 if (exp.index >= total_tags) return error.UnknownTag;
             },
-        }
-    }
-
-    // Duplicate export names
-    for (module.exports, 0..) |a, i| {
-        for (module.exports[i + 1 ..]) |b| {
-            if (std.mem.eql(u8, a.name, b.name)) return error.DuplicateExportName;
         }
     }
 
@@ -4365,4 +4351,13 @@ test "tags are declared with a type and in range" {
             try testing.expectError(expected, load(data, fixed.allocator()));
         } else _ = try load(data, fixed.allocator());
     }
+}
+
+test "two exports of one name" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const head = wasm_header ++ [_]u8{ 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x0A, 0x02, 0x01, 'm', 0x02, 0x00 };
+    _ = try load(&(head ++ [_]u8{ 0x02, 'm', 'm', 0x02, 0x00 }), arena.allocator());
+    const same = wasm_header ++ [_]u8{ 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x09, 0x02, 0x01, 'm', 0x02, 0x00, 0x01, 'm', 0x02, 0x00 };
+    try testing.expectError(error.DuplicateExportName, load(&same, arena.allocator()));
 }
