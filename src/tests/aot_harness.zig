@@ -898,8 +898,8 @@ fn patchImportedFuncrefElems(
     defer initial_values.deinit();
     for (wasm_module.elements) |seg| {
         if (seg.is_passive or seg.is_declarative) continue;
-        const offset = try initial_values.offsetEntry(seg.offset orelse continue) orelse continue;
-        const offset_val = offset.resolve(inst.globals) orelse continue;
+        const segment = try initial_values.elemEntry(.{ .table_idx = seg.table_idx, .offset = seg.offset, .kind = seg.kind, .func_indices = &.{} });
+        const offset_val: usize = @intCast(segment.offset.resolve(inst.globals) orelse continue);
 
         for (seg.elem_exprs, 0..) |maybe_expr, k| {
             const expr = maybe_expr orelse continue;
@@ -923,7 +923,7 @@ fn patchImportedFuncrefElems(
             const entry = resolved orelse continue;
 
             // Pick the native backing store for seg.table_idx.
-            const dst_idx: usize = @as(usize, offset_val) + k;
+            const dst_idx = offset_val + k;
             if (seg.table_idx == 0) {
                 if (dst_idx < inst.func_table.len) inst.func_table[dst_idx] = entry.ptr;
             } else {

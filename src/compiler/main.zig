@@ -290,7 +290,10 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             std.debug.print("error: unikraft-x86_64 requires --target=x86_64 and a SysV host compiler\n", .{});
             return error.UnsupportedNativeTarget;
         }
-        try wamr.native_profile.validate(module, &ir_module);
+        wamr.native_profile.validate(module, &ir_module) catch {
+            std.debug.print("Error: the module uses something that --profile=unikraft-x86_64 does not support, such as an import that is not a function\n", .{});
+            std.process.exit(1);
+        };
     }
 
     // Build a func-index → exported-name lookup. Wasm name custom

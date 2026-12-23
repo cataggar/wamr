@@ -23,18 +23,18 @@ pub const GlobalExpression = struct {
 
 /// Where a data or element segment goes.
 pub const SegmentOffset = union(enum) {
-    constant: u32,
+    constant: u64,
     global: GlobalExpression,
     passive,
 
-    /// Null if the offset is past the end of any memory or table.
-    pub fn resolve(self: SegmentOffset, globals: []const *types.GlobalInstance) ?u32 {
+    /// Null for passive segments, and if the global does not exist or is not an integer.
+    pub fn resolve(self: SegmentOffset, globals: []const *types.GlobalInstance) ?u64 {
         return switch (self) {
             .constant => |offset| offset,
             .passive => null,
             .global => |expression| switch (expression.evaluate(globals) orelse return null) {
-                .i32 => |value| @bitCast(value),
-                .i64 => |value| std.math.cast(u32, @as(u64, @bitCast(value))),
+                .i32 => |value| @as(u32, @bitCast(value)),
+                .i64 => |value| @bitCast(value),
                 else => null,
             },
         };

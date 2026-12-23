@@ -297,6 +297,12 @@ test "native profile: rejects scalar ABI overflow before lowering" {
     try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
 }
 
+test "native profile: rejects imported globals, which initial values could depend on" {
+    var module: wamr.types.WasmModule = .{};
+    module.imports = &.{.{ .module_name = "env", .field_name = "base", .kind = .global, .global_type = .{ .val_type = .i32, .mutability = .immutable } }};
+    try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
+}
+
 test "native profile: fuel rejects cycles indirect calls and excessive static depth" {
     var module = ir.IrModule.init(std.testing.allocator);
     defer module.deinit();

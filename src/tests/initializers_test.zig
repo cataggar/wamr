@@ -165,6 +165,51 @@ test "a segment that is out of bounds is reported in order" {
     , null));
 }
 
+test "offsets keep 64 bits" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    var instance: Instance = undefined;
+    inline for (.{ "(i64.const 0x100000001)", "(global.get $far)", "(offset (i64.add (global.get $far) (i64.const 0)))" }) |offset| {
+        try std.testing.expectError(error.ElemSegmentOutOfBounds, instance.init(
+            "(module (global $far i64 (i64.const 0x100000001)) (table i64 3 funcref) (func $f) (elem " ++ offset ++ " func $f))",
+            null,
+        ));
+    }
+}
+
+test "initializers of the wrong type are refused" {
+    inline for (.{
+        "(memory i64 1) (data (offset (i32.add (i32.const 1) (i32.const 2))) \"x\")",
+        "(memory i64 1) (global $g i64 (i64.const 0x100000005)) (data (global.get $g) \"x\")",
+        "(memory 1) (data (i64.const 1) \"x\")",
+        "(memory 1) (data (offset (i64.add (i64.const 1) (i64.const 1))) \"x\")",
+        "(memory 1) (global $g i64 (i64.const 1)) (data (global.get $g) \"x\")",
+        "(memory 1) (global $g f32 (f32.const 1)) (data (global.get $g) \"x\")",
+        "(import \"e\" \"g\" (global $g i64)) (memory 1) (data (global.get $g) \"x\")",
+        "(table 3 funcref) (func $f) (elem (i64.const 1) func $f)",
+        "(table 3 funcref) (func $f) (elem (offset (i64.add (i64.const 1) (i64.const 1))) func $f)",
+        "(table i64 3 funcref) (func $f) (elem (offset (i32.add (i32.const 1) (i32.const 1))) func $f)",
+        "(import \"e\" \"g\" (global $g i32)) (table i64 3 funcref) (func $f) (elem (global.get $g) func $f)",
+        "(import \"e\" \"t\" (table 3 funcref)) (table i64 3 funcref) (func $f) (elem (table 0) (offset (i64.sub (i64.const 1) (i64.const 1))) func $f)",
+        "(global i64 (i32.add (i32.const 1) (i32.const 1)))",
+        "(global i32 (i32.add (i32.const 1) (i64.const 1)))",
+        "(import \"e\" \"g\" (global $g f64)) (global f32 (global.get $g))",
+        "(global $g i32 (i32.const 1)) (global f32 (global.get $g))",
+        "(func $f) (global externref (ref.func $f))",
+        "(func $f) (table 1 externref (ref.func $f))",
+        "(func $f) (table 1 externref) (elem (i32.const 0) externref (ref.func $f))",
+        "(global $g i32 (i32.const 1)) (table 1 funcref (global.get $g))",
+        "(global $g i32 (i32.const 1)) (table 1 funcref) (elem (i32.const 0) funcref (global.get $g))",
+    }) |fields| {
+        const wasm = try assemble("(module " ++ fields ++ ")");
+        defer allocator.free(wasm);
+        if (compile.compileCoreWasm(allocator, wasm, .{})) |cwasm| {
+            allocator.free(cwasm);
+            std.debug.print("accepted: {s}\n", .{fields});
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}
+
 test "elements of a core instance that failed can be called" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const component_types = wamr.component_types;

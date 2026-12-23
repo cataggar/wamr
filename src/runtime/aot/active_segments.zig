@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const types = @import("../common/types.zig");
+const link_values = @import("../common/link_values.zig");
 const loader = @import("loader.zig");
 
 const ElementError = error{ElemSegmentOutOfBounds};
@@ -10,18 +11,19 @@ const DataError = error{DataSegmentOutOfBounds};
 
 /// The first element of a table that a segment writes. The caller holds the lock of the table.
 pub fn elementStart(seg: loader.AotElemSegment, table: *const types.TableInstance, globals: []const *types.GlobalInstance) ElementError!usize {
-    const start = seg.offset.resolve(globals) orelse return error.ElemSegmentOutOfBounds;
-    if (@as(u64, start) + seg.func_indices.len > table.elements.len) return error.ElemSegmentOutOfBounds;
-    return start;
+    return start(seg.offset, globals, seg.func_indices.len, table.elements.len) orelse error.ElemSegmentOutOfBounds;
 }
 
 fn dataDestination(seg: loader.AotDataSegment, memories: []const *types.MemoryInstance, globals: []const *types.GlobalInstance) DataError![]u8 {
     if (seg.memory_idx >= memories.len) return error.DataSegmentOutOfBounds;
     const mem = memories[seg.memory_idx];
-    const start: usize = seg.offset.resolve(globals) orelse return error.DataSegmentOutOfBounds;
-    const end = std.math.add(usize, start, seg.data.len) catch return error.DataSegmentOutOfBounds;
-    if (end > mem.byteLen()) return error.DataSegmentOutOfBounds;
-    return mem.data[start..end];
+    const first = start(seg.offset, globals, seg.data.len, mem.byteLen()) orelse return error.DataSegmentOutOfBounds;
+    return mem.data[first..][0..seg.data.len];
+}
+
+fn start(offset: link_values.SegmentOffset, globals: []const *types.GlobalInstance, len: usize, size: usize) ?usize {
+    const first = offset.resolve(globals) orelse return null;
+    return if (len <= size and first <= size - len) @intCast(first) else null;
 }
 
 /// Only a damaged file refers to functions that do not exist.

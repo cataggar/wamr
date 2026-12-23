@@ -159,13 +159,13 @@ pub fn load(bytes: []const u8, allocator: std.mem.Allocator, cpu_features: u64) 
                 module.exports = entries;
             },
             5 => {
-                const entries = try section.allocate(Data, allocator, 13);
+                const entries = try section.allocate(Data, allocator, 9);
                 for (entries) |*entry| {
                     const kind = try section.int(u8);
                     if (kind == 1) return error.UnsupportedFeature; // depends on a global
                     if (kind > 2) return error.InvalidSection;
                     const memory = try section.int(u32);
-                    const offset = try section.int(u32);
+                    const offset = if (kind == 0) std.math.cast(u32, try section.int(u64)) orelse return error.InvalidLimits else 0;
                     const data = try section.string();
                     entry.* = .{ .memory = memory, .kind = kind, .offset = offset, .bytes = data };
                 }
@@ -206,13 +206,13 @@ pub fn load(bytes: []const u8, allocator: std.mem.Allocator, cpu_features: u64) 
                 module.globals = entries;
             },
             11 => {
-                const entries = try section.allocate(Element, allocator, 13);
+                const entries = try section.allocate(Element, allocator, 9);
                 for (entries) |*entry| {
                     const kind = try section.int(u8);
                     if (kind == 1) return error.UnsupportedFeature; // depends on a global
                     if (kind > 2) return error.InvalidSection;
                     const table = try section.int(u32);
-                    const offset = try section.int(u32);
+                    const offset = if (kind == 0) std.math.cast(u32, try section.int(u64)) orelse return error.InvalidLimits else 0;
                     const indices = try section.allocate(u32, allocator, 4);
                     for (indices) |*index| index.* = try section.int(u32);
                     entry.* = .{ .table = table, .passive = kind == 2, .offset = offset, .indices = indices };

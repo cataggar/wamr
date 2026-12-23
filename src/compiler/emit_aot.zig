@@ -463,19 +463,23 @@ fn appendU32Le(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: u32) 
     try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, val)));
 }
 
+fn appendU64Le(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: u64) !void {
+    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u64, val)));
+}
+
 /// Everything but the kind, which goes to the start of a segment.
 fn appendSegmentOffset(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, offset: SegmentOffset) !void {
     switch (offset) {
-        .constant => |value| try appendU32Le(buf, allocator, value),
+        .constant => |value| try appendU64Le(buf, allocator, value),
         .global => |expression| try appendGlobalExpression(buf, allocator, expression),
-        .passive => try appendU32Le(buf, allocator, 0),
+        .passive => {},
     }
 }
 
 fn appendGlobalExpression(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, expression: link_values.GlobalExpression) !void {
     try appendU32Le(buf, allocator, expression.global);
-    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u64, expression.factor)));
-    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u64, expression.addend)));
+    try appendU64Le(buf, allocator, expression.factor);
+    try appendU64Le(buf, allocator, expression.addend);
 }
 
 /// Build the 40-byte TargetInfo payload matching the loader struct layout:

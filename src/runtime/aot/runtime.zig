@@ -2501,7 +2501,7 @@ pub fn instantiateWithOverridesAndLimits(
         var max_size: u32 = 0;
         for (module.elem_segments) |seg| {
             if (seg.offset == .passive) continue;
-            const start = seg.offset.resolve(inst.globals) orelse return error.ElemSegmentOutOfBounds;
+            const start = std.math.cast(u32, seg.offset.resolve(inst.globals) orelse return error.ElemSegmentOutOfBounds) orelse return error.ElemSegmentOutOfBounds;
             const end = std.math.add(u32, start, @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
             if (end > max_size) max_size = end;
         }

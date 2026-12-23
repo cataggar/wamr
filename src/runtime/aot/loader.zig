@@ -419,7 +419,7 @@ fn parseExportSection(reader: *BinaryReader, module: *AotModule, allocator: std.
 }
 
 fn parseDataSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    const segments = try reader.allocate(AotDataSegment, allocator, try reader.readU32Le(), 13);
+    const segments = try reader.allocate(AotDataSegment, allocator, try reader.readU32Le(), 9);
     for (segments) |*segment| {
         const kind = try reader.readByte();
         const memory_idx = try reader.readU32Le();
@@ -431,20 +431,15 @@ fn parseDataSection(reader: *BinaryReader, module: *AotModule, allocator: std.me
 
 /// `kind` comes from the start of the segment.
 fn readSegmentOffset(reader: *BinaryReader, kind: u8) LoadError!SegmentOffset {
-    const value = try reader.readU32Le();
     return switch (std.enums.fromInt(std.meta.Tag(SegmentOffset), kind) orelse return error.InvalidSection) {
-        .constant => .{ .constant = value },
-        .global => .{ .global = try readGlobalExpression(reader, value) },
+        .constant => .{ .constant = try reader.readU64Le() },
+        .global => .{ .global = try readGlobalExpression(reader) },
         .passive => .passive,
     };
 }
 
-fn readGlobalExpression(reader: *BinaryReader, global: u32) LoadError!link_values.GlobalExpression {
-    return .{
-        .global = global,
-        .factor = std.mem.readInt(u64, (try reader.readBytes(8))[0..8], .little),
-        .addend = std.mem.readInt(u64, (try reader.readBytes(8))[0..8], .little),
-    };
+fn readGlobalExpression(reader: *BinaryReader) LoadError!link_values.GlobalExpression {
+    return .{ .global = try reader.readU32Le(), .factor = try reader.readU64Le(), .addend = try reader.readU64Le() };
 }
 
 fn parseImportSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
@@ -576,7 +571,7 @@ fn parseGlobalSection(reader: *BinaryReader, module: *AotModule, allocator: std.
         var init_v128: u128 = 0;
         var source: ?link_values.GlobalExpression = null;
         if (flags & 2 != 0) {
-            source = try readGlobalExpression(reader, try reader.readU32Le());
+            source = try readGlobalExpression(reader);
         } else if (val_type == .v128) {
             const init_bytes = try reader.readBytes(16);
             init_v128 = std.mem.readInt(u128, init_bytes[0..16], .little);
@@ -596,7 +591,7 @@ fn parseGlobalSection(reader: *BinaryReader, module: *AotModule, allocator: std.
 }
 
 fn parseElemSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    const segments = try reader.allocate(AotElemSegment, allocator, try reader.readU32Le(), 13);
+    const segments = try reader.allocate(AotElemSegment, allocator, try reader.readU32Le(), 9);
     for (segments) |*segment| {
         const kind = try reader.readByte();
         const table_idx = try reader.readU32Le();
@@ -750,17 +745,16 @@ test "AotModule: findExport" {
 }
 
 test "load: passive data segment preserves index and bytes" {
-    var data = @as([34]u8, @splat(0));
+    var data = @as([30]u8, @splat(0));
     writeU32Le(&data, 0, types.aot_magic);
     writeU32Le(&data, 4, types.aot_version);
     writeU32Le(&data, 8, 5); // data section
-    writeU32Le(&data, 12, 18);
+    writeU32Le(&data, 12, 14);
     writeU32Le(&data, 16, 1);
     data[20] = @backingInt(std.meta.Tag(SegmentOffset).passive);
     writeU32Le(&data, 21, 0);
-    writeU32Le(&data, 25, 0);
-    writeU32Le(&data, 29, 1);
-    data[33] = 0xa5;
+    writeU32Le(&data, 25, 1);
+    data[29] = 0xa5;
 
     const allocator = std.testing.allocator;
     const module = try load(&data, allocator);
