@@ -1024,6 +1024,7 @@ fn decodeHttpTrailerFuture(
 }
 
 const streams = @import("../wasi/preview2/streams.zig");
+const stream_error = @import("stream_error.zig");
 const wasi_p2_core = @import("../wasi/preview2/core.zig");
 
 /// Captured stdout adapter. Owns its `OutputStream` and the `HostInstance`
@@ -14781,9 +14782,7 @@ pub const WasiCliAdapter = struct {
     /// Reads up to `len` bytes from the captured stdin into a freshly
     /// guest-allocated buffer (via `cabi_realloc`) and returns the list
     /// in the ok arm. End-of-stream surfaces as the closed variant in
-    /// the err arm with payload omitted (caller's `result_val.payload`
-    /// is `null` — the canonical-ABI store path zero-fills the payload
-    /// slots that aren't populated).
+    /// the err arm.
     fn blockingRead(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
@@ -14829,10 +14828,7 @@ pub const WasiCliAdapter = struct {
                 list_val.* = .{ .list = .{ .ptr = guest_ptr, .len = @intCast(n) } };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = list_val } };
             },
-            .closed => {
-                // err arm; payload (stream-error variant) zero-fills.
-                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-            },
+            .closed => results[0] = try stream_error.closed(allocator),
             .err => return error.IoError,
         }
     }
@@ -14914,11 +14910,7 @@ pub const WasiCliAdapter = struct {
                 payload.* = .{ .u64 = @intCast(n) };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = payload } };
             },
-            .closed => {
-                // err arm; payload (stream-error variant) zero-fills —
-                // same convention as `blockingRead`.
-                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-            },
+            .closed => results[0] = try stream_error.closed(allocator),
             .err => return error.IoError,
         }
     }
@@ -15119,7 +15111,7 @@ pub const WasiCliAdapter = struct {
             break :blk switch (splice_res) {
                 .ok => |n| n,
                 .closed => {
-                    results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                    results[0] = try stream_error.closed(allocator);
                     return;
                 },
                 .err => return error.IoError,
@@ -15132,7 +15124,7 @@ pub const WasiCliAdapter = struct {
                     const n = switch (read_res) {
                         .ok => |read_n| read_n,
                         .closed => {
-                            results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                            results[0] = try stream_error.closed(allocator);
                             return;
                         },
                         .err => return error.IoError,
@@ -62976,6 +62968,7 @@ test "wasi:io/streams input-stream.blocking-skip: drains buffer source and surfa
         try WasiCliAdapter.inputStreamSkip(&adapter, &ci, &args, &results, testing.allocator);
         defer results[0].deinit(testing.allocator);
         try testing.expect(!results[0].result_val.is_ok);
+        try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     }
 }
 
@@ -63144,7 +63137,7 @@ test "wasi:io/streams output-stream.splice: closed pipe peer survives SIGPIPE an
         defer results[0].deinit(testing.allocator);
 
         try testing.expect(!results[0].result_val.is_ok);
-        try testing.expect(results[0].result_val.payload == null);
+        try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
         var current_action: linux.Sigaction = undefined;
         std.posix.sigaction(linux.SIG.PIPE, null, &current_action);
         try testing.expect(current_action.handler.handler == linux.SIG.DFL);
@@ -63200,7 +63193,7 @@ test "wasi:io/streams output-stream.blocking-splice: closed pipe peer survives S
         defer results[0].deinit(testing.allocator);
 
         try testing.expect(!results[0].result_val.is_ok);
-        try testing.expect(results[0].result_val.payload == null);
+        try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
         var current_action: linux.Sigaction = undefined;
         std.posix.sigaction(linux.SIG.PIPE, null, &current_action);
         try testing.expect(current_action.handler.handler == linux.SIG.DFL);
@@ -63262,7 +63255,7 @@ test "wasi:io/streams output-stream.splice: zero length with closed source retur
     defer results[0].deinit(testing.allocator);
 
     try testing.expect(!results[0].result_val.is_ok);
-    try testing.expect(results[0].result_val.payload == null);
+    try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     try testing.expectEqual(@as(usize, 0), dst.getBufferContents().len);
 }
 
@@ -63287,7 +63280,7 @@ test "wasi:io/streams output-stream.splice: zero length with closed destination 
     defer results[0].deinit(testing.allocator);
 
     try testing.expect(!results[0].result_val.is_ok);
-    try testing.expect(results[0].result_val.payload == null);
+    try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     try testing.expectEqual(@as(usize, 0), src.source.buffer.pos);
 }
 
@@ -63439,6 +63432,7 @@ test "wasi:io/streams output-stream.splice: closed src surfaces in err arm (#583
     defer results[0].deinit(testing.allocator);
 
     try testing.expect(!results[0].result_val.is_ok);
+    try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     try testing.expectEqual(@as(usize, 0), sink.getBufferContents().len);
 }
 

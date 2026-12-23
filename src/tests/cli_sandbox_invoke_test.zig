@@ -887,3 +887,26 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
         }
     }
 }
+
+test "cli e2e: a component reads stdin to its end" {
+    if (comptime !(wamr.config.aot and can_exec_aot)) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const component = "tests/regressions/stream-end/stdin.wasm";
+    const output = ".zig-cache/cli-stream-end";
+    cwd.createDirPath(io, output) catch return error.SkipZigTest;
+    defer cwd.deleteTree(io, output) catch {};
+
+    const aot = try runBin(testing.allocator, io, wamrc_bin, &.{ "run", "-o", output ++ "/stdin.cwasm", component });
+    defer aot.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), aot.exit_code);
+    if (!wamr.config.jit) return;
+    const jit = try runBin(testing.allocator, io, wamr_bin, &.{ "run", component });
+    defer jit.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), jit.exit_code);
+}
