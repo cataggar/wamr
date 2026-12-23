@@ -357,6 +357,73 @@ test "the host can catch the exit of a component but not enter it again" {
     }
 }
 
+test "a component cannot pass on an invalid value" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Host = struct {
+        fn accept(_: ?*anyopaque, _: *ComponentInstance, _: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+            results[0] = .{ .u32 = 0 };
+        }
+    };
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    for ([_][]const u8{ "char", "string", "chars", "nest", "async-nest", "wide", "sum" }) |name|
+        try host.members.put(gpa, name, .{ .func = .{ .call = &Host.accept } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
+
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        const options = if (mode) |m| m.options else null;
+        // A lazily compiled module can only have one instance, and this one has two.
+        if (options != null and options.?.lazy_jit) continue;
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_values"), options);
+        defer fixture.deinit();
+        try fixture.inst.linkImports(providers);
+        for ([_][]const u8{ "t:c/host", "t:c/component" }) |callee| {
+            var lines = std.mem.tokenizeScalar(u8, @embedFile("cross_core_trap_values_table"), '\n');
+            while (lines.next()) |line| {
+                if (line[0] == '#') continue;
+                errdefer std.debug.print("{s}: {s}\n", .{ callee, line });
+                var words = std.mem.tokenizeScalar(u8, line, ' ');
+                var path: [32]u8 = undefined;
+                const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ callee, words.next().? });
+                const valid = std.mem.eql(u8, words.next().?, "ok");
+                // Strings are not transcoded between components.
+                if (valid and (std.mem.eql(u8, name, "t:c/component/a-string16") or std.mem.eql(u8, name, "t:c/component/a-latin1"))) continue;
+                var args: [7]InterfaceValue = undefined;
+                var count: usize = 0;
+                while (words.next()) |word| : (count += 1) {
+                    const number = try std.fmt.parseInt(u64, word, 0);
+                    args[count] = if (std.mem.endsWith(u8, name, "/r-long")) .{ .u64 = number } else .{ .u32 = @intCast(number) };
+                }
+                var results: [1]InterfaceValue = undefined;
+                if (std.mem.indexOf(u8, name, "/t-") != null) {
+                    var tasks: wamr.component_async.TaskManager = .{};
+                    defer tasks.deinit(gpa);
+                    const task = executor.callComponentFuncAsync(fixture.inst, name, args[0..count], &tasks, null, gpa);
+                    if (valid) _ = try task else try std.testing.expect(std.meta.isError(task));
+                } else if (executor.callComponentFunc(fixture.inst, name, args[0..count], &results, gpa)) {
+                    defer results[0].deinit(gpa);
+                    try std.testing.expect(valid);
+                    // No bit is lost, and none that is not part of the value gets out.
+                    if (std.mem.endsWith(u8, name, "/r-long")) try std.testing.expectEqual(args[0].u64, results[0].tuple_val[0].u64);
+                    if (std.mem.endsWith(u8, name, "/r-bits")) try std.testing.expectEqual(7, results[0].flags_val[0]);
+                    if (std.mem.eql(u8, name, "t:c/component/a-sum")) try std.testing.expectEqual(18, results[0].u32);
+                } else |err| if (valid) return err;
+                try std.testing.expectEqual(!valid, fixture.inst.hasTrapped());
+                if (!valid) {
+                    const fresh = try Fixture.load(@embedFile("cross_core_trap_values"), options);
+                    fixture.deinit();
+                    fixture = fresh;
+                    try fixture.inst.linkImports(providers);
+                }
+            }
+        }
+    }
+}
+
 test "GOAWAY after a trap tells which HTTP/2 requests the component did not see" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;

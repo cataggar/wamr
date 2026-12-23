@@ -634,6 +634,7 @@ pub fn loadValReg(memory: []const u8, ptr: u32, t: ctypes.ValType, reg: TypeRegi
                     words[i] = loadU32At(memory, ptr, i * 4);
                 }
             }
+            clearUnknownFlags(words, n_flags);
             break :blk .{ .flags_val = words };
         },
         .record => |idx| blk: {
@@ -794,6 +795,7 @@ fn loadValFromDef(memory: []const u8, ptr: u32, td: ctypes.TypeDef, reg: TypeReg
                     words[i] = loadU32At(memory, ptr, i * 4);
                 }
             }
+            clearUnknownFlags(words, fl.names.len);
             break :blk .{ .flags_val = words };
         },
         .enum_ => |en| blk: {
@@ -838,6 +840,19 @@ fn loadValFromDef(memory: []const u8, ptr: u32, td: ctypes.TypeDef, reg: TypeReg
     };
 }
 
+/// A guest may set bits that stand for no flag. They are not part of the value.
+pub fn clearUnknownFlags(words: []u32, count: usize) void {
+    if (count % 32 != 0) words[words.len - 1] &= (@as(u32, 1) << @intCast(count % 32)) - 1;
+}
+
+/// A `char` that was a core value has the tag of `u32`.
+pub fn charOf(val: InterfaceValue) u32 {
+    return switch (val) {
+        .char, .u32 => |char| char,
+        else => unreachable,
+    };
+}
+
 fn allocPayload(alloc: Allocator, val: InterfaceValue) !*const InterfaceValue {
     const p = try alloc.create(InterfaceValue);
     p.* = val;
@@ -859,7 +874,7 @@ pub fn storeVal(memory: []u8, ptr: u32, t: ctypes.ValType, val: InterfaceValue) 
         .u64 => storeU64(memory, ptr, val.u64),
         .f32 => storeU32(memory, ptr, @bitCast(val.f32)),
         .f64 => storeU64(memory, ptr, @bitCast(val.f64)),
-        .char => storeU32(memory, ptr, val.char),
+        .char => storeU32(memory, ptr, charOf(val)),
         .own, .borrow => storeU32(memory, ptr, encodeResourceWireAbi(val.handle)),
         .future, .stream, .error_context => storeU32(memory, ptr, val.handle),
         .string => {
@@ -1162,125 +1177,7 @@ fn storeValFromDef(memory: []u8, ptr: u32, td: ctypes.TypeDef, val: InterfaceVal
     }
 }
 
-// ── Flat lifting (primitive) ────────────────────────────────────────────────
-
-/// Lift a flat sequence of core values to a primitive interface value.
-/// Compound types return error.CompoundNeedsRegistry.
-pub fn liftFlat(core_vals: []const u32, t: ctypes.ValType) !InterfaceValue {
-    if (core_vals.len == 0) return error.EmptyCoreVals;
-    return switch (t) {
-        .bool => .{ .bool = core_vals[0] != 0 },
-        .s8 => .{ .s8 = @bitCast(@as(u8, @truncate(core_vals[0]))) },
-        .u8 => .{ .u8 = @truncate(core_vals[0]) },
-        .s16 => .{ .s16 = @bitCast(@as(u16, @truncate(core_vals[0]))) },
-        .u16 => .{ .u16 = @truncate(core_vals[0]) },
-        .s32 => .{ .s32 = @bitCast(core_vals[0]) },
-        .u32, .char => .{ .u32 = core_vals[0] },
-        .s64 => .{ .s64 = @bitCast(if (core_vals.len > 1) @as(u64, core_vals[1]) << 32 | core_vals[0] else @as(u64, core_vals[0])) },
-        .u64 => .{ .u64 = if (core_vals.len > 1) @as(u64, core_vals[1]) << 32 | core_vals[0] else core_vals[0] },
-        .f32 => .{ .f32 = core_vals[0] },
-        .f64 => .{ .f64 = if (core_vals.len > 1) @as(u64, core_vals[1]) << 32 | core_vals[0] else core_vals[0] },
-        .own, .borrow => .{ .handle = decodeResourceWireAbi(core_vals[0]) },
-        .future, .stream, .error_context => .{ .handle = core_vals[0] },
-        .string => .{ .string = .{
-            .ptr = core_vals[0],
-            .len = if (core_vals.len > 1) core_vals[1] else 0,
-        } },
-        .list => .{ .list = .{
-            .ptr = core_vals[0],
-            .len = if (core_vals.len > 1) core_vals[1] else 0,
-        } },
-        .map => .{ .map = .{
-            .ptr = core_vals[0],
-            .len = if (core_vals.len > 1) core_vals[1] else 0,
-        } },
-        .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => error.CompoundNeedsRegistry,
-    };
-}
-
-/// Registry-aware flat lift. Handles compound `variant` / `option` /
-/// `enum` / `result` / `type_idx` inner types by recursing through the
-/// type registry; falls back to `liftFlat` for primitives. Used by the
-/// async-canon flat-arg path (executor.popInterfaceValue) when the
-/// outer compound's inner type is itself compound — e.g.
-/// `option<scheme>` where `scheme = variant { http, https, other(string) }`
-/// (#552). Allocates payload nodes through `alloc`.
-pub fn liftFlatReg(
-    core_vals: []const u32,
-    t: ctypes.ValType,
-    reg: TypeRegistry,
-    alloc: Allocator,
-) !InterfaceValue {
-    return switch (t) {
-        .enum_ => |idx| blk: {
-            const td = reg.get(idx) orelse break :blk error.InvalidTypeIndex;
-            if (core_vals.len == 0) break :blk error.EmptyCoreVals;
-            const disc = core_vals[0];
-            if (disc >= td.enum_.names.len) break :blk error.InvalidDiscriminant;
-            break :blk .{ .enum_val = disc };
-        },
-        .variant => |idx| blk: {
-            const td = reg.get(idx) orelse break :blk error.InvalidTypeIndex;
-            if (core_vals.len == 0) break :blk error.EmptyCoreVals;
-            const disc = core_vals[0];
-            if (disc >= td.variant.cases.len) break :blk error.InvalidDiscriminant;
-            const case_type = td.variant.cases[disc].type;
-            const payload_ptr: ?*const InterfaceValue = if (case_type) |ct| p: {
-                const arm_slots = flattenCount(reg, ct);
-                if (1 + arm_slots > core_vals.len) break :blk error.EmptyCoreVals;
-                const lifted = try liftFlatReg(core_vals[1 .. 1 + arm_slots], ct, reg, alloc);
-                const node = try alloc.create(InterfaceValue);
-                node.* = lifted;
-                break :p node;
-            } else null;
-            break :blk .{ .variant_val = .{ .discriminant = disc, .payload = payload_ptr } };
-        },
-        .option => |idx| blk: {
-            const td = reg.get(idx) orelse break :blk error.InvalidTypeIndex;
-            if (core_vals.len == 0) break :blk error.EmptyCoreVals;
-            const is_some = core_vals[0] != 0;
-            if (!is_some) break :blk .{ .option_val = .{ .is_some = false, .payload = null } };
-            const inner = td.option.inner;
-            const inner_slots = flattenCount(reg, inner);
-            if (1 + inner_slots > core_vals.len) break :blk error.EmptyCoreVals;
-            const lifted = try liftFlatReg(core_vals[1 .. 1 + inner_slots], inner, reg, alloc);
-            const node = try alloc.create(InterfaceValue);
-            node.* = lifted;
-            break :blk .{ .option_val = .{ .is_some = true, .payload = node } };
-        },
-        .result => |idx| blk: {
-            const td = reg.get(idx) orelse break :blk error.InvalidTypeIndex;
-            if (core_vals.len == 0) break :blk error.EmptyCoreVals;
-            const is_ok = core_vals[0] == 0;
-            const arm_type = if (is_ok) td.result.ok else td.result.err;
-            const payload_ptr: ?*const InterfaceValue = if (arm_type) |at| p: {
-                const arm_slots = flattenCount(reg, at);
-                if (1 + arm_slots > core_vals.len) break :blk error.EmptyCoreVals;
-                const lifted = try liftFlatReg(core_vals[1 .. 1 + arm_slots], at, reg, alloc);
-                const node = try alloc.create(InterfaceValue);
-                node.* = lifted;
-                break :p node;
-            } else null;
-            break :blk .{ .result_val = .{ .is_ok = is_ok, .payload = payload_ptr } };
-        },
-        .type_idx => |idx| blk: {
-            const td = reg.get(idx) orelse break :blk error.InvalidTypeIndex;
-            const reified: ctypes.ValType = switch (td) {
-                .val => |v| v,
-                .variant => .{ .variant = idx },
-                .option => .{ .option = idx },
-                .result => .{ .result = idx },
-                .enum_ => .{ .enum_ = idx },
-                .list => .{ .list = idx },
-                .map => .{ .map = idx },
-                .resource => .{ .own = idx },
-                else => break :blk error.CompoundNeedsRegistry,
-            };
-            break :blk try liftFlatReg(core_vals, reified, reg, alloc);
-        },
-        else => try liftFlat(core_vals, t),
-    };
-}
+// ── Flat lowering (primitive) ────────────────────────────────────────────────
 
 /// Lower a primitive interface value to flat core values. Writes into `out`.
 /// Returns the number of core values written, or error for compound types.
@@ -1310,8 +1207,12 @@ pub fn lowerFlat(val: InterfaceValue, t: ctypes.ValType, out: []u32) !u32 {
             out[0] = @bitCast(val.s32);
             return 1;
         },
-        .u32, .char => {
+        .u32 => {
             out[0] = val.u32;
+            return 1;
+        },
+        .char => {
+            out[0] = charOf(val);
             return 1;
         },
         .s64 => {
@@ -1853,33 +1754,12 @@ test "loadVal: compound types return error" {
     try std.testing.expectError(error.CompoundNeedsRegistry, loadVal(&mem, 0, .{ .variant = 0 }));
 }
 
-test "liftFlat/lowerFlat: bool roundtrip" {
-    const vals = [_]u32{1};
-    const lifted = try liftFlat(&vals, .bool);
-    try std.testing.expect(lifted.bool);
-
+test "lowerFlat: bool and string" {
     var out: [2]u32 = undefined;
-    const count = try lowerFlat(lifted, .bool, &out);
-    try std.testing.expectEqual(@as(u32, 1), count);
-    try std.testing.expectEqual(@as(u32, 1), out[0]);
-}
-
-test "liftFlat/lowerFlat: string roundtrip" {
-    const vals = [_]u32{ 200, 10 };
-    const lifted = try liftFlat(&vals, .string);
-    try std.testing.expectEqual(@as(u32, 200), lifted.string.ptr);
-    try std.testing.expectEqual(@as(u32, 10), lifted.string.len);
-
-    var out: [2]u32 = undefined;
-    const count = try lowerFlat(lifted, .string, &out);
-    try std.testing.expectEqual(@as(u32, 2), count);
-    try std.testing.expectEqual(@as(u32, 200), out[0]);
-    try std.testing.expectEqual(@as(u32, 10), out[1]);
-}
-
-test "liftFlat: compound types return error" {
-    const vals = [_]u32{0};
-    try std.testing.expectError(error.CompoundNeedsRegistry, liftFlat(&vals, .{ .record = 0 }));
+    try std.testing.expectEqual(1, try lowerFlat(.{ .bool = true }, .bool, &out));
+    try std.testing.expectEqual(1, out[0]);
+    try std.testing.expectEqual(2, try lowerFlat(.{ .string = .{ .ptr = 200, .len = 10 } }, .string, &out));
+    try std.testing.expectEqual([_]u32{ 200, 10 }, out);
 }
 
 test "validateUtf8: valid and invalid" {
@@ -2587,7 +2467,7 @@ test "storeValReg: result<option<list<u8>>, error> ok some clears discriminant p
     try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, mem[12..16], .little));
 }
 
-test "map<K, V> layout, store/load, flat lift/lower, and validation (WASI 0.3.1)" {
+test "map<K, V> layout, store/load, flat lower, and validation (WASI 0.3.1)" {
     const types = [_]ctypes.TypeDef{
         .{ .map = .{ .key = .string, .value = .u32 } }, // 0: map<string, u32>
         .{ .map = .{ .key = .u8, .value = .u64 } }, // 1: map<u8, u64>
@@ -2617,10 +2497,7 @@ test "map<K, V> layout, store/load, flat lift/lower, and validation (WASI 0.3.1)
 
     var flat: [2]u32 = undefined;
     try std.testing.expectEqual(@as(u32, 2), try lowerFlat(loaded, .{ .map = 0 }, &flat));
-    const lifted = try liftFlat(&flat, .{ .map = 0 });
-    try std.testing.expect(lifted == .map);
-    try std.testing.expectEqual(@as(u32, 16), lifted.map.ptr);
-    try std.testing.expectEqual(@as(u32, 2), lifted.map.len);
+    try std.testing.expectEqual([_]u32{ 16, 2 }, flat);
 
     try validatePtrLenValue(64, loaded, .{ .map = 0 }, reg, "map-test");
     if (comptime config.wamr_strict_canon) {

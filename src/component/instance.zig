@@ -287,6 +287,7 @@ pub const InterfaceValue = @import("canonical_abi.zig").InterfaceValue;
 /// follows the standard canonical-ABI convention: the callee allocates
 /// into `allocator`; the trampoline that invoked the host func owns the
 /// resulting values and is responsible for lifting them back into core memory.
+/// It frees `args` too, so results must not refer to what the arguments own.
 pub const HostFunc = struct {
     /// Opaque context pointer forwarded to `call`.
     context: ?*anyopaque = null,

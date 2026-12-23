@@ -3,7 +3,7 @@
 //!
 //! Wraps either an interpreter `ExecEnv` (`InterpFrame`) or an AOT
 //! `AotInstance` (`AotFrame`) so that `pushInterfaceValue`,
-//! `popInterfaceValue`, `callRealloc`, and the core-function dispatch in
+//! `callRealloc`, and the core-function dispatch in
 //! `callComponentFuncByLocal` can be written once and target both
 //! engines (issue #650).
 //!
@@ -16,9 +16,8 @@
 //!
 //!   * `pushSlot(v)`        — push one core value in canonical order.
 //!   * `popSlot(t)`         — pop one core value, coerced to type `t`.
-//!   * `popSlotsU32(out)`   — pop `out.len` slots into `out` in canonical
-//!                            forward order (interp's stack is LIFO, so
-//!                            it writes back-to-front into `out`).
+//!   * `popLane()`          — pop the bits of one core value of any type
+//!                            (the last one first, on both engines).
 //!   * `pushSlotsU32(in)`   — push i32-flat slots in canonical order.
 //!   * `memory(idx)`        — borrow the active linear memory (may be
 //!                            invalidated by any subsequent realloc /
@@ -39,7 +38,7 @@
 //! abstraction. Every canon-ABI shape that the interp path
 //! supports — record/tuple/variant/option/result/flags/list/string
 //! and multi-slot scalars — is supported on the AOT path through
-//! the same `pushInterfaceValue` / `popInterfaceValue` walks.
+//! the same `pushInterfaceValue` and `Lift` walks.
 
 const std = @import("std");
 const core_types = @import("../runtime/common/types.zig");
@@ -62,6 +61,17 @@ pub const CoreFuncIdxLocal = enum(u32) {
         return @backingInt(self);
     }
 };
+
+/// The bits of a core value. A 32-bit value has zeros above.
+pub fn laneOf(v: core_types.Value) u64 {
+    return switch (v) {
+        .i32 => |i| @as(u32, @bitCast(i)),
+        .i64 => |i| @bitCast(i),
+        .f32 => |f| @as(u32, @bitCast(f)),
+        .f64 => |f| @bitCast(f),
+        else => 0,
+    };
+}
 
 pub const FrameError = error{
     StackOverflow,
@@ -98,17 +108,8 @@ pub const InterpFrame = struct {
         };
     }
 
-    /// Fills `out` with the next `out.len` core slots in **canonical
-    /// forward order** — i.e. `out[0]` is the slot that was pushed
-    /// first (lowest stack index of the window). The interp stack is
-    /// LIFO so we pop back-to-front into `out`.
-    pub fn popSlotsU32(self: *InterpFrame, out: []u32) FrameError!void {
-        var i = out.len;
-        while (i > 0) {
-            i -= 1;
-            const v = self.env.popI32() catch return error.StackUnderflow;
-            out[i] = @bitCast(v);
-        }
+    pub fn popLane(self: *InterpFrame) FrameError!u64 {
+        return laneOf(self.env.pop() catch return error.StackUnderflow);
     }
 
     pub fn pushSlotsU32(self: *InterpFrame, in: []const u32) FrameError!void {
@@ -144,7 +145,7 @@ pub const InterpFrame = struct {
     /// Drive the core function `func_idx` with whatever args have
     /// already been pushed via `pushSlot` / `pushSlotsU32`. Results
     /// are left on the stack for the caller to pop via `popSlot` /
-    /// `popSlotsU32`. `param_types` and `result_types` are advisory
+    /// `popLane`. `param_types` and `result_types` are advisory
     /// for the interp (the real signature is read from the module);
     /// they are kept in the API to keep the two impls symmetric.
     pub fn executeCore(
@@ -182,7 +183,7 @@ pub const AotFrame = struct {
     /// Inline fast-path storage for up to 4 scalar results.
     inline_results: [4]aot_runtime.ScalarResult = undefined,
     /// Results from the most recent `executeCore`, consumed by
-    /// `popSlot` / `popSlotsU32`.
+    /// `popSlot` / `popLane`.
     results: []aot_runtime.ScalarResult = &.{},
     results_heap: bool = false,
     result_cursor: usize = 0,
@@ -269,13 +270,16 @@ pub const AotFrame = struct {
         };
     }
 
-    pub fn popSlotsU32(self: *AotFrame, out: []u32) FrameError!void {
-        var i = out.len;
-        while (i > 0) {
-            i -= 1;
-            const v = try self.popSlot(.i32);
-            out[i] = @bitCast(v.i32);
-        }
+    pub fn popLane(self: *AotFrame) FrameError!u64 {
+        if (self.result_cursor == 0) return error.StackUnderflow;
+        self.result_cursor -= 1;
+        return switch (self.results[self.result_cursor]) {
+            .i32 => |x| @as(u32, @bitCast(x)),
+            .i64 => |x| @bitCast(x),
+            .f32 => |x| @as(u32, @bitCast(x)),
+            .f64 => |x| @bitCast(x),
+            else => error.StackUnderflow,
+        };
     }
 
     pub fn pushSlotsU32(self: *AotFrame, in: []const u32) FrameError!void {
@@ -419,10 +423,10 @@ pub const CallFrame = union(enum) {
         };
     }
 
-    pub fn popSlotsU32(self: *CallFrame, out: []u32) FrameError!void {
+    /// Pop the bits of the last core value, whatever its type is.
+    pub fn popLane(self: *CallFrame) FrameError!u64 {
         return switch (self.*) {
-            .interp => |*f| f.popSlotsU32(out),
-            .aot => |*f| f.popSlotsU32(out),
+            inline else => |*f| f.popLane(),
         };
     }
 

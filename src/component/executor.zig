@@ -24,6 +24,8 @@ const aot_runtime = @import("../runtime/aot/runtime.zig");
 const host_trampolines = @import("../runtime/aot/host_trampolines.zig");
 const core_backend = @import("core_backend.zig");
 const call_frame_mod = @import("call_frame.zig");
+const lift_mod = @import("lift.zig");
+const Lift = lift_mod.Lift;
 const thread_manager_mod = @import("../wasi/thread_manager.zig");
 const parking_lot = @import("../platform/parking_lot.zig");
 const wasi_cli_adapter = @import("wasi_cli_adapter.zig");
@@ -449,7 +451,7 @@ pub fn forwardingHostFnCall(
 /// stores them at `retptr` in its own linear memory). At that point
 /// the i32 ptr is reinterpreted at the same numeric offset inside the
 /// CALLER's memory — wrong memory, silent corruption (or a clean
-/// `LiftedResultInvariantViolated` trap when `validateCanonPtrLenValue`
+/// `LiftedResultInvariantViolated` trap when `checkHostResults`
 /// catches it).
 ///
 /// This helper walks the returned tree and translates every nested
@@ -794,6 +796,12 @@ fn valTypeHasPtrLen(reg: TypeRegistry, t: ctypes.ValType) bool {
     };
 }
 
+/// Whether another component may get the bytes of a value as they are. It must see
+/// neither pointers into this memory nor the unused bits of a `bool` or `flags`.
+fn copiesAsBytes(reg: TypeRegistry, t: ctypes.ValType) bool {
+    return !valTypeHasPtrLen(reg, t) and !lift_mod.hasUnusedBits(reg, t);
+}
+
 /// Per-element list stride (size rounded up to element alignment).
 fn listElementStride(reg: TypeRegistry, elem_t: ctypes.ValType) u32 {
     const sz = abi.sizeOfType(reg, elem_t);
@@ -837,7 +845,7 @@ fn marshalValueAcrossMemoryTyped(
             // stride/load/store; fall back to the opaque byte-copy.
             // This is also the right behaviour for primitive-element
             // lists where the bytewise copy already does the job.
-            if (elem_t == null or !valTypeHasPtrLen(reg, elem_t.?)) {
+            if (elem_t == null or copiesAsBytes(reg, elem_t.?)) {
                 // Bytewise copy with correct stride: pl.len is the
                 // element count, not the byte size. For primitive
                 // elements stride == elemSize so this also handles
@@ -903,7 +911,7 @@ fn marshalValueAcrossMemoryTyped(
             const layout = abi.mapEntryLayout(reg, mt);
             const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
                 return error.MemoryNotAvailable;
-            if (!valTypeHasPtrLen(reg, mt.key) and !valTypeHasPtrLen(reg, mt.value)) {
+            if (copiesAsBytes(reg, mt.key) and copiesAsBytes(reg, mt.value)) {
                 if (src.readGuestBytes(pl.ptr, total_bytes) == null)
                     return error.MemoryNotAvailable;
                 const new_ptr = dst.hostAllocGuest(total_bytes, layout.alignment) orelse
@@ -1053,7 +1061,7 @@ fn rewriteValueBackToCallerOwnedTyped(
                     else => null,
                 };
             };
-            if (elem_t == null or !valTypeHasPtrLen(reg, elem_t.?)) {
+            if (elem_t == null or copiesAsBytes(reg, elem_t.?)) {
                 if (elem_t == null) {
                     return try rewriteValueBackToCallerOwned(caller, callee, val, allocator);
                 }
@@ -1114,7 +1122,7 @@ fn rewriteValueBackToCallerOwnedTyped(
             const layout = abi.mapEntryLayout(reg, mt);
             const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
                 return error.MemoryNotAvailable;
-            if (!valTypeHasPtrLen(reg, mt.key) and !valTypeHasPtrLen(reg, mt.value)) {
+            if (copiesAsBytes(reg, mt.key) and copiesAsBytes(reg, mt.value)) {
                 if (callee.readGuestBytes(pl.ptr, total_bytes) == null)
                     return error.MemoryNotAvailable;
                 const new_ptr = caller.hostAllocGuest(total_bytes, layout.alignment) orelse
@@ -1605,31 +1613,25 @@ fn callComponentFuncByLocalWithHostTaskContext(
 
     // 6. Lift results
     var result_ptr_for_post_return: u32 = 0;
+    // Guest code may have grown the memory.
+    var lift = Lift{
+        .registry = registry,
+        .memory = frame.memory(default_mem_idx),
+        .encoding = lift_opts.string_encoding,
+        .allocator = allocator,
+    };
     if (result_types.len == 0) {
         // No results — nothing to lift
     } else if (flat_result_count <= MAX_FLAT_RESULTS) {
-        // Results are on the stack as flat values
-        for (result_types, 0..) |rt, i| {
-            out_results[i] = popInterfaceValue(&frame, rt, registry, allocator) catch return error.LiftError;
-        }
+        const lanes = [_]u64{frame.popLane() catch return error.StackUnderflow};
+        out_results[0] = lift.flat(result_types[0], &lanes) catch |err| return resultLiftFailed(exported.core_func_idx, err);
     } else {
         // Spilled-result path — callee allocated the buffer and
         // returned its pointer as a single i32 (canon-ABI v1 lift
         // convention). Pop it and read the tuple from linear memory.
         const popped = frame.popSlot(.i32) catch return error.StackUnderflow;
         result_ptr_for_post_return = @bitCast(popped.i32);
-        // Re-fetch memory after executeCore — the core function may
-        // have grown linear memory, invalidating the captured slice.
-        memory = frame.memory(default_mem_idx);
-        const mem = memory orelse return error.MemoryNotAvailable;
-
-        var offset: u32 = result_ptr_for_post_return;
-        for (result_types, 0..) |rt, i| {
-            const al = typeAlign(registry, rt);
-            offset = abi.alignUp(offset, al);
-            out_results[i] = loadInterfaceValue(mem, offset, rt, registry, allocator) catch return error.LiftError;
-            offset += typeSize(registry, rt);
-        }
+        lift.stored(result_types, result_ptr_for_post_return, out_results) catch |err| return resultLiftFailed(exported.core_func_idx, err);
     }
 
     errdefer for (out_results[0..result_types.len]) |result| result.deinit(allocator);
@@ -1663,6 +1665,13 @@ fn callComponentFuncByLocalWithHostTaskContext(
         frame.executeCore(pr_idx, &.{}, &.{}) catch
             return endTrappedLift(owner_inst, &frame, "component trap", pr_idx.value());
     }
+}
+
+fn resultLiftFailed(core_func_idx: ?u32, err: anyerror) ExecutionError {
+    std.debug.print("[component trap] ", .{});
+    if (core_func_idx) |index| std.debug.print("core_func_idx={d} ", .{index});
+    std.debug.print("stage=lift_results error={s}\n", .{@errorName(err)});
+    return error.LiftError;
 }
 
 /// Report why a core function of a lift trapped, and stop the threads that the
@@ -1715,7 +1724,12 @@ fn coreFlatSlotType(t: ctypes.ValType, registry: TypeRegistry) !core_types.ValTy
         .own, .borrow, .future, .stream, .error_context => .i32,
         .result, .variant, .option, .flags, .tuple, .record => blk: {
             if (abi.flattenCount(registry, t) != 1) return error.AotPathUnsupported;
-            break :blk .i32;
+            break :blk switch (singleFlatCoreType(registry, t)) {
+                .i64 => .i64,
+                .f32 => .f32,
+                .f64 => .f64,
+                else => .i32,
+            };
         },
         .type_idx => |idx| blk: {
             const td = registry.get(idx) orelse return error.AotPathUnsupported;
@@ -2024,60 +2038,34 @@ fn typeSize(registry: TypeRegistry, t: ctypes.ValType) u32 {
     return abi.sizeOfType(registry, t);
 }
 
-fn strictCanonMemory(ctx: *const ComponentTrampolineCtx) ![]const u8 {
-    const mem_idx = ctx.lower_opts.memory_idx orelse 0;
-    const mem = ctx.comp_inst.resolveTopLevelMemory(mem_idx) orelse return error.MemoryNotAvailable;
-    return mem.bytes();
-}
-
-fn validateCanonPtrLenValue(mem: []const u8, val: InterfaceValue, t: ctypes.ValType, registry: TypeRegistry, context: []const u8) !void {
+/// Check pointers that a host function returned, if the build has such checks.
+fn checkHostResults(mem: []const u8, results: []const InterfaceValue, types: []const ctypes.ValType, registry: TypeRegistry) !void {
     if (comptime !config.wamr_strict_canon) return;
-    try abi.validatePtrLenValue(mem.len, val, t, registry, context);
+    for (results, types) |result, t| {
+        if (valTypeHasPtrLen(registry, t)) try abi.validatePtrLenValue(mem.len, result, t, registry, "canon-lift");
+    }
 }
 
-fn typeContainsPtrLen(t: ctypes.ValType, registry: TypeRegistry) bool {
-    if (comptime !config.wamr_strict_canon) return false;
-    return switch (t) {
-        .string, .list, .map => true,
-        .record => |idx| if (registry.get(idx)) |td| blk: {
-            for (td.record.fields) |field| if (typeContainsPtrLen(field.type, registry)) break :blk true;
-            break :blk false;
-        } else false,
-        .tuple => |idx| if (registry.get(idx)) |td| blk: {
-            for (td.tuple.fields) |field_t| if (typeContainsPtrLen(field_t, registry)) break :blk true;
-            break :blk false;
-        } else false,
-        .variant => |idx| if (registry.get(idx)) |td| blk: {
-            for (td.variant.cases) |case| if (case.type) |payload_t| if (typeContainsPtrLen(payload_t, registry)) break :blk true;
-            break :blk false;
-        } else false,
-        .option => |idx| if (registry.get(idx)) |td| typeContainsPtrLen(td.option.inner, registry) else false,
-        .result => |idx| if (registry.get(idx)) |td| ((td.result.ok != null and typeContainsPtrLen(td.result.ok.?, registry)) or (td.result.err != null and typeContainsPtrLen(td.result.err.?, registry))) else false,
-        .type_idx => |idx| if (registry.get(idx)) |td| typeDefContainsPtrLen(td, registry) else false,
-        else => false,
-    };
-}
-
-fn typeDefContainsPtrLen(td: ctypes.TypeDef, registry: TypeRegistry) bool {
-    if (comptime !config.wamr_strict_canon) return false;
-    return switch (td) {
-        .val => |inner| typeContainsPtrLen(inner, registry),
-        .list, .map => true,
-        .record => |record| blk: {
-            for (record.fields) |field| if (typeContainsPtrLen(field.type, registry)) break :blk true;
-            break :blk false;
-        },
-        .tuple => |tuple| blk: {
-            for (tuple.fields) |field_t| if (typeContainsPtrLen(field_t, registry)) break :blk true;
-            break :blk false;
-        },
-        .variant => |variant| blk: {
-            for (variant.cases) |case| if (case.type) |payload_t| if (typeContainsPtrLen(payload_t, registry)) break :blk true;
-            break :blk false;
-        },
-        .option => |option| typeContainsPtrLen(option.inner, registry),
-        .result => |result| (result.ok != null and typeContainsPtrLen(result.ok.?, registry)) or (result.err != null and typeContainsPtrLen(result.err.?, registry)),
-        else => false,
+/// How an import lifts its arguments, which are in memory if `spilled`. `memory` is
+/// that of the caller, if the call options or the caller itself tell it.
+fn argumentLift(
+    ctx: *const ComponentTrampolineCtx,
+    registry: TypeRegistry,
+    spilled: bool,
+    memory: ?*core_types.MemoryInstance,
+) Lift {
+    const needs_memory = spilled or for (ctx.param_types) |t| {
+        if (valTypeHasPtrLen(registry, t)) break true;
+    } else false;
+    const used = if (needs_memory)
+        memory orelse ctx.comp_inst.resolveTopLevelMemory(ctx.lower_opts.memory_idx orelse 0)
+    else
+        null;
+    return .{
+        .registry = registry,
+        .memory = if (used) |m| m.bytes() else null,
+        .encoding = ctx.lower_opts.string_encoding,
+        .allocator = ctx.comp_inst.allocator,
     };
 }
 
@@ -2091,7 +2079,8 @@ fn pushInterfaceValue(frame: *CallFrame, val: InterfaceValue, t: ctypes.ValType,
         .s16 => try frame.pushSlot(.{ .i32 = @as(i32, val.s16) }),
         .u16 => try frame.pushSlot(.{ .i32 = @as(i32, @intCast(val.u16)) }),
         .s32 => try frame.pushSlot(.{ .i32 = val.s32 }),
-        .u32, .char => try frame.pushSlot(.{ .i32 = @bitCast(val.u32) }),
+        .u32 => try frame.pushSlot(.{ .i32 = @bitCast(val.u32) }),
+        .char => try frame.pushSlot(.{ .i32 = @bitCast(abi.charOf(val)) }),
         .s64 => try frame.pushSlot(.{ .i64 = val.s64 }),
         .u64 => try frame.pushSlot(.{ .i64 = @bitCast(val.u64) }),
         .f32 => try frame.pushSlot(.{ .f32 = @bitCast(val.f32) }),
@@ -2218,8 +2207,12 @@ fn lowerFlatReg(
             out[0] = @bitCast(val.s32);
             return 1;
         },
-        .u32, .char => {
+        .u32 => {
             out[0] = val.u32;
+            return 1;
+        },
+        .char => {
+            out[0] = abi.charOf(val);
             return 1;
         },
         .s64 => {
@@ -2387,7 +2380,7 @@ fn lowerFlatReg(
 }
 
 /// Resolve a `.type_idx` ValType chain to a more concrete form so that
-/// flat lift/lower in `popInterfaceValue` / `liftFlat` can handle the
+/// `lowerFlatReg` can handle the
 /// common `result<own<R>, …>` / `option<own<R>>` shapes wabt emits
 /// (where R lives under `.type_idx -> .resource`).
 fn resolveArmType(t: ctypes.ValType, registry: TypeRegistry) ctypes.ValType {
@@ -2403,397 +2396,7 @@ fn resolveArmType(t: ctypes.ValType, registry: TypeRegistry) ctypes.ValType {
     return resolved;
 }
 
-fn popInterfaceValue(frame: *CallFrame, t: ctypes.ValType, registry: TypeRegistry, allocator: Allocator) !InterfaceValue {
-    return switch (t) {
-        .bool => .{ .bool = (try frame.popSlot(.i32)).i32 != 0 },
-        .s8 => .{ .s8 = @truncate((try frame.popSlot(.i32)).i32) },
-        .u8 => .{ .u8 = @truncate(@as(u32, @bitCast((try frame.popSlot(.i32)).i32))) },
-        .s16 => .{ .s16 = @truncate((try frame.popSlot(.i32)).i32) },
-        .u16 => .{ .u16 = @truncate(@as(u32, @bitCast((try frame.popSlot(.i32)).i32))) },
-        .s32 => .{ .s32 = (try frame.popSlot(.i32)).i32 },
-        .u32, .char => .{ .u32 = @bitCast((try frame.popSlot(.i32)).i32) },
-        .s64 => .{ .s64 = (try frame.popSlot(.i64)).i64 },
-        .u64 => .{ .u64 = @bitCast((try frame.popSlot(.i64)).i64) },
-        .f32 => blk: {
-            const v = try frame.popSlot(.f32);
-            break :blk .{ .f32 = switch (v) {
-                .f32 => |f| @bitCast(f),
-                .i32 => |i| @bitCast(i),
-                else => 0,
-            } };
-        },
-        .f64 => blk: {
-            const v = try frame.popSlot(.f64);
-            break :blk .{ .f64 = switch (v) {
-                .f64 => |f| @bitCast(f),
-                .i64 => |i| @bitCast(i),
-                else => 0,
-            } };
-        },
-        .own, .borrow => .{ .handle = decodeResourceWire(@bitCast((try frame.popSlot(.i32)).i32)) },
-        .future, .stream, .error_context => .{ .handle = @bitCast((try frame.popSlot(.i32)).i32) },
-        .string => .{ .string = .{
-            .len = @bitCast((try frame.popSlot(.i32)).i32),
-            .ptr = @bitCast((try frame.popSlot(.i32)).i32),
-        } },
-        .list => .{ .list = .{
-            .len = @bitCast((try frame.popSlot(.i32)).i32),
-            .ptr = @bitCast((try frame.popSlot(.i32)).i32),
-        } },
-        .map => .{ .map = .{
-            .len = @bitCast((try frame.popSlot(.i32)).i32),
-            .ptr = @bitCast((try frame.popSlot(.i32)).i32),
-        } },
-        // `result<T, E>`: pop all payload slots into a scratch buffer
-        // (we don't know the active arm's typing until we've popped the
-        // discriminant), then pop the disc, then re-lift the active arm
-        // from the buffered slots via `liftFlat`. For simple arm types
-        // (own/borrow handles, primitives, string, list), `liftFlat`
-        // succeeds; complex arms (variant, record, etc. — e.g. the
-        // canonical `error-code` variant) currently leave `payload =
-        // null`, which matches the pre-existing behaviour and is fine
-        // for host imports (like `httpOutgoingBodyFinish`) that don't
-        // inspect the err arm.
-        .result => |idx| blk: {
-            const td = registry.get(idx) orelse return error.CompoundNeedsRegistry;
-            const rt = switch (td) {
-                .result => |r| r,
-                else => return error.CompoundNeedsRegistry,
-            };
-            const total_payload_slots = abi.flattenCount(registry, t) - 1;
-            var slot_buf: [16]u32 = undefined;
-            if (total_payload_slots > slot_buf.len) return error.CompoundNeedsRegistry;
-            // Pop payload slots in canonical forward order (CallFrame
-            // hides the interp's LIFO stack reversal — `popSlotsU32`
-            // writes back-to-front for the interp backend, and reads
-            // straight from the AOT results buffer for AOT).
-            try frame.popSlotsU32(slot_buf[0..total_payload_slots]);
-            const disc = (try frame.popSlot(.i32)).i32;
-            const is_ok = disc == 0;
-            const arm_type: ?ctypes.ValType = if (is_ok) rt.ok else rt.err;
-            var payload: ?*InterfaceValue = null;
-            if (arm_type) |at| {
-                // Resolve through `type_idx` hops so a resource handle
-                // referenced as `.type_idx -> .resource` is treated as a
-                // direct `own<R>` for the purpose of lifting.
-                const resolved = resolveArmType(at, registry);
-                const arm_slots = abi.flattenCount(registry, resolved);
-                // Prefer the registry-aware lift so compound arms
-                // (variant / option / result / enum) get a proper
-                // payload (#552). Falls back to `liftFlat` only when
-                // both fail.
-                if (abi.liftFlatReg(slot_buf[0..arm_slots], resolved, registry, allocator)) |lifted| {
-                    const p = try allocator.create(InterfaceValue);
-                    p.* = lifted;
-                    payload = p;
-                } else |_| {
-                    if (abi.liftFlat(slot_buf[0..arm_slots], resolved)) |lifted| {
-                        const p = try allocator.create(InterfaceValue);
-                        p.* = lifted;
-                        payload = p;
-                    } else |_| {}
-                }
-            }
-            break :blk .{ .result_val = .{ .is_ok = is_ok, .payload = payload } };
-        },
-        // `option<T>`: symmetric to `.result` above. Pop payload slots,
-        // pop disc; if `is_some`, lift the buffered slots — preferring
-        // the registry-aware lifter so compound inners (variant /
-        // option / result) keep their payload (#552).
-        .option => |idx| blk: {
-            const td = registry.get(idx) orelse return error.CompoundNeedsRegistry;
-            const inner_type: ctypes.ValType = switch (td) {
-                .option => |o| o.inner,
-                else => return error.CompoundNeedsRegistry,
-            };
-            const total_payload_slots = abi.flattenCount(registry, t) - 1;
-            var slot_buf: [16]u32 = undefined;
-            if (total_payload_slots > slot_buf.len) return error.CompoundNeedsRegistry;
-            try frame.popSlotsU32(slot_buf[0..total_payload_slots]);
-            const disc = (try frame.popSlot(.i32)).i32;
-            const is_some = disc != 0;
-            var payload: ?*InterfaceValue = null;
-            if (is_some) {
-                const resolved = resolveArmType(inner_type, registry);
-                const inner_slots = abi.flattenCount(registry, resolved);
-                if (abi.liftFlatReg(slot_buf[0..inner_slots], resolved, registry, allocator)) |lifted| {
-                    const p = try allocator.create(InterfaceValue);
-                    p.* = lifted;
-                    payload = p;
-                } else |_| {
-                    if (abi.liftFlat(slot_buf[0..inner_slots], resolved)) |lifted| {
-                        const p = try allocator.create(InterfaceValue);
-                        p.* = lifted;
-                        payload = p;
-                    } else |_| {}
-                }
-            }
-            break :blk .{ .option_val = .{ .is_some = is_some, .payload = payload } };
-        },
-        // Compound types — pop all flat slots into a scratch buffer
-        // (canonical order: slot[0]..slot[N-1]) and recursively lift
-        // through the registry. The variant / record / tuple / flags /
-        // enum_ shapes all show up in sockets and filesystem fixture
-        // arguments (e.g. `ip-socket-address` is a variant of records
-        // of u16+tuple). Supersedes the variant-only path landed in
-        // PR #559 (#552). (#520 wave 2)
-        .record, .variant, .tuple, .flags, .enum_ => |idx| blk: {
-            _ = idx;
-            const total_slots = abi.flattenCount(registry, t);
-            break :blk try popFlatCompound(frame, t, total_slots, registry, allocator);
-        },
-        // Mirror `pushInterfaceValue`: resolve `.type_idx` and re-pop on
-        // the reified ValType.
-        .type_idx => |idx| blk: {
-            const td = registry.get(idx) orelse return error.CompoundNeedsRegistry;
-            const reified: ctypes.ValType = switch (td) {
-                .val => |inner| inner,
-                .list => .{ .list = idx },
-                .map => .{ .map = idx },
-                .record => .{ .record = idx },
-                .tuple => .{ .tuple = idx },
-                .variant => .{ .variant = idx },
-                .flags => .{ .flags = idx },
-                .enum_ => .{ .enum_ = idx },
-                .option => .{ .option = idx },
-                .result => .{ .result = idx },
-                .resource => .{ .own = idx },
-                else => return error.CompoundNeedsRegistry,
-            };
-            break :blk try popInterfaceValue(frame, reified, registry, allocator);
-        },
-    };
-}
-
-/// Pop `total_slots` flat i32 core values off the stack (top-of-stack is
-/// the last-pushed = highest-index slot) into a scratch buffer in
-/// canonical order (`slot[0]..slot[N-1]`), then lift the compound value
-/// from the buffer via `liftFlatReg`. Used by `popInterfaceValue` for
-/// `record` / `variant` / `tuple` / `flags` / `enum_` types whose flat
-/// layout is determined by walking the type registry.
-///
-/// The `total_slots <= 32` cap matches the canon ABI's MAX_FLAT_PARAMS
-/// (16) doubled to accommodate a return-result tuple of equal size; any
-/// compound exceeding this would have spilled to memory anyway, in
-/// which case the `loadInterfaceValue` (memory-spill) path is used
-/// instead. (#520 wave 2)
-fn popFlatCompound(
-    frame: *CallFrame,
-    t: ctypes.ValType,
-    total_slots: u32,
-    registry: TypeRegistry,
-    allocator: Allocator,
-) !InterfaceValue {
-    var slot_buf: [32]u32 = undefined;
-    if (total_slots > slot_buf.len) return error.CompoundNeedsRegistry;
-    try frame.popSlotsU32(slot_buf[0..total_slots]);
-    const lifted = try liftFlatReg(slot_buf[0..total_slots], t, registry, allocator);
-    return lifted.val;
-}
-
-/// Lift a single value from a flat slot buffer (canonical order). Returns
-/// the lifted `InterfaceValue` and the number of slots consumed. Handles
-/// every shape the canon-lower trampoline can encounter at the import
-/// boundary: primitives, handles, string/list ptr+len pairs, and the
-/// registry-bound compounds (record/variant/tuple/flags/enum_/option/
-/// result/type_idx). Slots are treated as i32 (canon ABI flat repr for
-/// the i32-only-join case used by sockets / filesystem fixtures); i64
-/// joins read consecutive low+high u32 slots. (#520 wave 2)
-fn liftFlatReg(
-    slots: []const u32,
-    t: ctypes.ValType,
-    registry: TypeRegistry,
-    allocator: Allocator,
-) error{ OutOfMemory, InvalidDiscriminant, InvalidTypeIndex, EmptySlots, CompoundNeedsRegistry }!struct { val: InterfaceValue, used: u32 } {
-    if (slots.len == 0) return error.EmptySlots;
-    return switch (t) {
-        .bool => .{ .val = .{ .bool = slots[0] != 0 }, .used = 1 },
-        .s8 => .{ .val = .{ .s8 = @bitCast(@as(u8, @truncate(slots[0]))) }, .used = 1 },
-        .u8 => .{ .val = .{ .u8 = @truncate(slots[0]) }, .used = 1 },
-        .s16 => .{ .val = .{ .s16 = @bitCast(@as(u16, @truncate(slots[0]))) }, .used = 1 },
-        .u16 => .{ .val = .{ .u16 = @truncate(slots[0]) }, .used = 1 },
-        .s32 => .{ .val = .{ .s32 = @bitCast(slots[0]) }, .used = 1 },
-        .u32, .char => .{ .val = .{ .u32 = slots[0] }, .used = 1 },
-        .s64 => blk: {
-            const lo: u64 = slots[0];
-            const hi: u64 = if (slots.len > 1) slots[1] else 0;
-            break :blk .{ .val = .{ .s64 = @bitCast(hi << 32 | lo) }, .used = 2 };
-        },
-        .u64 => blk: {
-            const lo: u64 = slots[0];
-            const hi: u64 = if (slots.len > 1) slots[1] else 0;
-            break :blk .{ .val = .{ .u64 = hi << 32 | lo }, .used = 2 };
-        },
-        .f32 => .{ .val = .{ .f32 = slots[0] }, .used = 1 },
-        .f64 => blk: {
-            const lo: u64 = slots[0];
-            const hi: u64 = if (slots.len > 1) slots[1] else 0;
-            break :blk .{ .val = .{ .f64 = hi << 32 | lo }, .used = 2 };
-        },
-        .own, .borrow => .{ .val = .{ .handle = decodeResourceWire(slots[0]) }, .used = 1 },
-        .future, .stream, .error_context => .{ .val = .{ .handle = slots[0] }, .used = 1 },
-        .string => .{ .val = .{ .string = .{ .ptr = slots[0], .len = if (slots.len > 1) slots[1] else 0 } }, .used = 2 },
-        .list => .{ .val = .{ .list = .{ .ptr = slots[0], .len = if (slots.len > 1) slots[1] else 0 } }, .used = 2 },
-        .map => .{ .val = .{ .map = .{ .ptr = slots[0], .len = if (slots.len > 1) slots[1] else 0 } }, .used = 2 },
-        .enum_ => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .enum_) return error.InvalidTypeIndex;
-            const disc = slots[0];
-            if (disc >= td.enum_.names.len) return error.InvalidDiscriminant;
-            break :blk .{ .val = .{ .enum_val = disc }, .used = 1 };
-        },
-        .flags => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .flags) return error.InvalidTypeIndex;
-            const n_words: u32 = @intCast(@max(@as(usize, 1), (td.flags.names.len + 31) / 32));
-            if (slots.len < n_words) return error.EmptySlots;
-            const words = try allocator.alloc(u32, n_words);
-            for (0..n_words) |k| words[k] = slots[k];
-            break :blk .{ .val = .{ .flags_val = words }, .used = n_words };
-        },
-        .record => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .record) return error.InvalidTypeIndex;
-            const fields = td.record.fields;
-            const vals = try allocator.alloc(InterfaceValue, fields.len);
-            errdefer {
-                for (vals) |v| v.deinit(allocator);
-                allocator.free(vals);
-            }
-            var used: u32 = 0;
-            for (fields, 0..) |f, i| {
-                const ft = resolveArmType(f.type, registry);
-                const r = try liftFlatReg(slots[used..], ft, registry, allocator);
-                vals[i] = r.val;
-                used += r.used;
-            }
-            break :blk .{ .val = .{ .record_val = vals }, .used = used };
-        },
-        .tuple => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .tuple) return error.InvalidTypeIndex;
-            const fields = td.tuple.fields;
-            const vals = try allocator.alloc(InterfaceValue, fields.len);
-            errdefer {
-                for (vals) |v| v.deinit(allocator);
-                allocator.free(vals);
-            }
-            var used: u32 = 0;
-            for (fields, 0..) |f, i| {
-                const ft = resolveArmType(f, registry);
-                const r = try liftFlatReg(slots[used..], ft, registry, allocator);
-                vals[i] = r.val;
-                used += r.used;
-            }
-            break :blk .{ .val = .{ .tuple_val = vals }, .used = used };
-        },
-        .variant => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .variant) return error.InvalidTypeIndex;
-            const cases = td.variant.cases;
-            const disc = slots[0];
-            if (disc >= cases.len) return error.InvalidDiscriminant;
-            // Discriminant + max-of-payload-flatten-counts (i32-only join).
-            const total_payload = abi.flattenCount(registry, t) - 1;
-            var payload: ?*InterfaceValue = null;
-            if (cases[disc].type) |ct| {
-                const resolved = resolveArmType(ct, registry);
-                const arm_slots = abi.flattenCount(registry, resolved);
-                if (1 + arm_slots > slots.len) return error.EmptySlots;
-                const r = try liftFlatReg(slots[1 .. 1 + arm_slots], resolved, registry, allocator);
-                const p = try allocator.create(InterfaceValue);
-                p.* = r.val;
-                payload = p;
-            }
-            break :blk .{
-                .val = .{ .variant_val = .{ .discriminant = disc, .payload = payload } },
-                .used = 1 + total_payload,
-            };
-        },
-        .option => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .option) return error.InvalidTypeIndex;
-            const disc = slots[0];
-            if (disc > 1) return error.InvalidDiscriminant;
-            const total_payload = abi.flattenCount(registry, t) - 1;
-            if (disc == 0) {
-                break :blk .{
-                    .val = .{ .option_val = .{ .is_some = false, .payload = null } },
-                    .used = 1 + total_payload,
-                };
-            }
-            const inner = resolveArmType(td.option.inner, registry);
-            const r = try liftFlatReg(slots[1..], inner, registry, allocator);
-            const p = try allocator.create(InterfaceValue);
-            p.* = r.val;
-            break :blk .{
-                .val = .{ .option_val = .{ .is_some = true, .payload = p } },
-                .used = 1 + total_payload,
-            };
-        },
-        .result => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .result) return error.InvalidTypeIndex;
-            const disc = slots[0];
-            if (disc > 1) return error.InvalidDiscriminant;
-            const is_ok = disc == 0;
-            const arm_type: ?ctypes.ValType = if (is_ok) td.result.ok else td.result.err;
-            const total_payload = abi.flattenCount(registry, t) - 1;
-            var payload: ?*InterfaceValue = null;
-            if (arm_type) |at| {
-                const resolved = resolveArmType(at, registry);
-                const arm_slots = abi.flattenCount(registry, resolved);
-                if (1 + arm_slots > slots.len) return error.EmptySlots;
-                const r = try liftFlatReg(slots[1 .. 1 + arm_slots], resolved, registry, allocator);
-                const p = try allocator.create(InterfaceValue);
-                p.* = r.val;
-                payload = p;
-            }
-            break :blk .{
-                .val = .{ .result_val = .{ .is_ok = is_ok, .payload = payload } },
-                .used = 1 + total_payload,
-            };
-        },
-        .type_idx => |idx| blk: {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            const reified: ctypes.ValType = switch (td) {
-                .val => |inner| inner,
-                .list => .{ .list = idx },
-                .map => .{ .map = idx },
-                .record => .{ .record = idx },
-                .tuple => .{ .tuple = idx },
-                .variant => .{ .variant = idx },
-                .flags => .{ .flags = idx },
-                .enum_ => .{ .enum_ = idx },
-                .option => .{ .option = idx },
-                .result => .{ .result = idx },
-                .resource => .{ .own = idx },
-                else => return error.InvalidTypeIndex,
-            };
-            break :blk try liftFlatReg(slots, reified, registry, allocator);
-        },
-    };
-}
-
-// ── Helper: load/store interface values from/to linear memory ───────────────
-
-fn loadInterfaceValue(
-    mem: []const u8,
-    ptr: u32,
-    t: ctypes.ValType,
-    registry: TypeRegistry,
-    allocator: Allocator,
-) !InterfaceValue {
-    // Try primitive first
-    const prim = abi.loadVal(mem, ptr, t) catch |err| switch (err) {
-        error.CompoundNeedsRegistry => {
-            // Use registry-aware compound loading
-            return abi.loadValReg(mem, ptr, t, registry, allocator);
-        },
-        inline else => |e| return e,
-    };
-    return prim;
-}
+// ── Helper: store interface values to linear memory ─────────────────────────
 
 fn storeInterfaceValue(
     mem: []u8,
@@ -3077,10 +2680,13 @@ pub fn dispatchCanonBuiltinWithCtx(
                 };
             };
             const flat = allocator.alloc(u32, flat_count) catch return error.OutOfMemory;
+            errdefer allocator.free(flat);
+            const lanes = allocator.alloc(u64, flat_count) catch return error.OutOfMemory;
+            defer allocator.free(lanes);
             // Pop `flat_count` typed wasm operand slots in reverse
             // (Canonical ABI pushes left-to-right). Each slot is one
-            // `Value` on the operand stack — popI32 silently truncates
-            // i64/f64 to their low 32 bits, which is sufficient for
+            // `Value` on the operand stack. i64/f64 are truncated
+            // to their low 32 bits, which is sufficient for
             // our `[]u32` storage shape (i64 result slots in async
             // result types are only used for payload-bearing variant
             // cases the http-service fixture never produces). Long-term
@@ -3091,11 +2697,10 @@ pub fn dispatchCanonBuiltinWithCtx(
             var i: usize = flat_count;
             while (i > 0) {
                 i -= 1;
-                flat[i] = @bitCast(env.popI32() catch {
-                    allocator.free(flat);
-                    return error.StackUnderflow;
-                });
+                lanes[i] = call_frame_mod.laneOf(env.pop() catch return error.StackUnderflow);
+                flat[i] = @truncate(lanes[i]);
             }
+            try checkTaskReturn(comp_inst, registry, info.results, info.opts, lanes, allocator);
             wasi_cli_adapter.notifyInboundHttpTaskReturn(
                 thread_context,
                 flat,
@@ -3112,6 +2717,35 @@ pub fn dispatchCanonBuiltinWithCtx(
         ),
         .lift, .lower => {}, // Handled by callComponentFunc
     }
+}
+
+/// `task.return` keeps the core values of a result, so lift it once to check it.
+fn checkTaskReturn(
+    comp_inst: *ComponentInstance,
+    registry: TypeRegistry,
+    results: ctypes.FuncType.ResultList,
+    opts: []const ctypes.CanonOpt,
+    lanes: []const u64,
+    allocator: Allocator,
+) ExecutionError!void {
+    const t = switch (results) {
+        .unnamed => |t| t,
+        .none, .named => return,
+    };
+    const lift_opts = LiftOptions.fromOpts(opts);
+    const memory = if (comp_inst.resolveTopLevelMemory(lift_opts.memory_idx orelse 0)) |m| m.bytes() else null;
+    var lift = Lift{ .registry = registry, .memory = memory, .encoding = lift_opts.string_encoding, .allocator = allocator };
+    var value: [1]InterfaceValue = undefined;
+    const lifted = if (abi.flattenCount(registry, t) > MAX_FLAT_PARAMS and lanes.len == 1)
+        lift.stored(&.{t}, @truncate(lanes[0]), &value)
+    else
+        lift.flatList(&.{t}, lanes[0..@min(lanes.len, abi.flattenCount(registry, t))], &value);
+    lifted catch |err| switch (err) {
+        // The loader does not know every type that an imported instance refers to.
+        error.InvalidTypeIndex, error.UnsupportedSignature => return,
+        else => return resultLiftFailed(null, err),
+    };
+    value[0].deinit(allocator);
 }
 
 /// Dispatch the WASIp3 async-canon surface (#478 sub-PR 3): subtask /
@@ -10579,16 +10213,6 @@ fn singleFlatCoreType(registry: TypeRegistry, vt: ctypes.ValType) ctypes.CoreVal
     };
 }
 
-fn coreValueToFlatSlot(v: core_types.Value) u64 {
-    return switch (v) {
-        .i32 => |i| @as(u32, @bitCast(i)),
-        .i64 => |i| @bitCast(i),
-        .f32 => |f| @as(u32, @bitCast(f)),
-        .f64 => |f| @bitCast(f),
-        else => 0,
-    };
-}
-
 /// Interpreter counterpart of `dispatchAotComponentTrampoline`.
 pub fn componentTrampoline(env_opaque: *anyopaque, ctx_opaque: ?*anyopaque) core_runtime_types.HostFnError!void {
     const ctx: *ComponentTrampolineCtx = @ptrCast(@alignCast(ctx_opaque.?));
@@ -10668,7 +10292,7 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
             while (idx > 0) {
                 idx -= 1;
                 const val = env.pop() catch |err| return trampolineTrap(env, ctx, err, .lift_args);
-                flat_args[idx] = coreValueToFlatSlot(val);
+                flat_args[idx] = call_frame_mod.laneOf(val);
             }
             var flat_results_buf: [MAX_FLAT_RESULTS]u64 = .{0};
             var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
@@ -10709,36 +10333,21 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
         return trampolineTrap(env, ctx, err, .lift_args));
     defer if (args_heap) |h| allocator.free(h);
     const args: []InterfaceValue = args_heap orelse args_stack_buf[0..ctx.param_types.len];
+    const call_ctx = resolveLowerCallCtx(ctx.comp_inst, ctx.lower_opts);
+    var lift = argumentLift(ctx, registry, params_spill, if (call_ctx) |c| c.memory else null);
     if (params_spill) {
         const params_ptr: u32 = @bitCast(env.popI32() catch |err| return trampolineTrap(env, ctx, err, .lift_args));
-        const mem_idx = ctx.lower_opts.memory_idx.?;
-        const mem = ctx.comp_inst.resolveTopLevelMemory(mem_idx) orelse
-            return trampolineTrap(env, ctx, error.MemoryNotAvailable, .memory_resolve);
-        var offset: u32 = params_ptr;
-        for (ctx.param_types, 0..) |pt, i| {
-            const al = typeAlign(registry, pt);
-            offset = abi.alignUp(offset, al);
-            args[i] = loadInterfaceValue(mem.bytes(), offset, pt, registry, allocator) catch |err|
-                return trampolineTrap(env, ctx, err, .lift_args);
-            offset += typeSize(registry, pt);
-        }
+        lift.stored(ctx.param_types, params_ptr, args) catch |err| return trampolineTrap(env, ctx, err, .lift_args);
     } else {
-        // Walk param_types back-to-front so the last flat core value
-        // (which is on top of stack) becomes the last arg.
-        var i: usize = ctx.param_types.len;
-        while (i > 0) {
-            i -= 1;
-            args[i] = popInterfaceValue(&frame, ctx.param_types[i], registry, allocator) catch |err|
-                return trampolineTrap(env, ctx, err, .lift_args);
+        var lanes_buf: [MAX_FLAT_PARAMS]u64 = undefined;
+        var unpopped = flat_params;
+        while (unpopped > 0) {
+            unpopped -= 1;
+            lanes_buf[unpopped] = frame.popLane() catch |err| return trampolineTrap(env, ctx, err, .lift_args);
         }
+        lift.flatList(ctx.param_types, lanes_buf[0..flat_params], args) catch |err| return trampolineTrap(env, ctx, err, .lift_args);
     }
-    var strict_mem: ?[]const u8 = null;
-    for (args, ctx.param_types) |arg, pt| {
-        if (typeContainsPtrLen(pt, registry)) {
-            if (strict_mem == null) strict_mem = strictCanonMemory(ctx) catch |err| return trampolineTrap(env, ctx, err, .memory_resolve);
-            validateCanonPtrLenValue(strict_mem.?, arg, pt, registry, "canon-lift") catch |err| return trampolineTrap(env, ctx, err, .lift_args);
-        }
-    }
+    defer for (args) |arg| arg.deinit(allocator);
 
     // Invoke host. Host owns allocation of any compound result values via
     // `allocator`; we deinit each result after lowering so payloads
@@ -10787,11 +10396,7 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
         return trampolineTrap(env, ctx, error.HostFuncNotBound, .host_call);
     };
     var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
-    const lower_scope = bindLowerCallContext(
-        ctx.comp_inst,
-        resolveLowerCallCtx(ctx.comp_inst, ctx.lower_opts),
-        &lower_binding,
-    );
+    const lower_scope = bindLowerCallContext(ctx.comp_inst, call_ctx, &lower_binding);
     defer if (lower_scope) |scope| scope.deinit();
     call(ctx.host_func.context, ctx.comp_inst, args, results, allocator) catch |err| {
         return trampolineTrap(env, ctx, err, .host_call);
@@ -10872,11 +10477,9 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
         const mem_via_resolve = ctx.comp_inst.resolveTopLevelMemory(mem_idx);
         const mem = mem_via_resolve orelse
             return trampolineTrap(env, ctx, error.MemoryNotAvailable, .memory_resolve);
+        checkHostResults(mem.bytes(), results, ctx.result_types, registry) catch |err| return trampolineTrap(env, ctx, err, .lower_results);
         var offset: u32 = result_dest_ptr;
         for (results, ctx.result_types) |r, t| {
-            if (typeContainsPtrLen(t, registry)) {
-                validateCanonPtrLenValue(mem.bytes(), r, t, registry, "canon-lift") catch |err| return trampolineTrap(env, ctx, err, .lower_results);
-            }
             const al = typeAlign(registry, t);
             offset = abi.alignUp(offset, al);
             storeInterfaceValue(mem.bytes(), offset, r, t, registry) catch |err|
@@ -10885,10 +10488,6 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
         }
     } else {
         for (results, ctx.result_types) |r, t| {
-            if (typeContainsPtrLen(t, registry)) {
-                if (strict_mem == null) strict_mem = strictCanonMemory(ctx) catch |err| return trampolineTrap(env, ctx, err, .memory_resolve);
-                validateCanonPtrLenValue(strict_mem.?, r, t, registry, "canon-lift") catch |err| return trampolineTrap(env, ctx, err, .lower_results);
-            }
             pushInterfaceValue(&frame, r, t, registry) catch |err| {
                 return trampolineTrap(env, ctx, err, .lower_results);
             };
@@ -11643,31 +11242,18 @@ fn dispatchAotAsyncComponentTrampoline(
     defer if (args_heap) |args| allocator.free(args);
     const args: []InterfaceValue = args_heap orelse args_stack_buf[0..ctx.param_types.len];
 
+    var lift = argumentLift(ctx, registry, params_spill, caller_memory);
     var reg_index: usize = 0;
     if (params_spill) {
         if (lowered_sig.param_types.len != 1 or lowered_sig.param_types[0] != .i32)
             return error.UnsupportedSignature;
-        const params_ptr: u32 = @truncate(regs[0]);
         reg_index = 1;
-        const memory = caller_memory orelse return error.MemoryNotAvailable;
-        var offset = params_ptr;
-        for (ctx.param_types, 0..) |param_type, i| {
-            offset = abi.alignUp(offset, typeAlign(registry, param_type));
-            args[i] = try loadInterfaceValue(memory.bytes(), offset, param_type, registry, allocator);
-            offset += typeSize(registry, param_type);
-        }
+        try lift.stored(ctx.param_types, @truncate(regs[0]), args);
     } else {
-        for (ctx.param_types, 0..) |param_type, i| {
-            args[i] = try liftAotDispatcherArg(
-                param_type,
-                lowered_sig.param_types,
-                &reg_index,
-                regs,
-                registry,
-                allocator,
-            );
-        }
+        reg_index = lowered_sig.param_types.len;
+        try lift.flatList(ctx.param_types, regs[0..reg_index], args);
     }
+    defer for (args) |arg| arg.deinit(allocator);
 
     var result_dest_ptr: u32 = 0;
     if (async_with_result_retptr) {
@@ -11677,16 +11263,6 @@ fn dispatchAotAsyncComponentTrampoline(
     }
     if (reg_index != lowered_sig.param_types.len + @intFromBool(async_with_result_retptr))
         return error.UnsupportedSignature;
-
-    var strict_mem: ?[]const u8 = null;
-    for (args, ctx.param_types) |arg, param_type| {
-        if (!typeContainsPtrLen(param_type, registry)) continue;
-        if (strict_mem == null) {
-            const memory = caller_memory orelse return error.MemoryNotAvailable;
-            strict_mem = memory.bytes();
-        }
-        try validateCanonPtrLenValue(strict_mem.?, arg, param_type, registry, "canon-lift");
-    }
 
     // Async lower uses a future/subtask handle in result slot zero even when
     // the lifted component function has no declared result.
@@ -11787,7 +11363,8 @@ fn runAotComponentTrampoline(
         TypeRegistry.init(ctx.comp_inst.component);
 
     const flat_params = countFlatTypes(registry, ctx.param_types);
-    if (flat_params > MAX_FLAT_PARAMS) return error.UnsupportedSignature;
+    const params_spill = flat_params > MAX_FLAT_PARAMS;
+    if (params_spill and lowered_sig.param_types.len != 1) return error.UnsupportedSignature;
 
     if (ctx.lift_target == null) {
         const result_is_int_or_void = lowered_sig.result_types.len == 0 or
@@ -11828,24 +11405,17 @@ fn runAotComponentTrampoline(
     defer if (args_heap) |h| allocator.free(h);
     const args: []InterfaceValue = args_heap orelse args_stack_buf[0..ctx.param_types.len];
 
-    var strict_mem: ?[]const u8 = null;
-    var reg_index: usize = 0;
-    for (ctx.param_types, 0..) |pt, i| {
-        args[i] = try liftAotDispatcherArg(pt, lowered_sig.param_types, &reg_index, regs, registry, allocator);
-        if (typeContainsPtrLen(pt, registry)) {
-            if (strict_mem == null) strict_mem = try strictCanonMemory(ctx);
-            try validateCanonPtrLenValue(strict_mem.?, args[i], pt, registry, "canon-lift");
-        }
+    const reg_index = lowered_sig.param_types.len;
+    const call_ctx = resolveLowerCallCtx(ctx.comp_inst, ctx.lower_opts);
+    var lift = argumentLift(ctx, registry, params_spill, if (call_ctx) |c| c.memory else null);
+    if (params_spill) {
+        try lift.stored(ctx.param_types, @truncate(regs[0]), args);
+    } else {
+        try lift.flatList(ctx.param_types, regs[0..reg_index], args);
     }
+    defer for (args) |arg| arg.deinit(allocator);
 
-    var result_dest_ptr: u32 = 0;
-    if (lowered_sig.has_retptr) {
-        if (reg_index >= regs.len) return error.UnsupportedSignature;
-        result_dest_ptr = @truncate(regs[reg_index]);
-        reg_index += 1;
-    }
-    if (reg_index != lowered_sig.param_types.len + @intFromBool(lowered_sig.has_retptr))
-        return error.UnsupportedSignature;
+    const result_dest_ptr: u32 = if (lowered_sig.has_retptr) @truncate(regs[reg_index]) else 0;
 
     var results_stack_buf: [4]InterfaceValue = undefined;
     const results_heap: ?[]InterfaceValue = if (ctx.result_types.len <= results_stack_buf.len)
@@ -11872,11 +11442,7 @@ fn runAotComponentTrampoline(
     } else {
         const call = ctx.host_func.call orelse return error.HostFuncNotBound;
         var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
-        const lower_scope = bindLowerCallContext(
-            ctx.comp_inst,
-            resolveLowerCallCtx(ctx.comp_inst, ctx.lower_opts),
-            &lower_binding,
-        );
+        const lower_scope = bindLowerCallContext(ctx.comp_inst, call_ctx, &lower_binding);
         defer if (lower_scope) |scope| scope.deinit();
         try call(ctx.host_func.context, ctx.comp_inst, args, results, allocator);
     }
@@ -11893,11 +11459,9 @@ fn runAotComponentTrampoline(
         // single core memory is what the AOT caller's retptr points into.
         const mem_idx = ctx.lower_opts.memory_idx orelse 0;
         const mem = ctx.comp_inst.resolveTopLevelMemory(mem_idx) orelse return error.MemoryNotAvailable;
+        checkHostResults(mem.bytes(), results, ctx.result_types, registry) catch return error.LiftedResultInvariantViolated;
         var offset: u32 = result_dest_ptr;
         for (results, ctx.result_types) |r, t| {
-            if (typeContainsPtrLen(t, registry)) {
-                validateCanonPtrLenValue(mem.bytes(), r, t, registry, "canon-lift") catch return error.LiftedResultInvariantViolated;
-            }
             const al = typeAlign(registry, t);
             offset = abi.alignUp(offset, al);
             try storeInterfaceValue(mem.bytes(), offset, r, t, registry);
@@ -11912,66 +11476,7 @@ fn runAotComponentTrampoline(
     }
     if (ctx.result_types.len != 1 or lowered_sig.result_types.len != 1)
         return error.UnsupportedSignature;
-    if (typeContainsPtrLen(ctx.result_types[0], registry)) {
-        const mem = strict_mem orelse try strictCanonMemory(ctx);
-        validateCanonPtrLenValue(mem, results[0], ctx.result_types[0], registry, "canon-lift") catch return error.LiftedResultInvariantViolated;
-    }
     return lowerAotDispatcherResult(results[0], ctx.result_types[0], lowered_sig.result_types[0], registry);
-}
-
-fn liftAotDispatcherArg(
-    t: ctypes.ValType,
-    lowered_param_types: []const core_types.ValType,
-    reg_index: *usize,
-    regs: []const u64,
-    registry: TypeRegistry,
-    allocator: Allocator,
-) !InterfaceValue {
-    // Generic slot-driven lift: derive the wasm flat-slot count from the
-    // canonical ABI's `flattenCount`, then walk that many lowered core
-    // slots converting each into the u32-cell encoding expected by
-    // `abi.liftFlatReg` (i32/f32 -> 1 cell; i64/f64 -> 2 cells lo|hi).
-    // This covers every primitive the narrow per-type switch used to
-    // enumerate (bool/sN/uN/char/own/borrow/future/stream/error_context/
-    // enum_/s64/u64/string/list) plus the compound shapes the canonical
-    // ABI flattens into multiple slots (type_idx, record, tuple, variant,
-    // option, result, flags). Without the compound coverage every
-    // canon.lower import carrying a compound param lands in the old
-    // `else` arm and rejects with `UnsupportedSignature`. Issue #707.
-    const slot_count = abi.flattenCount(registry, t);
-    if (slot_count == 0) return error.UnsupportedSignature;
-    if (reg_index.* + slot_count > lowered_param_types.len) return error.UnsupportedSignature;
-
-    var cell_buf: [MAX_FLAT_PARAMS * 2]u32 = undefined;
-    var cells_used: usize = 0;
-    var k: usize = 0;
-    while (k < slot_count) : (k += 1) {
-        const lpt = lowered_param_types[reg_index.* + k];
-        const raw = regs[reg_index.* + k];
-        switch (lpt) {
-            .i32, .f32 => {
-                if (cells_used >= cell_buf.len) return error.UnsupportedSignature;
-                cell_buf[cells_used] = @truncate(raw);
-                cells_used += 1;
-            },
-            .i64, .f64 => {
-                if (cells_used + 2 > cell_buf.len) return error.UnsupportedSignature;
-                cell_buf[cells_used] = @truncate(raw);
-                cell_buf[cells_used + 1] = @truncate(raw >> 32);
-                cells_used += 2;
-            },
-            else => return error.UnsupportedSignature,
-        }
-    }
-    reg_index.* += slot_count;
-    // Use the local `liftFlatReg` (above in this file) rather than
-    // `abi.liftFlatReg`: the local copy has full compound coverage —
-    // `.record`, `.tuple`, `.flags`, plus all `.type_idx` reifications
-    // (including `.list`). The `canonical_abi.liftFlatReg` copy falls
-    // back to `liftFlat` for `.record/.tuple/.flags` and returns
-    // `CompoundNeedsRegistry`. Issue #707.
-    const r = liftFlatReg(cell_buf[0..cells_used], t, registry, allocator) catch return error.UnsupportedSignature;
-    return r.val;
 }
 
 fn lowerAotDispatcherResult(
@@ -11992,7 +11497,8 @@ fn lowerAotDispatcherResult(
         .s16 => @as(u64, @intCast(@as(u32, @bitCast(@as(i32, val.s16))))),
         .u16 => @as(u64, val.u16),
         .s32 => @as(u64, @intCast(@as(u32, @bitCast(val.s32)))),
-        .u32, .char => @as(u64, val.u32),
+        .u32 => @as(u64, val.u32),
+        .char => @as(u64, abi.charOf(val)),
         .s64 => @as(u64, @bitCast(val.s64)),
         .u64 => val.u64,
         .enum_ => @as(u64, switch (val) {
@@ -12389,7 +11895,7 @@ test "componentTrampoline: async-lower resource handle arg uses encodeResourceWi
     // `slot + 1` offset (PR #560 wave 2) so wit-bindgen's
     // `Resource::from_handle` assertion (`handle != 0 && handle !=
     // u32::MAX`) sees a non-zero wire value. The trampoline lifts the
-    // arg via `popInterfaceValue` → `decodeResourceWire`, which undoes
+    // arg with `Lift.flat`, which undoes
     // the `+1`. Verify a guest pushing wire=1 reaches the host as slot=0.
     const testing = std.testing;
     const core_types_mod = @import("../runtime/common/types.zig");
@@ -12938,7 +12444,7 @@ test "componentTrampoline: result spill stores tuple into memory" {
     try testing.expectEqual(@as(i32, 0xBEEF), r1);
 }
 
-test "pushInterfaceValue/popInterfaceValue: result<_, primitive> roundtrip (#155)" {
+test "pushInterfaceValue: result<_, primitive> (#155)" {
     const testing = std.testing;
     const core_types_mod = @import("../runtime/common/types.zig");
     const inst_mod_core = @import("../runtime/interpreter/instance.zig");
@@ -12973,8 +12479,8 @@ test "pushInterfaceValue/popInterfaceValue: result<_, primitive> roundtrip (#155
 
     // Push ok arm: should produce [i32 0, i32 0] (zero-filled payload slot).
     try pushInterfaceValue(&frame, .{ .result_val = .{ .is_ok = true, .payload = null } }, t, registry);
-    const lifted_ok = try popInterfaceValue(&frame, t, registry, testing.allocator);
-    try testing.expect(lifted_ok.result_val.is_ok);
+    try testing.expectEqual(0, try frame.popLane());
+    try testing.expectEqual(0, try frame.popLane());
 
     // Push err arm with payload u32=0xCAFEu: produces [i32 1, i32 0xCAFE].
     const err_payload: InterfaceValue = .{ .u32 = 0xCAFE };
@@ -12989,74 +12495,6 @@ test "pushInterfaceValue/popInterfaceValue: result<_, primitive> roundtrip (#155
     const disc_slot = try env.popI32();
     try testing.expectEqual(@as(u32, 0xCAFE), payload_slot);
     try testing.expectEqual(@as(i32, 1), disc_slot);
-}
-
-test "popInterfaceValue: lift variant<record<u16, tuple<u8x4>>> from flat stack (#520 wave 2)" {
-    // Mirrors the wasi:sockets@0.3.0 `ip-socket-address` ipv4 arm shape
-    // sent by wit-bindgen when the guest calls `tcp-socket.bind`.
-    // Before wave-2 #520, `popInterfaceValue` returned
-    // `error.CompoundNeedsRegistry` for `.variant` / `.record` /
-    // `.tuple`, blocking the entire sockets fixture bucket at the
-    // canon-lower trampoline boundary.
-    const testing = std.testing;
-    const core_types_mod = @import("../runtime/common/types.zig");
-    const inst_mod_core = @import("../runtime/interpreter/instance.zig");
-
-    const tup_fields = [_]ctypes.ValType{ .u8, .u8, .u8, .u8 };
-    const rec_fields = [_]ctypes.Field{
-        .{ .name = "port", .type = .u16 },
-        .{ .name = "address", .type = .{ .tuple = 0 } },
-    };
-    const cases = [_]ctypes.Case{
-        .{ .name = "ipv4", .type = .{ .record = 1 }, .refines = null },
-    };
-    const type_defs = [_]ctypes.TypeDef{
-        .{ .tuple = .{ .fields = &tup_fields } }, // 0
-        .{ .record = .{ .fields = &rec_fields } }, // 1
-        .{ .variant = .{ .cases = &cases } }, // 2
-    };
-    var component = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &type_defs,
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const registry = TypeRegistry.init(&component);
-    const t: ctypes.ValType = .{ .variant = 2 };
-
-    var module = core_types_mod.WasmModule{};
-    const core_inst = try inst_mod_core.instantiate(&module, testing.allocator);
-    defer inst_mod_core.destroy(core_inst);
-    const env = try ExecEnv.create(core_inst, 64, testing.allocator);
-    defer env.destroy();
-
-    // Flat repr: [disc=0, port=0xBEEF, oct[0]=127, oct[1]=0, oct[2]=0, oct[3]=1].
-    try env.pushI32(0);
-    try env.pushI32(0xBEEF);
-    try env.pushI32(127);
-    try env.pushI32(0);
-    try env.pushI32(0);
-    try env.pushI32(1);
-
-    var frame: CallFrame = .{ .interp = InterpFrame.init(env) };
-    defer frame.deinit();
-
-    const lifted = try popInterfaceValue(&frame, t, registry, testing.allocator);
-    defer lifted.deinit(testing.allocator);
-    try testing.expectEqual(@as(u32, 0), lifted.variant_val.discriminant);
-    const rec = lifted.variant_val.payload.?;
-    try testing.expectEqual(@as(u16, 0xBEEF), rec.record_val[0].u16);
-    const oct = rec.record_val[1].tuple_val;
-    try testing.expectEqual(@as(u8, 127), oct[0].u8);
-    try testing.expectEqual(@as(u8, 0), oct[1].u8);
-    try testing.expectEqual(@as(u8, 0), oct[2].u8);
-    try testing.expectEqual(@as(u8, 1), oct[3].u8);
 }
 
 test "encode/decodeResourceWire round-trip (#520 wave 2)" {
