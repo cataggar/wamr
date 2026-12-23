@@ -141,9 +141,17 @@ const Compiled = struct {
     page: [*]u8,
     size: usize,
 
-    fn init(inst: ir.Inst, homes: []const struct { ir.VReg, Home }) !Compiled {
+    const HomeOf = struct { ir.VReg, Home };
+
+    fn init(inst: ir.Inst, homes: []const HomeOf) !Compiled {
+        return initSequence(&.{inst}, homes);
+    }
+
+    /// Compile one instruction, or a float comparison and the select it fuses into.
+    fn initSequence(insts: []const ir.Inst, homes: []const HomeOf) !Compiled {
         const allocator = std.testing.allocator;
-        try expectNoOtherRegister(inst);
+        const inst = insts[insts.len - 1];
+        for (insts) |i| try expectNoOtherRegister(i);
         var alloc: regalloc.AllocResult = .{
             .assignments = .init(allocator),
             .remat = .init(allocator),
@@ -158,6 +166,8 @@ const Compiled = struct {
         defer const_vals.deinit();
         var clean = std.AutoHashMap(ir.VReg, void).init(allocator);
         defer clean.deinit();
+        var fused_selects = std.AutoHashMap(ir.VReg, lower.SelectFusion).init(allocator);
+        defer fused_selects.deinit();
         var literals: fe.LiteralPool = .{};
         defer literals.deinit(allocator);
         const ctx: lower.Ctx = .{
@@ -171,6 +181,7 @@ const Compiled = struct {
             },
             .emit_invalid_conversion_trap = &emitTestTrap,
             .has_xmm_homes = true,
+            .fused_selects = &fused_selects,
             .win64_used_xmms = @splat(false),
             .win64_xmm_save_off = 0,
         };
@@ -179,7 +190,11 @@ const Compiled = struct {
         defer code.deinit();
         try code.emitPrologue(frame_size);
         try emitStateTransfer(&code, .load);
-        if (inst.op == .select) {
+        if (insts.len == 2) {
+            const fusion = lower.fuseSelect(insts[0..1], inst).?;
+            try lower.compareForSelect(&code, insts[0], fusion, &ctx);
+            try std.testing.expect(try lower.selectFused(&code, inst, inst.op.select, fusion, &ctx));
+        } else if (inst.op == .select) {
             // The condition is the integer in r9.
             try code.testRegReg32(.r9, .r9);
             try std.testing.expect(lower.selectsInXmm(inst, inst.op.select, &ctx));
@@ -487,6 +502,120 @@ test "fp_lower: integer to float conversions" {
                     try check(compiled, &.{.{ .vreg = v_lhs, .home = src, .value = home_bits }}, dest, fromF(@as(F, @floatFromInt(int))));
                 }
             };
+        }
+    }
+}
+
+test "fp_lower: a comparison only fuses into a select that still sees its operands or its mask" {
+    const less: ir.Inst = .{ .op = .{ .f_lt = .{ .lhs = 1, .rhs = 2 } }, .dest = 3, .type = .f64 };
+    const pairs = [_]ir.Inst.ParallelCopy{.{ .dst = 1, .src = 4, .ty = .f64 }};
+    const copy: ir.Inst = .{ .op = .{ .parallel_copy = &pairs }, .type = .void };
+    const sel: ir.Inst = .{ .op = .{ .select = .{ .cond = 3, .if_true = 1, .if_false = 2 } }, .dest = 5, .type = .f64 };
+    try std.testing.expectEqual(lower.SelectFusion.min, lower.fuseSelect(&.{less}, sel).?);
+    try std.testing.expectEqual(null, lower.fuseSelect(&.{ less, copy }, sel));
+
+    // An equality leaves a mask in xmm0, which any instruction in between may use.
+    const equal: ir.Inst = .{ .op = .{ .f_eq = .{ .lhs = 1, .rhs = 2 } }, .dest = 3, .type = .f64 };
+    const add: ir.Inst = .{ .op = .{ .add = .{ .lhs = 1, .rhs = 2 } }, .dest = 6, .type = .f64 };
+    try std.testing.expectEqual(lower.SelectFusion.mask_f64, lower.fuseSelect(&.{equal}, sel).?);
+    try std.testing.expectEqual(null, lower.fuseSelect(&.{ equal, add }, sel));
+    try std.testing.expectEqual(lower.SelectFusion.min, lower.fuseSelect(&.{ less, add }, sel).?);
+}
+
+test "fp_lower: comparisons fused into selects, including MINSx/MAXSx" {
+    if (!can_execute) return error.SkipZigTest;
+    const v_true: ir.VReg = 3;
+    const v_false: ir.VReg = 4;
+    const v_cond: ir.VReg = 5;
+    const true_homes = [_]Home{ .{ .xmm = 2 }, .{ .xmm = 5 }, .{ .slot = 2 } };
+    const false_homes = [_]Home{ .{ .xmm = 2 }, .{ .xmm = 6 }, .{ .gpr = .r9 } };
+    inline for (.{ f32, f64 }) |F| inline for (.{ f32, f64 }) |S| {
+        inline for (.{ .f_eq, .f_ne, .f_lt, .f_gt, .f_le, .f_ge }) |tag| {
+            const compare: ir.Inst = .{
+                .op = @unionInit(ir.Inst.Op, @tagName(tag), .{ .lhs = v_lhs, .rhs = v_rhs }),
+                .dest = v_cond,
+                .type = irType(F),
+            };
+            // Arms unrelated to the comparison.
+            for ([_]Home{ .{ .xmm = 2 }, .{ .xmm = 6 } }) |dest| for (true_homes) |if_true| for (false_homes) |if_false| {
+                const lhs: Home = .{ .xmm = 9 };
+                const rhs: Home = .{ .slot = 1 };
+                const compiled = try Compiled.initSequence(&.{ compare, .{
+                    .op = .{ .select = .{ .cond = v_cond, .if_true = v_true, .if_false = v_false } },
+                    .dest = v_dest,
+                    .type = irType(S),
+                } }, &.{ .{ v_dest, dest }, .{ v_lhs, lhs }, .{ v_rhs, rhs }, .{ v_true, if_true }, .{ v_false, if_false } });
+                defer compiled.deinit();
+                const t = fromF(@as(S, -1.25));
+                const f = if (if_true.eql(if_false)) t else fromF(@as(S, 7.5));
+                for (interesting(F)) |a| for (interesting(F)) |b| {
+                    try check(compiled, &.{
+                        .{ .vreg = v_lhs, .home = lhs, .value = fromF(a) },
+                        .{ .vreg = v_rhs, .home = rhs, .value = fromF(b) },
+                        .{ .vreg = v_true, .home = if_true, .value = t },
+                        .{ .vreg = v_false, .home = if_false, .value = f },
+                    }, dest, if (refBinary(F, tag, a, b) != 0) t else f);
+                };
+            };
+            // Arms that are the compared values, in both orders.
+            if (F == S) for (dest_homes) |dest| for (lhs_homes) |lhs| for (rhs_homes) |rhs| for ([_]bool{ false, true }) |swapped| {
+                // Otherwise the caller falls back to cmov.
+                if (dest != .xmm and (if (swapped) rhs else lhs) != .xmm) continue;
+                const compiled = try Compiled.initSequence(&.{ compare, .{
+                    .op = .{ .select = .{
+                        .cond = v_cond,
+                        .if_true = if (swapped) v_rhs else v_lhs,
+                        .if_false = if (swapped) v_lhs else v_rhs,
+                    } },
+                    .dest = v_dest,
+                    .type = irType(S),
+                } }, &.{ .{ v_dest, dest }, .{ v_lhs, lhs }, .{ v_rhs, rhs } });
+                defer compiled.deinit();
+                for (interesting(F)) |a| for (interesting(F)) |b| {
+                    const y = if (lhs.eql(rhs)) a else b;
+                    try check(compiled, &.{
+                        .{ .vreg = v_lhs, .home = lhs, .value = fromF(a) },
+                        .{ .vreg = v_rhs, .home = rhs, .value = fromF(y) },
+                    }, dest, fromF(if ((refBinary(F, tag, a, y) != 0) != swapped) a else y));
+                };
+            };
+        }
+    };
+}
+
+test "fp_lower: literal operands" {
+    if (!can_execute) return error.SkipZigTest;
+    inline for (.{ f32, f64 }) |F| {
+        for ([_]F{ 0.0, -0.0, 1.5, -3.0, std.math.inf(F), std.math.nan(F) }) |c| {
+            const literal: Home = .{ .literal = fromF(c) };
+            inline for (.{ .add, .sub, .div_s, .f_min, .f_copysign, .f_eq, .f_lt, .f_ge }) |tag| {
+                const op = @unionInit(ir.Inst.Op, @tagName(tag), .{ .lhs = v_lhs, .rhs = v_rhs });
+                for (dest_homes) |dest| for (lhs_homes) |other| for ([_]bool{ false, true }) |literal_first| {
+                    const lhs = if (literal_first) literal else other;
+                    const rhs = if (literal_first) other else literal;
+                    const compiled = try Compiled.init(
+                        .{ .op = op, .dest = v_dest, .type = irType(F) },
+                        &.{ .{ v_dest, dest }, .{ v_lhs, lhs }, .{ v_rhs, rhs } },
+                    );
+                    defer compiled.deinit();
+                    for (interesting(F)) |x| {
+                        const a = if (literal_first) c else x;
+                        const b = if (literal_first) x else c;
+                        try check(compiled, &.{
+                            .{ .vreg = v_lhs, .home = lhs, .value = fromF(a) },
+                            .{ .vreg = v_rhs, .home = rhs, .value = fromF(b) },
+                        }, dest, refBinary(F, tag, a, b));
+                    }
+                };
+            }
+            // The rounding immediate follows the RIP displacement.
+            const op: ir.Inst.Op = .{ .f_nearest = v_lhs };
+            const compiled = try Compiled.init(
+                .{ .op = op, .dest = v_dest, .type = irType(F) },
+                &.{ .{ v_dest, .{ .xmm = 12 } }, .{ v_lhs, literal } },
+            );
+            defer compiled.deinit();
+            try check(compiled, &.{.{ .vreg = v_lhs, .home = literal, .value = fromF(c) }}, .{ .xmm = 12 }, refUnary(F, .f_nearest, c));
         }
     }
 }

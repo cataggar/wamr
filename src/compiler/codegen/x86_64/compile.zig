@@ -2302,12 +2302,13 @@ fn instPreservesRflags(inst: ir.Inst) bool {
 /// `.parallel_copy` instructions intervening. Fused condition VRegs emit only
 /// `cmp`/`test` at their definition, jump or conditionally move directly on
 /// `cc` at `.br_if`/`.select`, and are excluded from register allocation.
+/// Ordered float comparisons fuse the same way, except into a float `.select`:
+/// those are recorded in `fused_selects`, and their `cc` is meaningless.
 fn buildFusedCmpBrIf(
     func: *const ir.IrFunction,
-    suppress_iconst: *const std.AutoHashMap(ir.VReg, void),
+    fused_selects: *std.AutoHashMap(ir.VReg, fp_lower.SelectFusion),
     allocator: std.mem.Allocator,
 ) !std.AutoHashMap(ir.VReg, u4) {
-    _ = suppress_iconst;
     var use_counts = std.AutoHashMap(ir.VReg, u32).init(allocator);
     defer use_counts.deinit();
     var def_counts = std.AutoHashMap(ir.VReg, u32).init(allocator);
@@ -2357,6 +2358,11 @@ fn buildFusedCmpBrIf(
             if ((use_counts.get(cond_vreg) orelse 0) != 1) continue;
             if ((def_counts.get(cond_vreg) orelse 0) != 1) continue;
 
+            if (fp_lower.fuseSelect(insts[0..cons_idx], cons)) |fusion| {
+                try fused_selects.put(cond_vreg, fusion);
+                try fused.put(cond_vreg, 0);
+                continue;
+            }
             var i: usize = cons_idx;
             while (i > 0) {
                 i -= 1;
@@ -2369,6 +2375,8 @@ fn buildFusedCmpBrIf(
                             } else if (cand.op == .@"and") {
                                 try fused.put(cond_vreg, 0x5); // NZ / NE
                             }
+                        } else if (fp_lower.compareCond(cand.op)) |cond| {
+                            try fused.put(cond_vreg, @backingInt(cond));
                         }
                         break;
                     }
@@ -3807,7 +3815,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     var suppress_iconst = try buildIconstSuppressWithOptions(func, &const_vals, options, allocator);
     defer suppress_iconst.deinit();
 
-    var fused_cmp_br_if = try buildFusedCmpBrIf(func, &suppress_iconst, allocator);
+    var fused_selects = std.AutoHashMap(ir.VReg, fp_lower.SelectFusion).init(allocator);
+    defer fused_selects.deinit();
+    var fused_cmp_br_if = try buildFusedCmpBrIf(func, &fused_selects, allocator);
     defer fused_cmp_br_if.deinit();
 
     var vreg_types_opt: ?std.AutoHashMap(ir.VReg, ir.IrType) = if (has_v128) try simd_abi.buildVregTypes(func, allocator) else null;
@@ -4244,6 +4254,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         },
         .emit_invalid_conversion_trap = &emitInvalidConversionTrap,
         .has_xmm_homes = float_vregs.any(),
+        .fused_selects = &fused_selects,
         .win64_used_xmms = win64_used_xmms,
         .win64_xmm_save_off = win64_xmm_save_off,
     };
@@ -4924,12 +4935,6 @@ fn compileInstRA(
         .f_min,
         .f_max,
         .f_copysign,
-        .f_eq,
-        .f_ne,
-        .f_lt,
-        .f_gt,
-        .f_le,
-        .f_ge,
         .trunc_f32_s,
         .trunc_f64_s,
         .trunc_f32_u,
@@ -4946,6 +4951,16 @@ fn compileInstRA(
         .promote_f32,
         .reinterpret,
         => try fp_lower.lower(code, inst, fp_ctx),
+
+        .f_eq, .f_ne, .f_lt, .f_gt, .f_le, .f_ge => {
+            const dest = inst.dest orelse return;
+            if (fp_ctx.fused_selects.get(dest)) |fusion| return fp_lower.compareForSelect(code, inst, fusion, fp_ctx);
+            if (fused_cmp_br_if.contains(dest)) {
+                try fp_lower.compareFlags(code, inst, fp_ctx);
+                return;
+            }
+            try fp_lower.lower(code, inst, fp_ctx);
+        },
 
         // ── Binary arithmetic ─────────────────────────────────────────
         .add, .sub, .mul, .@"and", .@"or", .xor => {
@@ -6504,7 +6519,7 @@ fn compileInstRA(
                     .{ dest, @tagName(inst.type), sel.if_true, sel.if_false, sel.cond },
                 );
             }
-            const fused_cc = fused_cmp_br_if.get(sel.cond);
+            var fused_cc = fused_cmp_br_if.get(sel.cond);
             if (inst.type == .v128) {
                 const cc: u4 = if (fused_cc) |fcc| fcc else blk: {
                     const cond_reg = try useVReg(code, alloc_result, sel.cond, .rax);
@@ -6514,7 +6529,11 @@ fn compileInstRA(
                 try simd_abi.emitV128Select(code, dest, sel.if_true, sel.if_false, cc, simd_ctx.?.v128_alloc);
                 return;
             }
-            if (fp_lower.selectsInXmm(inst, sel, fp_ctx)) {
+            if (fp_ctx.fused_selects.get(sel.cond)) |fusion| {
+                if (try fp_lower.selectFused(code, inst, sel, fusion, fp_ctx)) return;
+                // The mask is now NZ/NE in the flags, for the cmov below.
+                fused_cc = 0x5;
+            } else if (fp_lower.selectsInXmm(inst, sel, fp_ctx)) {
                 const cc: u4 = fused_cc orelse blk: {
                     const cond_reg = try useVReg(code, alloc_result, sel.cond, .rax);
                     try code.testRegReg32(cond_reg, cond_reg);
@@ -9840,7 +9859,9 @@ test "#798 x86_64: integer comparison folds immediate rhs and fuses across paral
     defer suppress.deinit();
     try std.testing.expect(suppress.contains(v_limit));
 
-    var fused = try buildFusedCmpBrIf(&func, &suppress, allocator);
+    var fused_selects = std.AutoHashMap(ir.VReg, fp_lower.SelectFusion).init(allocator);
+    defer fused_selects.deinit();
+    var fused = try buildFusedCmpBrIf(&func, &fused_selects, allocator);
     defer fused.deinit();
     try std.testing.expectEqual(@as(?u4, 0xC), fused.get(v_cond));
 
@@ -9898,7 +9919,9 @@ test "#798 x86_64: fuses single-use comparison into select via CMOVcc across RFL
     defer const_vals.deinit();
     var suppress = try buildIconstSuppress(&func, &const_vals, allocator);
     defer suppress.deinit();
-    var fused = try buildFusedCmpBrIf(&func, &suppress, allocator);
+    var fused_selects = std.AutoHashMap(ir.VReg, fp_lower.SelectFusion).init(allocator);
+    defer fused_selects.deinit();
+    var fused = try buildFusedCmpBrIf(&func, &fused_selects, allocator);
     defer fused.deinit();
     try std.testing.expectEqual(@as(?u4, 0xC), fused.get(v_cond));
 

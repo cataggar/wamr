@@ -33,6 +33,8 @@ pub const Ctx = struct {
     /// False when no scalar vreg lives in an XMM register, so that integer code
     /// skips the home lookups.
     has_xmm_homes: bool,
+    /// Float comparisons folded into their single `select` user.
+    fused_selects: *const std.AutoHashMap(ir.VReg, SelectFusion),
     /// Win64 callee-saved XMM registers this function must preserve.
     win64_used_xmms: [abi.win64_callee_saved_xmms.len]bool,
     win64_xmm_save_off: i32,
@@ -236,31 +238,51 @@ fn minMax(code: *emit.CodeBuffer, ctx: *const Ctx, dest: ir.VReg, w: Width, op: 
 
 // ── Comparisons ───────────────────────────────────────────────────────
 
-/// Emit the UCOMIS for a float comparison and return the condition that holds
-/// exactly when the comparison is true. `lt`/`le` swap their operands so that
-/// the unordered case, which sets CF, needs no parity test. `null` means the
-/// comparison (`eq`/`ne`) needs both ZF and PF.
-fn compareFlags(code: *emit.CodeBuffer, ctx: *const Ctx, inst: ir.Inst) !?fe.Cond {
-    const w = Width.of(inst.type);
-    const b = switch (inst.op) {
-        inline .f_eq, .f_ne, .f_lt, .f_gt, .f_le, .f_ge => |b| b,
-        else => unreachable,
-    };
-    const swap = inst.op == .f_lt or inst.op == .f_le;
-    const first = try regs.use(code, &ctx.scalar, w, if (swap) b.rhs else b.lhs, s0);
-    const second = try regs.operand(code, &ctx.scalar, w, if (swap) b.lhs else b.rhs, s1);
-    try fe.ucomis(code, w, first, second);
-    return switch (inst.op) {
+/// The condition after `compareFlags` that holds exactly when the comparison is
+/// true, or `null` for `eq`/`ne`, which need both ZF and PF. The inverted
+/// condition is then also exact, including for unordered operands.
+pub fn compareCond(op: ir.Inst.Op) ?fe.Cond {
+    return switch (op) {
         .f_lt, .f_gt => .above,
         .f_le, .f_ge => .above_equal,
         else => null,
     };
 }
 
+const Compare = struct {
+    w: Width,
+    first: ir.VReg,
+    second: ir.VReg,
+    predicate: enum { eq, ne, gt, ge },
+
+    /// Normalise `lt`/`le` to `gt`/`ge` by swapping: UCOMIS reports unordered
+    /// as below, so only the "above" conditions need no parity test.
+    fn of(inst: ir.Inst) Compare {
+        const w = Width.of(inst.type);
+        return switch (inst.op) {
+            .f_eq => |b| .{ .w = w, .first = b.lhs, .second = b.rhs, .predicate = .eq },
+            .f_ne => |b| .{ .w = w, .first = b.lhs, .second = b.rhs, .predicate = .ne },
+            .f_gt => |b| .{ .w = w, .first = b.lhs, .second = b.rhs, .predicate = .gt },
+            .f_ge => |b| .{ .w = w, .first = b.lhs, .second = b.rhs, .predicate = .ge },
+            .f_lt => |b| .{ .w = w, .first = b.rhs, .second = b.lhs, .predicate = .gt },
+            .f_le => |b| .{ .w = w, .first = b.rhs, .second = b.lhs, .predicate = .ge },
+            else => unreachable,
+        };
+    }
+};
+
+/// Set the flags for `compareCond`.
+pub fn compareFlags(code: *emit.CodeBuffer, inst: ir.Inst, ctx: *const Ctx) !void {
+    const c = Compare.of(inst);
+    const first = try regs.use(code, &ctx.scalar, c.w, c.first, s0);
+    const second = try regs.operand(code, &ctx.scalar, c.w, c.second, s1);
+    try fe.ucomis(code, c.w, first, second);
+}
+
 fn compare(code: *emit.CodeBuffer, ctx: *const Ctx, dest: ir.VReg, inst: ir.Inst) !void {
-    const single = try compareFlags(code, ctx, inst);
+    try compareFlags(code, inst, ctx);
     const dr = abi.destScalar(ctx.scalar.alloc, dest);
-    if (single) |cc| {
+    if (compareCond(inst.op)) |cc| {
         try code.setcc(@backingInt(cc), dr);
     } else if (inst.op == .f_eq) {
         try code.setcc(@backingInt(fe.Cond.equal), dr);
@@ -522,6 +544,82 @@ pub fn tryLoadSlot(code: *emit.CodeBuffer, inst: ir.Inst, base: Reg, disp: i32, 
 pub fn tryStoreSlot(code: *emit.CodeBuffer, val: ir.VReg, base: Reg, disp: i32, ctx: *const Ctx) !bool {
     const x = ctx.xmmOf(val) orelse return false;
     try fe.store(code, .f64, .{ .base = base, .disp = disp }, x);
+    return true;
+}
+
+// ── Select ────────────────────────────────────────────────────────────
+
+/// How a float comparison folds into the float `select` that consumes it.
+pub const SelectFusion = enum {
+    /// The comparison leaves a CMPSx mask in `xmm0`, as wide as the select.
+    mask_f32,
+    mask_f64,
+    /// `select(a, b, a < b)` is exactly MINSx a, b, and `a > b` MAXSx: both
+    /// return the second operand for NaNs and for zeros of either sign.
+    min,
+    max,
+};
+
+/// Match the float comparison in `preceding` that `sel_inst` can absorb. The
+/// caller guarantees that the select is the only user of its condition.
+pub fn fuseSelect(preceding: []const ir.Inst, sel_inst: ir.Inst) ?SelectFusion {
+    if (sel_inst.op != .select or !regs.isFloat(sel_inst.type)) return null;
+    const sel = sel_inst.op.select;
+    const nearest = preceding[preceding.len -| 16..];
+    var i = nearest.len;
+    while (i > 0) {
+        i -= 1;
+        const inst = nearest[i];
+        // A copy may redefine a loop phi that the comparison read.
+        if (inst.op == .parallel_copy) return null;
+        if (inst.dest != sel.cond) continue;
+        if (!regs.isFloatCompare(inst.op)) return null;
+        const c = Compare.of(inst);
+        if (c.predicate == .gt and inst.type == sel_inst.type) {
+            if (sel.if_true == c.first and sel.if_false == c.second) return .max;
+            if (sel.if_true == c.second and sel.if_false == c.first) return .min;
+        }
+        // `xmm0` survives only until the next instruction.
+        if (i + 1 != nearest.len) return null;
+        return if (sel_inst.type == .f32) .mask_f32 else .mask_f64;
+    }
+    return null;
+}
+
+/// Emit what a fused comparison leaves behind for its `select`.
+pub fn compareForSelect(code: *emit.CodeBuffer, inst: ir.Inst, fusion: SelectFusion, ctx: *const Ctx) !void {
+    if (fusion == .min or fusion == .max) return;
+    const c = Compare.of(inst);
+    // first > second is second < first.
+    const swap = c.predicate == .gt or c.predicate == .ge;
+    const b = try regs.operand(code, &ctx.scalar, c.w, if (swap) c.first else c.second, s1);
+    try regs.loadInto(code, &ctx.scalar, c.w, s0, if (swap) c.second else c.first);
+    try fe.cmpMask(code, c.w, switch (c.predicate) {
+        .eq => .eq,
+        .ne => .neq,
+        .gt => .lt,
+        .ge => .le,
+    }, s0, b);
+    if (c.w == .f32 and fusion == .mask_f64) try se.pshufd(code, s0, s0, 0x00);
+}
+
+/// Lower a select whose comparison was fused. Returns false, with NZ in the
+/// flags meaning "true", when it needs the generic cmov lowering.
+pub fn selectFused(code: *emit.CodeBuffer, inst: ir.Inst, sel: anytype, fusion: SelectFusion, ctx: *const Ctx) !bool {
+    const w = Width.of(inst.type);
+    const dest = inst.dest.?;
+    switch (fusion) {
+        .min => try binary(code, ctx, dest, w, .min, .{ .lhs = sel.if_true, .rhs = sel.if_false }),
+        .max => try binary(code, ctx, dest, w, .max, .{ .lhs = sel.if_true, .rhs = sel.if_false }),
+        .mask_f32, .mask_f64 => {
+            if (!selectsInXmm(inst, sel, ctx)) {
+                try fe.toGpr(code, .f32, .rax, s0);
+                try code.testRegReg32(.rax, .rax);
+                return false;
+            }
+            try blend(code, ctx, w, dest, sel);
+        },
+    }
     return true;
 }
 

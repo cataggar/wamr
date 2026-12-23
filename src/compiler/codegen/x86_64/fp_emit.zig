@@ -199,6 +199,14 @@ pub fn ucomis(code: *CodeBuffer, w: Width, a: Xmm, b: Operand) !void {
     try emitOp(code, w.bytes(), .load, if (w == .f64) 0x66 else null, &.{ 0x0F, 0x2E }, a, b, null);
 }
 
+pub const Predicate = enum(u8) { eq = 0, lt = 1, le = 2, neq = 4 };
+
+/// CMPSS/CMPSD: all-ones or all-zeros in the low scalar. Only `neq` is true for
+/// unordered operands.
+pub fn cmpMask(code: *CodeBuffer, w: Width, predicate: Predicate, dst: Xmm, src: Operand) !void {
+    try emitOp(code, w.bytes(), .load, w.scalarPrefix(), &.{ 0x0F, 0xC2 }, dst, src, @backingInt(predicate));
+}
+
 /// ROUNDSS/ROUNDSD with the precision exception suppressed.
 pub fn round(code: *CodeBuffer, w: Width, mode: Rounding, dst: Xmm, src: Operand) !void {
     try emitOp(code, w.bytes(), .load, 0x66, &.{ 0x0F, 0x3A, if (w == .f32) 0x0A else 0x0B }, dst, src, @backingInt(mode));
