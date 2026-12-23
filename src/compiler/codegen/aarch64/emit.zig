@@ -2760,7 +2760,7 @@ pub const CodeBuffer = struct {
     /// (LSL #12) and low 12 bits where needed — i.e. frames up to
     /// ~16 MB, well beyond any plausible wasm function. Larger frames
     /// return `error.FrameTooLarge`.
-    fn emitSpAdjust(self: *CodeBuffer, size: u32, comptime op: enum { add, sub }) !void {
+    pub fn emitSpAdjust(self: *CodeBuffer, size: u32, comptime op: enum { add, sub }) !void {
         if (size > 0xFFFFFF) return error.FrameTooLarge;
         const high: u12 = @intCast(size >> 12);
         const low: u12 = @intCast(size & 0xFFF);

@@ -6,6 +6,7 @@
 //! Part of the `trap_order_test.zig` binary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
 const expectModesPass = @import("trap_order_test.zig").expectModesPass;
@@ -243,4 +244,57 @@ test "AOT values: function and type indices beyond the short offsets" {
         \\    (call_indirect $t (type $i) (local.get 0) (i32.const 2) (i32.const 0))))
         \\(assert_return (invoke "run" (i64.const 44)) (i32.const 42))
     );
+}
+
+test "AOT values: more stack arguments than fit a short offset" {
+    try expectScriptPasses("many-arguments", comptime "(module\n" ++
+        "(type $i (func (param" ++ times(" i64", 600) ++ ") (result i64)))\n" ++
+        "(type $v (func (param" ++ times(" v128", 300) ++ ") (result i32)))\n" ++
+        \\  (table funcref (elem $i $v))
+        \\  (func $i (type $i) (i64.sub (i64.mul (local.get 7) (local.get 598)) (local.get 599)))
+        \\  (func $v (type $v) (i32.sub (i32.mul (i32x4.extract_lane 0 (local.get 8)) (i32x4.extract_lane 3 (local.get 298)))
+        \\    (i32x4.extract_lane 2 (local.get 299))))
+        \\  (func (export "i64") (param i64) (result i64) (call_indirect (type $i)
+    ++ times("(i64.const 10)", 598) ++ "(local.get 0) (i64.const 3) (i32.const 0)))\n" ++
+        \\  (func (export "v128") (param i32) (result i32) (call_indirect (type $v)
+    ++ times("(v128.const i32x4 10 0 0 0)", 298) ++
+        \\    (i32x4.splat (local.get 0)) (v128.const i32x4 1 2 3 4) (i32.const 1))))
+        \\(assert_return (invoke "i64" (i64.const 9)) (i64.const 87))
+        \\(assert_return (invoke "v128" (i32.const 9)) (i32.const 87))
+    );
+}
+
+test "AOT values: tail calls with stack arguments" {
+    // $few has less room for arguments than the functions it leaves to, and
+    // $pair returns its second result in memory. Deep recursion needs constant
+    // stack space, which the x86-64 backend does not have for such calls.
+    const aarch64 = builtin.cpu.arch == .aarch64;
+    const deep = if (aarch64) "100000" else "100";
+    try expectScriptPasses("tail-call-arguments",
+        \\(module
+        \\  (type $t (func (param i64 i64 i64 i64 i64 i64 i64 i64 v128 i64) (result i64)))
+        \\  (type $p (func (param i64 i64 i64 i64 i64 i64 i64 i64 i64) (result i64 i64)))
+        \\  (table funcref (elem $count $pair))
+        \\  (func $count (type $t)
+        \\    (if (i64.eqz (local.get 0)) (then
+        \\      (return (i64.add (i64.mul (local.get 7) (i64.const 100)) (i64.add (local.get 9) (i64x2.extract_lane 1 (local.get 8)))))))
+        \\    (return_call $count (i64.sub (local.get 0) (i64.const 1)) (local.get 2) (local.get 1) (local.get 4) (local.get 3)
+        \\      (local.get 6) (local.get 5) (local.get 9) (local.get 8) (local.get 7)))
+        \\  (func $pair (type $p)
+        \\    (if (i64.eqz (local.get 0)) (then (return (local.get 7) (local.get 8))))
+        \\    (return_call_indirect (type $p) (i64.sub (local.get 0) (i64.const 1)) (local.get 2) (local.get 1) (local.get 4) (local.get 3)
+        \\      (local.get 6) (local.get 5) (local.get 8) (local.get 7) (i32.const 1)))
+        \\  (func $few (param i64) (result i64)
+        \\    (return_call_indirect (type $t) (local.get 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5)
+        \\      (i64.const 6) (i64.const 7) (v128.const i64x2 0 1000000) (i64.const 8) (i32.const 0)))
+        \\  (func (export "count") (param i64) (result i64) (return_call $few (local.get 0)))
+        \\  (func (export "pair") (param i64) (result i64 i64)
+        \\    (return_call $pair (local.get 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5)
+        \\      (i64.const 6) (i64.const 7) (i64.const 8))))
+        \\(assert_return (invoke "count" (i64.const 2)) (i64.const 1000708))
+    ++ "\n(assert_return (invoke \"count\" (i64.const " ++ deep ++ "1)) (i64.const 1000807))" ++ (if (aarch64)
+        "\n(assert_return (invoke \"pair\" (i64.const 1)) (i64.const 8) (i64.const 7))" ++
+            "\n(assert_return (invoke \"pair\" (i64.const " ++ deep ++ "0)) (i64.const 7) (i64.const 8))"
+    else
+        ""));
 }

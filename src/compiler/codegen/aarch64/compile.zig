@@ -728,6 +728,8 @@ const FuncCompileCtx = struct {
     /// Total frame size (in bytes). Needed by tail-call emitters to
     /// tear down the frame before branching to the target.
     frame_size: u32 = 0,
+    /// Bytes of stack arguments this function was called with.
+    inbound_stack_size: u32 = 0,
     /// VReg → signed i64 value for `iconst_*` definitions in this function.
     /// Used to fold constants into immediate-form instructions (e.g.
     /// ADD/SUB imm). The iconst itself is still materialized into its home
@@ -3195,6 +3197,7 @@ pub fn compileFunctionImpl(
     fctx.hrp_save_off = hrp_save_off;
     fctx.scratch_base = scratch_base;
     fctx.frame_size = frame_size;
+    fctx.inbound_stack_size = inboundStackSize(func, fctx.local_types);
     fctx.uses_memory_base = funcUsesMemoryBase(func);
     fctx.uses_vmctx = if (ctx.options.enable_peephole and ctx.options.guard_page_bounds_elision and alloc_result_storage != null)
         funcUsesVmctx(func, &fctx)
@@ -4296,10 +4299,24 @@ const CallAbiPlan = struct {
     locs: []AbiArgLoc,
     hrp: ?AbiArgLoc = null,
     stack_size: u32 = 0,
+    /// Where outgoing stack arguments start: at SP after making room for them,
+    /// or over the caller's own stack arguments for a tail call.
+    stack_base: emit.Reg = .sp,
+    stack_bias: u32 = 0,
     allocator: std.mem.Allocator,
 
     fn deinit(self: *CallAbiPlan) void {
         self.allocator.free(self.locs);
+    }
+
+    /// Prepare for leaving through the callee. `emitEntrySpill` has copied the
+    /// caller's stack arguments, so the callee's may overwrite them if they fit.
+    /// Returns false if they do not; the call must then keep the frame.
+    fn reuseFrame(self: *CallAbiPlan, fctx: *const FuncCompileCtx) bool {
+        if (self.stack_size > fctx.inbound_stack_size) return false;
+        self.stack_base = .fp;
+        self.stack_bias = fctx.frame_size;
+        return true;
     }
 };
 
@@ -4354,6 +4371,17 @@ fn buildEntryAbiPlan(
         .stack_size = alignForwardU32(stack_next, 16),
         .allocator = allocator,
     };
+}
+
+fn inboundStackSize(func: *const ir.IrFunction, local_types: []const ir.IrType) u32 {
+    var scalar_idx: u32 = 0;
+    var v128_idx: u32 = 0;
+    var stack_next: u32 = 0;
+    for (0..func.param_count) |i| {
+        _ = classifyAbiArg(localTypeAt(local_types, @intCast(i)), &scalar_idx, &v128_idx, &stack_next);
+    }
+    if (func.result_count > 1) _ = classifyAbiArg(.i64, &scalar_idx, &v128_idx, &stack_next);
+    return alignForwardU32(stack_next, 16);
 }
 
 fn funcParamTypes(fctx: *const FuncCompileCtx, func_idx: u32) []const ir.IrType {
@@ -5843,20 +5871,17 @@ fn vregTypeKnown(fctx: *const FuncCompileCtx, vreg: ir.VReg) ?ir.IrType {
     return null;
 }
 
+/// `dst = base + offset`. `base` may be SP, which only the immediate forms take.
 fn addrFromBaseOffset(
     code: *emit.CodeBuffer,
     dst: emit.Reg,
     base: emit.Reg,
     offset: u32,
 ) !void {
-    if (offset <= 4095) {
-        try code.addImm(dst, base, @intCast(offset));
-    } else if ((offset & 0xFFF) == 0 and (offset >> 12) <= 4095) {
-        try code.addImmShift12(dst, base, @intCast(offset >> 12));
-    } else {
-        try emitMovImm64(code, dst, offset);
-        try code.addRegReg(dst, dst, base);
-    }
+    const high = std.math.cast(u12, offset >> 12) orelse return error.OffsetTooLarge;
+    const low: u12 = @truncate(offset);
+    if (high != 0) try code.addImmShift12(dst, base, high);
+    if (low != 0 or high == 0) try code.addImm(dst, if (high != 0) dst else base, low);
 }
 
 fn storeScalarToBaseOffset(
@@ -9230,51 +9255,6 @@ fn callArgReg(i: u32) emit.Reg {
     };
 }
 
-fn emitSpAdjust(code: *emit.CodeBuffer, bytes: u32, kind: BinOpKind) !void {
-    if (bytes == 0) return;
-    const enc = encodeAddSubImm(@intCast(bytes)) orelse return error.StackArgAreaTooLarge;
-    try emitAddSubImm(code, .sp, .sp, enc, kind);
-}
-
-fn stackAddr(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
-    if (offset <= 4095) {
-        try code.addImm(dst, .sp, @intCast(offset));
-    } else if ((offset & 0xFFF) == 0 and (offset >> 12) <= 4095) {
-        try code.addImmShift12(dst, .sp, @intCast(offset >> 12));
-    } else {
-        try emitMovImm64(code, dst, offset);
-        try code.addRegReg(dst, dst, .sp);
-    }
-}
-
-fn storeOutgoingScalarArg(
-    code: *emit.CodeBuffer,
-    src: emit.Reg,
-    offset: u32,
-    addr_tmp: emit.Reg,
-) !void {
-    if (offset % 8 == 0 and offset / 8 <= 4095) {
-        try code.strImm(src, .sp, @intCast(offset / 8));
-    } else {
-        try stackAddr(code, addr_tmp, offset);
-        try code.strImm(src, addr_tmp, 0);
-    }
-}
-
-fn storeOutgoingV128Arg(
-    code: *emit.CodeBuffer,
-    vt: u5,
-    offset: u32,
-    addr_tmp: emit.Reg,
-) !void {
-    if (offset == 0) {
-        try code.strQ(vt, .sp);
-    } else {
-        try stackAddr(code, addr_tmp, offset);
-        try code.strQ(vt, addr_tmp);
-    }
-}
-
 fn loadV128ArgFromSaved(
     code: *emit.CodeBuffer,
     v128_map: *V128StackMap,
@@ -9354,6 +9334,7 @@ const HrpSource = enum { caller_scratch, forwarded };
 
 fn emitStageHrp(
     code: *emit.CodeBuffer,
+    plan: *const CallAbiPlan,
     loc: AbiArgLoc,
     fctx: *FuncCompileCtx,
     source: HrpSource,
@@ -9370,7 +9351,7 @@ fn emitStageHrp(
                 .caller_scratch => try frameAddr(code, scalar_tmp, fctx.scratch_base),
                 .forwarded => try frameLoadWithScratch(code, scalar_tmp, fctx.hrp_save_off, addr_tmp),
             }
-            try storeOutgoingScalarArg(code, scalar_tmp, stack.offset, addr_tmp);
+            try storeScalarToBaseOffset(code, plan.stack_base, plan.stack_bias + stack.offset, scalar_tmp, addr_tmp);
         },
         .v128_reg => unreachable,
     }
@@ -9395,7 +9376,7 @@ fn emitStageCallAbi(
     addr_tmp: emit.Reg,
     hrp_source: ?HrpSource,
 ) !u16 {
-    if (plan.stack_size > 0) try emitSpAdjust(code, plan.stack_size, .sub);
+    if (plan.stack_base == .sp) try code.emitSpAdjust(plan.stack_size, .sub);
 
     var clobbered = base_clobbered;
 
@@ -9406,10 +9387,10 @@ fn emitStageCallAbi(
             .stack => |stack| {
                 if (stack.ty == .v128) {
                     try loadV128ArgFromSaved(code, v128_map, arg_vreg, v128_call_stack_tmp, addr_tmp);
-                    try storeOutgoingV128Arg(code, v128_call_stack_tmp, stack.offset, addr_tmp);
+                    try storeV128ToBaseOffset(code, plan.stack_base, plan.stack_bias + stack.offset, v128_call_stack_tmp, addr_tmp);
                 } else {
                     try stageArgFromSaved(code, reg_map, fctx, scalar_tmp, arg_vreg, clobbered);
-                    try storeOutgoingScalarArg(code, scalar_tmp, stack.offset, addr_tmp);
+                    try storeScalarToBaseOffset(code, plan.stack_base, plan.stack_bias + stack.offset, scalar_tmp, addr_tmp);
                 }
             },
             else => {},
@@ -9418,7 +9399,7 @@ fn emitStageCallAbi(
     if (plan.hrp) |hrp_loc| {
         if (hrp_source) |src| {
             switch (hrp_loc) {
-                .stack => try emitStageHrp(code, hrp_loc, fctx, src, scalar_tmp, addr_tmp),
+                .stack => try emitStageHrp(code, plan, hrp_loc, fctx, src, scalar_tmp, addr_tmp),
                 else => {},
             }
         }
@@ -9438,7 +9419,7 @@ fn emitStageCallAbi(
         if (hrp_source) |src| {
             switch (hrp_loc) {
                 .scalar_reg => |reg| {
-                    try emitStageHrp(code, hrp_loc, fctx, src, scalar_tmp, addr_tmp);
+                    try emitStageHrp(code, plan, hrp_loc, fctx, src, scalar_tmp, addr_tmp);
                     markScalarClobbered(&clobbered, reg);
                 },
                 .v128_reg => unreachable,
@@ -9448,6 +9429,13 @@ fn emitStageCallAbi(
     }
 
     return clobbered;
+}
+
+/// Return what the callee just returned: the rest of a tail call that could not
+/// reuse the frame.
+fn emitReturnFromCall(code: *emit.CodeBuffer, fctx: *FuncCompileCtx) !void {
+    try emitCalleeSaveRestoreTracked(code, fctx);
+    try code.emitEpilogue(fctx.frame_size);
 }
 
 /// Emit a direct wasm call.
@@ -9472,7 +9460,7 @@ fn emitCall(
 ) !void {
     var abi = try buildCallAbiPlan(fctx.allocator, fctx, cl.args, funcParamTypes(fctx, cl.func_idx), cl.extra_results > 0);
     defer abi.deinit();
-    if (cl.tail and abi.stack_size > 0) return error.UnsupportedTailCallStackArgs;
+    const reuses_frame = cl.tail and abi.reuseFrame(fctx);
 
     const is_import = cl.func_idx < fctx.import_count;
     // Imports are marshaled with the same native ABI as local AOT functions.
@@ -9517,7 +9505,7 @@ fn emitCall(
     // Load VMContext into x0 (pinned in x19, issue #465).
     try code.movRegReg(.x0, .x19);
 
-    if (cl.tail) {
+    if (reuses_frame) {
         // For imports the target lives in a vmctx slot; load it into
         // tmp0 BEFORE tearing down the frame (the callee-save restore
         // below will overwrite x19 with the caller's value, and x0 is
@@ -9565,7 +9553,8 @@ fn emitCall(
             .target_func_idx = cl.func_idx - fctx.import_count,
         });
     }
-    if (abi.stack_size > 0) try emitSpAdjust(code, abi.stack_size, .add);
+    if (abi.stack_size > 0) try code.emitSpAdjust(abi.stack_size, .add);
+    if (cl.tail) return emitReturnFromCall(code, fctx);
 
     // Refresh the pinned memory_base in x20 (issue #466). The callee
     // may have invoked `memory.grow`, which reallocs the wasm linear
@@ -10418,7 +10407,7 @@ fn emitCallIndirect(
 ) !void {
     var abi = try buildCallAbiPlan(fctx.allocator, fctx, ci.args, indexedParamTypes(fctx, ci.type_idx), ci.extra_results > 0);
     defer abi.deinit();
-    if (ci.tail and abi.stack_size > 0) return error.UnsupportedTailCallStackArgs;
+    const reuses_frame = ci.tail and abi.reuseFrame(fctx);
 
     // Snapshot live caller-save regs and spill to call_save.
     var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
@@ -10515,7 +10504,7 @@ fn emitCallIndirect(
         RegMap.tmp2,
         if (ci.extra_results > 0) (if (ci.tail) HrpSource.forwarded else HrpSource.caller_scratch) else null,
     );
-    if (ci.tail) {
+    if (reuses_frame) {
         try code.movRegReg(.x0, .x19);
         try emitCalleeSaveRestoreTracked(code, fctx);
         try code.emitEpilogueNoRet(fctx.frame_size);
@@ -10525,7 +10514,8 @@ fn emitCallIndirect(
 
     try code.movRegReg(.x0, .x19);
     try code.blr(RegMap.tmp0);
-    if (abi.stack_size > 0) try emitSpAdjust(code, abi.stack_size, .add);
+    if (abi.stack_size > 0) try code.emitSpAdjust(abi.stack_size, .add);
+    if (ci.tail) return emitReturnFromCall(code, fctx);
 
     // Refresh pinned memory_base in x20 (issue #466) — the called
     // function may have invoked `memory.grow`; see emitCall for
@@ -10560,7 +10550,7 @@ fn emitCallRef(
 ) !void {
     var abi = try buildCallAbiPlan(fctx.allocator, fctx, cr.args, indexedParamTypes(fctx, cr.type_idx), cr.extra_results > 0);
     defer abi.deinit();
-    if (cr.tail and abi.stack_size > 0) return error.UnsupportedTailCallStackArgs;
+    const reuses_frame = cr.tail and abi.reuseFrame(fctx);
 
     var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
     for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
@@ -10600,7 +10590,7 @@ fn emitCallRef(
         RegMap.tmp2,
         if (cr.extra_results > 0) (if (cr.tail) HrpSource.forwarded else HrpSource.caller_scratch) else null,
     );
-    if (cr.tail) {
+    if (reuses_frame) {
         try code.movRegReg(.x0, .x19);
         try emitCalleeSaveRestoreTracked(code, fctx);
         try code.emitEpilogueNoRet(fctx.frame_size);
@@ -10610,7 +10600,8 @@ fn emitCallRef(
 
     try code.movRegReg(.x0, .x19);
     try code.blr(RegMap.tmp0);
-    if (abi.stack_size > 0) try emitSpAdjust(code, abi.stack_size, .add);
+    if (abi.stack_size > 0) try code.emitSpAdjust(abi.stack_size, .add);
+    if (cr.tail) return emitReturnFromCall(code, fctx);
 
     // Refresh pinned memory_base in x20 (issue #466) — the called
     // function may have invoked `memory.grow`; see emitCall for
