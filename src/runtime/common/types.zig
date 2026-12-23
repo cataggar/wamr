@@ -1261,6 +1261,9 @@ pub const TagInstance = struct {
     param_arity: u32,
 };
 
+/// Instantiating a module with a tag of more parameters fails.
+pub const max_exception_params = 16;
+
 /// A resolved imported function target
 pub const ImportedFunction = struct {
     module_inst: *ModuleInstance,

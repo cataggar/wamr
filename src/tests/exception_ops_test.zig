@@ -408,6 +408,23 @@ test "exception ops: the optimizer leaves such functions alone" {
     try std.testing.expectEqualSlices(u8, unoptimized, optimized);
 }
 
+test "exception ops: the interpreter takes tags of up to sixteen parameters" {
+    inline for (.{ " i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64", " i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64" }, .{ true, false }) |params, accepted| {
+        const wasm = try compileText("(module (tag (param" ++ params ++ ")))");
+        defer allocator.free(wasm);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const module = try wamr.loader.load(wasm, arena.allocator());
+        if (wamr.instance.instantiate(&module, allocator)) |inst| {
+            defer wamr.instance.destroy(inst);
+            try std.testing.expect(accepted);
+        } else |err| {
+            try std.testing.expect(!accepted);
+            try std.testing.expectEqual(error.TooManyTagParameters, err);
+        }
+    }
+}
+
 test "codegen rejects a block without a terminator" {
     inline for (.{ wamr.x86_64_compile, wamr.aarch64_compile }) |backend| {
         for ([_]bool{ true, false }) |terminated| {

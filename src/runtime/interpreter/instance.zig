@@ -26,6 +26,7 @@ pub const InstantiationError = error{
     StartFunctionFailed,
     InvalidWasiThreadSpawnSignature,
     WasiThreadsSharedMemoryRequired,
+    TooManyTagParameters,
 };
 
 /// Resolved imports passed during instantiation.
@@ -224,6 +225,14 @@ fn instantiateImpl(
 
         inst.host_functions = host_fns;
         inst.owns_host_functions = true;
+    }
+
+    for (module.tag_types) |type_idx| {
+        if (type_idx < module.types.len and module.types[type_idx].params.len > types.max_exception_params)
+            return error.TooManyTagParameters;
+    }
+    if (import_ctx) |ctx| {
+        for (ctx.tags) |tag| if (tag.param_arity > types.max_exception_params) return error.TooManyTagParameters;
     }
 
     // Allocate tags: imported tags + locally defined tags

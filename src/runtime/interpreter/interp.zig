@@ -3261,7 +3261,7 @@ fn executeThrow(env: *ExecEnv, code: []const u8, active_labels: []const Label, t
     const thrown_tag = tags[tag_idx];
     const param_count = thrown_tag.param_arity;
 
-    var exc_params: [16]types.Value = undefined;
+    var exc_params: [types.max_exception_params]types.Value = undefined;
     {
         var pi: u32 = param_count;
         while (pi > 0) {
@@ -3314,7 +3314,7 @@ fn executeThrowRef(env: *ExecEnv, code: []const u8, active_labels: []const Label
     const param_count = thrown_tag.param_arity;
     const tags = env.module_inst.tags;
 
-    var exc_params: [16]types.Value = undefined;
+    var exc_params: [types.max_exception_params]types.Value = undefined;
     var pi: u32 = 0;
     while (pi < param_count) : (pi += 1) {
         exc_params[pi] = exc_ref.params[pi];
