@@ -10,6 +10,7 @@ const leb128_mod = @import("../../shared/utils/leb128.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
 const interp = @import("interp.zig");
 const immediates = @import("immediates.zig");
+const relations = @import("type_relations.zig");
 const type_digest = @import("../common/type_digest.zig");
 const config = @import("../../config.zig");
 
@@ -263,41 +264,28 @@ fn instantiateImpl(
     if (module.elements.len > 0) {
         inst.cached_elem_values = allocator.alloc(?[]types.Value, module.elements.len) catch return error.OutOfMemory;
         @memset(inst.cached_elem_values, null);
-        for (module.elements, 0..) |elem, seg_i| {
-            if (elem.elem_exprs.len == 0 and elem.func_indices.len == 0) continue;
-            const count = @max(elem.elem_exprs.len, elem.func_indices.len);
-            const vals = allocator.alloc(types.Value, count) catch return error.OutOfMemory;
-            for (0..count) |i| {
-                const si = @as(u32, @intCast(i));
-                if (elem.elem_exprs.len > si) {
-                    if (elem.elem_exprs[si]) |expr| {
-                        switch (expr) {
-                            .ref_func => |fidx| {
-                                vals[i] = .{ .nonfuncref = fidx };
-                                continue;
-                            },
-                            .bytecode => |bc| {
-                                vals[i] = evalInitBytecode(bc, &.{}, inst) catch .{ .funcref = null };
-                                continue;
-                            },
-                            else => {},
-                        }
-                    }
-                }
-                if (si < elem.func_indices.len) {
-                    vals[i] = if (elem.func_indices[si]) |fi| .{ .nonfuncref = fi } else .{ .funcref = null };
-                } else {
-                    vals[i] = .{ .funcref = null };
+        for (module.elements, inst.cached_elem_values) |elem, *cached| {
+            if (!elem.is_passive or elem.func_indices.len == 0) continue;
+            const values = allocator.alloc(types.Value, elem.func_indices.len) catch return error.OutOfMemory;
+            cached.* = values;
+            for (values, elem.func_indices, 0..) |*value, func_idx, i| {
+                const expr = if (i < elem.elem_exprs.len) elem.elem_exprs[i] else null;
+                value.* = if (expr) |e|
+                    try evalInitExpr(e, inst.globals, inst)
+                else if (func_idx) |f| .{ .nonfuncref = f } else .{ .funcref = null };
+                if (expr != null and expr.? == .global_get) {
+                    // The index of a function of another instance means nothing here.
+                    const source = inst.globals[expr.?.global_get].source_module orelse continue;
+                    if (source != inst and (value.* == .funcref or value.* == .nonfuncref)) value.* = .{ .funcref = null };
                 }
             }
-            inst.cached_elem_values[seg_i] = vals;
         }
     }
 
     // Initialize dropped data segments tracking
     if (module.data_segments.len > 0) {
         inst.dropped_data = allocator.alloc(bool, module.data_segments.len) catch return error.OutOfMemory;
-        @memset(inst.dropped_data, false);
+        for (module.data_segments, inst.dropped_data) |segment, *dropped| dropped.* = !segment.is_passive;
     }
 
     // Execute start function if present (§4.5.4 step 15) unless deferred.
@@ -413,7 +401,18 @@ pub fn destroy(inst: *types.ModuleInstance) void {
 
 // ─── Allocation helpers ─────────────────────────────────────────────────────
 
-/// Checks that what `ctx` supplies has the types that the module declares.
+/// Whether values of a type can be structs or arrays. A reference to one is an
+/// index in the instance that has it.
+fn staysInside(module: *const types.WasmModule, value_type: types.ValType, index: u32) bool {
+    return switch (value_type) {
+        .anyref, .eqref, .structref, .arrayref => true,
+        .funcref, .nonfuncref => index < module.types.len and module.types[index].kind != .func,
+        else => false,
+    };
+}
+
+/// Checks that what `ctx` supplies has the types that the module declares, and
+/// that no struct or array comes from another instance.
 fn checkImports(module: *const types.WasmModule, ctx: ImportContext) InstantiationError!void {
     var next: std.EnumArray(types.ExternalKind, usize) = .initFill(0);
     for (module.imports) |imp| {
@@ -434,7 +433,29 @@ fn checkImports(module: *const types.WasmModule, ctx: ImportContext) Instantiati
                 type_digest.globalMatches(ctx.globals[i], imp.global_type.?, type_digest.ofReference(module, imp.global_type.?.type_idx)),
             .tag => i >= ctx.tags.len or type_digest.eql(ctx.tags[i].parameters, tagParameters(module, imp.tag_type_idx.?)),
         };
-        if (!matches) return error.IncompatibleImport;
+        const is_supplied = switch (imp.kind) {
+            .function => true,
+            .table => i < ctx.tables.len,
+            .memory => i < ctx.memories.len,
+            .global => i < ctx.globals.len,
+            .tag => i < ctx.tags.len,
+        };
+        if (!matches or (is_supplied and importStaysInside(module, imp))) return error.IncompatibleImport;
+    }
+}
+
+fn importStaysInside(module: *const types.WasmModule, imp: types.ImportDesc) bool {
+    switch (imp.kind) {
+        .memory => return false,
+        .table => return staysInside(module, imp.table_type.?.elem_type, imp.table_type.?.elem_tidx),
+        .global => return staysInside(module, imp.global_type.?.val_type, imp.global_type.?.type_idx),
+        .function, .tag => {
+            const signature = &module.types[(if (imp.kind == .tag) imp.tag_type_idx else imp.func_type_idx).?];
+            for ([_][]const types.ValType{ signature.params, signature.results }, [_][]const u32{ signature.param_tidxs, signature.result_tidxs }) |value_types, indices| {
+                for (value_types, 0..) |value_type, i| if (staysInside(module, value_type, relations.indexAt(indices, i))) return true;
+            }
+            return false;
+        },
     }
 }
 
@@ -697,7 +718,7 @@ pub fn evalInitExpr(expr: types.InitExpr, preceding_globals: []const *types.Glob
 
 /// Evaluate compound constant expression bytecode using a mini stack machine.
 pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance, inst: ?*types.ModuleInstance) InstantiationError!types.Value {
-    var stack: [16]types.Value = undefined;
+    var stack: [1024]types.Value = undefined;
     var sp: u32 = 0;
     var ip: usize = 0;
     while (ip < code.len) {
@@ -787,181 +808,23 @@ pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance
                 sp -= 1;
                 stack[sp - 1] = .{ .i64 = stack[sp - 1].i64 *% stack[sp].i64 };
             },
-            // GC prefix opcodes
-            0xFB => {
-                const r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                ip += r.bytes_read;
-                switch (r.value) {
-                    0x1C => { // ref.i31: pop i32, push i31ref
-                        if (sp < 1) return error.InvalidInitExpr;
-                        const i32_val = stack[sp - 1].i32;
-                        stack[sp - 1] = .{ .i31ref = @as(u32, @bitCast(i32_val)) & 0x7FFF_FFFF };
-                    },
-                    0x1A => { // any.convert_extern: pop externref, push anyref
-                        if (sp < 1) return error.InvalidInitExpr;
-                        const val: ?u32 = switch (stack[sp - 1]) {
-                            .externref, .nonexternref => |v| v,
-                            .funcref, .nonfuncref => |v| v,
-                            else => null,
-                        };
-                        stack[sp - 1] = .{ .anyref = val };
-                    },
-                    0x1B => { // extern.convert_any: pop anyref, push externref
-                        if (sp < 1) return error.InvalidInitExpr;
-                        const val: ?u32 = switch (stack[sp - 1]) {
-                            .funcref, .nonfuncref => |v| v,
-                            .externref, .nonexternref => |v| v,
-                            else => null,
-                        };
-                        stack[sp - 1] = .{ .externref = val };
-                    },
-                    0x00, 0x01 => { // struct.new, struct.new_default
-                        const type_idx_r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r.bytes_read;
-                        const type_idx = type_idx_r.value;
-                        if (inst) |mi| {
-                            const module = mi.module;
-                            if (type_idx >= module.types.len) return error.InvalidInitExpr;
-                            const ft = module.types[type_idx];
-                            const field_count = ft.field_types.len;
-                            var fields_buf: [256]types.Value = undefined;
-                            if (field_count > fields_buf.len) return error.InvalidInitExpr;
-                            if (r.value == 0x01) { // struct.new_default
-                                for (ft.field_types, 0..) |fvt, fi| {
-                                    fields_buf[fi] = switch (fvt) {
-                                        .i32 => .{ .i32 = 0 },
-                                        .i64 => .{ .i64 = 0 },
-                                        .f32 => .{ .f32 = 0.0 },
-                                        .f64 => .{ .f64 = 0.0 },
-                                        .funcref => .{ .funcref = null },
-                                        .externref => .{ .externref = null },
-                                        .anyref => .{ .anyref = null },
-                                        .eqref => .{ .eqref = null },
-                                        .i31ref => .{ .i31ref = null },
-                                        .structref => .{ .structref = null },
-                                        .arrayref => .{ .arrayref = null },
-                                        .nullref => .{ .nullref = null },
-                                        .v128 => .{ .v128 = 0 },
-                                        else => .{ .i32 = 0 },
-                                    };
-                                }
-                            } else { // struct.new: pop fields in reverse
-                                if (sp < field_count) return error.InvalidInitExpr;
-                                var fi = field_count;
-                                while (fi > 0) {
-                                    fi -= 1;
-                                    sp -= 1;
-                                    fields_buf[fi] = stack[sp];
-                                }
-                            }
-                            const fields_copy = mi.allocator.alloc(types.Value, field_count) catch return error.InvalidInitExpr;
-                            @memcpy(fields_copy, fields_buf[0..field_count]);
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .structref = obj_idx };
-                            sp += 1;
-                        } else {
-                            // No module instance — push null placeholder
-                            if (r.value == 0x00) {
-                                // struct.new: need to pop fields but don't know count without types
-                                return error.InvalidInitExpr;
-                            }
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .structref = null };
-                            sp += 1;
-                        }
-                    },
-                    0x08 => { // array.new_fixed: type_idx + count
-                        const type_idx_r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r.bytes_read;
-                        const count_r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += count_r.bytes_read;
-                        const elem_count = count_r.value;
-                        if (sp < elem_count) return error.InvalidInitExpr;
-                        if (inst) |mi| {
-                            var elems_buf: [65536]types.Value = undefined;
-                            if (elem_count > elems_buf.len) return error.InvalidInitExpr;
-                            // Pop elements in reverse
-                            var ei = elem_count;
-                            while (ei > 0) {
-                                ei -= 1;
-                                sp -= 1;
-                                elems_buf[ei] = stack[sp];
-                            }
-                            const fields_copy = mi.allocator.alloc(types.Value, elem_count) catch return error.InvalidInitExpr;
-                            @memcpy(fields_copy, elems_buf[0..elem_count]);
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx_r.value, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = obj_idx };
-                            sp += 1;
-                        } else {
-                            sp -= elem_count;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = null };
-                            sp += 1;
-                        }
-                    },
-                    0x06 => { // array.new: pop init_val + length, allocate array
-                        const type_idx_r2 = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r2.bytes_read;
-                        if (sp < 2) return error.InvalidInitExpr;
-                        sp -= 1;
-                        const len: u32 = @bitCast(stack[sp].i32);
-                        sp -= 1;
-                        const init_val = stack[sp];
-                        if (inst) |mi| {
-                            const fields_copy = mi.allocator.alloc(types.Value, len) catch return error.InvalidInitExpr;
-                            for (fields_copy) |*f| f.* = init_val;
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx_r2.value, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = obj_idx };
-                            sp += 1;
-                        } else {
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = null };
-                            sp += 1;
-                        }
-                    },
-                    0x07 => { // array.new_default: pop length, allocate zero-initialized array
-                        const type_idx_r2 = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r2.bytes_read;
-                        if (sp < 1) return error.InvalidInitExpr;
-                        sp -= 1;
-                        const len: u32 = @bitCast(stack[sp].i32);
-                        if (inst) |mi| {
-                            const module = mi.module;
-                            const elem_vt: types.ValType = if (type_idx_r2.value < module.types.len) blk: {
-                                const ft = module.types[type_idx_r2.value];
-                                break :blk if (ft.field_types.len > 0) ft.field_types[0] else .i32;
-                            } else .i32;
-                            const default_val: types.Value = switch (elem_vt) {
-                                .i32 => .{ .i32 = 0 },
-                                .i64 => .{ .i64 = 0 },
-                                .f32 => .{ .f32 = 0.0 },
-                                .f64 => .{ .f64 = 0.0 },
-                                .funcref => .{ .funcref = null },
-                                .externref => .{ .externref = null },
-                                .anyref => .{ .anyref = null },
-                                else => .{ .i32 = 0 },
-                            };
-                            const fields_copy = mi.allocator.alloc(types.Value, len) catch return error.InvalidInitExpr;
-                            for (fields_copy) |*f| f.* = default_val;
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx_r2.value, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = obj_idx };
-                            sp += 1;
-                        } else {
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = null };
-                            sp += 1;
-                        }
-                    },
-                    else => return error.InvalidInitExpr,
+            0xFB => { // struct.new*, array.new, new_default, new_fixed, conversions, ref.i31
+                const sub = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
+                ip += sub.bytes_read;
+                var indices: [2]u32 = undefined;
+                for (indices[0..switch (sub.value) {
+                    0x00, 0x01, 0x06, 0x07 => 1,
+                    0x08 => 2,
+                    else => 0,
+                }]) |*index| {
+                    const r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
+                    ip += r.bytes_read;
+                    index.* = r.value;
                 }
+                const value = evalInitComposite(inst, sub.value, indices, &stack, &sp) catch return error.InvalidInitExpr;
+                if (sp >= stack.len) return error.InvalidInitExpr;
+                stack[sp] = value;
+                sp += 1;
             },
             // SIMD prefix: v128.const
             0xFD => {
@@ -984,6 +847,48 @@ pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance
     }
     if (sp != 1) return error.InvalidInitExpr;
     return stack[0];
+}
+
+/// Takes the operands of an instruction with prefix 0xFB from the stack and
+/// returns its result. Structs, arrays and conversions need an instance.
+fn evalInitComposite(maybe_inst: ?*types.ModuleInstance, sub: u32, indices: [2]u32, stack: []types.Value, sp: *u32) !types.Value {
+    if (sub == 0x1C and sp.* > 0) { // ref.i31
+        sp.* -= 1;
+        return .{ .i31ref = @as(u32, @bitCast(stack[sp.*].i32)) & 0x7FFF_FFFF };
+    }
+    const inst = maybe_inst orelse return error.InvalidInitExpr;
+    const operand_count: usize = switch (sub) {
+        0x00 => inst.module.types[indices[0]].field_types.len, // struct.new
+        0x01 => 0, // struct.new_default
+        0x06 => 2, // array.new
+        0x07, 0x1A, 0x1B => 1, // array.new_default, conversions
+        0x08 => indices[1], // array.new_fixed
+        else => return error.InvalidInitExpr,
+    };
+    if (operand_count > sp.*) return error.InvalidInitExpr;
+    sp.* -= @intCast(operand_count);
+    const operands = stack[sp.*..][0..operand_count];
+    switch (sub) {
+        0x1A => return interp.externToAny(inst, operands[0]),
+        0x1B => return interp.anyToExtern(inst, operands[0]),
+        0x00 => return .{ .structref = try interp.allocGcObject(inst, indices[0], operands) },
+        0x08 => return .{ .arrayref = try interp.allocGcObject(inst, indices[0], operands) },
+        else => {},
+    }
+    const field_types = inst.module.types[indices[0]].field_types;
+    const count: usize = if (sub == 0x01) field_types.len else @as(u32, @bitCast(operands[operand_count - 1].i32));
+    if (count > interp.max_array_elements) return error.InvalidInitExpr;
+    const values = try inst.allocator.alloc(types.Value, count);
+    defer inst.allocator.free(values);
+    switch (sub) {
+        0x01 => for (values, field_types) |*value, field_type| {
+            value.* = interp.defaultValue(field_type);
+        },
+        0x06 => @memset(values, operands[0]),
+        else => @memset(values, interp.defaultValue(field_types[0])),
+    }
+    const object = try interp.allocGcObject(inst, indices[0], values);
+    return if (sub == 0x01) .{ .structref = object } else .{ .arrayref = object };
 }
 
 // ─── Segment application ────────────────────────────────────────────────────
@@ -1123,7 +1028,7 @@ pub fn applyActiveElemSegments(module: *const types.WasmModule, tables: []*types
 fn evalInitExprAsU32(expr: types.InitExpr, globals: []const *types.GlobalInstance) InstantiationError!u32 {
     const val = try evalInitExpr(expr, globals, null);
     return switch (val) {
-        .i32 => |v| if (v < 0) return error.DataSegmentOutOfBounds else @intCast(v),
+        .i32 => |v| @as(u32, @bitCast(v)),
         .i64 => |v| if (v < 0 or v > std.math.maxInt(u32)) return error.DataSegmentOutOfBounds else @intCast(v),
         else => return error.InvalidInitExpr,
     };
@@ -1134,7 +1039,7 @@ fn evalInitExprAsU64(expr: types.InitExpr, globals: []const *types.GlobalInstanc
     const val = try evalInitExpr(expr, globals, null);
     return switch (val) {
         .i64 => |v| if (v < 0) return error.DataSegmentOutOfBounds else @intCast(v),
-        .i32 => |v| if (v < 0) return error.DataSegmentOutOfBounds else @intCast(v),
+        .i32 => |v| @as(u32, @bitCast(v)),
         else => return error.InvalidInitExpr,
     };
 }

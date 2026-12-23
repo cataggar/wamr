@@ -120,6 +120,12 @@ const FuelBudget = struct {
 /// Sentinel type_idx for GC objects that wrap externref values via any.convert_extern.
 /// Used by refTestMatch to distinguish externref-wrapped anyref from real i31/struct/array.
 const EXTERNREF_SENTINEL_TYPE: u32 = 0xFFFF_FFFE;
+/// Sentinel type_idx for GC objects that hold an i31 value for extern.convert_any.
+const I31_SENTINEL_TYPE: u32 = 0xFFFF_FFFD;
+/// Set in an externref that is the index of a GC object, not a reference of the host.
+const internal_externref: u32 = 0x8000_0000;
+/// How many elements an array can have.
+pub const max_array_elements = 65536;
 
 /// Result from dispatchLoop indicating how the function exited.
 const DispatchResult = enum(u32) {
@@ -371,7 +377,8 @@ fn getGcObject(inst: *types.ModuleInstance, idx: u32) ?*types.GcObject {
     return null;
 }
 
-fn allocGcObject(inst: *types.ModuleInstance, type_idx: u32, fields: []types.Value) TrapError!u32 {
+pub fn allocGcObject(inst: *types.ModuleInstance, type_idx: u32, fields: []const types.Value) TrapError!u32 {
+    if (fields.len > max_array_elements) return error.StackOverflow;
     const idx: u32 = @intCast(inst.gc_objects.items.len);
     const fields_copy = inst.allocator.alloc(types.Value, fields.len) catch return error.StackOverflow;
     @memcpy(fields_copy, fields);
@@ -379,7 +386,7 @@ fn allocGcObject(inst: *types.ModuleInstance, type_idx: u32, fields: []types.Val
     return idx;
 }
 
-fn defaultValue(vt: types.ValType) types.Value {
+pub fn defaultValue(vt: types.ValType) types.Value {
     return switch (vt) {
         .i32 => .{ .i32 = 0 },
         .i64 => .{ .i64 = 0 },
@@ -399,6 +406,67 @@ fn defaultValue(vt: types.ValType) types.Value {
         .nonexternref => .{ .nonexternref = null },
     };
 }
+
+/// any.convert_extern: a reference of the host gets an object around it.
+pub fn externToAny(inst: *types.ModuleInstance, ref: types.Value) TrapError!types.Value {
+    const handle = switch (ref) {
+        .externref, .nonexternref => |r| r orelse return .{ .anyref = null },
+        else => return .{ .anyref = null },
+    };
+    if (handle & internal_externref != 0) {
+        const index = handle & ~internal_externref;
+        if (getGcObject(inst, index)) |object| {
+            if (object.type_idx == I31_SENTINEL_TYPE) return object.fields[0];
+            if (object.type_idx < inst.module.types.len)
+                return if (inst.module.types[object.type_idx].kind == .array) .{ .arrayref = index } else .{ .structref = index };
+        }
+    }
+    return .{ .anyref = try allocGcObject(inst, EXTERNREF_SENTINEL_TYPE, &.{.{ .externref = handle }}) };
+}
+
+/// extern.convert_any, the inverse of `externToAny`.
+pub fn anyToExtern(inst: *types.ModuleInstance, ref: types.Value) TrapError!types.Value {
+    const index = switch (ref) {
+        .i31ref => |r| if (r == null) return .{ .externref = null } else try allocGcObject(inst, I31_SENTINEL_TYPE, &.{ref}),
+        .anyref, .eqref, .structref, .arrayref => |r| r orelse return .{ .externref = null },
+        // From the host, which does not wrap its references.
+        .externref, .nonexternref => return ref,
+        else => return .{ .externref = null },
+    };
+    const object = getGcObject(inst, index) orelse return error.Unreachable;
+    if (object.type_idx == EXTERNREF_SENTINEL_TYPE) return object.fields[0];
+    return .{ .externref = index | internal_externref };
+}
+
+/// The elements of an array in the bytes of a data segment.
+const DataElement = struct {
+    value_type: types.ValType,
+    size: u32,
+
+    fn of(array: *const types.FuncType) DataElement {
+        const value_type = array.field_types[0];
+        const packed_size: u32 = array.field_muts[0] >> 4; // 1 for i8, 2 for i16
+        return .{ .value_type = value_type, .size = if (packed_size != 0) packed_size else switch (value_type) {
+            .i64, .f64 => 8,
+            .v128 => 16,
+            else => 4,
+        } };
+    }
+
+    fn read(self: DataElement, bytes: []const u8) types.Value {
+        return switch (self.value_type) {
+            .i64 => .{ .i64 = std.mem.readInt(i64, bytes[0..8], .little) },
+            .f32 => .{ .f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little)) },
+            .f64 => .{ .f64 = @bitCast(std.mem.readInt(u64, bytes[0..8], .little)) },
+            .v128 => .{ .v128 = std.mem.readInt(u128, bytes[0..16], .little) },
+            else => .{ .i32 = switch (self.size) {
+                1 => bytes[0],
+                2 => std.mem.readInt(u16, bytes[0..2], .little),
+                else => std.mem.readInt(i32, bytes[0..4], .little),
+            } },
+        };
+    }
+};
 
 fn gcStructNew(env: *ExecEnv, type_idx: u32, is_default: bool) TrapError!void {
     const module = env.module_inst.module;
@@ -493,7 +561,7 @@ fn gcStructSet(env: *ExecEnv, type_idx: u32, field_idx: u32) TrapError!void {
 fn gcArrayNew(env: *ExecEnv, type_idx: u32) TrapError!void {
     const len = @as(u32, @bitCast(try env.popI32()));
     const init = try env.pop();
-    var fields_buf: [65536]types.Value = undefined;
+    var fields_buf: [max_array_elements]types.Value = undefined;
     if (len > fields_buf.len) return error.StackOverflow;
     for (0..len) |i| fields_buf[i] = init;
     const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..len]);
@@ -505,7 +573,7 @@ fn gcArrayNewDefault(env: *ExecEnv, type_idx: u32) TrapError!void {
     const module = env.module_inst.module;
     const elem_type = if (type_idx < module.types.len and module.types[type_idx].field_types.len > 0) module.types[type_idx].field_types[0] else types.ValType.i32;
     const def = defaultValue(elem_type);
-    var fields_buf: [65536]types.Value = undefined;
+    var fields_buf: [max_array_elements]types.Value = undefined;
     if (len > fields_buf.len) return error.StackOverflow;
     for (0..len) |i| fields_buf[i] = def;
     const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..len]);
@@ -513,7 +581,7 @@ fn gcArrayNewDefault(env: *ExecEnv, type_idx: u32) TrapError!void {
 }
 
 fn gcArrayNewFixed(env: *ExecEnv, type_idx: u32, count: u32) TrapError!void {
-    var fields_buf: [65536]types.Value = undefined;
+    var fields_buf: [max_array_elements]types.Value = undefined;
     if (count > fields_buf.len) return error.StackOverflow;
     var i = count;
     while (i > 0) {
@@ -527,100 +595,36 @@ fn gcArrayNewFixed(env: *ExecEnv, type_idx: u32, count: u32) TrapError!void {
 fn gcArrayNewData(env: *ExecEnv, type_idx: u32, data_idx: u32) TrapError!void {
     const len = @as(u32, @bitCast(try env.popI32()));
     const offset = @as(u32, @bitCast(try env.popI32()));
-    const module = env.module_inst.module;
-    // Determine element size from type definition, accounting for packed types
-    var elem_size: u32 = 1;
-    if (type_idx < module.types.len) {
-        const ft = module.types[type_idx];
-        const packed_type: u8 = if (ft.field_muts.len > 0) ft.field_muts[0] >> 4 else 0;
-        if (packed_type == 1) {
-            elem_size = 1; // i8
-        } else if (packed_type == 2) {
-            elem_size = 2; // i16
-        } else if (ft.field_types.len > 0) {
-            elem_size = switch (ft.field_types[0]) {
-                .i32, .f32 => 4,
-                .i64, .f64 => 8,
-                .v128 => 16,
-                else => 1,
-            };
-        }
-    }
-    if (data_idx >= module.data_segments.len) return error.Unreachable;
-    // Check if data segment has been dropped
-    const is_data_dropped = data_idx < env.module_inst.dropped_data.len and
-        env.module_inst.dropped_data[data_idx];
-    if (is_data_dropped) {
-        const byte_len = @as(u64, len) * elem_size;
-        if (byte_len > 0) return error.OutOfBoundsMemoryAccess;
-        const obj_idx = try allocGcObject(env.module_inst, type_idx, &.{});
-        try env.push(.{ .arrayref = obj_idx });
-        return;
-    }
-    const data = module.data_segments[data_idx].data;
-    const byte_len = @as(u64, len) * elem_size;
-    if (@as(u64, offset) + byte_len > data.len) return error.OutOfBoundsMemoryAccess;
-    var fields_buf: [65536]types.Value = undefined;
+    const element: DataElement = .of(&env.module_inst.module.types[type_idx]);
+    const bytes = try dataElements(env.module_inst, data_idx, offset, len, element.size);
+    var fields_buf: [max_array_elements]types.Value = undefined;
     if (len > fields_buf.len) return error.StackOverflow;
-    for (0..len) |i| {
-        const byte_offset = offset + @as(u32, @intCast(i)) * elem_size;
-        fields_buf[i] = switch (elem_size) {
-            1 => .{ .i32 = @as(i32, data[byte_offset]) },
-            2 => .{ .i32 = @as(i32, std.mem.readInt(u16, data[byte_offset..][0..2], .little)) },
-            4 => .{ .i32 = @bitCast(std.mem.readInt(u32, data[byte_offset..][0..4], .little)) },
-            8 => .{ .i64 = @bitCast(std.mem.readInt(u64, data[byte_offset..][0..8], .little)) },
-            else => .{ .i32 = @as(i32, data[byte_offset]) },
-        };
-    }
+    for (fields_buf[0..len], 0..) |*field, i| field.* = element.read(bytes[i * element.size ..]);
     const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..len]);
     try env.push(.{ .arrayref = obj_idx });
+}
+
+/// The bytes of `len` elements in a data segment, which is empty after data.drop.
+fn dataElements(inst: *types.ModuleInstance, data_idx: u32, offset: u32, len: u32, size: u32) TrapError![]const u8 {
+    if (data_idx >= inst.module.data_segments.len) return error.Unreachable;
+    const data: []const u8 = if (inst.isDataSegmentDropped(data_idx)) &.{} else inst.module.data_segments[data_idx].data;
+    const byte_len = @as(u64, len) * size;
+    if (@as(u64, offset) + byte_len > data.len) return error.OutOfBoundsMemoryAccess;
+    return data[offset..][0..@intCast(byte_len)];
+}
+
+/// The values of an element segment, none after elem.drop.
+fn elementValues(inst: *const types.ModuleInstance, elem_idx: u32) TrapError![]const types.Value {
+    if (elem_idx >= inst.module.elements.len) return error.OutOfBoundsTableAccess;
+    return if (elem_idx < inst.cached_elem_values.len) inst.cached_elem_values[elem_idx] orelse &.{} else &.{};
 }
 
 fn gcArrayNewElem(env: *ExecEnv, type_idx: u32, elem_seg_idx: u32) TrapError!void {
     const len = @as(u32, @bitCast(try env.popI32()));
     const offset = @as(u32, @bitCast(try env.popI32()));
-    const module = env.module_inst.module;
-    if (elem_seg_idx >= module.elements.len) return error.OutOfBoundsTableAccess;
-
-    // Use cached evaluated values if available (spec requires one-time evaluation).
-    // Check cache before dropped status — see gcArrayInitElem comment for rationale.
-    if (elem_seg_idx < env.module_inst.cached_elem_values.len) {
-        if (env.module_inst.cached_elem_values[elem_seg_idx]) |cached| {
-            if (@as(u64, offset) + len > cached.len) return error.OutOfBoundsTableAccess;
-            var fields_buf: [65536]types.Value = undefined;
-            if (len > fields_buf.len) return error.StackOverflow;
-            for (0..len) |i| {
-                fields_buf[i] = cached[offset + @as(u32, @intCast(i))];
-            }
-            const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..len]);
-            try env.push(.{ .arrayref = obj_idx });
-            return;
-        }
-    }
-
-    const is_dropped = elem_seg_idx < env.module_inst.dropped_elems.len and
-        env.module_inst.dropped_elems[elem_seg_idx];
-    if (is_dropped) {
-        if (len > 0) return error.OutOfBoundsTableAccess;
-        const obj_idx = try allocGcObject(env.module_inst, type_idx, &.{});
-        try env.push(.{ .arrayref = obj_idx });
-        return;
-    }
-    const elem = &module.elements[elem_seg_idx];
-    const elem_count = @max(elem.func_indices.len, elem.elem_exprs.len);
-    if (@as(u64, offset) + len > elem_count) return error.OutOfBoundsTableAccess;
-    var fields_buf: [65536]types.Value = undefined;
-    if (len > fields_buf.len) return error.StackOverflow;
-    // Fallback: use func_indices directly
-    for (0..len) |i| {
-        const si = offset + @as(u32, @intCast(i));
-        fields_buf[i] = if (si < elem.func_indices.len)
-            (if (elem.func_indices[si]) |fi| .{ .nonfuncref = fi } else .{ .funcref = null })
-        else
-            .{ .funcref = null };
-    }
-    const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..len]);
-    try env.push(.{ .arrayref = obj_idx });
+    const values = try elementValues(env.module_inst, elem_seg_idx);
+    if (@as(u64, offset) + len > values.len) return error.OutOfBoundsTableAccess;
+    try env.push(.{ .arrayref = try allocGcObject(env.module_inst, type_idx, values[offset..][0..len]) });
 }
 
 fn gcArrayGet(env: *ExecEnv, type_idx: u32, sub_op: u32) TrapError!void {
@@ -759,50 +763,13 @@ fn gcArrayInitData(env: *ExecEnv, type_idx: u32, data_idx: u32) TrapError!void {
         else => return error.Unreachable,
     };
     const obj = getGcObject(env.module_inst, obj_idx) orelse return error.Unreachable;
-    const module = env.module_inst.module;
-    if (data_idx >= module.data_segments.len) return error.Unreachable;
-    // Check if data segment has been dropped
-    const is_data_dropped = data_idx < env.module_inst.dropped_data.len and
-        env.module_inst.dropped_data[data_idx];
-    if (is_data_dropped) {
-        if (len > 0) return error.OutOfBoundsMemoryAccess;
-        return;
-    }
-    const data = module.data_segments[data_idx].data;
-    // Determine element size from type definition, accounting for packed types
-    var elem_size: u32 = 1;
-    if (type_idx < module.types.len) {
-        const ft = module.types[type_idx];
-        const packed_type: u8 = if (ft.field_muts.len > 0) ft.field_muts[0] >> 4 else 0;
-        if (packed_type == 1) {
-            elem_size = 1; // i8
-        } else if (packed_type == 2) {
-            elem_size = 2; // i16
-        } else if (ft.field_types.len > 0) {
-            elem_size = switch (ft.field_types[0]) {
-                .i32, .f32 => 4,
-                .i64, .f64 => 8,
-                .v128 => 16,
-                else => 1,
-            };
-        }
-    }
     if (@as(u64, dst_off) + len > obj.fields.len) return error.OutOfBoundsMemoryAccess;
-    if (@as(u64, src_off) + @as(u64, len) * elem_size > data.len) return error.OutOfBoundsMemoryAccess;
-    for (0..len) |i| {
-        const bo = src_off + @as(u32, @intCast(i)) * elem_size;
-        obj.fields[dst_off + i] = switch (elem_size) {
-            1 => .{ .i32 = @as(i32, data[bo]) },
-            2 => .{ .i32 = @as(i32, std.mem.readInt(u16, data[bo..][0..2], .little)) },
-            4 => .{ .i32 = @bitCast(std.mem.readInt(u32, data[bo..][0..4], .little)) },
-            8 => .{ .i64 = @bitCast(std.mem.readInt(u64, data[bo..][0..8], .little)) },
-            else => .{ .i32 = @as(i32, data[bo]) },
-        };
-    }
+    const element: DataElement = .of(&env.module_inst.module.types[type_idx]);
+    const bytes = try dataElements(env.module_inst, data_idx, src_off, len, element.size);
+    for (obj.fields[dst_off..][0..len], 0..) |*field, i| field.* = element.read(bytes[i * element.size ..]);
 }
 
-fn gcArrayInitElem(env: *ExecEnv, type_idx: u32, elem_seg_idx: u32) TrapError!void {
-    _ = type_idx;
+fn gcArrayInitElem(env: *ExecEnv, elem_seg_idx: u32) TrapError!void {
     const len = @as(u32, @bitCast(try env.popI32()));
     const src_off = @as(u32, @bitCast(try env.popI32()));
     const dst_off = @as(u32, @bitCast(try env.popI32()));
@@ -812,45 +779,10 @@ fn gcArrayInitElem(env: *ExecEnv, type_idx: u32, elem_seg_idx: u32) TrapError!vo
         else => return error.Unreachable,
     };
     const obj = getGcObject(env.module_inst, obj_idx) orelse return error.Unreachable;
-    const module = env.module_inst.module;
-    if (elem_seg_idx >= module.elements.len) return error.OutOfBoundsTableAccess;
-
-    // Use cached evaluated values if available (spec requires one-time evaluation).
-    // Check cache before dropped status because wabt encodes passive elem segments
-    // as declarative (flags=3), which are initially marked as dropped but must
-    // remain accessible for GC array operations via cached values.
-    if (elem_seg_idx < env.module_inst.cached_elem_values.len) {
-        if (env.module_inst.cached_elem_values[elem_seg_idx]) |cached| {
-            if (@as(u64, src_off) + len > cached.len) return error.OutOfBoundsTableAccess;
-            if (@as(u64, dst_off) + len > obj.fields.len) return error.OutOfBoundsTableAccess;
-            for (0..len) |i| {
-                const si = src_off + @as(u32, @intCast(i));
-                const di = dst_off + @as(u32, @intCast(i));
-                obj.fields[di] = cached[si];
-            }
-            return;
-        }
-    }
-
-    const is_dropped = elem_seg_idx < env.module_inst.dropped_elems.len and
-        env.module_inst.dropped_elems[elem_seg_idx];
-    if (is_dropped) {
-        if (len > 0) return error.OutOfBoundsTableAccess;
-        return;
-    }
-    const elem = &module.elements[elem_seg_idx];
-    const elem_count = @max(elem.func_indices.len, elem.elem_exprs.len);
-    if (@as(u64, src_off) + len > elem_count) return error.OutOfBoundsTableAccess;
+    const values = try elementValues(env.module_inst, elem_seg_idx);
+    if (@as(u64, src_off) + len > values.len) return error.OutOfBoundsTableAccess;
     if (@as(u64, dst_off) + len > obj.fields.len) return error.OutOfBoundsTableAccess;
-    // Fallback: use func_indices directly
-    for (0..len) |i| {
-        const si = src_off + @as(u32, @intCast(i));
-        const di = dst_off + @as(u32, @intCast(i));
-        obj.fields[di] = if (si < elem.func_indices.len)
-            (if (elem.func_indices[si]) |fi| .{ .nonfuncref = fi } else .{ .funcref = null })
-        else
-            .{ .funcref = null };
-    }
+    @memcpy(obj.fields[dst_off..][0..len], values[src_off..][0..len]);
 }
 
 // ── Public API ───────────────────────────────────────────────────────────
@@ -2544,8 +2476,8 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                     .externref, .nonexternref, .exnref => |r| r,
                     else => null,
                 };
-                // Both null = equal; both non-null and same index = equal
-                const eq = if (ra == null and rb == null) true else if (ra != null and rb != null) ra.? == rb.? else false;
+                // Both null, or the same i31 value, or the index of the same object
+                const eq = ra == rb and (ra == null or (a == .i31ref) == (b == .i31ref));
                 try env.pushI32(@intFromBool(eq));
             },
             .br_on_non_null => {
@@ -2882,25 +2814,12 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             const data_idx = readU32(code, &ip);
             const mem_idx = readU32(code, &ip);
             const mem = env.module_inst.getMemory(mem_idx) orelse return error.OutOfBoundsMemoryAccess;
-            const n: u64 = @as(u32, @bitCast(try env.popI32()));
-            const src: u64 = @as(u32, @bitCast(try env.popI32()));
+            const n: u32 = @bitCast(try env.popI32());
+            const src: u32 = @bitCast(try env.popI32());
             const dst = try popMemAddr(env, mem_idx);
-            if (env.module_inst.isDataSegmentDropped(data_idx)) {
-                if (n > 0) return error.OutOfBoundsMemoryAccess;
-                return ip;
-            }
-            const module = env.module_inst.module;
-            if (data_idx >= module.data_segments.len) {
-                if (n > 0) return error.OutOfBoundsMemoryAccess;
-                return ip;
-            }
-            const seg = module.data_segments[data_idx];
-            if (!memInBounds(src, n, seg.data.len) or !memInBounds(dst, n, mem.byteLen()))
-                return error.OutOfBoundsMemoryAccess;
-            const d: usize = @intCast(dst);
-            const s: usize = @intCast(src);
-            const len: usize = @intCast(n);
-            @memcpy(mem.data[d .. d + len], seg.data[s .. s + len]);
+            const bytes = try dataElements(env.module_inst, data_idx, src, n, 1);
+            if (!memInBounds(dst, n, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
+            @memcpy(mem.data[@intCast(dst)..][0..bytes.len], bytes);
         },
         9 => { // data.drop
             const data_idx = readU32(code, &ip);
@@ -2949,39 +2868,13 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             const n: u32 = @bitCast(try env.popI32());
             const s: u32 = @bitCast(try env.popI32());
             const d: u32 = try popTableIdx(env, table);
-            const module = env.module_inst.module;
-            if (elem_idx >= module.elements.len) return error.OutOfBoundsTableAccess;
             env.module_inst.lockState();
             defer env.module_inst.unlockState();
-            if (elem_idx < env.module_inst.dropped_elems.len and env.module_inst.dropped_elems[elem_idx]) {
-                if (n > 0) return error.OutOfBoundsTableAccess;
-                return ip;
-            }
-
+            const values = try elementValues(env.module_inst, elem_idx);
             table.lock();
             defer table.unlock();
-
-            if (elem_idx < env.module_inst.cached_elem_values.len) {
-                if (env.module_inst.cached_elem_values[elem_idx]) |cached| {
-                    if (@as(u64, s) + n > cached.len or @as(u64, d) + n > table.elements.len) return error.OutOfBoundsTableAccess;
-                    for (0..n) |i_| {
-                        const ii = @as(u32, @intCast(i_));
-                        table.elements[d + ii] = types.TableElement.fromValue(cached[s + ii], env.module_inst);
-                    }
-                    return ip;
-                }
-            }
-
-            const elem = &module.elements[elem_idx];
-            if (@as(u64, s) + n > elem.func_indices.len or @as(u64, d) + n > table.elements.len) return error.OutOfBoundsTableAccess;
-            for (0..n) |i_| {
-                const ii = @as(u32, @intCast(i_));
-                const mfi = elem.func_indices[s + ii];
-                table.elements[d + ii] = if (mfi) |fi|
-                    .{ .value = .{ .nonfuncref = fi }, .module_inst = env.module_inst }
-                else
-                    types.TableElement.nullForType(table.table_type.elem_type);
-            }
+            if (@as(u64, s) + n > values.len or @as(u64, d) + n > table.elements.len) return error.OutOfBoundsTableAccess;
+            for (table.elements[d..][0..n], values[s..][0..n]) |*element, value| element.* = types.TableElement.fromValue(value, env.module_inst);
         },
         13 => { // elem.drop
             const idx = readU32(code, &ip);
@@ -3107,43 +3000,8 @@ fn executeGcPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, labels: []L
             };
             try env.pushI32(@bitCast(raw & 0x7FFF_FFFF));
         },
-        0x1A => { // any.convert_extern: [externref] -> [anyref]
-            const ref = try env.pop();
-            const val: ?u32 = switch (ref) {
-                .externref, .nonexternref => |r| r,
-                .funcref, .nonfuncref => |r| r,
-                else => null,
-            };
-            if (val) |v| {
-                var extern_val = [1]types.Value{.{ .i32 = @bitCast(v) }};
-                const obj_idx = try allocGcObject(env.module_inst, EXTERNREF_SENTINEL_TYPE, &extern_val);
-                try env.push(.{ .anyref = obj_idx });
-            } else {
-                try env.push(.{ .anyref = null });
-            }
-        },
-        0x1B => { // extern.convert_any: [anyref] -> [externref]
-            const ref = try env.pop();
-            const val: ?u32 = switch (ref) {
-                .anyref, .eqref => |r| blk: {
-                    if (r) |idx| {
-                        if (getGcObject(env.module_inst, idx)) |obj| {
-                            if (obj.type_idx == EXTERNREF_SENTINEL_TYPE and obj.fields.len > 0) {
-                                break :blk @as(?u32, @bitCast(obj.fields[0].i32));
-                            }
-                        }
-                    }
-                    break :blk r;
-                },
-                .i31ref, .structref, .arrayref => |r| r,
-                .funcref, .nonfuncref => |r| r,
-                .externref, .nonexternref => |r| r,
-                .nullref => |r| r,
-                .exnref => |r| r,
-                else => null,
-            };
-            try env.push(.{ .externref = val });
-        },
+        0x1A => try env.push(try externToAny(env.module_inst, try env.pop())), // any.convert_extern
+        0x1B => try env.push(try anyToExtern(env.module_inst, try env.pop())), // extern.convert_any
         0x14, 0x15 => { // ref.test, ref.test_nullable: [ref] -> [i32]
             const target = readHeapType(code, &ip);
             const ref = try env.pop();
@@ -3229,9 +3087,8 @@ fn executeGcPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, labels: []L
             try gcArrayInitData(env, ti, di);
         },
         0x13 => {
-            const ti = readU32(code, &ip);
-            const ei = readU32(code, &ip);
-            try gcArrayInitElem(env, ti, ei);
+            _ = readU32(code, &ip); // type
+            try gcArrayInitElem(env, readU32(code, &ip));
         },
         0x18, 0x19 => {
             try handleBrOnCast(env, sub_op, code, &ip, labels, &label_sp);

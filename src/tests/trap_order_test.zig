@@ -24,6 +24,7 @@ test {
     _ = @import("reference_branches_test.zig");
     _ = @import("codegen_values_test.zig");
     _ = @import("exception_ops_test.zig");
+    _ = @import("gc_values_test.zig");
     _ = @import("validation_test.zig");
     _ = @import("lowering_test.zig");
     _ = @import("initializers_test.zig");
