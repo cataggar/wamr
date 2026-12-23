@@ -225,6 +225,74 @@ test "the interpreter does not enter a trapped component again either" {
     }
 }
 
+/// How often guest code of the first core module ran.
+fn entered(inst: *const ComponentInstance) i32 {
+    const entry = inst.core_instances[0];
+    if (entry.aot_inst) |ai| return ai.globals[ai.module.findExport("entered", .global).?.index].value.i32;
+    const mi = entry.module_inst.?;
+    return mi.globals[mi.module.findExport("entered", .global).?.index].value.i32;
+}
+
+fn expectNotEntered(fixture: *Fixture) !void {
+    const before = entered(fixture.inst);
+    try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+    try std.testing.expectEqual(null, fixture.inst.hostAllocGuest(8, 1));
+    try std.testing.expectEqual(null, fixture.inst.hostAllocAndWrite("text", 1));
+    try std.testing.expectEqual(before, entered(fixture.inst));
+}
+
+test "the host does not run guest code of a trapped component" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Host = struct {
+        /// Allocates in the guest once more after the guest's realloc trapped.
+        fn strings(_: ?*anyopaque, inst: *ComponentInstance, _: []const InterfaceValue, _: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+            for (0..3) |_| _ = inst.hostAllocAndWrite("text", 1);
+            return error.OutOfMemory;
+        }
+    };
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    try host.members.put(gpa, "strings", .{ .func = .{ .call = &Host.strings } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
+
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        const options = if (mode) |m| m.options else null;
+        for ([_][]const u8{ "trap", "strings", "bad-string" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.load(@embedFile("cross_core_trap_reenter"), options);
+            defer fixture.deinit();
+            try fixture.inst.linkImports(providers);
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            try std.testing.expectEqual(64, fixture.inst.hostAllocAndWrite("text", 1).?);
+            try std.testing.expectEqual(2, entered(fixture.inst));
+            try std.testing.expect(std.meta.isError(fixture.call(name)));
+            try std.testing.expectEqual(3, entered(fixture.inst));
+            try expectNotEntered(&fixture);
+        }
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_start"), options);
+        defer fixture.deinit();
+        try std.testing.expectError(error.StartFunctionFailed, fixture.inst.linkImports(.empty));
+        try expectNotEntered(&fixture);
+    }
+}
+
+test "a component whose start function traps cannot be used" {
+    if (comptime !config.interp) return error.SkipZigTest;
+    var fixture = try Fixture.load(@embedFile("cross_core_trap_reenter"), null);
+    defer fixture.deinit();
+    const core = fixture.inst.core_instances[0].module_inst.?.module;
+    const component: *wamr.component_types.Component = @constCast(fixture.inst.component);
+    component.canons = &.{.{ .lift = .{ .core_func_idx = core.findExport("trap", .function).?.index, .type_idx = 0, .opts = &.{} } }};
+    component.start = .{ .func_idx = 0, .args = &.{}, .results = 0 };
+    try std.testing.expectError(error.StartFunctionFailed, fixture.inst.executeStart());
+    try std.testing.expectEqual(1, entered(fixture.inst));
+    try expectNotEntered(&fixture);
+}
+
 test "GOAWAY after a trap tells which HTTP/2 requests the component did not see" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;

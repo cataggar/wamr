@@ -5092,6 +5092,12 @@ fn isIntentionalSharedWorkerStop(
     return false;
 }
 
+fn sharedWorkerTrapped(comp_inst: *ComponentInstance) void {
+    comp_inst.markTrapped();
+    comp_inst.threads.recordSharedTrap(error.Trap);
+    if (comptime config.lib_wasi_threads) comp_inst.thread_manager.signalTrap();
+}
+
 fn runSharedComponentWorker(ctx: *SharedComponentWorkerCtx) void {
     while (ctx.start_gate.load(.acquire) == 0) {
         std.atomic.spinLoopHint();
@@ -5109,16 +5115,9 @@ fn runSharedComponentWorker(ctx: *SharedComponentWorkerCtx) void {
         .interp => |b| {
             var ctx_scope = b.worker_env.thread_context.enter();
             defer ctx_scope.deinit();
-            b.worker_env.pushI32(ctx.context_arg) catch {
-                comp_inst.threads.recordSharedTrap(error.Trap);
-                if (comptime config.lib_wasi_threads) comp_inst.thread_manager.signalTrap();
-                return;
-            };
+            b.worker_env.pushI32(ctx.context_arg) catch return sharedWorkerTrapped(comp_inst);
             interp.executeFunction(b.worker_env, ctx.func_idx) catch |err| {
-                if (!isIntentionalSharedWorkerStop(comp_inst, &b.worker_env.thread_context, err)) {
-                    comp_inst.threads.recordSharedTrap(error.Trap);
-                    if (comptime config.lib_wasi_threads) comp_inst.thread_manager.signalTrap();
-                }
+                if (!isIntentionalSharedWorkerStop(comp_inst, &b.worker_env.thread_context, err)) sharedWorkerTrapped(comp_inst);
                 return;
             };
         },
@@ -5136,10 +5135,7 @@ fn runSharedComponentWorker(ctx: *SharedComponentWorkerCtx) void {
                 &args,
                 &results_buf,
             ) catch |err| {
-                if (!isIntentionalSharedWorkerStop(comp_inst, &b.inst.thread_context, err)) {
-                    comp_inst.threads.recordSharedTrap(error.Trap);
-                    if (comptime config.lib_wasi_threads) comp_inst.thread_manager.signalTrap();
-                }
+                if (!isIntentionalSharedWorkerStop(comp_inst, &b.inst.thread_context, err)) sharedWorkerTrapped(comp_inst);
                 return;
             };
         },
@@ -14694,11 +14690,11 @@ test "component shared-everything threads: thread.spawn-indirect (is_shared=true
     const core_inst = try inst_mod_core.instantiate(&module, testing.allocator);
     core_inst.tables[0].elements[0] = .{ .value = .{ .funcref = 4 }, .module_inst = @ptrCast(core_inst) };
 
-    const comp_types = [_]ctypes.ComponentType{
+    const comp_types = [_]ctypes.TypeDef{
         .{ .func = .{
             .is_async = false,
             .params = &.{},
-            .results = .{ .unnamed = .{ .prim = .s32 } },
+            .results = .{ .unnamed = .s32 },
         } },
     };
     var comp = ctypes.Component{
@@ -14746,8 +14742,9 @@ test "component shared-everything threads: thread.spawn-indirect (is_shared=true
     host_entries[3] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&avail_unshared_ctx) };
     inst_mod_core.attachHostFuncEntries(core_inst, host_entries);
 
-    try inst.exports.put(testing.allocator, "run", .{
+    try inst.exported_funcs.put(testing.allocator, "run", .{
         .local = .{
+            .core_instance_idx = 0,
             .core_func_idx = 5,
             .func_type_idx = 0,
             .opts = &.{},
@@ -14932,7 +14929,7 @@ test "component shared-everything threads: worker trap in thread.spawn-indirect 
     const core_inst = try inst_mod_core.instantiate(&module, testing.allocator);
     core_inst.tables[0].elements[0] = .{ .value = .{ .funcref = 1 }, .module_inst = @ptrCast(core_inst) };
 
-    const comp_types = [_]ctypes.ComponentType{
+    const comp_types = [_]ctypes.TypeDef{
         .{ .func = .{
             .is_async = false,
             .params = &.{},
@@ -14965,12 +14962,24 @@ test "component shared-everything threads: worker trap in thread.spawn-indirect 
             .table_idx = 0,
         } } },
     };
+    // Continues only when the new thread has trapped, which already ends the
+    // life of the component, while this call still runs.
+    const Spawn = struct {
+        var trapped: bool = undefined;
+        fn call(env: *anyopaque, ctx: ?*anyopaque) core_runtime_types.HostFnError!void {
+            const owner = @as(*CanonBuiltinTrampolineCtx, @ptrCast(@alignCast(ctx.?))).comp_inst;
+            defer trapped = owner.hasTrapped();
+            try canonBuiltinTrampoline(env, ctx);
+            while (!owner.threads.hasSharedTrap()) std.Thread.yield() catch {};
+        }
+    };
     const host_entries = try testing.allocator.alloc(?core_types_mod.HostFnEntry, 1);
-    host_entries[0] = .{ .func = &canonBuiltinTrampoline, .ctx = @ptrCast(&spawn_ctx) };
+    host_entries[0] = .{ .func = &Spawn.call, .ctx = @ptrCast(&spawn_ctx) };
     inst_mod_core.attachHostFuncEntries(core_inst, host_entries);
 
-    try inst.exports.put(testing.allocator, "run-trap", .{
+    try inst.exported_funcs.put(testing.allocator, "run-trap", .{
         .local = .{
+            .core_instance_idx = 0,
             .core_func_idx = 2,
             .func_type_idx = 0,
             .opts = &.{},
@@ -14982,6 +14991,7 @@ test "component shared-everything threads: worker trap in thread.spawn-indirect 
         error.Trap,
         callComponentFunc(inst, "run-trap", &.{}, &out, testing.allocator),
     );
+    try testing.expect(Spawn.trapped);
     try testing.expect(inst.thread_termination.isTerminating());
     try testing.expectEqual(@as(usize, 0), inst.thread_manager.activeComponentThreadCount());
 }

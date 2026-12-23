@@ -1729,7 +1729,7 @@ pub const ComponentInstance = struct {
 
     /// Allocate `size` bytes inside the canonical guest linear memory
     /// (or the test_mem shim, if installed) aligned to `align_`. Returns
-    /// the guest-side pointer, or null on failure.
+    /// the guest-side pointer, or null on failure and after a trap.
     ///
     /// Used by host-side adapter callbacks that must materialize
     /// host-constructed lists / strings into guest memory before the
@@ -1737,6 +1737,7 @@ pub const ComponentInstance = struct {
     pub fn hostAllocGuest(self: *ComponentInstance, size: u32, align_: u32) ?u32 {
         _ = @atomicRmw(usize, &self.realloc_call_count, .Add, 1, .monotonic);
         if (self.test_mem) |tm| return tm.alloc(size, align_);
+        if (self.hasTrapped()) return null;
         const saved_may_leave = @atomicLoad(bool, &self.may_leave, .acquire);
         @atomicStore(bool, &self.may_leave, false, .release);
         defer @atomicStore(bool, &self.may_leave, saved_may_leave, .release);
@@ -1761,9 +1762,7 @@ pub const ComponentInstance = struct {
                         defer frame.deinit();
                         return executor.callRealloc(&frame, t.local_idx, 0, 0, a, size) catch self.reallocFailed(&frame);
                     },
-                    .interp => |t| {
-                        return self.callInterpRealloc(t.mi, t.local_idx, a, size);
-                    },
+                    .interp => |t| return self.callInterpRealloc(t.mi, t.local_idx, a, size),
                 }
             }
         }
@@ -2487,6 +2486,7 @@ pub const ComponentInstance = struct {
     fn runDeferredCoreStarts(self: *ComponentInstance) !void {
         const inst_mod = @import("../runtime/interpreter/instance.zig");
         const interp = @import("../runtime/interpreter/interp.zig");
+        errdefer self.markTrapped();
         defer self.pending_core_starts.clearRetainingCapacity();
         defer self.pending_aot_starts.clearRetainingCapacity();
 
@@ -2519,28 +2519,24 @@ pub const ComponentInstance = struct {
     /// Execute the component's start function if one is defined and not yet run.
     pub fn executeStart(self: *ComponentInstance) !void {
         if (self.started) return;
+        if (self.hasTrapped()) return error.CannotEnterInstance;
         self.started = true;
 
         const start = self.component.start orelse return;
 
-        // The start function references a canon index which should be
-        // a canon lift that we've already mapped to an exported func.
-        // Walk exports to find the matching canon func.
-        if (start.func_idx < self.component.canons.len) {
-            const canon = self.component.canons[start.func_idx];
-            switch (canon) {
-                .lift => |lift| {
-                    if (self.core_instances.len > 0) {
-                        if (self.core_instances[0].module_inst) |mod_inst| {
-                            const interp = @import("../runtime/interpreter/interp.zig");
-                            const env = ExecEnv.create(mod_inst, 8192, self.allocator) catch return;
-                            defer env.destroy();
-                            interp.executeFunction(env, lift.core_func_idx) catch return;
-                        }
-                    }
-                },
-                else => {},
-            }
+        // The start function references a canon index, which should be a canon lift.
+        if (start.func_idx >= self.component.canons.len or self.core_instances.len == 0) return;
+        switch (self.component.canons[start.func_idx]) {
+            .lift => |lift| if (self.core_instances[0].module_inst) |mod_inst| {
+                const interp = @import("../runtime/interpreter/interp.zig");
+                const env = ExecEnv.create(mod_inst, 8192, self.allocator) catch return;
+                defer env.destroy();
+                interp.executeFunction(env, lift.core_func_idx) catch {
+                    self.markTrapped();
+                    return error.StartFunctionFailed;
+                };
+            },
+            else => {},
         }
     }
 
