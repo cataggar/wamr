@@ -21,7 +21,6 @@ src/main.zig	2695
 src/runtime/aot/runtime.zig	6803
 src/runtime/common/types.zig	2038
 src/runtime/interpreter/interp.zig	5513
-src/runtime/interpreter/loader.zig	5065
 src/tests/differential.zig	5407
 src/tests/simd_bench_runner.zig	5288
 src/tests/spec_json_runner.zig	2303

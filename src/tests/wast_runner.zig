@@ -84,6 +84,13 @@ const equivalents = [_][2][]const u8{
     .{ "(func\n    (call_indirect $t64 (i64", "(type $empty (func)) (func\n    (call_indirect $t64 (type $empty) (i64" },
     .{ "select (result i32) (result)", "select (result i32)" },
     .{ "select (result) (result i32)", "select (result i32)" },
+    // An implicit function type is a new one if all equal ones are in groups with others.
+    .{ "(func $f)  ;; the implicit type of $f is not $ft", "(type $new (func)) (func $f (type $new))" },
+    .{ "(func $f)  ;; type is not equivalent to $t", "(type $new (func)) (func $f (type $new))" },
+    .{ "(func $f (param (ref $s)))  ;; type is not equivalent to $t", "(type $new (func (param (ref $s)))) (func $f (type $new))" },
+    // The elements have the type of the table.
+    .{ "(table $t (ref null $t) (elem $tf))", "(table $t 1 1 (ref null $t)) (elem (table $t) (i32.const 0) (ref null $t) (ref.func $tf))" },
+    .{ "(table (ref null $t2) (elem $f2 $f3))", "(table 2 2 (ref null $t2)) (elem (table 0) (i32.const 0) (ref null $t2) (ref.func $f2) (ref.func $f3))" },
 };
 
 fn convertWast(allocator: std.mem.Allocator, original: []const u8, base_name: []const u8, json_buf: *std.ArrayListUnmanaged(u8), modules: *std.StringHashMapUnmanaged([]u8)) !void {

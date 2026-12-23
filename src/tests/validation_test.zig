@@ -22,6 +22,184 @@ fn expectRules(definitions: []const u8, pairs: []const Pair) !void {
     }
 }
 
+const functions =
+    \\(type $t (func)) (type $u (func (param i64))) (type $both (func (result (ref $t) i32)))
+    \\(func $f (type $t)) (func $g (type $u)) (elem declare func $f $g)
+;
+
+test "a function reference keeps its type on the way through blocks and branches" {
+    try expectRules(functions, &.{
+        .{
+            .valid = "(func (ref.func $f) (block (param (ref $t)) (drop)))",
+            .invalid = "(func (ref.func $f) (block (param (ref $u)) (drop)))",
+        },
+        .{
+            .valid = "(func (ref.func $f) (loop (param (ref $t)) (br 0)))",
+            .invalid = "(func (ref.func $f) (loop (param (ref $t)) (br 0 (ref.func $g))))",
+        },
+        .{
+            .valid = "(func (result (ref func)) (if (result (ref func)) (i32.const 1) (then (ref.func $f)) (else (ref.func $g))))",
+            .invalid = "(func (result (ref $t)) (if (result (ref $t)) (i32.const 1) (then (ref.func $f)) (else (ref.func $g))))",
+        },
+        .{
+            .valid = "(func (result (ref $t)) (br 0 (ref.func $f)))",
+            .invalid = "(func (result (ref $t)) (br 0 (ref.func $g)))",
+        },
+        .{
+            .valid = "(func (result (ref $t)) (br_if 0 (ref.func $f) (i32.const 0)))",
+            .invalid = "(func (result (ref $t)) (br_if 0 (ref.func $g) (i32.const 0)) (drop) (ref.func $f))",
+        },
+        .{
+            .valid = "(func (block (result (ref $t)) (br_table 0 0 (ref.func $f) (i32.const 0))) (drop))",
+            .invalid = "(func (block (result (ref $u)) (br_table 0 0 (ref.func $f) (i32.const 0))) (drop))",
+        },
+        .{
+            // The first label takes any function, the default one does not.
+            .valid = "(func (block (result (ref func)) (block (result (ref func)) (br_table 0 1 (ref.func $g) (i32.const 0)))) (drop))",
+            .invalid = "(func (block (result (ref $t)) (block (result (ref func)) (br_table 0 1 (ref.func $g) (i32.const 0))) (drop) (ref.func $f)) (drop))",
+        },
+        .{
+            .valid = "(func (result (ref $t)) (return (ref.func $f)))",
+            .invalid = "(func (result (ref $t)) (return (ref.func $g)))",
+        },
+        .{
+            .valid = "(func (param (ref null $t)) (result (ref $t)) (br_on_non_null 0 (local.get 0)) (ref.func $f))",
+            .invalid = "(func (param (ref null $u)) (result (ref $t)) (br_on_non_null 0 (local.get 0)) (ref.func $f))",
+        },
+        .{
+            .valid = "(func (param (ref null $t)) (result (ref $t)) (block (br_on_null 0 (local.get 0)) (return)) (ref.func $f))",
+            .invalid = "(func (param (ref null $u)) (result (ref $t)) (block (br_on_null 0 (local.get 0)) (return)) (ref.func $f))",
+        },
+    });
+}
+
+test "a function reference keeps its type in variables, tables and segments" {
+    try expectRules(functions, &.{
+        .{
+            .valid = "(global $x (mut (ref null $t)) (ref.null $t)) (func (global.set $x (ref.func $f)))",
+            .invalid = "(global $x (mut (ref null $u)) (ref.null $u)) (func (global.set $x (ref.func $f)))",
+        },
+        .{ .valid = "(global (ref $t) (ref.func $f))", .invalid = "(global (ref $u) (ref.func $f))" },
+        .{
+            .valid = "(global $x (ref $t) (ref.func $f)) (global (ref null $t) (global.get $x))",
+            .invalid = "(global $x (ref $t) (ref.func $f)) (global (ref null $u) (global.get $x))",
+        },
+        .{
+            .valid = "(func (local (ref null $t)) (local.set 0 (ref.func $f)))",
+            .invalid = "(func (local (ref null $u)) (local.set 0 (ref.func $f)))",
+        },
+        .{
+            .valid = "(func (local (ref $t)) (local.set 0 (ref.func $f)) (drop (local.get 0)))",
+            .invalid = "(func (local (ref $t)) (block (local.set 0 (ref.func $f))) (drop (local.get 0)))",
+        },
+        .{
+            .valid = "(table $x 1 (ref null $t)) (func (table.set $x (i32.const 0) (ref.func $f)))",
+            .invalid = "(table $x 1 (ref null $u)) (func (table.set $x (i32.const 0) (ref.func $f)))",
+        },
+        .{
+            .valid = "(table $x 1 (ref null $t)) (func (drop (table.grow $x (ref.func $f) (i32.const 1))))",
+            .invalid = "(table $x 1 (ref null $u)) (func (drop (table.grow $x (ref.func $f) (i32.const 1))))",
+        },
+        .{
+            .valid = "(table $x 1 (ref null $t)) (func (table.fill $x (i32.const 0) (ref.func $f) (i32.const 1)))",
+            .invalid = "(table $x 1 (ref null $u)) (func (table.fill $x (i32.const 0) (ref.func $f) (i32.const 1)))",
+        },
+        .{
+            .valid = "(table $x 1 funcref) (table $y 1 (ref null $t)) (func (table.copy $x $y (i32.const 0) (i32.const 0) (i32.const 1)))",
+            .invalid = "(table $x 1 (ref null $t)) (table $y 1 funcref) (func (table.copy $x $y (i32.const 0) (i32.const 0) (i32.const 1)))",
+        },
+        .{
+            .valid = "(table $x 1 funcref) (elem $e (ref $t) (ref.func $f)) (func (table.init $x $e (i32.const 0) (i32.const 0) (i32.const 1)))",
+            .invalid = "(table $x 1 (ref null $u)) (elem $e (ref $t) (ref.func $f)) (func (table.init $x $e (i32.const 0) (i32.const 0) (i32.const 1)))",
+        },
+        .{
+            .valid = "(table $x 1 (ref null $t)) (elem (table $x) (i32.const 0) (ref $t) (ref.func $f))",
+            .invalid = "(table $x 1 (ref null $t)) (elem (table $x) (i32.const 0) (ref $u) (ref.func $g))",
+        },
+        .{
+            .valid = "(table $x 1 funcref) (elem (table $x) (i32.const 0) func $f)",
+            .invalid = "(table $x 1 (ref null $t)) (elem (table $x) (i32.const 0) func $f)",
+        },
+        .{ .valid = "(elem (ref $t) (ref.func $f))", .invalid = "(elem (ref $t) (ref.func $g))" },
+        .{ .valid = "(table 1 (ref $t) (ref.func $f))", .invalid = "(table 1 (ref $t) (ref.func $g))" },
+        .{ .valid = "(table 1 (ref null $t))", .invalid = "(table 1 (ref $t))" },
+    });
+}
+
+test "calls and selections take references of the right type" {
+    try expectRules(functions, &.{
+        .{
+            .valid = "(func (call_ref $t (ref.func $f)))",
+            .invalid = "(func (call_ref $t (ref.func $g)))",
+        },
+        .{
+            .valid = "(func (return_call_ref $u (i64.const 1) (ref.func $g)))",
+            .invalid = "(func (return_call_ref $u (i64.const 1) (ref.func $f)))",
+        },
+        .{
+            .valid = "(func (param (ref null $t))) (func (call 2 (ref.func $f)))",
+            .invalid = "(func (param (ref null $u))) (func (call 2 (ref.func $f)))",
+        },
+        .{
+            .valid = "(table $x 1 funcref) (func (call_indirect $x (type $t) (i32.const 0)))",
+            .invalid = "(table $x 1 externref) (func (call_indirect $x (type $t) (i32.const 0)))",
+        },
+        .{
+            .valid = "(func (result (ref null func)) (select (result (ref null func)) (ref.func $f) (ref.func $g) (i32.const 0)))",
+            .invalid = "(func (result (ref null $t)) (select (result (ref null $t)) (ref.func $f) (ref.func $g) (i32.const 0)))",
+        },
+        .{
+            .valid = "(func (drop (select (i64.const 1) (i64.const 2) (i32.const 0))))",
+            .invalid = "(func (drop (select (ref.func $f) (ref.func $f) (i32.const 0))))",
+        },
+        .{
+            .valid = "(func (drop (ref.is_null (ref.func $f))))",
+            .invalid = "(func (drop (ref.is_null (i64.const 1))))",
+        },
+        .{
+            .valid = "(func (drop (ref.as_non_null (ref.func $f))))",
+            .invalid = "(func (drop (ref.as_non_null (i64.const 1))))",
+        },
+        .{
+            .valid = "(func (result (ref $t) i32) (ref.func $f) (i32.const 1))",
+            .invalid = "(func (result (ref $t) i32) (ref.func $g) (i32.const 1))",
+        },
+        .{
+            .valid = "(func (type $both) (return_call 3)) (func (type $both) (unreachable))",
+            .invalid = "(func (type $t) (return_call 3)) (func (type $both) (unreachable))",
+        },
+    });
+}
+
+test "exceptions bring the values that their label takes" {
+    try expectRules(functions ++ "(tag $e (param i64)) (tag $r (param (ref $t)))", &.{
+        .{
+            .valid = "(func (throw $e (i64.const 1)))",
+            .invalid = "(func (throw $e (f32.const 1)))",
+        },
+        .{
+            .valid = "(func (throw $r (ref.func $f)))",
+            .invalid = "(func (throw $r (ref.func $g)))",
+        },
+        .{
+            .valid = "(func (block (result i64) (try_table (catch $e 0)) (i64.const 1)) (drop))",
+            .invalid = "(func (block (result f32) (try_table (catch $e 0)) (f32.const 1)) (drop))",
+        },
+        .{
+            .valid = "(func (block (result (ref $t)) (try_table (catch $r 0)) (ref.func $f)) (drop))",
+            .invalid = "(func (block (result (ref $u)) (try_table (catch $r 0)) (ref.func $g)) (drop))",
+        },
+        .{
+            .valid = "(func (block (result i64 exnref) (try_table (catch_ref $e 0)) (unreachable)) (drop) (drop))",
+            .invalid = "(func (block (result i64) (try_table (catch_ref $e 0)) (unreachable)) (drop))",
+        },
+        .{
+            .valid = "(func (block (try_table (catch_all 0))))",
+            .invalid = "(func (block (try_table (catch_all 2))))",
+        },
+    });
+}
+
 test "a declared type fits its supertype" {
     try expectRules("(type $a (sub (func (param i64)))) (type $s (sub (struct (field i32) (field (mut i64)))))", &.{
         .{
@@ -59,6 +237,92 @@ test "a declared type fits its supertype" {
         .{
             .valid = "(type $p (sub (func))) (type (sub $p (func)))",
             .invalid = "(type $p (sub (struct))) (type (sub $p (func)))",
+        },
+    });
+}
+
+test "types are the same if their groups are" {
+    const definitions =
+        \\(rec (type $a (func)) (type $x (struct (field (ref null $a)))))
+        \\(rec (type $b (func)) (type $y (struct (field (ref null $b)))))
+        \\(rec (type $c (func)) (type $z (struct (field (ref null $a)))))
+        \\(type $single (func))
+        \\(func $f (type $a)) (elem declare func $f)
+    ;
+    try expectRules(definitions, &.{
+        .{ .valid = "(func (call_ref $b (ref.func $f)))", .invalid = "(func (call_ref $c (ref.func $f)))" },
+        .{ .valid = "(func (call_ref $a (ref.func $f)))", .invalid = "(func (call_ref $single (ref.func $f)))" },
+        .{ .valid = "(global (ref $b) (ref.func $f))", .invalid = "(global (ref $c) (ref.func $f))" },
+        .{
+            .valid = "(func (param (ref $x)) (result (ref null $b)) (struct.get $y 0 (local.get 0)))",
+            .invalid = "(func (param (ref $x)) (result (ref null $a)) (struct.get $z 0 (local.get 0)))",
+        },
+    });
+}
+
+test "all other operands are checked in modules with structs, groups and wide tables" {
+    for ([_][]const u8{ "(type (struct))", "(type (array i32))", "(rec (type (func)) (type (func)))", "(table i64 1 funcref)" }) |definitions| {
+        try expectRules(definitions, &.{
+            .{ .valid = "(func (result i64) (i64.const 1))", .invalid = "(func (result i64) (f32.const 1))" },
+            .{ .valid = "(func (drop (ref.null any)))", .invalid = "(func (drop (ref.null any)) (drop))" },
+            .{
+                .valid = "(func (result i32) (ref.test (ref i31) (ref.null any)))",
+                .invalid = "(func (result f32) (ref.test (ref i31) (ref.null any)))",
+            },
+        });
+    }
+}
+
+test "structs, arrays and casts" {
+    const definitions =
+        \\(type $s (sub (struct (field (mut i32)) (field i8)))) (type $s2 (sub $s (struct (field (mut i32)) (field i8) (field f64))))
+        \\(type $a (array (mut i64))) (type $b (array i64))
+        \\(type $n (struct (field i32) (field (ref null $s)))) (type $r (struct (field (ref $s)) (field i32)))
+    ;
+    try expectRules(definitions, &.{
+        .{
+            .valid = "(func (drop (struct.new_default $n)))",
+            .invalid = "(func (drop (struct.new_default $r)))",
+        },
+        .{
+            .valid = "(func (unreachable) (struct.new $r (i32.const 1)) (drop) (struct.new $r) (drop))",
+            .invalid = "(func (unreachable) (struct.new $r (i64.const 1)) (drop) (struct.new $r) (drop))",
+        },
+        .{
+            .valid = "(func (drop (struct.new $s (i32.const 1) (i32.const 2))))",
+            .invalid = "(func (drop (struct.new $s (i32.const 1) (i64.const 2))))",
+        },
+        .{
+            .valid = "(func (param (ref $s2)) (drop (struct.get_s $s 1 (local.get 0))))",
+            .invalid = "(func (param (ref $s)) (drop (struct.get_s $s2 1 (local.get 0))))",
+        },
+        .{
+            .valid = "(func (param (ref $s)) (drop (struct.get_u $s 1 (local.get 0))))",
+            .invalid = "(func (param (ref $s)) (drop (struct.get $s 1 (local.get 0))))",
+        },
+        .{
+            .valid = "(func (param (ref $a)) (array.set $a (local.get 0) (i32.const 0) (i64.const 1)))",
+            .invalid = "(func (param (ref $a)) (array.set $a (local.get 0) (i32.const 0) (f64.const 1)))",
+        },
+        .{
+            .valid = "(func (param (ref $a) (ref $b)) (array.copy $a $b (local.get 0) (i32.const 0) (local.get 1) (i32.const 0) (i32.const 1)))",
+            .invalid = "(func (param (ref $a) (ref $b)) (array.copy $b $a (local.get 1) (i32.const 0) (local.get 0) (i32.const 0) (i32.const 1)))",
+        },
+        .{
+            .valid = "(func (param anyref) (drop (ref.cast (ref $s) (local.get 0))))",
+            .invalid = "(func (param externref) (drop (ref.cast (ref $s) (local.get 0))))",
+        },
+        .{
+            .valid = "(func (param (ref null $s)) (result (ref null $s2)) (br_on_cast 0 (ref null $s) (ref null $s2) (local.get 0)) (unreachable))",
+            .invalid = "(func (param (ref null $s)) (result (ref null $s2)) (br_on_cast 0 (ref null $s2) (ref null $s) (local.get 0)) (unreachable))",
+        },
+        .{
+            .valid = "(func (param (ref null $s)) (result (ref $s)) (br_on_cast_fail 0 (ref null $s) (ref null $s2) (local.get 0)) (unreachable))",
+            .invalid = "(func (param (ref null $s)) (result (ref $s)) (br_on_cast_fail 0 (ref null $s) (ref $s2) (local.get 0)) (unreachable))",
+        },
+        .{
+            .valid = "(func (param (ref $s)) (result eqref) (local.get 0))",
+            .invalid = "(func (param (ref $s)) (result (ref array)) (local.get 0))",
         },
     });
 }

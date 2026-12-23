@@ -14,6 +14,7 @@ const wabt = @import("wabt");
 const aot_harness = @import("aot_harness.zig");
 const wast_runner = @import("wast_runner.zig");
 const spec_json_runner = @import("spec_json_runner.zig");
+const trap_order = @import("trap_order_test.zig");
 
 const aot_runtime = wamr.aot_runtime;
 const ir = wamr.ir;
@@ -450,4 +451,19 @@ test "codegen rejects a block without a terminator" {
             }
         }
     }
+}
+
+test "a try block that delegates is skipped as a whole" {
+    // run:    local.get 0, if, try, nop, delegate 0, end, i32.const 7
+    // nested: block, local.get 0, br_if 0, try, nop, delegate 0, end, i32.const 7
+    // The compilers do not take this form.
+    try trap_order.expectModesPass(&.{.interp}, allocator, "delegate",
+        \\(module binary
+        \\  "\00\61\73\6d\01\00\00\00\01\06\01\60\01\7f\01\7f\03\03\02\00\00"
+        \\  "\07\10\02\03\72\75\6e\00\00\06\6e\65\73\74\65\64\00\01\0a\21\02"
+        \\  "\0e\00\20\00\04\40\06\40\01\18\00\0b\41\07\0b"
+        \\  "\10\00\02\40\20\00\0d\00\06\40\01\18\00\0b\41\07\0b")
+        \\(assert_return (invoke "run" (i32.const 0)) (i32.const 7))
+        \\(assert_return (invoke "nested" (i32.const 1)) (i32.const 7))
+    );
 }

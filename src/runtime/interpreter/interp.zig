@@ -2912,10 +2912,9 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             const data_idx = readU32(code, &ip);
             const mem_idx = readU32(code, &ip);
             const mem = env.module_inst.getMemory(mem_idx) orelse return error.OutOfBoundsMemoryAccess;
-            const is_64 = mem.memory_type.is_memory64;
-            const n: u64 = if (is_64) @bitCast(try env.popI64()) else @as(u64, @as(u32, @bitCast(try env.popI32())));
-            const src: u64 = if (is_64) @bitCast(try env.popI64()) else @as(u64, @as(u32, @bitCast(try env.popI32())));
-            const dst: u64 = if (is_64) @bitCast(try env.popI64()) else @as(u64, @as(u32, @bitCast(try env.popI32())));
+            const n: u64 = @as(u32, @bitCast(try env.popI32()));
+            const src: u64 = @as(u32, @bitCast(try env.popI32()));
+            const dst = try popMemAddr(env, mem_idx);
             if (env.module_inst.isDataSegmentDropped(data_idx)) {
                 if (n > 0) return error.OutOfBoundsMemoryAccess;
                 return ip;
@@ -2942,10 +2941,10 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             const src_mem_idx = readU32(code, &ip);
             const dst_mem = env.module_inst.getMemory(dst_mem_idx) orelse return error.OutOfBoundsMemoryAccess;
             const src_mem = env.module_inst.getMemory(src_mem_idx) orelse return error.OutOfBoundsMemoryAccess;
-            const is_64 = dst_mem.memory_type.is_memory64 or src_mem.memory_type.is_memory64;
-            const n: u64 = if (is_64) @bitCast(try env.popI64()) else @as(u64, @as(u32, @bitCast(try env.popI32())));
-            const src: u64 = if (is_64) @bitCast(try env.popI64()) else @as(u64, @as(u32, @bitCast(try env.popI32())));
-            const dst: u64 = if (is_64) @bitCast(try env.popI64()) else @as(u64, @as(u32, @bitCast(try env.popI32())));
+            // The count has the smaller of the two address types.
+            const n = try popMemAddr(env, if (src_mem.memory_type.is_memory64) dst_mem_idx else src_mem_idx);
+            const src = try popMemAddr(env, src_mem_idx);
+            const dst = try popMemAddr(env, dst_mem_idx);
             if (!memInBounds(dst, n, dst_mem.byteLen()) or !memInBounds(src, n, src_mem.byteLen())) {
                 return error.OutOfBoundsMemoryAccess;
             }
@@ -3023,7 +3022,7 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             const src_table_idx = readU32(code, &ip);
             const dst_table = if (dst_table_idx < env.module_inst.tables.len) env.module_inst.tables[dst_table_idx] else return error.OutOfBoundsTableAccess;
             const src_table = if (src_table_idx < env.module_inst.tables.len) env.module_inst.tables[src_table_idx] else return error.OutOfBoundsTableAccess;
-            const is_64 = dst_table.table_type.is_table64 or src_table.table_type.is_table64;
+            const is_64 = dst_table.table_type.is_table64 and src_table.table_type.is_table64;
             const n: u32 = if (is_64) blk: {
                 const v: u64 = @bitCast(try env.popI64());
                 break :blk if (v > std.math.maxInt(u32)) return error.OutOfBoundsTableAccess else @as(u32, @intCast(v));

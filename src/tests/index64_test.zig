@@ -105,3 +105,29 @@ test "table64: indices keep all bits" {
         \\(assert_return (invoke "size") (i64.const 3))
     );
 }
+
+test "copies between 32-bit and 64-bit memories and tables count in 32 bits" {
+    try expectModesPass(&.{.interp}, std.testing.allocator, "mixed-copies",
+        \\(module
+        \\  (memory $wide i64 1) (memory $narrow 1)
+        \\  (data (memory $narrow) (i32.const 4) "abcd")
+        \\  (table $far i64 4 funcref) (table $near 4 funcref)
+        \\  (func $f)
+        \\  (elem (table $near) (i32.const 1) func $f)
+        \\  (func (export "widen") (param i64 i32 i32) (memory.copy $wide $narrow (local.get 0) (local.get 1) (local.get 2)))
+        \\  (func (export "narrow") (param i32 i64 i32) (memory.copy $narrow $wide (local.get 0) (local.get 1) (local.get 2)))
+        \\  (func (export "wide") (param i64) (result i32) (i32.load $wide (local.get 0)))
+        \\  (func (export "near") (param i32) (result i32) (i32.load $narrow (local.get 0)))
+        \\  (func (export "copy") (param i64 i32 i32) (table.copy $far $near (local.get 0) (local.get 1) (local.get 2)))
+        \\  (func (export "is_null") (param i64) (result i32) (ref.is_null (table.get $far (local.get 0)))))
+        \\(assert_return (invoke "widen" (i64.const 8) (i32.const 4) (i32.const 4)))
+        \\(assert_return (invoke "wide" (i64.const 8)) (i32.const 0x64636261))
+        \\(assert_return (invoke "narrow" (i32.const 0) (i64.const 9) (i32.const 2)))
+        \\(assert_return (invoke "near" (i32.const 0)) (i32.const 0x6362))
+        \\(assert_trap (invoke "narrow" (i32.const 0) (i64.const 0x100000000) (i32.const 1)) "out of bounds memory access")
+        \\(assert_trap (invoke "widen" (i64.const 0) (i32.const -1) (i32.const 1)) "out of bounds memory access")
+        \\(assert_return (invoke "copy" (i64.const 2) (i32.const 1) (i32.const 1)))
+        \\(assert_return (invoke "is_null" (i64.const 2)) (i32.const 0))
+        \\(assert_return (invoke "is_null" (i64.const 1)) (i32.const 1))
+    );
+}

@@ -127,6 +127,8 @@ pub const FuncType = struct {
     field_types: []const ValType = &.{},
     /// For struct/array: field mutability (0=immutable, 1=mutable).
     field_muts: []const u8 = &.{},
+    /// For struct: whether every field has a default value.
+    has_defaults: bool = false,
     /// Declared supertype index (0xFFFFFFFF = none).
     supertype_idx: u32 = 0xFFFFFFFF,
     /// Whether this type is declared `final` (cannot be subtyped).
