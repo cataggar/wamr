@@ -3,6 +3,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const passes = @import("passes.zig");
+const range_split = @import("range_split.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -200,20 +201,10 @@ const Cleaner = struct {
 
 /// Visit the operands that keep a value alive, with multiplicity.
 fn forEachUse(inst: *const ir.Inst, context: *Cleaner, comptime visit: fn (*Cleaner, ir.VReg) Allocator.Error!void) !void {
-    for (passes.getUsedVRegs(inst.*).slice()) |vreg| try visit(context, vreg);
-    switch (inst.op) {
-        .call => |cl| for (cl.args) |vreg| try visit(context, vreg),
-        .call_indirect => |ci| {
-            try visit(context, ci.elem_idx);
-            for (ci.args) |vreg| try visit(context, vreg);
-        },
-        .call_ref => |cr| {
-            try visit(context, cr.func_ref);
-            for (cr.args) |vreg| try visit(context, vreg);
-        },
-        .ret_multi => |vregs| for (vregs) |vreg| try visit(context, vreg),
-        .phi => |edges| for (edges) |edge| try visit(context, edge.val),
-        .parallel_copy => |pairs| for (pairs) |pair| try visit(context, pair.src),
-        else => {},
-    }
+    const Any = struct {
+        fn call(cleaner: *Cleaner, vreg: ir.VReg) anyerror!void {
+            return visit(cleaner, vreg);
+        }
+    };
+    range_split.forEachUseInst(inst.*, context, Any.call) catch return error.OutOfMemory;
 }
