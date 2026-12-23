@@ -247,6 +247,13 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     return ir_module;
 }
 
+/// Whether functions of other types can be called as if they had this one.
+/// Compiled code only looks whether two types are the same.
+fn hasSubtypes(wasm_module: *const types.WasmModule, type_idx: u32) bool {
+    if (type_idx >= wasm_module.canonical_type_map.len) return false;
+    return wasm_module.types[wasm_module.canonical_type_map[type_idx]].has_subtypes;
+}
+
 /// How many results of a call come after the first.
 fn extraResults(count: u32) LowerError!u16 {
     return std.math.cast(u16, count -| 1) orelse error.UnsupportedOpcode;
@@ -1397,6 +1404,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             },
             .call_indirect => {
                 const type_idx = readU32(code, &ip);
+                if (hasSubtypes(wasm_module, type_idx)) return error.UnsupportedOpcode;
                 const table_idx = readU32(code, &ip);
                 const elem_idx = safePop(&vreg_stack); // table element index
 
@@ -1472,6 +1480,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             },
             .return_call_indirect => {
                 const type_idx = readU32(code, &ip);
+                if (hasSubtypes(wasm_module, type_idx)) return error.UnsupportedOpcode;
                 const table_idx = readU32(code, &ip);
                 const elem_idx = safePop(&vreg_stack);
                 const callee_type = if (type_idx < wasm_module.types.len) &wasm_module.types[type_idx] else null;

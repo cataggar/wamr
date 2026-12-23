@@ -17,6 +17,7 @@ const host_bridge = @import("host_bridge.zig");
 const host_trampolines = @import("host_trampolines.zig");
 const platform = @import("../../platform/platform.zig");
 const sig_registry = @import("../common/sig_registry.zig");
+const type_digest = @import("../common/type_digest.zig");
 const trap_jmp = @import("trap_jmp.zig");
 pub const v128_call = @import("v128_call.zig");
 const config = @import("../../config.zig");
@@ -2382,6 +2383,8 @@ pub const RuntimeError = error{
     /// possible when a nonzero budget is configured (default is
     /// unlimited); see `JitCodeCache` below.
     CodeBudgetExceeded,
+    /// What is supplied for an import does not have the type the module declares.
+    IncompatibleImport,
 };
 
 // ─── Public API ─────────────────────────────────────────────────────────────
@@ -2581,7 +2584,7 @@ pub fn instantiateWithOverridesAndLimits(
                 // placeholder (struct/array). Intern the empty func type —
                 // placeholders will share id 1 but are never queried.
             }
-            const ft = types.FuncType{ .params = aot_ft.params, .results = aot_ft.results };
+            const ft = types.FuncType{ .params = aot_ft.params, .results = aot_ft.results, .digest = aot_ft.digest };
             sig_table[i] = reg.intern(&ft) catch return error.OutOfMemory;
         }
         inst.sig_table = sig_table;
@@ -4662,6 +4665,8 @@ pub fn callFuncScalar(
     }
     if (result_types.len > MaxScalarResults) return error.UnsupportedSignature;
     if (results_out.len < result_types.len) return error.UnsupportedSignature;
+    if (functionTypeForIndex(inst.module, func_idx)) |declared|
+        if (!declared.canBeCalledWith(param_types, result_types)) return error.UnsupportedSignature;
 
     // Multi-value returns require an extra HRP slot appended after user args.
     const needs_hrp = result_types.len > 1;
@@ -4816,6 +4821,12 @@ pub fn resolveHostFunctionsWithHosts(
     return resolveHostFunctionsImpl(module, allocator, HostImportsT, &.{});
 }
 
+/// Whether a function can be imported with the type `declared`.
+pub fn functionHasType(inst: *const AotInstance, func_idx: u32, declared: aot_loader.AotFuncType) bool {
+    const actual = functionTypeForIndex(inst.module, func_idx) orelse return false;
+    return actual.eql(&declared);
+}
+
 fn resolveHostFunctionsImpl(
     module: *const aot_loader.AotModule,
     allocator: std.mem.Allocator,
@@ -4826,6 +4837,7 @@ fn resolveHostFunctionsImpl(
 
     const host_fns = allocator.alloc(?*const anyopaque, module.import_function_count) catch
         return error.OutOfMemory;
+    errdefer allocator.free(host_fns);
     @memset(host_fns, null);
 
     var func_idx: u32 = 0;
@@ -4847,6 +4859,9 @@ fn resolveHostFunctionsImpl(
                 }
                 // Layer 2: WASI / spectest (only if not already resolved)
                 if (host_fns[func_idx] == null) {
+                    if (module.hasReferencesInType(imp.func_type_idx) and
+                        (host_bridge.isWasiModule(imp.module_name) or host_bridge.isSpectestModule(imp.module_name)))
+                        return error.IncompatibleImport;
                     if (host_bridge.isWasiModule(imp.module_name)) {
                         host_fns[func_idx] = host_bridge.resolveAotHostFunction(imp.field_name);
                     } else if (host_bridge.isSpectestModule(imp.module_name)) {
@@ -4901,6 +4916,7 @@ fn allocateMemories(
                 if (max_memory_pages) |cap| {
                     if (override.pageCount() > cap) return error.MemoryLimitExceeded;
                 }
+                if (!type_digest.memoryMatches(override, desc.memoryType())) return error.IncompatibleImport;
                 @constCast(override).retain();
                 memories[i] = override;
                 initialized += 1;
@@ -5016,6 +5032,7 @@ fn allocateTables(
                 if (max_table_elements) |cap| {
                     if (override.elements.len > cap) return error.TableLimitExceeded;
                 }
+                if (!type_digest.tableMatches(override, desc.tableType(), module.referenceDigest(.table, i))) return error.IncompatibleImport;
                 @constCast(override).retain();
                 tables[i] = override;
                 initialized += 1;
@@ -5039,7 +5056,7 @@ fn allocateTables(
             allocator.free(elements);
             return error.TableAllocationFailed;
         };
-        tbl.* = .{ .table_type = table_type, .elements = elements, .host_max_elements = max_table_elements };
+        tbl.* = .{ .table_type = table_type, .reference = module.referenceDigest(.table, i), .elements = elements, .host_max_elements = max_table_elements };
         tables[i] = tbl;
         owned[i] = true;
         initialized += 1;
@@ -5056,7 +5073,7 @@ fn allocateTables(
             allocator.free(elements);
             return error.TableAllocationFailed;
         };
-        tbl.* = .{ .table_type = table_type, .elements = elements, .host_max_elements = max_table_elements };
+        tbl.* = .{ .table_type = table_type, .reference = module.referenceDigest(.table, i), .elements = elements, .host_max_elements = max_table_elements };
         tables[i] = tbl;
         owned[i] = true;
         initialized += 1;
@@ -5121,6 +5138,8 @@ fn allocateGlobals(
     for (imports, 0..) |imp, i| {
         if (imported_global_overrides.len > i and imported_global_overrides[i] != null) {
             const shared = imported_global_overrides[i].?;
+            const declared: types.GlobalType = .{ .val_type = imp.val_type, .mutability = if (imp.mutable) .mutable else .immutable };
+            if (!type_digest.globalMatches(shared, declared, module.referenceDigest(.global, i))) return error.IncompatibleImport;
             shared.retain();
             // The exporter's own GlobalInstance, which has the value for all. (#660)
             globals[i] = shared;
@@ -5132,6 +5151,7 @@ fn allocateGlobals(
                     .val_type = imp.val_type,
                     .mutability = if (imp.mutable) .mutable else .immutable,
                 },
+                .reference = module.referenceDigest(.global, i),
                 .value = defaultGlobalZero(imp.val_type),
                 .owned = true,
             };
@@ -5169,6 +5189,7 @@ fn allocateGlobals(
                 .val_type = vt,
                 .mutability = if (ginit.mutability != 0) .mutable else .immutable,
             },
+            .reference = module.referenceDigest(.global, slot),
             .value = val,
             .storage = if (slots[slot].kind == .exported) storage else null,
         };
@@ -5270,6 +5291,7 @@ fn allocateTags(
     for (import_tags, 0..) |imp_desc, i| {
         if (i < imported_tag_overrides.len) {
             if (imported_tag_overrides[i]) |borrowed| {
+                if (!type_digest.eql(borrowed.parameters, module.tagParameters(imp_desc.type_idx))) return error.IncompatibleImport;
                 tags[i] = borrowed;
                 owned[i] = false;
                 created += 1;
@@ -5281,7 +5303,7 @@ fn allocateTags(
         // (commit 6, closes #670).
         const arity = arityForTypeIdx(module, imp_desc.type_idx);
         const t = allocator.create(types.TagInstance) catch return error.OutOfMemory;
-        t.* = .{ .param_arity = arity };
+        t.* = .{ .param_arity = arity, .parameters = module.tagParameters(imp_desc.type_idx) };
         tags[i] = t;
         owned[i] = true;
         created += 1;
@@ -5290,7 +5312,7 @@ fn allocateTags(
     for (module.tag_types, 0..) |type_idx, j| {
         const slot = import_tags.len + j;
         const t = allocator.create(types.TagInstance) catch return error.OutOfMemory;
-        t.* = .{ .param_arity = arityForTypeIdx(module, type_idx) };
+        t.* = .{ .param_arity = arityForTypeIdx(module, type_idx), .parameters = module.tagParameters(type_idx) };
         tags[slot] = t;
         owned[slot] = true;
         created += 1;
@@ -5362,6 +5384,7 @@ test "instantiate resolves configured AOT thread-spawn imports" {
     const module = aot_loader.AotModule{
         .imports = &imports,
         .import_function_count = 1,
+        .func_types = &.{.{ .params = &.{.i32}, .results = &.{.i32} }},
     };
     const inst = try instantiate(&module, std.testing.allocator);
     defer destroy(inst);
@@ -5457,7 +5480,7 @@ test "#672: instantiate borrows imported tag overrides" {
     // Stand-in exporter tag — allocated by the test, not by the runtime.
     const exporter_tag = try std.testing.allocator.create(types.TagInstance);
     defer std.testing.allocator.destroy(exporter_tag);
-    exporter_tag.* = .{ .param_arity = 1 };
+    exporter_tag.* = .{ .param_arity = 1, .parameters = module.tagParameters(0) };
 
     const overrides = [_]?*types.TagInstance{exporter_tag};
     const inst = try instantiateWithOverrides(
@@ -6296,9 +6319,11 @@ test "resolveHostFunctions: resolves WASI imports" {
         .{ .module_name = "wasi_snapshot_preview1", .field_name = "clock_time_get", .kind = .function, .func_type_idx = 1 },
         .{ .module_name = "env", .field_name = "some_func", .kind = .function, .func_type_idx = 2 },
     };
+    const numbers: [3]aot_loader.AotFuncType = @splat(.{ .params = &.{.i32}, .results = &.{.i32} });
     const module = aot_loader.AotModule{
         .import_function_count = 3,
         .imports = &imports,
+        .func_types = &numbers,
     };
     const result = try resolveHostFunctions(&module, std.testing.allocator);
     defer std.testing.allocator.free(result);
@@ -6316,12 +6341,18 @@ test "instantiate: module with WASI imports resolves host functions" {
     const module = aot_loader.AotModule{
         .import_function_count = 1,
         .imports = &imports,
+        .func_types = &.{.{ .params = &.{.i32}, .results = &.{.i32} }},
     };
     const inst = try instantiate(&module, std.testing.allocator);
     defer destroy(inst);
 
     try std.testing.expectEqual(@as(usize, 1), inst.host_functions.len);
     try std.testing.expect(inst.host_functions[0] != null);
+
+    // A function of the host takes and returns numbers.
+    var other = module;
+    other.func_types = &.{.{ .params = &.{.funcref}, .results = &.{.i32} }};
+    try std.testing.expectError(error.IncompatibleImport, instantiate(&other, std.testing.allocator));
 }
 
 // ─── #857: JitCodeCache registry tests ─────────────────────────────────────

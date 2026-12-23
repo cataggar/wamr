@@ -518,7 +518,7 @@ fn buildImportContext(
         for (tables.items) |t| t.release(allocator);
         tables.deinit(allocator);
     }
-    var functions: std.ArrayList(types.ImportedFunction) = .empty;
+    var functions: std.ArrayList(?types.ImportedFunction) = .empty;
     defer functions.deinit(allocator);
     var tags: std.ArrayList(*types.TagInstance) = .empty;
     defer tags.deinit(allocator);
@@ -551,7 +551,7 @@ fn buildImportContext(
                         return error.ImportResolutionFailed;
                     if (exp.index >= ri.globals.len) return error.ImportResolutionFailed;
                     const eg = ri.globals[exp.index];
-                    if (!types.GlobalType.importMatches(eg.global_type, gt))
+                    if (!root.type_digest.globalMatches(eg, gt, root.type_digest.ofReference(module, gt.type_idx)))
                         return error.ImportResolutionFailed;
                     // Share the global by pointer — mutable globals must be aliased
                     eg.retain();
@@ -647,7 +647,9 @@ fn buildImportContext(
                                 return error.ImportResolutionFailed;
                         }
                     }
-                    // spectest functions remain as stubs (no ImportedFunction entry)
+                    // The interpreter has them built in. The empty entry keeps
+                    // the later ones at their import index.
+                    functions.append(allocator, null) catch return error.ImportResolutionFailed;
                 } else {
                     const ri = reg_inst.?;
                     const exp = ri.module.findExport(imp.field_name, .function) orelse

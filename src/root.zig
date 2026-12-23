@@ -42,6 +42,9 @@ pub const task_cancellation = @import("runtime/common/task_cancellation.zig");
 /// Cooperative wall-clock timeout watchdog for sandboxed guest execution.
 pub const timeout_watchdog = @import("runtime/common/timeout_watchdog.zig");
 
+/// Digests to compare the types of different modules.
+pub const type_digest = @import("runtime/common/type_digest.zig");
+
 /// Process-global canonical FuncType → u32 sig_id registry (for AOT call_indirect).
 pub const sig_registry = @import("runtime/common/sig_registry.zig");
 

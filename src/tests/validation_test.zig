@@ -344,3 +344,44 @@ test "atomic operations work on a memory of one thread, except for waiting" {
         \\(assert_trap (invoke "wait64") "expected shared memory")
     );
 }
+
+test "an indirect call tells references to different types apart" {
+    try @import("trap_order_test.zig").expectScriptPasses("indirect-references",
+        \\(module
+        \\  (type $a (func (param i32) (result i32)))
+        \\  (type $b (func (param i64) (result i64)))
+        \\  (type $a2 (func (param i32) (result i32)))
+        \\  (type $of-a (func (param (ref null $a)) (result i32)))
+        \\  (type $of-a2 (func (param (ref null $a2)) (result i32)))
+        \\  (type $of-b (func (param (ref null $b)) (result i32)))
+        \\  (type $of-any (func (param funcref) (result i32)))
+        \\  (table 1 1 funcref)
+        \\  (elem (i32.const 0) func $f)
+        \\  (func $f (type $of-a) (ref.is_null (local.get 0)))
+        \\  (func (export "same") (result i32) (call_indirect (type $of-a) (ref.null $a) (i32.const 0)))
+        \\  (func (export "equal") (result i32) (call_indirect (type $of-a2) (ref.null $a2) (i32.const 0)))
+        \\  (func (export "other") (result i32) (call_indirect (type $of-b) (ref.null $b) (i32.const 0)))
+        \\  (func (export "any") (result i32) (call_indirect (type $of-any) (ref.null func) (i32.const 0)))
+        \\  (func (export "tail") (result i32) (return_call_indirect (type $of-b) (ref.null $b) (i32.const 0))))
+        \\(assert_return (invoke "same") (i32.const 1))
+        \\(assert_return (invoke "equal") (i32.const 1))
+        \\(assert_trap (invoke "other") "indirect call type mismatch")
+        \\(assert_trap (invoke "any") "indirect call type mismatch")
+        \\(assert_trap (invoke "tail") "indirect call type mismatch")
+    );
+}
+
+test "imported functions are linked by their place among the imports" {
+    try @import("trap_order_test.zig").expectScriptPasses("import-places",
+        \\(module (func (export "one") (result i32) (i32.const 1)) (func (export "two") (param i64) (result i32) (i32.const 2)))
+        \\(register "a")
+        \\(module
+        \\  (import "spectest" "print" (func $print))
+        \\  (import "a" "two" (func $two (param i64) (result i32)))
+        \\  (import "spectest" "print_i32" (func $print_i32 (param i32)))
+        \\  (import "a" "one" (func $one (result i32)))
+        \\  (func (export "f") (result i32)
+        \\    (call $print) (call $print_i32 (i32.const 7)) (i32.add (i32.mul (call $two (i64.const 5)) (i32.const 10)) (call $one))))
+        \\(assert_return (invoke "f") (i32.const 21))
+    );
+}

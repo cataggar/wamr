@@ -10,6 +10,7 @@ const leb128_mod = @import("../../shared/utils/leb128.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
 const interp = @import("interp.zig");
 const immediates = @import("immediates.zig");
+const type_digest = @import("../common/type_digest.zig");
 const config = @import("../../config.zig");
 
 pub const InstantiationError = error{
@@ -28,6 +29,8 @@ pub const InstantiationError = error{
     InvalidWasiThreadSpawnSignature,
     WasiThreadsSharedMemoryRequired,
     TooManyTagParameters,
+    /// What is supplied for an import does not have the type the module declares.
+    IncompatibleImport,
 };
 
 /// Resolved imports passed during instantiation.
@@ -37,7 +40,9 @@ pub const ImportContext = struct {
     globals: []const *types.GlobalInstance = &.{},
     memories: []const *types.MemoryInstance = &.{},
     tables: []const *types.TableInstance = &.{},
-    functions: []const types.ImportedFunction = &.{},
+    /// By import function index; null for one that comes from the host or from
+    /// nowhere.
+    functions: []const ?types.ImportedFunction = &.{},
     tags: []const *types.TagInstance = &.{},
     /// Per-function-import mask (indexed identically to `functions`):
     /// `true` means the slot has been satisfied by a binding from
@@ -168,6 +173,8 @@ fn instantiateImpl(
     };
     errdefer freeGcObjects(inst, allocator);
 
+    if (import_ctx) |ctx| try checkImports(module, ctx);
+
     inst.memories = try allocateMemories(module, allocator, import_ctx, max_memory_pages);
     errdefer freeMemories(inst.memories, allocator);
 
@@ -180,7 +187,7 @@ fn instantiateImpl(
     // Store imported function references
     if (import_ctx) |ctx| {
         if (ctx.functions.len > 0) {
-            inst.import_functions = allocator.dupe(types.ImportedFunction, ctx.functions) catch return error.OutOfMemory;
+            inst.import_functions = allocator.dupe(?types.ImportedFunction, ctx.functions) catch return error.OutOfMemory;
         }
     }
 
@@ -250,7 +257,7 @@ fn instantiateImpl(
         for (module.tag_types, 0..) |type_idx, i| {
             const tag = allocator.create(types.TagInstance) catch return error.OutOfMemory;
             const arity: u32 = if (type_idx < module.types.len) @intCast(module.types[type_idx].params.len) else 0;
-            tag.* = .{ .param_arity = arity };
+            tag.* = .{ .param_arity = arity, .parameters = tagParameters(module, type_idx) };
             inst.tags[module.import_tag_count + i] = tag;
         }
     }
@@ -434,6 +441,35 @@ pub fn destroy(inst: *types.ModuleInstance) void {
 
 // ─── Allocation helpers ─────────────────────────────────────────────────────
 
+/// Checks that what `ctx` supplies has the types that the module declares.
+fn checkImports(module: *const types.WasmModule, ctx: ImportContext) InstantiationError!void {
+    var next: std.EnumArray(types.ExternalKind, usize) = .initFill(0);
+    for (module.imports) |imp| {
+        const i = next.get(imp.kind);
+        next.set(imp.kind, i + 1);
+        const matches = switch (imp.kind) {
+            .function => blk: {
+                if (i >= ctx.functions.len) continue;
+                const function = ctx.functions[i] orelse continue;
+                const source = function.module_inst.module;
+                const actual = source.getRawFuncTypeIdx(function.func_idx) orelse return error.IncompatibleImport;
+                break :blk type_digest.functionMatches(source, actual, module, imp.func_type_idx.?);
+            },
+            .table => i >= ctx.tables.len or
+                type_digest.tableMatches(ctx.tables[i], imp.table_type.?, type_digest.ofReference(module, imp.table_type.?.elem_tidx)),
+            .memory => i >= ctx.memories.len or type_digest.memoryMatches(ctx.memories[i], imp.memory_type.?),
+            .global => i >= ctx.globals.len or
+                type_digest.globalMatches(ctx.globals[i], imp.global_type.?, type_digest.ofReference(module, imp.global_type.?.type_idx)),
+            .tag => i >= ctx.tags.len or type_digest.eql(ctx.tags[i].parameters, tagParameters(module, imp.tag_type_idx.?)),
+        };
+        if (!matches) return error.IncompatibleImport;
+    }
+}
+
+fn tagParameters(module: *const types.WasmModule, type_idx: u32) type_digest.Digest {
+    return type_digest.ofParameters(module.types[type_idx].params, type_digest.ofSignature(module, type_idx));
+}
+
 fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext, max_memory_pages: ?u32) InstantiationError![]*types.MemoryInstance {
     const import_count = module.import_memory_count;
     const total_count = import_count + @as(u32, @intCast(module.memories.len));
@@ -573,7 +609,12 @@ fn allocateTables(module: *const types.WasmModule, allocator: std.mem.Allocator,
             allocator.free(elems);
             return error.TableAllocationFailed;
         };
-        tbl.* = .{ .table_type = table_type, .elements = elems, .host_max_elements = max_table_elements };
+        tbl.* = .{
+            .table_type = table_type,
+            .reference = type_digest.ofReference(module, table_type.elem_tidx),
+            .elements = elems,
+            .host_max_elements = max_table_elements,
+        };
         tables[import_count + i] = tbl;
         initialized += 1;
     }
@@ -614,6 +655,7 @@ fn initializeGlobals(module: *const types.WasmModule, allocator: std.mem.Allocat
         const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
         g.* = .{
             .global_type = global.global_type,
+            .reference = type_digest.ofReference(module, global.global_type.type_idx),
             .value = value,
         };
         // For ref_func globals, source_module will be set after inst is fully created
@@ -1654,12 +1696,15 @@ test "instantiate: cross_instance_mask gates WASI auto-resolution (#448)" {
     // Now: build a sibling `ModuleInstance` and present it as the
     // cross-instance source via `ImportContext`. Mask = [true] →
     // auto-resolver must skip the slot.
-    var sibling_module = types.WasmModule{};
+    var sibling_module = types.WasmModule{
+        .types = &func_types,
+        .functions = &.{.{ .type_idx = 0, .func_type = func_types[0], .local_count = 0, .locals = &.{}, .code = &.{0x0B} }},
+    };
     const sibling = try instantiate(&sibling_module, testing.allocator);
     defer destroy(sibling);
 
     const ctx = ImportContext{
-        .functions = &[_]types.ImportedFunction{.{ .module_inst = sibling, .func_idx = 0 }},
+        .functions = &.{.{ .module_inst = sibling, .func_idx = 0 }},
         .cross_instance_mask = &[_]bool{true},
     };
     const inst = try instantiateWithImports(&module, testing.allocator, ctx);
@@ -1668,5 +1713,5 @@ test "instantiate: cross_instance_mask gates WASI auto-resolution (#448)" {
     try testing.expectEqual(@as(usize, 1), inst.host_functions.len);
     try testing.expect(inst.host_functions[0] == null);
     try testing.expectEqual(@as(usize, 1), inst.import_functions.len);
-    try testing.expectEqual(sibling, inst.import_functions[0].module_inst);
+    try testing.expectEqual(sibling, inst.import_functions[0].?.module_inst);
 }

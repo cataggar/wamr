@@ -3575,7 +3575,8 @@ pub fn resolveWasiHostFunctions(
                 std.mem.eql(u8, imp.module_name, "wasi");
 
             if (is_wasi) {
-                host_fns[func_idx] = resolveWasiFunction(imp.field_name);
+                // These functions take and return numbers.
+                if (!module.types[imp.func_type_idx.?].hasReferences()) host_fns[func_idx] = resolveWasiFunction(imp.field_name);
 
                 if (host_fns[func_idx] == null) {
                     std.debug.print("WASI: unresolved import: {s}.{s}\n", .{ imp.module_name, imp.field_name });
@@ -3662,10 +3663,8 @@ test "resolveWasiHostFunctions: module with thread-spawn import" {
             .func_type_idx = 0,
         },
     };
-    const module = types.WasmModule{
-        .imports = &imports,
-        .import_function_count = 1,
-    };
+    const func_types = [_]types.FuncType{.{ .params = &.{.i32}, .results = &.{} }};
+    const module: types.WasmModule = .{ .types = &func_types, .imports = &imports, .import_function_count = 1 };
     const result = try resolveWasiHostFunctions(&module, std.testing.allocator);
     defer std.testing.allocator.free(result);
 
@@ -3702,10 +3701,8 @@ test "resolveWasiHostFunctions: proc_exit resolved" {
             .func_type_idx = 0,
         },
     };
-    const module = types.WasmModule{
-        .imports = &imports,
-        .import_function_count = 1,
-    };
+    const func_types = [_]types.FuncType{.{ .params = &.{.i32}, .results = &.{} }};
+    const module: types.WasmModule = .{ .types = &func_types, .imports = &imports, .import_function_count = 1 };
     const result = try resolveWasiHostFunctions(&module, std.testing.allocator);
     defer std.testing.allocator.free(result);
 

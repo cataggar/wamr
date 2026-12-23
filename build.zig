@@ -2639,6 +2639,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     component_aot_smoke_module.addImport("wamr", lib_module);
+    component_aot_smoke_module.addImport("wabt", wabt_module);
     const component_aot_smoke_tests = b.addTest(.{
         .root_module = component_aot_smoke_module,
     });

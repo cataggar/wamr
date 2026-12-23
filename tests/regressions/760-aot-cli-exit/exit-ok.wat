@@ -17,9 +17,10 @@
   (core module $A
     (type $tf (func (param i32)))
     (import "host" "exit" (func $exit (type $tf)))
-    (func (export "run")
+    (func (export "run") (result i32)
       i32.const 0  ;; result<_, _>.ok discriminant → adapter exit code 0
       call $exit
+      i32.const 0
     )
   )
   (core func $exit_low (canon lower (func $exit)))

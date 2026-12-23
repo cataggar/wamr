@@ -64,6 +64,7 @@ inline fn wasmNearestF64(x: f64) f64 {
 
 const Opcode = @import("opcode.zig").Opcode;
 const immediates = @import("immediates.zig");
+const type_digest = @import("../common/type_digest.zig");
 const simd = @import("simd.zig");
 const leb128 = @import("../../shared/utils/leb128.zig");
 const platform = @import("../../platform/platform.zig");
@@ -977,12 +978,13 @@ fn executeFunctionWithFuel(env: *ExecEnv, func_idx: u32, fuel: *FuelBudget) Trap
             }
             // Dispatch to the imported module's actual function
             if (current_func_idx < env.module_inst.import_functions.len) {
-                const imported = env.module_inst.import_functions[current_func_idx];
-                const saved_module_inst = env.module_inst;
-                env.module_inst = imported.module_inst;
-                defer env.module_inst = saved_module_inst;
-                try executeFunctionWithFuel(env, imported.func_idx, fuel);
-                return;
+                if (env.module_inst.import_functions[current_func_idx]) |imported| {
+                    const saved_module_inst = env.module_inst;
+                    env.module_inst = imported.module_inst;
+                    defer env.module_inst = saved_module_inst;
+                    try executeFunctionWithFuel(env, imported.func_idx, fuel);
+                    return;
+                }
             }
             // Fallback: no-op stub for unresolved imports (pop args, push zero results)
             const func_type = module.getFuncType(current_func_idx) orelse return error.UnknownFunction;
@@ -1278,22 +1280,15 @@ inline fn memInBounds(offset: u64, len: u64, limit: usize) bool {
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-fn funcTypesEqual(a: types.FuncType, b: types.FuncType) bool {
-    if (a.params.len != b.params.len or a.results.len != b.results.len) return false;
-    for (a.params, b.params) |ap, bp| if (ap.toNullable() != bp.toNullable()) return false;
-    for (a.results, b.results) |ar, br| if (ar.toNullable() != br.toNullable()) return false;
-    // Compare concrete type indices (canonical) for typed refs
-    for (0..a.params.len) |pi| {
-        const ta: u32 = if (pi < a.param_tidxs.len) a.param_tidxs[pi] else 0xFFFFFFFF;
-        const tb: u32 = if (pi < b.param_tidxs.len) b.param_tidxs[pi] else 0xFFFFFFFF;
-        if (ta != tb) return false;
-    }
-    for (0..a.results.len) |ri| {
-        const ta: u32 = if (ri < a.result_tidxs.len) a.result_tidxs[ri] else 0xFFFFFFFF;
-        const tb: u32 = if (ri < b.result_tidxs.len) b.result_tidxs[ri] else 0xFFFFFFFF;
-        if (ta != tb) return false;
-    }
-    return true;
+/// Checks that a function of `source` has the type with index `type_idx` in
+/// `module`, or one declared below it.
+fn checkCallee(source: *const types.WasmModule, func_idx: u32, module: *const types.WasmModule, type_idx: u32) TrapError!void {
+    const actual = source.getRawFuncTypeIdx(func_idx) orelse return error.UnknownFunction;
+    const matches = if (source == module)
+        typeIsSubtype(actual, type_idx, module)
+    else
+        type_digest.functionMatches(source, actual, module, type_idx);
+    if (!matches) return error.IndirectCallTypeMismatch;
 }
 
 // ── Dispatch loop ────────────────────────────────────────────────────────
@@ -1589,23 +1584,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 else
                     funcref.module_inst;
 
-                if (source_inst == env.module_inst) {
-                    const raw_actual = funcref.module_inst.module.getRawFuncTypeIdx(funcref.func_idx) orelse return error.UnknownFunction;
-                    if (raw_actual != type_idx) {
-                        const canon_actual = if (raw_actual < module.canonical_type_map.len) module.canonical_type_map[raw_actual] else raw_actual;
-                        const canon_expected = if (type_idx < module.canonical_type_map.len) module.canonical_type_map[type_idx] else type_idx;
-                        if (canon_actual != canon_expected) {
-                            if (!typeIsSubtype(raw_actual, type_idx, module))
-                                return error.IndirectCallTypeMismatch;
-                        }
-                    }
-                } else {
-                    // Cross-module: fall back to structural comparison
-                    if (type_idx >= module.types.len) return error.IndirectCallTypeMismatch;
-                    const expected_type = module.types[type_idx];
-                    const actual_type = funcref.module_inst.module.getFuncType(funcref.func_idx) orelse return error.UnknownFunction;
-                    if (!funcTypesEqual(expected_type, actual_type)) return error.IndirectCallTypeMismatch;
-                }
+                try checkCallee(funcref.module_inst.module, funcref.func_idx, module, type_idx);
 
                 const frame = env.currentFrameMut() orelse return error.CallStackUnderflow;
                 frame.ip = @intCast(ip);
@@ -1658,17 +1637,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                     env.module_inst
                 else
                     funcref.module_inst;
-                const expected_canonical = if (type_idx < module.canonical_type_map.len) module.canonical_type_map[type_idx] else type_idx;
-                const actual_tidx = funcref.module_inst.module.getFuncTypeIdx(funcref.func_idx) orelse return error.UnknownFunction;
-
-                if (source_inst == env.module_inst) {
-                    if (actual_tidx != expected_canonical) return error.IndirectCallTypeMismatch;
-                } else {
-                    if (type_idx >= module.types.len) return error.IndirectCallTypeMismatch;
-                    const expected_type = module.types[type_idx];
-                    const actual_type = funcref.module_inst.module.getFuncType(funcref.func_idx) orelse return error.UnknownFunction;
-                    if (!funcTypesEqual(expected_type, actual_type)) return error.IndirectCallTypeMismatch;
-                }
+                try checkCallee(funcref.module_inst.module, funcref.func_idx, module, type_idx);
 
                 if (source_inst != env.module_inst) {
                     env.module_inst = source_inst;
@@ -2611,7 +2580,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                     .funcref, .nonfuncref => |r| r orelse return error.Unreachable,
                     else => return error.Unreachable,
                 };
-                _ = type_idx;
+                try checkCallee(env.module_inst.module, func_idx, env.module_inst.module, type_idx);
                 // Call the function by index (same as call)
                 env.label_top = label_base + label_sp;
                 try executeFunctionWithFuel(env, func_idx, fuel);
@@ -2623,7 +2592,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                     .funcref, .nonfuncref => |r| r orelse return error.Unreachable,
                     else => return error.Unreachable,
                 };
-                _ = type_idx;
+                try checkCallee(env.module_inst.module, func_idx, env.module_inst.module, type_idx);
                 try prepareTailCall(env, func_idx);
                 tail_call_target.* = func_idx;
                 return .tail_call;

@@ -1674,7 +1674,7 @@ pub fn emitModuleToCwasm(
         break :blk ti;
     };
 
-    return emit_aot.emit(
+    const image = emit_aot.emit(
         allocator,
         code,
         offsets,
@@ -1692,4 +1692,5 @@ pub fn emitModuleToCwasm(
         if (table_entries.items.len > 0) table_entries.items else null,
         fn_name_entries,
     ) catch return error.CoreCompileFailed;
+    return emit_aot.withTypeDigests(allocator, image, module);
 }

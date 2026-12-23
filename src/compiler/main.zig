@@ -752,7 +752,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     };
     defer if (fn_name_entries) |e| allocator.free(e);
 
-    const aot_binary = try emit_aot.emit(
+    const aot_binary = try emit_aot.withTypeDigests(allocator, try emit_aot.emit(
         allocator,
         compiled.code,
         compiled.offsets,
@@ -778,7 +778,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         if (tag_entries.items.len > 0) tag_entries.items else null,
         if (table_entries.items.len > 0) table_entries.items else null,
         fn_name_entries,
-    );
+    ), &module);
     defer allocator.free(aot_binary);
 
     // 7. Write output

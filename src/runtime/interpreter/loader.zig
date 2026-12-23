@@ -7,6 +7,7 @@ const std = @import("std");
 const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
 const immediates = @import("immediates.zig");
+const type_digest = @import("../common/type_digest.zig");
 const relations = @import("type_relations.zig");
 const validator = @import("validator.zig");
 
@@ -298,7 +299,7 @@ fn parseInitExpr(
 // ─── Section parsers ────────────────────────────────────────────────────────
 
 const TypeSectionResult = struct {
-    types: []const types.FuncType,
+    types: []types.FuncType,
     rec_groups: []const types.RecGroupInfo,
 };
 
@@ -772,7 +773,9 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
                 module.canonical_type_map = try relations.canonicalize(allocator, module.types, module.rec_groups);
                 for (module.types) |*sub| {
                     if (sub.supertype_idx == immediates.no_index) continue;
-                    if (!relations.fitsSupertype(module.types, sub, &module.types[sub.supertype_idx])) return error.InvalidFuncType;
+                    const super = &type_result.types[sub.supertype_idx];
+                    if (!relations.fitsSupertype(module.types, sub, super)) return error.InvalidFuncType;
+                    super.has_subtypes = true;
                 }
             },
             .import => {
@@ -816,6 +819,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
     }
 
     try validateModule(&module, &pending, allocator);
+    if (type_digest.isNeeded(&module)) module.type_digests = try type_digest.ofTypes(allocator, &module);
 
     return module;
 }

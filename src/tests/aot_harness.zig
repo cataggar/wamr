@@ -421,58 +421,6 @@ pub const Harness = struct {
             }
         }
 
-        // Re-intern module types with recursive group context from the
-        // interpreter-loaded WasmModule. The AOT binary format doesn't
-        // carry rec_group_size/position, so instantiate() interns all
-        // types as singletons. This patch adds the group context so
-        // call_indirect distinguishes types in different rec groups.
-        if (wasm_module.types.len > 0 and h.inst.sig_table.len > 0) {
-            const reg = sig_registry.global();
-            for (wasm_module.types, 0..) |ft, i| {
-                if (i >= h.inst.sig_table.len) break;
-                const rg = if (i < wasm_module.rec_groups.len)
-                    wasm_module.rec_groups[i]
-                else
-                    types.RecGroupInfo{ .group_start = @intCast(i), .group_size = 1 };
-                if (rg.group_size <= 1) continue; // singleton — already correct
-                const pos: u16 = @intCast(@as(u32, @intCast(i)) - rg.group_start);
-                const augmented = types.FuncType{
-                    .params = ft.params,
-                    .results = ft.results,
-                    .kind = ft.kind,
-                    .field_types = ft.field_types,
-                    .field_muts = ft.field_muts,
-                    .rec_group_size = @intCast(rg.group_size),
-                    .rec_group_position = pos,
-                };
-                h.inst.sig_table[i] = reg.intern(&augmented) catch continue;
-            }
-            // Rebuild func_sig_ids from the corrected sig_table.
-            if (h.inst.func_sig_ids.len > 0) {
-                const import_count = h.aot_module.import_function_count;
-                var slot: u32 = 0;
-                for (wasm_module.imports) |imp| {
-                    if (imp.kind != .function) continue;
-                    if (slot >= import_count) break;
-                    const ft_idx = imp.func_type_idx orelse 0;
-                    if (ft_idx < h.inst.sig_table.len and slot < h.inst.func_sig_ids.len) {
-                        h.inst.func_sig_ids[slot] = h.inst.sig_table[ft_idx];
-                    }
-                    slot += 1;
-                }
-                for (0..h.aot_module.func_count) |li| {
-                    const tidx: u32 = if (li < h.aot_module.local_func_type_indices.len)
-                        h.aot_module.local_func_type_indices[li]
-                    else
-                        0;
-                    const fsi_idx = import_count + @as(u32, @intCast(li));
-                    if (tidx < h.inst.sig_table.len and fsi_idx < h.inst.func_sig_ids.len) {
-                        h.inst.func_sig_ids[fsi_idx] = h.inst.sig_table[tidx];
-                    }
-                }
-            }
-        }
-
         aot_runtime.mapCodeExecutable(h.inst) catch |err| switch (err) {
             error.ElemSegmentOutOfBounds, error.DataSegmentOutOfBounds => {
                 if (!options.keep_failed_segments) return error.InstantiateFailed;
@@ -1146,7 +1094,7 @@ fn compileToAot(
         try tag_entries.append(a, .{ .type_idx = type_idx });
     }
 
-    return try emit_aot.emit(
+    return emit_aot.withTypeDigests(allocator, try emit_aot.emit(
         allocator,
         code,
         offsets,
@@ -1169,7 +1117,7 @@ fn compileToAot(
         if (tag_entries.items.len > 0) tag_entries.items else null,
         if (table_entries.items.len > 0) table_entries.items else null,
         null,
-    );
+    ), module);
 }
 
 // ─── Imported globals ──────────────────────────────────────────────────────
