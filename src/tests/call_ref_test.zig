@@ -164,3 +164,27 @@ test "call_ref and tables: an imported function runs in its own instance" {
     defer aot_harness.g_optimize = true;
     try expectScriptPassesIn(arena.allocator(), "imported-refs", imported_script);
 }
+
+test "calls: twenty results in order" {
+    const twenty = comptime repeat(" i32", 20);
+    // Each result is worth a digit's weight, so a lost or moved one changes the sum.
+    try expectScriptPasses("twenty-results", comptime "(module (type $t (func (result" ++ twenty ++ ")))\n(table funcref (elem $f $tail))\n" ++
+        "(func $f (type $t)" ++ repeat(" (i32.const 1)", 18) ++ " (i32.const 2) (i32.const 3))\n" ++
+        "(func $tail (type $t) (return_call $f))\n" ++
+        "(func (export \"direct\") (result i32) (call $f) (i32.sub)" ++ repeat(" (i32.add)", 18) ++ ")\n" ++
+        "(func (export \"tail\") (result i32) (call $tail) (i32.sub)" ++ repeat(" (i32.add)", 18) ++ ")\n" ++
+        "(func (export \"indirect\") (param i32) (result i32) (call_indirect (type $t) (local.get 0)) (i32.sub)" ++ repeat(" (i32.add)", 18) ++ "))\n" ++
+        \\(assert_return (invoke "direct") (i32.const 17))
+        \\(assert_return (invoke "tail") (i32.const 17))
+        \\(assert_return (invoke "indirect" (i32.const 0)) (i32.const 17))
+        \\(assert_return (invoke "indirect" (i32.const 1)) (i32.const 17))
+    );
+}
+
+fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
+    comptime {
+        const copies: [count][text.len]u8 = @splat(text[0..text.len].*);
+        const flat: [count * text.len]u8 = @bitCast(copies);
+        return &flat;
+    }
+}

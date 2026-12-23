@@ -1068,24 +1068,13 @@ fn executeFunctionWithFuel(env: *ExecEnv, func_idx: u32, fuel: *FuelBudget) Trap
 
         switch (result) {
             .normal => {
-                // Normal return: save results, pop frame, restore sp, push results.
+                // Normal return: pop the frame and move the results down over it.
                 const return_count: u32 = @intCast(func_type.results.len);
-                var return_vals: [16]types.Value = undefined;
-                {
-                    var ri: u32 = return_count;
-                    while (ri > 0) {
-                        ri -= 1;
-                        return_vals[ri] = try env.pop();
-                    }
-                }
                 const frame = try env.popFrame();
-                env.sp = frame.stack_base;
-                {
-                    var ri: u32 = 0;
-                    while (ri < return_count) : (ri += 1) {
-                        try env.push(return_vals[ri]);
-                    }
-                }
+                if (env.sp < frame.stack_base + return_count) return error.StackUnderflow;
+                const results = env.operand_stack[env.sp - return_count .. env.sp];
+                std.mem.copyForwards(types.Value, env.operand_stack[frame.stack_base..][0..return_count], results);
+                env.sp = frame.stack_base + return_count;
                 return;
             },
             .tail_call => {
