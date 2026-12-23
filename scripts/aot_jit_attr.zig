@@ -3,8 +3,8 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 pub const AOT_MAGIC: u32 = 0x746F6100; // "\0aot"
-pub const AOT_VERSION: u32 = 11;
-pub const SUPPORTED_AOT_VERSIONS = [_]u32{ 9, 10, AOT_VERSION };
+pub const AOT_VERSION: u32 = 12;
+pub const SUPPORTED_AOT_VERSIONS = [_]u32{ 9, 10, 11, AOT_VERSION };
 pub const SEC_TARGET_INFO: u32 = 0;
 pub const SEC_TEXT: u32 = 2;
 pub const SEC_FUNCTION: u32 = 3;
@@ -431,7 +431,7 @@ pub fn parseCwasmBytes(allocator: Allocator, path: []const u8, data: []const u8)
         }
     }
     if (!version_ok) {
-        return fail("{s}: incompatible aot_version={d}; tool supports [9, 10, 11]", .{ path, version });
+        return fail("{s}: incompatible aot_version={d}; tool supports [9, 10, 11, 12]", .{ path, version });
     }
 
     var pos: usize = 8;

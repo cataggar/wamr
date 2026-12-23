@@ -9,19 +9,15 @@
 
 const std = @import("std");
 const types = @import("../runtime/common/types.zig");
+const link_values = @import("../runtime/common/link_values.zig");
+const SegmentOffset = link_values.SegmentOffset;
 pub const native_abi = @import("../runtime/aot/native_abi.zig");
 
 /// AOT binary magic number ("\0aot" little-endian).
 pub const aot_magic: u32 = 0x746f6100;
 
 /// AOT format version.
-pub const aot_version: u32 = 11;
-
-pub const DataSegmentOffsetKind = enum(u8) {
-    i32_const = 0,
-    global_get = 1,
-    passive = 2,
-};
+pub const aot_version: u32 = 12;
 
 /// Export kinds (matches WebAssembly spec §2.5 and runtime ExternalKind).
 pub const ExternalKind = enum(u8) {
@@ -96,40 +92,9 @@ pub const ExportEntry = struct {
 
 pub const DataSegmentEntry = struct {
     memory_idx: u32,
-    offset_kind: DataSegmentOffsetKind,
-    offset: u32,
+    offset: SegmentOffset,
     data: []const u8,
 };
-
-pub const DataSegmentError = error{UnsupportedDataSegmentOffset};
-
-pub fn dataSegmentEntry(
-    segment: types.DataSegment,
-) DataSegmentError!DataSegmentEntry {
-    if (segment.is_passive) {
-        return .{
-            .memory_idx = segment.memory_idx,
-            .offset_kind = .passive,
-            .offset = 0,
-            .data = segment.data,
-        };
-    }
-    return switch (segment.offset) {
-        .i32_const => |value| .{
-            .memory_idx = segment.memory_idx,
-            .offset_kind = .i32_const,
-            .offset = @bitCast(value),
-            .data = segment.data,
-        },
-        .global_get => |index| .{
-            .memory_idx = segment.memory_idx,
-            .offset_kind = .global_get,
-            .offset = index,
-            .data = segment.data,
-        },
-        else => error.UnsupportedDataSegmentOffset,
-    };
-}
 
 pub const ImportEntry = struct {
     module_name: []const u8,
@@ -172,12 +137,9 @@ pub const GlobalEntry = struct {
 
 pub const ElemEntry = struct {
     table_idx: u32,
-    offset: u32,
+    /// Active segments are applied at instantiation and appear as already dropped to `table.init`.
+    offset: SegmentOffset,
     func_indices: []const u32,
-    /// When true, the segment has no active initializer and is only usable
-    /// via `table.init`. Active segments (is_passive = false) are applied
-    /// at instantiation and appear as already-dropped to `table.init`.
-    is_passive: bool = false,
 };
 
 /// Minimal `func`-kind FuncType descriptor for the AOT type section.
@@ -292,9 +254,9 @@ pub fn emit(
             defer tmp.deinit(allocator);
             try appendU32Le(&tmp, allocator, @intCast(segments.len));
             for (segments) |seg| {
-                try tmp.append(allocator, @backingInt(seg.offset_kind));
+                try tmp.append(allocator, @backingInt(std.meta.activeTag(seg.offset)));
                 try appendU32Le(&tmp, allocator, seg.memory_idx);
-                try appendU32Le(&tmp, allocator, seg.offset);
+                try appendSegmentOffset(&tmp, allocator, seg.offset);
                 try appendU32Le(&tmp, allocator, @intCast(seg.data.len));
                 try tmp.appendSlice(allocator, seg.data);
             }
@@ -402,9 +364,9 @@ pub fn emit(
             defer tmp.deinit(allocator);
             try appendU32Le(&tmp, allocator, @intCast(elem_list.len));
             for (elem_list) |e| {
-                try tmp.append(allocator, if (e.is_passive) 1 else 0);
+                try tmp.append(allocator, @backingInt(std.meta.activeTag(e.offset)));
                 try appendU32Le(&tmp, allocator, e.table_idx);
-                try appendU32Le(&tmp, allocator, e.offset);
+                try appendSegmentOffset(&tmp, allocator, e.offset);
                 try appendU32Le(&tmp, allocator, @intCast(e.func_indices.len));
                 for (e.func_indices) |fi| {
                     try appendU32Le(&tmp, allocator, fi);
@@ -497,6 +459,21 @@ fn appendU32Le(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: u32) 
     try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, val)));
 }
 
+/// Everything but the kind, which goes to the start of a segment.
+fn appendSegmentOffset(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, offset: SegmentOffset) !void {
+    switch (offset) {
+        .constant => |value| try appendU32Le(buf, allocator, value),
+        .global => |expression| try appendGlobalExpression(buf, allocator, expression),
+        .passive => try appendU32Le(buf, allocator, 0),
+    }
+}
+
+fn appendGlobalExpression(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, expression: link_values.GlobalExpression) !void {
+    try appendU32Le(buf, allocator, expression.global);
+    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u64, expression.factor)));
+    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u64, expression.addend)));
+}
+
 /// Build the 40-byte TargetInfo payload matching the loader struct layout:
 ///   bin_type(u16) abi_type(u16) e_type(u16) e_machine(u16)
 ///   e_flags(u32) reserved(u32) arch([16]u8) features(u64)
@@ -567,34 +544,6 @@ test "emit: one function offset produces valid function section" {
         pos += sec_size;
     }
     try std.testing.expect(found_func_section);
-}
-
-test "dataSegmentEntry preserves global.get and rejects unsupported offsets" {
-    const bytes = "x";
-    const global = try dataSegmentEntry(.{
-        .memory_idx = 0,
-        .offset = .{ .global_get = 3 },
-        .data = bytes,
-    });
-    try std.testing.expectEqual(DataSegmentOffsetKind.global_get, global.offset_kind);
-    try std.testing.expectEqual(@as(u32, 3), global.offset);
-
-    const passive = try dataSegmentEntry(.{
-        .memory_idx = 0,
-        .offset = .{ .i32_const = 99 },
-        .data = bytes,
-        .is_passive = true,
-    });
-    try std.testing.expectEqual(DataSegmentOffsetKind.passive, passive.offset_kind);
-
-    try std.testing.expectError(
-        error.UnsupportedDataSegmentOffset,
-        dataSegmentEntry(.{
-            .memory_idx = 0,
-            .offset = .{ .bytecode = &.{ 0x41, 0x00 } },
-            .data = bytes,
-        }),
-    );
 }
 
 test "emit: export section encodes name, kind, and index" {

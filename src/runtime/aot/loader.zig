@@ -11,6 +11,8 @@
 
 const std = @import("std");
 const types = @import("../common/types.zig");
+const link_values = @import("../common/link_values.zig");
+const SegmentOffset = link_values.SegmentOffset;
 const native_abi = @import("native_abi.zig");
 
 // ─── AOT section types ──────────────────────────────────────────────────────
@@ -54,20 +56,9 @@ pub const TargetInfo = struct {
 
 /// A data segment parsed from the AOT data section.
 pub const AotDataSegment = struct {
-    pub const OffsetKind = enum(u8) {
-        i32_const = 0,
-        global_get = 1,
-        passive = 2,
-    };
-
     memory_idx: u32,
-    offset_kind: OffsetKind,
-    offset: u32,
+    offset: SegmentOffset,
     data: []const u8,
-
-    pub fn isPassive(self: AotDataSegment) bool {
-        return self.offset_kind == .passive;
-    }
 };
 
 /// An import descriptor parsed from the AOT import section.
@@ -123,13 +114,9 @@ pub const AotGlobalInit = struct {
 /// An element segment parsed from the AOT element section.
 pub const AotElemSegment = struct {
     table_idx: u32,
-    offset: u32,
+    /// Passive segments are only referenced by `table.init` / `elem.drop`.
+    offset: SegmentOffset,
     func_indices: []const u32,
-    /// If true, segment is only referenced by `table.init` / `elem.drop`
-    /// (no active initializer at instantiation). For active segments,
-    /// `offset` is the static table offset; for passive segments
-    /// `offset` is 0 and unused.
-    is_passive: bool = false,
 };
 
 /// A function type parsed from the AOT type section.
@@ -601,15 +588,9 @@ fn parseDataSection(reader: *BinaryReader, section_size: u32, module: *AotModule
     }
 
     for (0..count) |i| {
-        const offset_kind_raw = try reader.readByte();
-        const offset_kind: AotDataSegment.OffsetKind = switch (offset_kind_raw) {
-            0 => .i32_const,
-            1 => .global_get,
-            2 => .passive,
-            else => return error.InvalidSection,
-        };
+        const kind = try reader.readByte();
         const memory_idx = try reader.readU32Le();
-        const offset = try reader.readU32Le();
+        const offset = try readSegmentOffset(reader, kind);
         const data_len = try reader.readU32Le();
         const data_bytes = try reader.readBytes(data_len);
         const data_copy = allocator.alloc(u8, data_len) catch return error.OutOfMemory;
@@ -617,13 +598,30 @@ fn parseDataSection(reader: *BinaryReader, section_size: u32, module: *AotModule
 
         segments[i] = .{
             .memory_idx = memory_idx,
-            .offset_kind = offset_kind,
             .offset = offset,
             .data = data_copy,
         };
         initialized += 1;
     }
     module.data_segments = segments;
+}
+
+/// `kind` comes from the start of the segment.
+fn readSegmentOffset(reader: *BinaryReader, kind: u8) LoadError!SegmentOffset {
+    const value = try reader.readU32Le();
+    return switch (std.enums.fromInt(std.meta.Tag(SegmentOffset), kind) orelse return error.InvalidSection) {
+        .constant => .{ .constant = value },
+        .global => .{ .global = try readGlobalExpression(reader, value) },
+        .passive => .passive,
+    };
+}
+
+fn readGlobalExpression(reader: *BinaryReader, global: u32) LoadError!link_values.GlobalExpression {
+    return .{
+        .global = global,
+        .factor = std.mem.readInt(u64, (try reader.readBytes(8))[0..8], .little),
+        .addend = std.mem.readInt(u64, (try reader.readBytes(8))[0..8], .little),
+    };
 }
 
 fn parseImportSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
@@ -829,9 +827,9 @@ fn parseElemSection(reader: *BinaryReader, section_size: u32, module: *AotModule
     }
 
     for (0..count) |i| {
-        const flag = try reader.readByte();
+        const kind = try reader.readByte();
         const table_idx = try reader.readU32Le();
-        const offset = try reader.readU32Le();
+        const offset = try readSegmentOffset(reader, kind);
         const n_funcs = try reader.readU32Le();
         const indices = allocator.alloc(u32, n_funcs) catch return error.OutOfMemory;
         for (0..n_funcs) |j| {
@@ -841,7 +839,6 @@ fn parseElemSection(reader: *BinaryReader, section_size: u32, module: *AotModule
             .table_idx = table_idx,
             .offset = offset,
             .func_indices = indices,
-            .is_passive = flag != 0,
         };
         initialized += 1;
     }
@@ -997,7 +994,7 @@ test "load: passive data segment preserves index and bytes" {
     writeU32Le(&data, 8, 5); // data section
     writeU32Le(&data, 12, 18);
     writeU32Le(&data, 16, 1);
-    data[20] = @backingInt(AotDataSegment.OffsetKind.passive);
+    data[20] = @backingInt(std.meta.Tag(SegmentOffset).passive);
     writeU32Le(&data, 21, 0);
     writeU32Le(&data, 25, 0);
     writeU32Le(&data, 29, 1);
@@ -1009,7 +1006,7 @@ test "load: passive data segment preserves index and bytes" {
 
     try std.testing.expectEqual(@as(usize, 1), module.data_segments.len);
     const segment = module.data_segments[0];
-    try std.testing.expect(segment.isPassive());
+    try std.testing.expectEqual(SegmentOffset.passive, segment.offset);
     try std.testing.expectEqual(@as(u32, 0), segment.memory_idx);
     try std.testing.expectEqualSlices(u8, &.{0xa5}, segment.data);
 }

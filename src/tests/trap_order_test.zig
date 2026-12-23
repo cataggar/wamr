@@ -22,6 +22,7 @@ test {
     _ = @import("codegen_values_test.zig");
     _ = @import("exception_ops_test.zig");
     _ = @import("lowering_test.zig");
+    _ = @import("initializers_test.zig");
 }
 
 pub fn expectScriptPasses(name: []const u8, script: []const u8) !void {

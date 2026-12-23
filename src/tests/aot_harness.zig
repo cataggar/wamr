@@ -21,6 +21,7 @@ const passes = root.passes;
 const x86_64_compile = root.x86_64_compile;
 const aarch64_compile = root.aarch64_compile;
 const emit_aot = root.emit_aot;
+const SegmentOffset = root.initializers.SegmentOffset;
 const aot_loader = root.aot_loader;
 const aot_runtime = root.aot_runtime;
 const platform = root.platform;
@@ -380,11 +381,13 @@ pub const Harness = struct {
         // memories so that modules importing a shared memory still get
         // their own data segments written into it.
         for (h.aot_module.data_segments) |seg| {
+            if (seg.offset != .constant) continue;
+            const start = seg.offset.constant;
             if (seg.memory_idx >= h.inst.memories.len) continue;
             const mem = h.inst.memories[seg.memory_idx];
-            const end = @as(usize, seg.offset) + seg.data.len;
+            const end = @as(usize, start) + seg.data.len;
             if (end > mem.byteLen()) continue;
-            @memcpy(mem.data[seg.offset..][0..seg.data.len], seg.data);
+            @memcpy(mem.data[start..][0..seg.data.len], seg.data);
         }
 
         // Swap in shared mutable globals for imported global slots.
@@ -533,7 +536,7 @@ pub const Harness = struct {
             // exporter), so the runtime left them as 0 in the native
             // table. Now, with the registry populated, write the correct
             // native pointer directly into the per-table backing store.
-            patchImportedFuncrefElems(h.inst, &wasm_module, reg) catch {};
+            patchImportedFuncrefElems(a, h.inst, &wasm_module, reg) catch {};
         }
 
         // Apply table fill values (init_expr) for locally-declared tables.
@@ -959,6 +962,7 @@ fn patchTables(
 /// AOT compile time). Now, with the registry populated, write the real
 /// native pointer directly into the per-table backing store.
 fn patchImportedFuncrefElems(
+    a: std.mem.Allocator,
     inst: *aot_runtime.AotInstance,
     wasm_module: *const types.WasmModule,
     registry: *const ImportRegistry,
@@ -966,18 +970,13 @@ fn patchImportedFuncrefElems(
     // Build a per-import-global lookup: for each imported funcref global,
     // note (import module name, field name) so we can resolve via
     // registry.getFuncrefGlobal.
+    const initial_values: root.initializers.Values = try .init(a, wasm_module);
+    defer initial_values.deinit();
     for (wasm_module.elements) |seg| {
         if (seg.is_passive or seg.is_declarative) continue;
-        // Reuse the existing compile-time offset reducer; locals-only
-        // globals are available via inst.globals here. Build a slice of
-        // pointers from the interpreter-loaded globals (matches the order
-        // used during compile), then call resolveU32InitExpr.
+        // Only offsets that do not depend on an imported global are handled here.
         const offset_expr = seg.offset orelse continue;
-        // `tmp_globals` at instantiate time is seeded from wasm_module
-        // globals (import then local). We only need i32/global_get
-        // resolution here, so pass an empty slice and fall through to
-        // evalInitExpr which walks the module's init expressions.
-        const offset_val: u32 = resolveU32InitExpr(offset_expr, &.{}) orelse continue;
+        const offset_val: u32 = try resolveSegmentOffset(initial_values, offset_expr, &.{}) orelse continue;
 
         for (seg.elem_exprs, 0..) |maybe_expr, k| {
             const expr = maybe_expr orelse continue;
@@ -1256,18 +1255,18 @@ fn compileToAot(
         });
     }
 
-    // Element segments: forward active segments whose offset reduces to
-    // a constant u32 (`i32.const` literal, or `global.get K` where K is
-    // an i32 immutable global with a known constant value at instantiate
-    // time) and whose entries are all concrete funcidx. This is sufficient
-    // for the bulk of the spec suite; passive/declarative and arbitrary
-    // bytecode segments are deferred.
+    // Unlike in `initializers.zig`, the offsets of segments are computed here, because imported
+    // globals get their values only after instantiation.
+    const initial_values: root.initializers.Values = try .init(a, module);
+    defer initial_values.deinit();
     var elem_entries: std.ArrayList(emit_aot.ElemEntry) = .empty;
     for (module.elements) |seg| {
-        if (seg.is_declarative) continue;
-        const offset_val: u32 = if (seg.is_passive) 0 else blk: {
-            const offset_expr = seg.offset orelse continue;
-            break :blk resolveU32InitExpr(offset_expr, tmp_globals.items) orelse continue;
+        if (seg.is_declarative) {
+            try elem_entries.append(a, try initial_values.elemEntry(seg));
+            continue;
+        }
+        const offset: SegmentOffset = if (seg.is_passive) .passive else .{
+            .constant = try resolveSegmentOffset(initial_values, seg.offset orelse continue, tmp_globals.items) orelse continue,
         };
         // Some elem segments (e.g. externref segments with `ref.null extern`
         // or `ref.extern K` expressions) carry their values in `elem_exprs`
@@ -1300,9 +1299,8 @@ fn compileToAot(
         }
         try elem_entries.append(a, .{
             .table_idx = seg.table_idx,
-            .offset = offset_val,
+            .offset = offset,
             .func_indices = indices,
-            .is_passive = seg.is_passive,
         });
     }
 
@@ -1310,7 +1308,12 @@ fn compileToAot(
     // indices stay in the original wasm index space.
     var data_entries: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
     for (module.data_segments) |seg| {
-        try data_entries.append(a, try emit_aot.dataSegmentEntry(seg));
+        var entry = try initial_values.dataEntry(seg);
+        if (entry.offset == .global) {
+            const offset = entry.offset.resolve(tmp_globals.items) orelse std.math.maxInt(u32);
+            entry.offset = .{ .constant = offset };
+        }
+        try data_entries.append(a, entry);
     }
 
     // Sig-check tables: per-module FuncType descriptors + per-local-func
@@ -1373,40 +1376,10 @@ fn defaultZeroValue(vt: types.ValType) types.Value {
     };
 }
 
-/// Reduce an `InitExpr` to a constant u32 offset for active elem/data
-/// segments. Handles `i32.const` literals and `global.get K` where K
-/// resolves to an immutable i32 global with a known constant value at
-/// instantiate time (typically a spectest import — see `global.json`,
-/// where active elem/data offsets reference the imported `global_i32`).
-/// Returns null when the expression cannot be resolved at AOT compile
-/// time, in which case the caller skips emitting the segment.
-fn resolveU32InitExpr(
-    expr: types.InitExpr,
-    tmp_globals: []const *types.GlobalInstance,
-) ?u32 {
-    // Fast path: avoid invoking the interpreter for trivial cases that
-    // arise frequently in spec tests.
-    switch (expr) {
-        .i32_const => |v| return @as(u32, @bitCast(v)),
-        .global_get => |idx| {
-            if (idx >= tmp_globals.len) return null;
-            const gv = tmp_globals[idx].value;
-            return switch (gv) {
-                .i32 => |x| @as(u32, @bitCast(x)),
-                else => null,
-            };
-        },
-        else => {},
-    }
-    // Compound expressions (i32.add/sub/mul, etc.) are stored as raw
-    // bytecode. Delegate to the interpreter's `evalInitExpr` so that
-    // extended constant expressions (the wasm 2.0 proposal) are
-    // supported uniformly.
-    const val = instance_mod.evalInitExpr(expr, tmp_globals, null) catch return null;
-    return switch (val) {
-        .i32 => |x| @as(u32, @bitCast(x)),
-        else => null,
-    };
+/// The offset of an active segment, given the values of the globals.
+fn resolveSegmentOffset(initial_values: root.initializers.Values, expr: types.InitExpr, globals: []const *types.GlobalInstance) error{OutOfMemory}!?u32 {
+    const offset = try initial_values.offsetEntry(expr) orelse return null;
+    return offset.resolve(globals);
 }
 
 /// Resolve an element segment item init expression to a wasm funcidx,

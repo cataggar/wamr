@@ -14,6 +14,7 @@ const ir_print = wamr.ir_print;
 const ir = wamr.ir;
 const regalloc = wamr.regalloc;
 const codegen_cache = wamr.codegen_cache;
+const initializers = wamr.initializers;
 
 const TargetArch = passes.TargetArch;
 
@@ -542,15 +543,20 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
 
     // 6. Emit AOT binary
     // Build data segment entries from the parsed wasm module
+    const initial_values: initializers.Values = try .init(allocator, &module);
+    defer initial_values.deinit();
     var data_segs: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
     defer data_segs.deinit(allocator);
     for (module.data_segments, 0..) |seg, seg_idx| {
-        const entry = emit_aot.dataSegmentEntry(seg) catch {
-            std.debug.print(
-                "Error: data segment {d} has an unsupported active offset expression\n",
-                .{seg_idx},
-            );
-            std.process.exit(1);
+        const entry = initial_values.dataEntry(seg) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedDataSegmentOffset => {
+                std.debug.print(
+                    "Error: data segment {d} has an unsupported active offset expression\n",
+                    .{seg_idx},
+                );
+                std.process.exit(1);
+            },
         };
         try data_segs.append(allocator, entry);
     }
@@ -697,28 +703,15 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         }
         elem_entries.deinit(allocator);
     }
-    for (module.elements) |seg| {
-        if (seg.is_declarative) continue;
-        const offset: u32 = if (seg.is_passive) 0 else blk: {
-            const off = seg.offset orelse continue;
-            break :blk switch (off) {
-                .i32_const => |v| @as(u32, @bitCast(v)),
-                else => continue,
-            };
+    for (module.elements, 0..) |seg, seg_idx| {
+        const entry = initial_values.elemEntry(seg) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedElementSegment => {
+                std.debug.print("Error: element segment {d} depends on an unsupported constant expression\n", .{seg_idx});
+                std.process.exit(1);
+            },
         };
-        // Extract function indices from the segment. Use 0xFFFFFFFF as a
-        // null sentinel (wasm funcidx 0 is a valid function). The runtime
-        // writes 0 into the native backing for null entries.
-        const indices = try allocator.alloc(u32, seg.func_indices.len);
-        for (seg.func_indices, 0..) |fi, j| {
-            indices[j] = fi orelse 0xFFFFFFFF;
-        }
-        try elem_entries.append(allocator, .{
-            .table_idx = seg.table_idx,
-            .offset = offset,
-            .func_indices = indices,
-            .is_passive = seg.is_passive,
-        });
+        try elem_entries.append(allocator, entry);
     }
 
     // Build func-type entries from the parsed wasm module. One entry per

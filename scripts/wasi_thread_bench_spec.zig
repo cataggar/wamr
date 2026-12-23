@@ -67,7 +67,7 @@ pub const PREFLIGHT_ACCEPTANCE_RULE =
     "every probe must have timed_interval_ns >= minimum_timed_interval_ns and 99 * timing_overhead_ns < minimum_timed_interval_ns";
 pub const ATOMIC_WAIT_PREFLIGHT_ITERATIONS: i64 = 1_000_000;
 
-pub const AOT_VERSION: u32 = 11;
+pub const AOT_VERSION: u32 = 12;
 pub const MASK64: u64 = 0xFFFFFFFFFFFFFFFF;
 pub const HOT_KERNEL_COUNTER_BASE: u64 = 0xD1B54A32D192ED03;
 

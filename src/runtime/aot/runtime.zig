@@ -2464,7 +2464,7 @@ pub fn instantiateWithOverridesAndLimits(
     if (module.elem_segments.len > 0) {
         const dropped = allocator.alloc(bool, module.elem_segments.len) catch return error.OutOfMemory;
         for (module.elem_segments, 0..) |seg, i| {
-            dropped[i] = !seg.is_passive;
+            dropped[i] = seg.offset != .passive;
         }
         inst.elem_segments_dropped = dropped;
     }
@@ -2474,7 +2474,7 @@ pub fn instantiateWithOverridesAndLimits(
         const dropped = allocator.alloc(bool, module.data_segments.len) catch
             return error.OutOfMemory;
         for (module.data_segments, 0..) |seg, i|
-            dropped[i] = !seg.isPassive();
+            dropped[i] = seg.offset != .passive;
         inst.data_segments_dropped = dropped;
     }
     errdefer if (inst.data_segments_dropped.len > 0)
@@ -2502,8 +2502,9 @@ pub fn instantiateWithOverridesAndLimits(
         // Compute required table size from element segments
         var max_size: u32 = 0;
         for (module.elem_segments) |seg| {
-            if (seg.is_passive) continue;
-            const end = std.math.add(u32, seg.offset, @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
+            if (seg.offset == .passive) continue;
+            const start = seg.offset.resolve(inst.globals) orelse return error.ElemSegmentOutOfBounds;
+            const end = std.math.add(u32, start, @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
             if (end > max_size) max_size = end;
         }
         if (max_size > 0) {
@@ -4033,11 +4034,11 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
         for (seg.func_indices) |index| {
             if (index != std.math.maxInt(u32) and index >= total_funcs) return error.InvalidElementFunction;
         }
-        if (seg.is_passive) continue;
+        if (seg.offset == .passive) continue;
         if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
         const table = inst.tables[seg.table_idx];
-        const end = std.math.add(u64, @as(u64, seg.offset), @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
-        if (end > table.elementCount()) return error.ElemSegmentOutOfBounds;
+        const start = seg.offset.resolve(inst.globals) orelse return error.ElemSegmentOutOfBounds;
+        if (@as(u64, start) + seg.func_indices.len > table.elementCount()) return error.ElemSegmentOutOfBounds;
     }
     const text_opt = module.text_section;
     const has_text = text_opt != null and text_opt.?.len > 0;
@@ -4150,10 +4151,11 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
         if (tbl_size > 0) {
             // `0xFFFFFFFF` is a null element; zero its slot.
             for (module.elem_segments) |seg| {
-                if (seg.is_passive) continue;
+                if (seg.offset == .passive) continue;
                 if (seg.table_idx != 0) continue;
+                const start = seg.offset.resolve(inst.globals).?;
                 for (seg.func_indices, 0..) |func_idx, j| {
-                    const dst = seg.offset + @as(u32, @intCast(j));
+                    const dst = start + @as(u32, @intCast(j));
                     try tbl.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
                         types.TableElement.nullForType(tbl.table_type.elem_type)
                     else
@@ -4207,10 +4209,11 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                 const backing = tbl_i.native_backing;
                 if (sz > 0) {
                     for (module.elem_segments) |seg| {
-                        if (seg.is_passive) continue;
+                        if (seg.offset == .passive) continue;
                         if (seg.table_idx != idx) continue;
+                        const start = seg.offset.resolve(inst.globals).?;
                         for (seg.func_indices, 0..) |func_idx, j| {
-                            const dst = seg.offset + @as(u32, @intCast(j));
+                            const dst = start + @as(u32, @intCast(j));
                             try tbl_i.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
                                 types.TableElement.nullForType(tbl_i.table_type.elem_type)
                             else
@@ -5739,8 +5742,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
     const data_segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .i32_const,
-            .offset = 7,
+            .offset = .{ .constant = 7 },
             .data = &data,
         },
     };
@@ -5755,8 +5757,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
     const importer_segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .i32_const,
-            .offset = 8,
+            .offset = .{ .constant = 8 },
             .data = &importer_data,
         },
     };
@@ -5822,8 +5823,7 @@ test "passive data memory.init copies bytes and data.drop records state" {
     const segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .passive,
-            .offset = 0,
+            .offset = .passive,
             .data = &payload,
         },
     };
@@ -5860,14 +5860,12 @@ test "active data global.get offset preserves source segment indices" {
     const segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .global_get,
-            .offset = 0,
+            .offset = .{ .global = .{ .global = 0 } },
             .data = &active,
         },
         .{
             .memory_idx = 0,
-            .offset_kind = .passive,
-            .offset = 0,
+            .offset = .passive,
             .data = &passive,
         },
     };
@@ -5916,8 +5914,7 @@ test "active data global.get out of bounds fails instantiation" {
     const segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .global_get,
-            .offset = 0,
+            .offset = .{ .global = .{ .global = 0 } },
             .data = &payload,
         },
     };

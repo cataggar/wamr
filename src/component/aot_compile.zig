@@ -30,6 +30,7 @@ const lazy_jit = @import("../compiler/lazy_jit.zig");
 const x86_64_compile = @import("../compiler/codegen/x86_64/compile.zig");
 const aarch64_compile = @import("../compiler/codegen/aarch64/compile.zig");
 const emit_aot = @import("../compiler/emit_aot.zig");
+const initializers = @import("../compiler/initializers.zig");
 const name_section_mod = @import("../runtime/common/name_section.zig");
 const core_types = @import("../runtime/common/types.zig");
 const interp_instance = @import("../runtime/interpreter/instance.zig");
@@ -57,6 +58,7 @@ pub const PrecompileError = control.Error || error{
     JsonSerializationFailed,
     UnsupportedFrameAttributionTarget,
     UnsupportedDataSegmentOffset,
+    UnsupportedElementSegment,
     UnsupportedNativeFeature,
     UnsupportedOptions,
 };
@@ -1655,11 +1657,10 @@ pub fn emitModuleToCwasm(
         }) catch return error.OutOfMemory;
     }
 
+    const initial_values: initializers.Values = try .init(ea, module);
     var data_segs: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
     for (module.data_segments) |seg| {
-        const entry = emit_aot.dataSegmentEntry(seg) catch
-            return error.UnsupportedDataSegmentOffset;
-        data_segs.append(ea, entry) catch return error.OutOfMemory;
+        data_segs.append(ea, try initial_values.dataEntry(seg)) catch return error.OutOfMemory;
     }
 
     var func_type_entries: std.ArrayList(emit_aot.FuncTypeEntry) = .empty;
@@ -1725,26 +1726,7 @@ pub fn emitModuleToCwasm(
     }
 
     var elem_entries: std.ArrayList(emit_aot.ElemEntry) = .empty;
-    for (module.elements) |seg| {
-        if (seg.is_declarative) continue;
-        const offset: u32 = if (seg.is_passive) 0 else blk: {
-            const off = seg.offset orelse continue;
-            break :blk switch (off) {
-                .i32_const => |v| @as(u32, @bitCast(v)),
-                else => continue,
-            };
-        };
-        const indices = ea.alloc(u32, seg.func_indices.len) catch return error.OutOfMemory;
-        for (seg.func_indices, 0..) |fi, j| {
-            indices[j] = fi orelse 0xFFFFFFFF;
-        }
-        elem_entries.append(ea, .{
-            .table_idx = seg.table_idx,
-            .offset = offset,
-            .func_indices = indices,
-            .is_passive = seg.is_passive,
-        }) catch return error.OutOfMemory;
-    }
+    for (module.elements) |seg| try elem_entries.append(ea, try initial_values.elemEntry(seg));
 
     const fn_name_entries: ?[]emit_aot.FunctionNameEntry = blk: {
         const parsed = name_section_mod.parseFunctionNames(wasm_bytes, ea) catch break :blk null;
