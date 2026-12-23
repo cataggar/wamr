@@ -2472,7 +2472,7 @@ pub fn compileFunctionImpl(
                     .xor => |b| b,
                     else => continue,
                 };
-                if (const_vals.contains(bin.lhs) or const_vals.contains(bin.rhs)) continue;
+                if (foldsImmediate(inst, bin.rhs, &const_vals) or (inst.op != .sub and foldsImmediate(inst, bin.lhs, &const_vals))) continue;
                 const candidates: [2]?ir.VReg = if (inst.op == .sub)
                     .{ bin.rhs, null }
                 else
@@ -11457,6 +11457,16 @@ fn encodeLogicalImmForType(value: i64, ty: ir.IrType) ?emit.CodeBuffer.LogicalIm
     };
 }
 
+/// Whether `emitBinOp` encodes the operand `v` of an add, sub or logical
+/// operation as an immediate.
+fn foldsImmediate(inst: ir.Inst, v: ir.VReg, const_vals: *const std.AutoHashMap(ir.VReg, i64)) bool {
+    const value = const_vals.get(v) orelse return false;
+    return switch (inst.op) {
+        .add, .sub => encodeAddSubImm(value) != null,
+        else => encodeLogicalImmForType(value, inst.type) != null,
+    };
+}
+
 fn encodeAddSubImm(value: i64) ?AddSubImmEnc {
     const flip = value < 0;
     const abs_val: u64 = @abs(value);
@@ -11554,8 +11564,9 @@ fn emitBinOp(
         if (fctx.shift_alu_info.?.get(dest)) |sai| {
             const dst_info = try destBegin(reg_map, dest, RegMap.tmp0);
             const lhs_scratch: emit.Reg = if (dst_info.spill_slot == null) RegMap.tmp0 else dst_info.reg;
-            const unshifted_reg = try useInto(code, reg_map, sai.unshifted, lhs_scratch);
-            const shifted_reg = try useInto(code, reg_map, sai.shifted_src, RegMap.tmp1);
+            // A constant goes to tmp1, which leaves an address cached in tmp0.
+            const unshifted_reg = try useInto(code, reg_map, sai.unshifted, RegMap.tmp1);
+            const shifted_reg = try useInto(code, reg_map, sai.shifted_src, lhs_scratch);
             if (inst.type == .i32) {
                 switch (kind) {
                     .add => try code.addRegShifted32(dst_info.reg, unshifted_reg, shifted_reg, sai.shift_op, sai.shift_amt),
@@ -21115,4 +21126,35 @@ test {
     _ = @import("frame_reuse.zig");
     _ = @import("int_const.zig");
     _ = @import("../float_vregs.zig");
+}
+
+test "a shift folds into ADD next to a constant that fits no immediate, and not next to one that does" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { constant: i32, folds: bool }{
+        .{ .constant = 0x100_0028, .folds = true },
+        .{ .constant = 40, .folds = false },
+        .{ .constant = 0x5000, .folds = false },
+    }) |case| {
+        var func = ir.IrFunction.init(allocator, 1, 1, 1);
+        defer func.deinit();
+        func.local_types = try allocator.dupe(ir.IrType, &.{.i32});
+        const block = func.getBlock(try func.newBlock());
+        const x = func.newVReg();
+        const two = func.newVReg();
+        const base = func.newVReg();
+        const scaled = func.newVReg();
+        const address = func.newVReg();
+        try block.append(.{ .op = .{ .local_get = 0 }, .dest = x, .type = .i32 });
+        try block.append(.{ .op = .{ .iconst_32 = 2 }, .dest = two, .type = .i32 });
+        try block.append(.{ .op = .{ .iconst_32 = case.constant }, .dest = base, .type = .i32 });
+        try block.append(.{ .op = .{ .shl = .{ .lhs = x, .rhs = two } }, .dest = scaled, .type = .i32 });
+        try block.append(.{ .op = .{ .add = .{ .lhs = scaled, .rhs = base } }, .dest = address, .type = .i32 });
+        try block.append(.{ .op = .{ .ret = address } });
+
+        const code = try compileFunction(&func, allocator);
+        defer allocator.free(code);
+        // ADD Wd, Wn, Wm, LSL #2, and LSL Wd, Wn, #2.
+        try std.testing.expectEqual(case.folds, testCodeContainsMasked(code, 0xFFE0FC00, 0x0B000800));
+        try std.testing.expectEqual(!case.folds, testCodeContainsMasked(code, 0xFFFFFC00, 0x531E7400));
+    }
 }
