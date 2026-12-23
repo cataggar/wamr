@@ -543,6 +543,7 @@ fn vehHandler(info: *windows.EXCEPTION_POINTERS) callconv(.winapi) c_long {
         state.?.trap_occurred.store(true, .seq_cst);
         state.?.last_trap_code.store(code, .seq_cst);
         if (code == 0xC00000FD) {
+            noteTrapReason(.stack_overflow);
             // Stack overflow: restore the full saved context so we
             // resume at the RtlCaptureContext site on a healthy stack.
             // Using trapLongjmp here is fragile because it would run
@@ -853,6 +854,15 @@ const TrapDecodeFrame = struct {
 
 pub const TrapReason = enum(u8) {
     unknown,
+    /// The `unreachable` instruction, or a check that shares its helper: a null
+    /// or mismatched indirect call, or an out-of-bounds table access.
+    unreachable_or_invalid_table_use,
+    integer_divide_by_zero,
+    integer_overflow,
+    invalid_conversion_to_integer,
+    stack_overflow,
+    /// An import failed without running guest code that trapped.
+    host_import_failed,
     out_of_bounds_memory,
     unaligned_atomic,
     fuel_exhausted,
@@ -945,15 +955,9 @@ const FuelCallScope = struct {
     fn enter(inst: *AotInstance, vmctx: *VmCtx) RuntimeError!FuelCallScope {
         const active = inst.fuel_metered and inst.globals_active_calls == 1;
         if (active) {
-            if (inst.cancel_requested.load(.acquire)) {
-                inst.last_trap_reason.store(@backingInt(TrapReason.timed_out), .release);
-                return error.WasmTrap;
-            }
+            if (inst.cancel_requested.load(.acquire)) return refuseCall(inst, .timed_out);
             if (inst.sandbox_fuel) |fuel| {
-                if (fuel == 0) {
-                    inst.last_trap_reason.store(@backingInt(TrapReason.fuel_exhausted), .release);
-                    return error.WasmTrap;
-                }
+                if (fuel == 0) return refuseCall(inst, .fuel_exhausted);
                 @atomicStore(u32, &vmctx.cancel_flag, fuel, .release);
             } else {
                 // 0 = unmetered in zero-safe hosted fuel polls.
@@ -1066,6 +1070,77 @@ fn isTrapCatching() bool {
 fn noteTrapReason(reason: TrapReason) void {
     const state = activeAotCallState() orelse return;
     state.trap_reason.store(@backingInt(reason), .release);
+}
+
+/// Why the last guest call made by the running import call ended, if it trapped.
+/// A nested call returns its trap as an error, so the host frames between two
+/// guest frames release what they hold; `trapFromImport` then ends the caller's
+/// call for the same reason. Thread-local because a host frame may run the
+/// nested call in another execution context.
+const NestedTrap = struct { reason: TrapReason, cancelled: bool = false };
+threadlocal var nested_trap: ?NestedTrap = null;
+
+/// Import dispatchers call this before the import runs, so that `trapFromImport`
+/// only sees traps from guest calls the import itself made.
+pub fn enterImportCall() void {
+    nested_trap = null;
+}
+
+pub fn nestedCallTrapped() bool {
+    return nested_trap != null;
+}
+
+/// The import of the running guest instance that is bound to `address`.
+pub fn activeImport(address: usize) ?aot_loader.AotImportDesc {
+    const inst = currentActiveInstance() orelse return null;
+    const index = for (inst.host_functions, 0..) |function, i| {
+        if (function != null and @intFromPtr(function.?) == address) break i;
+    } else return null;
+    var functions: usize = 0;
+    for (inst.module.imports) |import| {
+        if (import.kind != .function) continue;
+        if (functions == index) return import;
+        functions += 1;
+    }
+    return null;
+}
+
+/// End the guest call that is waiting for an import that failed. The unwind
+/// skips the frame of the caller, which must have nothing left to release.
+pub fn trapFromImport() noreturn {
+    const cause = nested_trap orelse NestedTrap{ .reason = .host_import_failed };
+    nested_trap = null;
+    noteTrapReason(cause.reason);
+    if (cause.cancelled) {
+        if (activeAotCallState()) |state| state.cancel_unwind.store(true, .release);
+    }
+    if (isTrapCatching()) trapLongjmp();
+    std.debug.print("wasm trap: import call failed ({s})\n", .{@tagName(cause.reason)});
+    std.process.exit(2);
+}
+
+/// Settle a guest call after its trap unwound to the guarded entry point.
+fn finishTrappedCall(
+    inst: *AotInstance,
+    context: *execution_context.ThreadExecutionContext,
+    state: *AotCallState,
+) error{ ThreadCancelled, WasmTrap } {
+    state.trap_catching.store(false, .seq_cst);
+    const cancelled = state.cancel_unwind.load(.acquire);
+    if (!cancelled) context.markTrap();
+    if (comptime windows_trap_supported) {
+        if (state.last_trap_code.load(.seq_cst) == 0xC00000FD) resetStackGuardPage();
+    }
+    inst.last_trap_reason.store(state.trap_reason.load(.acquire), .release);
+    nested_trap = .{ .reason = lastTrapReason(inst), .cancelled = cancelled };
+    return if (cancelled) error.ThreadCancelled else error.WasmTrap;
+}
+
+/// Refuse to start a guest call whose budget or deadline is already used up.
+fn refuseCall(inst: *AotInstance, reason: TrapReason) error{WasmTrap} {
+    inst.last_trap_reason.store(@backingInt(reason), .release);
+    nested_trap = .{ .reason = reason };
+    return error.WasmTrap;
 }
 
 /// Install the calling AOT instance's diagnostic identity. Caller is
@@ -1317,6 +1392,7 @@ fn printTrapWithPc(kind: []const u8, loc: TrapPcLocation) void {
 /// returns `error.WasmTrap`. Otherwise prints a diagnostic and exits.
 pub fn aotTrapUnreachable(vmctx: *VmCtx) callconv(.c) noreturn {
     _ = vmctx;
+    noteTrapReason(.unreachable_or_invalid_table_use);
     const loc = decodeTrapReturnAddress(@returnAddress());
     if (isTrapCatching()) trapLongjmp();
     printTrapWithPc("unreachable", loc);
@@ -1325,6 +1401,7 @@ pub fn aotTrapUnreachable(vmctx: *VmCtx) callconv(.c) noreturn {
 
 pub fn aotTrapIntDivZero(vmctx: *VmCtx) callconv(.c) noreturn {
     _ = vmctx;
+    noteTrapReason(.integer_divide_by_zero);
     const loc = decodeTrapReturnAddress(@returnAddress());
     if (isTrapCatching()) trapLongjmp();
     printTrapWithPc("integer divide by zero", loc);
@@ -1333,6 +1410,7 @@ pub fn aotTrapIntDivZero(vmctx: *VmCtx) callconv(.c) noreturn {
 
 pub fn aotTrapIntOverflow(vmctx: *VmCtx) callconv(.c) noreturn {
     _ = vmctx;
+    noteTrapReason(.integer_overflow);
     const loc = decodeTrapReturnAddress(@returnAddress());
     if (isTrapCatching()) trapLongjmp();
     printTrapWithPc("integer overflow", loc);
@@ -1341,6 +1419,7 @@ pub fn aotTrapIntOverflow(vmctx: *VmCtx) callconv(.c) noreturn {
 
 pub fn aotTrapInvalidConversion(vmctx: *VmCtx) callconv(.c) noreturn {
     _ = vmctx;
+    noteTrapReason(.invalid_conversion_to_integer);
     const loc = decodeTrapReturnAddress(@returnAddress());
     if (isTrapCatching()) trapLongjmp();
     printTrapWithPc("invalid conversion to integer", loc);
@@ -3658,6 +3737,18 @@ pub fn lastTrapReason(inst: *const AotInstance) TrapReason {
     return @fromBackingInt(@intCast(inst.last_trap_reason.load(.acquire)));
 }
 
+/// The reason in words, for messages.
+pub fn trapReasonText(reason: TrapReason) []const u8 {
+    return switch (reason) {
+        inline else => |tag| comptime blk: {
+            var words = @tagName(tag)[0..].*;
+            std.mem.replaceScalar(u8, &words, '_', ' ');
+            const text = words;
+            break :blk &text;
+        },
+    };
+}
+
 pub fn findExportFuncType(inst: *const AotInstance, func_idx: u32) ?*const aot_loader.AotFuncType {
     return functionTypeForIndex(inst.module, func_idx);
 }
@@ -4207,36 +4298,16 @@ pub fn callFunc(inst: *AotInstance, func_idx: u32, comptime Result: type) Runtim
         _ = SetThreadStackGuarantee(&guarantee);
         aot_call_state.trap_catching.store(true, .seq_cst);
         RtlCaptureContext(&aot_call_state.saved_ctx);
-        if (aot_call_state.trap_occurred.load(.seq_cst)) {
-            aot_call_state.trap_catching.store(false, .seq_cst);
-            const cancelled = aot_call_state.cancel_unwind.load(.acquire);
-            if (!cancelled) call_thread_context.markTrap();
-            if (aot_call_state.last_trap_code.load(.seq_cst) == 0xC00000FD) {
-                resetStackGuardPage();
-            }
-            inst.last_trap_reason.store(
-                aot_call_state.trap_reason.load(.acquire),
-                .release,
-            );
-            return if (cancelled) error.ThreadCancelled else error.WasmTrap;
-        }
+        if (aot_call_state.trap_occurred.load(.seq_cst)) return finishTrappedCall(inst, call_thread_context, &aot_call_state);
     }
     if (comptime posix_trap_supported) {
         ensurePosixTrapHandlerInstalled();
         aot_call_state.trap_occurred.store(false, .seq_cst);
         aot_call_state.trap_catching.store(true, .seq_cst);
-        if (trap_jmp.capture(&aot_call_state.posix_trap_buf) != 0) {
-            aot_call_state.trap_catching.store(false, .seq_cst);
-            const cancelled = aot_call_state.cancel_unwind.load(.acquire);
-            if (!cancelled) call_thread_context.markTrap();
-            inst.last_trap_reason.store(
-                aot_call_state.trap_reason.load(.acquire),
-                .release,
-            );
-            return if (cancelled) error.ThreadCancelled else error.WasmTrap;
-        }
+        if (trap_jmp.capture(&aot_call_state.posix_trap_buf) != 0) return finishTrappedCall(inst, call_thread_context, &aot_call_state);
     }
     const result = func_ptr(vmctx);
+    nested_trap = null;
     if (comptime windows_trap_supported) {
         aot_call_state.trap_catching.store(false, .seq_cst);
     }
@@ -4805,29 +4876,17 @@ pub fn runGuardedAotCall(
         _ = SetThreadStackGuarantee(&guarantee);
         aot_call_state.trap_catching.store(true, .seq_cst);
         RtlCaptureContext(&aot_call_state.saved_ctx);
-        if (aot_call_state.trap_occurred.load(.seq_cst)) {
-            aot_call_state.trap_catching.store(false, .seq_cst);
-            const cancelled = aot_call_state.cancel_unwind.load(.acquire);
-            if (!cancelled) call_thread_context.markTrap();
-            if (aot_call_state.last_trap_code.load(.seq_cst) == 0xC00000FD) resetStackGuardPage();
-            inst.last_trap_reason.store(aot_call_state.trap_reason.load(.acquire), .release);
-            return if (cancelled) error.ThreadCancelled else error.WasmTrap;
-        }
+        if (aot_call_state.trap_occurred.load(.seq_cst)) return finishTrappedCall(inst, call_thread_context, &aot_call_state);
     }
     if (comptime posix_trap_supported) {
         ensurePosixTrapHandlerInstalled();
         aot_call_state.trap_occurred.store(false, .seq_cst);
         aot_call_state.trap_catching.store(true, .seq_cst);
-        if (trap_jmp.capture(&aot_call_state.posix_trap_buf) != 0) {
-            aot_call_state.trap_catching.store(false, .seq_cst);
-            const cancelled = aot_call_state.cancel_unwind.load(.acquire);
-            if (!cancelled) call_thread_context.markTrap();
-            inst.last_trap_reason.store(aot_call_state.trap_reason.load(.acquire), .release);
-            return if (cancelled) error.ThreadCancelled else error.WasmTrap;
-        }
+        if (trap_jmp.capture(&aot_call_state.posix_trap_buf) != 0) return finishTrappedCall(inst, call_thread_context, &aot_call_state);
     }
 
     invoke_fn(addr, vmctx, ctx);
+    nested_trap = null;
 
     if (comptime windows_trap_supported) aot_call_state.trap_catching.store(false, .seq_cst);
     if (comptime posix_trap_supported) aot_call_state.trap_catching.store(false, .seq_cst);

@@ -195,7 +195,7 @@ test "exception ops: trap reason and payload" {
         try std.testing.expectEqual(@as(i64, -2), @as(i64, @bitCast(vmctx.exception_params[2])));
 
         try std.testing.expectError(error.WasmTrap, h.callValues(h.findFuncExport("unreachable").?, &args, &results));
-        try std.testing.expectEqual(.unknown, aot_runtime.lastTrapReason(h.inst));
+        try std.testing.expectEqual(.unreachable_or_invalid_table_use, aot_runtime.lastTrapReason(h.inst));
     }
 }
 

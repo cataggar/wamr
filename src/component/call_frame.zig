@@ -176,6 +176,8 @@ pub const AotFrame = struct {
     results_heap: bool = false,
     result_cursor: usize = 0,
     allocator: Allocator,
+    /// Set when the last `executeCore` failed.
+    last_error: ?aot_runtime.ScalarCallError = null,
 
     pub fn init(ai: *aot_runtime.AotInstance, allocator: Allocator) AotFrame {
         return .{
@@ -183,6 +185,18 @@ pub const AotFrame = struct {
             .args = .empty,
             .arg_types = .empty,
             .allocator = allocator,
+        };
+    }
+
+    /// Why the last `executeCore` failed, or null if whoever set the limit, the
+    /// deadline or the exit code reports it.
+    pub fn trapDescription(self: *const AotFrame) ?[]const u8 {
+        const err = self.last_error orelse return null;
+        if (err == error.ThreadCancelled) return null;
+        if (err != error.WasmTrap) return @errorName(err);
+        return switch (aot_runtime.lastTrapReason(self.ai)) {
+            .unknown, .fuel_exhausted, .timed_out => null,
+            else => |reason| aot_runtime.trapReasonText(reason),
         };
     }
 
@@ -337,7 +351,10 @@ pub const AotFrame = struct {
             result_types,
             active_args,
             results_out,
-        ) catch return error.TrapInCoreFunction;
+        ) catch |err| {
+            self.last_error = err;
+            return error.TrapInCoreFunction;
+        };
 
         // Reset args for the next call (e.g. a subsequent post_return).
         self.inline_arg_len = 0;

@@ -1,0 +1,196 @@
+//! A trap or a failed import that is reached through another core module or
+//! component must end the call of every guest that waits for it, for the reason
+//! of the innermost trap, and must leave no call state behind.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const wamr = @import("wamr");
+const aot_harness = @import("aot_harness.zig");
+
+const aot_compile = wamr.component_aot_compile;
+const aot_runtime = wamr.aot_runtime;
+const config = wamr.config;
+const executor = wamr.component_executor;
+const ComponentInstance = wamr.component_instance.ComponentInstance;
+const InterfaceValue = wamr.canonical_abi.InterfaceValue;
+const TrapReason = aot_runtime.TrapReason;
+
+const cores_wasm = @embedFile("cross_core_trap_cores");
+const components_wasm = @embedFile("cross_core_trap_components");
+
+const Mode = struct { name: []const u8, options: aot_compile.PrecompileOptions };
+const modes = [_]Mode{
+    .{ .name = "aot", .options = .{} },
+    .{ .name = "jit", .options = .{ .pass_preset = .fast } },
+} ++ (if (builtin.cpu.arch == .x86_64) [_]Mode{
+    .{ .name = "baseline", .options = .{ .jit_tier = .baseline } },
+    .{ .name = "tiered", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1 } },
+} else [_]Mode{}) ++ (if (config.lazy_jit) [_]Mode{
+    .{ .name = "lazy", .options = .{ .pass_preset = .fast, .lazy_jit = true } },
+} else [_]Mode{});
+
+const Fixture = struct {
+    arena: *std.heap.ArenaAllocator,
+    precompiled: aot_compile.InMemoryPrecompiled,
+    inst: *ComponentInstance,
+
+    fn init(bytes: []const u8, options: aot_compile.PrecompileOptions) !Fixture {
+        const gpa = std.testing.allocator;
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        errdefer gpa.destroy(arena);
+        arena.* = .init(gpa);
+        errdefer arena.deinit();
+        var self = Fixture{
+            .arena = arena,
+            .precompiled = try aot_compile.precompileComponentInMemory(gpa, bytes, options),
+            .inst = undefined,
+        };
+        errdefer self.precompiled.deinit();
+        const component = try arena.allocator().create(wamr.component_types.Component);
+        component.* = try wamr.component_loader.load(bytes, arena.allocator());
+        var instantiation = self.precompiled.instantiationOptions();
+        instantiation.aot_only = true;
+        self.inst = try wamr.component_instance.instantiateWithOptions(component, gpa, instantiation);
+        errdefer self.inst.deinit();
+        try self.inst.linkImports(.empty);
+        return self;
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.inst.deinit();
+        self.precompiled.deinit();
+        self.arena.deinit();
+        std.testing.allocator.destroy(self.arena);
+    }
+
+    fn call(self: *Fixture, name: []const u8) !u32 {
+        var buffer: [32]u8 = undefined;
+        const path = if (self.inst.sub_instances.len > 0)
+            try std.fmt.bufPrint(&buffer, "t:c/c/{s}", .{name})
+        else
+            name;
+        var results: [1]InterfaceValue = undefined;
+        try executor.callComponentFunc(self.inst, path, &.{}, &results, std.testing.allocator);
+        return results[0].u32;
+    }
+};
+
+/// The core instance that sets the global "after" when it continues.
+fn caller(inst: *const ComponentInstance) *aot_runtime.AotInstance {
+    const owner = if (inst.sub_instances.len > 0) inst.sub_instances[1].? else inst;
+    return owner.core_instances[owner.core_instances.len - 1].aot_inst.?;
+}
+
+fn after(ai: *const aot_runtime.AotInstance) i32 {
+    return ai.globals[ai.module.findExport("after", .global).?.index].value.i32;
+}
+
+fn expectNoActiveCall(inst: *const ComponentInstance) !void {
+    for (inst.core_instances) |entry| if (entry.aot_inst) |ai| {
+        try std.testing.expectEqual(0, ai.globals_active_calls);
+        try std.testing.expectEqual(@intFromPtr(&ai.thread_context), ai.vmctx.thread_context);
+        try std.testing.expect(ai.thread_context.backend_context == null);
+    };
+    for (inst.sub_instances) |sub| if (sub) |child| {
+        try std.testing.expect(child.may_leave);
+        try expectNoActiveCall(child);
+    };
+    try std.testing.expect(wamr.execution_context.current() == null);
+}
+
+fn expectTrap(fixture: *Fixture, name: []const u8, reason: TrapReason) !void {
+    try std.testing.expectError(error.TrapInCoreFunction, fixture.call(name));
+    const ai = caller(fixture.inst);
+    try std.testing.expectEqual(reason, aot_runtime.lastTrapReason(ai));
+    try std.testing.expectEqual(0, after(ai));
+    try expectNoActiveCall(fixture.inst);
+}
+
+const Case = struct { []const u8, TrapReason };
+
+fn expectTraps(bytes: []const u8, cases: []const Case) !void {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    for (modes) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{mode.name});
+        {
+            var fixture = try Fixture.init(bytes, mode.options);
+            defer fixture.deinit();
+            for (0..3) |_| try std.testing.expectEqual(7, try fixture.call("ok"));
+            try std.testing.expectEqual(1, after(caller(fixture.inst)));
+            try expectNoActiveCall(fixture.inst);
+        }
+        for (cases) |case| {
+            errdefer std.debug.print("export {s}\n", .{case[0]});
+            var fixture = try Fixture.init(bytes, mode.options);
+            defer fixture.deinit();
+            try expectTrap(&fixture, case[0], case[1]);
+        }
+    }
+}
+
+test "a trap in a sibling core module ends the caller's call" {
+    try expectTraps(cores_wasm, &.{
+        .{ "unreachable", .unreachable_or_invalid_table_use },
+        .{ "void", .unreachable_or_invalid_table_use },
+        .{ "null", .unreachable_or_invalid_table_use },
+        .{ "div", .integer_divide_by_zero },
+        .{ "load", .out_of_bounds_memory },
+        .{ "wide", .integer_divide_by_zero },
+        .{ "nested", .integer_divide_by_zero },
+        .{ "table", .unreachable_or_invalid_table_use },
+        .{ "ref", .unreachable_or_invalid_table_use },
+        .{ "throw", .uncaught_exception },
+    });
+}
+
+test "a sibling import that cannot be linked traps when it is called" {
+    try expectTraps(cores_wasm, &.{
+        .{ "pair", .host_import_failed },
+        .{ "takes-ref", .host_import_failed },
+    });
+}
+
+test "a trap in another component ends the caller's call" {
+    try expectTraps(components_wasm, &.{
+        .{ "div", .integer_divide_by_zero },
+        // Raised in the caller's own realloc while the result is lowered.
+        .{ "string", .unreachable_or_invalid_table_use },
+        .{ "bad-string", .host_import_failed },
+    });
+}
+
+test "fuel and cancellation in a sibling core module end the caller's call" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    for (modes) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{mode.name});
+        {
+            var options = mode.options;
+            options.fuel_points = true;
+            var fixture = try Fixture.init(cores_wasm, options);
+            defer fixture.deinit();
+            fixture.inst.prepareSandboxRun(1000);
+            try expectTrap(&fixture, "spin", .fuel_exhausted);
+        }
+        var options = mode.options;
+        options.cancel_points = true;
+        var fixture = try Fixture.init(cores_wasm, options);
+        defer fixture.deinit();
+        fixture.inst.core_instances[1].aot_inst.?.requestCancel();
+        try expectTrap(&fixture, "spin", .timed_out);
+    }
+}
+
+test "a trapped core instance has consistent state" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    var fixture = try Fixture.init(cores_wasm, .{});
+    defer fixture.deinit();
+    try expectTrap(&fixture, "nested", .integer_divide_by_zero);
+    for (fixture.inst.core_instances[1..]) |entry| {
+        const ai = entry.aot_inst.?;
+        var results: [1]aot_runtime.ScalarResult = undefined;
+        const ok = aot_runtime.findExportFunc(ai, "ok").?;
+        _ = try aot_runtime.callFuncScalar(ai, ok, &.{}, &.{.i32}, &.{}, &results);
+        try std.testing.expectEqual(7, results[0].i32);
+        try std.testing.expectEqual(TrapReason.unknown, aot_runtime.lastTrapReason(ai));
+    }
+}

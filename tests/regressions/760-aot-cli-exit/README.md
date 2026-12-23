@@ -30,9 +30,8 @@ mirroring the existing `aotProcExit` precedent at
 `src/runtime/aot/host_bridge.zig:464` for raw-WASIp1 `proc_exit`.
 
 When the TLS is *not* set (a contract violation by a future raiser of
-`error.WasiExit`) the catch arm falls through to the historical
-sentinel/warn-once path so the bug surfaces rather than silently
-exiting with code 0.
+`error.WasiExit`) the import counts as failed and ends the guest call, so
+the bug surfaces rather than silently exiting with code 0.
 
 ## Fixtures
 

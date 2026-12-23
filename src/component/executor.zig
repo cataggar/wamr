@@ -4,7 +4,7 @@
 //! 1. Look up the exported function and its canon lift options
 //! 2. Lower component-level args into core Wasm values (or linear memory)
 //! 3. Execute the core function via the interpreter
-//! 4. Lift core results back to component-level values
+//! 4. Lift core s back to component-level values
 //! 5. Execute post-return if defined
 //!
 //! See: https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md
@@ -1599,46 +1599,8 @@ fn callComponentFuncByLocalWithHostTaskContext(
     };
 
     // 5b. Call the core function
-    frame.executeCore(CoreFuncIdxLocal.from(exported.core_func_idx), &.{}, core_result_types) catch {
-        switch (frame) {
-            .interp => |f| if (f.env.host_trap) |ht| {
-                // Suppress the diagnostic when this trap is actually a
-                // `wasi:cli/exit.{exit, exit-with-code}` unwind — that's
-                // normal control flow (the host code is already stashed on
-                // `WasiCliAdapter.exit_code`), not a real error (issue
-                // #436 / #448).
-                const is_wasi_exit = std.mem.eql(u8, ht.err_name, "WasiExit");
-                if (!is_wasi_exit) {
-                    std.debug.print("[component trap] core_func_idx={d}", .{ht.core_func_idx});
-                    if (ht.component_func_idx != std.math.maxInt(u32))
-                        std.debug.print(" component_func_idx={d}", .{ht.component_func_idx});
-                    if (ht.import_module_name.len > 0 or ht.import_field_name.len > 0)
-                        std.debug.print(
-                            " import='{s}.{s}'",
-                            .{ ht.import_module_name, ht.import_field_name },
-                        );
-                    std.debug.print(
-                        " stage={s} error={s}\n",
-                        .{ @tagName(ht.stage), ht.err_name },
-                    );
-                }
-            },
-            .aot => {},
-        }
-        const mut_owner_on_trap: *ComponentInstance = @constCast(owner_inst);
-        const had_shared_trap = mut_owner_on_trap.threads.hasSharedTrap();
-        if (comptime config.lib_wasi_threads) {
-            if (mut_owner_on_trap.threads.hasActiveSharedThreads()) {
-                mut_owner_on_trap.thread_manager.signalTrap();
-            }
-        }
-        const coop_trap = mut_owner_on_trap.threads.joinCoopWorkers(mut_owner_on_trap.allocator);
-        const shared_trap = mut_owner_on_trap.threads.joinSharedThreads();
-        if (had_shared_trap or shared_trap != null or coop_trap != null) {
-            return error.Trap;
-        }
-        return error.TrapInCoreFunction;
-    };
+    frame.executeCore(CoreFuncIdxLocal.from(exported.core_func_idx), &.{}, core_result_types) catch
+        return endTrappedLift(owner_inst, &frame, "component trap", exported.core_func_idx);
 
     // 6. Lift results
     var result_ptr_for_post_return: u32 = 0;
@@ -1669,6 +1631,8 @@ fn callComponentFuncByLocalWithHostTaskContext(
         }
     }
 
+    errdefer for (out_results[0..result_types.len]) |result| result.deinit(allocator);
+
     // Drain any queued `.ready` explicit component threads before post-return.
     const mut_owner: *ComponentInstance = @constCast(owner_inst);
     const active_thread_ctx = execution_context.current();
@@ -1697,6 +1661,42 @@ fn callComponentFuncByLocalWithHostTaskContext(
         }
         frame.executeCore(pr_idx, &.{}, &.{}) catch {};
     }
+}
+
+/// Report why a core function of a lift trapped, and stop the threads that the
+/// component started.
+fn endTrappedLift(
+    owner_inst: *const ComponentInstance,
+    frame: *const CallFrame,
+    what: []const u8,
+    core_func_idx: u32,
+) ExecutionError {
+    switch (frame.*) {
+        .interp => |f| if (f.env.host_trap) |ht| {
+            // `wasi:cli/exit` unwinds this way too. That is not an error, and
+            // the host has recorded the exit code (#436 / #448).
+            if (!std.mem.eql(u8, ht.err_name, "WasiExit")) {
+                std.debug.print("[{s}] core_func_idx={d}", .{ what, ht.core_func_idx });
+                if (ht.component_func_idx != std.math.maxInt(u32))
+                    std.debug.print(" component_func_idx={d}", .{ht.component_func_idx});
+                if (ht.import_module_name.len > 0 or ht.import_field_name.len > 0)
+                    std.debug.print(" import='{s}.{s}'", .{ ht.import_module_name, ht.import_field_name });
+                std.debug.print(" stage={s} error={s}\n", .{ @tagName(ht.stage), ht.err_name });
+            }
+        },
+        .aot => |f| if (f.trapDescription()) |reason| {
+            std.debug.print("[{s}] core_func_idx={d} error={s}\n", .{ what, core_func_idx, reason });
+        },
+    }
+    const owner: *ComponentInstance = @constCast(owner_inst);
+    const had_shared_trap = owner.threads.hasSharedTrap();
+    if (comptime config.lib_wasi_threads) {
+        if (owner.threads.hasActiveSharedThreads()) owner.thread_manager.signalTrap();
+    }
+    const coop_trap = owner.threads.joinCoopWorkers(owner.allocator);
+    const shared_trap = owner.threads.joinSharedThreads();
+    if (had_shared_trap or shared_trap != null or coop_trap != null) return error.Trap;
+    return error.TrapInCoreFunction;
 }
 
 /// Map a single-flat-slot interface result type to its core wasm
@@ -1931,41 +1931,8 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
         .aot => |f| resolveAotCoreFuncResults(f.ai, exported.core_func_idx) orelse
             return error.InvalidFuncType,
     };
-    frame.executeCore(CoreFuncIdxLocal.from(exported.core_func_idx), &.{}, core_result_types) catch {
-        switch (frame) {
-            .interp => |f| if (f.env.host_trap) |ht| {
-                const is_wasi_exit = std.mem.eql(u8, ht.err_name, "WasiExit");
-                if (!is_wasi_exit) {
-                    std.debug.print("[async-lifted trap] core_func_idx={d}", .{ht.core_func_idx});
-                    if (ht.component_func_idx != std.math.maxInt(u32))
-                        std.debug.print(" component_func_idx={d}", .{ht.component_func_idx});
-                    if (ht.import_module_name.len > 0 or ht.import_field_name.len > 0)
-                        std.debug.print(
-                            " import='{s}.{s}'",
-                            .{ ht.import_module_name, ht.import_field_name },
-                        );
-                    std.debug.print(
-                        " stage={s} error={s}\n",
-                        .{ @tagName(ht.stage), ht.err_name },
-                    );
-                }
-            },
-            .aot => {},
-        }
-        const mut_owner_on_trap: *ComponentInstance = @constCast(owner_inst);
-        const had_shared_trap = mut_owner_on_trap.threads.hasSharedTrap();
-        if (comptime config.lib_wasi_threads) {
-            if (mut_owner_on_trap.threads.hasActiveSharedThreads()) {
-                mut_owner_on_trap.thread_manager.signalTrap();
-            }
-        }
-        const coop_trap = mut_owner_on_trap.threads.joinCoopWorkers(mut_owner_on_trap.allocator);
-        const shared_trap = mut_owner_on_trap.threads.joinSharedThreads();
-        if (had_shared_trap or shared_trap != null or coop_trap != null) {
-            return error.Trap;
-        }
-        return error.TrapInCoreFunction;
-    };
+    frame.executeCore(CoreFuncIdxLocal.from(exported.core_func_idx), &.{}, core_result_types) catch
+        return endTrappedLift(owner_inst, &frame, "async-lifted trap", exported.core_func_idx);
 
     // Spec: with `callback` set, the core fn leaves a packed status i32
     // on the stack; otherwise (stackful async) it returns no value. We
@@ -10926,22 +10893,13 @@ pub fn componentTrampoline(env_opaque: *anyopaque, ctx_opaque: ?*anyopaque) core
 /// On the interpreter path that error unwinds Zig-style to
 /// `runLoadedComponent`'s catch arm (`wasi_cli_adapter.zig:24145`), which
 /// reads `adapter.exit_code` and produces a normal `RunOutcome`. On the
-/// AOT path the C-ABI dispatcher used to translate that into a generic
-/// `status=1` failure — `genericDispatcher` then wrote the post-#714
-/// `0xdeaddeaddeaddead` sentinel into the guest's return slot, the
-/// wit-bindgen WASIp1 → preview2 adapter saw a value where `exit` was
-/// supposed to have unwound, and `unreachable executed at adapter line
-/// 2335: host exit implementation didn't exit!` SIGSEGV'd the host
-/// after a successful run.
+/// AOT path a C-ABI dispatcher sits between the host function and the guest.
 ///
-/// Match `aotProcExit`'s precedent at `src/runtime/aot/host_bridge.zig:464`
-/// for raw-WASIp1 `proc_exit`: when the TLS is set, terminate the host
-/// process with the requested code directly. When it isn't set (which
-/// would mean a contract violation in some future `error.WasiExit`
-/// raiser), fall through to the existing sentinel/warn-once path so
-/// the bug surfaces rather than masquerading as a silent exit-0 —
-/// returning `true` tells the caller "we handled it" only when the
-/// process is about to be replaced anyway (i.e. never).
+/// Match `aotProcExit`'s precedent in `src/runtime/aot/host_bridge.zig` for
+/// raw-WASIp1 `proc_exit`: when the TLS is set, terminate the host process with
+/// the requested code directly. When it isn't set (which would mean a contract
+/// violation in some future `error.WasiExit` raiser), the import counts as
+/// failed and ends the guest call.
 fn handleWasiExitFromAotDispatch() void {
     if (wasi_cli_adapter.takePendingWasiExitCode()) |code| {
         std.process.exit(@intCast(code & 0xff));
@@ -11229,7 +11187,7 @@ fn dispatchAotCrossInstance(
         ctx.result_types,
         args_buf[0..ctx.param_types.len],
         &results_buf,
-    ) catch return error.TrapInCoreFunction;
+    ) catch |err| return if (aot_runtime.nestedCallTrapped()) error.TrapInCoreFunction else err;
 
     if (ctx.result_types.len == 0) return 0;
     return switch (ctx.result_types[0]) {
@@ -11556,7 +11514,7 @@ pub export fn wamrAotDispatchTrapStub(
         const label_ptr: *const [*:0]const u8 = @ptrCast(@alignCast(ctx_opaque));
         std.debug.print("[aot-dispatch] trap-stub fired for unbridged import '{s}' (#662 follow-up)\n", .{label_ptr.*});
     }
-    return .{ .status = 1, .value = 0 };
+    return .{ .status = 1, .value = 0, .err_name = "the import could not be linked" };
 }
 
 fn traceCanonValue(mem: ?[]const u8, val: InterfaceValue) void {
@@ -11980,9 +11938,7 @@ fn liftAotDispatcherArg(
     // ABI flattens into multiple slots (type_idx, record, tuple, variant,
     // option, result, flags). Without the compound coverage every
     // canon.lower import carrying a compound param lands in the old
-    // `else` arm and rejects with `UnsupportedSignature` — silently
-    // collapsed to `return 0` by `genericDispatcher`
-    // (`host_trampolines.zig:175`). Issue #707.
+    // `else` arm and rejects with `UnsupportedSignature`. Issue #707.
     const slot_count = abi.flattenCount(registry, t);
     if (slot_count == 0) return error.UnsupportedSignature;
     if (reg_index.* + slot_count > lowered_param_types.len) return error.UnsupportedSignature;
@@ -12014,8 +11970,7 @@ fn liftAotDispatcherArg(
     // `.record`, `.tuple`, `.flags`, plus all `.type_idx` reifications
     // (including `.list`). The `canonical_abi.liftFlatReg` copy falls
     // back to `liftFlat` for `.record/.tuple/.flags` and returns
-    // `CompoundNeedsRegistry` — which would silently zero-return to
-    // the guest through `genericDispatcher`. Issue #707.
+    // `CompoundNeedsRegistry`. Issue #707.
     const r = liftFlatReg(cell_buf[0..cells_used], t, registry, allocator) catch return error.UnsupportedSignature;
     return r.val;
 }
@@ -12062,8 +12017,7 @@ fn lowerAotDispatcherResult(
         // `coreFlatSlotType`). Without this arm any canon.lower import
         // returning a typedef-bound compound (e.g. an exported
         // `result<unit, error-code>` alias) rejects with
-        // `UnsupportedSignature` and silently zero-returns to the guest
-        // via `genericDispatcher` (`host_trampolines.zig:175`). Issue #707.
+        // `UnsupportedSignature`. Issue #707.
         .type_idx => |idx| blk: {
             const td = registry.get(idx) orelse return error.UnsupportedSignature;
             const reified: ctypes.ValType = switch (td) {

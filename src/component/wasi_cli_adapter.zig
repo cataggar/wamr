@@ -66,15 +66,9 @@ const tls = @import("tls");
 //
 // Under the AOT host-import dispatchers
 // (`executor.wamrAotDispatchComponentTrampoline{,Aot}`) the C calling
-// convention can't propagate a Zig error back to the AOT codegen caller —
-// historically the catch arm returned `status=1` and `genericDispatcher`
-// wrote the post-#714 `0xdeaddeaddeaddead` sentinel into the guest's
-// return slot. The wit-bindgen-generated `wasi:cli/exit.exit` lift then
-// saw a value where the call was supposed to have unwound, tripping
-// `unreachable executed at adapter line 2335: host exit implementation
-// didn't exit!` in the WASIp1 → preview2 adapter and SIGSEGV'ing the host.
+// convention can't propagate a Zig error back to the AOT codegen caller.
 //
-// Fix: `cliExit` / `cliExitWithCode` pin the code in this thread-local
+// `cliExit` / `cliExitWithCode` pin the code in this thread-local
 // before returning; the AOT dispatcher reads (and clears) it on
 // `error.WasiExit` and calls `std.process.exit` directly. Raw-WASIp1
 // `aotProcExit` instead unwinds through the call-local trap state when one is

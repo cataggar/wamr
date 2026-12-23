@@ -2503,7 +2503,7 @@ pub const ComponentInstance = struct {
             aot_runtime.callFunc(entry.inst, entry.start_idx, void) catch |err| {
                 std.debug.print(
                     "[component init trap] aot start_func={d} error={s}\n",
-                    .{ entry.start_idx, @errorName(err) },
+                    .{ entry.start_idx, if (err == error.WasmTrap) aot_runtime.trapReasonText(aot_runtime.lastTrapReason(entry.inst)) else @errorName(err) },
                 );
                 return inst_mod.InstantiationError.StartFunctionFailed;
             };
