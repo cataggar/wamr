@@ -435,13 +435,37 @@ pub fn forwardingHostFnCall(
         }
         effective_args = buf;
     }
-    try callComponentFuncByLocal(ctx.owner, ctx.local, effective_args, out_results, allocator);
-    if (have_types) {
-        try rewriteResultsBackToCallerTyped(ci, @constCast(ctx.owner), out_results, ctx.result_types, ctx.registry, allocator);
-    } else {
-        try rewriteResultsBackToCaller(ci, @constCast(ctx.owner), out_results, allocator);
-    }
+    try callComponentFuncByLocalWithHostTaskContext(
+        ctx.owner,
+        ctx.local,
+        effective_args,
+        out_results,
+        .{ .caller = ci, .context = execution_context.current(), .forwarding = ctx, .typed = have_types },
+        null,
+        allocator,
+    );
 }
+
+/// The component that a call returns to. Its copy of the results has to exist
+/// before the callee's post-return function runs, because that frees them.
+const ResultReceiver = struct {
+    caller: *ComponentInstance,
+    /// Where the caller's `realloc` option is found.
+    context: ?*execution_context.ThreadExecutionContext,
+    forwarding: *const ForwardingHostFnCtx,
+    typed: bool,
+
+    fn take(self: ResultReceiver, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        const callee: *ComponentInstance = @constCast(self.forwarding.owner);
+        var scope: ?execution_context.ActiveScope = if (self.context) |context| context.enter() else null;
+        defer if (scope) |*active| active.deinit();
+        if (self.typed) {
+            try rewriteResultsBackToCallerTyped(self.caller, callee, results, self.forwarding.result_types, self.forwarding.registry, allocator);
+        } else {
+            try rewriteResultsBackToCaller(self.caller, callee, results, allocator);
+        }
+    }
+};
 
 /// Mirror of the arg-side marshaling block in `forwardingHostFnCall`,
 /// applied to the results returned by `callComponentFuncByLocal`.
@@ -1296,6 +1320,7 @@ pub fn callComponentFuncWithHostTaskContext(
         flat.local,
         args,
         out_results,
+        null,
         host_task_context,
         allocator,
     );
@@ -1390,6 +1415,7 @@ pub fn callComponentFuncByLocal(
         args,
         out_results,
         null,
+        null,
         allocator,
     );
 }
@@ -1399,6 +1425,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
     exported: ComponentInstance.ExportedFunc.Local,
     args: []const InterfaceValue,
     out_results: []InterfaceValue,
+    receiver: ?ResultReceiver,
     host_task_context: ?*anyopaque,
     allocator: Allocator,
 ) ExecutionError!void {
@@ -1655,6 +1682,8 @@ fn callComponentFuncByLocalWithHostTaskContext(
         taskManagerFor(active_thread_ctx),
         allocator,
     );
+
+    if (receiver) |to| to.take(out_results, allocator) catch |err| return resultLiftFailed(exported.core_func_idx, err);
 
     // 7. Post-return callback
     if (resolved_post_return_idx) |pr_idx| {
