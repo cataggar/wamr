@@ -25,6 +25,8 @@ const modes = [_]Mode{
 } ++ (if (builtin.cpu.arch == .x86_64) [_]Mode{
     .{ .name = "baseline", .options = .{ .jit_tier = .baseline } },
     .{ .name = "tiered", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1 } },
+    // Every loop moves into optimized code when it starts.
+    .{ .name = "osr", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1, .osr = .force } },
 } else [_]Mode{}) ++
     // Like `wamr run`, which compiles components lazily on x86_64 only.
     (if (config.lazy_jit and builtin.cpu.arch == .x86_64) [_]Mode{
@@ -136,6 +138,11 @@ fn expectTraps(bytes: []const u8, cases: []const Case) !void {
             var fixture = try Fixture.init(bytes, mode.options);
             defer fixture.deinit();
             try expectTrap(&fixture, case[0], case[1]);
+            if (mode.options.osr == .force and std.mem.eql(u8, case[0], "loop")) {
+                for (fixture.inst.core_instances[1..]) |entry| {
+                    try std.testing.expectEqual(1, entry.aot_inst.?.tiering.osr.transfers.load(.monotonic));
+                }
+            }
         }
     }
 }
@@ -149,6 +156,7 @@ test "a trap in a sibling core module ends the caller's call" {
         .{ "load", .out_of_bounds_memory },
         .{ "wide", .integer_divide_by_zero },
         .{ "nested", .integer_divide_by_zero },
+        .{ "loop", .integer_divide_by_zero },
         .{ "table", .unreachable_or_invalid_table_use },
         .{ "ref", .unreachable_or_invalid_table_use },
         .{ "throw", .uncaught_exception },
@@ -211,7 +219,7 @@ test "a trapped core instance has consistent state" {
 test "the interpreter does not enter a trapped component again either" {
     if (comptime !config.interp) return error.SkipZigTest;
     for ([_]struct { []const u8, []const []const u8 }{
-        .{ cores_wasm, &.{ "div", "nested", "table" } },
+        .{ cores_wasm, &.{ "div", "nested", "loop", "table" } },
         .{ components_wasm, &.{ "div", "post", "string", "bad-string" } },
     }) |fixture_cases| {
         for (fixture_cases[1]) |name| {
