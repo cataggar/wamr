@@ -126,6 +126,8 @@ pub const TableEntry = struct {
     elem_type: types.ValType,
     min: u32,
     max: ?u32,
+    /// The function that every element refers to at first; none if they are null.
+    initial_function: ?u32 = null,
 };
 
 pub const GlobalEntry = struct {
@@ -402,9 +404,10 @@ pub fn emit(
     }
 
     // Section 15: locally-defined tables (#681). Wire format mirrors the
-    // imported-table tail in section 8:
-    //   elem_type (u8), min (u32 LE), has_max (u8), max (u32 LE if has_max).
-    // Richer TableType fields (`elem_tidx`, `init_expr`, `is_table64`) are
+    // imported-table tail in section 8, with an initial value:
+    //   elem_type (u8), min (u32 LE), flags (u8: 1 max, 2 initial function),
+    //   max (u32 LE if flagged), initial function (u32 LE if flagged).
+    // The other TableType fields (`elem_tidx`, `is_table64`) are
     // intentionally not round-tripped — imported tables don't carry them
     // either, and the AOT runtime ignores them when allocating tables.
     if (tables) |tbl_list| {
@@ -415,12 +418,9 @@ pub fn emit(
             for (tbl_list) |t| {
                 try tmp.append(allocator, @backingInt(t.elem_type));
                 try appendU32Le(&tmp, allocator, t.min);
-                if (t.max) |max| {
-                    try tmp.append(allocator, 1);
-                    try appendU32Le(&tmp, allocator, max);
-                } else {
-                    try tmp.append(allocator, 0);
-                }
+                try tmp.append(allocator, @as(u8, @intFromBool(t.max != null)) | @as(u8, if (t.initial_function != null) 2 else 0));
+                if (t.max) |max| try appendU32Le(&tmp, allocator, max);
+                if (t.initial_function) |index| try appendU32Le(&tmp, allocator, index);
             }
             try emitSection(allocator, &buf, 15, tmp.items);
         }

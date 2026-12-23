@@ -164,6 +164,14 @@ test "globals of a module that imports one" {
     for ([_]i32{ 3, -5, 5, 3, 7 }, 0..) |expected, i| try std.testing.expectEqual(expected, try instance.call(@intCast(i)));
 }
 
+test "tables with an initial value" {
+    // The segment comes after it.
+    try expectElements(
+        \\(table 1 funcref) (table $t 5 funcref (ref.func $seven))
+        \\(elem (table $t) (i32.const 4) func $eight)
+    , null);
+}
+
 test "initializers that cannot be computed are refused" {
     inline for (.{
         .{ error.UnsupportedElementSegment, "(import \"e\" \"r\" (global $r funcref)) (table 1 funcref) (elem (i32.const 0) funcref (global.get $r))" },
@@ -175,6 +183,7 @@ test "initializers that cannot be computed are refused" {
         .{ error.UnsupportedDataSegmentOffset, "(memory i64 1) (data (i64.const 0) \"x\")" },
         .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"r\" (global $r funcref)) (global funcref (global.get $r))" },
         .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"a\" (global $a i32)) (global i32 (i32.mul (global.get $a) (global.get $a)))" },
+        .{ error.UnsupportedTableInitializer, "(import \"e\" \"r\" (global $r funcref)) (table 1 funcref (global.get $r))" },
         .{ error.UnsupportedDataSegmentOffset, "(import \"e\" \"a\" (global $a i32)) (import \"e\" \"b\" (global $b i32)) (memory 1) (data (offset (i32.add (global.get $a) (global.get $b))) \"x\")" },
     }) |case| {
         const wasm = try assemble("(module " ++ case[1] ++ ")");

@@ -750,11 +750,13 @@ fn parseTableSection(reader: *BinaryReader, section_size: u32, module: *AotModul
     for (0..count) |i| {
         const elem_type: types.ValType = @fromBackingInt(@intCast(try reader.readByte()));
         const min = try reader.readU32Le();
-        const has_max = try reader.readByte();
-        const max: ?u64 = if (has_max != 0) @as(u64, try reader.readU32Le()) else null;
+        const flags = try reader.readByte();
+        if (flags > 3) return error.InvalidSection;
+        const max: ?u64 = if (flags & 1 != 0) @as(u64, try reader.readU32Le()) else null;
         tbl_types[i] = .{
             .elem_type = elem_type,
             .limits = .{ .min = min, .max = max },
+            .init_expr = if (flags & 2 != 0) .{ .ref_func = try reader.readU32Le() } else null,
         };
     }
 

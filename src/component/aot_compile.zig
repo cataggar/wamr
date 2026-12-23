@@ -59,6 +59,7 @@ pub const PrecompileError = control.Error || error{
     UnsupportedDataSegmentOffset,
     UnsupportedElementSegment,
     UnsupportedGlobalInitializer,
+    UnsupportedTableInitializer,
     UnsupportedNativeFeature,
     UnsupportedOptions,
 };
@@ -1605,16 +1606,17 @@ pub fn emitModuleToCwasm(
         }) catch return error.OutOfMemory;
     }
 
+    const initial_values: initializers.Values = try .init(ea, module);
     var table_entries: std.ArrayList(emit_aot.TableEntry) = .empty;
     for (module.tables) |t| {
         table_entries.append(ea, .{
             .elem_type = t.elem_type,
             .min = @intCast(t.limits.min),
             .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .initial_function = try initial_values.tableFunction(t),
         }) catch return error.OutOfMemory;
     }
 
-    const initial_values: initializers.Values = try .init(ea, module);
     var data_segs: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
     for (module.data_segments) |seg| {
         data_segs.append(ea, try initial_values.dataEntry(seg)) catch return error.OutOfMemory;

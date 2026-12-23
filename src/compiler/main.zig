@@ -647,11 +647,19 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     // (e.g. wit-component's `(table $imports)`) unallocated at runtime.
     var table_entries: std.ArrayList(emit_aot.TableEntry) = .empty;
     defer table_entries.deinit(allocator);
-    for (module.tables) |t| {
+    for (module.tables, 0..) |t, table_idx| {
+        const initial_function = initial_values.tableFunction(t) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedTableInitializer => {
+                std.debug.print("Error: table {d} has an unsupported initial value\n", .{table_idx});
+                std.process.exit(1);
+            },
+        };
         try table_entries.append(allocator, .{
             .elem_type = t.elem_type,
             .min = @intCast(t.limits.min),
             .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .initial_function = initial_function,
         });
     }
 

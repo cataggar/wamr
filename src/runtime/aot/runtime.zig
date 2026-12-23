@@ -4031,6 +4031,9 @@ pub fn mapTrackedExecutableCode(code: []const u8) RuntimeError!LazyCompiledFunc 
 pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
     const module = inst.module;
     const total_funcs = module.import_function_count + module.func_count;
+    for (module.tables) |table| {
+        if (table.init_expr) |initial| if (initial.ref_func >= total_funcs) return error.InvalidElementFunction;
+    }
     for (module.elem_segments) |seg| {
         for (seg.func_indices) |index| {
             if (index != std.math.maxInt(u32) and index >= total_funcs) return error.InvalidElementFunction;
@@ -4149,30 +4152,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
             return error.OutOfMemory;
         const native_table = tbl.native_backing;
 
-        if (tbl_size > 0) {
-            // `0xFFFFFFFF` is a null element; zero its slot.
-            for (module.elem_segments) |seg| {
-                if (seg.offset == .passive) continue;
-                if (seg.table_idx != 0) continue;
-                const start = seg.offset.resolve(inst.globals).?;
-                for (seg.func_indices, 0..) |func_idx, j| {
-                    const dst = start + @as(u32, @intCast(j));
-                    try tbl.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
-                        types.TableElement.nullForType(tbl.table_type.elem_type)
-                    else
-                        .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
-                    if (func_idx == std.math.maxInt(u32)) {
-                        native_table[dst] = 0;
-                        if (dst < tbl.type_backing.len) tbl.type_backing[dst] = 0;
-                    } else {
-                        native_table[dst] = func_addrs[func_idx];
-                        if (dst < tbl.type_backing.len and func_idx < inst.func_sig_ids.len) {
-                            tbl.type_backing[dst] = inst.func_sig_ids[func_idx];
-                        }
-                    }
-                }
-            }
-        }
+        try initializeTable(inst, func_addrs, 0);
         inst.func_table = native_table;
     }
 
@@ -4208,29 +4188,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                 tbl_i.resizeAotBacking(inst.allocator, sz) catch
                     return error.OutOfMemory;
                 const backing = tbl_i.native_backing;
-                if (sz > 0) {
-                    for (module.elem_segments) |seg| {
-                        if (seg.offset == .passive) continue;
-                        if (seg.table_idx != idx) continue;
-                        const start = seg.offset.resolve(inst.globals).?;
-                        for (seg.func_indices, 0..) |func_idx, j| {
-                            const dst = start + @as(u32, @intCast(j));
-                            try tbl_i.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
-                                types.TableElement.nullForType(tbl_i.table_type.elem_type)
-                            else
-                                .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
-                            if (func_idx == std.math.maxInt(u32)) {
-                                backing[dst] = 0;
-                                if (dst < tbl_i.type_backing.len) tbl_i.type_backing[dst] = 0;
-                            } else {
-                                backing[dst] = func_addrs[func_idx];
-                                if (dst < tbl_i.type_backing.len and func_idx < inst.func_sig_ids.len) {
-                                    tbl_i.type_backing[dst] = inst.func_sig_ids[func_idx];
-                                }
-                            }
-                        }
-                    }
-                }
+                try initializeTable(inst, func_addrs, idx);
                 extra[idx - 1] = backing;
                 info[idx] = .{
                     .ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0,
@@ -4246,6 +4204,37 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
     }
 
     try subscribeVmCtxToTables(inst);
+}
+
+/// Gives a table its initial value, if it has one, and applies the active segments for it.
+fn initializeTable(inst: *AotInstance, func_addrs: []const usize, index: usize) RuntimeError!void {
+    const module = inst.module;
+    const table = inst.tables[index];
+    const imported = module.importedTables().len;
+    if (index >= imported and index - imported < module.tables.len) {
+        if (module.tables[index - imported].init_expr) |initial| {
+            for (0..table.elements.len) |i| try initializeElement(inst, func_addrs, table, i, initial.ref_func);
+        }
+    }
+    for (module.elem_segments) |seg| {
+        if (seg.offset == .passive or seg.table_idx != index) continue;
+        const start: usize = seg.offset.resolve(inst.globals).?;
+        for (seg.func_indices, start..) |func_idx, i| try initializeElement(inst, func_addrs, table, i, func_idx);
+    }
+}
+
+fn initializeElement(inst: *AotInstance, func_addrs: []const usize, table: *types.TableInstance, i: usize, func_idx: u32) RuntimeError!void {
+    const is_null = func_idx == std.math.maxInt(u32);
+    try table.writeInitialization(i, if (is_null)
+        types.TableElement.nullForType(table.table_type.elem_type)
+    else
+        .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
+    table.native_backing[i] = if (is_null) 0 else func_addrs[func_idx];
+    if (i >= table.type_backing.len) return;
+    if (is_null)
+        table.type_backing[i] = 0
+    else if (func_idx < inst.func_sig_ids.len)
+        table.type_backing[i] = inst.func_sig_ids[func_idx];
 }
 
 /// Call an AOT-compiled function by index.

@@ -205,6 +205,14 @@ pub const Values = struct {
         }
         return entries;
     }
+
+    /// The function that every element of a table refers to at first, or null if they are null.
+    pub fn tableFunction(self: Values, table: types.TableType) error{ OutOfMemory, UnsupportedTableInitializer }!?u32 {
+        return switch (try self.evaluate(table.init_expr orelse return null)) {
+            .function => |function| function,
+            else => error.UnsupportedTableInitializer,
+        };
+    }
 };
 
 fn readImmediate(comptime T: type, code: []const u8, ip: *usize) ?T {
