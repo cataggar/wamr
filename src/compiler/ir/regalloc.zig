@@ -1176,13 +1176,9 @@ pub fn coalesceMovesWithInterfere(
             const moving_ridx = ridx_map.get(moving_vreg) orelse return false;
             const moving_range = rngs[moving_ridx];
 
-            const to_alloc_idx_opt: ?u8 = blk: {
-                for (rset.alloc_regs, 0..) |p, i| {
-                    if (p == to_reg) break :blk @intCast(i);
-                }
-                break :blk null;
-            };
-            const to_alloc_idx = to_alloc_idx_opt orelse return false;
+            const to_alloc_idx: u8 = for (rset.alloc_regs, 0..) |p, i| {
+                if (p == to_reg) break @intCast(i);
+            } else return false;
 
             if (!regSafeForRange(to_alloc_idx, moving_vreg, moving_range.start, moving_range.end, clobs)) return false;
 
@@ -1190,7 +1186,10 @@ pub fn coalesceMovesWithInterfere(
             for (to_list_ptr.items) |iv| {
                 if (iv.vreg == moving_vreg) continue;
                 if (allow_partner_overlap and iv.vreg == partner_vreg) continue;
-                if (iv.start < moving_range.end and moving_range.start < iv.end) {
+                // Values defined together conflict even if one is never read:
+                // a parallel copy still writes it, in either order.
+                const defined_together = iv.start == moving_range.start;
+                if (defined_together or (iv.start < moving_range.end and moving_range.start < iv.end)) {
                     if (allow_partner_overlap) {
                         if (hook_opt) |hook| {
                             if (!try hook.checkFn(hook.ctx, moving_vreg, iv.vreg)) continue;
@@ -2765,4 +2764,3 @@ test "coalesceMovesWithInterfere: multi-hop web coalesces non-interfering overla
     try std.testing.expectEqual(@as(u32, 1), n);
     try std.testing.expectEqual(Allocation{ .reg = 2 }, result.get(2).?);
 }
-

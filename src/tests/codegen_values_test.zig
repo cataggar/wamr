@@ -140,3 +140,26 @@ test "AOT values: a product added to itself" {
         \\(assert_return (invoke "twice" (i64.const -7) (i64.const 3)) (i64.const -42))
     );
 }
+
+test "AOT values: copies whose results are never read" {
+    // The outer loop runs once, which leaves copies into $i, $j and $k behind.
+    try expectScriptPasses("dead-copies",
+        \\(module
+        \\  (func (export "run") (param $x i64) (result i64)
+        \\    (local $a i64) (local $i i32) (local $j i64) (local $k i64) (local $s i64) (local $n i32)
+        \\    (local.set $a (i64.clz (local.get $x)))
+        \\    (block $out (loop $outer
+        \\      (local.set $n (i32.const 3))
+        \\      (loop $l
+        \\        (local.set $s (i64.add (i64.mul (local.get $s) (i64.const 10)) (local.get $a)))
+        \\        (local.set $a (i64.add (local.get $a) (i64.const 1)))
+        \\        (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\      (br_if $out (i32.const 1))
+        \\      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        \\      (local.set $j (i64.sub (local.get $j) (i64.const 1)))
+        \\      (local.set $k (i64.sub (local.get $k) (i64.const 1)))
+        \\      (br_if $outer (i64.eq (i64.extend_i32_u (local.get $i)) (i64.mul (local.get $k) (local.get $j))))))
+        \\    (local.get $s)))
+        \\(assert_return (invoke "run" (i64.const 65535)) (i64.const 5340))
+    );
+}
