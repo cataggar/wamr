@@ -4869,14 +4869,15 @@ fn emitCalleeSaveRestore(code: *emit.CodeBuffer, callee_save_base: u32) ![callee
         code.peepholeBarrier();
         return offs;
     }
-    // Large frame (#916): mirror `emitCalleeSaveStore`. tmp0 (x16) is dead
-    // at the epilogue — the return value is already staged in x0/x1/v0.
+    // Large frame (#916): mirror `emitCalleeSaveStore`, but with tmp1 (x17):
+    // a tail call holds its target in tmp0 here. The return value or the
+    // arguments are already staged in their registers.
     code.peepholeBarrier();
-    try frameAddr(code, RegMap.tmp0, callee_save_base);
+    try frameAddr(code, RegMap.tmp1, callee_save_base);
     for (callee_saved_regs, 0..) |r, i| {
         code.peepholeBarrier();
         offs[i] = code.len();
-        try code.ldrImm(r, RegMap.tmp0, @intCast(i));
+        try code.ldrImm(r, RegMap.tmp1, @intCast(i));
     }
     code.peepholeBarrier();
     return offs;
@@ -4930,11 +4931,12 @@ fn emitCalleeSaveRestoreTracked(code: *emit.CodeBuffer, fctx: *FuncCompileCtx) !
             return;
         }
         code.peepholeBarrier();
-        try frameAddr(code, RegMap.tmp0, fctx.callee_save_base);
+        // tmp0 may hold the target of a tail call.
+        try frameAddr(code, RegMap.tmp1, fctx.callee_save_base);
         var slot_idx: u12 = 0;
         for (callee_saved_regs, 0..) |r, i| {
             if (((mask >> @intCast(i)) & 1) == 0) continue;
-            try code.ldrImm(r, RegMap.tmp0, slot_idx);
+            try code.ldrImm(r, RegMap.tmp1, slot_idx);
             slot_idx += 1;
         }
         code.peepholeBarrier();

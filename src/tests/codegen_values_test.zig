@@ -8,6 +8,7 @@
 const std = @import("std");
 
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
+const expectModesPass = @import("trap_order_test.zig").expectModesPass;
 
 test "AOT values: i32.popcnt ignores the upper half of its register" {
     try expectScriptPasses("popcnt",
@@ -205,5 +206,18 @@ test "AOT values: cmpxchg whose replacement shares a register with the result" {
         \\  "\01\07\07\01\03\72\75\6e\00\00\0a\31\02\0e\00\41\00\20\00\10\01\1a\41\00\29\03\00\0b\20\01\01\7e"
         \\  "\20\00\29\03\08\21\02\20\02\20\00\20\02\20\01\fe\49\03\00\a7\20\00\28\02\10\6a\ad\7e\0b")
         \\(assert_return (invoke "run" (i64.const 5)) (i64.const 5))
+    );
+}
+
+test "AOT values: tail calls out of a frame beyond the short offsets" {
+    // The interpreter's stack in these tests is too small for that many locals.
+    try expectModesPass(&.{.aot}, std.testing.allocator, "large-frame-tail-call", comptime "(module\n" ++
+        \\  (type $t (func (param i64 i64) (result i64)))
+        \\  (table funcref (elem $f))
+        \\  (func $f (type $t) (i64.sub (local.get 0) (local.get 1)))
+    ++ "\n(func (export \"indirect\") (param i64) (result i64) (local" ++ repeat(" i64", 4100) ++ ")\n" ++
+        \\    (local.set 4000 (i64.mul (local.get 0) (i64.const 3)))
+        \\    (return_call_indirect (type $t) (local.get 4000) (local.get 0) (i32.const 0))))
+        \\(assert_return (invoke "indirect" (i64.const 21)) (i64.const 42))
     );
 }
