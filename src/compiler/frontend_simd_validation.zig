@@ -69,13 +69,18 @@ pub fn popValidated(stack: *std.ArrayList(ir.VReg)) ir.VReg {
     return stack.pop() orelse unreachable;
 }
 
-fn lookupVRegType(ir_func: *const ir.IrFunction, hint_block: ir.BlockId, vreg: ir.VReg) ?ir.IrType {
+pub fn lookupVRegType(ir_func: *const ir.IrFunction, hint_block: ir.BlockId, vreg: ir.VReg) ?ir.IrType {
+    const def = findDef(ir_func, hint_block, vreg) orelse return null;
+    return def.resultType();
+}
+
+fn findDef(ir_func: *const ir.IrFunction, hint_block: ir.BlockId, vreg: ir.VReg) ?ir.Inst {
     if (hint_block < ir_func.blocks.items.len) {
         const insts = ir_func.blocks.items[hint_block].instructions.items;
         var index = insts.len;
         while (index > 0) {
             index -= 1;
-            if (insts[index].dest == vreg) return insts[index].type;
+            if (insts[index].dest == vreg) return insts[index];
         }
     }
     var block_index = ir_func.blocks.items.len;
@@ -86,7 +91,7 @@ fn lookupVRegType(ir_func: *const ir.IrFunction, hint_block: ir.BlockId, vreg: i
         var index = insts.len;
         while (index > 0) {
             index -= 1;
-            if (insts[index].dest == vreg) return insts[index].type;
+            if (insts[index].dest == vreg) return insts[index];
         }
     }
     return null;

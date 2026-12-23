@@ -13,6 +13,7 @@ const leb128 = @import("../shared/utils/leb128.zig");
 const threads_feature = @import("../threads_feature.zig");
 const control = @import("control.zig");
 const frontend_simd = @import("frontend_simd.zig");
+const lookupVRegType = @import("frontend_simd_validation.zig").lookupVRegType;
 const frontend_jobs = @import("frontend_jobs.zig");
 
 pub const LowerError = control.Error || error{
@@ -172,33 +173,6 @@ fn globalSlotSize(ty: ir.IrType) u32 {
     };
 }
 
-fn lookupVRegType(ir_func: *const ir.IrFunction, hint_block: ir.BlockId, vreg: ir.VReg) ?ir.IrType {
-    if (hint_block < ir_func.blocks.items.len) {
-        const insts = ir_func.blocks.items[hint_block].instructions.items;
-        var i: usize = insts.len;
-        while (i > 0) {
-            i -= 1;
-            if (insts[i].dest) |d| {
-                if (d == vreg) return insts[i].type;
-            }
-        }
-    }
-    var bi: usize = ir_func.blocks.items.len;
-    while (bi > 0) {
-        bi -= 1;
-        if (bi == hint_block) continue;
-        const insts = ir_func.blocks.items[bi].instructions.items;
-        var i: usize = insts.len;
-        while (i > 0) {
-            i -= 1;
-            if (insts[i].dest) |d| {
-                if (d == vreg) return insts[i].type;
-            }
-        }
-    }
-    return null;
-}
-
 fn alignForwardU32(value: u32, alignment: u32) u32 {
     std.debug.assert(alignment != 0 and (alignment & (alignment - 1)) == 0);
     return (value + alignment - 1) & ~(alignment - 1);
@@ -271,11 +245,11 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     for (wasm_module.globals) |g| {
         try global_types.append(allocator, valTypeToIr(g.global_type.val_type));
     }
+    // The module owns each slice from here on, also when lowering a function fails.
     const owned_types = try global_types.toOwnedSlice(allocator);
-    errdefer allocator.free(owned_types);
-
+    ir_module.global_types = owned_types;
     const offsets = try allocator.alloc(u32, owned_types.len);
-    errdefer allocator.free(offsets);
+    ir_module.global_offsets = offsets;
 
     var next: u32 = 0;
     for (owned_types, 0..) |ty, i| {
@@ -283,9 +257,6 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
         offsets[i] = next;
         next += globalSlotSize(ty);
     }
-
-    ir_module.global_types = owned_types;
-    ir_module.global_offsets = offsets;
     ir_module.global_storage_size = next;
 
     if (budget == null and try frontend_jobs.lowerFunctions(wasm_module, &ir_module, jobs)) return ir_module;
@@ -2458,7 +2429,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
         defer vreg_ty.deinit();
         for (ir_func.blocks.items) |blk| {
             for (blk.instructions.items) |inst| {
-                if (inst.dest) |d| try vreg_ty.put(d, inst.type);
+                if (inst.dest) |d| try vreg_ty.put(d, inst.resultType());
             }
         }
         // Locals carry their declared wasm type via local_get/local_set,
@@ -3017,6 +2988,27 @@ test "lower v128 globals preserve types and aligned wasm-flat layout" {
     try std.testing.expectEqual(@as(u32, 1), insts[3].op.global_set.idx);
 }
 
+test "a function that fails to lower frees the module's globals once" {
+    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
+    const func = types.WasmFunction{
+        .type_idx = 0,
+        .func_type = func_type,
+        .local_count = 0,
+        .locals = &.{},
+        .code = &.{0x0B},
+    };
+    const wasm_module = types.WasmModule{
+        .types = &.{func_type},
+        .globals = &.{.{
+            .global_type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr = .{ .i32_const = 0 },
+        }},
+        .functions = &.{func},
+    };
+    var budget: control.Control = .{ .remaining_polls = 2 };
+    try std.testing.expectError(error.CompileLimitExceeded, lowerModuleControlled(&wasm_module, std.testing.allocator, &budget, 1));
+}
+
 test "lower rejects out-of-range global indices" {
     const allocator = std.testing.allocator;
     const func_type = types.FuncType{ .params = &.{}, .results = &.{.i32} };
@@ -3449,6 +3441,47 @@ test "lower integer SIMD all_true opcodes produce i32" {
         try std.testing.expectEqual(ir.IrType.i32, inst.type);
     }
     try std.testing.expect(insts[11].op.ret != null);
+}
+
+test "lower selects between comparisons as i32" {
+    const allocator = std.testing.allocator;
+    const verifier = @import("ir/verifier.zig");
+
+    const func_type = types.FuncType{ .params = &.{.i64}, .results = &.{.i32} };
+    const wasm_module = types.WasmModule{
+        .types = &.{func_type},
+        .functions = &.{.{
+            .type_idx = 0,
+            .func_type = func_type,
+            .local_count = 0,
+            .locals = &.{},
+            .code = &.{
+                0x20, 0x00, 0x50, // (i64.eqz (local.get 0))
+                0x20, 0x00, 0x42, 0x01, 0x51, // (i64.eq (local.get 0) (i64.const 1))
+                0x20, 0x00, 0x50, // (i64.eqz (local.get 0))
+                0x1B, // select
+                0x20, 0x00, 0x50, // (i64.eqz (local.get 0))
+                0x20, 0x00, 0xB9, 0x20, 0x00, 0xB9, 0x63, // (f64.lt (f64.convert_i64_s ..) (..))
+                0x1C, 0x01, 0x7F, // select (result i32)
+                0x20, 0x00, 0x50, // (i64.eqz (local.get 0))
+                0x71, // i32.and
+                0x0B,
+            },
+        }},
+    };
+
+    var ir_module = try lowerModule(&wasm_module, allocator);
+    defer ir_module.deinit();
+    const func = &ir_module.functions.items[0];
+
+    var selects: usize = 0;
+    for (func.blocks.items[0].instructions.items) |inst| {
+        if (inst.op != .select) continue;
+        try std.testing.expectEqual(ir.IrType.i32, inst.type);
+        selects += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), selects);
+    try verifier.verifyFunction(func, 0, .paranoid, allocator);
 }
 
 test "lower integer SIMD bitmask opcodes produce i32" {

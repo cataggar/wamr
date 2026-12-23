@@ -1596,6 +1596,7 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     // Try full constant folding first.
                     if (maybe_lhs != null and maybe_rhs != null) {
                         if (evalBinOp(inst.op, maybe_lhs.?, maybe_rhs.?, inst.type)) |result| {
+                            inst.type = inst.resultType();
                             if (inst.type == .i64) {
                                 inst.op = .{ .iconst_64 = result };
                                 try constants.put(dest, result);
@@ -1626,6 +1627,7 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                     if (inst.dest) |d| {
                         try constants.put(d, result);
                         inst.op = .{ .iconst_32 = @truncate(result) };
+                        inst.type = .i32;
                         changed = true;
                     }
                 },
@@ -2730,22 +2732,15 @@ pub fn algebraicSimplify(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
                 .eq, .le_s, .le_u, .ge_s, .ge_u => |operands| {
                     const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
-                    // Match `constantFold` convention: width is `inst.type`.
-                    if (inst.type == .i64) {
-                        inst.op = .{ .iconst_64 = 1 };
-                    } else {
-                        inst.op = .{ .iconst_32 = 1 };
-                    }
+                    inst.op = .{ .iconst_32 = 1 };
+                    inst.type = .i32;
                     changed = true;
                 },
                 .ne, .lt_s, .lt_u, .gt_s, .gt_u => |operands| {
                     const bin = rewrites.resolvePair(operands);
                     if (bin.lhs != bin.rhs) continue;
-                    if (inst.type == .i64) {
-                        inst.op = .{ .iconst_64 = 0 };
-                    } else {
-                        inst.op = .{ .iconst_32 = 0 };
-                    }
+                    inst.op = .{ .iconst_32 = 0 };
+                    inst.type = .i32;
                     changed = true;
                 },
                 else => {},
@@ -14181,6 +14176,43 @@ test "deadLocalSetElimination: keeps set when local is read" {
     const changed = try deadLocalSetElimination(&func, allocator);
     try std.testing.expect(!changed);
     try std.testing.expectEqual(@as(usize, 4), block.instructions.items.len);
+}
+
+test "i64 comparisons fold to i32 constants" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 1, 1, 1);
+    defer func.deinit();
+    const block = func.getBlock(try func.newBlock());
+
+    const x = func.newVReg();
+    const one = func.newVReg();
+    try block.append(.{ .op = .{ .local_get = 0 }, .dest = x, .type = .i64 });
+    try block.append(.{ .op = .{ .iconst_64 = 1 }, .dest = one, .type = .i64 });
+    const comparisons = [_]ir.Inst.Op{
+        .{ .eq = .{ .lhs = one, .rhs = one } },
+        .{ .eqz = one },
+        .{ .le_u = .{ .lhs = x, .rhs = x } },
+        .{ .lt_s = .{ .lhs = x, .rhs = x } },
+    };
+    var sum = func.newVReg();
+    try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = sum });
+    for (comparisons) |op| {
+        const flag = func.newVReg();
+        const next = func.newVReg();
+        try block.append(.{ .op = op, .dest = flag, .type = .i64 });
+        try block.append(.{ .op = .{ .shl = .{ .lhs = sum, .rhs = flag } }, .dest = next });
+        sum = next;
+    }
+    try block.append(.{ .op = .{ .ret = sum } });
+
+    try std.testing.expect(try constantFold(&func, allocator));
+    try std.testing.expect(try algebraicSimplify(&func, allocator));
+    for ([_]i32{ 1, 0, 1, 0 }, 0..) |value, i| {
+        const inst = func.blocks.items[0].instructions.items[3 + 2 * i];
+        try std.testing.expectEqual(ir.IrType.i32, inst.type);
+        try std.testing.expectEqual(value, inst.op.iconst_32);
+    }
+    try verifier.verifyFunction(&func, 0, .paranoid, allocator);
 }
 
 test "constantFold: shl of constants" {
