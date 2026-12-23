@@ -14013,7 +14013,7 @@ test "compile: 2-arm scalar phi lowers to MOV-free path (copy-hint coalesced)" {
     try func.getBlock(b3).addPredecessor(b2);
 
     _ = try @import("../../ir/passes.zig").lowerPhisToLocals(&func, allocator);
-    _ = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, allocator);
+    _ = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, .aarch64, allocator);
 
     // After our lowering, the join block (b3) has NO local_get of the
     // synth — it was deleted; phi_dest is defined by parallel_copy
@@ -14088,7 +14088,7 @@ test "compile: phi-resolution end-to-end produces no per-arm frame round-trip" {
     try func.getBlock(b2).addPredecessor(b1);
 
     _ = try @import("../../ir/passes.zig").lowerPhisToLocals(&func, allocator);
-    _ = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, allocator);
+    _ = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, .aarch64, allocator);
 
     const code = try compileFunction(&func, allocator);
     defer allocator.free(code);
@@ -14149,7 +14149,7 @@ test "coalescePhiLocalsToParallelCopy: rejects loop phi live across loop exit (#
     try func.getBlock(b2).addPredecessor(b1);
 
     _ = try @import("../../ir/passes.zig").lowerPhisToLocals(&func, allocator);
-    const changed = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, allocator);
+    const changed = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, .aarch64, allocator);
 
     // The single phi is the lost-copy case → rejected → nothing coalesced.
     try std.testing.expect(!changed);
@@ -14197,7 +14197,7 @@ test "coalescePhiLocalsToParallelCopy: coalesces loop phi used only inside the l
     try func.getBlock(b2).addPredecessor(b1);
 
     _ = try @import("../../ir/passes.zig").lowerPhisToLocals(&func, allocator);
-    const changed = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, allocator);
+    const changed = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, .aarch64, allocator);
 
     // In-loop-only phi → safe → coalesced into parallel_copy(s).
     try std.testing.expect(changed);
@@ -14248,7 +14248,7 @@ test "coalescePhiLocalsToParallelCopy: coalesces loop phi when exit is from head
     try func.getBlock(b3).addPredecessor(b1);
 
     _ = try @import("../../ir/passes.zig").lowerPhisToLocals(&func, allocator);
-    const changed = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, allocator);
+    const changed = try @import("../../ir/passes.zig").coalescePhiLocalsToParallelCopy(&func, .aarch64, allocator);
 
     try std.testing.expect(changed);
     try std.testing.expectEqual(@as(u32, 2), countParallelCopies(&func));

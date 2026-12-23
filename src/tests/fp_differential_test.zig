@@ -245,6 +245,39 @@ test "fp differential: scalar floats and v128 values share the register bank" {
     , 8) ++ "(local.get $h))"));
 }
 
+test "fp differential: vector loop variables rotate, survive calls and are read after the loop" {
+    try expectAgreement(comptime testModule(
+        \\(func $rot (param $n i32) (param $x v128) (param $call i32) (result i64) (local $y v128) (local $z v128) (local $t v128) (local $old v128) (local $i i32) (local $h i64) (local $d f64)
+        \\  (local.set $y (i32x4.add (local.get $x) (v128.const i32x4 1 2 3 4)))
+        \\  (local.set $z (i64x2.sub (local.get $y) (v128.const i64x2 5 6)))
+        \\  (local.set $d (f64.const 1.5))
+        \\  (loop $l
+        \\    (local.set $old (local.get $z))
+        \\    (local.set $t (local.get $x)) (local.set $x (local.get $y)) (local.set $y (local.get $z)) (local.set $z (local.get $t))
+        \\    (local.set $x (i32x4.mul (local.get $x) (i32x4.splat (i32.add (local.get $i) (i32.const 3)))))
+        \\    (local.set $z (select (local.get $z) (local.get $old) (i32.and (local.get $i) (i32.const 1))))
+        \\    (if (local.get $call) (then (local.set $d (call $callee (local.get $d) (f32.const 0.5)))))
+        \\    (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        \\  (local.set $h (call $mixd (i64.const 0) (local.get $d)))
+    ++ "\n" ++ vectorDigest(&.{ "x", "y", "z", "old" }) ++
+        \\  (local.get $h))
+        \\(func (export "run") (result i64)
+        \\  (i64.xor (call $rot (i32.const 7) (v128.const i32x4 11 -12 13 -14) (i32.const 0))
+        \\    (i64.rotl (call $rot (i32.const 5) (v128.const i32x4 -21 22 -23 24) (i32.const 1)) (i64.const 1))))
+    ));
+}
+
+/// Mix both halves of each vector local into `$h`.
+fn vectorDigest(comptime names: []const []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (names) |name| for (0..2) |lane| {
+            out = out ++ std.fmt.comptimePrint("(local.set $h (call $mix (local.get $h) (i64x2.extract_lane {d} (local.get ${s}))))\n", .{ lane, name });
+        };
+        return out;
+    }
+}
+
 test "fp differential: min, max and copysign leave live integers alone" {
     // These once used rdx as an undeclared scratch register.
     try expectAgreement(comptime testModule("(func $f (param $a f64) (param $b f64) (param $c f32) (param $d f32) (result i64) (local $h i64)\n" ++

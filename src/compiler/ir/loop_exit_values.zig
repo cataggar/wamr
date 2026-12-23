@@ -134,7 +134,7 @@ fn findCandidates(func: *const ir.IrFunction, a: std.mem.Allocator) ![]Candidate
         for (pairs) |p| {
             const def = defs[p.src];
             if (def.count != 1 or def.block != b or def.constant or def.type != p.ty) continue;
-            if (p.ty == .v128 or taken[p.src]) continue;
+            if (taken[p.src]) continue;
             taken[p.src] = true;
             try list.append(a, .{ .value = p.src, .variable = p.dst, .block = @intCast(b) });
         }
