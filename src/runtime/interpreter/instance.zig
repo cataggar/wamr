@@ -161,9 +161,7 @@ fn instantiateImpl(
         return error.ImportResolutionFailed;
     }
 
-    var inst = allocator.create(types.ModuleInstance) catch return error.OutOfMemory;
-    errdefer allocator.destroy(inst);
-
+    const inst = allocator.create(types.ModuleInstance) catch return error.OutOfMemory;
     inst.* = .{
         .module = module,
         .memories = &.{},
@@ -171,18 +169,13 @@ fn instantiateImpl(
         .globals = &.{},
         .allocator = allocator,
     };
-    errdefer freeGcObjects(inst, allocator);
+    errdefer destroy(inst);
 
     if (import_ctx) |ctx| try checkImports(module, ctx);
 
     inst.memories = try allocateMemories(module, allocator, import_ctx, max_memory_pages);
-    errdefer freeMemories(inst.memories, allocator);
-
     inst.tables = try allocateTables(module, allocator, import_ctx, max_table_elements);
-    errdefer freeTables(inst.tables, allocator);
-
     inst.globals = try initializeGlobals(module, allocator, import_ctx, inst);
-    errdefer freeGlobals(inst.globals, allocator);
 
     // Store imported function references
     if (import_ctx) |ctx| {
@@ -200,6 +193,8 @@ fn instantiateImpl(
     if (module.import_function_count > 0) {
         const host_fns = allocator.alloc(?types.HostFn, module.import_function_count) catch return error.OutOfMemory;
         @memset(host_fns, null);
+        inst.host_functions = host_fns;
+        inst.owns_host_functions = true;
 
         const cross_mask: []const bool = if (import_ctx) |c| c.cross_instance_mask else &.{};
 
@@ -230,9 +225,6 @@ fn instantiateImpl(
             if (i < cross_mask.len and cross_mask[i]) continue;
             host_fns[i] = wasi_fn;
         }
-
-        inst.host_functions = host_fns;
-        inst.owns_host_functions = true;
     }
 
     for (module.tag_types) |type_idx| {
@@ -243,24 +235,7 @@ fn instantiateImpl(
         for (ctx.tags) |tag| if (tag.param_arity > types.max_exception_params) return error.TooManyTagParameters;
     }
 
-    // Allocate tags: imported tags + locally defined tags
-    const total_tags = module.import_tag_count + @as(u32, @intCast(module.tag_types.len));
-    if (total_tags > 0) {
-        inst.tags = allocator.alloc(*types.TagInstance, total_tags) catch return error.OutOfMemory;
-        // Imported tags: shared pointers from exporting instances
-        if (import_ctx) |ctx| {
-            for (ctx.tags, 0..) |t, i| {
-                inst.tags[i] = t;
-            }
-        }
-        // Locally defined tags: create new instances
-        for (module.tag_types, 0..) |type_idx, i| {
-            const tag = allocator.create(types.TagInstance) catch return error.OutOfMemory;
-            const arity: u32 = if (type_idx < module.types.len) @intCast(module.types[type_idx].params.len) else 0;
-            tag.* = .{ .param_arity = arity, .parameters = tagParameters(module, type_idx) };
-            inst.tags[module.import_tag_count + i] = tag;
-        }
-    }
+    inst.tags = try allocateTags(module, allocator, import_ctx);
 
     try applyTableInitExprs(module, inst.tables, inst, inst.globals);
     // Ordinary Wasm linking retains writes from segments preceding a trap.
@@ -287,16 +262,11 @@ fn instantiateImpl(
     // Cache evaluated element segment values (spec requires one-time evaluation)
     if (module.elements.len > 0) {
         inst.cached_elem_values = allocator.alloc(?[]types.Value, module.elements.len) catch return error.OutOfMemory;
+        @memset(inst.cached_elem_values, null);
         for (module.elements, 0..) |elem, seg_i| {
-            if (elem.elem_exprs.len == 0 and elem.func_indices.len == 0) {
-                inst.cached_elem_values[seg_i] = null;
-                continue;
-            }
+            if (elem.elem_exprs.len == 0 and elem.func_indices.len == 0) continue;
             const count = @max(elem.elem_exprs.len, elem.func_indices.len);
-            const vals = allocator.alloc(types.Value, count) catch {
-                inst.cached_elem_values[seg_i] = null;
-                continue;
-            };
+            const vals = allocator.alloc(types.Value, count) catch return error.OutOfMemory;
             for (0..count) |i| {
                 const si = @as(u32, @intCast(i));
                 if (elem.elem_exprs.len > si) {
@@ -425,8 +395,10 @@ pub fn destroy(inst: *types.ModuleInstance) void {
     if (inst.owns_host_func_entries and inst.host_func_entries.len > 0)
         allocator.free(inst.host_func_entries);
     // Free locally defined tags (imported tags are owned by their source instance)
-    for (inst.tags[inst.module.import_tag_count..]) |t| allocator.destroy(t);
-    if (inst.tags.len > 0) allocator.free(inst.tags);
+    if (inst.tags.len > 0) {
+        for (inst.tags[inst.module.import_tag_count..]) |t| allocator.destroy(t);
+        allocator.free(inst.tags);
+    }
     if (inst.dropped_elems.len > 0) allocator.free(inst.dropped_elems);
     if (inst.dropped_data.len > 0) allocator.free(inst.dropped_data);
     // Free cached element segment values
@@ -468,6 +440,28 @@ fn checkImports(module: *const types.WasmModule, ctx: ImportContext) Instantiati
 
 fn tagParameters(module: *const types.WasmModule, type_idx: u32) type_digest.Digest {
     return type_digest.ofParameters(module.types[type_idx].params, type_digest.ofSignature(module, type_idx));
+}
+
+/// The tags of the exporting instances, then new ones for those the module defines.
+fn allocateTags(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext) InstantiationError![]*types.TagInstance {
+    const imported: []const *types.TagInstance = if (import_ctx) |ctx| ctx.tags else &.{};
+    if (imported.len < module.import_tag_count) return error.ImportResolutionFailed;
+    const total = module.import_tag_count + module.tag_types.len;
+    if (total == 0) return &.{};
+    const tags = allocator.alloc(*types.TagInstance, total) catch return error.OutOfMemory;
+    @memcpy(tags[0..module.import_tag_count], imported[0..module.import_tag_count]);
+    var made: usize = module.import_tag_count;
+    errdefer {
+        for (tags[module.import_tag_count..made]) |tag| allocator.destroy(tag);
+        allocator.free(tags);
+    }
+    for (module.tag_types) |type_idx| {
+        const tag = allocator.create(types.TagInstance) catch return error.OutOfMemory;
+        tag.* = .{ .param_arity = @intCast(module.types[type_idx].params.len), .parameters = tagParameters(module, type_idx) };
+        tags[made] = tag;
+        made += 1;
+    }
+    return tags;
 }
 
 fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext, max_memory_pages: ?u32) InstantiationError![]*types.MemoryInstance {
@@ -1714,4 +1708,22 @@ test "instantiate: cross_instance_mask gates WASI auto-resolution (#448)" {
     try testing.expect(inst.host_functions[0] == null);
     try testing.expectEqual(@as(usize, 1), inst.import_functions.len);
     try testing.expectEqual(sibling, inst.import_functions[0].?.module_inst);
+}
+
+test "nothing is left when a module cannot be instantiated" {
+    const allocator = testing.allocator;
+    const nothing: types.FuncType = .{ .params = &.{}, .results = &.{} };
+    const array: types.FuncType = .{ .params = &.{}, .results = &.{}, .kind = .array, .field_types = &.{.i32}, .field_muts = &.{0} };
+    const module: types.WasmModule = .{
+        .types = &.{ nothing, array },
+        .imports = &.{.{ .module_name = "a", .field_name = "f", .kind = .function, .func_type_idx = 0 }},
+        .import_function_count = 1,
+        .tag_types = &.{0},
+        .memories = &.{.{ .limits = .{ .min = 0 } }},
+        .tables = &.{.{ .elem_type = .funcref, .limits = .{ .min = 1 } }},
+        // array.new_default with one element
+        .globals = &.{.{ .global_type = .{ .val_type = .nonfuncref, .mutability = .immutable, .type_idx = 1 }, .init_expr = .{ .bytecode = &.{ 0x41, 1, 0xFB, 7, 1 } } }},
+        .data_segments = &.{.{ .memory_idx = 0, .offset = .{ .i32_const = 0 }, .data = "a" }},
+    };
+    try testing.expectError(error.DataSegmentOutOfBounds, instantiate(&module, allocator));
 }
