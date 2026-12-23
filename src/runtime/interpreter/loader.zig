@@ -1362,13 +1362,6 @@ fn parseDataSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
 
 /// Load a Wasm module from binary data.
 pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.WasmModule {
-    const module = try loadValidated(data, allocator);
-    try validateModule(&module);
-    return module;
-}
-
-/// Like `load`, for data that `load` has accepted before: not validated again.
-pub fn loadValidated(data: []const u8, allocator: std.mem.Allocator) LoadError!types.WasmModule {
     var reader = BinaryReader{ .data = data };
 
     const magic = try reader.readFixedU32();
@@ -1387,12 +1380,16 @@ pub fn loadValidated(data: []const u8, allocator: std.mem.Allocator) LoadError!t
 
         // Enforce section ordering (custom sections can appear anywhere)
         if (section_id != 0) {
-            if (section_id > @backingInt(types.SectionId.tag)) return error.MalformedSectionId;
+            if (section_id > @backingInt(types.SectionId.tag)) {
+                return error.MalformedSectionId;
+            }
             // Tag section (13) and data count section (12) don't participate in strict ordering
             if (section_id != @backingInt(types.SectionId.tag) and
                 section_id != @backingInt(types.SectionId.data_count))
             {
-                if (last_section_id) |last| if (section_id <= last) return error.InvalidSectionOrder;
+                if (last_section_id) |last| {
+                    if (section_id <= last) return error.InvalidSectionOrder;
+                }
                 last_section_id = section_id;
             }
         }
@@ -1414,7 +1411,8 @@ pub fn loadValidated(data: []const u8, allocator: std.mem.Allocator) LoadError!t
                 canonicalizeTypeIndices(&module, allocator);
             },
             .import => {
-                module.imports = try parseImportSection(&reader, allocator, @intCast(module.types.len), &module.import_tag_count);
+                const tc: u32 = @intCast(module.types.len);
+                module.imports = try parseImportSection(&reader, allocator, tc, &module.import_tag_count);
                 for (module.imports) |imp| {
                     switch (imp.kind) {
                         .function => module.import_function_count += 1,
@@ -1481,6 +1479,8 @@ pub fn loadValidated(data: []const u8, allocator: std.mem.Allocator) LoadError!t
             }
         }
     }
+
+    try validateModule(&module);
 
     return module;
 }
