@@ -442,8 +442,7 @@ const V128RegCache = struct {
 
         const idx = try self.allocSlot2(code, v128_map, excluded_reg0, excluded_reg1);
         const off = try v128_map.get(vreg);
-        try frameAddr(code, RegMap.tmp0, off);
-        try code.ldrQ(regForSlot(idx), RegMap.tmp0);
+        try fp_emit.loadVector(code, regForSlot(idx), try v128Slot(code, off, RegMap.tmp0));
         self.slots[idx] = .{ .vreg = vreg, .dirty = false };
         return regForSlot(idx);
     }
@@ -5684,8 +5683,7 @@ fn compileInst(
             const offset = try localFrameOffset(fctx, idx);
             if (inst.type == .v128) {
                 const vt = try v128_cache.defineFresh(code, v128_map, dest, null);
-                try frameAddr(code, RegMap.tmp0, offset);
-                try code.ldrQ(vt, RegMap.tmp0);
+                try fp_emit.loadVector(code, vt, try v128Slot(code, offset, RegMap.tmp0));
             } else {
                 const info = try destBegin(reg_map, dest, RegMap.tmp0);
                 // Always 64-bit load: the slot stores the full 8 bytes, and a
@@ -5698,8 +5696,7 @@ fn compileInst(
             const offset = try localFrameOffset(fctx, ls.idx);
             if (localTypeAt(fctx.local_types, ls.idx) == .v128) {
                 const vt = try v128_cache.ensure(code, v128_map, ls.val, null);
-                try frameAddr(code, RegMap.tmp0, offset);
-                try code.strQ(vt, RegMap.tmp0);
+                try fp_emit.storeVector(code, vt, try v128Slot(code, offset, RegMap.tmp0));
             } else {
                 const src = try useInto(code, reg_map, ls.val, RegMap.tmp0);
                 try frameStore(code, src, offset);
@@ -5927,8 +5924,7 @@ fn storeV128SlotAbs(
     slot_off: u32,
     vt: u5,
 ) !void {
-    try frameAddr(code, RegMap.tmp0, slot_off);
-    try code.strQ(vt, RegMap.tmp0);
+    try fp_emit.storeVector(code, vt, try v128Slot(code, slot_off, RegMap.tmp0));
 }
 
 fn vregType(fctx: *const FuncCompileCtx, vreg: ir.VReg) ir.IrType {
@@ -6143,17 +6139,41 @@ fn emitV128Load(
     reg_map: *RegMap,
     v128_map: *V128StackMap,
     v128_cache: *V128RegCache,
-    fctx: *const FuncCompileCtx,
+    fctx: *FuncCompileCtx,
 ) !void {
     const dest = inst.dest orelse return;
     const dest_reg = try v128_cache.defineFresh(code, v128_map, dest, null);
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + 16;
-    if (elideBoundsCheck(fctx, ld.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, ld.base, ld.offset);
-    } else {
-        try emitMemAddr(code, reg_map, ld.base, ld.offset, end_offset);
+    try fp_emit.loadVector(code, dest_reg, try v128Address(code, reg_map, ld.base, ld.offset, end_offset, ld.bounds_known, fctx));
+}
+
+/// Operand of a vector access, folded as far as `LDR` and `STR` of a Q
+/// register allow. Compare `emitLoad`.
+fn v128Address(
+    code: *emit.CodeBuffer,
+    reg_map: *RegMap,
+    base: ir.VReg,
+    offset: u32,
+    end_offset: u64,
+    bounds_known: bool,
+    fctx: *FuncCompileCtx,
+) !fp_emit.Address {
+    const unchecked = elideBoundsCheck(fctx, bounds_known);
+    if (offset == 0 and unchecked and fctx.options.enable_mem_reg_offset and !fctx.has_memory64 and !fctx.has_shared_memory) {
+        const index = try useInto(code, reg_map, base, RegMap.tmp2);
+        if (index == RegMap.tmp2) fctx.cached_mem_index_vreg = null;
+        return .{ .index32 = .{ .base = .x20, .index = index } };
     }
-    try code.ldrQ(dest_reg, RegMap.tmp0);
+    const folded = scaledOffset(offset, 16);
+    try emitMemAddrImpl(code, reg_map, base, if (folded == null) offset else 0, end_offset, unchecked, fctx);
+    return .{ .scaled = .{ .base = RegMap.tmp0, .disp = folded orelse 0 } };
+}
+
+/// The frame slot of a vector.
+fn v128Slot(code: *emit.CodeBuffer, offset: u32, scratch: emit.Reg) !fp_emit.Address {
+    if (scaledOffset(offset, 16)) |disp| return .{ .scaled = .{ .base = .fp, .disp = disp } };
+    try frameAddr(code, scratch, offset);
+    return .{ .scaled = .{ .base = scratch, .disp = 0 } };
 }
 
 fn emitV128LoadSplat(
@@ -6284,16 +6304,11 @@ fn emitV128Store(
     reg_map: *RegMap,
     v128_map: *V128StackMap,
     v128_cache: *V128RegCache,
-    fctx: *const FuncCompileCtx,
+    fctx: *FuncCompileCtx,
 ) !void {
     const val_reg = try v128_cache.ensure(code, v128_map, st.val, null);
     const end_offset: u64 = if (st.checked_end > 0) st.checked_end else @as(u64, st.offset) + 16;
-    if (elideBoundsCheck(fctx, st.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, st.base, st.offset);
-    } else {
-        try emitMemAddr(code, reg_map, st.base, st.offset, end_offset);
-    }
-    try code.strQ(val_reg, RegMap.tmp0);
+    try fp_emit.storeVector(code, val_reg, try v128Address(code, reg_map, st.base, st.offset, end_offset, st.bounds_known, fctx));
 }
 
 fn emitV128StoreLane(
@@ -18803,8 +18818,11 @@ fn countQMemOps(code: []const u8) QMemOpCounts {
     var i: usize = 0;
     while (i + 4 <= code.len) : (i += 4) {
         const w = std.mem.readInt(u32, code[i..][0..4], .little);
-        if ((w & 0xFFFFFC00) == 0x3DC00000) counts.loads += 1;
-        if ((w & 0xFFFFFC00) == 0x3D800000) counts.stores += 1;
+        // Scaled offset, then register offset.
+        const scaled = w & 0xFFC00000;
+        const indexed = w & 0xFFE00C00;
+        if (scaled == 0x3DC00000 or indexed == 0x3CE00800) counts.loads += 1;
+        if (scaled == 0x3D800000 or indexed == 0x3CA00800) counts.stores += 1;
     }
     return counts;
 }

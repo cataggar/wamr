@@ -1,4 +1,5 @@
-//! Encoders for scalar f32/f64 instructions on AArch64 V registers.
+//! Encoders for scalar f32/f64 instructions on AArch64 V registers, and for
+//! loads and stores of any V register.
 
 const std = @import("std");
 const emit = @import("emit.zig");
@@ -39,9 +40,8 @@ pub const Address = union(enum) {
     index32: struct { base: emit.Reg, index: emit.Reg },
 };
 
-fn access(code: *CodeBuffer, w: Width, is_load: bool, vt: u5, at: Address) !void {
-    const op: u32 = (if (w == .f64) @as(u32, 0xFC000000) else 0xBC000000) |
-        (@as(u32, @intFromBool(is_load)) << 22) | vt;
+fn access(code: *CodeBuffer, class: u32, vt: u5, at: Address) !void {
+    const op = class | vt;
     try code.emit32(switch (at) {
         .scaled => |a| op | 0x01000000 | (@as(u32, a.disp) << 10) | (@as(u32, a.base.encoding()) << 5),
         .index => |a| op | 0x00206800 | (@as(u32, a.index.encoding()) << 16) | (@as(u32, a.base.encoding()) << 5),
@@ -50,11 +50,19 @@ fn access(code: *CodeBuffer, w: Width, is_load: bool, vt: u5, at: Address) !void
 }
 
 pub fn load(code: *CodeBuffer, w: Width, vt: u5, at: Address) !void {
-    try access(code, w, true, vt, at);
+    try access(code, if (w == .f64) 0xFC400000 else 0xBC400000, vt, at);
 }
 
 pub fn store(code: *CodeBuffer, w: Width, vt: u5, at: Address) !void {
-    try access(code, w, false, vt, at);
+    try access(code, if (w == .f64) 0xFC000000 else 0xBC000000, vt, at);
+}
+
+pub fn loadVector(code: *CodeBuffer, vt: u5, at: Address) !void {
+    try access(code, 0x3CC00000, vt, at);
+}
+
+pub fn storeVector(code: *CodeBuffer, vt: u5, at: Address) !void {
+    try access(code, 0x3C800000, vt, at);
 }
 
 /// Copies the low 64 bits.
@@ -135,6 +143,10 @@ test "fp_emit: encodings" {
     try load(&code, .f32, 3, .{ .index = .{ .base = .x20, .index = .x15 } });
     try store(&code, .f64, 9, .{ .scaled = .{ .base = .fp, .disp = 5 } });
     try store(&code, .f32, 31, .{ .scaled = .{ .base = .x16, .disp = 1 } });
+    try loadVector(&code, 9, .{ .index32 = .{ .base = .x20, .index = .x6 } });
+    try storeVector(&code, 9, .{ .index = .{ .base = .x20, .index = .x6 } });
+    try loadVector(&code, 9, .{ .scaled = .{ .base = .fp, .disp = 2 } });
+    try storeVector(&code, 9, .{ .scaled = .{ .base = .fp, .disp = 2 } });
     try mov(&code, 4, 17);
     try neg(&code, .f64, 1, 2);
     try abs(&code, .f32, 1, 2);
@@ -142,8 +154,8 @@ test "fp_emit: encodings" {
     try insertMasked(&code, 1, 2, 3);
     try constant(&code, .f64, 5, @bitCast(@as(f64, 1.0)), .x16);
     const expected = [_]u32{
-        0xFC664A83, 0xBC6F6A83, 0xFD0017A9, 0xBD00061F, 0x1E604224,
-        0x1E614041, 0x1E20C041, 0x1E634C41, 0x2EA31C41, 0x1E6E1005,
+        0xFC664A83, 0xBC6F6A83, 0xFD0017A9, 0xBD00061F, 0x3CE64A89, 0x3CA66A89, 0x3DC00BA9,
+        0x3D800BA9, 0x1E604224, 0x1E614041, 0x1E20C041, 0x1E634C41, 0x2EA31C41, 0x1E6E1005,
     };
     for (expected, 0..) |word, i| {
         try std.testing.expectEqual(word, std.mem.readInt(u32, code.getCode()[4 * i ..][0..4], .little));

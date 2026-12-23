@@ -365,3 +365,26 @@ test "fp_lower: loaded, computed and stored floats never pass through general-pu
     try std.testing.expectEqual(1, countWords(code, 0xFFE0_FC00, 0x1E60_2800)); // fadd d, d, d
     try std.testing.expectEqual(0, countWords(code, 0xFFFE_FC00, 0x9E66_0000)); // fmov between x and d
 }
+
+test "fp_lower: vector loads and stores take a zero-extended index and a scaled offset" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 1, 0, 1);
+    defer func.deinit();
+    const block = func.getBlock(try func.newBlock());
+    const base = func.newVReg();
+    const near = func.newVReg();
+    const far = func.newVReg();
+    try block.append(.{ .op = .{ .local_get = 0 }, .dest = base, .type = .i32 });
+    try block.append(.{ .op = .{ .v128_load = .{ .base = base, .offset = 0, .alignment = 4 } }, .dest = near, .type = .v128 });
+    try block.append(.{ .op = .{ .v128_store = .{ .base = base, .offset = 0, .alignment = 4, .val = near } } });
+    try block.append(.{ .op = .{ .v128_load = .{ .base = base, .offset = 32, .alignment = 4 } }, .dest = far, .type = .v128 });
+    try block.append(.{ .op = .{ .v128_store = .{ .base = base, .offset = 48, .alignment = 4, .val = far } } });
+    try block.append(.{ .op = .{ .ret = null } });
+
+    const code = try compile.compileFunctionWithOptions(&func, allocator, .{ .guard_page_bounds_elision = true });
+    defer allocator.free(code);
+    try std.testing.expectEqual(1, countWords(code, 0xFFE0_FC00, 0x3CE0_4800)); // ldr q, [x, w, uxtw]
+    try std.testing.expectEqual(1, countWords(code, 0xFFE0_FC00, 0x3CA0_4800)); // str q, [x, w, uxtw]
+    try std.testing.expectEqual(1, countWords(code, 0xFFFF_FC00, 0x3DC0_0800)); // ldr q, [x, #32]
+    try std.testing.expectEqual(1, countWords(code, 0xFFFF_FC00, 0x3D80_0C00)); // str q, [x, #48]
+}
