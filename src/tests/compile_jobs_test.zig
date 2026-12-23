@@ -271,3 +271,41 @@ test "a code size limit counts lazy entry stubs" {
     try testing.expectEqual(size, try stubs_only(&ir_module, size));
     try testing.expectError(error.CodeLimitExceeded, stubs_only(&ir_module, size - 1));
 }
+
+test "AArch64 code generation without a cache obeys the compile control" {
+    var wasm = try buildModule();
+    defer wasm.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var wasm_module = try wamr.loader.load(wasm.items, arena.allocator());
+    var module = try wamr.frontend.lowerModule(&wasm_module, allocator);
+    defer module.deinit();
+    const compile = wamr.aarch64_compile;
+    const leaf = &module.functions.items[0];
+
+    const module_code = try compile.compileModule(&module, allocator);
+    defer allocator.free(module_code.code);
+    defer allocator.free(module_code.offsets);
+    const leaf_code = try compile.compileFunction(leaf, allocator);
+    defer allocator.free(leaf_code);
+
+    for ([_]Control{
+        .{ .remaining_polls = module.functions.items.len, .max_code_bytes = module_code.code.len - 1 },
+        .{ .remaining_polls = module.functions.items.len, .max_code_bytes = 1 },
+    }) |limits| {
+        var control = limits;
+        try testing.expectError(error.CodeLimitExceeded, compile.compileModuleWithOptions(&module, allocator, .{ .control = &control }));
+    }
+    var brief: Control = .{ .remaining_polls = module.functions.items.len - 1 };
+    try testing.expectError(error.CompileLimitExceeded, compile.compileModuleWithOptions(&module, allocator, .{ .control = &brief }));
+    var exact: Control = .{ .remaining_polls = module.functions.items.len, .max_code_bytes = module_code.code.len };
+    const again = try compile.compileModuleWithOptions(&module, allocator, .{ .control = &exact });
+    defer allocator.free(again.code);
+    defer allocator.free(again.offsets);
+    try testing.expectEqualSlices(u8, module_code.code, again.code);
+
+    var small: Control = .{ .remaining_polls = 1, .max_code_bytes = leaf_code.len - 1 };
+    try testing.expectError(error.CodeLimitExceeded, compile.compileFunctionWithOptions(leaf, allocator, .{ .control = &small }));
+    var spent: Control = .{ .remaining_polls = 0 };
+    try testing.expectError(error.CompileLimitExceeded, compile.compileFunctionWithOptions(leaf, allocator, .{ .control = &spent }));
+}

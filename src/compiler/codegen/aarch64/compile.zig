@@ -903,7 +903,11 @@ pub fn compileFunctionWithOptions(
     allocator: std.mem.Allocator,
     options: CompileOptions,
 ) ![]u8 {
-    return compileFunctionImpl(func, .{ .allocator = allocator, .options = options }, allocator);
+    if (options.control) |c| try c.function(func);
+    const code = try compileFunctionImpl(func, .{ .allocator = allocator, .options = options }, allocator);
+    errdefer allocator.free(code);
+    if (options.control) |c| try c.code(0, code.len);
+    return code;
 }
 
 /// #862 lazy-JIT design-spike: public per-function entry point matching
@@ -12196,6 +12200,7 @@ pub fn compileModuleWithOptions(
     defer global_call_patches.deinit(allocator);
 
     for (ir_module.functions.items, 0..) |func, func_idx| {
+        if (options.control) |c| try c.function(&func);
         const func_base: u32 = @intCast(all_code.items.len);
         try offsets.append(allocator, func_base);
 
@@ -12231,6 +12236,7 @@ pub fn compileModuleWithOptions(
             return err;
         };
         defer allocator.free(func_code);
+        if (options.control) |c| try c.code(all_code.items.len, func_code.len);
 
         // Globalize patch offsets to module code coordinates.
         for (func_patches.items) |p| {
