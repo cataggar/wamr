@@ -163,3 +163,28 @@ test "AOT values: copies whose results are never read" {
         \\(assert_return (invoke "run" (i64.const 65535)) (i64.const 5340))
     );
 }
+
+test "AOT values: v128 arguments that trade places" {
+    try expectScriptPasses("v128-arguments",
+        \\(module
+        \\  (type $t (func (param v128 v128 v128 v128 v128 v128 v128 v128) (result i32)))
+        \\  (table funcref (elem $digits))
+        \\  (func $digits (type $t) (local $h i32)
+        \\    (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 0))))
+        \\    (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 1))))
+        \\    (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 2))))
+        \\    (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 3))))
+        \\    (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 4))))
+        \\    (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 5))))
+        \\    (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 6))))
+        \\    (i32.add (i32.mul (local.get $h) (i32.const 10)) (i32x4.extract_lane 0 (local.get 7))))
+        \\  (func (export "run") (param $x i32) (result i32) (local $a v128) (local $b v128) (local $c v128) (local $d v128)
+        \\    (local.set $a (i32x4.splat (local.get $x)))
+        \\    (local.set $b (i32x4.splat (i32.add (local.get $x) (i32.const 1))))
+        \\    (local.set $c (i32x4.splat (i32.add (local.get $x) (i32.const 2))))
+        \\    (local.set $d (i32x4.splat (i32.add (local.get $x) (i32.const 3))))
+        \\    (call_indirect (type $t) (local.get $a) (local.get $b) (local.get $c)
+        \\      (local.get $d) (local.get $a) (local.get $b) (local.get $a) (local.get $c) (i32.const 0))))
+        \\(assert_return (invoke "run" (i32.const 1)) (i32.const 12341213))
+    );
+}

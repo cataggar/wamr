@@ -9286,6 +9286,50 @@ fn loadV128ArgFromSaved(
     try code.ldrQ(vt, addr_tmp);
 }
 
+/// Move v128 arguments into v0..v7. Allocated values live in v3..v7 too, so a
+/// target can be the source of another argument: move registers only once
+/// nothing reads their target any more, and load spilled values last.
+fn emitStageV128Args(
+    code: *emit.CodeBuffer,
+    plan: *const CallAbiPlan,
+    args: []const ir.VReg,
+    v128_map: *V128StackMap,
+    addr_tmp: emit.Reg,
+) !void {
+    var source: [v128_arg_reg_count]?u5 = @splat(null);
+    for (args, plan.locs) |arg, loc| {
+        if (loc != .v128_reg) continue;
+        const reg = v128_map.reg(arg) orelse continue;
+        if (reg != loc.v128_reg) source[loc.v128_reg] = reg;
+    }
+    while (true) {
+        var blocked: ?u5 = null;
+        var progress = false;
+        for (&source, 0..) |*src, i| {
+            const target: u5 = @intCast(i);
+            const from = src.* orelse continue;
+            if (std.mem.findScalar(?u5, &source, target) != null) {
+                blocked = target;
+                continue;
+            }
+            try code.bitwise16b(.orr, target, from, from);
+            src.* = null;
+            progress = true;
+        }
+        if (progress) continue;
+        // Only cycles are left. Break one by reading its target from a copy.
+        const target = blocked orelse break;
+        try code.bitwise16b(.orr, v128_call_stack_tmp, target, target);
+        for (&source) |*src| {
+            if (src.* == target) src.* = v128_call_stack_tmp;
+        }
+    }
+    for (args, plan.locs) |arg, loc| {
+        if (loc != .v128_reg or v128_map.reg(arg) != null) continue;
+        try loadV128ArgFromSaved(code, v128_map, arg, loc.v128_reg, addr_tmp);
+    }
+}
+
 fn frameLoadWithScratch(
     code: *emit.CodeBuffer,
     dst: emit.Reg,
@@ -9381,10 +9425,10 @@ fn emitStageCallAbi(
                 try stageArgFromSaved(code, reg_map, fctx, target, arg_vreg, clobbered);
                 markScalarClobbered(&clobbered, target);
             },
-            .v128_reg => |vt| try loadV128ArgFromSaved(code, v128_map, arg_vreg, vt, addr_tmp),
-            .stack => {},
+            .v128_reg, .stack => {},
         }
     }
+    try emitStageV128Args(code, plan, args, v128_map, addr_tmp);
     if (plan.hrp) |hrp_loc| {
         if (hrp_source) |src| {
             switch (hrp_loc) {
