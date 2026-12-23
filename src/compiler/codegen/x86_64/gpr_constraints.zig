@@ -185,6 +185,59 @@ fn simdKind(op: ir.Inst.Op) SimdKind {
     };
 }
 
+/// Operands of the vector ops that are computed in place, as
+/// `dest = first op second`. A result in the register of the second is correct,
+/// but takes an extra copy.
+fn vectorPair(op: ir.Inst.Op) ?[2]ir.VReg {
+    const swapped = switch (op) {
+        .v128_bitwise => |b| b.op == .andnot,
+        inline .i8x16_binop, .i16x8_binop, .i32x4_binop, .i64x2_binop => |b| b.op == .lt_s,
+        inline .f32x4_binop, .f64x2_binop => |b| switch (b.op) {
+            .pmin, .pmax, .gt, .ge => true,
+            else => false,
+        },
+        .simd_relaxed_binary => |b| b.op != .i8x16_swizzle and b.op != .i16x8_q15mulr_s,
+        else => false,
+    };
+    return switch (op) {
+        inline .v128_bitwise,
+        .i8x16_binop,
+        .i16x8_binop,
+        .i32x4_binop,
+        .i64x2_binop,
+        .f32x4_binop,
+        .f64x2_binop,
+        .i8x16_narrow_i16x8,
+        .i16x8_narrow_i32x4,
+        .i32x4_dot_i16x8_s,
+        .simd_relaxed_binary,
+        => |b| if (swapped) .{ b.rhs, b.lhs } else .{ b.lhs, b.rhs },
+        else => null,
+    };
+}
+
+/// The operand that the other two-address vector ops start from.
+fn vectorSource(op: ir.Inst.Op) ?ir.VReg {
+    return switch (op) {
+        .v128_not => |v| v,
+        inline .i8x16_shift,
+        .i16x8_shift,
+        .i32x4_shift,
+        .i64x2_shift,
+        .f32x4_unop,
+        .f64x2_unop,
+        .i8x16_replace_lane,
+        .i16x8_replace_lane,
+        .i32x4_replace_lane,
+        .i64x2_replace_lane,
+        .f32x4_replace_lane,
+        .f64x2_replace_lane,
+        .v128_load_lane,
+        => |o| o.vector,
+        else => null,
+    };
+}
+
 fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
     const tmp = env.mask(&.{ .r10, .r11 });
     const float = inst.type == .f32 or inst.type == .f64;
@@ -306,8 +359,9 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
 }
 
 fn xmmTraits(env: *const Env, inst: ir.Inst) Traits {
-    // The SIMD emitters may write their result before the last read.
-    if (simdKind(inst.op) != .none) return .{ .late = .all };
+    if (vectorPair(inst.op) != null) return .{ .late = .rhs, .reuse = .lhs };
+    // The other vector emitters read every operand before they write the result.
+    if (simdKind(inst.op) != .none) return .{ .reuse = .lhs };
     return switch (inst.op) {
         // Arguments are moved out before the call destroys anything.
         .call, .call_indirect, .call_ref => .{ .clobber = env.call_clobbered },
@@ -338,7 +392,7 @@ fn xmmTraits(env: *const Env, inst: ir.Inst) Traits {
         .demote_f64,
         .promote_f32,
         => .{ .reuse = .any },
-        .select => if (inst.type == .v128) .{ .late = .all } else .{ .reuse = .any },
+        .select => if (inst.type == .v128) .{} else .{ .reuse = .any },
 
         .iconst_32,
         .iconst_64,
@@ -425,7 +479,7 @@ pub fn isLate(t: Traits, inst: ir.Inst, v: ir.VReg) bool {
         .all => true,
         .rhs => switch (inst.op) {
             .add, .sub, .mul, .div_s, .f_min, .f_max => |b| b.rhs == v,
-            else => true,
+            else => if (vectorPair(inst.op)) |pair| pair[1] == v and pair[0] != v else true,
         },
     };
 }
@@ -457,7 +511,7 @@ pub fn reuseCandidates(t: Traits, inst: ir.Inst) [2]?ir.VReg {
         => |v| .{ v, null },
         .div_s, .f_min, .f_max, .f_copysign => |b| .{ b.lhs, null },
         .select => |s| .{ s.if_true, s.if_false },
-        else => .{ null, null },
+        else => .{ if (vectorPair(inst.op)) |pair| pair[0] else vectorSource(inst.op), null },
     };
 }
 

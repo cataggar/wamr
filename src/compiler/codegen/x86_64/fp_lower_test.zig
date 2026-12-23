@@ -786,7 +786,7 @@ fn scalarLane(comptime name: []const u8) enum { none, reads, writes } {
     return .none;
 }
 
-test "vector ops change nothing but their result and the reserved temporaries" {
+test "vector ops change nothing but their result, wherever it lands, and the reserved temporaries" {
     if (!can_execute) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const Op = @typeInfo(ir.Inst.Op).@"union";
@@ -848,6 +848,21 @@ test "vector ops change nothing but their result and the reserved temporaries" {
                     if (stores) want.memory = state.memory;
                     try std.testing.expectEqualDeep(want, state);
                     checked += 1;
+
+                    // An operand that dies here may hand its register to the result.
+                    if (stores) continue;
+                    const result = if (lane != .writes) &vector else if (float_in_xmm) &scalar else continue;
+                    const home: usize = if (lane == .writes) 6 else 5;
+                    for ([_]regalloc.PhysReg{ 2, 3, 4, 6 }) |shared| {
+                        const bias: regalloc.PhysReg = if (lane == .writes) regs.xmm_base else 0;
+                        try result.assignments.put(v_dest, .{ .reg = bias + shared });
+                        const aliased = try compileVectorOp(inst, &scalar, &vector);
+                        defer aliased.deinit();
+                        var other = State.junk;
+                        other.gpr[0] = 3;
+                        aliased.call(&other);
+                        try std.testing.expectEqual(state.xmm[home - xmm_first], other.xmm[shared - xmm_first]);
+                    }
                 };
             }
         }
