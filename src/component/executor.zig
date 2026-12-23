@@ -4,7 +4,7 @@
 //! 1. Look up the exported function and its canon lift options
 //! 2. Lower component-level args into core Wasm values (or linear memory)
 //! 3. Execute the core function via the interpreter
-//! 4. Lift core s back to component-level values
+//! 4. Lift core results back to component-level values
 //! 5. Execute post-return if defined
 //!
 //! See: https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md
@@ -1659,7 +1659,8 @@ fn callComponentFuncByLocalWithHostTaskContext(
             // Spilled results: post_return receives the result pointer.
             frame.pushSlot(.{ .i32 = @bitCast(result_ptr_for_post_return) }) catch {};
         }
-        frame.executeCore(pr_idx, &.{}, &.{}) catch {};
+        frame.executeCore(pr_idx, &.{}, &.{}) catch
+            return endTrappedLift(owner_inst, &frame, "component trap", pr_idx.value());
     }
 }
 

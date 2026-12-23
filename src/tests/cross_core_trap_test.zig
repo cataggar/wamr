@@ -153,6 +153,7 @@ test "a sibling import that cannot be linked traps when it is called" {
 test "a trap in another component ends the caller's call" {
     try expectTraps(components_wasm, &.{
         .{ "div", .integer_divide_by_zero },
+        .{ "post", .unreachable_or_invalid_table_use },
         // Raised in the caller's own realloc while the result is lowered.
         .{ "string", .unreachable_or_invalid_table_use },
         .{ "bad-string", .host_import_failed },
