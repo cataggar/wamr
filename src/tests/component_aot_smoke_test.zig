@@ -441,6 +441,8 @@ test "#649 phase 3: instantiateWithOverrides shares imported memory across AOT c
     const exporter_inst = try aot_runtime_mod.instantiate(&exporter_module, allocator);
     defer aot_runtime_mod.destroy(exporter_inst);
 
+    try aot_runtime_mod.mapCodeExecutable(exporter_inst);
+
     // Sentinel from the exporter's data segment must be live in its memory.
     try std.testing.expectEqual(@as(u8, 0x55), exporter_inst.memories[0].data[0]);
     try std.testing.expectEqual(@as(u8, 0x22), exporter_inst.memories[0].data[3]);

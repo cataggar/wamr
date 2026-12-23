@@ -127,6 +127,88 @@ test "an element segment past the end of its table fails" {
     instance.deinit();
 }
 
+test "segments are written in order, elements before data" {
+    // The third module fails at its second segment, the fourth at its data, the last at an element.
+    try @import("trap_order_test.zig").expectModesPass(&.{.aot}, allocator, "segment-order",
+        \\(module $m
+        \\  (type $f (func (result i32)))
+        \\  (table (export "table") 10 funcref) (table $second (export "second") 2 funcref) (memory (export "memory") 1)
+        \\  (func (export "call") (param i32) (result i32) (call_indirect (type $f) (local.get 0)))
+        \\  (func (export "call second") (param i32) (result i32) (call_indirect $second (type $f) (local.get 0)))
+        \\  (func (export "load") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\(register "m")
+        \\(assert_trap (module
+        \\  (import "m" "table" (table $t 10 funcref)) (import "m" "second" (table $s 2 funcref)) (import "m" "memory" (memory 1))
+        \\  (func $f (result i32) (i32.const 11))
+        \\  (elem (table $s) (i32.const 1) func $f) (elem (table $t) (i32.const 9) func $f $f) (elem (table $t) (i32.const 0) func $f)
+        \\  (data (i32.const 3) "a")) "out of bounds table access")
+        \\(assert_return (invoke $m "call second" (i32.const 1)) (i32.const 11))
+        \\(assert_trap (invoke $m "call" (i32.const 9)) "uninitialized element")
+        \\(assert_trap (invoke $m "call" (i32.const 0)) "uninitialized element")
+        \\(assert_return (invoke $m "load" (i32.const 3)) (i32.const 0))
+        \\(assert_trap (module
+        \\  (import "m" "table" (table 10 funcref)) (import "m" "memory" (memory 1))
+        \\  (func $f (result i32) (i32.const 12))
+        \\  (data (i32.const 4) "b") (data (i32.const 65536) "c") (data (i32.const 5) "d")
+        \\  (elem (i32.const 7) func $f)) "out of bounds memory access")
+        \\(assert_return (invoke $m "call" (i32.const 7)) (i32.const 12))
+        \\(assert_return (invoke $m "load" (i32.const 4)) (i32.const 98))
+        \\(assert_return (invoke $m "load" (i32.const 5)) (i32.const 0))
+    );
+}
+
+test "a segment that is out of bounds is reported in order" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    var instance: Instance = undefined;
+    try std.testing.expectError(error.ElemSegmentOutOfBounds, instance.init(
+        \\(module (memory 1) (table 1 funcref) (func $f) (data (i32.const 65536) "x") (elem (i32.const 1) func $f))
+    , null));
+}
+
+test "elements of a core instance that failed can be called" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const component_types = wamr.component_types;
+    const sources = .{
+        \\(module (type $f (func (result i32))) (table (export "t") 2 funcref)
+        \\  (func (export "call") (result i32) (call_indirect (type $f) (i32.const 0))))
+        ,
+        \\(module (import "m" "t" (table 2 funcref)) (func $f (result i32) (i32.const 13))
+        \\  (elem (i32.const 0) func $f) (elem (i32.const 2) func $f))
+    };
+    var modules: [2]component_types.CoreModule = undefined;
+    var compiled: [2]wamr.component_instance.PrecompiledCore = undefined;
+    inline for (sources, 0..) |wat, i| {
+        modules[i] = .{ .data = try assemble(wat) };
+        compiled[i] = .{ .module_idx = i, .cwasm_bytes = try compile.compileCoreWasm(allocator, modules[i].data, .{}) };
+    }
+    defer for (modules, compiled) |module, core| {
+        allocator.free(module.data);
+        allocator.free(core.cwasm_bytes);
+    };
+    const component: component_types.Component = .{
+        .core_modules = &modules,
+        .core_instances = &.{
+            .{ .instantiate = .{ .module_idx = 0, .args = &.{} } },
+            .{ .instantiate = .{ .module_idx = 1, .args = &.{.{ .name = "m", .instance_idx = 0 }} } },
+        },
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{},
+        .exports = &.{},
+    };
+    const instance = try wamr.component_instance.instantiateWithOptions(&component, allocator, .{ .precompiled_cores = &compiled });
+    defer instance.deinit();
+    const exporter = instance.core_instances[0].aot_inst orelse return error.TestFailed;
+    try std.testing.expect(instance.core_instances[1].aot_inst == null);
+    const index = wamr.aot_runtime.findExportFunc(exporter, "call") orelse return error.TestFailed;
+    var results: [1]wamr.aot_runtime.ScalarResult = undefined;
+    try std.testing.expectEqual(13, (try wamr.aot_runtime.callFuncScalar(exporter, index, &.{}, &.{.i32}, &.{}, &results))[0].i32);
+}
+
 test "data offsets from extended constant expressions" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     var instance: Instance = undefined;

@@ -244,6 +244,8 @@ pub const Harness = struct {
     /// Executable trampoline stubs (mmap'd). Each stub loads
     /// persistent_vmctx into param_regs[0] and jumps to the real func.
     trampoline_pages: ?[*]u8 = null,
+    segment_error: ?aot_runtime.RuntimeError = null,
+    start_error: ?anyerror = null,
     trampoline_size: usize = 0,
 
     /// Options controlling side-effects performed during instantiation.
@@ -254,6 +256,9 @@ pub const Harness = struct {
         /// after wiring imports. The spec runner and the differential
         /// tests need this. Fuzz targets should pass `false`.
         invoke_start: bool = true,
+        /// Return an instance whose active segments are out of bounds, with
+        /// `segment_error` set. Tables it shares can refer to its functions.
+        keep_failed_segments: bool = false,
         /// Run the IR verifier (#624) between optimisation passes. Off
         /// by default so the differential-test corpus (which exercises
         /// pre-existing IR shapes the verifier has not yet been
@@ -377,19 +382,6 @@ pub const Harness = struct {
             }
         }
 
-        // Re-apply active data segments to the (possibly swapped-in)
-        // memories so that modules importing a shared memory still get
-        // their own data segments written into it.
-        for (h.aot_module.data_segments) |seg| {
-            if (seg.offset != .constant) continue;
-            const start = seg.offset.constant;
-            if (seg.memory_idx >= h.inst.memories.len) continue;
-            const mem = h.inst.memories[seg.memory_idx];
-            const end = @as(usize, start) + seg.data.len;
-            if (end > mem.byteLen()) continue;
-            @memcpy(mem.data[start..][0..seg.data.len], seg.data);
-        }
-
         // Swap in shared mutable globals for imported global slots.
         // The wasm spec requires mutable global imports to alias the
         // exporter's storage so cross-module mutations are visible.
@@ -502,7 +494,14 @@ pub const Harness = struct {
             }
         }
 
-        aot_runtime.mapCodeExecutable(h.inst) catch return error.MapExecutableFailed;
+        aot_runtime.mapCodeExecutable(h.inst) catch |err| switch (err) {
+            error.ElemSegmentOutOfBounds, error.DataSegmentOutOfBounds => {
+                if (!options.keep_failed_segments) return error.InstantiateFailed;
+                h.segment_error = err;
+                return h;
+            },
+            else => return error.MapExecutableFailed,
+        };
         if (g_jit_tier == .tiered and g_osr != .off) {
             root.component_jit_tiering.attachTiering(h.inst, owned_wasm, .{
                 .tier1_threshold = g_osr_threshold,
@@ -616,7 +615,9 @@ pub const Harness = struct {
                         &.{},
                         &.{},
                         &start_results,
-                    ) catch {};
+                    ) catch |err| {
+                        h.start_error = err;
+                    };
                 }
             }
         }

@@ -845,7 +845,7 @@ fn instantiateAotImpl(
         glb_overrides,
         fn_overrides,
         &.{},
-        .{ .defer_data = true },
+        .{},
     ) catch |err| {
         return failWithTrap(trap_out, @errorName(err));
     };
@@ -854,7 +854,7 @@ fn instantiateAotImpl(
 
     for (aot_inst.memories) |m| clampMemorySandbox(m, max_mem_cap);
     for (aot_inst.tables) |t| clampTableSandbox(t, max_tbl_cap);
-    aot_runtime.active_data_segments.validate(aot_mod, aot_inst.memories, aot_inst.globals) catch |err| {
+    aot_runtime.active_segments.validate(aot_mod, aot_inst.tables, aot_inst.memories, aot_inst.globals) catch |err| {
         return failWithTrap(trap_out, @errorName(err));
     };
 
@@ -891,7 +891,7 @@ fn instantiateAotImpl(
     defer table_snapshots.end();
     errdefer if (!state_committed) table_snapshots.restore();
 
-    aot_runtime.mapCodeExecutable(aot_inst) catch |err| {
+    aot_runtime.mapCodeAndWriteElements(aot_inst) catch |err| {
         return failWithTrap(trap_out, @errorName(err));
     };
 
@@ -909,7 +909,7 @@ fn instantiateAotImpl(
         ),
         error.OutOfMemory => return error.OutOfMemory,
     };
-    aot_runtime.active_data_segments.apply(aot_mod, aot_inst.memories, aot_inst.globals) catch |err| {
+    aot_runtime.active_segments.writeData(aot_mod, aot_inst.memories, aot_inst.globals) catch |err| {
         return failWithTrap(trap_out, @errorName(err));
     };
     state_committed = true;

@@ -8,7 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../common/types.zig");
 const aot_loader = @import("loader.zig");
-pub const active_data_segments = @import("data_segments.zig");
+pub const active_segments = @import("active_segments.zig");
 const table_refs = @import("table_refs.zig");
 const host_bridge = @import("host_bridge.zig");
 const host_trampolines = @import("host_trampolines.zig");
@@ -2380,7 +2380,6 @@ pub const RuntimeError = error{
 pub const ResourceLimits = struct {
     max_memory_pages: ?u32 = null,
     max_table_elements: ?u32 = null,
-    defer_data: bool = false,
 };
 
 pub fn instantiate(module: *const aot_loader.AotModule, allocator: std.mem.Allocator) RuntimeError!*AotInstance {
@@ -2458,7 +2457,7 @@ pub fn instantiateWithOverridesAndLimits(
     };
 
     // Per-segment drop flag. Active segments are marked dropped immediately
-    // since their bytes have already been applied at instantiation — the spec
+    // since `mapCodeExecutable` applies them before any code runs — the spec
     // treats their post-instantiation state as "as if elem.drop had already
     // executed", meaning a subsequent table.init with a non-zero src/len must
     // trap.
@@ -2490,8 +2489,6 @@ pub fn instantiateWithOverridesAndLimits(
     inst.memories = mem_alloc.memories;
     inst.memories_owned = mem_alloc.owned;
     errdefer freeMemories(inst.memories, inst.memories_owned, allocator);
-
-    if (!limits.defer_data) try active_data_segments.apply(module, inst.memories, inst.globals);
 
     const table_alloc = try allocateTables(module, allocator, imported_table_overrides, limits.max_table_elements);
     inst.tables = table_alloc.tables;
@@ -4026,24 +4023,21 @@ pub fn mapTrackedExecutableCode(code: []const u8) RuntimeError!LazyCompiledFunc 
     return tiering_mod.mapTrackedExecutableCode(code);
 }
 
-/// Map the module's native code into executable memory.
+/// Map the module's native code into executable memory and write its active segments.
 /// After this call, `getFuncAddr` returns pointers suitable for execution.
+///
+/// If a segment is out of bounds, what the ones before it wrote stays, and an imported table can
+/// refer to functions of `inst` then: destroy it only when nothing can reach that table any more.
 pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
+    try mapCodeAndWriteElements(inst);
+    try active_segments.writeData(inst.module, inst.memories, inst.globals);
+}
+
+/// The part of `mapCodeExecutable` before the active data segments.
+pub fn mapCodeAndWriteElements(inst: *AotInstance) RuntimeError!void {
     const module = inst.module;
     const total_funcs = module.import_function_count + module.func_count;
-    for (module.tables) |table| {
-        if (table.init_expr) |initial| if (initial.ref_func >= total_funcs) return error.InvalidElementFunction;
-    }
-    for (module.elem_segments) |seg| {
-        for (seg.func_indices) |index| {
-            if (index != std.math.maxInt(u32) and index >= total_funcs) return error.InvalidElementFunction;
-        }
-        if (seg.offset == .passive) continue;
-        if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
-        const table = inst.tables[seg.table_idx];
-        const start = seg.offset.resolve(inst.globals) orelse return error.ElemSegmentOutOfBounds;
-        if (@as(u64, start) + seg.func_indices.len > table.elementCount()) return error.ElemSegmentOutOfBounds;
-    }
+    try active_segments.checkFunctions(module);
     const text_opt = module.text_section;
     const has_text = text_opt != null and text_opt.?.len > 0;
 
@@ -4152,7 +4146,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
             return error.OutOfMemory;
         const native_table = tbl.native_backing;
 
-        try initializeTable(inst, func_addrs, 0);
+        try writeInitialValue(inst, func_addrs, 0);
         inst.func_table = native_table;
     }
 
@@ -4188,7 +4182,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                 tbl_i.resizeAotBacking(inst.allocator, sz) catch
                     return error.OutOfMemory;
                 const backing = tbl_i.native_backing;
-                try initializeTable(inst, func_addrs, idx);
+                try writeInitialValue(inst, func_addrs, idx);
                 extra[idx - 1] = backing;
                 info[idx] = .{
                     .ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0,
@@ -4204,23 +4198,28 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
     }
 
     try subscribeVmCtxToTables(inst);
+
+    // Last, because other instances can call these functions from here on, even if a later segment
+    // is out of bounds.
+    for (module.elem_segments) |seg| {
+        if (seg.offset == .passive) continue;
+        if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
+        const table = inst.tables[seg.table_idx];
+        table.lock();
+        defer table.unlock();
+        const start = try active_segments.elementStart(seg, table, inst.globals);
+        for (seg.func_indices, start..) |func_idx, i| try initializeElement(inst, func_addrs, table, i, func_idx);
+    }
 }
 
-/// Gives a table its initial value, if it has one, and applies the active segments for it.
-fn initializeTable(inst: *AotInstance, func_addrs: []const usize, index: usize) RuntimeError!void {
+/// The initial value of a table that the module defines.
+fn writeInitialValue(inst: *AotInstance, func_addrs: []const usize, index: usize) RuntimeError!void {
     const module = inst.module;
     const table = inst.tables[index];
     const imported = module.importedTables().len;
-    if (index >= imported and index - imported < module.tables.len) {
-        if (module.tables[index - imported].init_expr) |initial| {
-            for (0..table.elements.len) |i| try initializeElement(inst, func_addrs, table, i, initial.ref_func);
-        }
-    }
-    for (module.elem_segments) |seg| {
-        if (seg.offset == .passive or seg.table_idx != index) continue;
-        const start: usize = seg.offset.resolve(inst.globals).?;
-        for (seg.func_indices, start..) |func_idx, i| try initializeElement(inst, func_addrs, table, i, func_idx);
-    }
+    if (index < imported or index - imported >= module.tables.len) return;
+    const initial = module.tables[index - imported].init_expr orelse return;
+    for (0..table.elements.len) |i| try initializeElement(inst, func_addrs, table, i, initial.ref_func);
 }
 
 fn initializeElement(inst: *AotInstance, func_addrs: []const usize, table: *types.TableInstance, i: usize, func_idx: u32) RuntimeError!void {
@@ -5775,6 +5774,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
 
     const exporter_inst = try instantiate(&exporter_module, std.testing.allocator);
     defer destroy(exporter_inst);
+    try mapCodeExecutable(exporter_inst);
     try std.testing.expectEqual(@as(usize, 1), exporter_inst.memories[0].referenceCount());
     try std.testing.expectEqual(@as(u8, 0xa5), exporter_inst.memories[0].data[7]);
 
@@ -5783,6 +5783,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
     try std.testing.expectEqual(exporter_inst.memories[0], importer_inst.memories[0]);
     try std.testing.expect(!importer_inst.memories_owned[0]);
     try std.testing.expectEqual(@as(usize, 2), exporter_inst.memories[0].referenceCount());
+    try mapCodeExecutable(importer_inst);
     try std.testing.expectEqual(@as(u8, 0x5a), exporter_inst.memories[0].data[8]);
 
     destroy(importer_inst);
@@ -5899,6 +5900,7 @@ test "active data global.get offset preserves source segment indices" {
         &.{},
     );
     defer destroy(inst);
+    try mapCodeExecutable(inst);
     try std.testing.expectEqual(@as(u8, 0xa5), inst.memories[0].data[7]);
     try std.testing.expect(inst.data_segments_dropped[0]);
     try std.testing.expect(!inst.data_segments_dropped[1]);
@@ -5938,18 +5940,9 @@ test "active data global.get out of bounds fails instantiation" {
     defer imported.release(allocator);
     const overrides = [_]?*types.GlobalInstance{imported};
 
-    try std.testing.expectError(
-        error.DataSegmentOutOfBounds,
-        instantiateWithOverrides(
-            &module,
-            allocator,
-            &.{},
-            &.{},
-            &overrides,
-            &.{},
-            &.{},
-        ),
-    );
+    const inst = try instantiateWithOverrides(&module, allocator, &.{}, &.{}, &overrides, &.{}, &.{});
+    defer destroy(inst);
+    try std.testing.expectError(error.DataSegmentOutOfBounds, mapCodeExecutable(inst));
 }
 
 test "getFuncAddr: returns null without text section" {
