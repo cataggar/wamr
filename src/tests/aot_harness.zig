@@ -992,6 +992,7 @@ fn compileToAot(
                     .table_elem_type = table_type.elem_type,
                     .table_min = std.math.lossyCast(u32, table_type.limits.min),
                     .table_max = if (table_type.limits.max) |m| std.math.lossyCast(u32, m) else null,
+                    .table_is64 = table_type.is_table64,
                 });
             },
             .memory => {
@@ -1061,6 +1062,7 @@ fn compileToAot(
             .min = std.math.lossyCast(u32, t.limits.min),
             .max = if (t.limits.max) |m| std.math.lossyCast(u32, m) else null,
             .initial_function = try initial_values.tableFunction(t),
+            .is_table64 = t.is_table64,
         });
     }
 

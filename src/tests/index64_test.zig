@@ -5,6 +5,9 @@
 
 const std = @import("std");
 const wamr = @import("wamr");
+const aot_harness = @import("aot_harness.zig");
+const aot_runtime = wamr.aot_runtime;
+const AotModule = wamr.aot_loader.AotModule;
 
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
 const expectModesPass = @import("trap_order_test.zig").expectModesPass;
@@ -230,4 +233,31 @@ test "memory64: the last page below 4 GiB cannot be allocated" {
         \\(assert_return (invoke "grow" (i64.const 65535)) (i64.const -1))
         \\(assert_trap (invoke "load" (i64.const 0x100000000)) "out of bounds memory access")
     );
+}
+
+test "imports have the index type that the module declares" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const wide: AotModule = .{
+        .memories = &.{.{ .limits = .{ .min = 1, .max = 1 }, .is_memory64 = true }},
+        .tables = &.{.{ .elem_type = .funcref, .limits = .{ .min = 1, .max = 1 }, .is_table64 = true }},
+    };
+    const narrow: AotModule = .{
+        .memories = &.{.{ .limits = .{ .min = 1, .max = 1 } }},
+        .tables = &.{.{ .elem_type = .funcref, .limits = .{ .min = 1, .max = 1 } }},
+    };
+    for ([_]*const AotModule{ &wide, &narrow }) |exporter| {
+        const from = try aot_runtime.instantiate(exporter, std.testing.allocator);
+        defer aot_runtime.destroy(from);
+        for ([_]bool{ true, false }) |is64| {
+            const tables: AotModule = .{ .imported_tables = &.{.{ .module_name = "", .name = "", .elem_type = .funcref, .min = 1, .max = 1, .is64 = is64 }} };
+            const memories: AotModule = .{ .imported_memories = &.{.{ .module_name = "", .name = "", .min = 1, .max = 1, .is64 = is64 }} };
+            const linked = [_]anyerror!*aot_runtime.AotInstance{
+                aot_runtime.instantiateWithOverrides(&tables, std.testing.allocator, &.{from.tables[0]}, &.{}, &.{}, &.{}, &.{}),
+                aot_runtime.instantiateWithOverrides(&memories, std.testing.allocator, &.{}, &.{from.memories[0]}, &.{}, &.{}, &.{}),
+            };
+            for (linked) |result| {
+                if (is64 == (exporter == &wide)) aot_runtime.destroy(try result) else try std.testing.expectError(error.IncompatibleImport, result);
+            }
+        }
+    }
 }
