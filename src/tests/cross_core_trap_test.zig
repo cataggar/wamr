@@ -437,6 +437,140 @@ test "a component cannot pass on an invalid value" {
     }
 }
 
+/// Makes and uses the resources of "t:h/r". The number of a resource is a counter.
+const ResourceHost = struct {
+    numbers: std.ArrayListUnmanaged(u32) = .empty,
+
+    fn make(self: *ResourceHost, n: u32) !InterfaceValue {
+        try self.numbers.append(std.testing.allocator, n);
+        return .{ .handle = @intCast(self.numbers.items.len - 1) };
+    }
+
+    /// The sum of the resources in a value.
+    fn sum(self: *ResourceHost, inst: *ComponentInstance, value: InterfaceValue) u32 {
+        var total: u32 = 0;
+        switch (value) {
+            .handle => |number| total = self.numbers.items[number],
+            .record_val => |fields| for (fields) |field| {
+                // The only list of a record has variants.
+                total += if (field == .list) self.items(inst, field.list) else self.sum(inst, field);
+            },
+            .option_val => |option| if (option.payload) |payload| {
+                total = self.sum(inst, payload.*);
+            },
+            .result_val => |result| total = self.sum(inst, result.payload.?.*),
+            .list => |list| for (0..list.len) |i| {
+                total += self.numbers.items[word(inst, @intCast(list.ptr + 4 * i)) - 1];
+            },
+            else => {},
+        }
+        return total;
+    }
+
+    fn items(self: *ResourceHost, inst: *ComponentInstance, list: InterfaceValue.PtrLen) u32 {
+        var total: u32 = 0;
+        for (0..list.len) |i| {
+            const at: u32 = @intCast(list.ptr + 12 * i);
+            switch (word(inst, at) & 0xff) {
+                1 => total += self.numbers.items[word(inst, at + 4) - 1],
+                2 => total += self.sum(inst, .{ .list = .{ .ptr = word(inst, at + 4), .len = word(inst, at + 8) } }),
+                else => {},
+            }
+        }
+        return total;
+    }
+
+    fn word(inst: *ComponentInstance, at: u32) u32 {
+        return std.mem.readInt(u32, inst.readGuestBytes(at, 4).?[0..4], .little);
+    }
+
+    fn Function(comptime name: []const u8) type {
+        return struct {
+            fn call(context: ?*anyopaque, inst: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, gpa: std.mem.Allocator) anyerror!void {
+                const self: *ResourceHost = @ptrCast(@alignCast(context.?));
+                const eql = std.mem.eql;
+                results[0] = if (comptime eql(u8, name, "make") or eql(u8, name, "make-s"))
+                    try self.make(args[0].u32)
+                else if (comptime eql(u8, name, "make-all")) blk: {
+                    var numbers: [8]u32 = undefined;
+                    for (numbers[0..args[0].u32], 1..) |*number, i| number.* = 1 + (try self.make(@intCast(10 * i))).handle;
+                    const bytes = std.mem.sliceAsBytes(numbers[0..args[0].u32]);
+                    const at = inst.hostAllocGuest(@intCast(bytes.len), 4).?;
+                    @memcpy(inst.writableGuestBytes(at, @intCast(bytes.len)).?, bytes);
+                    break :blk .{ .list = .{ .ptr = at, .len = args[0].u32 } };
+                } else if (comptime eql(u8, name, "make-pair")) blk: {
+                    const pair = try gpa.alloc(InterfaceValue, 2);
+                    pair[0] = try self.make(args[0].u32);
+                    pair[1] = try self.make(args[0].u32 + 1);
+                    break :blk .{ .tuple_val = pair };
+                } else if (comptime eql(u8, name, "make-maybe")) blk: {
+                    const payload = try gpa.create(InterfaceValue);
+                    if (args[0].u32 == 2) {
+                        payload.* = try self.make(7);
+                        break :blk .{ .result_val = .{ .is_ok = false, .payload = payload } };
+                    }
+                    payload.* = .{ .option_val = .{ .is_some = args[0].u32 == 0, .payload = null } };
+                    if (args[0].u32 == 0) {
+                        const some = try gpa.create(InterfaceValue);
+                        some.* = try self.make(8);
+                        payload.option_val.payload = some;
+                    }
+                    break :blk .{ .result_val = .{ .is_ok = true, .payload = payload } };
+                } else blk: {
+                    var total: u32 = 0;
+                    for (args) |arg| total += self.sum(inst, arg);
+                    break :blk .{ .u32 = total };
+                };
+            }
+        };
+    }
+};
+
+test "a component can only pass on the handles that it has" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var resources: ResourceHost = .{};
+    defer resources.numbers.deinit(gpa);
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    inline for ([_][]const u8{ "make", "make-s", "get", "take", "both", "sum", "take-all", "nest", "wide", "make-all", "make-pair", "make-maybe" }) |name|
+        try host.members.put(gpa, name, .{ .func = .{ .context = &resources, .call = &ResourceHost.Function(name).call } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/r", .{ .host_instance = &host });
+
+    var wrong: usize = 0;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        const mode_name = if (mode) |m| m.name else "interpreter";
+        const options = if (mode) |m| m.options else null;
+        // A lazily compiled module can only have one instance, and this one has several.
+        if (options != null and options.?.lazy_jit) continue;
+        for ([_][]const u8{ "t:c/host", "t:c/component" }) |provider| {
+            var lines = std.mem.tokenizeScalar(u8, @embedFile("cross_core_trap_resources_table"), '\n');
+            while (lines.next()) |line| {
+                if (line[0] == '#') continue;
+                var words = std.mem.tokenizeScalar(u8, line, ' ');
+                var path: [32]u8 = undefined;
+                const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ provider, words.next().? });
+                const expected = words.next().?;
+                var fixture = try Fixture.load(@embedFile("cross_core_trap_resources"), options);
+                defer fixture.deinit();
+                try fixture.inst.linkImports(providers);
+                var buffer: [16]u8 = undefined;
+                const actual = if (std.mem.indexOf(u8, name, "/return") != null) blk: {
+                    var tasks: wamr.component_async.TaskManager = .{};
+                    defer tasks.deinit(gpa);
+                    break :blk if (executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa)) |_| "ok" else |_| "bad";
+                } else if (fixture.call(name)) |result| try std.fmt.bufPrint(&buffer, "{d}", .{result}) else |_| "bad";
+                if (std.mem.eql(u8, expected, actual) and fixture.inst.hasTrapped() == std.mem.eql(u8, expected, "bad")) continue;
+                std.debug.print("mode {s}, {s}: {s} instead of {s}\n", .{ mode_name, name, actual, expected });
+                wrong += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(0, wrong);
+}
+
 test "poll waits for the pollables in the list" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;

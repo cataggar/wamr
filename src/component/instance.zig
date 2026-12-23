@@ -10,6 +10,7 @@ const core_types = @import("../runtime/common/types.zig");
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const executor_mod = @import("executor.zig");
 const indexspace = @import("indexspace.zig");
+const resource_types = @import("resource_types.zig");
 const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
 const core_backend = @import("core_backend.zig");
@@ -559,6 +560,7 @@ pub const ComponentInstance = struct {
     /// silently assumed resource indices were dense over locally declared
     /// resources) no longer corrupts on aliased or imported resources.
     resource_tables: ResourceTableRegistry,
+    handles: @import("handles.zig").Handles = .{},
     /// Exported functions (component-level func index → core func index + instance).
     exported_funcs: std.StringHashMapUnmanaged(ExportedFunc),
     /// Resolved imports keyed by import name.
@@ -797,7 +799,8 @@ pub const ComponentInstance = struct {
     /// rebind to the freshly-released ephemeral port. The hook
     /// receives the same `(resource_idx, handle)` pair the canon
     /// builtin was invoked with so the adapter can route to the
-    /// correct per-type cleanup. (#575)
+    /// correct per-type cleanup. (#575) Not called for a borrowed
+    /// handle, nor for a resource that the component itself defines.
     on_resource_drop: ?*const fn (
         ctx: ?*anyopaque,
         ci: *ComponentInstance,
@@ -1855,7 +1858,7 @@ pub const ComponentInstance = struct {
 
     /// Test-only: enable a backing `TestGuestMem` so `hostAllocGuest`,
     /// `hostAllocAndWrite`, `writableGuestBytes`, and `readGuestBytes`
-    /// operate on a self-contained buffer. Sets `test_mem` and
+    /// operate on a self-contained buffer. Sets `test_mem`, `handles` and
     /// `allocator`; other fields are left untouched (callers using
     /// `var ci: ComponentInstance = undefined` keep their UB-on-read
     /// invariant for fields they don't initialize).
@@ -1864,6 +1867,7 @@ pub const ComponentInstance = struct {
         errdefer allocator.destroy(tm);
         tm.* = try TestGuestMem.init(allocator, size);
         self.test_mem = tm;
+        self.handles = .{};
         self.allocator = allocator;
     }
 
@@ -2583,6 +2587,7 @@ pub const ComponentInstance = struct {
         self.synthetic_host_instances.deinit(self.allocator);
 
         self.resource_tables.deinit();
+        self.handles.deinit(self.allocator);
 
         // Unlink every public async handle first; stable nodes defer their
         // exact-once destructors until the final in-flight lease releases.
@@ -3451,6 +3456,7 @@ pub fn instantiateWithOptions(
                                     .lower_opts = executor_mod.LowerOptions.fromOpts(lower.opts),
                                     .extended_types = ext.extension_types,
                                     .extended_indexspace = ext.extension_indexspace,
+                                    .extended_resource_ids = resource_types.collectForFunction(allocator, component, lower.func_idx, rft.decls) catch &.{},
                                     .is_async_func = ft.is_async,
                                 };
                                 inst.trampoline_ctxs.append(allocator, ctx_ptr) catch {
@@ -4875,6 +4881,7 @@ fn buildLoweredComponentTrampolineCtx(
         .lower_opts = executor_mod.LowerOptions.fromOpts(lower.opts),
         .extended_types = ext.extension_types,
         .extended_indexspace = ext.extension_indexspace,
+        .extended_resource_ids = try resource_types.collectForFunction(allocator, component, lower.func_idx, rft.decls),
         .is_async_func = ft.is_async,
     };
     ext_owned_by_ctx = true;
@@ -4952,10 +4959,7 @@ fn installCanonLowerBackedCrossInstanceThunk(
     const ft = module.func_types[imp.func_type_idx];
 
     const canonical_abi = @import("canonical_abi.zig");
-    const registry = if (ctx_ptr.extended_types.len > 0)
-        canonical_abi.TypeRegistry.fromExtended(ctx_ptr.comp_inst.component, ctx_ptr.extended_types, ctx_ptr.extended_indexspace)
-    else
-        canonical_abi.TypeRegistry.init(ctx_ptr.comp_inst.component);
+    const registry = ctx_ptr.typeRegistry();
     var flat_result_count: u32 = 0;
     for (ctx_ptr.result_types) |rt| flat_result_count += canonical_abi.flattenCount(registry, rt);
     const is_async_lower = ctx_ptr.lower_opts.is_async or ctx_ptr.is_async_func;
@@ -5198,13 +5202,10 @@ fn rewriteInstanceTypeValType(decls: []const ctypes.Decl, vt: ctypes.ValType) ct
 /// `base` is the offset where the extension starts in the absolute
 /// indexspace (i.e. `component.type_indexspace.len`, or `types.len` when
 /// the component has no indexspace).
-///
-/// Resource handle indices (`.own` / `.borrow`) carry resource identity
-/// rather than structural type info and are left unchanged.
 fn rewriteValTypeAbsolute(base: u32, vt: ctypes.ValType) ctypes.ValType {
     return switch (vt) {
-        // Resource identity: do not rewrite.
-        .own, .borrow => vt,
+        .own => |i| .{ .own = base + i },
+        .borrow => |i| .{ .borrow = base + i },
         // Structural compound refs: rebase index into extension.
         .record => |i| .{ .record = base + i },
         .variant => |i| .{ .variant = base + i },
@@ -5445,10 +5446,8 @@ fn buildInstanceTypeExtension(
             //     `CompoundNeedsRegistry` (issue #310, e.g. TinyGo
             //     `_initialize` calling `wasi:clocks/wall-clock.now`
             //     whose result type is `(export "datetime" (type (eq 0)))`).
-            //   * `.sub_resource`: introduces a fresh resource type.
-            //     Resource handles (`.own`/`.borrow`) push i32 directly
-            //     without consulting the registry, so leaving this null
-            //     is correct.
+            //   * `.sub_resource`: introduces a fresh resource type, which
+            //     `extended_resource_ids` names.
             switch (e.desc.type) {
                 .eq => |target| {
                     // The .eq target must be a prior slot (type indexspace

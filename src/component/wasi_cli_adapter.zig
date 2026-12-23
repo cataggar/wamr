@@ -22010,6 +22010,7 @@ pub const WasiCliAdapter = struct {
         allocator: Allocator,
     ) void {
         var future_lease = ci.futures.acquire(future_handle) orelse {
+            _ = ci.handles.takePending(future_handle);
             ci.allocator.free(payload_bytes);
             return;
         };
@@ -22017,6 +22018,7 @@ pub const WasiCliAdapter = struct {
         if (fut.async_lower_retptr) |retptr| {
             if (ci.writableGuestBytes(retptr, @intCast(payload_bytes.len))) |dst| {
                 @memcpy(dst, payload_bytes);
+                if (ci.handles.takePending(future_handle)) |result| result.receive(ci);
             }
         }
         if (fut.payload) |old| ci.allocator.free(old);
@@ -22037,6 +22039,7 @@ pub const WasiCliAdapter = struct {
         ci: *ComponentInstance,
         future_handle: u32,
     ) void {
+        _ = ci.handles.takePending(future_handle);
         var future_lease = ci.futures.acquire(future_handle) orelse return;
         const future = future_lease.value();
         future.state = .ready;
@@ -37483,9 +37486,9 @@ test "WasiCliAdapter: hello-world fixture (cli/stdout + io/streams + run)" {
 
     // type 0: get-stdout : () -> own<output-stream>
     const t0_results: ctypes.FuncType.ResultList = .{ .unnamed = .{ .own = RES_TYPE_IDX } };
-    // type 1: write-and-flush : (own<output-stream>, list<u8>) -> result<_,_>
+    // type 1: write-and-flush : (borrow<output-stream>, list<u8>) -> result<_,_>
     const t1_params = [_]ctypes.NamedValType{
-        .{ .name = "this", .type = .{ .own = RES_TYPE_IDX } },
+        .{ .name = "this", .type = .{ .borrow = RES_TYPE_IDX } },
         .{ .name = "data", .type = .{ .list = 4 } }, // list type at type idx 4
     };
     // type 2: drop : (own<output-stream>) -> ()
@@ -37642,7 +37645,7 @@ test "runLoadedComponent: matches versioned WASI import names" {
 
     const RES_TYPE_IDX: u32 = 100;
     const t1_params = [_]ctypes.NamedValType{
-        .{ .name = "this", .type = .{ .own = RES_TYPE_IDX } },
+        .{ .name = "this", .type = .{ .borrow = RES_TYPE_IDX } },
         .{ .name = "data", .type = .{ .list = 4 } },
     };
     const t2_params = [_]ctypes.NamedValType{

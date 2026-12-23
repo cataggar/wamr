@@ -170,6 +170,7 @@ pub const component_loader = @import("component/loader.zig");
 
 /// Component Model canonical ABI (lifting/lowering).
 pub const canonical_abi = @import("component/canonical_abi.zig");
+pub const component_handles = @import("component/handles.zig");
 pub const component_lift = @import("component/lift.zig");
 
 /// Comptime Component Model canonical ABI reflection and host/guest bindings (`wit-zigar`, #1134).

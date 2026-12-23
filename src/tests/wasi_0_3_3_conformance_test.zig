@@ -326,6 +326,9 @@ test "WASI 0.3.3: wasi:http/filter-handler@0.3.3 forward, respond, error, and ha
         live_resp.* = .{ .headers_handle = 0, .trailers_future_handle = 0, .transmission_future_handle = 0 };
         const resp_h = try adapter.http_responses_p3.publish(live_resp);
 
+        // The guest makes up the numbers of the responses. Let the adapter check them.
+        inst.handles.any_unrecorded = true;
+
         // 1. filter-action::forward(live req_h == 0)
         const fwd = try adapter.dispatchHttpFilterRequestP3(inst, names.handle_request, req_h, allocator);
         try testing.expectEqual(wasi_cli.WasiCliAdapter.FilterRequestP3Outcome{ .forward = req_h }, fwd);

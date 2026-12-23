@@ -2734,14 +2734,16 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     cross_core_trap_module.addImport("wamr", lib_module);
-    for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async", "exit", "start-exit", "run-exit", "values", "poll", "cancel", "thread" }) |name| {
+    for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async", "exit", "start-exit", "run-exit", "values", "resources", "poll", "cancel", "thread" }) |name| {
         cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.wasm", .{name})),
         });
     }
-    cross_core_trap_module.addAnonymousImport("cross_core_trap_values_table", .{
-        .root_source_file = b.path("tests/regressions/cross-core-trap/values.txt"),
-    });
+    for ([_][]const u8{ "values", "resources" }) |name| {
+        cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}_table", .{name}), .{
+            .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.txt", .{name})),
+        });
+    }
     const run_cross_core_trap_tests = b.addRunArtifact(b.addTest(.{ .root_module = cross_core_trap_module }));
     test_step.dependOn(&run_cross_core_trap_tests.step);
     test_jit_step.dependOn(&run_cross_core_trap_tests.step);

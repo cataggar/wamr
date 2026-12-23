@@ -1,7 +1,8 @@
 //! Lifts values out of a component, from the core values of a call or from linear
 //! memory. Everything the canonical ABI lets trap is an error here: a `char` that is
 //! no Unicode scalar value, a string that its encoding does not allow, an unknown
-//! case, and a pointer that is misaligned or leaves the memory.
+//! case, a pointer that is misaligned or leaves the memory, and a handle that the
+//! component does not have.
 //!
 //! An `InterfaceValue` only points to strings and lists. Their contents are checked
 //! here too, because later readers take them as they are.
@@ -9,6 +10,7 @@
 const std = @import("std");
 const abi = @import("canonical_abi.zig");
 const ctypes = @import("types.zig");
+const handles = @import("handles.zig");
 
 const Allocator = std.mem.Allocator;
 const InterfaceValue = abi.InterfaceValue;
@@ -28,15 +30,16 @@ pub const Error = error{
     UnsupportedSignature,
     /// See `Lift.limit`.
     TooMuchData,
-    OutOfMemory,
-};
+    /// A list lends resources that the component itself defines.
+    UnsupportedHandle,
+} || handles.Error;
 
 const Shape = union(enum) { scalar: ValType, compound: ctypes.TypeDef };
 
 pub const Lift = struct {
     registry: abi.TypeRegistry,
     /// Null if the call has no memory. Only values without pointers can be lifted then.
-    memory: ?[]const u8,
+    memory: ?[]u8,
     encoding: ctypes.StringEncoding = .utf8,
     allocator: Allocator,
     /// How many bytes to check, if the memory is not larger. A guest can refer to the
@@ -44,6 +47,9 @@ pub const Lift = struct {
     /// same default for all data of a call.
     limit: u64 = 128 << 20,
     checked: u64 = 0,
+    /// The component that passes the values on, with the handles that it lends. The caller
+    /// gives them back. If null, handles are not checked.
+    lent: ?*handles.Lent = null,
 
     /// Lift parameters from their core values.
     pub fn flatList(self: *Lift, types: []const ValType, lanes: []const u64, values: []InterfaceValue) Error!void {
@@ -79,7 +85,7 @@ pub const Lift = struct {
                 .u64 => .{ .u64 = lanes[0] },
                 .f32 => .{ .f32 = low },
                 .f64 => .{ .f64 = lanes[0] },
-                .own, .borrow => .{ .handle = abi.decodeResourceWireAbi(low) },
+                .own, .borrow => .{ .handle = try self.takeHandle(scalar, low) },
                 .future, .stream, .error_context => .{ .handle = low },
                 .string => .{ .string = try self.checkedString(pointer(lanes)) },
                 .list => .{ .list = try self.checkedList(pointer(lanes), null) },
@@ -156,7 +162,6 @@ pub const Lift = struct {
 
     /// Lift parameters or results that the guest stored as a tuple at `ptr`.
     pub fn stored(self: *Lift, types: []const ValType, ptr: u32, values: []InterfaceValue) Error!void {
-        const memory = self.memory orelse return error.MemoryNotAvailable;
         var size: u32 = 0;
         var alignment: u32 = 1;
         for (types) |t| {
@@ -171,15 +176,66 @@ pub const Lift = struct {
         var at = ptr;
         for (types, values[0..types.len]) |t, *value| {
             at = abi.alignUp(at, abi.alignOfType(self.registry, t));
-            try self.checkStored(t, at);
-            value.* = abi.loadValReg(memory, at, t, self.registry, self.allocator) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.InvalidDiscriminant => error.InvalidDiscriminant,
-                else => error.InvalidTypeIndex,
-            };
+            value.* = try self.load(t, at);
             at += abi.sizeOfType(self.registry, t);
             done += 1;
         }
+    }
+
+    fn load(self: *Lift, t: ValType, at: u32) Error!InterfaceValue {
+        if (self.lent != null and handles.hasDefinedHandles(self.registry, t)) switch (try self.shape(t)) {
+            // `loadValReg` does not know the numbers of these handles.
+            .scalar => |scalar| return .{ .handle = try self.takeHandle(scalar, self.word(at)) },
+            .compound => |def| switch (def) {
+                .record => |record| return .{ .record_val = try self.loadFields(record.fields, at) },
+                .tuple => |tuple| return .{ .tuple_val = try self.loadFields(tuple.fields, at) },
+                .variant, .option, .result => {
+                    const arm = try self.storedArm(def, at);
+                    const payload: ?*InterfaceValue = if (arm.type != null) try self.allocator.create(InterfaceValue) else null;
+                    errdefer if (payload) |p| self.allocator.destroy(p);
+                    if (payload) |p| p.* = try self.load(arm.type.?, arm.at);
+                    return switch (def) {
+                        .variant => .{ .variant_val = .{ .discriminant = arm.case, .payload = payload } },
+                        .option => .{ .option_val = .{ .is_some = arm.case == 1, .payload = payload } },
+                        else => .{ .result_val = .{ .is_ok = arm.case == 0, .payload = payload } },
+                    };
+                },
+                else => {},
+            },
+        };
+        try self.checkStored(t, at);
+        return abi.loadValReg(self.memory.?, at, t, self.registry, self.allocator) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidDiscriminant => error.InvalidDiscriminant,
+            else => error.InvalidTypeIndex,
+        };
+    }
+
+    fn loadFields(self: *Lift, fields: anytype, start: u32) Error![]const InterfaceValue {
+        const values = try self.allocator.alloc(InterfaceValue, fields.len);
+        var done: usize = 0;
+        errdefer {
+            for (values[0..done]) |value| value.deinit(self.allocator);
+            self.allocator.free(values);
+        }
+        var at = start;
+        for (fields, values) |field, *value| {
+            at = abi.alignUp(at, abi.alignOfType(self.registry, typeOf(field)));
+            value.* = try self.load(typeOf(field), at);
+            at += abi.sizeOfType(self.registry, typeOf(field));
+            done += 1;
+        }
+        return values;
+    }
+
+    /// The number that the host has for a handle.
+    fn takeHandle(self: *Lift, t: ValType, wire: u32) Error!u32 {
+        const lent = self.lent orelse return abi.decodeResourceWireAbi(wire);
+        return switch (t) {
+            .own => |index| handles.take(lent.instance, .own, self.registry.resourceId(index), wire, lent),
+            .borrow => |index| handles.take(lent.instance, .borrow, self.registry.resourceId(index), wire, lent),
+            else => unreachable,
+        };
     }
 
     /// Check the value at `at`, whose bytes the caller found to be in memory.
@@ -189,6 +245,14 @@ pub const Lift = struct {
                 .char => _ = try checkedChar(self.word(at)),
                 .string => _ = try self.checkedString(self.storedPointer(at)),
                 .list, .map => _ = try self.checkedList(self.storedPointer(at), null),
+                .own, .borrow => |index| if (self.lent != null) {
+                    const number = try self.takeHandle(scalar, self.word(at));
+                    if (!handles.isDefined(self.registry, index)) return;
+                    // The receiver reads the list, and has another number for the resource.
+                    // The component cannot use its own one again if it gives it away.
+                    if (scalar == .borrow or number == std.math.maxInt(u32)) return error.UnsupportedHandle;
+                    std.mem.writeInt(u32, self.memory.?[at..][0..4], abi.encodeResourceWireAbi(number), .little);
+                },
                 else => {},
             },
             .compound => |def| switch (def) {
@@ -197,24 +261,9 @@ pub const Lift = struct {
                 .record => |record| try self.checkFields(record.fields, at),
                 .tuple => |tuple| try self.checkFields(tuple.fields, at),
                 .enum_ => |enumeration| _ = try self.storedCase(at, enumeration.names.len),
-                .variant => |variant| {
-                    const case = try self.storedCase(at, variant.cases.len);
-                    const payload = variant.cases[case].type orelse return;
-                    var alignment: u32 = 1;
-                    for (variant.cases) |other| {
-                        if (other.type) |t_| alignment = @max(alignment, abi.alignOfType(self.registry, t_));
-                    }
-                    try self.checkStored(payload, abi.alignUp(at + abi.discriminantSize(variant.cases.len), alignment));
-                },
-                .option => |option| if (try self.storedCase(at, 2) == 1)
-                    try self.checkStored(option.inner, abi.alignUp(at + 1, abi.alignOfType(self.registry, option.inner))),
-                .result => |result| {
-                    const payload = if (try self.storedCase(at, 2) == 0) result.ok else result.err;
-                    var alignment: u32 = 1;
-                    for ([_]?ValType{ result.ok, result.err }) |other| {
-                        if (other) |t_| alignment = @max(alignment, abi.alignOfType(self.registry, t_));
-                    }
-                    if (payload) |t_| try self.checkStored(t_, abi.alignUp(at + 1, alignment));
+                .variant, .option, .result => {
+                    const arm = try self.storedArm(def, at);
+                    if (arm.type) |payload| try self.checkStored(payload, arm.at);
                 },
                 else => {},
             },
@@ -298,7 +347,7 @@ pub const Lift = struct {
     fn hasInvalidForms(self: *const Lift, t: ValType) error{InvalidTypeIndex}!bool {
         return switch (try self.shape(t)) {
             .scalar => |scalar| switch (scalar) {
-                .char, .string, .list, .map => true,
+                .char, .string, .list, .map, .own, .borrow => true,
                 else => false,
             },
             .compound => |def| switch (def) {
@@ -344,6 +393,37 @@ pub const Lift = struct {
             .func, .component, .instance => error.InvalidTypeIndex,
             else => .{ .compound = def },
         };
+    }
+
+    /// The case of the variant, option or result at `at`, with its payload.
+    fn storedArm(self: *const Lift, def: ctypes.TypeDef, at: u32) Error!struct { case: u32, type: ?ValType, at: u32 } {
+        var buffer: [2]?ValType = undefined;
+        const case, const payload, const count = switch (def) {
+            .variant => |variant| blk: {
+                const case = try self.storedCase(at, variant.cases.len);
+                break :blk .{ case, variant.cases[case].type, variant.cases.len };
+            },
+            .option => |option| blk: {
+                buffer = .{ null, option.inner };
+                const case = try self.storedCase(at, 2);
+                break :blk .{ case, buffer[case], 2 };
+            },
+            .result => |result| blk: {
+                buffer = .{ result.ok, result.err };
+                const case = try self.storedCase(at, 2);
+                break :blk .{ case, buffer[case], 2 };
+            },
+            else => unreachable,
+        };
+        var alignment: u32 = 1;
+        if (def == .variant) {
+            for (def.variant.cases) |other| if (other.type) |t| {
+                alignment = @max(alignment, abi.alignOfType(self.registry, t));
+            };
+        } else for (buffer) |other| if (other) |t| {
+            alignment = @max(alignment, abi.alignOfType(self.registry, t));
+        };
+        return .{ .case = case, .type = payload, .at = abi.alignUp(at + abi.discriminantSize(count), alignment) };
     }
 
     fn storedCase(self: *const Lift, at: u32, count: usize) Error!u32 {
@@ -459,7 +539,10 @@ test "Lift: strings" {
         .{ .latin1_utf16, "\x00\xde", 1 | tag, error.InvalidUtf16 },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        var lift = Lift{ .registry = .fromTypes(&.{}), .memory = case[1], .encoding = case[0], .allocator = std.testing.failing_allocator };
+        var buffer: [80]u8 = undefined;
+        const memory = buffer[0..case[1].len];
+        @memcpy(memory, case[1]);
+        var lift = Lift{ .registry = .fromTypes(&.{}), .memory = memory, .encoding = case[0], .allocator = std.testing.failing_allocator };
         const string = lift.flat(.string, &.{ 0, case[2] });
         if (case[3]) |err| {
             try std.testing.expectError(err, string);
@@ -467,7 +550,7 @@ test "Lift: strings" {
             try std.testing.expectEqual(case[2], (try string).string.len);
         }
         // The memory has as many bytes, and an empty string has a pointer too.
-        try std.testing.expectError(error.PointerOutOfBounds, lift.flat(.string, &.{ 2, case[1].len }));
+        try std.testing.expectError(error.PointerOutOfBounds, lift.flat(.string, &.{ 2, memory.len }));
         try std.testing.expectError(error.PointerOutOfBounds, lift.flat(.string, &.{ 1024, 0 }));
         if (case[0] != .utf8) try std.testing.expectError(error.UnalignedPointer, lift.flat(.string, &.{ 1, 0 }));
     }

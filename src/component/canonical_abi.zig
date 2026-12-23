@@ -7,6 +7,7 @@
 const std = @import("std");
 const config = @import("../config.zig");
 const ctypes = @import("types.zig");
+const resource_types = @import("resource_types.zig");
 const Allocator = std.mem.Allocator;
 
 // ── Type registry ───────────────────────────────────────────────────────────
@@ -36,9 +37,16 @@ pub const TypeRegistry = struct {
     /// `extended_types`. When empty and `extended_types` is non-empty,
     /// extension lookups index `extended_types` directly.
     extended_indexspace: []const ?u32 = &.{},
+    /// `Component.resource_ids`, and the same for the slots of the extension.
+    resource_ids: []const resource_types.Id = &.{},
+    extended_resource_ids: []const resource_types.Id = &.{},
 
     pub fn init(component: *const ctypes.Component) TypeRegistry {
-        return .{ .types = component.types, .indexspace = component.type_indexspace };
+        return .{
+            .types = component.types,
+            .indexspace = component.type_indexspace,
+            .resource_ids = component.resource_ids,
+        };
     }
 
     pub fn fromTypes(types: []const ctypes.TypeDef) TypeRegistry {
@@ -60,7 +68,20 @@ pub const TypeRegistry = struct {
             .indexspace = component.type_indexspace,
             .extended_types = extension_types,
             .extended_indexspace = extension_indexspace,
+            .resource_ids = component.resource_ids,
         };
+    }
+
+    /// Which resource type the index of an `own` or `borrow` refers to.
+    pub fn resourceId(self: TypeRegistry, idx: u32) resource_types.Id {
+        const base = self.baseSpan();
+        if (idx >= base) {
+            const slot = idx - base;
+            return if (slot < self.extended_resource_ids.len) self.extended_resource_ids[slot] else resource_types.unknown;
+        }
+        if (idx < self.resource_ids.len) return self.resource_ids[idx];
+        const def = self.get(idx) orelse return resource_types.foreignSlot(idx);
+        return if (def == .resource) resource_types.defined(idx) else resource_types.unknown;
     }
 
     /// Returns the index past which `get` consults the extension.
@@ -128,6 +149,12 @@ pub fn encodeResourceWireAbi(rep: u32) u32 {
 pub fn decodeResourceWireAbi(wire: u32) u32 {
     if (wire == 0) return 0;
     return wire -% 1;
+}
+
+/// The core value of a handle. It is a `u32` if the guest gets the representation of the
+/// resource instead of a handle (`handles.Give`).
+pub fn handleWire(val: InterfaceValue) u32 {
+    return if (val == .u32) val.u32 else encodeResourceWireAbi(val.handle);
 }
 
 /// Read the discriminant from an interface value that represents an
@@ -875,7 +902,7 @@ pub fn storeVal(memory: []u8, ptr: u32, t: ctypes.ValType, val: InterfaceValue) 
         .f32 => storeU32(memory, ptr, @bitCast(val.f32)),
         .f64 => storeU64(memory, ptr, @bitCast(val.f64)),
         .char => storeU32(memory, ptr, charOf(val)),
-        .own, .borrow => storeU32(memory, ptr, encodeResourceWireAbi(val.handle)),
+        .own, .borrow => storeU32(memory, ptr, handleWire(val)),
         .future, .stream, .error_context => storeU32(memory, ptr, val.handle),
         .string => {
             storeU32(memory, ptr, val.string.ptr);
@@ -1172,7 +1199,7 @@ fn storeValFromDef(memory: []u8, ptr: u32, td: ctypes.TypeDef, val: InterfaceVal
                 }
             }
         },
-        .resource => storeU32(memory, ptr, encodeResourceWireAbi(val.handle)),
+        .resource => storeU32(memory, ptr, handleWire(val)),
         else => {},
     }
 }
@@ -1236,7 +1263,7 @@ pub fn lowerFlat(val: InterfaceValue, t: ctypes.ValType, out: []u32) !u32 {
             return 2;
         },
         .own, .borrow => {
-            out[0] = encodeResourceWireAbi(val.handle);
+            out[0] = handleWire(val);
             return 1;
         },
         .future, .stream, .error_context => {
