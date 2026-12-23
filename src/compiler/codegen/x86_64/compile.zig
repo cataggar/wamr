@@ -8887,15 +8887,15 @@ test "compileFunctionRA: memory_size loads into allocated dest register" {
 }
 
 test "compileFunctionRA: r12 allocated under register pressure" {
-    // More simultaneously-live values than there are call-clobbered registers
-    // must reach r12, which is then preserved by the prologue/epilogue.
+    // More simultaneously-live values than there are registers other than r12
+    // to r14 must reach r12, which is then preserved by the prologue/epilogue.
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 1, 1, 1);
     defer func.deinit();
 
     const block_id = try func.newBlock();
     const block = func.getBlock(block_id);
-    var live: [x86_64_caller_saved_indices.len + 1]ir.VReg = undefined;
+    var live: [x86_64_alloc_regs.len - 3 + 1]ir.VReg = undefined;
     for (&live) |*v| {
         v.* = func.newVReg();
         try block.append(.{ .op = .{ .local_get = 0 }, .dest = v.*, .type = .i32 });
@@ -10361,11 +10361,17 @@ test "#798 x86_64: high-pressure remat handles call reg/stack args, loop back-ed
     // Define non-foldable iconst_32 and iconst_64 values upfront so they
     // span a call clobber, a 7+ arg call (both register and stack args),
     // a loop back-edge (`local_set`), a memory `store`, and an ALU LHS.
+    // There are more of them than registers that a call preserves.
     const c_zero = func.newVReg();
     const c_pos32 = func.newVReg();
     const c_neg32 = func.newVReg();
     const c_small64 = func.newVReg();
     const c_big64 = func.newVReg();
+    var c_args: [x86_64_callee_saved_indices.len]ir.VReg = undefined;
+    for (&c_args, 0..) |*c, i| {
+        c.* = func.newVReg();
+        try b0.append(.{ .op = .{ .iconst_32 = @intCast(1000 + i) }, .dest = c.*, .type = .i32 });
+    }
     try b0.append(.{ .op = .{ .iconst_32 = 0 }, .dest = c_zero, .type = .i32 });
     try b0.append(.{ .op = .{ .iconst_32 = 12345 }, .dest = c_pos32, .type = .i32 });
     try b0.append(.{ .op = .{ .iconst_32 = -77 }, .dest = c_neg32, .type = .i32 });
@@ -10386,9 +10392,9 @@ test "#798 x86_64: high-pressure remat handles call reg/stack args, loop back-ed
     try b0.append(.{ .op = .{ .br = loop_hdr } });
 
     const b1 = func.getBlock(loop_hdr);
-    // 8-argument call: first args go in ABI registers (`emitCallRegArgMoves`),
+    // Call with many arguments: first args go in ABI registers (`emitCallRegArgMoves`),
     // trailing args go on the outgoing stack frame (`useVReg` into `[rsp+off]`).
-    const call_args = try allocator.alloc(ir.VReg, 8);
+    const call_args = try allocator.alloc(ir.VReg, 8 + c_args.len);
     call_args[0] = c_zero;
     call_args[1] = c_pos32;
     call_args[2] = c_neg32;
@@ -10397,6 +10403,7 @@ test "#798 x86_64: high-pressure remat handles call reg/stack args, loop back-ed
     call_args[5] = c_pos32;
     call_args[6] = c_neg32;
     call_args[7] = c_big64;
+    @memcpy(call_args[8..], &c_args);
     const call_res = func.newVReg();
     try b1.append(.{
         .op = .{ .call = .{ .func_idx = 0, .args = call_args } },
