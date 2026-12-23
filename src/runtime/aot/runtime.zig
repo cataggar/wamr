@@ -1551,13 +1551,13 @@ fn checkSandboxCancel(vmctx: *VmCtx) void {
     }
 }
 
-pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u32, expected: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
+pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u64, expected: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
     const timeout_ns: i64 = @bitCast(@as(u64, timeout_hi) << 32 | @as(u64, timeout_lo));
     checkSandboxCancel(vmctx);
     if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
     const mem = aotWaitMemory(vmctx, addr, 4);
     const result = mem.wait32Cancellable(
-        addr,
+        @intCast(addr),
         expected,
         timeout_ns,
         threadCancellation(vmctx),
@@ -1601,14 +1601,14 @@ pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u32, expected: u32, timeout_lo: u32,
 }
 
 /// Host helper for `memory.atomic.wait64`.
-pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u32, exp_lo: u32, exp_hi: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
+pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u64, exp_lo: u32, exp_hi: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
     const expected: u64 = @as(u64, exp_hi) << 32 | @as(u64, exp_lo);
     const timeout_ns: i64 = @bitCast(@as(u64, timeout_hi) << 32 | @as(u64, timeout_lo));
     checkSandboxCancel(vmctx);
     if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
     const mem = aotWaitMemory(vmctx, addr, 8);
     const result = mem.wait64Cancellable(
-        addr,
+        @intCast(addr),
         expected,
         timeout_ns,
         threadCancellation(vmctx),
@@ -1654,9 +1654,9 @@ pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u32, exp_lo: u32, exp_hi: u32, timeo
 /// Host helper for `memory.atomic.notify`.
 /// Wakes up to `count` threads waiting on `mem[addr]`.
 /// Returns the number of threads actually woken.
-pub fn aotAtomicNotify(vmctx: *VmCtx, addr: u32, count: u32) callconv(.c) i32 {
+pub fn aotAtomicNotify(vmctx: *VmCtx, addr: u64, count: u32) callconv(.c) i32 {
     const mem = aotWaitMemory(vmctx, addr, 4);
-    return @intCast(mem.notify(addr, count) catch |err| switch (err) {
+    return @intCast(mem.notify(@intCast(addr), count) catch |err| switch (err) {
         error.NotShared => return 0,
         error.OutOfBounds => aotTrapOOBFromHost(vmctx),
         error.Unaligned => aotTrapUnalignedFromHost(vmctx),
@@ -1668,14 +1668,14 @@ pub fn aotAtomicNotify(vmctx: *VmCtx, addr: u32, count: u32) callconv(.c) i32 {
     });
 }
 
-fn aotWaitMemory(vmctx: *VmCtx, addr: u32, width: u32) *types.MemoryInstance {
+fn aotWaitMemory(vmctx: *VmCtx, addr: u64, width: u32) *types.MemoryInstance {
     std.debug.assert(std.math.isPowerOfTwo(width));
     if (addr & (width - 1) != 0) aotTrapUnalignedFromHost(vmctx);
     if (vmctx.instance_ptr == 0) aotTrapOOBFromHost(vmctx);
     const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
     if (inst.memories.len == 0) aotTrapOOBFromHost(vmctx);
     const mem = inst.memories[0];
-    if (@as(u64, addr) + width > mem.byteLen()) aotTrapOOBFromHost(vmctx);
+    if (addr + width > mem.byteLen()) aotTrapOOBFromHost(vmctx);
     return mem;
 }
 

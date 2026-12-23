@@ -156,13 +156,13 @@ fn emitTrapHelperCall(code: *emit.CodeBuffer, field_offset: i32) !void {
     try code.callReg(.rax);
 }
 
-fn addAtomicStaticOffset(code: *emit.CodeBuffer, offset: u32) !void {
+fn addAtomicStaticOffset(code: *emit.CodeBuffer, address: emit.Reg, offset: u32) !void {
     if (offset == 0) return;
     if (offset <= 0x7fff_ffff) {
-        try code.addRegImm32(.rax, @intCast(offset));
+        try code.addRegImm32(address, @intCast(offset));
     } else {
         try code.movRegImm64(.r10, offset);
-        try code.addRegReg(.rax, .r10);
+        try code.addRegReg(address, .r10);
     }
 }
 
@@ -6658,7 +6658,7 @@ fn compileInstRA(
             const dest = inst.dest orelse return;
             const base_reg = try useVReg(code, alloc_result, ld.base, .rax);
             try code.movRegReg32(.rax, base_reg);
-            try addAtomicStaticOffset(code, ld.offset);
+            try addAtomicStaticOffset(code, .rax, ld.offset);
             try emitAtomicAlignmentCheck(code, .rax, ld.size);
             try emitMemBoundsCheck(code, ld.size);
             try code.addRegReg(.rax, .r15);
@@ -6669,7 +6669,7 @@ fn compileInstRA(
         .atomic_store => |st| {
             const base_reg = try useVReg(code, alloc_result, st.base, .rax);
             try code.movRegReg32(.rax, base_reg);
-            try addAtomicStaticOffset(code, st.offset);
+            try addAtomicStaticOffset(code, .rax, st.offset);
             try emitAtomicAlignmentCheck(code, .rax, st.size);
             try emitMemBoundsCheck(code, st.size);
             try code.addRegReg(.rax, .r15);
@@ -6682,7 +6682,7 @@ fn compileInstRA(
             const dest = inst.dest orelse return;
             const base_reg = try useVReg(code, alloc_result, rmw.base, .rax);
             try code.movRegReg32(.rax, base_reg);
-            try addAtomicStaticOffset(code, rmw.offset);
+            try addAtomicStaticOffset(code, .rax, rmw.offset);
             try emitAtomicAlignmentCheck(code, .rax, rmw.size);
             try emitMemBoundsCheck(code, rmw.size);
             try code.addRegReg(.rax, .r15);
@@ -6733,7 +6733,7 @@ fn compileInstRA(
             const base_reg =
                 try useVReg(code, alloc_result, cmpxchg.base, .rax);
             try code.movRegReg32(.rax, base_reg);
-            try addAtomicStaticOffset(code, cmpxchg.offset);
+            try addAtomicStaticOffset(code, .rax, cmpxchg.offset);
             try emitAtomicAlignmentCheck(code, .rax, cmpxchg.size);
             try emitMemBoundsCheck(code, cmpxchg.size);
             try code.addRegReg(.rax, .r15);
@@ -6760,7 +6760,7 @@ fn compileInstRA(
             const base_reg = try useVReg(code, alloc_result, an.base, .rcx);
             try code.movRegReg32(.rcx, base_reg); // wasm addr is i32
             // Add static offset
-            if (an.offset > 0) try code.addRegImm32(.rcx, @intCast(an.offset));
+            try addAtomicStaticOffset(code, .rcx, an.offset);
 
             if (comptime builtin.os.tag == .windows) {
                 // Win64: rcx=vmctx, rdx=addr, r8=count
@@ -6786,7 +6786,7 @@ fn compileInstRA(
             // Load operands into scratch registers first
             const base_reg = try useVReg(code, alloc_result, aw.base, .rax);
             try code.movRegReg32(.rax, base_reg);
-            if (aw.offset > 0) try code.addRegImm32(.rax, @intCast(aw.offset));
+            try addAtomicStaticOffset(code, .rax, aw.offset);
             // Save computed addr in r11
             try code.movRegReg(.r11, .rax);
 
@@ -6796,12 +6796,13 @@ fn compileInstRA(
             const timeout_reg = try useVReg(code, alloc_result, aw.timeout, .rcx);
             if (timeout_reg != .rcx) try code.movRegReg(.rcx, timeout_reg);
 
-            // The helper takes 64-bit operands as two u32, the low half first.
-            const Half = struct { reg: emit.Reg, high: bool = false };
-            const args: []const Half = if (aw.size == 4)
-                &.{ .{ .reg = .r11 }, .{ .reg = .rax }, .{ .reg = .rcx }, .{ .reg = .rcx, .high = true } }
+            // The helper takes 64-bit operands as two u32, the low half first,
+            // but the whole address, which can be above 4 GiB with its offset.
+            const Arg = struct { emit.Reg, enum { all, low, high } };
+            const args: []const Arg = if (aw.size == 4)
+                &.{ .{ .r11, .all }, .{ .rax, .low }, .{ .rcx, .low }, .{ .rcx, .high } }
             else
-                &.{ .{ .reg = .r11 }, .{ .reg = .rax }, .{ .reg = .rax, .high = true }, .{ .reg = .rcx }, .{ .reg = .rcx, .high = true } };
+                &.{ .{ .r11, .all }, .{ .rax, .low }, .{ .rax, .high }, .{ .rcx, .low }, .{ .rcx, .high } };
             const on_win64 = comptime builtin.os.tag == .windows;
             const shadow = 32;
             const stack_adjust = if (on_win64) shadow + 16 else 0;
@@ -6812,10 +6813,9 @@ fn compileInstRA(
                 i -= 1;
                 const in_reg = i + 1 < param_regs.len;
                 const to: emit.Reg = if (in_reg) param_regs[i + 1] else .r10;
-                if (args[i].high) {
-                    try code.movRegReg(to, args[i].reg);
-                    try code.shiftRegImm8(to, 5, 32, true);
-                } else try code.movRegReg32(to, args[i].reg);
+                const from, const part = args[i];
+                if (part == .low) try code.movRegReg32(to, from) else try code.movRegReg(to, from);
+                if (part == .high) try code.shiftRegImm8(to, 5, 32, true);
                 if (!in_reg) try code.movMemReg(.rsp, @intCast(shadow + (i + 1 - param_regs.len) * 8), to);
             }
             try code.movRegReg(param_regs[0], .rbx);
