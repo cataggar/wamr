@@ -79,3 +79,27 @@ fn spilledCopysign(comptime ty: []const u8, comptime convert: []const u8, compti
         repeat("(" ++ ty ++ ".add (local.get $r#))", count) ++
         ")\n";
 }
+
+test "AOT values: comparison results are i32 whatever they compare" {
+    try expectScriptPasses("comparison-types",
+        \\(module
+        \\  (global $g (mut i32) (i32.const 5))
+        \\  (func (export "set folded") (result i32)
+        \\    (global.set $g (i64.eq (i64.const 0) (i64.const 0))) (global.get $g))
+        \\  (func (export "set select") (param f64 i64 i32) (result i32)
+        \\    (global.set $g (select (f64.ge (local.get 0) (f64.const 0)) (i64.lt_u (local.get 1) (i64.const 9)) (local.get 2)))
+        \\    (global.get $g))
+        \\  (func (export "return folded") (result i32) (i64.lt_u (i64.const 0) (i64.const 1)))
+        \\  (func (export "return select") (param f32 i32) (result i32)
+        \\    (select (f32.lt (local.get 0) (f32.const 0)) (i32.const 7) (local.get 1)))
+        \\  (func (export "return two") (param f64 i32) (result i32 i32)
+        \\    (i64.ne (i64.const 1) (i64.const 1)) (select (f64.eq (local.get 0) (f64.const 0)) (i32.const 7) (local.get 1))))
+        \\(assert_return (invoke "set folded") (i32.const 1))
+        \\(assert_return (invoke "set select" (f64.const -1) (i64.const 1) (i32.const 1)) (i32.const 0))
+        \\(assert_return (invoke "set select" (f64.const -1) (i64.const 1) (i32.const 0)) (i32.const 1))
+        \\(assert_return (invoke "return folded") (i32.const 1))
+        \\(assert_return (invoke "return select" (f32.const -1) (i32.const 1)) (i32.const 1))
+        \\(assert_return (invoke "return select" (f32.const -1) (i32.const 0)) (i32.const 7))
+        \\(assert_return (invoke "return two" (f64.const 0) (i32.const 1)) (i32.const 0) (i32.const 1))
+    );
+}
