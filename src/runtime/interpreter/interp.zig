@@ -63,6 +63,7 @@ inline fn wasmNearestF64(x: f64) f64 {
 }
 
 const Opcode = @import("opcode.zig").Opcode;
+const immediates = @import("immediates.zig");
 const simd = @import("simd.zig");
 const leb128 = @import("../../shared/utils/leb128.zig");
 const platform = @import("../../platform/platform.zig");
@@ -1191,428 +1192,9 @@ fn handleUncaughtException(
     return false;
 }
 
-/// Skip past a single LEB128-encoded integer in `code` starting at `pos`.
-fn skipLeb128(code: []const u8, pos: usize) usize {
-    var p = pos;
-    while (p < code.len) {
-        const b = code[p];
-        p += 1;
-        if (b & 0x80 == 0) break;
-    }
-    return p;
-}
-
 /// Read a u32 from `code` at `pos` (static helper for pre-scan).
 fn readU32Static(code: []const u8, pos: *usize) u32 {
     return leb128.readUnsignedLossy(u32, code, pos);
-}
-
-/// Skip a block type immediate in bytecode: handles 0x40 (void), single-byte val types,
-/// typed ref prefixes (0x63/0x64 + heaptype), and type index (LEB128).
-fn skipBlockTypeBytes(code: []const u8, pos: usize) usize {
-    if (pos >= code.len) return pos;
-    const bt = code[pos];
-    if (bt == 0x63 or bt == 0x64) {
-        // Typed ref: prefix + heap type
-        var p = pos + 1;
-        if (p >= code.len) return p;
-        const ht = code[p];
-        if (ht == 0x70 or ht == 0x6F or ht == 0x73 or ht == 0x72) return p + 1;
-        // Concrete type index LEB128
-        while (p < code.len) {
-            const b = code[p];
-            p += 1;
-            if (b & 0x80 == 0) break;
-        }
-        return p;
-    }
-    return skipLeb128(code, pos);
-}
-
-/// Skip catch clause list in try_table (count + clauses).
-fn skipCatchClauses(code: []const u8, pos: usize) usize {
-    var p = pos;
-    const count = readU32Static(code, &p);
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        const kind = readU32Static(code, &p);
-        if (kind == 0 or kind == 1) p = skipLeb128(code, p); // tag index
-        p = skipLeb128(code, p); // label index
-    }
-    return p;
-}
-
-fn skipAtomicInstruction(code: []const u8, pos_in: usize) usize {
-    var pos = pos_in;
-    const sub_op = readU32Static(code, &pos);
-    if (sub_op == 0x03) return skipLeb128(code, pos);
-    if (sub_op <= 0x02 or (sub_op >= 0x10 and sub_op <= 0x4E)) {
-        pos = skipLeb128(code, pos);
-        pos = skipLeb128(code, pos);
-    }
-    return pos;
-}
-
-/// Starting at `start` (which must be right after a block/loop/if opcode
-/// and its block-type byte), scan forward to find the position just AFTER
-/// the matching `end` opcode.
-fn findBlockEnd(code: []const u8, start: usize) usize {
-    var depth: u32 = 1;
-    var pos = start;
-    while (pos < code.len) {
-        const b = code[pos];
-        pos += 1;
-        switch (@as(Opcode, @fromBackingInt(@intCast(b)))) {
-            .block, .loop, .@"if", .@"try" => {
-                depth += 1;
-                pos = skipBlockTypeBytes(code, pos);
-            },
-            .try_table => {
-                depth += 1;
-                pos = skipBlockTypeBytes(code, pos);
-                pos = skipCatchClauses(code, pos);
-            },
-            .end => {
-                depth -= 1;
-                if (depth == 0) return pos;
-            },
-            // Skip LEB128 immediates
-            .br,
-            .br_if,
-            .local_get,
-            .local_set,
-            .local_tee,
-            .global_get,
-            .global_set,
-            .i32_const,
-            .call,
-            .return_call,
-            .ref_null,
-            .ref_func,
-            .table_get,
-            .table_set,
-            .call_ref,
-            .return_call_ref,
-            .br_on_null,
-            .br_on_non_null,
-            .throw,
-            .@"catch",
-            .rethrow,
-            .delegate,
-            .catch_all,
-            => {
-                pos = skipLeb128(code, pos);
-            },
-            .i64_const => {
-                pos = skipLeb128(code, pos);
-            },
-            .call_indirect, .return_call_indirect => {
-                pos = skipLeb128(code, pos); // type_idx
-                pos = skipLeb128(code, pos); // table_idx
-            },
-            .select_t => {
-                const cnt = readU32Static(code, &pos);
-                var j: u32 = 0;
-                while (j < cnt) : (j += 1) pos = skipLeb128(code, pos);
-            },
-            .i32_load,
-            .i64_load,
-            .f32_load,
-            .f64_load,
-            .i32_load8_s,
-            .i32_load8_u,
-            .i32_load16_s,
-            .i32_load16_u,
-            .i64_load8_s,
-            .i64_load8_u,
-            .i64_load16_s,
-            .i64_load16_u,
-            .i64_load32_s,
-            .i64_load32_u,
-            .i32_store,
-            .i64_store,
-            .f32_store,
-            .f64_store,
-            .i32_store8,
-            .i32_store16,
-            .i64_store8,
-            .i64_store16,
-            .i64_store32,
-            => {
-                pos = skipLeb128(code, pos);
-                pos = skipLeb128(code, pos);
-            },
-            .memory_size, .memory_grow => {
-                pos = skipLeb128(code, pos);
-            },
-            .f32_const => pos += 4,
-            .f64_const => pos += 8,
-            .br_table => {
-                var cnt = readU32Static(code, &pos);
-                cnt += 1; // +1 for the default label
-                var i: u32 = 0;
-                while (i < cnt) : (i += 1) pos = skipLeb128(code, pos);
-            },
-            .misc_prefix => {
-                const sub_op = readU32Static(code, &pos);
-                switch (sub_op) {
-                    0...7 => {},
-                    9, 11, 13, 15, 16, 17 => pos = skipLeb128(code, pos),
-                    8, 10, 12, 14 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    else => {},
-                }
-            },
-            .atomic_prefix => pos = skipAtomicInstruction(code, pos),
-            .simd_prefix => {
-                const sub_op = readU32Static(code, &pos);
-                switch (sub_op) {
-                    0x00...0x0B => { // v128.load/store: memarg
-                        pos = skipLeb128(code, pos); // align
-                        pos = skipLeb128(code, pos); // offset
-                    },
-                    0x0C => pos += 16, // v128.const: 16 bytes
-                    0x0D => pos += 16, // i8x16.shuffle: 16 lane bytes
-                    0x15...0x22 => pos += 1, // lane extract/replace: 1 byte
-                    0x54...0x5B => { // load/store lane: memarg + lane byte
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                        pos += 1;
-                    },
-                    0x5C, 0x5D => { // load_zero: memarg
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    else => {}, // no immediates
-                }
-            },
-            .gc_prefix => {
-                const sub_op = readU32Static(code, &pos);
-                switch (sub_op) {
-                    // struct ops with type index
-                    0x00, 0x01 => pos = skipLeb128(code, pos), // struct.new, struct.new_default
-                    0x02, 0x03, 0x04, 0x05 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    }, // struct.get/set
-                    // array ops with type index
-                    0x06, 0x07 => pos = skipLeb128(code, pos), // array.new, array.new_default
-                    0x08 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    }, // array.new_fixed
-                    0x09, 0x0A => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    }, // array.new_data, array.new_elem
-                    0x0B, 0x0C, 0x0D, 0x0E => pos = skipLeb128(code, pos), // array.get/set
-                    0x0F => {}, // array.len: no immediates
-                    0x10 => pos = skipLeb128(code, pos), // array.fill
-                    0x11 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    }, // array.copy
-                    0x12, 0x13 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    }, // array.init_data/elem
-                    // ref.test/ref.cast: flags + type immediates
-                    0x14, 0x15, 0x16, 0x17 => {
-                        pos = skipLeb128(code, pos);
-                    }, // simplified
-                    // br_on_cast/br_on_cast_fail: label + 2 type immediates
-                    0x18, 0x19 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    // No immediates
-                    0x1A, 0x1B, 0x1C, 0x1D, 0x1E => {},
-                    else => {},
-                }
-            },
-            else => {},
-        }
-    }
-    return pos;
-}
-
-/// Starting at `start` (right after the if block-type byte), scan forward
-/// to find the `else` opcode at the same nesting depth. Returns the
-/// position just AFTER the `else` opcode, or null if there is no else.
-fn findElse(code: []const u8, start: usize) ?usize {
-    var depth: u32 = 1;
-    var pos = start;
-    while (pos < code.len) {
-        const b = code[pos];
-        pos += 1;
-        switch (@as(Opcode, @fromBackingInt(@intCast(b)))) {
-            .block, .loop, .@"if", .@"try" => {
-                depth += 1;
-                pos = skipBlockTypeBytes(code, pos);
-            },
-            .try_table => {
-                depth += 1;
-                pos = skipBlockTypeBytes(code, pos);
-                pos = skipCatchClauses(code, pos);
-            },
-            .end => {
-                depth -= 1;
-                if (depth == 0) return null; // hit end without else
-            },
-            .@"else" => {
-                if (depth == 1) return pos;
-            },
-            .br,
-            .br_if,
-            .local_get,
-            .local_set,
-            .local_tee,
-            .global_get,
-            .global_set,
-            .i32_const,
-            .call,
-            .return_call,
-            .ref_null,
-            .ref_func,
-            .table_get,
-            .table_set,
-            .call_ref,
-            .return_call_ref,
-            .br_on_null,
-            .br_on_non_null,
-            .throw,
-            .@"catch",
-            .rethrow,
-            .delegate,
-            .catch_all,
-            => {
-                pos = skipLeb128(code, pos);
-            },
-            .i64_const => {
-                pos = skipLeb128(code, pos);
-            },
-            .call_indirect, .return_call_indirect => {
-                pos = skipLeb128(code, pos);
-                pos = skipLeb128(code, pos);
-            },
-            .select_t => {
-                const cnt = readU32Static(code, &pos);
-                var j: u32 = 0;
-                while (j < cnt) : (j += 1) pos = skipLeb128(code, pos);
-            },
-            .i32_load,
-            .i64_load,
-            .f32_load,
-            .f64_load,
-            .i32_load8_s,
-            .i32_load8_u,
-            .i32_load16_s,
-            .i32_load16_u,
-            .i64_load8_s,
-            .i64_load8_u,
-            .i64_load16_s,
-            .i64_load16_u,
-            .i64_load32_s,
-            .i64_load32_u,
-            .i32_store,
-            .i64_store,
-            .f32_store,
-            .f64_store,
-            .i32_store8,
-            .i32_store16,
-            .i64_store8,
-            .i64_store16,
-            .i64_store32,
-            => {
-                pos = skipLeb128(code, pos);
-                pos = skipLeb128(code, pos);
-            },
-            .memory_size, .memory_grow => {
-                pos = skipLeb128(code, pos);
-            },
-            .f32_const => pos += 4,
-            .f64_const => pos += 8,
-            .br_table => {
-                var cnt = readU32Static(code, &pos);
-                cnt += 1;
-                var i: u32 = 0;
-                while (i < cnt) : (i += 1) pos = skipLeb128(code, pos);
-            },
-            .misc_prefix => {
-                const sub_op = readU32Static(code, &pos);
-                switch (sub_op) {
-                    0...7 => {},
-                    9, 11, 13, 15, 16, 17 => pos = skipLeb128(code, pos),
-                    8, 10, 12, 14 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    else => {},
-                }
-            },
-            .atomic_prefix => pos = skipAtomicInstruction(code, pos),
-            .simd_prefix => {
-                const sub_op = readU32Static(code, &pos);
-                switch (sub_op) {
-                    0x00...0x0B => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    0x0C => pos += 16,
-                    0x0D => pos += 16,
-                    0x15...0x22 => pos += 1,
-                    0x54...0x5B => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                        pos += 1;
-                    },
-                    0x5C, 0x5D => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    else => {},
-                }
-            },
-            .gc_prefix => {
-                const sub_op = readU32Static(code, &pos);
-                switch (sub_op) {
-                    0x00, 0x01 => pos = skipLeb128(code, pos),
-                    0x02, 0x03, 0x04, 0x05 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    0x06, 0x07 => pos = skipLeb128(code, pos),
-                    0x08, 0x09, 0x0A => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    0x0B, 0x0C, 0x0D, 0x0E => pos = skipLeb128(code, pos),
-                    0x10 => pos = skipLeb128(code, pos),
-                    0x11 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    0x12, 0x13 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    0x14, 0x15, 0x16, 0x17 => pos = skipLeb128(code, pos),
-                    0x18, 0x19 => {
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                        pos = skipLeb128(code, pos);
-                    },
-                    0x1A, 0x1B, 0x1C, 0x1D, 0x1E => {},
-                    else => {},
-                }
-            },
-            else => {},
-        }
-    }
-    return null;
 }
 
 /// Parse a block type from bytecode, advancing ip past it.
@@ -1791,7 +1373,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
             .block => {
                 const module_types = env.module_inst.module.types;
                 const bt_info = readBlockTypeInfo(code, &ip, module_types);
-                const end_ip = findBlockEnd(code, ip);
+                const end_ip = immediates.blockExtent(code, ip).end;
                 if (label_sp >= label_cap) return error.StackOverflow;
                 labels[label_sp] = .{
                     .kind = .block,
@@ -1819,7 +1401,8 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 const module_types = env.module_inst.module.types;
                 const bt_info = readBlockTypeInfo(code, &ip, module_types);
                 const cond = try env.popI32();
-                const end_ip = findBlockEnd(code, ip);
+                const extent = immediates.blockExtent(code, ip);
+                const end_ip = extent.end;
                 if (cond != 0) {
                     // true branch: push label and execute body
                     if (label_sp >= label_cap) return error.StackOverflow;
@@ -1832,7 +1415,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                     label_sp += 1;
                 } else {
                     // false branch: skip to else or end
-                    if (findElse(code, ip)) |else_ip| {
+                    if (extent.else_body) |else_ip| {
                         if (label_sp >= label_cap) return error.StackOverflow;
                         labels[label_sp] = .{
                             .kind = .@"if",
@@ -1862,7 +1445,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                     if (ck == 0 or ck == 1) _ = readU32(code, &ip); // tag index
                     _ = readU32(code, &ip); // label index
                 }
-                const end_ip = findBlockEnd(code, ip);
+                const end_ip = immediates.blockExtent(code, ip).end;
                 if (label_sp >= label_cap) return error.StackOverflow;
                 labels[label_sp] = .{
                     .kind = .try_table,
@@ -2164,9 +1747,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 env.sp -= 1;
             },
             .select_t => {
-                const num_types = readU32(code, &ip);
-                var j: u32 = 0;
-                while (j < num_types) : (j += 1) _ = readU32(code, &ip);
+                _ = immediates.after(code, &ip, byte) catch return error.UnknownOpcode;
                 const c = try env.popI32();
                 if (env.sp < 2) return error.StackUnderflow;
                 if (c == 0) {
@@ -3799,7 +3380,7 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
             const count: u32 = @bitCast(try env.popI32());
             const effective_addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
             if (effective_addr & 3 != 0) return error.UnalignedAtomicAccess;
-            const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
+            const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
             if (!memInBounds(effective_addr, 4, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
             const woken = mem.notify(@intCast(effective_addr), count) catch |err| switch (err) {
                 error.NotShared => 0,
@@ -3819,7 +3400,7 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
             const expected = try env.popI32();
             const effective_addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
             if (effective_addr & 3 != 0) return error.UnalignedAtomicAccess;
-            const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
+            const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
             if (!memInBounds(effective_addr, 4, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
             if (env.cancel_flag) |flag| {
                 if (flag.load(.acquire) != 0) return error.ThreadCancelled;
@@ -3856,7 +3437,7 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
             const expected = try env.popI64();
             const effective_addr = try popMemAddr(env, ma.mem_idx) +| ma.offset;
             if (effective_addr & 7 != 0) return error.UnalignedAtomicAccess;
-            const mem = env.module_inst.getMemory(0) orelse return error.OutOfBoundsMemoryAccess;
+            const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
             if (!memInBounds(effective_addr, 8, mem.byteLen())) return error.OutOfBoundsMemoryAccess;
             if (env.cancel_flag) |flag| {
                 if (flag.load(.acquire) != 0) return error.ThreadCancelled;

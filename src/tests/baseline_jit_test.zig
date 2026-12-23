@@ -996,6 +996,27 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
     }
 }
 
+test "the operand of a memory access can have a memory index and a long offset" {
+    if (comptime !is_x86_64) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const func_type: core_types.FuncType = .{ .params = &.{}, .results = &.{.i32} };
+    var expected: ?[]const u8 = null;
+    for ([_][]const u8{
+        &.{ 0x41, 0, 0x28, 0x02, 0x04, 0x0B }, // i32.load offset=4
+        &.{ 0x41, 0, 0x28, 0x42, 0x00, 0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x0B },
+    }) |body| {
+        const module: core_types.WasmModule = .{
+            .types = &.{func_type},
+            .functions = &.{.{ .type_idx = 0, .func_type = func_type, .local_count = 0, .locals = &.{}, .code = body }},
+            .memories = &.{.{ .limits = .{ .min = 1 } }},
+        };
+        const result = try wamr.baseline_x86_64.compileFunction(&module, 0, &.{}, arena.allocator(), .{});
+        if (expected) |code| try std.testing.expectEqualSlices(u8, code, result.code);
+        expected = result.code;
+    }
+}
+
 test "#1138: retained pre-promotion funcref still reverse-resolves and works with table.set after Tier-1 promotion" {
     if (comptime !is_x86_64) return error.SkipZigTest;
     const gpa = std.testing.allocator;

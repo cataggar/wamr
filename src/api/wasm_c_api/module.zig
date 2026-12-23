@@ -10,6 +10,7 @@ const std = @import("std");
 const config = @import("../../config.zig");
 const core_types = @import("../../runtime/common/types.zig");
 const interp_loader = @import("../../runtime/interpreter/loader.zig");
+const immediates = @import("../../runtime/interpreter/immediates.zig");
 const aot_loader = @import("../../runtime/aot/loader.zig");
 const aot_compile = @import("../../component/aot_compile.zig");
 const parallel = @import("../../compiler/parallel.zig");
@@ -49,111 +50,12 @@ pub fn isBackendAllowedForStore(store: *const engine.StoreObj, mod_backend: c.Wa
     };
 }
 
-fn skipLeb(code: []const u8, ip: *usize) void {
-    while (ip.* < code.len) {
-        const byte = code[ip.*];
-        ip.* += 1;
-        if ((byte & 0x80) == 0) break;
-    }
-}
-
-fn readLebU32(code: []const u8, ip: *usize) u32 {
-    var result: u32 = 0;
-    var shift: u5 = 0;
-    while (ip.* < code.len) {
-        const byte = code[ip.*];
-        ip.* += 1;
-        result |= @as(u32, byte & 0x7f) << shift;
-        if ((byte & 0x80) == 0 or shift >= 28) break;
-        shift += 7;
-    }
-    return result;
-}
-
-fn skipBlockType(code: []const u8, ip: *usize) void {
-    if (ip.* >= code.len) return;
-    if (code[ip.*] == 0x63 or code[ip.*] == 0x64) {
-        ip.* += 1;
-    }
-    skipLeb(code, ip);
-}
-
-fn skipMemArg(code: []const u8, ip: *usize) void {
-    const flags = readLebU32(code, ip);
-    if ((flags & 0x40) != 0) _ = readLebU32(code, ip);
-    skipLeb(code, ip);
-}
-
 fn codeUsesTypedRefCall(code: []const u8) bool {
     var ip: usize = 0;
     while (ip < code.len) {
-        const op = code[ip];
-        ip += 1;
-        switch (op) {
-            0x14, 0x15, 0xfb => return true,
-            0x02, 0x03, 0x04 => skipBlockType(code, &ip),
-            0x08, 0x0c, 0x0d, 0x10, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3f, 0x40, 0xd2, 0xd5, 0xd6 => skipLeb(code, &ip),
-            0x0e => {
-                const count = readLebU32(code, &ip);
-                var i: u32 = 0;
-                while (i <= count and ip < code.len) : (i += 1) skipLeb(code, &ip);
-            },
-            0x11, 0x13 => {
-                skipLeb(code, &ip);
-                skipLeb(code, &ip);
-            },
-            0x1c => {
-                const count = readLebU32(code, &ip);
-                var i: u32 = 0;
-                while (i < count and ip < code.len) : (i += 1) skipBlockType(code, &ip);
-            },
-            0x1f => {
-                skipBlockType(code, &ip);
-                const count = readLebU32(code, &ip);
-                var i: u32 = 0;
-                while (i < count and ip < code.len) : (i += 1) {
-                    const catch_kind = readLebU32(code, &ip);
-                    if (catch_kind == 0 or catch_kind == 1) skipLeb(code, &ip);
-                    skipLeb(code, &ip);
-                }
-            },
-            0x28...0x3e => skipMemArg(code, &ip),
-            0x41, 0x42, 0xd0 => skipLeb(code, &ip),
-            0x43 => ip = @min(code.len, ip + 4),
-            0x44 => ip = @min(code.len, ip + 8),
-            0xfc => {
-                const sub = readLebU32(code, &ip);
-                switch (sub) {
-                    0...7 => {},
-                    8, 10, 12, 14 => {
-                        skipLeb(code, &ip);
-                        skipLeb(code, &ip);
-                    },
-                    9, 11, 13, 15, 16, 17 => skipLeb(code, &ip),
-                    else => return true,
-                }
-            },
-            0xfd => {
-                const sub = readLebU32(code, &ip);
-                switch (sub) {
-                    0...11, 92, 93 => skipMemArg(code, &ip),
-                    12, 13 => ip = @min(code.len, ip + 16),
-                    21...34 => ip = @min(code.len, ip + 1),
-                    84...91 => {
-                        skipMemArg(code, &ip);
-                        ip = @min(code.len, ip + 1);
-                    },
-                    else => {},
-                }
-            },
-            0xfe => {
-                const sub = readLebU32(code, &ip);
-                if (sub == 3) {
-                    ip = @min(code.len, ip + 1);
-                } else {
-                    skipMemArg(code, &ip);
-                }
-            },
+        const ins = immediates.next(code, &ip) catch return true;
+        switch (ins.op) {
+            0x14, 0x15, 0xFB => return true, // call_ref, return_call_ref, GC instructions
             else => {},
         }
     }

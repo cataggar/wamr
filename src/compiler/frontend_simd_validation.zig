@@ -20,8 +20,12 @@ pub const MemArg = struct {
 };
 
 pub fn readU32(code: []const u8, ip: *usize) LowerError!u32 {
+    return @intCast(try readUnsigned(u32, code, ip));
+}
+
+fn readUnsigned(comptime T: type, code: []const u8, ip: *usize) LowerError!u64 {
     if (ip.* > code.len) return error.InvalidBytecode;
-    const result = leb128.readUnsigned(u32, code[ip.*..]) catch return error.InvalidBytecode;
+    const result = leb128.readUnsigned(T, code[ip.*..]) catch return error.InvalidBytecode;
     ip.* += result.bytes_read;
     return result.value;
 }
@@ -37,18 +41,8 @@ pub fn readMemArg(code: []const u8, ip: *usize, sub: u32) LowerError!MemArg {
         memory_idx = try readU32(code, ip);
         if (memory_idx != 0) return error.UnsupportedOpcode;
     }
-    const offset = try readU32(code, ip);
+    const offset = std.math.cast(u32, try readUnsigned(u64, code, ip)) orelse return error.UnsupportedOpcode;
     return .{ .alignment = alignment, .offset = offset, .memory_idx = memory_idx };
-}
-
-fn skipMemArg(code: []const u8, ip: *usize, sub: u32) LowerError!void {
-    const raw_align = try readU32(code, ip);
-    if (raw_align & ~@as(u32, 0x7F) != 0) return error.InvalidBytecode;
-    const alignment = raw_align & 0x3F;
-    if (alignment > (opcode.simdMemoryNaturalAlignment(sub) orelse return error.InvalidBytecode))
-        return error.InvalidBytecode;
-    if ((raw_align & 0x40) != 0) _ = try readU32(code, ip);
-    _ = try readU32(code, ip);
 }
 
 pub fn readByte(code: []const u8, ip: *usize) LowerError!u8 {
@@ -181,67 +175,4 @@ pub fn memoryAddressType(wasm_module: *const types.WasmModule, idx: u32) ir.IrTy
     const local_idx = idx - wasm_module.import_memory_count;
     if (local_idx < wasm_module.memories.len and wasm_module.memories[local_idx].is_memory64) return .i64;
     return .i32;
-}
-
-pub fn skipSimdOperands(code: []const u8, ip: *usize) LowerError!void {
-    const sub = try readU32(code, ip);
-    if (!opcode.isValidSimdSubopcode(sub)) return error.InvalidBytecode;
-    const simd_op: SimdOpcode = @fromBackingInt(@intCast(sub));
-    switch (simd_op) {
-        .v128_load,
-        .v128_load8x8_s,
-        .v128_load8x8_u,
-        .v128_load16x4_s,
-        .v128_load16x4_u,
-        .v128_load32x2_s,
-        .v128_load32x2_u,
-        .v128_load8_splat,
-        .v128_load16_splat,
-        .v128_load32_splat,
-        .v128_load64_splat,
-        .v128_store,
-        .v128_load32_zero,
-        .v128_load64_zero,
-        => try skipMemArg(code, ip, sub),
-        .v128_const => _ = try readV128(code, ip),
-        .i8x16_shuffle => {
-            if (code.len -| ip.* < 16) return error.InvalidBytecode;
-            for (code[ip.*..][0..16]) |lane| if (lane >= 32) return error.InvalidBytecode;
-            ip.* += 16;
-        },
-        .i8x16_extract_lane_s,
-        .i8x16_extract_lane_u,
-        .i8x16_replace_lane,
-        .i16x8_extract_lane_s,
-        .i16x8_extract_lane_u,
-        .i16x8_replace_lane,
-        .i32x4_extract_lane,
-        .i32x4_replace_lane,
-        .i64x2_extract_lane,
-        .i64x2_replace_lane,
-        .f32x4_extract_lane,
-        .f32x4_replace_lane,
-        .f64x2_extract_lane,
-        .f64x2_replace_lane,
-        => {
-            const lane = try readByte(code, ip);
-            if (lane >= (opcode.simdLaneCount(sub) orelse return error.InvalidBytecode))
-                return error.InvalidBytecode;
-        },
-        .v128_load8_lane,
-        .v128_load16_lane,
-        .v128_load32_lane,
-        .v128_load64_lane,
-        .v128_store8_lane,
-        .v128_store16_lane,
-        .v128_store32_lane,
-        .v128_store64_lane,
-        => {
-            try skipMemArg(code, ip, sub);
-            const lane = try readByte(code, ip);
-            if (lane >= (opcode.simdLaneCount(sub) orelse return error.InvalidBytecode))
-                return error.InvalidBytecode;
-        },
-        else => {},
-    }
 }

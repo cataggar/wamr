@@ -337,7 +337,7 @@ test "exception ops: baseline tier falls back per function and callers still pro
         for ([_]jit_tiering.JitTier{ .baseline, .tiered }) |tier| {
             var compiled = try jit_tiering.compileModuleBaseline(allocator, &parsed, .{ .jit_tier = tier });
             defer compiled.deinit(allocator);
-            try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, true, true }, compiled.fell_back_to_ssa);
+            try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, false, true }, compiled.fell_back_to_ssa);
         }
     }
 

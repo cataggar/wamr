@@ -6,8 +6,7 @@
 const std = @import("std");
 const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
-const isValidSimdSubopcode = @import("opcode.zig").isValidSimdSubopcode;
-const simdLaneCount = @import("opcode.zig").simdLaneCount;
+const immediates = @import("immediates.zig");
 const simdMemoryNaturalAlignment = @import("opcode.zig").simdMemoryNaturalAlignment;
 
 pub const LoadError = error{
@@ -36,6 +35,9 @@ pub const LoadError = error{
     UnknownTable,
     UnknownMemory,
     UnknownGlobal,
+    UnknownTag,
+    UnknownDataSegment,
+    UnknownElemSegment,
     TooManyMemories,
     TooManyTables,
     InvalidStartFunction,
@@ -572,72 +574,6 @@ fn readTableType(reader: *BinaryReader, type_count: u32, _: u32) LoadError!types
     return .{ .elem_type = elem_type, .limits = lr.limits, .elem_tidx = elem_tidx, .is_table64 = lr.is_64 };
 }
 
-/// Skip an init expression (scan to end opcode 0x0B).
-fn skipInitExpr(reader: *BinaryReader) LoadError!void {
-    while (reader.remaining() > 0) {
-        const b = try reader.readByte();
-        switch (b) {
-            0x0B => return, // end
-            0x41 => {
-                _ = try reader.readI32();
-            },
-            0x42 => {
-                _ = try reader.readI64();
-            },
-            0x43 => {
-                _ = try reader.readBytes(4);
-            },
-            0x44 => {
-                _ = try reader.readBytes(8);
-            },
-            0x23 => {
-                _ = try reader.readU32();
-            },
-            0xD0 => {
-                _ = try readHeapTypeAsValType(reader);
-            },
-            0xD2 => {
-                _ = try reader.readU32();
-            },
-            else => {},
-        }
-    }
-    return error.UnexpectedEnd;
-}
-
-fn validateAndSkipInitExpr(reader: *BinaryReader, max_global_idx: u32) LoadError!void {
-    while (reader.remaining() > 0) {
-        const b = try reader.readByte();
-        switch (b) {
-            0x0B => return,
-            0x41 => {
-                _ = try reader.readI32();
-            },
-            0x42 => {
-                _ = try reader.readI64();
-            },
-            0x43 => {
-                _ = try reader.readBytes(4);
-            },
-            0x44 => {
-                _ = try reader.readBytes(8);
-            },
-            0x23 => {
-                const idx = try reader.readU32();
-                if (idx >= max_global_idx) return error.UnknownGlobal;
-            },
-            0xD0 => {
-                _ = try readHeapTypeAsValType(reader);
-            },
-            0xD2 => {
-                _ = try reader.readU32();
-            },
-            else => {},
-        }
-    }
-    return error.UnexpectedEnd;
-}
-
 fn readMemoryType(reader: *BinaryReader) LoadError!types.MemoryType {
     const result = try readLimitsEx(reader);
     if (result.is_64) {
@@ -773,7 +709,7 @@ fn parseInitExprChecked(reader: *BinaryReader, _: ?u32, module_types: ?[]const t
                     }, // struct.new_default: push structref
                     0x08 => { // array.new_fixed: type_idx + count → pop count, push 1
                         _ = try reader.readU32();
-                        const count: i32 = @intCast(try reader.readU32());
+                        const count = std.math.cast(i32, try reader.readU32()) orelse return error.InvalidInitExpr;
                         if (stack_depth >= count) stack_depth -= count;
                         stack_depth += 1;
                     },
@@ -1118,7 +1054,8 @@ fn parseExportSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadE
     return exports_list.toOwnedSlice(allocator) catch return error.InvalidExportKind;
 }
 
-fn parseElementSection(reader: *BinaryReader, allocator: std.mem.Allocator, type_count: u32) LoadError![]const types.ElemSegment {
+fn parseElementSection(reader: *BinaryReader, allocator: std.mem.Allocator, module_types: []const types.FuncType) LoadError![]const types.ElemSegment {
+    const type_count: u32 = @intCast(module_types.len);
     const count = try reader.readU32();
     if (count == 0) return &.{};
     const elements = try allocator.alloc(types.ElemSegment, count);
@@ -1192,7 +1129,7 @@ fn parseElementSection(reader: *BinaryReader, allocator: std.mem.Allocator, type
             var has_runtime_exprs = false;
             var j: u32 = 0;
             while (j < num_elems) : (j += 1) {
-                const expr = try parseInitExpr(reader);
+                const expr = try parseInitExprChecked(reader, type_count, module_types);
                 switch (expr) {
                     .ref_func => |fidx| {
                         try func_indices_list.append(allocator, fidx);
@@ -1429,7 +1366,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
             .global => module.globals = try parseGlobalSection(&reader, allocator, @intCast(module.types.len), module.types),
             .@"export" => module.exports = try parseExportSection(&reader, allocator),
             .start => module.start_function = try reader.readU32(),
-            .element => module.elements = try parseElementSection(&reader, allocator, @intCast(module.types.len)),
+            .element => module.elements = try parseElementSection(&reader, allocator, module.types),
             .code => module.functions = try parseCodeSection(&reader, func_type_indices, module.types, allocator),
             .data => module.data_segments = try parseDataSection(&reader, allocator),
             .data_count => module.data_count = try reader.readU32(),
@@ -1480,13 +1417,13 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
         }
     }
 
-    try validateModule(&module);
+    try validateModule(&module, allocator);
 
     return module;
 }
 
 /// Post-parse module validation per WebAssembly MVP spec.
-fn validateModule(module: *const types.WasmModule) LoadError!void {
+fn validateModule(module: *const types.WasmModule, allocator: std.mem.Allocator) LoadError!void {
     const total_funcs: u32 = module.import_function_count + @as(u32, @intCast(module.functions.len));
     const total_tables: u32 = module.import_table_count + @as(u32, @intCast(module.tables.len));
     const total_memories: u32 = module.import_memory_count + @as(u32, @intCast(module.memories.len));
@@ -1773,21 +1710,12 @@ fn validateModule(module: *const types.WasmModule) LoadError!void {
         }
     }
 
-    // Validate function bodies (alignment, index bounds)
-    const has_memory64 = blk: {
-        for (module.memories) |m| {
-            if (m.is_memory64) break :blk true;
-        }
-        for (module.imports) |imp| {
-            if (imp.kind == .memory) if (imp.memory_type) |mt| {
-                if (mt.is_memory64) break :blk true;
-            };
-        }
-        break :blk false;
-    };
+    var declared = try declaredFunctions(module, total_funcs, allocator);
+    defer declared.deinit(allocator);
+    const spaces: IndexSpaces = .of(module);
     for (module.functions) |func| {
         const total_locals = @as(u32, @intCast(func.func_type.params.len)) + func.local_count;
-        try validateFunctionBody(func.code, module.types.len, total_funcs, total_tables, total_memories, total_globals, total_locals, module.data_count != null, has_memory64);
+        try validateFunctionBody(module, func.code, spaces, total_locals, &declared);
     }
 
     // Type-stack validation for each function body (skip for imports w/ 0 local funcs)
@@ -1818,9 +1746,6 @@ fn validateModule(module: *const types.WasmModule) LoadError!void {
             };
         }
     }
-
-    // Validate ref.func references are "declared" (in element segments, exports, or globals)
-    try validateDeclaredFuncRefs(module, total_funcs);
 }
 
 fn validateMemoryLimits(mem: types.MemoryType) LoadError!void {
@@ -1833,81 +1758,42 @@ fn validateMemoryLimits(mem: types.MemoryType) LoadError!void {
     }
 }
 
-/// Check that every ref.func index in function bodies references a "declared" function.
-/// A function is declared if it appears in an element segment, an export, or the start function.
-fn validateDeclaredFuncRefs(module: *const types.WasmModule, total_funcs: u32) LoadError!void {
-    // Build declared set as a bit set (max 64K functions for stack-based approach)
-    const max_track: u32 = if (total_funcs <= 8192) total_funcs else 8192;
-    var declared_buf: [8192]bool = undefined;
-    const declared = declared_buf[0..max_track];
-    @memset(declared, false);
-
-    // Functions in element segments are declared
-    for (module.elements) |elem| {
-        for (elem.func_indices) |mfidx| {
-            if (mfidx) |fidx| {
-                if (fidx < max_track) declared[fidx] = true;
-            }
-        }
-    }
-    // Exported functions are declared
+/// The functions that a `ref.func` in a function body may name: those that occur
+/// outside of the bodies. Being the start function does not count.
+fn declaredFunctions(module: *const types.WasmModule, total_funcs: u32, allocator: std.mem.Allocator) LoadError!std.DynamicBitSetUnmanaged {
+    var declared: std.DynamicBitSetUnmanaged = try .initEmpty(allocator, total_funcs);
+    errdefer declared.deinit(allocator);
     for (module.exports) |exp| {
-        if (exp.kind == .function and exp.index < max_track) declared[exp.index] = true;
+        if (exp.kind == .function) try declareFunction(&declared, exp.index);
     }
-    // Functions referenced by ref.func in global init expressions are declared
-    for (module.globals) |g| {
-        switch (g.init_expr) {
-            .ref_func => |fidx| {
-                if (fidx < max_track) declared[fidx] = true;
-            },
-            else => {},
-        }
+    for (module.globals) |global| try declareFunctionsOf(&declared, global.init_expr);
+    for (module.tables) |table| {
+        if (table.init_expr) |expr| try declareFunctionsOf(&declared, expr);
     }
-    // Functions referenced in element segment init expressions are declared
     for (module.elements) |elem| {
-        if (elem.offset) |offset| {
-            switch (offset) {
-                .ref_func => |fidx| {
-                    if (fidx < max_track) declared[fidx] = true;
-                },
-                else => {},
-            }
-        }
+        for (elem.func_indices) |idx| try declareFunction(&declared, idx orelse continue);
+        for (elem.elem_exprs) |expr| try declareFunctionsOf(&declared, expr orelse continue);
     }
+    return declared;
+}
 
-    // Scan function bodies for ref.func instructions
-    for (module.functions) |func| {
-        try checkRefFuncDeclared(func.code, declared);
+fn declareFunctionsOf(declared: *std.DynamicBitSetUnmanaged, expr: types.InitExpr) LoadError!void {
+    switch (expr) {
+        .ref_func => |idx| try declareFunction(declared, idx),
+        .bytecode => |code| {
+            var i: usize = 0;
+            while (i < code.len) {
+                const ins = try immediates.next(code, &i);
+                if (ins.op == 0xD2) try declareFunction(declared, ins.index);
+            }
+        },
+        else => {},
     }
 }
 
-/// Skip a block type immediate: 0x40 (void), single-byte valtype, ref type (0x63/0x64 + heaptype), or type index (LEB128).
-fn skipBlockTypeImm(code: []const u8, i: *usize) void {
-    if (i.* >= code.len) return;
-    const bt = code[i.*];
-    if (bt == 0x40 or bt == 0x7F or bt == 0x7E or bt == 0x7D or bt == 0x7C or bt == 0x7B or
-        bt == 0x70 or bt == 0x6F or bt == 0x6E or bt == 0x6D or bt == 0x6C or bt == 0x6B or
-        bt == 0x6A or bt == 0x65 or bt == 0x71 or bt == 0x69 or bt == 0x68 or bt == 0x74)
-    {
-        i.* += 1;
-    } else if (bt == 0x63 or bt == 0x64) {
-        i.* += 1; // skip ref prefix
-        if (i.* >= code.len) return;
-        const ht = code[i.*];
-        if (ht == 0x70 or ht == 0x6F or ht == 0x73 or ht == 0x72 or
-            ht == 0x6E or ht == 0x6D or ht == 0x6C or ht == 0x6B or ht == 0x6A or
-            ht == 0x65 or ht == 0x71 or ht == 0x69 or ht == 0x68 or ht == 0x74)
-        {
-            i.* += 1; // known heap type
-        } else {
-            // Type index LEB128
-            const r = leb128_mod.readUnsigned(u32, code[i.*..]) catch return;
-            i.* += r.bytes_read;
-        }
-    } else {
-        const r = leb128_mod.readSigned(i64, code[i.*..]) catch return;
-        i.* += r.bytes_read;
-    }
+fn declareFunction(declared: *std.DynamicBitSetUnmanaged, idx: u32) LoadError!void {
+    if (idx >= declared.bit_length) return error.UnknownFunction;
+    declared.set(idx);
 }
 
 fn atomicNaturalAlignment(sub: u32) ?u8 {
@@ -1919,181 +1805,6 @@ fn atomicNaturalAlignment(sub: u32) ?u8 {
         0x16, 0x1D, 0x24, 0x2B, 0x32, 0x39, 0x40, 0x47, 0x4E => 2,
         else => null,
     };
-}
-
-fn skipAtomicImmediate(code: []const u8, i: *usize) LoadError!u32 {
-    const sub_result = leb128_mod.readUnsigned(u32, code[i.*..]) catch
-        return error.InvalidSectionSize;
-    i.* += sub_result.bytes_read;
-    const sub = sub_result.value;
-    if (sub == 0x03) {
-        const reserved = leb128_mod.readUnsigned(u32, code[i.*..]) catch
-            return error.InvalidSectionSize;
-        i.* += reserved.bytes_read;
-        if (reserved.value != 0) return error.IllegalOpcode;
-        return sub;
-    }
-
-    const natural_alignment = atomicNaturalAlignment(sub) orelse
-        return error.IllegalOpcode;
-    const alignment = leb128_mod.readUnsigned(u32, code[i.*..]) catch
-        return error.InvalidAlignment;
-    i.* += alignment.bytes_read;
-    if (alignment.value != natural_alignment) return error.InvalidAlignment;
-    const offset = leb128_mod.readUnsigned(u32, code[i.*..]) catch
-        return error.InvalidSectionSize;
-    i.* += offset.bytes_read;
-    return sub;
-}
-
-fn checkRefFuncDeclared(code: []const u8, declared: []const bool) LoadError!void {
-    var i: usize = 0;
-    while (i < code.len) {
-        const op = code[i];
-        i += 1;
-        switch (op) {
-            // Skip opcodes with known immediate sizes
-            0x02, 0x03, 0x04 => { // block/loop/if: blocktype
-                skipBlockTypeImm(code, &i);
-            },
-            0x0C, 0x0D, 0xD5, 0xD6 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-            // Exception handling opcodes
-            0x06 => {
-                skipBlockTypeImm(code, &i);
-            }, // try
-            0x07, 0x08, 0x09, 0x19 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-            0x0A => {}, // throw_ref
-            0x1F => { // try_table
-                skipBlockTypeImm(code, &i);
-                const clause_count_r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += clause_count_r.bytes_read;
-                var ci: u32 = 0;
-                while (ci < clause_count_r.value) : (ci += 1) {
-                    const ck = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += ck.bytes_read;
-                    if (ck.value == 0 or ck.value == 1) {
-                        const tr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += tr.bytes_read;
-                    }
-                    const lr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += lr.bytes_read;
-                }
-            },
-            0x0E => { // br_table
-                const cr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += cr.bytes_read;
-                var j: u32 = 0;
-                while (j <= cr.value) : (j += 1) {
-                    const lr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += lr.bytes_read;
-                }
-            },
-            0x10, 0x12, 0x14, 0x15 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-            0x11, 0x13 => {
-                const r1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r1.bytes_read;
-                const r2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r2.bytes_read;
-            },
-            0x1C => {
-                const cr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += cr.bytes_read;
-                i += cr.value;
-            },
-            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-            0x28...0x3E => { // memory load/store
-                const r1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r1.bytes_read;
-                // Multi-memory: bit 6 of alignment signals a memory index follows
-                if (r1.value & 0x40 != 0) {
-                    const r_mi = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += r_mi.bytes_read;
-                }
-                // Offset: u64 for memory64, u32 for memory32 (u64 read is backward-compatible)
-                const r2 = leb128_mod.readUnsigned(u64, code[i..]) catch return;
-                i += r2.bytes_read;
-            },
-            0x3F, 0x40 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-            0x41 => {
-                const r = leb128_mod.readSigned(i32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-            0x42 => {
-                const r = leb128_mod.readSigned(i64, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-            0x43 => i += 4,
-            0x44 => i += 8,
-            0xD0 => { // ref.null: skip heap type
-                if (i < code.len) {
-                    const ht = code[i];
-                    i += 1;
-                    // If heap type is a type index (not a known abstract type), consume LEB128
-                    if (ht != 0x70 and ht != 0x6F and ht != 0x73 and ht != 0x72 and ht & 0x80 != 0) {
-                        while (i < code.len) {
-                            const b = code[i];
-                            i += 1;
-                            if (b & 0x80 == 0) break;
-                        }
-                    }
-                }
-            },
-            0xD2 => { // ref.func - check declared
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-                if (r.value < declared.len) {
-                    if (!declared[r.value]) return error.UndeclaredFuncRef;
-                }
-            },
-            0xFC => {
-                const sr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += sr.bytes_read;
-                switch (sr.value) {
-                    0...7 => {},
-                    8, 10, 12, 14 => {
-                        const a = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a.bytes_read;
-                        const b = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += b.bytes_read;
-                    },
-                    9, 11, 13, 15, 16, 17 => {
-                        const a = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += a.bytes_read;
-                    },
-                    else => {},
-                }
-            },
-            0xFE => {
-                const sr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += sr.bytes_read;
-                if (sr.value == 0x03) {
-                    const reserved = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += reserved.bytes_read;
-                } else if (atomicNaturalAlignment(sr.value) != null) {
-                    const alignment = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += alignment.bytes_read;
-                    const offset = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += offset.bytes_read;
-                }
-            },
-            else => {},
-        }
-    }
 }
 
 fn getFuncType(module: *const types.WasmModule, func_idx: u32) ?types.FuncType {
@@ -2118,392 +1829,118 @@ fn getFuncType(module: *const types.WasmModule, func_idx: u32) ?types.FuncType {
     return null;
 }
 
-/// Validate a function body: alignment, index bounds for locals/globals/funcs/types.
+/// What the immediates of a function body may refer to.
+const IndexSpaces = struct {
+    types: u32,
+    functions: u32,
+    tables: u32,
+    memories: u32,
+    globals: u32,
+    tags: u32,
+    data_segments: ?u32,
+    elements: u32,
+
+    fn of(module: *const types.WasmModule) IndexSpaces {
+        return .{
+            .types = @intCast(module.types.len),
+            .functions = module.import_function_count + @as(u32, @intCast(module.functions.len)),
+            .tables = module.import_table_count + @as(u32, @intCast(module.tables.len)),
+            .memories = module.import_memory_count + @as(u32, @intCast(module.memories.len)),
+            .globals = module.import_global_count + @as(u32, @intCast(module.globals.len)),
+            .tags = module.import_tag_count + @as(u32, @intCast(module.tag_types.len)),
+            .data_segments = module.data_count,
+            .elements = @intCast(module.elements.len),
+        };
+    }
+};
+
+/// Validate the immediates of a function body: alignments, lanes, and that
+/// every index exists. `declared` says which functions `ref.func` may name.
 fn validateFunctionBody(
+    module: *const types.WasmModule,
     code: []const u8,
-    num_types: usize,
-    total_funcs: u32,
-    total_tables: u32,
-    total_memories: u32,
-    total_globals: u32,
+    spaces: IndexSpaces,
     total_locals: u32,
-    has_data_count: bool,
-    has_memory64: bool,
+    declared: *const std.DynamicBitSetUnmanaged,
 ) LoadError!void {
     var i: usize = 0;
     while (i < code.len) {
-        const op = code[i];
-        i += 1;
-
-        const max_align: ?u8 = switch (op) {
-            0x28, 0x2A, 0x36, 0x38 => 2, // i32.load, f32.load, i32.store, f32.store
-            0x29, 0x2B, 0x37, 0x39 => 3, // i64.load, f64.load, i64.store, f64.store
-            0x2C, 0x2D, 0x30, 0x31, 0x3A, 0x3C => 0, // *load8*, *store8
-            0x2E, 0x2F, 0x32, 0x33, 0x3B, 0x3D => 1, // *load16*, *store16
-            0x34, 0x35, 0x3E => 2, // i64.load32*, i64.store32
-            else => null,
-        };
-
-        if (max_align) |ma| {
-            // Memory operations require at least one memory
-            if (total_memories == 0) return error.UnknownMemory;
-            const align_result = leb128_mod.readUnsigned(u32, code[i..]) catch return error.InvalidAlignment;
-            i += align_result.bytes_read;
-            // Multi-memory: bit 6 signals a memory index follows
-            const has_mem_idx = align_result.value & 0x40 != 0;
-            if (has_mem_idx) {
-                const mem_result = leb128_mod.readUnsigned(u32, code[i..]) catch return error.InvalidSectionSize;
-                i += mem_result.bytes_read;
-            }
-            // Alignment is in bits 0-5 (mask off multi-memory bit 6)
-            const align_value = align_result.value & 0x3F;
-            // But reject if any bits above bit 6 are set (invalid)
-            if (align_result.value & ~@as(u32, 0x7F) != 0) return error.InvalidAlignment;
-            if (align_value > ma) return error.InvalidAlignment;
-            // Offset: u64 for memory64, u32 for memory32
-            if (has_memory64) {
-                const offset_result = leb128_mod.readUnsigned(u64, code[i..]) catch return error.InvalidSectionSize;
-                i += offset_result.bytes_read;
-            } else {
-                const offset_result = leb128_mod.readUnsigned(u32, code[i..]) catch return error.InvalidSectionSize;
-                i += offset_result.bytes_read;
-            }
-            continue;
-        }
-
-        switch (op) {
-            // Block/loop/if: blocktype
-            0x02, 0x03, 0x04 => {
-                skipBlockTypeImm(code, &i);
+        const ins = try immediates.next(code, &i);
+        switch (ins.op) {
+            0x28...0x3E => {
+                try validateMemoryOperand(module, ins, spaces.memories);
+                if (ins.alignment() > scalarNaturalAlignment(ins.op)) return error.InvalidAlignment;
             },
-
-            // br, br_if: labelidx
-            0x0C, 0x0D => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-
-            // br_table
-            0x0E => {
-                const count_r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += count_r.bytes_read;
-                var j: u32 = 0;
-                while (j <= count_r.value) : (j += 1) {
-                    const lr = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                    i += lr.bytes_read;
-                }
-            },
-
-            // call, return_call: funcidx
-            0x10, 0x12 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-                if (r.value >= total_funcs) return error.UnknownFunction;
-            },
-
-            // call_indirect, return_call_indirect: typeidx + tableidx
+            0x3F, 0x40 => if (ins.memory >= spaces.memories) return error.UnknownMemory,
+            0x10, 0x12 => if (ins.index >= spaces.functions) return error.UnknownFunction,
             0x11, 0x13 => {
-                const r1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r1.bytes_read;
-                if (r1.value >= num_types) return error.InvalidTypeIndex;
-                const r2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r2.bytes_read;
-                if (r2.value >= total_tables) return error.UnknownTable;
+                if (ins.index >= spaces.types) return error.InvalidTypeIndex;
+                if (ins.index2 >= spaces.tables) return error.UnknownTable;
             },
-
-            // select_t: vec(valtype)
-            0x1C => {
-                const count_r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += count_r.bytes_read;
-                i += count_r.value; // each valtype is one byte
-            },
-
-            // local.get, local.set, local.tee
-            0x20, 0x21, 0x22 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-                if (r.value >= total_locals) return error.UnknownFunction; // reuse error for unknown local
-            },
-
-            // global.get, global.set
-            0x23, 0x24 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-                if (r.value >= total_globals) return error.UnknownGlobal;
-            },
-
-            // table.get, table.set: tableidx
-            0x25, 0x26 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-                if (r.value >= total_tables) return error.UnknownTable;
-            },
-
-            // memory.size, memory.grow: memory index (LEB128)
-            0x3F, 0x40 => {
-                if (total_memories == 0) return error.UnknownMemory;
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return error.InvalidAlignment;
-                i += r.bytes_read;
-                if (r.value >= total_memories) return error.UnknownMemory;
-            },
-
-            // i32.const
-            0x41 => {
-                const r = leb128_mod.readSigned(i32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-
-            // i64.const
-            0x42 => {
-                const r = leb128_mod.readSigned(i64, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-
-            // f32.const
-            0x43 => i += 4,
-
-            // f64.const
-            0x44 => i += 8,
-
-            // 0xFC prefix
-            0xFC => {
-                const sub_r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += sub_r.bytes_read;
-                switch (sub_r.value) {
-                    0...7 => {},
-                    8 => { // memory.init: dataidx + memidx
-                        const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r.bytes_read;
-                        const m = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += m.bytes_read;
-                        if (!has_data_count) return error.DataCountRequired;
-                    },
-                    9 => { // data.drop
-                        const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r.bytes_read;
-                        if (!has_data_count) return error.DataCountRequired;
-                    },
-                    10 => { // memory.copy: memidx + memidx
-                        const m1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += m1.bytes_read;
-                        const m2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += m2.bytes_read;
-                    },
-                    11 => { // memory.fill: memidx
-                        const m = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += m.bytes_read;
-                    },
-                    12 => { // table.init: elemidx + tableidx
-                        const r1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r1.bytes_read;
-                        const r2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r2.bytes_read;
-                        if (r2.value >= total_tables) return error.UnknownTable;
-                    },
-                    13 => { // elem.drop
-                        const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r.bytes_read;
-                    },
-                    14 => { // table.copy: tableidx + tableidx
-                        const r1 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r1.bytes_read;
-                        if (r1.value >= total_tables) return error.UnknownTable;
-                        const r2 = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r2.bytes_read;
-                        if (r2.value >= total_tables) return error.UnknownTable;
-                    },
-                    15, 16, 17 => { // table.grow, table.size, table.fill
-                        const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                        i += r.bytes_read;
-                        if (r.value >= total_tables) return error.UnknownTable;
-                    },
-                    else => {},
-                }
-            },
-
-            // ref.null: heaptype (may be multi-byte for typed refs)
-            0xD0 => {
-                if (i < code.len) {
-                    const ht = code[i];
-                    i += 1;
-                    if (ht != 0x70 and ht != 0x6F and ht != 0x73 and ht != 0x72 and ht & 0x80 != 0) {
-                        while (i < code.len) {
-                            if (code[i] & 0x80 == 0) {
-                                i += 1;
-                                break;
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-            },
-
-            // ref.func: funcidx (u32 LEB)
+            0x14, 0x15 => if (ins.index >= spaces.types) return error.InvalidTypeIndex,
+            0x07, 0x08 => if (ins.index >= spaces.tags) return error.UnknownTag,
+            0x20...0x22 => if (ins.index >= total_locals) return error.UnknownFunction, // reuse error for unknown local
+            0x23, 0x24 => if (ins.index >= spaces.globals) return error.UnknownGlobal,
+            0x25, 0x26 => if (ins.index >= spaces.tables) return error.UnknownTable,
+            0xD0 => if (ins.index != immediates.abstract_heap_type and ins.index >= spaces.types) return error.InvalidTypeIndex,
             0xD2 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-                if (r.value >= total_funcs) return error.UnknownFunction;
+                if (ins.index >= spaces.functions) return error.UnknownFunction;
+                if (!declared.isSet(ins.index)) return error.UndeclaredFuncRef;
             },
-
-            // ref.is_null, ref.eq, ref.as_non_null have no immediate
-            0xD1, 0xD3, 0xD4 => {},
-
-            // FD prefix (SIMD) — skip sub-opcode and immediates
-            0xFD => {
-                const sub = try readU32LebStrict(code, &i);
-                if (!isValidSimdSubopcode(sub)) return error.IllegalOpcode;
-                switch (sub) {
-                    // v128.load/store variants: memarg (align + offset)
-                    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B => {
-                        _ = try skipSimdMemImm(code, &i, sub);
-                    },
-                    0x0C => {
-                        if (code.len -| i < 16) return error.UnexpectedEnd;
-                        i += 16;
-                    },
-                    0x0D => try skipSimdShuffleImmediate(code, &i),
-                    // extract_lane / replace_lane: 1 byte lane index
-                    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22 => try skipSimdLaneImmediate(code, &i, sub),
-                    // load/store lane: memarg + 1 byte lane
-                    0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B => {
-                        _ = try skipSimdMemImm(code, &i, sub);
-                        try skipSimdLaneImmediate(code, &i, sub);
-                    },
-                    // load_zero: memarg
-                    0x5C, 0x5D => {
-                        _ = try skipSimdMemImm(code, &i, sub);
-                    },
-                    // All other SIMD ops have no immediates
-                    else => {},
-                }
-            },
-            // FE prefix (threads/atomics)
-            0xFE => {
-                const sub = try skipAtomicImmediate(code, &i);
-                if (sub != 0x03 and total_memories == 0)
-                    return error.UnknownMemory;
-            },
-
-            // All valid opcodes with no immediates (numerics, control, etc.)
-            // 0x00=unreachable, 0x01=nop, 0x05=else, 0x0B=end, 0x0F=return
-            // 0x1A=drop, 0x1B=select
-            // 0x45..0xC4=numeric/comparison/conversion/sign-ext ops
-            0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B => {},
-            0x45...0xC4 => {},
-
-            // call_ref, return_call_ref: typeidx (not yet fully validated)
-            0x14, 0x15 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-
-            // br_on_null, br_on_non_null: labelidx
-            0xD5, 0xD6 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            },
-
-            // Exception handling opcodes
-            0x06 => {
-                skipBlockTypeImm(code, &i);
-            }, // try (legacy): blocktype
-            0x07 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            }, // catch: tagidx
-            0x08 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            }, // throw: tagidx
-            0x09 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            }, // rethrow: labelidx
-            0x0A => {}, // throw_ref: no immediates
-            0x19 => {
-                const r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += r.bytes_read;
-            }, // delegate: labelidx
-            0x1F => { // try_table: blocktype + catch clause list
-                skipBlockTypeImm(code, &i);
-                const clause_count = readU32Leb(code, &i);
-                var ci: u32 = 0;
-                while (ci < clause_count) : (ci += 1) {
-                    const clause_kind = readU32Leb(code, &i); // 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
-                    if (clause_kind == 0 or clause_kind == 1) {
-                        _ = readU32Leb(code, &i); // tag index
+            0xFB => switch (ins.sub) {
+                0x00...0x0E, 0x10...0x13 => {
+                    if (ins.index >= spaces.types) return error.InvalidTypeIndex;
+                    switch (ins.sub) {
+                        0x09, 0x12 => if (ins.index2 >= spaces.data_segments orelse return error.DataCountRequired) return error.UnknownDataSegment,
+                        0x0A, 0x13 => if (ins.index2 >= spaces.elements) return error.UnknownElemSegment,
+                        0x11 => if (ins.index2 >= spaces.types) return error.InvalidTypeIndex,
+                        else => {},
                     }
-                    _ = readU32Leb(code, &i); // label index
-                }
+                },
+                // The bundled text parser writes the abstract heap types of
+                // ref.test, ref.cast and br_on_cast like type indices.
+                else => {},
             },
-
-            // GC prefix opcodes (0xFB)
-            0xFB => {
-                const sub_r = leb128_mod.readUnsigned(u32, code[i..]) catch return;
-                i += sub_r.bytes_read;
-                switch (sub_r.value) {
-                    // struct ops
-                    0x00, 0x01 => {
-                        _ = readU32Leb(code, &i);
-                    }, // struct.new, struct.new_default: typeidx
-                    0x02, 0x03, 0x04 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                    }, // struct.get/get_s/get_u: typeidx + fieldidx
-                    0x05 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                    }, // struct.set: typeidx + fieldidx
-                    // array ops
-                    0x06, 0x07 => {
-                        _ = readU32Leb(code, &i);
-                    }, // array.new, array.new_default: typeidx
-                    0x08 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                    }, // array.new_fixed: typeidx + count
-                    0x09, 0x0A => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                    }, // array.new_data/elem: typeidx + idx
-                    0x0B, 0x0C, 0x0D => {
-                        _ = readU32Leb(code, &i);
-                    }, // array.get/get_s/get_u: typeidx
-                    0x0E => {
-                        _ = readU32Leb(code, &i);
-                    }, // array.set: typeidx
-                    0x0F => {}, // array.len: no immediates
-                    0x10 => {
-                        _ = readU32Leb(code, &i);
-                    }, // array.fill: typeidx
-                    0x11 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                    }, // array.copy: typeidx + typeidx
-                    0x12, 0x13 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                    }, // array.init_data/elem: typeidx + idx
-                    // ref.test/ref.cast: heaptype
-                    0x14, 0x15, 0x16, 0x17 => {
-                        _ = readU32Leb(code, &i);
-                    },
-                    // br_on_cast: label + castflags(1 byte read as LEB) + target heaptype
-                    0x18, 0x19 => {
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                        _ = readU32Leb(code, &i);
-                    },
-                    // No immediates
-                    0x1A, 0x1B, 0x1C, 0x1D, 0x1E => {},
-                    else => {},
-                }
+            0xFC => switch (ins.sub) {
+                8, 9 => {
+                    if (ins.index >= spaces.data_segments orelse return error.DataCountRequired) return error.UnknownDataSegment;
+                    if (ins.sub == 8 and ins.memory >= spaces.memories) return error.UnknownMemory;
+                },
+                10 => if (@max(ins.index, ins.index2) >= spaces.memories) return error.UnknownMemory,
+                11 => if (ins.memory >= spaces.memories) return error.UnknownMemory,
+                12 => {
+                    if (ins.index >= spaces.elements) return error.UnknownElemSegment;
+                    if (ins.index2 >= spaces.tables) return error.UnknownTable;
+                },
+                13 => if (ins.index >= spaces.elements) return error.UnknownElemSegment,
+                14 => if (@max(ins.index, ins.index2) >= spaces.tables) return error.UnknownTable,
+                15, 16, 17 => if (ins.index >= spaces.tables) return error.UnknownTable,
+                else => {},
             },
-
-            // Opcodes in reserved ranges
-            else => return error.IllegalOpcode,
+            0xFD => if (simdMemoryNaturalAlignment(ins.sub) != null) try validateMemoryOperand(module, ins, spaces.memories),
+            0xFE => if (atomicNaturalAlignment(ins.sub)) |natural| {
+                try validateMemoryOperand(module, ins, spaces.memories);
+                if (ins.alignment() != natural) return error.InvalidAlignment;
+            },
+            else => {},
         }
     }
+}
+
+fn validateMemoryOperand(module: *const types.WasmModule, ins: immediates.Instruction, total_memories: u32) LoadError!void {
+    if (ins.memory >= total_memories) return error.UnknownMemory;
+    if (ins.align_flags & ~@as(u32, 0x7F) != 0) return error.InvalidAlignment;
+    if (ins.offset > std.math.maxInt(u32) and getMemAddrType(module, ins.memory) != .i64) return error.Overflow;
+}
+
+/// The base-2 logarithm of the access size of a scalar load or store.
+fn scalarNaturalAlignment(op: u8) u8 {
+    return switch (op) {
+        0x2C, 0x2D, 0x30, 0x31, 0x3A, 0x3C => 0,
+        0x2E, 0x2F, 0x32, 0x33, 0x3B, 0x3D => 1,
+        0x29, 0x2B, 0x37, 0x39 => 3,
+        else => 2,
+    };
 }
 
 /// Get the type of an imported global by its index among imported globals.
@@ -2692,16 +2129,6 @@ fn readU32Leb(code: []const u8, pos: *usize) u32 {
     return r.value;
 }
 
-fn readU32LebStrict(code: []const u8, pos: *usize) LoadError!u32 {
-    if (pos.* > code.len) return error.UnexpectedEnd;
-    const r = leb128_mod.readUnsigned(u32, code[pos.*..]) catch |err| switch (err) {
-        error.Overflow => return error.Overflow,
-        error.UnexpectedEnd => return error.UnexpectedEnd,
-    };
-    pos.* += r.bytes_read;
-    return r.value;
-}
-
 fn readI32Leb(code: []const u8, pos: *usize) i32 {
     const r = leb128_mod.readSigned(i32, code[pos.*..]) catch return 0;
     pos.* += r.bytes_read;
@@ -2714,38 +2141,9 @@ fn readI64Leb(code: []const u8, pos: *usize) i64 {
     return r.value;
 }
 
-fn skipMemImm(code: []const u8, pos: *usize) u32 {
-    const align_flags = readU32Leb(code, pos);
-    const mem_idx: u32 = if (align_flags & 0x40 != 0) readU32Leb(code, pos) else 0;
-    pos.* += if (leb128_mod.readUnsigned(u64, code[pos.*..])) |offset| offset.bytes_read else |_| 0;
-    return mem_idx;
-}
-
-fn skipSimdMemImm(code: []const u8, pos: *usize, sub: u32) LoadError!u32 {
-    const align_flags = try readU32LebStrict(code, pos);
-    if (align_flags & ~@as(u32, 0x7F) != 0) return error.IllegalOpcode;
-    const alignment = align_flags & 0x3F;
-    if (alignment > (simdMemoryNaturalAlignment(sub) orelse return error.IllegalOpcode))
-        return error.IllegalOpcode;
-    const mem_idx: u32 = if (align_flags & 0x40 != 0) try readU32LebStrict(code, pos) else 0;
-    _ = try readU32LebStrict(code, pos);
-    return mem_idx;
-}
-
-fn skipSimdShuffleImmediate(code: []const u8, pos: *usize) LoadError!void {
-    if (code.len -| pos.* < 16) return error.UnexpectedEnd;
-    for (code[pos.*..][0..16]) |lane| if (lane >= 32) return error.IllegalOpcode;
-    pos.* += 16;
-}
-
-fn skipSimdLaneImmediate(code: []const u8, pos: *usize, sub: u32) LoadError!void {
-    if (pos.* >= code.len) return error.UnexpectedEnd;
-    if (code[pos.*] >= (simdLaneCount(sub) orelse return error.IllegalOpcode))
-        return error.IllegalOpcode;
-    pos.* += 1;
-}
-
-fn pushType(stack: []VT, sp: *u32, t: VT, tidx: []u32) void {
+/// The checks keep the types of the operands on a stack. Null is a value of
+/// unknown type, which only unreachable code can leave there.
+fn pushType(stack: []?VT, sp: *u32, t: ?VT, tidx: []u32) void {
     if (sp.* < stack.len) {
         stack[sp.*] = t;
         tidx[sp.*] = NO_TIDX;
@@ -2754,7 +2152,7 @@ fn pushType(stack: []VT, sp: *u32, t: VT, tidx: []u32) void {
 }
 
 /// Push a ref type with a concrete type index.
-fn pushV(stack: []VT, sp: *u32, t: VT, tidx: []u32, concrete: u32) void {
+fn pushV(stack: []?VT, sp: *u32, t: VT, tidx: []u32, concrete: u32) void {
     if (sp.* < stack.len) {
         stack[sp.*] = t;
         tidx[sp.*] = concrete;
@@ -2762,25 +2160,25 @@ fn pushV(stack: []VT, sp: *u32, t: VT, tidx: []u32, concrete: u32) void {
     }
 }
 
-fn popExpect(stack: []VT, sp: *u32, expected: VT, cf: ?*CtrlFrame) bool {
+fn popExpect(stack: []?VT, sp: *u32, expected: VT, cf: ?*CtrlFrame) bool {
     const frame = cf orelse {
         if (sp.* == 0) return false;
         sp.* -= 1;
-        const actual = stack[sp.*];
+        const actual = stack[sp.*] orelse return true;
         return actual == expected or actual.isSubtypeOf(expected);
     };
     if (sp.* == 0 or sp.* <= frame.start_height) {
         return frame.unreachable_flag;
     }
     sp.* -= 1;
-    const actual = stack[sp.*];
+    const actual = stack[sp.*] orelse return true;
     if (actual == expected or actual.isSubtypeOf(expected)) return true;
     if (frame.unreachable_flag and actual.isRef() and expected.isRef()) return true;
     return false;
 }
 
 /// Pop and also check concrete type index compatibility.
-fn popExpectTidx(stack: []VT, sp: *u32, expected: VT, expected_tidx: u32, cf: ?*CtrlFrame, tidx: []const u32) bool {
+fn popExpectTidx(stack: []?VT, sp: *u32, expected: VT, expected_tidx: u32, cf: ?*CtrlFrame, tidx: []const u32) bool {
     const frame = cf orelse {
         if (sp.* == 0) return false;
         sp.* -= 1;
@@ -2790,7 +2188,7 @@ fn popExpectTidx(stack: []VT, sp: *u32, expected: VT, expected_tidx: u32, cf: ?*
         return frame.unreachable_flag;
     }
     sp.* -= 1;
-    const actual = stack[sp.*];
+    const actual = stack[sp.*] orelse return true;
     if (actual != expected and !actual.isSubtypeOf(expected)) {
         if (!(frame.unreachable_flag and actual.isRef() and expected.isRef())) return false;
     }
@@ -2806,7 +2204,7 @@ fn popExpectTidx(stack: []VT, sp: *u32, expected: VT, expected_tidx: u32, cf: ?*
 }
 
 /// Strict version for branch label matching: (ref null $t) != funcref.
-fn popExpectTidxStrict(stack: []VT, sp: *u32, expected: VT, expected_tidx: u32, cf: ?*CtrlFrame, tidx: []const u32) bool {
+fn popExpectTidxStrict(stack: []?VT, sp: *u32, expected: VT, expected_tidx: u32, cf: ?*CtrlFrame, tidx: []const u32) bool {
     const frame = cf orelse {
         if (sp.* == 0) return false;
         sp.* -= 1;
@@ -2816,7 +2214,7 @@ fn popExpectTidxStrict(stack: []VT, sp: *u32, expected: VT, expected_tidx: u32, 
         return frame.unreachable_flag;
     }
     sp.* -= 1;
-    const actual = stack[sp.*];
+    const actual = stack[sp.*] orelse return true;
     if (actual != expected and !actual.isSubtypeOf(expected)) {
         if (!(frame.unreachable_flag and actual.isRef() and expected.isRef())) return false;
     }
@@ -2834,7 +2232,8 @@ fn popExpectTidxStrict(stack: []VT, sp: *u32, expected: VT, expected_tidx: u32, 
     return true;
 }
 
-fn popAny(stack: []VT, sp: *u32, cf: ?*CtrlFrame) ?VT {
+/// Returns null if the type is unknown, or if there is no operand.
+fn popAny(stack: []?VT, sp: *u32, cf: ?*CtrlFrame) ?VT {
     if (cf) |frame| {
         if (sp.* == 0 or sp.* <= frame.start_height) return null;
     } else {
@@ -2844,37 +2243,18 @@ fn popAny(stack: []VT, sp: *u32, cf: ?*CtrlFrame) ?VT {
     return stack[sp.*];
 }
 
-fn checkStackEnd(cf: *const CtrlFrame, stack: []const VT, sp: u32) bool {
-    if (cf.unreachable_flag) {
-        const expected = cf.end_types;
-        if (sp > cf.start_height + expected.len) return false;
-        for (expected, 0..) |t, j| {
-            const stack_idx = cf.start_height + @as(u32, @intCast(j));
-            if (stack_idx >= sp) continue;
-            if (stack[stack_idx] != t and !stack[stack_idx].isSubtypeOf(t)) return false;
-        }
-        return true;
-    }
-    const expected = cf.end_types;
-    if (sp != cf.start_height + expected.len) return false;
-    for (expected, 0..) |t, j| {
-        const idx = cf.start_height + @as(u32, @intCast(j));
-        if (stack[idx] != t and !stack[idx].isSubtypeOf(t)) return false;
-    }
-    return true;
-}
-
-/// Also validate type indices in checkStackEnd.
-fn checkStackEndTidx(cf: *const CtrlFrame, stack: []const VT, sp: u32, tidx: []const u32, module: *const types.WasmModule) bool {
+/// Whether the stack holds what the end of `cf` needs, type indices included.
+fn checkStackEndTidx(cf: *const CtrlFrame, stack: []const ?VT, sp: u32, tidx: []const u32, module: *const types.WasmModule) bool {
     const expected = cf.end_types;
     const expected_tidxs = getEndTidxs(cf, module);
 
     if (cf.unreachable_flag) {
         if (sp > cf.start_height + expected.len) return false;
-        for (expected, 0..) |t, j| {
-            const stack_idx = cf.start_height + @as(u32, @intCast(j));
-            if (stack_idx >= sp) continue;
-            const actual = stack[stack_idx];
+        // The values that are there are the last ones; those before may be of any type.
+        const missing = cf.start_height + expected.len - sp;
+        for (expected[missing..], missing..) |t, j| {
+            const stack_idx = cf.start_height + @as(u32, @intCast(j - missing));
+            const actual = stack[stack_idx] orelse continue;
             // In unreachable code, ref types are polymorphic (any ref matches any ref)
             if (actual != t and !actual.isSubtypeOf(t) and !(actual.isRef() and t.isRef())) return false;
             const et = if (j < expected_tidxs.len) expected_tidxs[j] else NO_TIDX;
@@ -2887,7 +2267,8 @@ fn checkStackEndTidx(cf: *const CtrlFrame, stack: []const VT, sp: u32, tidx: []c
     if (sp != cf.start_height + expected.len) return false;
     for (expected, 0..) |t, j| {
         const idx = cf.start_height + @as(u32, @intCast(j));
-        if (stack[idx] != t and !stack[idx].isSubtypeOf(t)) return false;
+        const actual = stack[idx] orelse continue;
+        if (actual != t and !actual.isSubtypeOf(t)) return false;
         const et = if (j < expected_tidxs.len) expected_tidxs[j] else NO_TIDX;
         if (et != NO_TIDX and idx < tidx.len) {
             if (tidx[idx] != et and !isBottomTidx(tidx[idx])) return false;
@@ -2920,32 +2301,32 @@ fn getLabelTidxs(cf: *const CtrlFrame, module: *const types.WasmModule) []const 
     return if (cf.kind == .loop) getStartTidxs(cf, module) else getEndTidxs(cf, module);
 }
 
-fn doLoad(stack: []VT, sp: *u32, result: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
+fn doLoad(stack: []?VT, sp: *u32, result: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
     if (!popExpect(stack, sp, .i32, cf)) return error.TypeMismatch;
     pushType(stack, sp, result, tidx);
 }
 
-fn doLoad64(stack: []VT, sp: *u32, result: VT, addr_type: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
+fn doLoad64(stack: []?VT, sp: *u32, result: VT, addr_type: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
     if (!popExpect(stack, sp, addr_type, cf)) return error.TypeMismatch;
     pushType(stack, sp, result, tidx);
 }
 
-fn doStore(stack: []VT, sp: *u32, val_type: VT, cf: ?*CtrlFrame) LoadError!void {
+fn doStore(stack: []?VT, sp: *u32, val_type: VT, cf: ?*CtrlFrame) LoadError!void {
     if (!popExpect(stack, sp, val_type, cf)) return error.TypeMismatch;
     if (!popExpect(stack, sp, .i32, cf)) return error.TypeMismatch;
 }
 
-fn doStore64(stack: []VT, sp: *u32, val_type: VT, addr_type: VT, cf: ?*CtrlFrame) LoadError!void {
+fn doStore64(stack: []?VT, sp: *u32, val_type: VT, addr_type: VT, cf: ?*CtrlFrame) LoadError!void {
     if (!popExpect(stack, sp, val_type, cf)) return error.TypeMismatch;
     if (!popExpect(stack, sp, addr_type, cf)) return error.TypeMismatch;
 }
 
-fn doUnop(stack: []VT, sp: *u32, input: VT, output: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
+fn doUnop(stack: []?VT, sp: *u32, input: VT, output: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
     if (!popExpect(stack, sp, input, cf)) return error.TypeMismatch;
     pushType(stack, sp, output, tidx);
 }
 
-fn doBinop(stack: []VT, sp: *u32, operand: VT, result: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
+fn doBinop(stack: []?VT, sp: *u32, operand: VT, result: VT, cf: ?*CtrlFrame, tidx: []u32) LoadError!void {
     if (!popExpect(stack, sp, operand, cf)) return error.TypeMismatch;
     if (!popExpect(stack, sp, operand, cf)) return error.TypeMismatch;
     pushType(stack, sp, result, tidx);
@@ -3074,7 +2455,7 @@ fn getLabelTypes(cf: *const CtrlFrame) []const VT {
 }
 
 /// Pop the expected label types from the stack (validates a branch).
-fn popLabelTypes(stack: []VT, sp: *u32, label_types: []const VT, cur_frame: ?*CtrlFrame) LoadError!void {
+fn popLabelTypes(stack: []?VT, sp: *u32, label_types: []const VT, cur_frame: ?*CtrlFrame) LoadError!void {
     var ri = label_types.len;
     while (ri > 0) {
         ri -= 1;
@@ -3086,7 +2467,7 @@ fn popLabelTypes(stack: []VT, sp: *u32, label_types: []const VT, cur_frame: ?*Ct
 /// Pop label types with strict type index checking for branch targets.
 /// Unlike popExpectTidx used for calls (which allows subtyping),
 /// branch target matching requires type indices to match when present.
-fn popLabelTypesTidx(stack: []VT, sp: *u32, label_types: []const VT, label_tidxs: []const u32, cur_frame: ?*CtrlFrame, tidx: []const u32) LoadError!void {
+fn popLabelTypesTidx(stack: []?VT, sp: *u32, label_types: []const VT, label_tidxs: []const u32, cur_frame: ?*CtrlFrame, tidx: []const u32) LoadError!void {
     var ri = label_types.len;
     while (ri > 0) {
         ri -= 1;
@@ -3097,7 +2478,7 @@ fn popLabelTypesTidx(stack: []VT, sp: *u32, label_types: []const VT, label_tidxs
 }
 
 /// Check (peek) that label types are on stack without consuming them.
-fn peekLabelTypes(stack: []VT, sp: *u32, label_types: []const VT, cur_frame: ?*CtrlFrame) LoadError!void {
+fn peekLabelTypes(stack: []?VT, sp: *u32, label_types: []const VT, cur_frame: ?*CtrlFrame) LoadError!void {
     const save_sp = sp.*;
     try popLabelTypes(stack, sp, label_types, cur_frame);
     sp.* = save_sp;
@@ -3128,7 +2509,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
     const local_types = local_types_buf[0..total_locals];
     const local_tidxs = local_tidx_buf[0..total_locals];
 
-    var stack_buf: [4096]VT = undefined;
+    var stack_buf: [4096]?VT = undefined;
     var stack_tidx: [4096]u32 = @splat(NO_TIDX);
     var sp: u32 = 0;
 
@@ -3168,10 +2549,13 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
         }
     };
 
-    var i: usize = 0;
-    while (i < code.len) {
-        const op = code[i];
-        i += 1;
+    var next: usize = 0;
+    while (next < code.len) {
+        // The arms below read what they need; where the next instruction
+        // starts does not depend on them.
+        var i = next + 1;
+        const ins = try immediates.next(code, &next);
+        const op = ins.op;
 
         switch (op) {
             0x00 => { // unreachable
@@ -3332,7 +2716,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     init_save_sp = cf.init_save_idx;
                 }
                 ctrl_sp -= 1;
-                if (ctrl_sp == 0) return;
+                if (ctrl_sp == 0) return if (next < code.len) error.UnexpectedEnd;
             },
 
             0x0C => { // br
@@ -3364,44 +2748,28 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
             },
             0x0E => { // br_table
                 const count = readU32Leb(code, &i);
-                // Read all label indices
-                var label_buf: [256]u32 = undefined;
-                var lcount: u32 = 0;
-                var j: u32 = 0;
-                while (j <= count) : (j += 1) {
-                    const l = readU32Leb(code, &i);
-                    if (lcount < label_buf.len) {
-                        label_buf[lcount] = l;
-                        lcount += 1;
-                    }
-                }
+                const labels_start = i;
+                for (0..count) |_| _ = readU32Leb(code, &i);
+                const default_label = readU32Leb(code, &i);
                 if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                     return error.TypeMismatch;
-                // Validate all labels are in range
-                var li: u32 = 0;
-                while (li < lcount) : (li += 1) {
-                    if (ctrl_sp <= label_buf[li]) return error.TypeMismatch;
-                }
-                // Validate all labels have consistent types with the default
-                if (lcount > 0) {
-                    const default_label = label_buf[lcount - 1];
-                    const default_target = &ctrl_buf[ctrl_sp - 1 - default_label];
-                    const default_types = getLabelTypes(default_target);
-                    const is_unreachable = if (ctrl_top.get(&ctrl_buf, ctrl_sp)) |cf| cf.unreachable_flag else false;
-                    // Check each non-default label has the same arity (and types if reachable)
-                    li = 0;
-                    while (li < lcount - 1) : (li += 1) {
-                        const target = &ctrl_buf[ctrl_sp - 1 - label_buf[li]];
-                        const target_types = getLabelTypes(target);
-                        if (target_types.len != default_types.len) return error.TypeMismatch;
-                        if (!is_unreachable) {
-                            for (target_types, default_types) |tt, dt| {
-                                if (tt != dt and !tt.isSubtypeOf(dt) and !dt.isSubtypeOf(tt)) return error.TypeMismatch;
-                            }
+                if (ctrl_sp <= default_label) return error.TypeMismatch;
+                const default_types = getLabelTypes(&ctrl_buf[ctrl_sp - 1 - default_label]);
+                const is_unreachable = if (ctrl_top.get(&ctrl_buf, ctrl_sp)) |cf| cf.unreachable_flag else false;
+                // Each label must exist and agree with the default in arity (and types if reachable)
+                i = labels_start;
+                for (0..count) |_| {
+                    const label = readU32Leb(code, &i);
+                    if (ctrl_sp <= label) return error.TypeMismatch;
+                    const target_types = getLabelTypes(&ctrl_buf[ctrl_sp - 1 - label]);
+                    if (target_types.len != default_types.len) return error.TypeMismatch;
+                    if (!is_unreachable) {
+                        for (target_types, default_types) |tt, dt| {
+                            if (tt != dt and !tt.isSubtypeOf(dt) and !dt.isSubtypeOf(tt)) return error.TypeMismatch;
                         }
                     }
-                    try popLabelTypes(&stack_buf, &sp, default_types, ctrl_top.get(&ctrl_buf, ctrl_sp));
                 }
+                try popLabelTypes(&stack_buf, &sp, default_types, ctrl_top.get(&ctrl_buf, ctrl_sp));
                 if (ctrl_top.get(&ctrl_buf, ctrl_sp)) |cf| {
                     cf.unreachable_flag = true;
                     sp = cf.start_height;
@@ -3574,7 +2942,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                 if (t1 != null and t2 != null) {
                     if (t1.? != t2.?) return error.TypeMismatch;
                 }
-                pushType(&stack_buf, &sp, t1 orelse t2 orelse .i32, &stack_tidx);
+                pushType(&stack_buf, &sp, t1 orelse t2, &stack_tidx);
             },
             0x1C => { // select_t
                 const count_sel = readU32Leb(code, &i);
@@ -3584,22 +2952,21 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     const is_unreachable = if (cf) |f| f.unreachable_flag else false;
                     if (!is_unreachable) return error.TypeMismatch;
                     pushType(&stack_buf, &sp, .i32, &stack_tidx);
-                } else if (i >= code.len) {
-                    return error.TypeMismatch;
                 } else {
-                    const type_byte = code[i];
-                    const sel_type: VT = switch (type_byte) {
-                        0x7F, 0x7E, 0x7D, 0x7C, 0x7B, 0x70, 0x6F, 0x6E => @fromBackingInt(@intCast(type_byte)),
-                        else => return error.TypeMismatch,
-                    };
-                    i += count_sel;
-                    if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                    if (count_sel != 1) return error.TypeMismatch;
+                    if (code[i] == 0x63 or code[i] == 0x64) saw_gc_op.* = true;
+                    const selected = try readBlockType(code, &i, module.types);
+                    if (selected.results.len != 1) return error.TypeMismatch;
+                    const sel_type = selected.results[0];
+                    const sel_tidx = selected.single_result_tidx;
+                    const cf = ctrl_top.get(&ctrl_buf, ctrl_sp);
+                    if (!popExpect(&stack_buf, &sp, .i32, cf))
                         return error.TypeMismatch;
-                    if (!popExpect(&stack_buf, &sp, sel_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                    if (!popExpectTidx(&stack_buf, &sp, sel_type, sel_tidx, cf, &stack_tidx))
                         return error.TypeMismatch;
-                    if (!popExpect(&stack_buf, &sp, sel_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
+                    if (!popExpectTidx(&stack_buf, &sp, sel_type, sel_tidx, cf, &stack_tidx))
                         return error.TypeMismatch;
-                    pushType(&stack_buf, &sp, sel_type, &stack_tidx);
+                    pushV(&stack_buf, &sp, sel_type, &stack_tidx, sel_tidx);
                 }
             },
 
@@ -3676,64 +3043,64 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
 
             // Memory loads
             0x28 => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doLoad64(&stack_buf, &sp, .i32, at, ctrl_top.get(&ctrl_buf, ctrl_sp), &stack_tidx) catch return error.TypeMismatch;
             },
             0x29 => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doLoad64(&stack_buf, &sp, .i64, at, ctrl_top.get(&ctrl_buf, ctrl_sp), &stack_tidx) catch return error.TypeMismatch;
             },
             0x2A => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doLoad64(&stack_buf, &sp, .f32, at, ctrl_top.get(&ctrl_buf, ctrl_sp), &stack_tidx) catch return error.TypeMismatch;
             },
             0x2B => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doLoad64(&stack_buf, &sp, .f64, at, ctrl_top.get(&ctrl_buf, ctrl_sp), &stack_tidx) catch return error.TypeMismatch;
             },
             0x2C, 0x2D, 0x2E, 0x2F => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doLoad64(&stack_buf, &sp, .i32, at, ctrl_top.get(&ctrl_buf, ctrl_sp), &stack_tidx) catch return error.TypeMismatch;
             },
             0x30, 0x31, 0x32, 0x33, 0x34, 0x35 => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doLoad64(&stack_buf, &sp, .i64, at, ctrl_top.get(&ctrl_buf, ctrl_sp), &stack_tidx) catch return error.TypeMismatch;
             },
 
             // Memory stores
             0x36 => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doStore64(&stack_buf, &sp, .i32, at, ctrl_top.get(&ctrl_buf, ctrl_sp)) catch return error.TypeMismatch;
             },
             0x37 => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doStore64(&stack_buf, &sp, .i64, at, ctrl_top.get(&ctrl_buf, ctrl_sp)) catch return error.TypeMismatch;
             },
             0x38 => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doStore64(&stack_buf, &sp, .f32, at, ctrl_top.get(&ctrl_buf, ctrl_sp)) catch return error.TypeMismatch;
             },
             0x39 => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doStore64(&stack_buf, &sp, .f64, at, ctrl_top.get(&ctrl_buf, ctrl_sp)) catch return error.TypeMismatch;
             },
             0x3A, 0x3B => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doStore64(&stack_buf, &sp, .i32, at, ctrl_top.get(&ctrl_buf, ctrl_sp)) catch return error.TypeMismatch;
             },
             0x3C, 0x3D, 0x3E => {
-                const mi = skipMemImm(code, &i);
+                const mi = ins.memory;
                 const at = getMemAddrType(module, mi);
                 doStore64(&stack_buf, &sp, .i64, at, ctrl_top.get(&ctrl_buf, ctrl_sp)) catch return error.TypeMismatch;
             },
@@ -4234,15 +3601,15 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
 
             // 0xFE prefix (threads/atomics)
             0xFE => {
-                const sub = try skipAtomicImmediate(code, &i);
+                const sub = ins.sub;
                 if (sub != 0x03) {
-                    const memory_type = getMemoryType(module, 0) orelse
+                    const memory_type = getMemoryType(module, ins.memory) orelse
                         return error.UnknownMemory;
                     if (!memory_type.is_shared)
                         return error.AtomicMemoryNotShared;
                 }
                 const cf = ctrl_top.get(&ctrl_buf, ctrl_sp);
-                const address_type = getMemAddrType(module, 0);
+                const address_type = getMemAddrType(module, ins.memory);
                 switch (sub) {
                     0x00 => { // memory.atomic.notify: [addr count] -> [i32]
                         if (!popExpect(&stack_buf, &sp, .i32, cf) or !popExpect(&stack_buf, &sp, address_type, cf))
@@ -4331,11 +3698,10 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
             // 0xFD prefix (SIMD opcodes)
             0xFD => {
                 const total_memories: u32 = module.import_memory_count + @as(u32, @intCast(module.memories.len));
-                const sub = try readU32LebStrict(code, &i);
-                if (!isValidSimdSubopcode(sub)) return error.IllegalOpcode;
+                const sub = ins.sub;
                 switch (sub) {
                     0x00...0x0A => {
-                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        const mem_idx = ins.memory;
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
                         if (!popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
@@ -4343,7 +3709,7 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x0B => {
-                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        const mem_idx = ins.memory;
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
@@ -4351,12 +3717,9 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                             return error.TypeMismatch;
                     },
                     0x0C => {
-                        if (code.len -| i < 16) return error.UnexpectedEnd;
-                        i += 16;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     }, // v128.const
                     0x0D => { // i8x16.shuffle
-                        try skipSimdShuffleImmediate(code, &i);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
@@ -4390,25 +3753,21 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     0x19, // i16x8 extract_lane_s/u
                     0x1B, // i32x4 extract_lane
                     => {
-                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .i32, &stack_tidx);
                     },
                     0x1D => {
-                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .i64, &stack_tidx);
                     }, // i64x2.extract_lane
                     0x1F => {
-                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .f32, &stack_tidx);
                     }, // f32x4.extract_lane
                     0x21 => {
-                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .f64, &stack_tidx);
@@ -4418,14 +3777,12 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                     0x1A, // i16x8 replace_lane
                     0x1C, // i32x4 replace_lane
                     => {
-                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .i32, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x1E, 0x20, 0x22 => {
-                        try skipSimdLaneImmediate(code, &i, sub);
                         const scalar_ty: VT = switch (sub) {
                             0x1E => .i64,
                             0x20 => .f32,
@@ -4438,26 +3795,24 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x54...0x57 => {
-                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        const mem_idx = ins.memory;
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
-                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                         pushType(&stack_buf, &sp, .v128, &stack_tidx);
                     },
                     0x58...0x5B => {
-                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        const mem_idx = ins.memory;
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
-                        try skipSimdLaneImmediate(code, &i, sub);
                         if (!popExpect(&stack_buf, &sp, .v128, ctrl_top.get(&ctrl_buf, ctrl_sp)) or
                             !popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
                             return error.TypeMismatch;
                     },
                     0x5C, 0x5D => {
-                        const mem_idx = try skipSimdMemImm(code, &i, sub);
+                        const mem_idx = ins.memory;
                         if (mem_idx >= total_memories) return error.UnknownMemory;
                         const address_type = getMemAddrType(module, mem_idx);
                         if (!popExpect(&stack_buf, &sp, address_type, ctrl_top.get(&ctrl_buf, ctrl_sp)))
@@ -4582,11 +3937,8 @@ fn validateFunctionTypes(module: *const types.WasmModule, func: *const types.Was
             else => {},
         }
     }
-    // Exception: if ctrl_sp == 1 (only function frame) and we consumed all bytes,
-    // the trailing 0x0B end opcode may have been consumed as an instruction immediate
-    // (e.g., br_on_null's label index in unreachable code). This is valid per spec.
-    if (ctrl_sp > 1) return error.UnexpectedEnd;
-    if (ctrl_sp == 1 and i < code.len) return error.UnexpectedEnd;
+    // The `end` of the function was missing, or was read as an immediate.
+    return error.UnexpectedEnd;
 }
 
 const testing = std.testing;
@@ -4932,6 +4284,13 @@ test "load: illegal init expr in global rejected" {
     try testing.expectError(error.InvalidInitExpr, load(&data, arena.allocator()));
 }
 
+test "load: array.new_fixed without its elements in global rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const data = wasm_header ++ [_]u8{ 0x06, 0x0D, 0x01, 0x6A, 0x00, 0xFB, 0x08, 0x00, 0x80, 0x80, 0x80, 0x80, 0x08, 0x01, 0x0B };
+    try testing.expectError(error.InvalidInitExpr, load(&data, arena.allocator()));
+}
+
 test "load: illegal opcode 0xFF rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -5016,7 +4375,6 @@ test "validateFunctionTypes: unknown SIMD subopcodes rejected" {
 }
 
 test "SIMD immediates reject invalid lanes and excessive alignment" {
-    const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
     const cases = [_][]const u8{
         // Shuffle lane must select one of the 32 input lanes.
         &.{
@@ -5035,31 +4393,163 @@ test "SIMD immediates reject invalid lanes and excessive alignment" {
         // v128.load8_lane cannot exceed its natural alignment of 2^0.
         &.{ 0xFD, 0x54, 0x01, 0x00, 0x00, 0x0B },
     };
-    for (cases) |code| {
-        try testing.expectError(error.IllegalOpcode, validateFunctionBody(
-            code,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            false,
-            false,
-        ));
+    for (cases) |code| try testing.expectError(error.IllegalOpcode, loadBody(code));
+}
 
-        const func = types.WasmFunction{
-            .type_idx = 0,
-            .func_type = func_type,
-            .local_count = 0,
-            .locals = &.{},
-            .code = code,
-        };
-        const module = types.WasmModule{
-            .types = &.{func_type},
-            .functions = &.{func},
-        };
-        var saw_gc_op = false;
-        try testing.expectError(error.IllegalOpcode, validateFunctionTypes(&module, &func, &saw_gc_op));
-    }
+const wasm_types = [_]u8{ 0x01, 0x04, 0x01, 0x60, 0x00, 0x00 }; // func
+const wasm_types_with_array = [_]u8{ 0x01, 0x07, 0x02, 0x60, 0x00, 0x00, 0x5E, 0x7F, 0x01 }; // func, (array (mut i32))
+
+fn loadBody(body: []const u8) LoadError!void {
+    return loadBodyIn(&wasm_types, body);
+}
+
+/// Loads a module that has one of everything a body can refer to, a second
+/// memory with i64 addresses, and three functions `[] -> []`. Function 0 has
+/// `body`; only function 1 is declared.
+fn loadBodyIn(type_section: []const u8, body: []const u8) LoadError!void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendSlice(arena.allocator(), &wasm_header);
+    try data.appendSlice(arena.allocator(), type_section);
+    try data.appendSlice(arena.allocator(), &.{
+        0x03, 0x04, 0x03, 0x00, 0x00, 0x00, // functions
+        0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table
+        0x05, 0x05, 0x02, 0x00, 0x01, 0x04, 0x01, // memories
+        0x0D, 0x03, 0x01, 0x00, 0x00, // tag
+        0x06, 0x06, 0x01, 0x7F, 0x01, 0x41, 0x00, 0x0B, // global
+        0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x01, // element segment
+        0x0C, 0x01, 0x01, // data count
+        0x0A, // code
+    });
+    const size = body.len + 1;
+    try data.appendSlice(arena.allocator(), &(twoByteLeb(size + 9) ++ .{0x03} ++ twoByteLeb(size) ++ .{0x00}));
+    try data.appendSlice(arena.allocator(), body);
+    try data.appendSlice(arena.allocator(), &.{ 0x02, 0x00, 0x0B, 0x02, 0x00, 0x0B });
+    try data.appendSlice(arena.allocator(), &.{ 0x0B, 0x04, 0x01, 0x01, 0x01, 0x61 }); // data segment
+    _ = try load(data.items, arena.allocator());
+}
+
+fn twoByteLeb(value: usize) [2]u8 {
+    return .{ @intCast(value & 0x7F | 0x80), @intCast(value >> 7) };
+}
+
+const funcref_like = [_]u8{ 0xD2, 0x00 }; // ref.func 0 if read as an instruction
+
+test "immediates are not read as references to functions" {
+    const cases = [_][]const u8{
+        // v128.const
+        &([_]u8{ 0xFD, 0x0C } ++ @as([14]u8, @splat(1)) ++ funcref_like ++ .{ 0x1A, 0x0B }),
+        // v128.load align=1 offset=82
+        &([_]u8{ 0x41, 0x00, 0xFD, 0x00, 0x00 } ++ funcref_like ++ .{ 0x1A, 0x0B }),
+        // i8x16.extract_lane_u 13, i32.const 82
+        &([_]u8{ 0xFD, 0x0C } ++ @as([16]u8, @splat(1)) ++ .{ 0xFD, 0x16, 0x0D, 0x41 } ++ funcref_like ++ .{ 0x1A, 0x1A, 0x0B }),
+        // i32.load in the second memory, at an offset beyond 32 bits
+        &([_]u8{ 0x42, 0x00, 0x28, 0x42, 0x01, 0xD2, 0x80, 0x80, 0x80, 0x10, 0x1A, 0x0B }),
+        // select (result (ref null 0))
+        &.{ 0xD0, 0x00, 0xD0, 0x00, 0x41, 0x00, 0x1C, 0x01, 0x63, 0x00, 0x1A, 0x0B },
+        // ref.func 1 is declared
+        &.{ 0xD2, 0x01, 0x1A, 0x0B },
+    };
+    for (cases) |body| try loadBody(body);
+    // array.len of an array.new_default, i32.const 82
+    try loadBodyIn(&wasm_types_with_array, &([_]u8{ 0x41, 0x00, 0xFB, 0x07, 0x01, 0xFB, 0x0F, 0x41 } ++ funcref_like ++ .{ 0x1A, 0x1A, 0x0B }));
+}
+
+test "an undeclared function is found behind any immediate" {
+    const tail = funcref_like ++ .{ 0x1A, 0x1A, 0x0B };
+    const cases = [_][]const u8{
+        &([_]u8{0x01} ++ funcref_like ++ .{ 0x1A, 0x0B }),
+        // The last byte of the constant, or the lane, has the value of `br`.
+        &([_]u8{ 0xFD, 0x0C } ++ @as([16]u8, @splat(0x0C)) ++ tail),
+        &([_]u8{ 0xFD, 0x0C } ++ @as([16]u8, @splat(1)) ++ .{ 0xFD, 0x16, 0x0C } ++ tail),
+        // ref.i31 has the sub-opcode 0x1C, which is `select t*`.
+        &([_]u8{ 0x41, 0x00, 0xFB, 0x1C } ++ tail),
+    };
+    for (cases) |body| try testing.expectError(error.UndeclaredFuncRef, loadBody(body));
+}
+
+test "a body ends with the end of the function" {
+    const cases = [_][]const u8{
+        &.{ 0x41, 0x0B }, // i32.const 11
+        &.{ 0x0B, 0x01, 0x0B },
+    };
+    for (cases) |body| try testing.expectError(error.UnexpectedEnd, loadBody(body));
+}
+
+test "indices out of range rejected" {
+    const cases = [_]struct { LoadError, []const u8 }{
+        .{ error.UnknownMemory, &.{ 0x41, 0x00, 0x28, 0x42, 0x02, 0x00, 0x1A, 0x0B } },
+        .{ error.UnknownMemory, &.{ 0x42, 0x00, 0xFD, 0x00, 0x40, 0x02, 0x00, 0x1A, 0x0B } },
+        .{ error.UnknownMemory, &.{ 0x00, 0xFC, 0x08, 0x00, 0x02, 0x0B } }, // memory.init
+        .{ error.UnknownMemory, &.{ 0x00, 0xFC, 0x0A, 0x02, 0x00, 0x0B } }, // memory.copy
+        .{ error.UnknownMemory, &.{ 0x00, 0xFC, 0x0B, 0x02, 0x0B } }, // memory.fill
+        .{ error.UnknownDataSegment, &.{ 0x00, 0xFC, 0x08, 0x01, 0x00, 0x0B } }, // memory.init
+        .{ error.UnknownDataSegment, &.{ 0xFC, 0x09, 0x01, 0x0B } }, // data.drop
+        .{ error.UnknownDataSegment, &.{ 0x00, 0xFB, 0x09, 0x00, 0x01, 0x0B } }, // array.new_data
+        .{ error.UnknownElemSegment, &.{ 0x00, 0xFC, 0x0C, 0x01, 0x00, 0x0B } }, // table.init
+        .{ error.UnknownElemSegment, &.{ 0xFC, 0x0D, 0x01, 0x0B } }, // elem.drop
+        .{ error.UnknownTag, &.{ 0x08, 0x01, 0x0B } }, // throw
+        .{ error.InvalidTypeIndex, &.{ 0x00, 0x14, 0x03, 0x0B } }, // call_ref
+        .{ error.InvalidTypeIndex, &.{ 0xD0, 0x03, 0x1A, 0x0B } }, // ref.null
+        .{ error.InvalidTypeIndex, &.{ 0xFB, 0x01, 0x03, 0x1A, 0x0B } }, // struct.new_default
+        .{ error.Overflow, &.{ 0x41, 0x00, 0x28, 0x02, 0x80, 0x80, 0x80, 0x80, 0x10, 0x1A, 0x0B } }, // offset of a 32-bit memory
+    };
+    for (cases) |case| try testing.expectError(case[0], loadBody(case[1]));
+}
+
+test "values that unreachable code leaves are the last of a block's results" {
+    const block_type = [_]u8{ 0x01, 0x06, 0x01, 0x60, 0x00, 0x02, 0x7F, 0x7C }; // [] -> [i32 f64]
+    const drop_both = [_]u8{ 0x1A, 0x1A };
+    const f64_const = [_]u8{0x44} ++ @as([8]u8, @splat(0));
+    // The functions have the type of the block, so they end in `unreachable`.
+    try loadBlocks(&block_type, &([_]u8{ 0x02, 0x00, 0x00 } ++ f64_const ++ .{0x0B} ++ drop_both ++ .{ 0x00, 0x0B }));
+    try testing.expectError(error.TypeMismatch, loadBlocks(&block_type, &([_]u8{ 0x02, 0x00, 0x00, 0x41, 0x00, 0x0B } ++ drop_both ++ .{ 0x00, 0x0B })));
+}
+
+test "a select without operands leaves one value of any type" {
+    try loadBody(&.{ 0x00, 0x1B, 0x9A, 0x1A, 0x0B }); // f64.neg, drop
+    try loadBody(&.{ 0x00, 0x1B, 0x1B, 0x45, 0x1A, 0x0B }); // select, i32.eqz, drop
+    const cases = [_][]const u8{
+        &.{ 0x00, 0x1B, 0x0B },
+        &.{ 0x00, 0x1B, 0x41, 0x01, 0x0B }, // i32.const 1
+        &.{ 0x00, 0x41, 0x00, 0x41, 0x00, 0x1B, 0x0B },
+    };
+    for (cases) |body| try testing.expectError(error.TypeMismatch, loadBody(body));
+}
+
+fn loadBlocks(type_section: []const u8, body: []const u8) LoadError!void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const size: u8 = @intCast(body.len + 1);
+    const data = try std.mem.concat(arena.allocator(), u8, &.{
+        &wasm_header, type_section, &.{ 0x03, 0x02, 0x01, 0x00, 0x0A, size + 2, 0x01, size, 0x00 }, body,
+    });
+    _ = try load(data, arena.allocator());
+}
+
+test "the labels of a large br_table" {
+    const zeros: [300]u8 = @splat(0);
+    const head = [_]u8{ 0x41, 0x00, 0x0E } ++ twoByteLeb(zeros.len);
+    try loadBody(&(head ++ zeros ++ .{ 0x00, 0x0B }));
+    try testing.expectError(error.TypeMismatch, loadBody(&(head ++ zeros ++ .{ 0x01, 0x0B })));
+    // The default branch leaves a block with a result.
+    try testing.expectError(error.TypeMismatch, loadBody(&([_]u8{ 0x02, 0x7F } ++ head ++ @as([300]u8, @splat(1)) ++ .{ 0x00, 0x0B, 0x1A, 0x0B })));
+}
+
+test "undeclared functions are found in a large module" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const count = 8200;
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendSlice(arena.allocator(), &(wasm_header ++ [_]u8{ 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03 }));
+    try data.appendSlice(arena.allocator(), &(twoByteLeb(count + 2) ++ twoByteLeb(count)));
+    try data.appendNTimes(arena.allocator(), 0x00, count);
+    const last = [_]u8{ 0x06, 0x00, 0xD2 } ++ twoByteLeb(count - 2) ++ [_]u8{ 0x1A, 0x0B }; // ref.func, drop
+    const size = 2 + 3 * (count - 1) + last.len;
+    try data.appendSlice(arena.allocator(), &.{ 0x0A, @intCast(size & 0x7F | 0x80), @intCast(size >> 7 & 0x7F | 0x80), size >> 14 });
+    try data.appendSlice(arena.allocator(), &twoByteLeb(count));
+    for (1..count) |_| try data.appendSlice(arena.allocator(), &.{ 0x02, 0x00, 0x0B });
+    try data.appendSlice(arena.allocator(), &last);
+    try testing.expectError(error.UndeclaredFuncRef, load(data.items, arena.allocator()));
 }
