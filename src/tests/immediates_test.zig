@@ -134,3 +134,26 @@ test "a memory access can name the first memory and have a long offset" {
         \\(assert_return (invoke "f") (i32.const 7))
     );
 }
+
+test "code behind an unreachable block is unreachable, too" {
+    try expectScriptPasses("dead-blocks",
+        \\(module
+        \\  (func (export "tee") (param i32) (result i32) (unreachable) (block) (local.tee 0))
+        \\  (func (export "skipped") (param i32) (result i32)
+        \\    (block $x
+        \\      (br $x)
+        \\      (if (then (nop)) (else (nop)))
+        \\      (local.set 0 (i32.const 9))
+        \\      (loop (br $x))
+        \\      (local.set 0 (i32.const 8)))
+        \\    (local.get 0))
+        \\  (func (export "arm") (param i32) (result i32)
+        \\    (if (result i32) (local.get 0)
+        \\      (then (return (i32.const 1)) (block))
+        \\      (else (i32.const 2)))))
+        \\(assert_trap (invoke "tee" (i32.const 1)) "unreachable")
+        \\(assert_return (invoke "skipped" (i32.const 5)) (i32.const 5))
+        \\(assert_return (invoke "arm" (i32.const 1)) (i32.const 1))
+        \\(assert_return (invoke "arm" (i32.const 0)) (i32.const 2))
+    );
+}

@@ -338,6 +338,8 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
         /// At `end`/`else` the stack is trimmed to this depth, then result
         /// vregs are pushed to satisfy the continuation arity.
         stack_depth: usize,
+        /// Whether the block begins in unreachable code. Only its place counts then.
+        is_dead: bool = false,
         /// Block parameter types (borrowed for the function's lifetime).
         param_types: []const ir.IrType,
         /// Block result types (borrowed for the function's lifetime).
@@ -471,13 +473,14 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
         // In dead code, skip instructions until we reach a block boundary
         if (dead_code) {
             switch (op) {
-                .end => {
+                .end, .@"else" => {
+                    if (block_stack.items.len > 0 and block_stack.items[block_stack.items.len - 1].is_dead) {
+                        // What follows is in unreachable code as well.
+                        if (op == .end) _ = block_stack.pop();
+                        continue;
+                    }
                     dead_code = false;
-                    // Fall through to normal end handling below
-                },
-                .@"else" => {
-                    dead_code = false;
-                    // Fall through to normal else handling below
+                    // Fall through to the normal handling below
                 },
                 // Skip block-structured opcodes by reading their block type
                 .block, .loop => {
@@ -489,6 +492,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         .end_block = 0,
                         .else_block = null,
                         .stack_depth = vreg_stack.items.len,
+                        .is_dead = true,
                         .param_types = NO_TYPES,
                         .result_types = NO_TYPES,
                         .param_locals = &[_]u32{},
@@ -498,17 +502,13 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 },
                 .@"if" => {
                     _ = readBlockType(code, &ip, module_sigs);
-                    // Dead-code `if`: push a dummy `.@"if"` frame with a
-                    // dummy else_block so a subsequent `else` in dead code
-                    // doesn't trip the non-null check in the real handler.
-                    // The else branch of a dead if is also dead; we stay
-                    // in dead_code mode through the fall-through.
                     try block_stack.append(allocator, .{
                         .kind = .@"if",
                         .target_block = 0,
                         .end_block = 0,
                         .else_block = 0,
                         .stack_depth = vreg_stack.items.len,
+                        .is_dead = true,
                         .param_types = NO_TYPES,
                         .result_types = NO_TYPES,
                         .param_locals = &[_]u32{},
@@ -533,6 +533,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         .end_block = 0,
                         .else_block = null,
                         .stack_depth = vreg_stack.items.len,
+                        .is_dead = true,
                         .param_types = NO_TYPES,
                         .result_types = NO_TYPES,
                         .param_locals = &[_]u32{},
