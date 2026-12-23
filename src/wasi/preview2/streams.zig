@@ -16,6 +16,8 @@ pub const InputStream = struct {
     /// Optional cooperative cancellation flag polled in <= 10 ms slices before
     /// blocking `.fd` / `.tcp_stream` reads (e.g. under `--timeout`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// The end was reported. Only requests of length 0 depend on it.
+    ended: bool = false,
 
     pub const Source = union(enum) {
         /// Backed by a fixed buffer (e.g., stdin capture).
@@ -48,15 +50,24 @@ pub const InputStream = struct {
         offset: u64 = 0,
     };
 
-    fn waitFdReadableOrCancelled(fd: std.posix.fd_t, cancel_flag: *const std.atomic.Value(bool)) bool {
+    fn waitFdReadableOrCancelled(fd: std.posix.fd_t, cancel_flag: ?*const std.atomic.Value(bool)) bool {
         if (comptime builtin.os.tag == .windows) {
-            return !cancel_flag.load(.acquire);
+            return if (cancel_flag) |flag| !flag.load(.acquire) else true;
         }
         var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
         while (true) {
-            if (cancel_flag.load(.acquire)) return false;
-            const n = std.posix.poll(&pfd, 10) catch return true;
+            if (cancel_flag) |flag| if (flag.load(.acquire)) return false;
+            const n = std.posix.poll(&pfd, if (cancel_flag == null) -1 else 10) catch return true;
             if (n > 0) return true;
+        }
+    }
+
+    /// Return when a read would not block, because there are bytes or because
+    /// the end is reached. Without an effect on Windows and for TLS.
+    pub fn waitReadable(self: *InputStream, cancel_flag: ?*const std.atomic.Value(bool)) void {
+        switch (self.source) {
+            .fd, .tcp_stream => |fd| _ = waitFdReadableOrCancelled(fd, cancel_flag orelse self.cancel_flag),
+            .buffer, .host_file, .tls, .closed => {},
         }
     }
 
@@ -67,7 +78,22 @@ pub const InputStream = struct {
 
     /// Read up to `len` bytes, polling in <= 10 ms slices when `cancel_flag` is set
     /// so blocking `.fd` / `.tcp_stream` reads abort promptly on timeout.
+    ///
+    /// A request of length 0 does not touch the source, whose answer would look
+    /// like the end. As in Wasmtime, it fails only after the end was reported,
+    /// and never on standard input.
     pub fn readCancellable(self: *InputStream, buf: []u8, cancel_flag: ?*const std.atomic.Value(bool)) StreamResult {
+        if (buf.len == 0) return if (self.ended or self.source == .closed) .closed else .{ .ok = 0 };
+        const result = self.readSource(buf, cancel_flag);
+        if (result == .closed) self.reportEnd();
+        return result;
+    }
+
+    fn reportEnd(self: *InputStream) void {
+        self.ended = self.source != .fd;
+    }
+
+    fn readSource(self: *InputStream, buf: []u8, cancel_flag: ?*const std.atomic.Value(bool)) StreamResult {
         const active_cancel = cancel_flag orelse self.cancel_flag;
         switch (self.source) {
             .buffer => |*b| {
@@ -616,7 +642,10 @@ pub fn splice(src: *InputStream, dst: *OutputStream, len: usize, mode: SpliceMod
         switch (linux.errno(rc)) {
             .SUCCESS => {
                 const n: usize = @intCast(rc);
-                if (n == 0) return .closed;
+                if (n == 0) {
+                    src.reportEnd();
+                    return .closed;
+                }
                 if (in.offset) |offset| offset.* = @intCast(in_offset);
                 if (out.offset) |offset| offset.* = @intCast(out_offset);
                 return .{ .ok = n };
@@ -918,4 +947,77 @@ test "InputStream.readCancellable: cancels blocking idle pipe" {
     var buf: [16]u8 = undefined;
     const res = stream.readCancellable(&buf, &cancel_flag);
     try std.testing.expectEqual(StreamResult{ .err = .cancelled }, res);
+}
+
+test "InputStream: a request of length 0 is not the end" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    const linux = std.os.linux;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ab", .data = "ab" });
+    const file = try tmp.dir.openFile(testing.io, "ab", .{});
+    defer file.close(testing.io);
+    var pipe: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&pipe, .{})));
+    defer _ = linux.close(pipe[0]);
+    var pair: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &pair)));
+    defer _ = linux.close(pair[0]);
+    for ([_]i32{ pipe[1], pair[1] }) |peer| {
+        try testing.expectEqual(2, linux.write(peer, "ab", 2));
+        _ = linux.close(peer);
+    }
+
+    var sources = [_]InputStream{ .fromBuffer("ab"), .fromHostFile(file, 0), .fromTcpStream(pair[0]), .fromFd(pipe[0]) };
+    var nothing: [0]u8 = .{};
+    var buf: [8]u8 = undefined;
+    for (&sources) |*source| {
+        errdefer std.debug.print("source {s}\n", .{@tagName(source.source)});
+        try testing.expectEqual(StreamResult{ .ok = 0 }, source.read(&nothing));
+        try testing.expectEqual(StreamResult{ .ok = 2 }, source.read(&buf));
+        source.waitReadable(null);
+        try testing.expectEqual(StreamResult{ .ok = 0 }, source.read(&nothing));
+        for (0..2) |_| {
+            try testing.expectEqual(StreamResult.closed, source.read(&buf));
+            const after: StreamResult = if (source.source == .fd) .{ .ok = 0 } else .closed;
+            try testing.expectEqual(after, source.read(&nothing));
+        }
+    }
+    var closed: InputStream = .{ .source = .closed };
+    try testing.expectEqual(StreamResult.closed, closed.read(&nothing));
+}
+
+test "InputStream.waitReadable: waits for data and leaves it" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    const linux = std.os.linux;
+    const Writer = struct {
+        fd: i32,
+        written: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+            self.written.store(true, .release);
+            _ = linux.write(self.fd, "a", 1);
+        }
+    };
+    var pipe: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&pipe, .{})));
+    defer for (pipe) |fd| {
+        _ = linux.close(fd);
+    };
+    var stream = InputStream.fromFd(pipe[0]);
+    var nothing: [0]u8 = .{};
+    try testing.expectEqual(StreamResult{ .ok = 0 }, stream.read(&nothing));
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    stream.waitReadable(&cancelled);
+
+    var writer = Writer{ .fd = pipe[1] };
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+    defer thread.join();
+    stream.waitReadable(null);
+    try testing.expect(writer.written.load(.acquire));
+    var buf: [4]u8 = undefined;
+    try testing.expectEqual(StreamResult{ .ok = 1 }, stream.read(&buf));
 }

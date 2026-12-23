@@ -902,11 +902,20 @@ test "cli e2e: a component reads stdin to its end" {
     cwd.createDirPath(io, output) catch return error.SkipZigTest;
     defer cwd.deleteTree(io, output) catch {};
 
-    const aot = try runBin(testing.allocator, io, wamrc_bin, &.{ "run", "-o", output ++ "/stdin.cwasm", component });
-    defer aot.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 0), aot.exit_code);
-    if (!wamr.config.jit) return;
-    const jit = try runBin(testing.allocator, io, wamr_bin, &.{ "run", component });
-    defer jit.deinit(testing.allocator);
-    try testing.expectEqual(@as(u8, 0), jit.exit_code);
+    const commands = [_][]const []const u8{
+        &.{ wamrc_bin, "run", "-o", output ++ "/stdin.cwasm", component },
+        &.{ wamr_bin, "run", component },
+    };
+    for ([_][]const u8{ "", "abcdefgh" }) |input| {
+        try cwd.writeFile(io, .{ .sub_path = output ++ "/input", .data = input });
+        for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+            errdefer std.debug.print("{d} bytes: {s} {s}\n", .{ input.len, argv[0], argv[1] });
+            const file = try cwd.openFile(io, output ++ "/input", .{});
+            defer file.close(io);
+            var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .{ .file = file }, .stdout = .ignore });
+            errdefer child.kill(io);
+            // The exit code is the number of bytes, or the step that went wrong.
+            try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = @intCast(input.len) }), try child.wait(io));
+        }
+    }
 }

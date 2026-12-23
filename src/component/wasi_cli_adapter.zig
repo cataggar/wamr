@@ -9790,7 +9790,7 @@ pub const WasiCliAdapter = struct {
         try self.io_streams_iface.members.put(
             self.allocator,
             "[method]input-stream.read",
-            .{ .func = .{ .context = self, .call = &blockingRead } },
+            .{ .func = .{ .context = self, .call = &inputStreamRead } },
         );
         // ── #583 audit arms (PR #604): skip / write-zeroes / splice ────
         try self.io_streams_iface.members.put(
@@ -9801,7 +9801,7 @@ pub const WasiCliAdapter = struct {
         try self.io_streams_iface.members.put(
             self.allocator,
             "[method]input-stream.blocking-skip",
-            .{ .func = .{ .context = self, .call = &inputStreamSkip } },
+            .{ .func = .{ .context = self, .call = &inputStreamBlockingSkip } },
         );
         try self.io_streams_iface.members.put(
             self.allocator,
@@ -14783,7 +14783,17 @@ pub const WasiCliAdapter = struct {
     /// guest-allocated buffer (via `cabi_realloc`) and returns the list
     /// in the ok arm. End-of-stream surfaces as the closed variant in
     /// the err arm.
-    fn blockingRead(
+    fn blockingRead(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return readInputStream(.blocking, ctx, ci, args, results, allocator);
+    }
+
+    /// `[method]input-stream.read`: like `blockingRead`, but length 0 does not wait.
+    fn inputStreamRead(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return readInputStream(.nonblocking, ctx, ci, args, results, allocator);
+    }
+
+    fn readInputStream(
+        mode: streams.SpliceMode,
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -14808,17 +14818,13 @@ pub const WasiCliAdapter = struct {
         defer claim.release();
         const stream = resource.stream;
 
-        const want: usize = @min(want_u64, std.math.maxInt(usize));
-        // Cap at a sane upper bound so an unbounded request from the guest
-        // (Rust's read_line passes 0xFFFF_FFFF_FFFF_FFFF) doesn't allocate
-        // a multi-exabyte host buffer. 64 KiB matches the canonical-ABI
-        // chunk used by wit-bindgen.
-        const capped: usize = @min(want, 64 * 1024);
+        const capped: usize = @intCast(@min(want_u64, STREAM_SCRATCH_CAP));
 
         const buf = try allocator.alloc(u8, capped);
         defer allocator.free(buf);
 
         const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
+        if (mode == .blocking and capped == 0) stream.waitReadable(cancel_flag);
         const read_res = stream.readCancellable(buf, cancel_flag);
         if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
         switch (read_res) {
@@ -14852,25 +14858,26 @@ pub const WasiCliAdapter = struct {
 
     // ── #583 audit arms (PR #604): wasi:io/streams@0.2 missing methods ──
 
-    /// Largest single-call read used by the skip / splice host paths.
-    /// Matches the cap that `blockingRead` uses. Guests can issue another
-    /// call if `len` exceeds the cap — every WIT method here returns the
-    /// actual bytes consumed in the ok arm.
+    /// Largest single-call read, so that an unbounded request (Rust's
+    /// read_line passes 0xFFFF_FFFF_FFFF_FFFF) doesn't allocate a huge host
+    /// buffer. Guests can issue another call if `len` exceeds the cap — every
+    /// WIT method here returns the actual bytes consumed in the ok arm.
     const STREAM_SCRATCH_CAP: usize = 64 * 1024;
 
-    /// `wasi:io/streams.[method]input-stream.skip:
-    ///   (borrow<input-stream>, u64) -> result<u64, stream-error>` and
-    /// `[method]input-stream.blocking-skip:
-    ///   (borrow<input-stream>, u64) -> result<u64, stream-error>`.
-    ///
-    /// Read up to `len` bytes from the stream and discard them.
-    /// Backed by the same `InputStream.read` path as `blockingRead`,
-    /// since wamr's captured-buffer / fd / host-file / tcp sources are
-    /// all already blocking-on-data — the WIT distinction between
-    /// `skip` and `blocking-skip` therefore collapses to a single
-    /// host helper (see `populateWasiCliRun`, which wires both names
-    /// to this fn).
-    fn inputStreamSkip(
+    /// `wasi:io/streams.[method]input-stream.skip` and `blocking-skip`:
+    ///   `(borrow<input-stream>, u64) -> result<u64, stream-error>`.
+    /// Discard up to `len` bytes. Both wait for data, because every source
+    /// does; only length 0 makes a difference.
+    fn inputStreamSkip(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return skipInputStream(.nonblocking, ctx, ci, args, results, allocator);
+    }
+
+    fn inputStreamBlockingSkip(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return skipInputStream(.blocking, ctx, ci, args, results, allocator);
+    }
+
+    fn skipInputStream(
+        mode: streams.SpliceMode,
         ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
         args: []const InterfaceValue,
@@ -14895,13 +14902,13 @@ pub const WasiCliAdapter = struct {
         defer claim.release();
         const stream = resource.stream;
 
-        const want: usize = @min(want_u64, std.math.maxInt(usize));
-        const capped: usize = @min(want, STREAM_SCRATCH_CAP);
+        const capped: usize = @intCast(@min(want_u64, STREAM_SCRATCH_CAP));
 
         const buf = try allocator.alloc(u8, capped);
         defer allocator.free(buf);
 
         const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
+        if (mode == .blocking and capped == 0) stream.waitReadable(cancel_flag);
         const read_res = stream.readCancellable(buf, cancel_flag);
         if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
         switch (read_res) {
@@ -15100,11 +15107,10 @@ pub const WasiCliAdapter = struct {
             const src = src_resource.stream;
             const dst = dst_resource.stream;
 
-            const want: usize = @min(want_u64, std.math.maxInt(usize));
-            const capped: usize = @min(want, STREAM_SCRATCH_CAP);
+            const capped: usize = @intCast(@min(want_u64, STREAM_SCRATCH_CAP));
             const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
 
-            const splice_res: streams.SpliceResult = if (cancel_flag == null)
+            const splice_res: streams.SpliceResult = if (cancel_flag == null or capped == 0)
                 streams.splice(src, dst, capped, mode)
             else
                 .unsupported;
