@@ -189,7 +189,7 @@ pub const AotFrame = struct {
     allocator: Allocator,
     /// Set when a guest call failed.
     last_error: ?aot_runtime.ScalarCallError = null,
-    /// Set when a guest call returned.
+    /// Set once a guest call returned or trapped.
     entered: bool = false,
 
     pub fn init(ai: *aot_runtime.AotInstance, allocator: Allocator) AotFrame {
@@ -287,6 +287,12 @@ pub const AotFrame = struct {
         return self.ai.memories[memory_idx].data;
     }
 
+    /// Any other error than a trap or a cancellation comes before guest code runs.
+    fn guestCallFailed(self: *AotFrame, err: aot_runtime.ScalarCallError) void {
+        self.last_error = err;
+        if (err == error.WasmTrap) self.entered = true;
+    }
+
     pub fn realloc(
         self: *AotFrame,
         realloc_idx: CoreFuncIdxLocal,
@@ -312,7 +318,7 @@ pub const AotFrame = struct {
             &args,
             &rbuf,
         ) catch |err| {
-            self.last_error = err;
+            self.guestCallFailed(err);
             return error.ReallocFailed;
         };
         self.entered = true;
@@ -369,7 +375,7 @@ pub const AotFrame = struct {
             active_args,
             results_out,
         ) catch |err| {
-            self.last_error = err;
+            self.guestCallFailed(err);
             return error.TrapInCoreFunction;
         };
         self.entered = true;
@@ -453,8 +459,7 @@ pub const CallFrame = union(enum) {
     /// too, but the instance stays usable.
     pub fn guestTrapped(self: *const CallFrame) bool {
         return switch (self.*) {
-            .interp => |f| f.entered and (f.last_error == null or f.last_error.? != error.ThreadCancelled),
-            .aot => |f| if (f.last_error) |err| err == error.WasmTrap else f.entered,
+            inline else => |f| f.entered and (f.last_error == null or f.last_error.? != error.ThreadCancelled),
         };
     }
 
@@ -477,3 +482,21 @@ pub const CallFrame = union(enum) {
 // paths route through `CallFrame`. No standalone unit tests here yet:
 // the AOT-side ops are stubbed in this commit, and instantiating a
 // real `ExecEnv` requires a full module pipeline.
+
+test "a lifted call counts as a trap from its first guest call on, unless it was cancelled" {
+    const cases = [_]struct { entered: bool, last_error: ?aot_runtime.ScalarCallError, trapped: bool }{
+        .{ .entered = false, .last_error = null, .trapped = false },
+        .{ .entered = false, .last_error = error.UnsupportedSignature, .trapped = false },
+        .{ .entered = false, .last_error = error.WasmTrap, .trapped = true },
+        .{ .entered = false, .last_error = error.ThreadCancelled, .trapped = false },
+        .{ .entered = true, .last_error = null, .trapped = true },
+        .{ .entered = true, .last_error = error.UnsupportedSignature, .trapped = true },
+        .{ .entered = true, .last_error = error.ThreadCancelled, .trapped = false },
+    };
+    for (cases) |case| {
+        var frame: CallFrame = .{ .aot = AotFrame.init(undefined, std.testing.allocator) };
+        frame.aot.entered = case.entered;
+        if (case.last_error) |err| frame.aot.guestCallFailed(err);
+        try std.testing.expectEqual(case.trapped, frame.guestTrapped());
+    }
+}

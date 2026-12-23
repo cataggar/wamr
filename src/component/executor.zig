@@ -6352,6 +6352,14 @@ fn executeAsyncLiftCallback(
     return @bitCast(status.i32);
 }
 
+/// A task that breaks the rules of `canon lift async` between two callbacks has
+/// trapped, although no guest code is running.
+fn asyncLiftFailed(owner_inst: *const ComponentInstance, err: ExecutionError) ExecutionError {
+    owner_inst.markTrapped();
+    return err;
+}
+
+/// Call the callback until the task has returned or was cancelled.
 fn driveAsyncLiftCallbacks(
     owner_inst: *const ComponentInstance,
     fallback_core_entry: ComponentInstance.CoreInstanceEntry,
@@ -6375,8 +6383,9 @@ fn driveAsyncLiftCallbacks(
     var status = initial_status;
     while (task_manager.getState(task_handle) == .started) {
         if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
-        const event: AsyncLiftCallbackEvent = switch (try decodeAsyncLiftCallbackStatus(status)) {
-            .exit => return,
+        const action = decodeAsyncLiftCallbackStatus(status) catch |err| return asyncLiftFailed(owner_inst, err);
+        const event: AsyncLiftCallbackEvent = switch (action) {
+            .exit => return asyncLiftFailed(owner_inst, error.TrapInCoreFunction),
             .yield => blk: {
                 if (owner_inst.async_event_driver) |driver| {
                     _ = driver(
@@ -6394,7 +6403,7 @@ fn driveAsyncLiftCallbacks(
                     if (owner_inst.isSandboxCancelled()) return error.ExecutionTimedOut;
                     var waitable_lease = mutable_inst.waitable_sets.acquire(
                         waitable_set_handle,
-                    ) orelse return error.TrapInCoreFunction;
+                    ) orelse return asyncLiftFailed(owner_inst, error.TrapInCoreFunction);
                     const ready_event = waitable_lease.value().popReadyEvent();
                     waitable_lease.release();
                     if (ready_event) |ready| {
@@ -6405,7 +6414,7 @@ fn driveAsyncLiftCallbacks(
                         };
                     }
                     const driver = owner_inst.async_event_driver orelse
-                        return error.TrapInCoreFunction;
+                        return asyncLiftFailed(owner_inst, error.TrapInCoreFunction);
                     _ = driver(
                         owner_inst.async_event_driver_ctx,
                         mutable_inst,

@@ -293,6 +293,29 @@ test "a component whose start function traps cannot be used" {
     try expectNotEntered(&fixture);
 }
 
+test "an async lift that fails between two callbacks counts as a trap" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        for ([_][]const u8{ "returns", "code", "set", "wait", "exit" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.init(@embedFile("cross_core_trap_async"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
+            if (std.mem.eql(u8, name, "returns")) {
+                try std.testing.expectEqual(.returned, tasks.getState(try task).?);
+                try std.testing.expectEqual(7, try fixture.call("ok"));
+            } else {
+                try std.testing.expect(std.meta.isError(task));
+                try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+            }
+        }
+    }
+}
+
 test "GOAWAY after a trap tells which HTTP/2 requests the component did not see" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
