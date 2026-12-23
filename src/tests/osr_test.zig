@@ -749,9 +749,12 @@ test "OSR leaves a deep recursion enough native stack" {
     const unused: [400][4]u8 = comptime @splat("i64 ".*);
     // Windows cannot take more than one guard page of stack at once.
     const large_declined = builtin.os.tag == .windows;
+    // Its threads have at least the stack of the executable, not just the
+    // 1 MiB asked for below, and more activations fit before one declines.
+    const many = if (builtin.os.tag == .windows) 20_000 else 3000;
     var cases = [_]Case{
         .{ .wat = signature ++ "(local " ++ comptime std.mem.sliceAsBytes(&unused) ++ ") (local.set $i (i32.const 1))" ++ recurse, .iterations = 1, .depth = 150, .transfers = !large_declined },
-        .{ .wat = signature ++ "(local.set $i (i32.const 30))" ++ recurse, .iterations = 30, .depth = 3000 },
+        .{ .wat = signature ++ "(local.set $i (i32.const 30))" ++ recurse, .iterations = 30, .depth = many },
     };
     for (&cases) |*case| {
         const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Case.main, .{case});

@@ -1377,7 +1377,7 @@ fn dumpFuncIRAlloc(func: *const ir.IrFunction, fi: u32, import_count: u32, alloc
             cp_pos += 1;
         }
     }
-    var alloc = try regalloc.allocate(func, allocator, x86_64_reg_set(func.local_count), clobbers.items);
+    var alloc = try regalloc.allocate(func, allocator, x86_64_reg_set(func), clobbers.items);
     defer alloc.deinit();
 
     var pos: u32 = 0;
@@ -2053,13 +2053,12 @@ fn gprCandidates(
     return result;
 }
 
-/// Build the per-function `RegSet` for x86-64. `local_count` determines
-/// the spill-slot origin so it must be passed in.
-fn x86_64_reg_set(local_count: u32) regalloc.RegSet {
-    return x86_64_reg_set_ex(local_count, true, true);
+/// Build the per-function `RegSet` for x86-64.
+fn x86_64_reg_set(func: *const ir.IrFunction) regalloc.RegSet {
+    return x86_64_reg_set_ex(scalarSpillBase(func), true, true);
 }
 
-fn x86_64_reg_set_ex(local_count: u32, uses_vmctx: bool, uses_memory_base: bool) regalloc.RegSet {
+fn x86_64_reg_set_ex(spill_base: i32, uses_vmctx: bool, uses_memory_base: bool) regalloc.RegSet {
     const rbx: [1]regalloc.PhysReg = .{@backingInt(emit.Reg.rbx)};
     const r15: [1]regalloc.PhysReg = .{@backingInt(emit.Reg.r15)};
     const n = x86_64_alloc_regs.len;
@@ -2074,12 +2073,28 @@ fn x86_64_reg_set_ex(local_count: u32, uses_vmctx: bool, uses_memory_base: bool)
             else => &(x86_64_callee_saved_indices ++ [_]u8{ n, n + 1 }),
         },
         .caller_saved_indices = &x86_64_caller_saved_indices,
-        // Frame layout (see compileFunctionImpl): [rbp-8]=VmCtx,
-        // [rbp-16..-(1+LC)*8]=locals (LC slots), [-(2+LC)*8..-(65+LC)*8]
-        // =op-stack (64 slots). Spills begin at -(66+LC)*8 and grow down.
-        .spill_base = -@as(i32, @intCast((local_count + 66) * 8)),
+        .spill_base = spill_base,
         .spill_stride = -8,
     };
+}
+
+/// Frame slots between the locals and the spills. Results after the first are
+/// returned in memory: a function that returns some keeps their address in the
+/// first slot, and one that calls such a function receives them in the other 16.
+fn resultSlots(func: *const ir.IrFunction) u32 {
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |inst| switch (inst.op) {
+            inline .call, .call_indirect, .call_ref => |call| if (call.extra_results > 0) return 17,
+            else => {},
+        };
+    }
+    return if (func.result_count > 1) 1 else 0;
+}
+
+/// The first spill slot of a function without v128 values. Above it are the
+/// reserved VmCtx slot at [rbp-8], the locals and the `resultSlots`.
+fn scalarSpillBase(func: *const ir.IrFunction) i32 {
+    return -@as(i32, @intCast((func.local_count + 2 + resultSlots(func)) * 8));
 }
 
 pub fn buildConstVals(func: *const ir.IrFunction, allocator: std.mem.Allocator) !std.AutoHashMap(ir.VReg, i64) {
@@ -3142,9 +3157,8 @@ fn buildFrameAccesses(
                     access.local_index = @intCast(@divTrunc(-raw.displacement, 8) - 2);
                 } else {
                     const explicit_first = -@as(i32, @intCast((func.local_count + 2) * 8));
-                    const explicit_last = -@as(i32, @intCast((func.local_count + 65) * 8));
                     if (raw.displacement <= explicit_first and
-                        raw.displacement >= explicit_last and
+                        raw.displacement > reg_set.spill_base and
                         @rem(-raw.displacement, 8) == 0)
                     {
                         access.origin = .explicit_frame_storage;
@@ -3365,7 +3379,7 @@ fn buildFrameAttribution(
             .reserved_vmctx_offset = vmctx_offset,
             .locals_first_offset = -16,
             .explicit_storage_first_offset = -@as(i32, @intCast((func.local_count + 2) * 8)),
-            .explicit_storage_slots = 64,
+            .explicit_storage_slots = @divExact(@abs(reg_set.spill_base), 8) - (func.local_count + 2),
             .spill_base = reg_set.spill_base,
             .spill_stride = reg_set.spill_stride,
             .spill_slots = alloc_result.spill_count,
@@ -3862,8 +3876,8 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         null;
     defer if (call_result_layout_opt) |*cl| cl.deinit();
 
-    var reg_set = x86_64_reg_set_ex(func.local_count, uses_vmctx, uses_memory_base);
-    if (has_v128) reg_set.spill_base = simd_abi.scalarSpillBase(func.local_count, call_result_layout_opt.?.scratch_end_off, true);
+    const spill_base = if (call_result_layout_opt) |layout| layout.scratch_end_off - 8 else scalarSpillBase(func);
+    const reg_set = x86_64_reg_set_ex(spill_base, uses_vmctx, uses_memory_base);
     var remat_defs = try regalloc.classifyRematCandidates(allocator, func);
     defer remat_defs.deinit();
     const gpr_env = gprEnv(reg_set, options);
@@ -4131,15 +4145,13 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         if (!uses_stack_frame) frameless = true;
     }
 
-    // Frame: locals + spill slots + 1 vmctx slot, aligned to 16 bytes.
+    // Frame: vmctx slot, locals, result slots and spills, aligned to 16 bytes.
     // No push/pop at call sites (allocator handles clobbering), so after
     // push rbp (rsp=0 mod 16) + sub rsp + callee-save pushes, rsp must
     // be 0 mod 16 for direct CALL alignment.
     const lowest_spill: i32 = simd_abi.lowestSpillByte(reg_set.spill_base, alloc_result.spill_count, xmm_slots.base, v128_alloc.spill_count);
     const win64_xmm_save_off: i32 = if (win64_xmm_count > 0) simd_abi.alignDownNeg16(lowest_spill - @as(i32, @intCast(win64_xmm_count * 16))) else lowest_spill;
-    const spill_slots = alloc_result.spill_count;
-    const legacy_raw_size: u32 = (func.local_count + 64 + spill_slots + 1) * 8;
-    const raw_size: u32 = if (has_v128 or win64_xmm_count > 0) @max(legacy_raw_size, @as(u32, @intCast(-win64_xmm_save_off))) else legacy_raw_size;
+    const raw_size: u32 = @intCast(-win64_xmm_save_off);
     const aligned: u32 = (raw_size + 15) & ~@as(u32, 15);
     const frame_size: u32 = if (callee_save_count % 2 == 0) aligned else aligned | 8;
     if (options.native_fuel and frame_size + callee_save_count * 8 + 256 >
@@ -8676,6 +8688,47 @@ test "compileFunctionRA: rsp has its final value before the frame is used" {
     try std.testing.expect(containsBytes(code[at + 3 + operand_len ..], code[at + 3 ..][0..operand_len]));
 }
 
+test "compileFunctionRA: only results in memory need frame slots" {
+    const allocator = std.testing.allocator;
+    const Shape = struct { results: u32 = 1, extra_results: u8 = 0, tail: bool = false, slots: u32 };
+    for ([_]Shape{
+        .{ .slots = 0 },
+        .{ .results = 2, .slots = 1 },
+        .{ .extra_results = 1, .slots = 17 },
+        .{ .results = 2, .extra_results = 1, .tail = true, .slots = 17 },
+    }) |shape| {
+        // fn (n) { return n == 0 ? n : self(n - 1) }
+        var func = ir.IrFunction.init(allocator, 1, shape.results, 1);
+        defer func.deinit();
+        for (0..3) |_| _ = try func.newBlock();
+        const n = func.newVReg();
+        const one = func.newVReg();
+        const less = func.newVReg();
+        const result = func.newVReg();
+        try func.getBlock(0).append(.{ .op = .{ .local_get = 0 }, .dest = n, .type = .i32 });
+        try func.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = n, .then_block = 1, .else_block = 2 } } });
+        try func.getBlock(1).append(.{ .op = .{ .iconst_32 = 1 }, .dest = one, .type = .i32 });
+        try func.getBlock(1).append(.{ .op = .{ .sub = .{ .lhs = n, .rhs = one } }, .dest = less, .type = .i32 });
+        try func.getBlock(1).append(.{ .op = .{ .call = .{
+            .func_idx = 0,
+            .args = try allocator.dupe(ir.VReg, &.{less}),
+            .extra_results = shape.extra_results,
+            .tail = shape.tail,
+        } }, .dest = result, .type = .i32 });
+        try func.getBlock(1).append(.{ .op = .{ .ret = result } });
+        try func.getBlock(2).append(.{ .op = .{ .ret = n } });
+
+        const compile_result = try compileFunctionRA(&func, 0, allocator);
+        defer allocator.free(compile_result.call_patches);
+        defer allocator.free(compile_result.code);
+        // push rbp; mov rbp, rsp; sub rsp, imm32
+        const frame_size = std.mem.readInt(u32, compile_result.code[7..11], .little);
+        // The slot reserved for VmCtx, the local, and at most 16 bytes of padding.
+        const used = (2 + shape.slots) * 8;
+        try std.testing.expect(frame_size >= used and frame_size <= used + 16);
+    }
+}
+
 // ── Stack-argument ABI tests (wasm args beyond reg-param capacity) ──
 
 test "compileFunctionRA: callee with >3 params spills stack args on Win64" {
@@ -9440,7 +9493,7 @@ test "frame attribution spill values expose source, counts, remat eligibility, a
         .{ .vreg = v0, .start = 0, .end = 1, .type = .i32 },
         .{ .vreg = v2, .start = 2, .end = 3, .type = .i64 },
     };
-    const reg_set = x86_64_reg_set(0);
+    const reg_set = x86_64_reg_set(&func);
     var result: regalloc.AllocResult = .{
         .assignments = std.AutoHashMap(ir.VReg, regalloc.Allocation).init(allocator),
         .spill_count = 1,
@@ -9467,9 +9520,9 @@ test "frame attribution spill values expose source, counts, remat eligibility, a
 
 test "frame attribution classifies mixed origins and does not guess reused vregs" {
     const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 0, 2);
+    var func = ir.IrFunction.init(allocator, 0, 2, 2);
     defer func.deinit();
-    const reg_set = x86_64_reg_set(func.local_count);
+    const reg_set = x86_64_reg_set(&func);
 
     var result: regalloc.AllocResult = .{
         .assignments = std.AutoHashMap(ir.VReg, regalloc.Allocation).init(allocator),
@@ -10204,7 +10257,7 @@ test "#798 Wave 11 x86_64: frameless leaf elides rbp/rbx and folds constant load
     try std.testing.expect(suppress.contains(c_addr));
     try std.testing.expect(isSingleInsnImmX86(-5, .i32));
     for ([_]bool{ false, true }) |vmctx| for ([_]bool{ false, true }) |membase| {
-        const set = x86_64_reg_set_ex(0, vmctx, membase);
+        const set = x86_64_reg_set_ex(-16, vmctx, membase);
         for (set.callee_saved_indices) |i| {
             const reg: emit.Reg = @fromBackingInt(@intCast(set.alloc_regs[i]));
             try std.testing.expect(std.mem.indexOfScalar(emit.Reg, &callee_saved_alloc, reg) != null);

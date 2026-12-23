@@ -561,7 +561,7 @@ pub fn collectCallResultOffsets(
     var offsets = std.AutoHashMap(ir.VReg, u32).init(allocator);
     errdefer offsets.deinit();
 
-    var max_size: u32 = 16 * 8;
+    var max_size: u32 = 0;
     var needs_16 = false;
     var pending_extra: []const ir.IrType = &.{};
     var fallback_idx: u32 = 0;
@@ -644,12 +644,6 @@ pub fn collectCallResultOffsets(
         .scratch_end_off = scratch_base_off,
         .offsets = offsets,
     };
-}
-
-pub fn scalarSpillBase(local_count: u32, scratch_end_off: i32, has_v128: bool) i32 {
-    const legacy: i32 = -@as(i32, @intCast((local_count + 66) * 8));
-    if (!has_v128) return legacy;
-    return @min(legacy, scratch_end_off - 8);
 }
 
 pub fn v128SpillBase(scalar_spill_base: i32, scalar_spill_count: u32) i32 {
@@ -1273,7 +1267,7 @@ pub fn emitLazyStubRestoreXmm(code: *emit.CodeBuffer, base_rsp_off: i32) !void {
 test "simd_abi: alignDownNeg16 and spill base disjointness" {
     try std.testing.expectEqual(@as(i32, -16), alignDownNeg16(-16));
     try std.testing.expectEqual(@as(i32, -32), alignDownNeg16(-24));
-    const sb = scalarSpillBase(2, -160, true);
+    const sb = -168;
     const vb = v128SpillBase(sb, 3);
     // Scalar spills occupy [sb - 16, sb + 8); v128 slot 0 occupies [vb, vb + 16).
     try std.testing.expect(vb + 16 <= sb - 16);
