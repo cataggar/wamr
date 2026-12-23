@@ -31208,12 +31208,20 @@ pub const WasiCliAdapter = struct {
         var peer_initial_window_size: i64 = http2.default_initial_window_size;
         var peer_max_frame_size: u24 = http2.default_max_frame_size;
         var last_client_stream_id: u31 = 0;
+        // The highest stream whose request was complete and went to the component.
+        var last_dispatched_stream_id: u31 = 0;
         var continuation_stream_id: ?u31 = null;
 
         while (true) {
             // Only a request can trap the component.
-            if (last_client_stream_id != 0 and ci.hasTrapped()) {
-                self.sendHttp2Goaway(output, last_client_stream_id, .internal_error, "component trapped");
+            if (last_dispatched_stream_id != 0 and ci.hasTrapped()) {
+                // The client may send the requests of all streams above the one in GOAWAY
+                // again. An incomplete request below it did not reach the component either,
+                // which only REFUSED_STREAM can say (RFC 9113 §6.8 and §8.7).
+                for (streams_map.keys()) |stream_id| {
+                    if (stream_id < last_dispatched_stream_id) self.sendHttp2RstStream(output, stream_id, .refused_stream);
+                }
+                self.sendHttp2Goaway(output, last_dispatched_stream_id, .internal_error, "component trapped");
                 return;
             }
             const raw_frame = (reader.readHttp2Frame(
@@ -31471,6 +31479,7 @@ pub const WasiCliAdapter = struct {
                         if (st.end_stream_received) {
                             var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                             defer completed.deinit(self.allocator);
+                            last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                             self.dispatchHttp2CompletedStream(
                                 ci,
                                 handler_name,
@@ -31531,6 +31540,7 @@ pub const WasiCliAdapter = struct {
                         if (st.end_stream_received) {
                             var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                             defer completed.deinit(self.allocator);
+                            last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                             self.dispatchHttp2CompletedStream(
                                 ci,
                                 handler_name,
@@ -31583,6 +31593,7 @@ pub const WasiCliAdapter = struct {
                         st.end_stream_received = true;
                         var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                         defer completed.deinit(self.allocator);
+                        last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                         self.dispatchHttp2CompletedStream(
                             ci,
                             handler_name,

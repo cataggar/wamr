@@ -343,7 +343,9 @@ globals and memory carries over from one request to the next. A trap ends that
 instance, as the component model requires: the request gets an error response,
 an HTTP/2 connection is closed with GOAWAY, and the next connection is served
 by a new instance. This includes requests that exceed `--timeout` or `--fuel`
-while guest code runs.
+while guest code runs. GOAWAY names the highest stream whose request went to the
+component. Lower streams with an incomplete request are reset with
+`REFUSED_STREAM`, so the client knows which requests it can send again.
 
 #### Client-disconnect handling on the serve path (A8)
 

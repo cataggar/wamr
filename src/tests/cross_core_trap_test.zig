@@ -38,6 +38,13 @@ const Fixture = struct {
 
     /// Without `options`, every core module runs in the interpreter.
     fn init(bytes: []const u8, options: ?aot_compile.PrecompileOptions) !Fixture {
+        var self = try load(bytes, options);
+        errdefer self.deinit();
+        try self.inst.linkImports(.empty);
+        return self;
+    }
+
+    fn load(bytes: []const u8, options: ?aot_compile.PrecompileOptions) !Fixture {
         const gpa = std.testing.allocator;
         const arena = try gpa.create(std.heap.ArenaAllocator);
         errdefer gpa.destroy(arena);
@@ -57,8 +64,6 @@ const Fixture = struct {
             instantiation.aot_only = true;
         }
         self.inst = try wamr.component_instance.instantiateWithOptions(component, gpa, instantiation);
-        errdefer self.inst.deinit();
-        try self.inst.linkImports(.empty);
         return self;
     }
 
@@ -217,6 +222,79 @@ test "the interpreter does not enter a trapped component again either" {
             try std.testing.expectError(error.TrapInCoreFunction, fixture.call(name));
             try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
         }
+    }
+}
+
+test "GOAWAY after a trap tells which HTTP/2 requests the component did not see" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const adapter_mod = wamr.wasi_cli_adapter;
+    const http2 = adapter_mod.http2;
+    // A stream opens without its end. It ends with DATA, or with a trailer block that
+    // is one HEADERS frame or continues in a second one.
+    const Step = union(enum) { open: u31, data: u31, trailers: u31, split_trailers: u31 };
+    // The first request that ends passes, and the second one traps.
+    for ([_]struct { steps: []const Step, last: u31, refused: []const u31 }{
+        .{ .steps = &.{ .{ .open = 1 }, .{ .data = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .data = 3 } }, .last = 3, .refused = &.{} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .data = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .data = 5 } }, .last = 5, .refused = &.{3} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .data = 5 }, .{ .data = 3 } }, .last = 5, .refused = &.{1} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .trailers = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .trailers = 5 } }, .last = 5, .refused = &.{3} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .split_trailers = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .split_trailers = 5 } }, .last = 5, .refused = &.{3} },
+    }, 0..) |case, case_index| {
+        errdefer std.debug.print("case {d}\n", .{case_index});
+        var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+        defer adapter.deinit();
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_http"), .{});
+        defer fixture.deinit();
+        var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+        defer providers.deinit(gpa);
+        try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
+        try fixture.inst.linkImports(providers);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var wire: std.ArrayList(u8) = .empty;
+        try wire.appendSlice(arena, http2.client_preface);
+        try wire.appendSlice(arena, try http2.encodeSettings(arena, &.{}));
+        var encoder = http2.Encoder.init(arena);
+        for (case.steps) |step| switch (step) {
+            .open => |id| try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, try encoder.encodeRequestHeaders("POST", "http", "localhost", "/", &.{}), false, true)),
+            .data => |id| try wire.appendSlice(arena, try http2.encodeDataFrame(arena, id, "", true)),
+            .trailers, .split_trailers => |id| {
+                const block = try encoder.encodeTrailerHeaders(&.{.{ .name = "x-end", .value = "1" }});
+                const first = if (step == .trailers) block.len else 1;
+                try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, block[0..first], true, step == .trailers));
+                if (step == .split_trailers) try wire.appendSlice(arena, try http2.encodeContinuationFrame(arena, id, block[first..], true));
+            },
+        };
+        // The connection must end before this one.
+        try wire.appendSlice(arena, try http2.encodeDataFrame(arena, 7, "late", false));
+
+        var input = wamr.wasi_p2_streams.InputStream.fromBuffer(wire.items);
+        var output = wamr.wasi_p2_streams.OutputStream.toBuffer();
+        defer output.deinit(gpa);
+        adapter.serveOneHttpConnectionStream(fixture.inst, "wasi:http/incoming-handler@0.2.6/handle", &input, &output);
+
+        var refused: std.ArrayList(u31) = .empty;
+        var last: ?u31 = null;
+        var rest = output.getBufferContents();
+        while (rest.len > 0) {
+            const header = http2.FrameHeader.decode(rest[0..http2.frame_header_len].*);
+            const payload = rest[http2.frame_header_len..][0..header.length];
+            rest = rest[http2.frame_header_len + payload.len ..];
+            try std.testing.expectEqual(null, last);
+            switch (header.frame_type) {
+                .rst_stream => {
+                    try std.testing.expectEqual(.refused_stream, try http2.decodeRstStream(payload, header.stream_id));
+                    try refused.append(arena, header.stream_id);
+                },
+                .goaway => last = (try http2.decodeGoaway(payload, header.stream_id)).last_stream_id,
+                else => {},
+            }
+        }
+        try std.testing.expectEqual(case.last, last);
+        try std.testing.expectEqualSlices(u31, case.refused, refused.items);
     }
 }
 
