@@ -18,30 +18,58 @@ pub const no_index: u32 = 0xFFFF_FFFF;
 pub const bottom_func: u32 = 0xFFFF_FFFE;
 /// `Type.tidx` of `noextern` and `noexn`.
 pub const bottom_extern: u32 = 0xFFFF_FFFD;
-const first_reserved_index = 0xFFFF_FFF0;
+/// `Type.tidx` of a reference that cannot be null, where `Type.vt` does not say so.
+pub const non_null: u32 = 0xFFFF_FFFC;
+/// The same for `noexn`.
+pub const non_null_bottom: u32 = 0xFFFF_FFFB;
+pub const first_reserved_index: u32 = 0xFFFF_FFF0;
 
 /// A value type. A reference to a type of the module has the `vt` of a function
 /// reference and the index of the type, whatever kind of type it is.
-pub const Type = struct {
+pub const Type = packed struct(u64) {
     vt: ValType,
-    tidx: u32 = no_index,
     /// The width of a field or an element: 1 for i8, 2 for i16, 0 for all others.
     pack: u8 = 0,
+    _: u16 = 0,
+    tidx: u32 = no_index,
+
+    pub fn eql(a: Type, b: Type) bool {
+        return @as(u64, @bitCast(a)) == @as(u64, @bitCast(b));
+    }
 
     pub fn isIndexed(self: Type) bool {
         return self.tidx < first_reserved_index;
     }
 
-    /// The type without null, as far as `vt` can tell.
+    /// The type without null.
     pub fn nonNull(self: Type) Type {
         var result = self;
-        result.vt = switch (self.vt) {
-            .funcref => .nonfuncref,
-            .externref => .nonexternref,
-            else => |vt| vt,
-        };
+        switch (self.vt) {
+            .funcref => result.vt = .nonfuncref,
+            .externref => result.vt = .nonexternref,
+            .anyref, .eqref, .i31ref, .structref, .arrayref, .nullref => result.tidx = non_null,
+            .exnref => result.tidx = if (self.tidx == no_index or self.tidx == non_null) non_null else non_null_bottom,
+            else => {},
+        }
         return result;
     }
+};
+
+pub const BlockType = union(enum) {
+    empty,
+    /// One result.
+    value: Type,
+    /// The index of a function type.
+    index: u32,
+};
+
+/// Where a `try_table` branches for one kind of exception.
+pub const CatchClause = struct {
+    /// Null for exceptions of every tag.
+    tag: ?u32,
+    /// Whether a reference to the exception follows its values.
+    with_reference: bool,
+    label: u32,
 };
 
 pub const Instruction = struct {
@@ -56,7 +84,11 @@ pub const Instruction = struct {
     /// Alignment and flag bits of a memory access, as encoded.
     align_flags: u32 = 0,
     offset: u64 = 0,
-    /// The type a `ref.null` has, or a test or cast looks for.
+    block: BlockType = .empty,
+    /// Where the labels of a `br_table` or the clauses of a `try_table` begin,
+    /// with their number.
+    list: usize = 0,
+    /// The type a `ref.null` or the operands of a `select` have, or a test or cast looks for.
     type: Type = .{ .vt = .anyref },
     /// The type that `br_on_cast` and `br_on_cast_fail` begin with.
     source: Type = .{ .vt = .anyref },
@@ -227,31 +259,25 @@ inline fn read(comptime wanted: enum { everything, position }, code: []const u8,
         },
         .memory_access => try memoryAccess(code, pos, &result),
         .memory_index => result.memory = try unsigned(u32, code, pos),
-        .block_type => try blockType(code, pos),
+        .block_type => result.block = try blockType(code, pos),
         .i32_const => _ = try signed(i32, code, pos),
         .i64_const => _ = try signed(i64, code, pos),
         .f32_const => _ = try fixed(code, pos, 4),
         .f64_const => _ = try fixed(code, pos, 8),
         .heap_type => result.type = try heapType(code, pos),
         .br_table => {
+            result.list = pos.*;
             var labels = @as(u64, try unsigned(u32, code, pos)) + 1;
             while (labels > 0) : (labels -= 1) _ = try unsigned(u32, code, pos);
         },
         .value_types => {
-            var count = try unsigned(u32, code, pos);
-            while (count > 0) : (count -= 1) _ = try valueType(code, pos);
+            result.index = try unsigned(u32, code, pos);
+            for (0..result.index) |_| result.type = try valueType(code, pos);
         },
         .try_table => {
-            try blockType(code, pos);
-            var count = try unsigned(u32, code, pos);
-            while (count > 0) : (count -= 1) {
-                switch (try unsigned(u32, code, pos)) {
-                    0, 1 => _ = try unsigned(u32, code, pos), // tag
-                    2, 3 => {},
-                    else => return error.IllegalOpcode,
-                }
-                _ = try unsigned(u32, code, pos); // label
-            }
+            result.block = try blockType(code, pos);
+            result.list = pos.*;
+            for (0..try unsigned(u32, code, pos)) |_| _ = try catchClause(code, pos);
         },
         .gc => return prefixed(gc, code, pos),
         .misc => return prefixed(misc, code, pos),
@@ -361,13 +387,40 @@ inline fn memoryAccess(code: []const u8, pos: *usize, result: *Instruction) Erro
     result.offset = try unsigned(u64, code, pos);
 }
 
-inline fn blockType(code: []const u8, pos: *usize) Error!void {
+inline fn blockType(code: []const u8, pos: *usize) Error!BlockType {
     if (pos.* >= code.len) return error.UnexpectedEnd;
     switch (code[pos.*]) {
-        0x40 => pos.* += 1, // no result
-        0x41...0x7F => _ = try valueType(code, pos),
-        else => if (try signed(i64, code, pos) < 0) return error.InvalidValType,
+        0x40 => {
+            pos.* += 1;
+            return .empty;
+        },
+        0x41...0x7F => return .{ .value = try valueType(code, pos) },
+        else => return .{ .index = try typeIndex(code, pos) },
     }
+}
+
+/// Reads the number of labels, clauses or values that follow, or a label.
+pub fn count(code: []const u8, pos: *usize) Error!u32 {
+    return unsigned(u32, code, pos);
+}
+
+/// Reads a clause of a `try_table`. Labels count the blocks around it.
+pub fn catchClause(code: []const u8, pos: *usize) Error!CatchClause {
+    const kind = (try fixed(code, pos, 1))[0];
+    if (kind > 3) return error.IllegalOpcode;
+    return .{
+        .tag = if (kind < 2) try unsigned(u32, code, pos) else null,
+        .with_reference = kind & 1 != 0,
+        .label = try unsigned(u32, code, pos),
+    };
+}
+
+/// Reads a type index, which is written like a signed number of 33 bits.
+fn typeIndex(code: []const u8, pos: *usize) Error!u32 {
+    const start = pos.*;
+    const index = try signed(i64, code, pos);
+    if (pos.* - start > 5 or index < 0 or index >= first_reserved_index) return error.InvalidValType;
+    return @intCast(index);
 }
 
 /// Reads the type of a value.
@@ -410,11 +463,7 @@ pub fn storageType(code: []const u8, pos: *usize) Error!Type {
 pub fn heapType(code: []const u8, pos: *usize) Error!Type {
     if (pos.* >= code.len) return error.UnexpectedEnd;
     const byte = code[pos.*];
-    if (byte < 0x40 or byte >= 0x80) {
-        const index = try signed(i64, code, pos);
-        if (index < 0 or index >= first_reserved_index) return error.InvalidValType;
-        return .{ .vt = .funcref, .tidx = @intCast(index) };
-    }
+    if (byte < 0x40 or byte >= 0x80) return .{ .vt = .funcref, .tidx = try typeIndex(code, pos) };
     pos.* += 1;
     return switch (byte) {
         0x69 => .{ .vt = .exnref },

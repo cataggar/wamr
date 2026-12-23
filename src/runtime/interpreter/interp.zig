@@ -1594,8 +1594,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                         const canon_actual = if (raw_actual < module.canonical_type_map.len) module.canonical_type_map[raw_actual] else raw_actual;
                         const canon_expected = if (type_idx < module.canonical_type_map.len) module.canonical_type_map[type_idx] else type_idx;
                         if (canon_actual != canon_expected) {
-                            const loader = @import("loader.zig");
-                            if (!loader.typeIdxIsSubtype(module.types, module.rec_groups, raw_actual, type_idx))
+                            if (!typeIsSubtype(raw_actual, type_idx, module))
                                 return error.IndirectCallTypeMismatch;
                         }
                     }

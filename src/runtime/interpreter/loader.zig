@@ -7,6 +7,7 @@ const std = @import("std");
 const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
 const immediates = @import("immediates.zig");
+const relations = @import("type_relations.zig");
 const simdMemoryNaturalAlignment = @import("opcode.zig").simdMemoryNaturalAlignment;
 
 pub const LoadError = error{
@@ -171,170 +172,9 @@ fn isBottomTidx(tidx: u32) bool {
     return tidx == BOTTOM_FUNC_TIDX or tidx == BOTTOM_EXTERN_TIDX;
 }
 
-/// Check if two type indices are iso-recursively equivalent.
-/// Two types are equivalent if they occupy the same position within rec groups
-/// that have identical structure.
-fn typeIdxEquivalent(module_types: []const types.FuncType, rec_groups: []const types.RecGroupInfo, a: u32, b: u32) bool {
-    if (a == b) return true;
-    if (a >= module_types.len or b >= module_types.len) return false;
-    if (a >= rec_groups.len or b >= rec_groups.len) return false;
-    const ga = rec_groups[a];
-    const gb = rec_groups[b];
-    // Must be at the same position within their rec groups and groups must be the same size
-    if (ga.group_size != gb.group_size) return false;
-    if (a - ga.group_start != b - gb.group_start) return false;
-    // Compare all types in both rec groups pairwise
-    var i: u32 = 0;
-    while (i < ga.group_size) : (i += 1) {
-        const ai = ga.group_start + i;
-        const bi = gb.group_start + i;
-        if (ai >= module_types.len or bi >= module_types.len) return false;
-        if (!funcTypesStructurallyMatch(rec_groups, module_types[ai], module_types[bi], ga.group_start, gb.group_start)) return false;
-    }
-    return true;
-}
-
-/// Check if type `sub_idx` is a subtype of `super_idx` within the same module.
-/// A type is a subtype of another if it declares that other as its supertype
-/// (directly or transitively), and the types are iso-recursively compatible.
-pub fn typeIdxIsSubtype(module_types: []const types.FuncType, rec_groups: []const types.RecGroupInfo, sub_idx: u32, super_idx: u32) bool {
-    // Exact equivalence counts as subtype
-    if (typeIdxEquivalent(module_types, rec_groups, sub_idx, super_idx)) return true;
-    // Walk the supertype chain
-    if (sub_idx >= module_types.len) return false;
-    const sub_type = module_types[sub_idx];
-    if (sub_type.supertype_idx != NO_TIDX) {
-        return typeIdxIsSubtype(module_types, rec_groups, sub_type.supertype_idx, super_idx);
-    }
-    return false;
-}
-
-/// Check subtype using canonical type map for iso-recursive equivalence.
-fn isSubtypeWithCanonical(module: *const types.WasmModule, sub_idx: u32, super_idx: u32) bool {
-    if (sub_idx == super_idx) return true;
-    // Check canonical equivalence
-    if (sub_idx < module.canonical_type_map.len and super_idx < module.canonical_type_map.len) {
-        if (module.canonical_type_map[sub_idx] == module.canonical_type_map[super_idx]) return true;
-    }
-    // Walk the supertype chain with canonical checks
-    if (sub_idx >= module.types.len) return false;
-    const sub_type = module.types[sub_idx];
-    if (sub_type.supertype_idx != NO_TIDX) {
-        return isSubtypeWithCanonical(module, sub_type.supertype_idx, super_idx);
-    }
-    return false;
-}
-
-fn funcTypesStructurallyMatch(rec_groups: []const types.RecGroupInfo, a: types.FuncType, b: types.FuncType, ga_start: u32, gb_start: u32) bool {
-    if (a.kind != b.kind) return false;
-    // Supertype and finality must match for iso-recursive equivalence
-    if (a.is_final != b.is_final) return false;
-    if (!tidxEquivalent(rec_groups, a.supertype_idx, b.supertype_idx, ga_start, gb_start)) return false;
-    if (a.params.len != b.params.len or a.results.len != b.results.len) return false;
-    for (a.params, b.params) |pa, pb| if (pa != pb) return false;
-    for (a.results, b.results) |ra, rb| if (ra != rb) return false;
-    // Compare type index references in params/results
-    for (0..a.params.len) |pi| {
-        const ta = if (pi < a.param_tidxs.len) a.param_tidxs[pi] else NO_TIDX;
-        const tb = if (pi < b.param_tidxs.len) b.param_tidxs[pi] else NO_TIDX;
-        if (!tidxEquivalent(rec_groups, ta, tb, ga_start, gb_start)) return false;
-    }
-    for (0..a.results.len) |ri| {
-        const ta = if (ri < a.result_tidxs.len) a.result_tidxs[ri] else NO_TIDX;
-        const tb = if (ri < b.result_tidxs.len) b.result_tidxs[ri] else NO_TIDX;
-        if (!tidxEquivalent(rec_groups, ta, tb, ga_start, gb_start)) return false;
-    }
-    // Compare struct/array field type indices
-    if (a.field_tidxs.len != b.field_tidxs.len) return false;
-    for (a.field_tidxs, b.field_tidxs) |fa, fb| {
-        if (!tidxEquivalent(rec_groups, fa, fb, ga_start, gb_start)) return false;
-    }
-    return true;
-}
-
-fn tidxEquivalent(rec_groups: []const types.RecGroupInfo, ta: u32, tb: u32, ga_start: u32, gb_start: u32) bool {
-    if (ta == tb) {
-        // Same absolute index — but must check both are internal or both external
-        const ga_size = if (ga_start < rec_groups.len) rec_groups[ga_start].group_size else 1;
-        const gb_size = if (gb_start < rec_groups.len) rec_groups[gb_start].group_size else 1;
-        const a_internal = ta >= ga_start and ta < ga_start + ga_size;
-        const b_internal = tb >= gb_start and tb < gb_start + gb_size;
-        if (a_internal != b_internal) return false;
-        return true;
-    }
-    if (ta == NO_TIDX or tb == NO_TIDX) return ta == tb;
-    // Check if both reference within their respective rec groups (self-references)
-    // and at the same relative position
-    const ga_size = if (ga_start < rec_groups.len) rec_groups[ga_start].group_size else 1;
-    const gb_size = if (gb_start < rec_groups.len) rec_groups[gb_start].group_size else 1;
-    const a_internal = ta >= ga_start and ta < ga_start + ga_size;
-    const b_internal = tb >= gb_start and tb < gb_start + gb_size;
-    if (a_internal and b_internal) {
-        return (ta - ga_start) == (tb - gb_start);
-    }
-    // Both external: must be the same index
-    if (!a_internal and !b_internal) return ta == tb;
-    // One internal, one external: not equivalent
-    return false;
-}
-
-/// Build a canonical type index mapping so structurally equivalent types share
-/// the same canonical index. This allows exact-match comparison in validators.
-fn canonicalizeTypeIndices(module: *types.WasmModule, allocator: std.mem.Allocator) LoadError!void {
-    const n: u32 = @intCast(module.types.len);
-    if (n == 0) return;
-    // canonical[i] = the lowest type index equivalent to i
-    const canonical = try allocator.alloc(u32, n);
-    for (canonical, 0..) |*c, i| c.* = @intCast(i);
-
-    // Iterate until convergence: rewrite tidxs using current canonical map,
-    // then find new equivalences. Repeat until no new equivalences found.
-    var changed = true;
-    while (changed) {
-        changed = false;
-        // Rewrite type refs using current canonical mapping
-        // Must use pointer iteration so supertype_idx mutations persist
-        for (@constCast(module.types)) |*ft| {
-            for (@constCast(ft.param_tidxs)) |*t| {
-                if (t.* != NO_TIDX and !isBottomTidx(t.*) and t.* < n and canonical[t.*] != t.*) t.* = canonical[t.*];
-            }
-            for (@constCast(ft.result_tidxs)) |*t| {
-                if (t.* != NO_TIDX and !isBottomTidx(t.*) and t.* < n and canonical[t.*] != t.*) t.* = canonical[t.*];
-            }
-            for (@constCast(ft.field_tidxs)) |*t| {
-                if (t.* != NO_TIDX and !isBottomTidx(t.*) and t.* < n and canonical[t.*] != t.*) t.* = canonical[t.*];
-            }
-            // Also canonicalize supertype index
-            if (ft.supertype_idx != NO_TIDX and ft.supertype_idx < n and canonical[ft.supertype_idx] != ft.supertype_idx) ft.supertype_idx = canonical[ft.supertype_idx];
-        }
-        // Find new equivalences
-        var i: u32 = 0;
-        while (i < n) : (i += 1) {
-            if (canonical[i] != i) continue;
-            var j: u32 = i + 1;
-            while (j < n) : (j += 1) {
-                if (canonical[j] != j) continue;
-                if (typeIdxEquivalent(module.types, module.rec_groups, i, j)) {
-                    canonical[j] = i;
-                    changed = true;
-                }
-            }
-        }
-    }
-    // Final rewrite pass
-    for (@constCast(module.types)) |*ft| {
-        for (@constCast(ft.param_tidxs)) |*t| {
-            if (t.* != NO_TIDX and !isBottomTidx(t.*) and t.* < n) t.* = canonical[t.*];
-        }
-        for (@constCast(ft.result_tidxs)) |*t| {
-            if (t.* != NO_TIDX and !isBottomTidx(t.*) and t.* < n) t.* = canonical[t.*];
-        }
-        for (@constCast(ft.field_tidxs)) |*t| {
-            if (t.* != NO_TIDX and !isBottomTidx(t.*) and t.* < n) t.* = canonical[t.*];
-        }
-        if (ft.supertype_idx != NO_TIDX and ft.supertype_idx < n) ft.supertype_idx = canonical[ft.supertype_idx];
-    }
-    module.canonical_type_map = canonical;
+fn isDeclaredSubtype(module: *const types.WasmModule, sub: u32, super: u32) bool {
+    if (@max(sub, super) >= module.types.len) return sub == super;
+    return relations.isSubtype(module.types, module.canonical_type_map[sub], module.canonical_type_map[super]);
 }
 
 /// Read the type of a value, a field or a reference; an index of a type has to
@@ -692,41 +532,28 @@ fn supertypeDepth(supertype: u32, depths: []const u8) LoadError!u8 {
 
 /// Reads a type that may refer to the first `max_types` types.
 fn parseOneType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: u32) LoadError!types.FuncType {
-    const tag = try reader.readByte();
+    var tag = try reader.readByte();
+    // Without 0x50 (sub) a type is final and has no supertype.
+    var is_final = true;
+    var supertype: u32 = NO_TIDX;
     if (tag == 0x50 or tag == 0x4F) {
-        // sub type: 0x50 <num_supers> <super_idx*> <comptype>
-        // sub final type: 0x4F <num_supers> <super_idx*> <comptype>
-        const is_final = (tag == 0x4F);
-        const supertype_idx: u32 = switch (try reader.readU32()) {
-            0 => NO_TIDX,
-            1 => @min(try reader.readU32(), NO_TIDX - 1),
+        is_final = tag == 0x4F;
+        switch (try reader.readU32()) {
+            0 => {},
+            1 => supertype = @min(try reader.readU32(), NO_TIDX - 1),
             else => return error.InvalidFuncType,
-        };
-        const comp_tag = try reader.readByte();
-        var ft: types.FuncType = undefined;
-        if (comp_tag == 0x60) {
-            ft = try parseFuncType(reader, allocator, max_types);
-        } else if (comp_tag == 0x5F) {
-            ft = try parseStructType(reader, allocator, max_types);
-        } else if (comp_tag == 0x5E) {
-            ft = try parseArrayType(reader, allocator, max_types);
-        } else {
-            return error.InvalidFuncType;
         }
-        ft.supertype_idx = supertype_idx;
-        ft.is_final = is_final;
-        return ft;
+        tag = try reader.readByte();
     }
-    if (tag != 0x60) {
-        // struct (0x5F) or array (0x5E) without sub wrapper
-        if (tag == 0x5F) {
-            return parseStructType(reader, allocator, max_types);
-        } else if (tag == 0x5E) {
-            return parseArrayType(reader, allocator, max_types);
-        }
-        return error.InvalidFuncType;
-    }
-    return parseFuncType(reader, allocator, max_types);
+    var result = try switch (tag) {
+        0x5E => parseArrayType(reader, allocator, max_types),
+        0x5F => parseStructType(reader, allocator, max_types),
+        0x60 => parseFuncType(reader, allocator, max_types),
+        else => error.InvalidFuncType,
+    };
+    result.is_final = is_final;
+    result.supertype_idx = supertype;
+    return result;
 }
 
 fn parseStructType(reader: *BinaryReader, allocator: std.mem.Allocator, max_types: u32) LoadError!types.FuncType {
@@ -1155,7 +982,11 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!types.Wasm
                 const type_result = try parseTypeSection(&section, allocator);
                 module.types = type_result.types;
                 module.rec_groups = type_result.rec_groups;
-                try canonicalizeTypeIndices(&module, allocator);
+                module.canonical_type_map = try relations.canonicalize(allocator, module.types, module.rec_groups);
+                for (module.types) |*sub| {
+                    if (sub.supertype_idx == NO_TIDX) continue;
+                    if (!relations.fitsSupertype(module.types, sub, &module.types[sub.supertype_idx])) return error.InvalidFuncType;
+                }
             },
             .import => {
                 module.imports = try parseImportSection(&section, allocator, module.types, &module.import_tag_count);
@@ -1350,7 +1181,7 @@ fn validateModule(module: *const types.WasmModule, allocator: std.mem.Allocator)
                         const canon_b = if (g.global_type.type_idx < module.canonical_type_map.len) module.canonical_type_map[g.global_type.type_idx] else g.global_type.type_idx;
                         if (canon_a != canon_b) {
                             // Walk supertype chain with canonical comparison
-                            if (!isSubtypeWithCanonical(module, func_tidx, g.global_type.type_idx))
+                            if (!isDeclaredSubtype(module, func_tidx, g.global_type.type_idx))
                                 return error.TypeMismatch;
                         }
                     }
@@ -1432,7 +1263,7 @@ fn validateModule(module: *const types.WasmModule, allocator: std.mem.Allocator)
                 };
                 // Both concrete: must match or be subtypes
                 if (table_tidx != NO_TIDX and elem.type_idx != NO_TIDX and elem.type_idx != table_tidx) {
-                    if (!typeIdxIsSubtype(module.types, module.rec_groups, elem.type_idx, table_tidx))
+                    if (!isDeclaredSubtype(module, elem.type_idx, table_tidx))
                         return error.TypeMismatch;
                 }
             }
@@ -4261,7 +4092,7 @@ test "a supertype comes before its subtypes" {
         .{ error.InvalidValType, &.{ 0x02, 0x60, 0x01, 0x63, 0x01, 0x00, 0x60, 0x00, 0x00 } }, // parameter of a later type
     };
     for (cases) |case| try testing.expectError(case[0], loadTypes(case[1]));
-    try loadTypes(&.{ 0x01, 0x4E, 0x02, 0x60, 0x01, 0x63, 0x01, 0x00, 0x50, 0x01, 0x00, 0x60, 0x01, 0x63, 0x01, 0x00 });
+    try loadTypes(&.{ 0x01, 0x4E, 0x02, 0x50, 0x00, 0x60, 0x01, 0x63, 0x01, 0x00, 0x50, 0x01, 0x00, 0x60, 0x01, 0x63, 0x01, 0x00 });
 
     // Types 1 to 64, each a subtype of the one before: the last chain is too long.
     var chain: std.ArrayList(u8) = .empty;
