@@ -28,6 +28,13 @@ const platform = root.platform;
 pub var g_jit_tier: root.component_jit_tiering.JitTier = .ssa;
 /// Whether to run the optimizer, as opposed to compiling as `wamrc -O0` does.
 pub var g_optimize: bool = true;
+/// With `g_jit_tier == .tiered`: attach the tiering driver in this OSR mode.
+/// `.force` transfers every activation at its `g_osr_threshold`-th loop header.
+pub var g_osr: root.component_jit_tiering.OsrMode = .off;
+pub var g_osr_threshold: i32 = 1;
+/// OSR transfers and refused variants over every harness destroyed so far.
+pub var g_osr_transfers: u64 = 0;
+pub var g_osr_failed: u64 = 0;
 
 /// True on targets where the AOT runtime can execute generated code.
 pub const can_exec_aot = switch (builtin.cpu.arch) {
@@ -493,6 +500,12 @@ pub const Harness = struct {
         }
 
         aot_runtime.mapCodeExecutable(h.inst) catch return error.MapExecutableFailed;
+        if (g_jit_tier == .tiered and g_osr != .off) {
+            root.component_jit_tiering.attachTiering(h.inst, owned_wasm, .{
+                .tier1_threshold = g_osr_threshold,
+                .osr = g_osr,
+            }, allocator) catch return error.OutOfMemory;
+        }
 
         // Post-mapCodeExecutable: funcptrs is now allocated. Patch import
         // slots so ref.func on imported indices returns the exporter's
@@ -615,6 +628,8 @@ pub const Harness = struct {
         }
         if (self.persistent_globals) |g| allocator.free(g);
         if (self.persistent_vmctx) |v| allocator.destroy(v);
+        g_osr_transfers += self.inst.tiering.osr.transfers.load(.acquire);
+        g_osr_failed += self.inst.tiering.osr.failed.load(.acquire);
         aot_runtime.destroy(self.inst);
         aot_loader.unload(&self.aot_module, allocator);
         allocator.free(self.aot_bin);
@@ -1038,6 +1053,7 @@ fn compileToAot(
             .jit_tier = g_jit_tier,
             .guard_page_bounds_elision = false,
             .cancel_points = root.component_jit_tiering.moduleUsesThreads(module),
+            .osr = g_osr != .off,
         });
         break :blk .{ r.code, r.offsets };
     } else ssa_blk: {

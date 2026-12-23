@@ -394,20 +394,28 @@ pub fn selfThread() std.Thread.Id {
     return std.Thread.getCurrentId();
 }
 
-/// Get the current thread's stack boundary (lowest valid address).
-/// Returns null if not implemented for this platform.
-pub fn threadGetStackBoundary() ?[*]u8 {
-    if (is_windows) {
-        return threadGetStackBoundaryWindows();
-    } else if (is_linux) {
-        return threadGetStackBoundaryLinux();
-    } else if (is_macos) {
-        return threadGetStackBoundaryMacos();
+pub const StackBounds = struct {
+    /// Lowest usable address, above any guard pages.
+    low: usize,
+    /// Upper bound of the highest address: Linux may merge the stack of a
+    /// thread created without libc with the mapping above it.
+    high: usize,
+};
+
+/// Get the bounds of the current thread's stack.
+/// Returns null if they are unknown.
+pub fn threadGetStackBounds() ?StackBounds {
+    if (comptime is_windows) {
+        return threadGetStackBoundsWindows();
+    } else if (comptime is_linux) {
+        return if (comptime builtin.link_libc) threadGetStackBoundsPthread() else threadGetStackBoundsProcMaps();
+    } else if (comptime is_macos) {
+        return threadGetStackBoundsMacos();
     }
     return null;
 }
 
-fn threadGetStackBoundaryWindows() ?[*]u8 {
+fn threadGetStackBoundsWindows() ?StackBounds {
     if (!is_windows) unreachable;
 
     var low_limit: usize = 0;
@@ -418,11 +426,10 @@ fn threadGetStackBoundaryWindows() ?[*]u8 {
 
     // Skip past the guard pages: 4 system guard pages + 1 safety page.
     const guard_offset = 5 * page_size;
-    const boundary = low_limit + guard_offset;
-    return @ptrFromInt(boundary);
+    return .{ .low = low_limit + guard_offset, .high = high_limit };
 }
 
-fn threadGetStackBoundaryLinux() ?[*]u8 {
+fn threadGetStackBoundsPthread() ?StackBounds {
     if (!is_linux) unreachable;
 
     var attr: std.c.pthread_attr_t = undefined;
@@ -436,11 +443,61 @@ fn threadGetStackBoundaryLinux() ?[*]u8 {
     var guard_size: usize = 0;
     _ = libc_extern.pthread_attr_getguardsize(&attr, &guard_size);
 
-    const base = @intFromPtr(stack_addr) + guard_size;
-    return @ptrFromInt(base);
+    const base = @intFromPtr(stack_addr);
+    return .{ .low = base + guard_size, .high = base + stack_size };
 }
 
-fn threadGetStackBoundaryMacos() ?[*]u8 {
+/// Without libc nothing records a thread's stack, so find the mapping in use.
+fn threadGetStackBoundsProcMaps() ?StackBounds {
+    if (!is_linux) unreachable;
+
+    const linux = std.os.linux;
+    const sp = @frameAddress();
+    const opened = linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+
+    var below: usize = 0;
+    // Only file names, which do not matter here, can make a line longer.
+    var line: [128]u8 = undefined;
+    var len: usize = 0;
+    var chunk: [1024]u8 = undefined;
+    while (true) {
+        const count = linux.read(fd, &chunk, chunk.len);
+        if (linux.errno(count) != .SUCCESS or count == 0) return null;
+        for (chunk[0..count]) |char| {
+            if (char != '\n') {
+                if (len < line.len) {
+                    line[len] = char;
+                    len += 1;
+                }
+                continue;
+            }
+            const text = line[0..len];
+            len = 0;
+            const dash = std.mem.indexOfScalar(u8, text, '-') orelse return null;
+            const space = std.mem.indexOfScalarPos(u8, text, dash, ' ') orelse return null;
+            const start = std.fmt.parseInt(usize, text[0..dash], 16) catch return null;
+            const end = std.fmt.parseInt(usize, text[dash + 1 .. space], 16) catch return null;
+            if (sp >= end) {
+                below = end;
+                continue;
+            }
+            if (sp < start) return null;
+            if (!std.mem.endsWith(u8, text, "[stack]")) return .{ .low = start, .high = end };
+
+            // The main stack grows on demand up to its limit, and stays the
+            // kernel's `stack_guard_gap` away from the mapping below it.
+            var limit: linux.rlimit = undefined;
+            if (linux.errno(linux.getrlimit(.STACK, &limit)) != .SUCCESS) return null;
+            const max_size = std.math.cast(usize, limit.cur) orelse std.math.maxInt(usize);
+            return .{ .low = @max(end -| max_size, below + 256 * page_size), .high = end };
+        }
+    }
+}
+
+fn threadGetStackBoundsMacos() ?StackBounds {
     if (!is_macos) unreachable;
 
     const self = std.c.pthread_self();
@@ -450,7 +507,7 @@ fn threadGetStackBoundaryMacos() ?[*]u8 {
     if (stack_addr == 0 or stack_size == 0) return null;
 
     // On macOS stack_addr is the *top* (highest address) of the stack.
-    return @ptrFromInt(stack_addr - stack_size);
+    return .{ .low = stack_addr - stack_size, .high = stack_addr };
 }
 
 /// Sleep for the specified number of microseconds.

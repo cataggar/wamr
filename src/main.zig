@@ -587,6 +587,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             .cancel_points = sandbox.timeout_ms != null,
             .jit_tier = tier,
             .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
+            .osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map),
         }) catch |err| {
             std.debug.print("Error: JIT compile of {s} failed: {s}\n", .{ path, @errorName(err) });
             return 1;
@@ -1063,6 +1064,7 @@ fn loadComponentManifestOrPrint(
                     .pass_preset = jitPassPresetFromEnv(init.environ_map),
                     .jit_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map),
                     .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
+                    .osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map),
                     .lazy_jit = comptime wamr.config.lazy_jit and builtin.cpu.arch == .x86_64,
                     .fuel_points = sandbox.fuel != null,
                     .cancel_points = sandbox.timeout_ms != null,
@@ -2013,6 +2015,8 @@ fn runAotReal(
         if (jit_tier_wasm) |raw_wasm| {
             wamr.component_jit_tiering.attachTiering(aot_inst, raw_wasm, .{
                 .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(environ_map),
+                .osr = wamr.component_jit_tiering.osrModeFromEnv(environ_map),
+                .borrow_wasm_bytes = true,
             }, allocator) catch |err| {
                 std.debug.print("Error: failed to attach tiered JIT: {s}\n", .{@errorName(err)});
                 return 1;

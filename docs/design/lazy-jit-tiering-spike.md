@@ -13,7 +13,7 @@ Keep the current lazy-JIT scope from #862 (x86_64 only, current lazy-eligible le
 3. optionally queue a **background** `.full` recompilation, and
 4. publish the better entry point for later callers without blocking them.
 
-This is still **not** OSR, deopt, `call_indirect`, `ref.func`, or general multi-tier JITing. The current #862 lazy-eligibility contract remains the guardrail.
+This is still **not** OSR, deopt, `call_indirect`, `ref.func`, or general multi-tier JITing. The current #862 lazy-eligibility contract remains the guardrail. (OSR was added later for the baseline tier; see [`jit-osr.md`](./jit-osr.md).)
 
 ## Constraints from the current code
 

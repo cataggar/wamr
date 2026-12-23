@@ -1142,7 +1142,12 @@ pub fn emitReturnEpilogue(
         const first = stack.entries.items[base];
         try stack.loadLocToReg(code, first.loc, result_kinds[0], .rax);
     }
+    try emitFrameTeardown(code);
+}
 
+/// Restore the callee-saved registers, pop the frame and return, leaving `rax`
+/// (the first result) untouched. Valid at any `rsp` inside the frame.
+pub fn emitFrameTeardown(code: *CodeBuffer) !void {
     try code.leaRegMem(.rsp, .rbp, -@as(i32, @intCast(stk.callee_save_bytes)));
     var i: usize = stk.callee_saved_regs.len;
     while (i > 0) {

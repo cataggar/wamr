@@ -141,7 +141,7 @@ fn watchSigusr1(_: linux_watch.SIG, _: *const linux_watch.siginfo_t, ctx: ?*anyo
         val = p.*;
     }
     const hits = g_watch_caught.load(.acquire);
-    const loc = decodeTrapReturnAddress(rip);
+    const loc = decodeModuleCodeAddress(rip);
     if (loc.name) |name| {
         std.debug.print(
             "[watch-caught #{d}] val=0x{x} rip=0x{x} code+0x{x} local_func[{d}] \"{s}\"+0x{x}\n",
@@ -802,7 +802,12 @@ pub const VmCtx = extern struct {
     tier_counters_ptr: usize = 0,
     tier_trigger_fn: usize = 0,
     tier_counters_len: u32 = 0,
-    _pad_tier: u32 = 0,
+    /// Loop headers a baseline activation passes before its first OSR poll.
+    osr_countdown: i32 = 0,
+    /// `fn (*VmCtx, loop_offset: u32, local_idx: u32, *osr.Activation) usize`,
+    /// called when a baseline countdown expires. Returns the OSR entry to jump
+    /// to, or 0 to stay. 0 here means tiering is not attached.
+    osr_poll_fn: usize = 0,
 };
 
 pub const vmctx_func_table_type_backing_ptr_offset: u32 = @offsetOf(VmCtx, "func_table_type_backing_ptr");
@@ -842,6 +847,8 @@ const TrapDecodeFrame = struct {
     imported_function_count: u32 = 0,
     mem_base: usize = 0,
     mem_size: usize = 0,
+    /// Locates code tiered outside the module blob; null when not tiered.
+    tiering: ?*TieringState = null,
 };
 
 pub const TrapReason = enum(u8) {
@@ -1071,6 +1078,9 @@ fn installTrapDecodeFrameFor(inst: *const AotInstance) void {
         frame.code_size = inst.code_size;
         frame.func_offsets = inst.module.func_offsets;
     }
+    if (comptime !config.unikraft_jit) {
+        if (inst.tiering.isActive()) frame.tiering = @constCast(&inst.tiering);
+    }
     frame.func_names = inst.module.function_names;
     frame.imported_function_count = inst.module.import_function_count;
 }
@@ -1212,6 +1222,20 @@ const TrapPcLocation = struct {
 };
 
 fn decodeTrapReturnAddress(ret_addr: usize) TrapPcLocation {
+    if (activeAotCallState()) |state| if (state.trap_decode.tiering) |tiering| {
+        if (tiering.locateCode(ret_addr)) |hit| return .{
+            .code_off = hit.offset,
+            .func_idx = @intCast(hit.local_idx),
+            .rel_off = hit.offset,
+            .name = lookupLocalFuncName(@intCast(hit.local_idx)),
+        };
+    };
+    return decodeModuleCodeAddress(ret_addr);
+}
+
+/// Decode an address in the module's main code blob only. Takes no locks, so
+/// it is safe in a signal handler.
+fn decodeModuleCodeAddress(ret_addr: usize) TrapPcLocation {
     const frame = if (activeAotCallState()) |state|
         state.trap_decode
     else
@@ -1906,6 +1930,7 @@ pub const TierState = tiering_mod.TierState;
 pub const TierSlot = tiering_mod.TierSlot;
 pub const TieringState = tiering_mod.TieringState;
 pub const TierCompileError = tiering_mod.TierCompileError;
+pub const OsrActivation = tiering_mod.osr.Activation;
 
 /// Atomically publish a newly compiled (Tier-0 or Tier-1) local function
 /// address into `inst.funcptrs` and any matching table backing entries.
@@ -1935,6 +1960,32 @@ pub fn tierTriggerHelper(vmctx: *VmCtx, local_idx: u32) callconv(.c) void {
     if (vmctx.instance_ptr == 0) return;
     const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
     inst.tiering.enqueueTier1(local_idx);
+}
+
+/// Baseline loop headers call this when their countdown expires.
+pub fn osrPollHelper(
+    vmctx: *VmCtx,
+    loop_offset: u32,
+    local_idx: u32,
+    activation: *OsrActivation,
+) callconv(.c) usize {
+    if (comptime config.unikraft_jit) return 0;
+    const caller = @returnAddress();
+    if (vmctx.instance_ptr != 0) {
+        const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
+        const ts = &inst.tiering;
+        // A funcref can reach another instance, whose code then runs with this
+        // VmCtx. Its function and loop indices mean nothing here, so never hand
+        // such an activation one of this instance's variants.
+        if (local_idx < ts.slots.len and local_idx < ts.hot_counters.len) {
+            const in_module_code = if (inst.code_base) |base| caller -% @intFromPtr(base) < inst.code_size else false;
+            if (in_module_code or ts.ownsLazyBaseline(local_idx, caller)) {
+                return tiering_mod.osr.poll(ts, local_idx, loop_offset, activation, @frameAddress());
+            }
+        }
+    }
+    activation.countdown = tiering_mod.osr.never;
+    return 0;
 }
 
 fn resolveDynamicLocalAddr(inst: *AotInstance, func_idx: u32) RuntimeError!?[*]const u8 {
@@ -2885,10 +2936,14 @@ fn refreshVmCtxForInstance(inst: *AotInstance, globals_buf: ?[]u8) void {
             vmctx.tier_counters_ptr = @intFromPtr(inst.tiering.hot_counters.ptr);
             vmctx.tier_trigger_fn = @intFromPtr(&tierTriggerHelper);
             vmctx.tier_counters_len = @intCast(inst.tiering.hot_counters.len);
+            vmctx.osr_countdown = inst.tiering.tier1_threshold;
+            vmctx.osr_poll_fn = @intFromPtr(&osrPollHelper);
         } else {
             vmctx.tier_counters_ptr = 0;
             vmctx.tier_trigger_fn = 0;
             vmctx.tier_counters_len = 0;
+            vmctx.osr_countdown = tiering_mod.osr.never;
+            vmctx.osr_poll_fn = 0;
         }
     }
     vmctx.cancel_point_fn = @intFromPtr(&aotCancelPoint);
@@ -5904,7 +5959,9 @@ test "VmCtx layout: fields at expected offsets" {
     try std.testing.expectEqual(@as(usize, 480), @offsetOf(VmCtx, "tier_counters_ptr"));
     try std.testing.expectEqual(@as(usize, 488), @offsetOf(VmCtx, "tier_trigger_fn"));
     try std.testing.expectEqual(@as(usize, 496), @offsetOf(VmCtx, "tier_counters_len"));
-    try std.testing.expectEqual(@as(usize, 504), @sizeOf(VmCtx));
+    try std.testing.expectEqual(@as(usize, 500), @offsetOf(VmCtx, "osr_countdown"));
+    try std.testing.expectEqual(@as(usize, 504), @offsetOf(VmCtx, "osr_poll_fn"));
+    try std.testing.expectEqual(@as(usize, 512), @sizeOf(VmCtx));
 }
 
 test "VmCtx layout: AotInstance.vmctx is 4096-byte page-aligned" {

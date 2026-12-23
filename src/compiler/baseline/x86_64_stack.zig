@@ -33,6 +33,10 @@ pub const callee_save_bytes: u32 = @intCast(callee_saved_regs.len * 8);
 /// `rax`, `rcx`, `r10`, `r11` are permanently reserved as instruction scratch.
 pub const alloc_regs = [_]Reg{ .r12, .r13, .r14, .r8, .r9, .rsi, .rdi, .rdx };
 
+/// Holds the OSR countdown in functions that poll at loop headers, which must
+/// cost no more than one fused `sub`/`jcc`; not allocatable there.
+pub const osr_countdown_reg: Reg = .r14;
+
 pub inline fn isCallerSaved(reg: Reg) bool {
     if (comptime builtin.os.tag == .windows) {
         return reg == .r8 or reg == .r9 or reg == .rdx;
@@ -74,6 +78,8 @@ pub const vmctx_func_table_type_backing_field: i32 = 472;
 pub const vmctx_tier_counters_field: i32 = 480;
 pub const vmctx_tier_trigger_fn_field: i32 = 488;
 pub const vmctx_tier_counters_len_field: i32 = 496;
+pub const vmctx_osr_countdown_field: i32 = 500;
+pub const vmctx_osr_poll_fn_field: i32 = 504;
 
 pub const table_info_ptr_off: i32 = 0;
 pub const table_info_len_off: i32 = 8;
@@ -142,19 +148,26 @@ pub const FrameLayout = struct {
     local_count: u32,
     has_hrp: bool,
     has_call_hrp_scratch: bool,
+    /// Reserve `osr_countdown_reg` and its frame slot (see `x86_64_osr.zig`).
+    has_osr_state: bool = false,
+
+    pub const osr_state_offset: i32 = -@as(i32, @intCast(callee_save_bytes + 8));
+
+    inline fn fixedBytes(self: FrameLayout) u32 {
+        return callee_save_bytes + @as(u32, if (self.has_osr_state) 8 else 0);
+    }
 
     pub inline fn localOffset(self: FrameLayout, idx: u32) i32 {
-        _ = self;
-        return -@as(i32, @intCast(callee_save_bytes)) - @as(i32, @intCast(idx + 1)) * 8;
+        return -@as(i32, @intCast(self.fixedBytes())) - @as(i32, @intCast(idx + 1)) * 8;
     }
 
     pub inline fn hrpSaveOffset(self: FrameLayout) i32 {
-        return -@as(i32, @intCast(callee_save_bytes)) - @as(i32, @intCast(self.local_count + 1)) * 8;
+        return -@as(i32, @intCast(self.fixedBytes())) - @as(i32, @intCast(self.local_count + 1)) * 8;
     }
 
     pub inline fn localsEndBytes(self: FrameLayout) u32 {
         const extra: u32 = if (self.has_hrp) 1 else 0;
-        return callee_save_bytes + (self.local_count + extra) * 8;
+        return self.fixedBytes() + (self.local_count + extra) * 8;
     }
 
     pub inline fn callHrpScratchEndBytes(self: FrameLayout) u32 {
@@ -307,12 +320,14 @@ pub const ValueStack = struct {
     pub fn allocRegExcluding(self: *ValueStack, code: *CodeBuffer, excluded: ?Reg) !Reg {
         for (alloc_regs) |r| {
             if (excluded != null and r == excluded.?) continue;
+            if (r == osr_countdown_reg and self.frame.has_osr_state) continue;
             if (self.reg_owner[@backingInt(r)] == null) return r;
         }
         var victim_idx: ?usize = null;
         var victim_reg: Reg = undefined;
         for (alloc_regs) |r| {
             if (excluded != null and r == excluded.?) continue;
+            if (r == osr_countdown_reg and self.frame.has_osr_state) continue;
             if (self.reg_owner[@backingInt(r)]) |owner| {
                 if (victim_idx == null or owner < victim_idx.?) {
                     victim_idx = owner;

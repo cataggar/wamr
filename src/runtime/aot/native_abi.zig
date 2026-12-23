@@ -71,7 +71,8 @@ pub const VmCtx = extern struct {
     tier_counters_ptr: usize = 0,
     tier_trigger_fn: usize = 0,
     tier_counters_len: u32 = 0,
-    _pad_tier: u32 = 0,
+    osr_countdown: i32 = 0,
+    osr_poll_fn: usize = 0,
 };
 
 pub const vmctx_func_table_type_backing_ptr_offset: u32 = @offsetOf(VmCtx, "func_table_type_backing_ptr");

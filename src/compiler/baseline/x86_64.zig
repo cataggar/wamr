@@ -15,6 +15,7 @@ const emit = @import("x86_64_emit.zig");
 const stk = @import("x86_64_stack.zig");
 const ops = @import("x86_64_ops.zig");
 const flt = @import("x86_64_float.zig");
+const osr = @import("x86_64_osr.zig");
 
 const Opcode = opcode_mod.Opcode;
 const MiscOpcode = opcode_mod.MiscOpcode;
@@ -32,6 +33,54 @@ pub const FunctionOptions = struct {
     guard_page_bounds_elision: bool = false,
     cancel_points: bool = false,
     hotness_tracking: bool = false,
+    /// Poll for on-stack replacement at every loop header through a countdown
+    /// in the frame, instead of the shared counter at outermost headers.
+    osr: bool = false,
+    /// Report the frame state at one loop header instead of keeping the code.
+    osr_capture: ?*OsrCapture = null,
+};
+
+/// Structured control frame enclosing a captured loop header.
+pub const OsrCaptureFrame = struct {
+    kind: CtrlKind,
+    /// Bytecode offset of the opcode that opened the frame.
+    start: usize,
+    /// Operand-stack height below the frame's parameters.
+    base_height: usize,
+    params: []const ValKind,
+    results: []const ValKind,
+};
+
+/// Abstract frame state at the loop header whose `loop` opcode sits at
+/// `loop_offset`. Slices are allocated with `allocator`.
+pub const OsrCapture = struct {
+    allocator: std.mem.Allocator,
+    loop_offset: usize,
+    state: ?osr.FrameState = null,
+    /// Enclosing frames, outermost (the function) first.
+    frames: []const OsrCaptureFrame = &.{},
+
+    fn record(
+        self: *OsrCapture,
+        frame: stk.FrameLayout,
+        local_kinds: []const ValKind,
+        stack: *const ValueStack,
+        ctrl: []const CtrlFrame,
+    ) !void {
+        const a = self.allocator;
+        const stack_kinds = try a.alloc(ValKind, stack.depth());
+        for (stack_kinds, stack.entries.items) |*kind, entry| kind.* = entry.kind;
+        const frames = try a.alloc(OsrCaptureFrame, ctrl.len);
+        for (frames, ctrl) |*out, cf| out.* = .{
+            .kind = cf.kind,
+            .start = cf.start,
+            .base_height = cf.base_height,
+            .params = try a.dupe(ValKind, cf.params),
+            .results = try a.dupe(ValKind, cf.results),
+        };
+        self.frames = frames;
+        self.state = .{ .frame = frame, .locals = try a.dupe(ValKind, local_kinds), .stack = stack_kinds };
+    }
 };
 
 pub const FuncResult = struct {
@@ -231,7 +280,7 @@ fn readBlockSig(
     return .{ .params = params, .results = results };
 }
 
-const CtrlKind = enum(u8) { func, block, loop, @"if" };
+pub const CtrlKind = enum(u8) { func, block, loop, @"if" };
 
 const TablePatch = struct {
     entry_off: usize,
@@ -241,6 +290,8 @@ const TablePatch = struct {
 
 const CtrlFrame = struct {
     kind: CtrlKind,
+    /// Bytecode offset of the opcode that opened the frame.
+    start: usize = 0,
     params: []const ValKind,
     results: []const ValKind,
     base_height: usize,
@@ -379,6 +430,7 @@ pub fn compileFunction(
         .local_count = total_locals,
         .has_hrp = result_count > 1,
         .has_call_hrp_scratch = has_call_hrp_scratch,
+        .has_osr_state = opts.osr and hasLoop(func.code),
     };
     // Stack-clash guard upfront: even empty operand stack must stay < 4096 B.
     if (frame.frameSize(0) >= stk.max_baseline_frame_bytes) return error.BaselineUnsupported;
@@ -401,6 +453,9 @@ pub fn compileFunction(
 
     var table_patches: std.ArrayList(TablePatch) = .empty;
     defer table_patches.deinit(allocator);
+
+    var osr_polls: osr.LoopPolls = .{};
+    defer osr_polls.deinit(allocator);
 
     // ── Prologue ────────────────────────────────────────────────────────
     try code.pushReg(.rbp);
@@ -469,6 +524,7 @@ pub fn compileFunction(
     if (opts.hotness_tracking) {
         try ops.emitHotnessCheck(&code, local_idx);
     }
+    if (frame.has_osr_state) try osr.emitCountdownInit(&code);
 
     try ctrl.append(allocator, .{
         .kind = .func,
@@ -487,6 +543,7 @@ pub fn compileFunction(
 
     while (ip < bytes.len) {
         if (ctrl.items.len == 0) return error.InvalidBytecode;
+        const op_offset = ip;
         const raw_op = bytes[ip];
         ip += 1;
         const op: Opcode = @fromBackingInt(raw_op);
@@ -608,6 +665,7 @@ pub fn compileFunction(
                 stack.ctrl_floor = base_h;
                 try ctrl.append(allocator, .{
                     .kind = .block,
+                    .start = op_offset,
                     .params = sig.params,
                     .results = sig.results,
                     .base_height = base_h,
@@ -624,12 +682,18 @@ pub fn compileFunction(
                 const loop_start = code.len();
                 loop_depth += 1;
                 if (opts.cancel_points) try ops.emitCancelPoint(&code);
-                if (opts.hotness_tracking and loop_depth == 1) {
+                if (opts.osr_capture) |capture| if (capture.loop_offset == op_offset) {
+                    try capture.record(frame, local_kinds, &stack, ctrl.items);
+                };
+                if (frame.has_osr_state) {
+                    try osr_polls.emitHeader(&code, @intCast(op_offset));
+                } else if (opts.hotness_tracking and loop_depth == 1) {
                     try ops.emitHotnessCheck(&code, local_idx);
                 }
                 stack.ctrl_floor = base_h;
                 try ctrl.append(allocator, .{
                     .kind = .loop,
+                    .start = op_offset,
                     .params = sig.params,
                     .results = sig.results,
                     .base_height = base_h,
@@ -662,6 +726,7 @@ pub fn compileFunction(
                 stack.ctrl_floor = base_h;
                 try ctrl.append(allocator, .{
                     .kind = .@"if",
+                    .start = op_offset,
                     .params = sig.params,
                     .results = sig.results,
                     .base_height = base_h,
@@ -1212,6 +1277,8 @@ pub fn compileFunction(
         return error.InvalidBytecode;
     }
 
+    try osr_polls.emitOutOfLine(&code, local_idx);
+
     const final_frame_size = frame.frameSize(stack.max_depth);
     if (final_frame_size >= stk.max_baseline_frame_bytes) return error.BaselineUnsupported;
     code.patchI32(frame_patch_off, @intCast(final_frame_size));
@@ -1260,7 +1327,26 @@ fn patchTableEntries(
     }
 }
 
-fn skipDeadOpImmediates(op: Opcode, bytes: []const u8, ip: *usize) BaselineError!void {
+/// Whether `bytes` contains a `loop`. Code this cannot decode counts as having
+/// one; compiling it fails later anyway.
+fn hasLoop(bytes: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, bytes, @backingInt(Opcode.loop)) == null) return false;
+    var ip: usize = 0;
+    while (ip < bytes.len) {
+        const op: Opcode = @fromBackingInt(bytes[ip]);
+        ip += 1;
+        switch (op) {
+            .loop => return true,
+            .block, .@"if" => _ = readS33(bytes, &ip) catch return true,
+            .@"else", .end => {},
+            else => skipDeadOpImmediates(op, bytes, &ip) catch return true,
+        }
+    }
+    return false;
+}
+
+/// Advance `ip` past the immediates of any supported non-control opcode.
+pub fn skipDeadOpImmediates(op: Opcode, bytes: []const u8, ip: *usize) BaselineError!void {
     switch (op) {
         .@"unreachable", .nop, .@"return", .drop, .select, .ref_is_null => {},
         .br, .br_if, .call, .call_ref, .local_get, .local_set, .local_tee, .global_get, .global_set, .table_get, .table_set, .ref_func, .memory_size, .memory_grow => {
