@@ -1067,6 +1067,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
     var reg_mod_ptrs: std.ArrayList(*wamr.Module) = .empty;
     var reg_instances: std.ArrayList(wamr.Instance) = .empty;
     var reg_wasm_data: std.ArrayList([]u8) = .empty;
+    var failed_instances: std.ArrayListUnmanaged(*types.ModuleInstance) = .empty;
 
     defer {
         if (current_instance_owned) {
@@ -1076,6 +1077,8 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
         if (current_wasm_data) |d| allocator.free(d);
     }
     defer {
+        for (failed_instances.items) |failed| root.instance.destroy(failed);
+        failed_instances.deinit(allocator);
         for (reg_instances.items) |*i| @constCast(i).deinit();
         reg_instances.deinit(allocator);
         for (reg_mod_ptrs.items) |p| {
@@ -1593,7 +1596,9 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 result.passed += 1;
                 continue;
             };
-            if (import_ctx) |ctx| {
+            if (import_ctx) |context| {
+                var ctx = context;
+                ctx.failed_instances = &failed_instances;
                 var inst_or_err = mod.instantiateWithImports(ctx);
                 if (inst_or_err) |*inst| {
                     inst.deinit();
@@ -1612,6 +1617,10 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                         continue;
                     };
                     mod_heap.* = mod;
+                    if (failed_instances.items.len > 0) {
+                        const last = failed_instances.items[failed_instances.items.len - 1];
+                        if (last.module == &mod.inner) last.module = &mod_heap.inner;
+                    }
                     reg_mod_ptrs.append(allocator, mod_heap) catch {
                         mod.deinit();
                         allocator.destroy(mod_heap);

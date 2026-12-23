@@ -45,6 +45,11 @@ pub const ImportContext = struct {
     /// nowhere.
     functions: []const ?types.ImportedFunction = &.{},
     tags: []const *types.TagInstance = &.{},
+    /// Instances whose instantiation failed after they had put functions in an
+    /// imported table. The functions can be called as long as the table is
+    /// there; the caller destroys the instances. Without a list, the functions
+    /// are taken out of the table.
+    failed_instances: ?*std.ArrayListUnmanaged(*types.ModuleInstance) = null,
     /// Per-function-import mask (indexed identically to `functions`):
     /// `true` means the slot has been satisfied by a binding from
     /// another module instance (cross-instance wiring), so neither the
@@ -170,7 +175,7 @@ fn instantiateImpl(
         .globals = &.{},
         .allocator = allocator,
     };
-    errdefer destroy(inst);
+    errdefer abandon(inst, if (import_ctx) |ctx| ctx.failed_instances else null);
 
     if (import_ctx) |ctx| try checkImports(module, ctx);
 
@@ -238,13 +243,6 @@ fn instantiateImpl(
 
     inst.tags = try allocateTags(module, allocator, import_ctx);
 
-    try applyTableInitExprs(module, inst.tables, inst, inst.globals);
-    // Ordinary Wasm linking retains writes from segments preceding a trap.
-    if (!defer_segments) {
-        try applyActiveElemSegments(module, inst.tables, inst, inst.globals);
-        try applyActiveDataSegments(module, inst.memories, inst.globals);
-    }
-
     // Set source_module for locally-created funcref globals
     for (module.globals, 0..) |global, i| {
         if (global.init_expr == .ref_func) {
@@ -286,6 +284,13 @@ fn instantiateImpl(
     if (module.data_segments.len > 0) {
         inst.dropped_data = allocator.alloc(bool, module.data_segments.len) catch return error.OutOfMemory;
         for (module.data_segments, inst.dropped_data) |segment, *dropped| dropped.* = !segment.is_passive;
+    }
+
+    try applyTableInitExprs(module, inst.tables, inst, inst.globals);
+    // Ordinary Wasm linking retains writes from segments preceding a trap.
+    if (!defer_segments) {
+        try applyActiveElemSegments(module, inst.tables, inst, inst.globals);
+        try applyActiveDataSegments(module, inst.memories, inst.globals);
     }
 
     // Execute start function if present (§4.5.4 step 15) unless deferred.
@@ -369,6 +374,30 @@ pub fn attachHostFuncEntries(
     }
     inst.host_func_entries = entries;
     inst.owns_host_func_entries = true;
+}
+
+/// Gets rid of an instance that is not finished, unless its functions are in an
+/// imported table and somebody keeps such instances.
+fn abandon(inst: *types.ModuleInstance, failed_instances: ?*std.ArrayListUnmanaged(*types.ModuleInstance)) void {
+    const imported = inst.tables[0..@min(inst.tables.len, inst.module.import_table_count)];
+    if (failed_instances) |list| {
+        for (imported) |table| {
+            table.lock();
+            defer table.unlock();
+            for (table.elements) |element| {
+                if (element.module_inst != inst) continue;
+                return list.append(inst.allocator, inst) catch break;
+            }
+        }
+    }
+    for (imported) |table| {
+        table.lock();
+        defer table.unlock();
+        for (table.elements) |*element| {
+            if (element.module_inst == inst) element.* = types.TableElement.nullForType(table.table_type.elem_type);
+        }
+    }
+    destroy(inst);
 }
 
 /// Destroy a module instance, freeing all allocated resources.
@@ -1631,4 +1660,34 @@ test "nothing is left when a module cannot be instantiated" {
         .data_segments = &.{.{ .memory_idx = 0, .offset = .{ .i32_const = 0 }, .data = "a" }},
     };
     try testing.expectError(error.DataSegmentOutOfBounds, instantiate(&module, allocator));
+}
+
+test "a failed instance leaves nothing in imported tables, or is kept" {
+    const allocator = testing.allocator;
+    const nothing: types.FuncType = .{ .params = &.{}, .results = &.{} };
+    const table_type: types.TableType = .{ .elem_type = .funcref, .limits = .{ .min = 2 } };
+    const owner_module: types.WasmModule = .{ .tables = &.{table_type} };
+    const owner = try instantiate(&owner_module, allocator);
+    defer destroy(owner);
+    const module: types.WasmModule = .{
+        .types = &.{nothing},
+        .imports = &.{.{ .module_name = "a", .field_name = "t", .kind = .table, .table_type = table_type }},
+        .import_table_count = 1,
+        .functions = &.{.{ .type_idx = 0, .func_type = nothing, .local_count = 0, .locals = &.{}, .code = &.{0x0B} }},
+        .elements = &.{
+            .{ .table_idx = 0, .offset = .{ .i32_const = 1 }, .func_indices = &.{0}, .kind = .func_ref },
+            .{ .table_idx = 0, .offset = .{ .i32_const = 2 }, .func_indices = &.{0}, .kind = .func_ref },
+        },
+    };
+    const element = &owner.tables[0].elements[1];
+    try testing.expectError(error.ElemSegmentOutOfBounds, instantiateWithImports(&module, allocator, .{ .tables = owner.tables }));
+    try testing.expectEqual(null, element.module_inst);
+    try testing.expectEqual(null, element.value.funcref);
+
+    var failed: std.ArrayListUnmanaged(*types.ModuleInstance) = .empty;
+    defer failed.deinit(allocator);
+    try testing.expectError(error.ElemSegmentOutOfBounds, instantiateWithImports(&module, allocator, .{ .tables = owner.tables, .failed_instances = &failed }));
+    try testing.expectEqual(1, failed.items.len);
+    defer destroy(failed.items[0]);
+    try testing.expectEqual(failed.items[0], element.module_inst.?);
 }
