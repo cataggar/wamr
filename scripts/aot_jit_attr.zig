@@ -1501,21 +1501,23 @@ fn decodeAarch64Memory(word: u32) ?DecodedAarch64Mem {
         }
     }
 
-    const simd_top: u32 = word & 0xFFFFFC00;
+    const simd_index: i64 = (word >> 10) & 0xFFF;
     const SimdEntry = struct { top: u32, kind: []const u8, width: i64 };
     const simd_table = [_]SimdEntry{
         .{ .top = 0x3DC00000, .kind = "load", .width = 16 },
         .{ .top = 0x3D800000, .kind = "store", .width = 16 },
         .{ .top = 0xBD400000, .kind = "load", .width = 4 },
+        .{ .top = 0xBD000000, .kind = "store", .width = 4 },
         .{ .top = 0xFD400000, .kind = "load", .width = 8 },
+        .{ .top = 0xFD000000, .kind = "store", .width = 8 },
     };
     for (simd_table) |s| {
-        if (simd_top == s.top) {
+        if (top == s.top) {
             return .{
                 .kind = s.kind,
                 .rn = rn,
-                .offset = 0,
-                .mode = "simd_zero_offset",
+                .offset = simd_index * s.width,
+                .mode = if (simd_index == 0) "simd_zero_offset" else "unsigned_scaled",
                 .width = s.width,
                 .pair = false,
                 .registers = .{ .{ .reg = @intCast(rt), .reg_class = "simd" }, .{ .reg = 0, .reg_class = "simd" } },
