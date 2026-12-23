@@ -24,6 +24,16 @@ test "AOT values: i32.popcnt ignores the upper half of its register" {
     );
 }
 
+fn times(comptime text: []const u8, comptime count: usize) []const u8 {
+    comptime {
+        @setEvalBranchQuota(10_000 + count);
+        var out: [count][text.len]u8 = undefined;
+        for (&out) |*copy| copy.* = text[0..text.len].*;
+        const flat: [count * text.len]u8 = @bitCast(out);
+        return &flat;
+    }
+}
+
 /// `count` lines of `template`, with `#` replaced by the line number.
 fn repeat(comptime template: []const u8, comptime count: usize) []const u8 {
     comptime {
@@ -215,9 +225,22 @@ test "AOT values: tail calls out of a frame beyond the short offsets" {
         \\  (type $t (func (param i64 i64) (result i64)))
         \\  (table funcref (elem $f))
         \\  (func $f (type $t) (i64.sub (local.get 0) (local.get 1)))
-    ++ "\n(func (export \"indirect\") (param i64) (result i64) (local" ++ repeat(" i64", 4100) ++ ")\n" ++
+    ++ "\n(func (export \"indirect\") (param i64) (result i64) (local" ++ times(" i64", 4100) ++ ")\n" ++
         \\    (local.set 4000 (i64.mul (local.get 0) (i64.const 3)))
         \\    (return_call_indirect (type $t) (local.get 4000) (local.get 0) (i32.const 0))))
         \\(assert_return (invoke "indirect" (i64.const 21)) (i64.const 42))
+    );
+}
+
+test "AOT values: function and type indices beyond the short offsets" {
+    try expectScriptPasses("far-indices", comptime "(module (table $t 1 funcref)\n" ++
+        times("(type (func))(func)\n", 4200) ++
+        \\  (type $i (func (param i64 i32) (result i32)))
+        \\  (func $last (type $i) (i32.sub (i32.wrap_i64 (local.get 0)) (local.get 1)))
+        \\  (elem declare func $last)
+        \\  (func (export "run") (param i64) (result i32)
+        \\    (table.set $t (i32.const 0) (ref.func $last))
+        \\    (call_indirect $t (type $i) (local.get 0) (i32.const 2) (i32.const 0))))
+        \\(assert_return (invoke "run" (i64.const 44)) (i32.const 42))
     );
 }

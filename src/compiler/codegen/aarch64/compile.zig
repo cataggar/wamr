@@ -9525,8 +9525,7 @@ fn emitCall(
         // not touched by the epilogue, so it survives to the `br` below.
         if (is_import) {
             try code.ldrImm(RegMap.tmp0, .x0, vmctx_host_functions_slot);
-            const fn_slot: u12 = @intCast(cl.func_idx);
-            try code.ldrImm(RegMap.tmp0, RegMap.tmp0, fn_slot);
+            try loadIndexed(code, RegMap.tmp0, RegMap.tmp0, cl.func_idx, 8);
         }
         // Tear down frame. The epilogue restores FP/LR to the caller's
         // values and deallocates our stack, leaving the CPU state such
@@ -9555,8 +9554,7 @@ fn emitCall(
         // Use tmp0 for the function pointer chain so x0 (the vmctx arg)
         // survives.
         try code.ldrImm(RegMap.tmp0, .x0, vmctx_host_functions_slot);
-        const fn_slot: u12 = @intCast(cl.func_idx);
-        try code.ldrImm(RegMap.tmp0, RegMap.tmp0, fn_slot);
+        try loadIndexed(code, RegMap.tmp0, RegMap.tmp0, cl.func_idx, 8);
         try code.blr(RegMap.tmp0);
     } else {
         // BL 0 (placeholder); record a patch for module-level resolution.
@@ -10076,6 +10074,23 @@ fn emitMemoryCopy(
     try emitVmctxHelperCall(code, &args, vmctx_mem_copy_fn_slot, reg_map, fctx, null);
 }
 
+/// Load element `index` of the array of 4- or 8-byte elements at `base`.
+/// Indices past the 12-bit immediate go through `dst`.
+fn loadIndexed(code: *emit.CodeBuffer, dst: emit.Reg, base: emit.Reg, index: u32, comptime size: u4) !void {
+    var from = base;
+    if (index > 0xFFF) {
+        const high = std.math.cast(u12, (index >> 12) * size) orelse return error.IndexTooLarge;
+        try code.addImmShift12(dst, base, high);
+        from = dst;
+    }
+    const low: u12 = @truncate(index);
+    switch (size) {
+        4 => try code.ldrImm32(dst, from, low),
+        8 => try code.ldrImm(dst, from, low),
+        else => comptime unreachable,
+    }
+}
+
 /// Load the address of table `idx`'s `TableInfo` record into `dest` reg
 /// via the `vmctx.tables_info_ptr` array (stride 24 bytes per table).
 /// Uses `RegMap.tmp0` internally if `dest` == vmctx register (it won't,
@@ -10380,8 +10395,7 @@ fn emitRefFunc(
     const dest = inst.dest orelse return;
     try code.ldrImm(RegMap.tmp0, .x19, vmctx_funcptrs_slot);
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    const slot: u12 = @intCast(func_idx);
-    try code.ldrImm(info.reg, RegMap.tmp0, slot);
+    try loadIndexed(code, info.reg, RegMap.tmp0, func_idx, 8);
     try destCommit(code, reg_map, info);
 }
 
@@ -10477,7 +10491,7 @@ fn emitCallIndirect(
     // Load expected_sig from vmctx.sig_table_ptr[type_idx] into tmp2 without
     // touching x0.
     try code.ldrImm(RegMap.tmp2, .x19, vmctx_sig_table_slot);
-    try code.ldrImm32(RegMap.tmp2, RegMap.tmp2, @intCast(ci.type_idx)); // scale 4
+    try loadIndexed(code, RegMap.tmp2, RegMap.tmp2, ci.type_idx, 4);
 
     try code.cmpRegReg32(RegMap.tmp1, RegMap.tmp2);
     const skip_sig = code.len();
