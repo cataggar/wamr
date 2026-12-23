@@ -698,8 +698,8 @@ test "metadata uses tuned NEON latency classes for representative v128 ops" {
     try std.testing.expectEqual(Class.neon_perm, metadata(shuffle).class);
     try std.testing.expectEqual(@as(u8, 4), metadata(shuffle).latency);
 
-    // The AArch64 backend fuses f32x4/f64x2 mul+add/sub to FMLA/FMLS after
-    // scheduling, so there is no distinct FMA IR op for metadata() to inspect.
+    // Relaxed multiply-adds are scheduled as .neon_fp_alu, so there is no
+    // distinct FMA IR op for metadata() to inspect.
     try std.testing.expectEqual(@as(u8, 4), classLatency(.neon_fma));
 }
 

@@ -2,8 +2,9 @@
 //! parallel-copy emission, and instruction-lowering helpers (#1143).
 //!
 //! Register partition:
-//!   - Scalar float ops in `x86_64/compile.zig` bounce exclusively through `xmm0`/`xmm1`.
-//!   - Allocatable `v128` pool: `xmm2..xmm12` (11 registers) — zero collision with scalar floats!
+//!   - Scalar float lowering (`fp_lower.zig`) uses only `xmm0`/`xmm1` as scratch.
+//!   - Allocatable pool: `xmm2..xmm12` (11 registers), shared by `v128` values and scalar
+//!     floats (`fp_regs.zig`).
 //!   - Vector scratch registers: `xmm13`, `xmm14`, `xmm15`, plus `xmm0` (implicit mask for
 //!     `pblendvb`/`blendvps`/`blendvpd` and primary `v128` return register) and `xmm1`.
 //!   - On Win64, `xmm6..xmm15` are callee-saved and preserved in the prologue/epilogue.
@@ -14,9 +15,23 @@ const ir = @import("../../ir/ir.zig");
 const regalloc = @import("../../ir/regalloc.zig");
 const emit = @import("emit.zig");
 const se = @import("simd_emit.zig");
+const fp_emit = @import("fp_emit.zig");
+const fp_regs = @import("fp_regs.zig");
 
 pub const Xmm = se.Xmm;
 pub const Reg = emit.Reg;
+
+pub const BoundsCheckFn = *const fn (*emit.CodeBuffer, u64) anyerror!void;
+
+/// What lowering needs to read and write scalar vregs and to address linear memory.
+pub const ScalarCtx = struct {
+    alloc: *const regalloc.AllocResult,
+    const_vals: *const std.AutoHashMap(ir.VReg, i64),
+    clean_u32_vregs: *const std.AutoHashMap(ir.VReg, void),
+    guard_page_bounds_elision: bool,
+    emit_bounds_check: BoundsCheckFn,
+    literals: *fp_emit.LiteralPool,
+};
 
 pub const v128_tmp0: Xmm = .xmm13;
 pub const v128_tmp1: Xmm = .xmm14;
@@ -36,54 +51,11 @@ pub const v128_arg_reg_count: u32 = if (builtin.os.tag == .windows) 6 else 8;
 /// Allocatable XMM registers (`xmm2..xmm12`).
 pub const v128_alloc_regs = [_]regalloc.PhysReg{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
 
-pub const v128_caller_saved_indices = if (builtin.os.tag == .windows)
-    [_]u8{ 0, 1, 2, 3 } // xmm2..xmm5
-else
-    [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }; // xmm2..xmm12
-
-pub const v128_callee_saved_indices = if (builtin.os.tag == .windows)
-    [_]u8{ 4, 5, 6, 7, 8, 9, 10 } // xmm6..xmm12
-else
-    [_]u8{};
-
-pub const v128_call_clobber_mask: u64 = blk: {
-    var m: u64 = 0;
-    for (v128_caller_saved_indices) |idx| m |= @as(u64, 1) << idx;
-    break :blk m;
-};
-
 /// Win64 callee-saved XMM registers that may be touched by v128 codegen (`xmm6..xmm15`).
 pub const win64_callee_saved_xmms = [_]Xmm{
     .xmm6,  .xmm7,  .xmm8,  .xmm9,  .xmm10,
     .xmm11, .xmm12, .xmm13, .xmm14, .xmm15,
 };
-
-pub fn v128RegSet(spill_base: i32) regalloc.RegSet {
-    return .{
-        .alloc_regs = &v128_alloc_regs,
-        .callee_saved_indices = &v128_callee_saved_indices,
-        .caller_saved_indices = &v128_caller_saved_indices,
-        .spill_base = spill_base,
-        .spill_stride = -8,
-    };
-}
-
-pub fn buildV128Clobbers(
-    scalar_clobbers: []const regalloc.ClobberPoint,
-    is_full_call: []const bool,
-    allocator: std.mem.Allocator,
-) !std.ArrayList(regalloc.ClobberPoint) {
-    var out: std.ArrayList(regalloc.ClobberPoint) = .empty;
-    errdefer out.deinit(allocator);
-    for (scalar_clobbers, 0..) |cp, i| {
-        if (i < is_full_call.len and !is_full_call[i]) continue;
-        try out.append(allocator, .{
-            .pos = cp.pos,
-            .regs_clobbered = v128_call_clobber_mask,
-        });
-    }
-    return out;
-}
 
 /// Returns true if `func` defines, consumes, or stores any `v128` value or SIMD op.
 pub fn functionUsesV128(func: *const ir.IrFunction) bool {
@@ -335,7 +307,10 @@ pub fn useScalar(
     }
     if (scalar_alloc.get(vreg)) |loc| {
         return switch (loc) {
-            .reg => |preg| @fromBackingInt(@intCast(preg)),
+            .reg => |preg| fp_regs.gprFromPhys(preg) orelse {
+                try se.movqToGpr(code, scratch, fp_regs.xmmFromPhys(preg).?);
+                return scratch;
+            },
             .stack => |off| {
                 try code.movRegMem(scratch, .rbp, off);
                 return scratch;
@@ -352,7 +327,7 @@ pub fn useScalar(
 pub fn destScalar(scalar_alloc: *const regalloc.AllocResult, dest: ir.VReg) Reg {
     if (scalar_alloc.get(dest)) |loc| {
         return switch (loc) {
-            .reg => |preg| @fromBackingInt(@intCast(preg)),
+            .reg => |preg| fp_regs.gprFromPhys(preg) orelse .rax,
             .stack => .rax,
         };
     }
@@ -367,9 +342,10 @@ pub fn writeDefScalar(
 ) !void {
     const loc = scalar_alloc.get(dest) orelse return;
     switch (loc) {
-        .reg => |preg| {
-            const dst: Reg = @fromBackingInt(@intCast(preg));
+        .reg => |preg| if (fp_regs.gprFromPhys(preg)) |dst| {
             if (dst != result_reg) try code.movRegReg(dst, result_reg);
+        } else {
+            try se.movqFromGpr(code, fp_regs.xmmFromPhys(preg).?, result_reg);
         },
         .stack => |off| {
             try code.movMemReg(.rbp, off, result_reg);
@@ -428,135 +404,6 @@ pub fn emitUnaryOp(
     const dr = destV128(v128_alloc, dest, v128_tmp0);
     try op_fn(code, dr, src_x);
     try writeDefV128(code, v128_alloc, dest, dr);
-}
-
-// ── V128 Parallel Copy (RFLAGS-preserving) ────────────────────────────
-
-const V128CopyLoc = union(enum) {
-    reg: Xmm,
-    stack: i32,
-};
-
-fn v128CopyLocEq(a: V128CopyLoc, b: V128CopyLoc) bool {
-    return switch (a) {
-        .reg => |ra| switch (b) {
-            .reg => |rb| ra == rb,
-            else => false,
-        },
-        .stack => |sa| switch (b) {
-            .stack => |sb| sa == sb,
-            else => false,
-        },
-    };
-}
-
-fn emitV128CopyMove(code: *emit.CodeBuffer, dst: V128CopyLoc, src: V128CopyLoc) !void {
-    switch (dst) {
-        .reg => |dr| switch (src) {
-            .reg => |sr| try se.movdqa(code, dr, sr),
-            .stack => |so| try se.movdquLoad(code, dr, .rbp, so),
-        },
-        .stack => |do| switch (src) {
-            .reg => |sr| try se.movdquStore(code, .rbp, do, sr),
-            .stack => |so| if (do != so) {
-                try se.movdquLoad(code, v128_tmp1, .rbp, so);
-                try se.movdquStore(code, .rbp, do, v128_tmp1);
-            },
-        },
-    }
-}
-
-/// Emit all `.v128` pairs in a `.parallel_copy` simultaneously (cycle-safe,
-/// RFLAGS-preserving — uses only MOVDQA/MOVDQU).
-pub fn emitV128ParallelCopy(
-    code: *emit.CodeBuffer,
-    pairs: []const ir.Inst.ParallelCopy,
-    v128_alloc: *const regalloc.AllocResult,
-) !void {
-    var count: usize = 0;
-    for (pairs) |p| if (p.ty == .v128) {
-        count += 1;
-    };
-    if (count == 0) return;
-
-    const Resolved = struct {
-        dst: V128CopyLoc,
-        src: V128CopyLoc,
-        done: bool = false,
-    };
-
-    var stack_buf: [32]Resolved = undefined;
-    const heap_buf = if (count > stack_buf.len)
-        try code.allocator.alloc(Resolved, count)
-    else
-        null;
-    defer if (heap_buf) |hb| code.allocator.free(hb);
-    const resolved = if (heap_buf) |hb| hb else stack_buf[0..count];
-
-    var n: usize = 0;
-    for (pairs) |p| {
-        if (p.ty != .v128) continue;
-        const da = v128_alloc.get(p.dst) orelse continue;
-        const sa = v128_alloc.get(p.src) orelse continue;
-        const dst_loc: V128CopyLoc = switch (da) {
-            .reg => |r| .{ .reg = @fromBackingInt(@intCast(r)) },
-            .stack => |off| .{ .stack = off },
-        };
-        const src_loc: V128CopyLoc = switch (sa) {
-            .reg => |r| .{ .reg = @fromBackingInt(@intCast(r)) },
-            .stack => |off| .{ .stack = off },
-        };
-        if (v128CopyLocEq(dst_loc, src_loc)) continue;
-        resolved[n] = .{ .dst = dst_loc, .src = src_loc, .done = false };
-        n += 1;
-    }
-    const active = resolved[0..n];
-
-    while (true) {
-        var progress = false;
-        for (active, 0..) |*pair, i| {
-            if (pair.done) continue;
-            var blocked = false;
-            for (active, 0..) |other, j| {
-                if (i == j or other.done) continue;
-                if (v128CopyLocEq(pair.dst, other.src)) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (!blocked) {
-                try emitV128CopyMove(code, pair.dst, pair.src);
-                pair.done = true;
-                progress = true;
-            }
-        }
-        if (!progress) break;
-    }
-
-    for (active) |*start_pair| {
-        if (start_pair.done) continue;
-        const tmp_loc: V128CopyLoc = .{ .reg = v128_tmp0 };
-        try emitV128CopyMove(code, tmp_loc, start_pair.src);
-        start_pair.done = true;
-
-        var cur_free = start_pair.src;
-        while (true) {
-            var next_opt: ?usize = null;
-            for (active, 0..) |cand, k| {
-                if (cand.done) continue;
-                if (v128CopyLocEq(cand.dst, cur_free)) {
-                    next_opt = k;
-                    break;
-                }
-            }
-            if (next_opt) |next_idx| {
-                try emitV128CopyMove(code, active[next_idx].dst, active[next_idx].src);
-                active[next_idx].done = true;
-                cur_free = active[next_idx].src;
-            } else break;
-        }
-        try emitV128CopyMove(code, start_pair.dst, tmp_loc);
-    }
 }
 
 // ── Typed local & call-result frame layout ────────────────────────────
@@ -935,22 +782,23 @@ pub fn buildCallAbiPlan(
 
 // ── Prologue / Epilogue helpers ───────────────────────────────────────
 
-pub fn computeWin64UsedXmms(v128_alloc: *const regalloc.AllocResult, has_v128: bool) [win64_callee_saved_xmms.len]bool {
+/// Win64 callee-saved XMM registers a function must preserve: those of `pool`
+/// in the allocator's mask `used_regs`, plus the SIMD scratch registers.
+pub fn computeWin64UsedXmms(pool: []const regalloc.PhysReg, used_regs: u32, has_v128: bool) [win64_callee_saved_xmms.len]bool {
+    if (comptime builtin.os.tag != .windows) return @splat(false);
+    return computeWin64UsedXmmsForced(pool, used_regs, has_v128);
+}
+
+fn computeWin64UsedXmmsForced(pool: []const regalloc.PhysReg, used_regs: u32, has_v128: bool) [win64_callee_saved_xmms.len]bool {
     var used: [win64_callee_saved_xmms.len]bool = @splat(false);
-    if (comptime builtin.os.tag != .windows) return used;
-    if (!has_v128) return used;
-    // Scratch registers xmm13..xmm15 may be touched by any v128 instruction.
-    used[7] = true; // xmm13
-    used[8] = true; // xmm14
-    used[9] = true; // xmm15
-    var it = v128_alloc.assignments.iterator();
-    while (it.next()) |entry| {
-        switch (entry.value_ptr.*) {
-            .reg => |preg| {
-                if (preg >= 6 and preg <= 15) used[preg - 6] = true;
-            },
-            .stack => {},
-        }
+    if (has_v128) {
+        used[7] = true; // xmm13
+        used[8] = true; // xmm14
+        used[9] = true; // xmm15
+    }
+    for (pool, 0..) |reg, i| {
+        const xmm6 = 6;
+        if (reg >= xmm6 and used_regs >> @intCast(i) & 1 != 0) used[reg - xmm6] = true;
     }
     return used;
 }
@@ -980,6 +828,10 @@ pub fn emitWin64XmmSave(code: *emit.CodeBuffer, save_base_off: i32, used: [win64
 
 pub fn emitWin64XmmRestore(code: *emit.CodeBuffer, save_base_off: i32, used: [win64_callee_saved_xmms.len]bool) !void {
     if (comptime builtin.os.tag != .windows) return;
+    try emitWin64XmmRestoreForced(code, save_base_off, used);
+}
+
+fn emitWin64XmmRestoreForced(code: *emit.CodeBuffer, save_base_off: i32, used: [win64_callee_saved_xmms.len]bool) !void {
     var off = save_base_off;
     for (win64_callee_saved_xmms, 0..) |xmm, i| {
         if (!used[i]) continue;
@@ -1115,6 +967,7 @@ pub fn emitTypedScalarCallRegArgMoves(
         is_stack: bool,
         stack_off: i32,
         target: Reg,
+        xmm: ?Xmm = null,
         remat: ?regalloc.RematDef = null,
         fallback_const: ?i64 = null,
     };
@@ -1127,10 +980,11 @@ pub fn emitTypedScalarCallRegArgMoves(
                     infos[count] = .{ .source = target, .is_stack = false, .stack_off = 0, .target = target, .remat = rd };
                 } else if (scalar_alloc.get(arg)) |a| switch (a) {
                     .reg => |preg| infos[count] = .{
-                        .source = @fromBackingInt(@intCast(preg)),
+                        .source = fp_regs.gprFromPhys(preg) orelse target,
                         .is_stack = false,
                         .stack_off = 0,
                         .target = target,
+                        .xmm = fp_regs.xmmFromPhys(preg),
                     },
                     .stack => |off| infos[count] = .{
                         .source = target,
@@ -1193,6 +1047,8 @@ pub fn emitTypedScalarCallRegArgMoves(
     for (0..count) |i| {
         if (infos[i].is_stack) {
             try code.movRegMem(infos[i].target, .rbp, infos[i].stack_off);
+        } else if (infos[i].xmm) |x| {
+            try se.movqToGpr(code, infos[i].target, x);
         }
     }
     for (0..count) |i| {
@@ -1386,10 +1242,10 @@ pub fn emitV128Select(
     v128_alloc: *const regalloc.AllocResult,
 ) !void {
     // Materialize 128-bit mask in xmm0 immediately from RFLAGS before any other op.
-    try code.setcc(cc, .r10);
-    try code.movzxByte(.r10, .r10);
-    try code.negReg(.r10, 8); // 0 -> 0, 1 -> -1 (0xFFFF_FFFF_FFFF_FFFF)
-    try se.movqFromGpr(code, v128_mask, .r10);
+    try code.setcc(cc, .rax);
+    try code.movzxByte(.rax, .rax);
+    try code.negReg(.rax, 8); // 0 -> 0, 1 -> -1 (0xFFFF_FFFF_FFFF_FFFF)
+    try se.movqFromGpr(code, v128_mask, .rax);
     try se.punpcklqdq(code, v128_mask, v128_mask);
 
     const false_xmm = try useV128(code, v128_alloc, if_false, v128_tmp0);
@@ -1467,32 +1323,34 @@ test "simd_abi: Win64 xmm13 save precedes prologue local zero-init pxor xmm13" {
     try std.testing.expect(save_pos < pxor_pos);
 }
 
-test "simd_abi: cyclic v128 parallel_copy across XMM regs and spilled stack slots" {
+test "simd_abi: Win64 saves and restores the callee-saved registers floats use" {
     const allocator = std.testing.allocator;
-    var alloc = regalloc.AllocResult{
-        .assignments = std.AutoHashMap(ir.VReg, regalloc.Allocation).init(allocator),
-        .remat = std.AutoHashMap(ir.VReg, regalloc.RematDef).init(allocator),
-        .spill_count = 4,
-    };
-    defer alloc.deinit();
-    try alloc.assignments.put(0, .{ .reg = 2 }); // xmm2
-    try alloc.assignments.put(1, .{ .reg = 3 }); // xmm3
-    try alloc.assignments.put(2, .{ .stack = -32 });
-    try alloc.assignments.put(3, .{ .stack = -48 });
+    // xmm5 is volatile.
+    const pool = [_]regalloc.PhysReg{ 5, 6, 7, 14 };
 
-    const pairs = [_]ir.Inst.ParallelCopy{
-        .{ .dst = 0, .src = 1, .ty = .v128 },
-        .{ .dst = 1, .src = 2, .ty = .v128 },
-        .{ .dst = 2, .src = 3, .ty = .v128 },
-        .{ .dst = 3, .src = 0, .ty = .v128 },
-    };
+    // A function without v128 values does not touch the SIMD scratch registers.
+    const used = computeWin64UsedXmmsForced(&pool, 0b1011, false);
+    for (used, 6..) |u, xmm| try std.testing.expectEqual(xmm == 6 or xmm == 14, u);
+    const with_v128 = computeWin64UsedXmmsForced(&pool, 0b1011, true);
+    for (with_v128, 6..) |u, xmm| try std.testing.expectEqual(xmm == 6 or xmm >= 13, u);
+
+    // The save area lies below the lowest spill slot.
+    const lowest = lowestSpillByte(-72, 1, 0, 0);
+    try std.testing.expectEqual(@as(i32, -72), lowest);
+    const save_off = alignDownNeg16(lowest - 2 * 16);
+    try std.testing.expect(save_off + 2 * 16 <= lowest);
 
     var code = emit.CodeBuffer.init(allocator);
     defer code.deinit();
-    try emitV128ParallelCopy(&code, &pairs, &alloc);
-    // Must emit cycle-break save into xmm13 and stack-to-stack move via xmm14.
-    const save_xmm13 = [_]u8{ 0x66, 0x44, 0x0F, 0x6F, 0xEB }; // movdqa xmm13, xmm3
-    const load_xmm14 = [_]u8{ 0xF3, 0x44, 0x0F, 0x6F, 0x75, 0xD0 }; // movdqu xmm14, [rbp - 48]
-    try std.testing.expect(std.mem.indexOf(u8, code.bytes.items, &save_xmm13) != null);
-    try std.testing.expect(std.mem.indexOf(u8, code.bytes.items, &load_xmm14) != null);
+    try emitWin64XmmSaveForced(&code, save_off, used);
+    try std.testing.expectEqualSlices(u8, &.{
+        0xF3, 0x0F, 0x7F, 0x75, 0x90, // movdqu [rbp - 112], xmm6
+        0xF3, 0x44, 0x0F, 0x7F, 0x75, 0xA0, // movdqu [rbp - 96], xmm14
+    }, code.bytes.items);
+    code.bytes.clearRetainingCapacity();
+    try emitWin64XmmRestoreForced(&code, save_off, used);
+    try std.testing.expectEqualSlices(u8, &.{
+        0xF3, 0x0F, 0x6F, 0x75, 0x90, // movdqu xmm6, [rbp - 112]
+        0xF3, 0x44, 0x0F, 0x6F, 0x75, 0xA0, // movdqu xmm14, [rbp - 96]
+    }, code.bytes.items);
 }

@@ -11,31 +11,22 @@ pub const abi = @import("simd_abi.zig");
 pub const mem_lane = @import("simd_mem_lane.zig");
 pub const simd_int = @import("simd_int.zig");
 pub const simd_float = @import("simd_float.zig");
+const fp_emit = @import("fp_emit.zig");
+const fp_regs = @import("fp_regs.zig");
 
 pub const SimdCtx = struct {
-    scalar_alloc: *const regalloc.AllocResult,
+    scalar: *const abi.ScalarCtx,
     v128_alloc: *const regalloc.AllocResult,
     vreg_types: *const std.AutoHashMap(ir.VReg, ir.IrType),
-    const_vals: *const std.AutoHashMap(ir.VReg, i64),
-    clean_u32_vregs: *const std.AutoHashMap(ir.VReg, void),
     local_layout: *const abi.LocalFrameLayout,
     call_result_layout: *const abi.CallResultScratchLayout,
     func_types: []const ir.IrFuncType,
     func_type_indices: []const u32,
     win64_used_xmms: [abi.win64_callee_saved_xmms.len]bool,
     win64_xmm_save_off: i32,
-    guard_page_bounds_elision: bool,
-    emit_bounds_check: mem_lane.BoundsCheckFn,
 
     pub fn memCtx(self: *const SimdCtx) mem_lane.MemCtx {
-        return .{
-            .scalar_alloc = self.scalar_alloc,
-            .v128_alloc = self.v128_alloc,
-            .const_vals = self.const_vals,
-            .clean_u32_vregs = self.clean_u32_vregs,
-            .guard_page_bounds_elision = self.guard_page_bounds_elision,
-            .emit_bounds_check = self.emit_bounds_check,
-        };
+        return .{ .scalar = self.scalar, .v128_alloc = self.v128_alloc };
     }
 };
 
@@ -75,9 +66,10 @@ pub fn emitTypedCall(
         0;
 
     if (!can_real_tail and stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
-    try abi.emitTypedCallStackArgs(code, sctx.scalar_alloc, sctx.v128_alloc, sctx.const_vals, args, &plan, shadow);
+    try abi.emitTypedCallStackArgs(code, sctx.scalar.alloc, sctx.v128_alloc, sctx.scalar.const_vals, args, &plan, shadow);
+    // Scalars first: the v128 argument registers may be the homes of f32/f64 arguments.
+    try abi.emitTypedScalarCallRegArgMoves(code, sctx.scalar.alloc, sctx.scalar.const_vals, args, &plan);
     try abi.emitV128CallRegArgMoves(code, sctx.v128_alloc, args, &plan);
-    try abi.emitTypedScalarCallRegArgMoves(code, sctx.scalar_alloc, sctx.const_vals, args, &plan);
     try code.movRegReg(abi.param_regs[0], .rbx);
     try abi.emitTypedCallHrp(
         code,
@@ -141,15 +133,13 @@ pub fn emitTypedCall(
         if (inst.type == .v128) {
             try abi.writeDefV128(code, sctx.v128_alloc, dest, abi.v128_ret_reg);
         } else if (inst.type == .i32) {
-            if (sctx.scalar_alloc.get(dest)) |loc| switch (loc) {
-                .reg => |preg| try code.movRegReg32(@fromBackingInt(@intCast(preg)), .rax),
-                .stack => |off| {
-                    try code.zeroExtend32(.rax);
-                    try code.movMemReg(.rbp, off, .rax);
-                },
-            };
+            const dr = abi.destScalar(sctx.scalar.alloc, dest);
+            try code.movRegReg32(dr, .rax);
+            try abi.writeDefScalar(code, sctx.scalar.alloc, dest, dr);
+        } else if (inst.type == .f32 and fp_regs.xmmOf(sctx.scalar.alloc, dest) != null) {
+            try fp_emit.fromGpr(code, .f32, fp_regs.xmmOf(sctx.scalar.alloc, dest).?, .rax);
         } else {
-            try abi.writeDefScalar(code, sctx.scalar_alloc, dest, .rax);
+            try abi.writeDefScalar(code, sctx.scalar.alloc, dest, .rax);
         }
     }
 }
@@ -163,13 +153,17 @@ pub fn emitTypedCallResult(code: *emit.CodeBuffer, inst: ir.Inst, idx: u8, sctx:
         try simd_emit.movdquLoad(code, dr, .rbp, disp);
         try abi.writeDefV128(code, sctx.v128_alloc, dest, dr);
     } else {
-        const dr = abi.destScalar(sctx.scalar_alloc, dest);
+        if (fp_regs.xmmOf(sctx.scalar.alloc, dest)) |x| {
+            const w: fp_emit.Width = if (inst.type == .f32) .f32 else .f64;
+            return fp_emit.load(code, w, x, .{ .mem = .{ .base = .rbp, .disp = disp } });
+        }
+        const dr = abi.destScalar(sctx.scalar.alloc, dest);
         if (inst.type == .i32) {
             try code.movRegMem32(dr, .rbp, disp);
         } else {
             try code.movRegMem(dr, .rbp, disp);
         }
-        try abi.writeDefScalar(code, sctx.scalar_alloc, dest, dr);
+        try abi.writeDefScalar(code, sctx.scalar.alloc, dest, dr);
     }
 }
 
@@ -221,9 +215,9 @@ pub fn dispatchSimdInst(code: *emit.CodeBuffer, inst: ir.Inst, sctx: *const Simd
         .v128_not => |src| try mem_lane.emitV128Not(code, inst, src, sctx.v128_alloc),
         .v128_bitwise => |bin| try mem_lane.emitV128Bitwise(code, inst, bin, sctx.v128_alloc),
         .v128_bitselect => |sel| try mem_lane.emitV128Bitselect(code, inst, sel, sctx.v128_alloc),
-        .v128_any_true => |src| try mem_lane.emitV128AnyTrue(code, inst, src, sctx.scalar_alloc, sctx.v128_alloc),
-        .simd_all_true => |op| try mem_lane.emitSimdAllTrue(code, inst, op, sctx.scalar_alloc, sctx.v128_alloc),
-        .simd_bitmask => |op| try mem_lane.emitSimdBitmask(code, inst, op, sctx.scalar_alloc, sctx.v128_alloc),
+        .v128_any_true => |src| try mem_lane.emitV128AnyTrue(code, inst, src, sctx.scalar.alloc, sctx.v128_alloc),
+        .simd_all_true => |op| try mem_lane.emitSimdAllTrue(code, inst, op, sctx.scalar.alloc, sctx.v128_alloc),
+        .simd_bitmask => |op| try mem_lane.emitSimdBitmask(code, inst, op, sctx.scalar.alloc, sctx.v128_alloc),
 
         .i8x16_shuffle => |sh| try mem_lane.emitI8x16Shuffle(code, inst, sh, sctx.v128_alloc),
         .i8x16_swizzle => |sw| try mem_lane.emitI8x16Swizzle(code, inst, sw, sctx.v128_alloc),
@@ -257,10 +251,10 @@ pub fn dispatchSimdInst(code: *emit.CodeBuffer, inst: ir.Inst, sctx: *const Simd
         .i32x4_unop => |un| try simd_int.emitIntUnary(code, inst, un, 4, sctx.v128_alloc),
         .i64x2_unop => |un| try simd_int.emitIntUnary(code, inst, un, 8, sctx.v128_alloc),
 
-        .i8x16_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI8(sh.op), 1, sctx.scalar_alloc, sctx.v128_alloc, sctx.const_vals),
-        .i16x8_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI16(sh.op), 2, sctx.scalar_alloc, sctx.v128_alloc, sctx.const_vals),
-        .i32x4_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI32(sh.op), 4, sctx.scalar_alloc, sctx.v128_alloc, sctx.const_vals),
-        .i64x2_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI64(sh.op), 8, sctx.scalar_alloc, sctx.v128_alloc, sctx.const_vals),
+        .i8x16_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI8(sh.op), 1, sctx.scalar.alloc, sctx.v128_alloc, sctx.scalar.const_vals),
+        .i16x8_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI16(sh.op), 2, sctx.scalar.alloc, sctx.v128_alloc, sctx.scalar.const_vals),
+        .i32x4_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI32(sh.op), 4, sctx.scalar.alloc, sctx.v128_alloc, sctx.scalar.const_vals),
+        .i64x2_shift => |sh| try simd_int.emitShift(code, inst, sh.vector, sh.count, shiftKindI64(sh.op), 8, sctx.scalar.alloc, sctx.v128_alloc, sctx.scalar.const_vals),
 
         .i16x8_extend_i8x16 => |op| try simd_int.emitExtendHalf(code, inst, op, 1, sctx.v128_alloc),
         .i32x4_extend_i16x8 => |op| try simd_int.emitExtendHalf(code, inst, op, 2, sctx.v128_alloc),

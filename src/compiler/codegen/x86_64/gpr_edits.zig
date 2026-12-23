@@ -126,6 +126,26 @@ pub const Copy = struct { dst: Location, src: Location };
 /// Performs `copies` as if simultaneously. Destinations must be distinct.
 /// The slice is used as scratch storage.
 pub fn emitParallelCopies(code: *emit.CodeBuffer, copies: []Copy) !void {
+    return sequence(Emitter{ .code = code }, copies);
+}
+
+const Emitter = struct {
+    code: *emit.CodeBuffer,
+
+    pub fn copy(self: Emitter, c: Copy) !void {
+        try emitCopy(self.code, c.dst, c.src);
+    }
+
+    pub fn park(self: Emitter, c: Copy) !Location {
+        try emitCopy(self.code, .{ .reg = .rax }, c.src);
+        return .{ .reg = .rax };
+    }
+};
+
+/// Orders simultaneous `copies`, a slice of `struct { dst, src }`, so that no
+/// source is overwritten before it is read. `emitter.copy` performs one of
+/// them and `emitter.park` moves a source to a free register.
+pub fn sequence(emitter: anytype, copies: anytype) !void {
     var pending = copies;
     while (pending.len > 0) {
         var progress = false;
@@ -139,18 +159,18 @@ pub fn emitParallelCopies(code: *emit.CodeBuffer, copies: []Copy) !void {
                 i += 1;
                 continue;
             }
-            if (!c.dst.eql(c.src)) try emitCopy(code, c.dst, c.src);
+            if (!c.dst.eql(c.src)) try emitter.copy(c);
             pending[i] = pending[pending.len - 1];
             pending = pending[0 .. pending.len - 1];
             progress = true;
         }
         if (progress or pending.len == 0) continue;
-        // Only cycles remain. Park one source in rax, which unblocks the copy
-        // that overwrites it.
+        // Only cycles remain. Parking one source unblocks the copy that
+        // overwrites it.
         const parked = pending[0].src;
-        try emitCopy(code, .{ .reg = .rax }, parked);
+        const spare = try emitter.park(pending[0]);
         for (pending) |*c| {
-            if (c.src.eql(parked)) c.src = .{ .reg = .rax };
+            if (c.src.eql(parked)) c.src = spare;
         }
     }
 }

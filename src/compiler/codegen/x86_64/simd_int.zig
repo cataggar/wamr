@@ -98,7 +98,7 @@ pub fn emitI16x8BinOp(code: *emit.CodeBuffer, inst: ir.Inst, bin: ir.Inst.I16x8B
             try se.movdqa(code, abi.v128_tmp0, lhs_x);
             const rhs_x = if (bin.rhs == bin.lhs) abi.v128_tmp0 else try abi.useV128(code, v128_alloc, bin.rhs, abi.v128_tmp1);
             try se.pmulhrsw(code, abi.v128_tmp0, rhs_x);
-            try se.emitSplatU32(code, abi.v128_tmp1, 0x8000_8000, .r10);
+            try se.emitSplatU32(code, abi.v128_tmp1, 0x8000_8000, .rax);
             try se.pcmpeqw(code, abi.v128_tmp1, abi.v128_tmp0);
             try se.pxor(code, abi.v128_tmp0, abi.v128_tmp1);
             try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
@@ -220,11 +220,11 @@ pub fn emitIntUnary(
             try se.movdqa(code, abi.v128_tmp0, src_x);
             try se.movdqa(code, abi.v128_tmp1, src_x);
             try se.psrlwImm(code, abi.v128_tmp1, 4);
-            try se.emitSplatU32(code, abi.v128_tmp2, 0x0F0F_0F0F, .r10);
+            try se.emitSplatU32(code, abi.v128_tmp2, 0x0F0F_0F0F, .rax);
             try se.pand(code, abi.v128_tmp0, abi.v128_tmp2);
             try se.pand(code, abi.v128_tmp1, abi.v128_tmp2);
             // Byte i holds popcount(i) for i in 0..15.
-            try se.emitV128Const(code, abi.v128_tmp2, 0x0403_0302_0302_0201_0302_0201_0201_0100, .r10);
+            try se.emitV128Const(code, abi.v128_tmp2, 0x0403_0302_0302_0201_0302_0201_0201_0100, .rax);
             try se.movdqa(code, abi.v128_tmp3, abi.v128_tmp2);
             try se.pshufb(code, abi.v128_tmp2, abi.v128_tmp0);
             try se.pshufb(code, abi.v128_tmp3, abi.v128_tmp1);
@@ -265,10 +265,10 @@ pub fn emitShift(
     switch (lane_bytes) {
         1 => {
             if (const_shift == null) {
-                const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .r10);
-                try code.movRegReg32(.r10, cnt_r);
-                try code.andRegImm32_32(.r10, 7);
-                try se.movdFromGpr(code, abi.v128_tmp2, .r10);
+                const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .rax);
+                try code.movRegReg32(.rax, cnt_r);
+                try code.andRegImm32_32(.rax, 7);
+                try se.movdFromGpr(code, abi.v128_tmp2, .rax);
             }
             const src_x = try abi.useV128(code, v128_alloc, vector, abi.v128_tmp0);
             try se.movdqa(code, abi.v128_tmp1, src_x);
@@ -312,7 +312,7 @@ pub fn emitShift(
                 }
             }
             if (kind == .shl) {
-                try se.emitSplatU32(code, abi.v128_tmp2, 0x00FF_00FF, .r10);
+                try se.emitSplatU32(code, abi.v128_tmp2, 0x00FF_00FF, .rax);
                 try se.pand(code, abi.v128_tmp0, abi.v128_tmp2);
                 try se.pand(code, abi.v128_tmp1, abi.v128_tmp2);
             }
@@ -342,10 +342,10 @@ pub fn emitShift(
                     }
                 }
             } else {
-                const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .r10);
-                try code.movRegReg32(.r10, cnt_r);
-                try code.andRegImm32_32(.r10, lane_mask);
-                try se.movdFromGpr(code, abi.v128_tmp1, .r10);
+                const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .rax);
+                try code.movRegReg32(.rax, cnt_r);
+                try code.andRegImm32_32(.rax, lane_mask);
+                try se.movdFromGpr(code, abi.v128_tmp1, .rax);
                 if (lane_bytes == 2) {
                     switch (kind) {
                         .shl => try se.psllw(code, dr, abi.v128_tmp1),
@@ -368,16 +368,16 @@ pub fn emitShift(
                 // ((x ^ 2^63) >>u k) - (2^63 >>u k), exact for all k in 0..63.
                 const src_x = try abi.useV128(code, v128_alloc, vector, abi.v128_tmp0);
                 try se.movdqa(code, abi.v128_tmp0, src_x);
-                try se.emitSplatU64(code, abi.v128_tmp2, 0x8000_0000_0000_0000, .r10);
+                try se.emitSplatU64(code, abi.v128_tmp2, 0x8000_0000_0000_0000, .rax);
                 try se.pxor(code, abi.v128_tmp0, abi.v128_tmp2);
                 if (const_shift) |k| {
                     try se.psrlqImm(code, abi.v128_tmp0, k);
                     try se.psrlqImm(code, abi.v128_tmp2, k);
                 } else {
-                    const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .r10);
-                    try code.movRegReg32(.r10, cnt_r);
-                    try code.andRegImm32_32(.r10, 63);
-                    try se.movdFromGpr(code, abi.v128_tmp1, .r10);
+                    const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .rax);
+                    try code.movRegReg32(.rax, cnt_r);
+                    try code.andRegImm32_32(.rax, 63);
+                    try se.movdFromGpr(code, abi.v128_tmp1, .rax);
                     try se.psrlq(code, abi.v128_tmp0, abi.v128_tmp1);
                     try se.psrlq(code, abi.v128_tmp2, abi.v128_tmp1);
                 }
@@ -390,10 +390,10 @@ pub fn emitShift(
                 if (const_shift) |k| {
                     if (kind == .shl) try se.psllqImm(code, dr, k) else try se.psrlqImm(code, dr, k);
                 } else {
-                    const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .r10);
-                    try code.movRegReg32(.r10, cnt_r);
-                    try code.andRegImm32_32(.r10, 63);
-                    try se.movdFromGpr(code, abi.v128_tmp1, .r10);
+                    const cnt_r = try abi.useScalar(code, scalar_alloc, const_vals, count, .rax);
+                    try code.movRegReg32(.rax, cnt_r);
+                    try code.andRegImm32_32(.rax, 63);
+                    try se.movdFromGpr(code, abi.v128_tmp1, .rax);
                     if (kind == .shl) try se.psllq(code, dr, abi.v128_tmp1) else try se.psrlq(code, dr, abi.v128_tmp1);
                 }
                 try abi.writeDefV128(code, v128_alloc, dest, dr);
@@ -513,7 +513,7 @@ pub fn emitExtAddPairwise(
     switch (src_lane_bytes) {
         1 => {
             // PMADDUBSW(u8_dst, i8_src): unsigned*signed pairwise sum.
-            try se.emitSplatU32(code, abi.v128_tmp1, 0x0101_0101, .r10);
+            try se.emitSplatU32(code, abi.v128_tmp1, 0x0101_0101, .rax);
             if (op.sign == .unsigned) {
                 try se.movdqa(code, abi.v128_tmp0, src_x);
                 try se.pmaddubsw(code, abi.v128_tmp0, abi.v128_tmp1);
@@ -526,13 +526,13 @@ pub fn emitExtAddPairwise(
         2 => {
             if (op.sign == .signed) {
                 try se.movdqa(code, abi.v128_tmp0, src_x);
-                try se.emitSplatU32(code, abi.v128_tmp1, 0x0001_0001, .r10);
+                try se.emitSplatU32(code, abi.v128_tmp1, 0x0001_0001, .rax);
                 try se.pmaddwd(code, abi.v128_tmp0, abi.v128_tmp1);
                 try abi.writeDefV128(code, v128_alloc, dest, abi.v128_tmp0);
             } else {
                 try se.movdqa(code, abi.v128_tmp0, src_x);
                 try se.movdqa(code, abi.v128_tmp1, src_x);
-                try se.emitSplatU32(code, abi.v128_tmp2, 0x0000_FFFF, .r10);
+                try se.emitSplatU32(code, abi.v128_tmp2, 0x0000_FFFF, .rax);
                 try se.pand(code, abi.v128_tmp0, abi.v128_tmp2);
                 try se.psrldImm(code, abi.v128_tmp1, 16);
                 try se.paddd(code, abi.v128_tmp0, abi.v128_tmp1);

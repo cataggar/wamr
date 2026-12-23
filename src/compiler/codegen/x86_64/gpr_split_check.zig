@@ -419,6 +419,17 @@ const test_env: constraints.Env = .{
     .small_bulk_len = 64,
 };
 
+/// SysV XMM registers: calls preserve none.
+const test_xmm_env: constraints.Env = .{
+    .bank = .xmm,
+    .regs = &.{ 2, 3, 4, 5, 6, 7 },
+    .callee_saved = 0,
+    .call_clobbered = 0b11_1111,
+    .split_homes_at_calls = true,
+    .guard_page_bounds_elision = true,
+    .small_bulk_len = 0,
+};
+
 const TestPlan = struct {
     candidates: []bool,
     const_vals: std.AutoHashMap(ir.VReg, i64),
@@ -437,6 +448,11 @@ const TestPlan = struct {
             .iconst_64 => |v| try const_vals.put(inst.dest.?, v),
             else => {},
         };
+        // Constants have no location in the XMM bank.
+        if (env.bank == .xmm) {
+            var it = const_vals.keyIterator();
+            while (it.next()) |v| candidates[v.*] = false;
+        }
         const in: gpr_split.Input = .{
             .func = func,
             .block_order = order,
@@ -602,6 +618,9 @@ test "random functions: every operand is read from a location that holds it" {
     var tight = test_env;
     tight.callee_saved = 0b00_1000_0000;
     tight.call_clobbered = 0b00_0110_0011;
+    var win64_xmm = test_xmm_env;
+    win64_xmm.callee_saved = 0b11_0000;
+    win64_xmm.call_clobbered = 0b00_1111;
     for (0..1500) |seed| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -613,7 +632,7 @@ test "random functions: every operand is read from a location that holds it" {
         };
         try g.build();
         const depth = [_]u8{ 0, 1, 1, 1, 1, 0 };
-        for ([_]*const constraints.Env{ &test_env, &tight }) |env| {
+        for ([_]*const constraints.Env{ &test_env, &tight, &test_xmm_env, &win64_xmm }) |env| {
             _ = TestPlan.init(arena.allocator(), &g.func, env, &depth) catch |err| {
                 std.debug.print("gpr_split check failed: seed={d} err={s}\n", .{ seed, @errorName(err) });
                 return err;
@@ -771,4 +790,40 @@ test "a plan that names a register outside the environment is rejected" {
         with_env.env = &pinned;
         for (&bad) |*p| try testing.expectError(error.UnknownRegister, check(testing.allocator, with_env, p));
     }
+}
+
+test "without preserved registers, a value is saved around the only call it crosses" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var func = ir.IrFunction.init(a, 0, 1, 16);
+    const entry = try func.newBlock();
+    const loop = try func.newBlock();
+    const latch = try func.newBlock();
+    const exit = try func.newBlock();
+    var init: [1]ir.VReg = undefined;
+    try testLoads(&func, entry, &init);
+    // An accumulator of a call-free inner loop that lives across an outer call.
+    const sum = func.newVReg();
+    const enter = try a.dupe(ir.Inst.ParallelCopy, &.{.{ .dst = sum, .src = init[0], .ty = .f64 }});
+    try func.getBlock(entry).append(.{ .op = .{ .parallel_copy = enter }, .type = .void });
+    try func.getBlock(entry).append(.{ .op = .{ .br = loop }, .type = .void });
+    const next = try testBinary(&func, loop, "add", sum, sum);
+    const back = try a.dupe(ir.Inst.ParallelCopy, &.{.{ .dst = sum, .src = next, .ty = .f64 }});
+    try func.getBlock(loop).append(.{ .op = .{ .parallel_copy = back }, .type = .void });
+    try func.getBlock(loop).append(.{ .op = .{ .br_if = .{ .cond = init[0], .then_block = loop, .else_block = latch } }, .type = .void });
+    try func.getBlock(latch).append(.{ .op = .{ .memory_grow = init[0] }, .dest = func.newVReg(), .type = .i32 });
+    try func.getBlock(latch).append(.{ .op = .{ .br_if = .{ .cond = init[0], .then_block = loop, .else_block = exit } }, .type = .void });
+    try func.getBlock(exit).append(.{ .op = .{ .ret = sum }, .type = .f64 });
+
+    const t = try TestPlan.init(a, &func, &test_xmm_env, &.{ 0, 2, 1, 0 });
+    try testing.expect(t.plan.initial[sum] == .reg);
+    const call = func.blocks.items[entry].instructions.items.len + func.blocks.items[loop].instructions.items.len;
+    var saved: usize = 0;
+    for (t.plan.edits) |e| {
+        if (e.vreg != sum or e.op != .store) continue;
+        try testing.expectEqual(2 * call, e.seq);
+        saved += 1;
+    }
+    try testing.expectEqual(1, saved);
 }

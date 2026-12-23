@@ -7782,7 +7782,7 @@ pub fn applyFunctionPostOptCodegenLowering(
     allocator: std.mem.Allocator,
 ) !void {
     if (target != .aarch64 and target != .x86_64) return;
-    _ = try coalescePhiLocalsToParallelCopy(func, allocator);
+    _ = try coalescePhiLocalsToParallelCopy(func, target, allocator);
     if (target == .x86_64) _ = try @import("loop_exit_values.zig").readLoopVariablesAtExits(func, allocator);
 }
 
@@ -7819,7 +7819,7 @@ pub fn applyPostOptCodegenLoweringWithSkipControlled(
     }
 }
 
-/// #540/#1144: Route scalar phi-resolution through register MOVs instead of
+/// #540/#1144: Route phi-resolution through register MOVs instead of
 /// frame round-trips on both `.aarch64` and `.x86_64` by applying
 /// `coalescePhiLocalsToParallelCopy` to every function in `module`. Shared
 /// by the standalone `wamrc` driver (`main.zig`), the component / JIT
@@ -7846,8 +7846,8 @@ pub fn applyPostOptCodegenLowering(
 /// responsibility — this pass produces an unordered batch and each codegen
 /// runs a parallel-copy resolver over the physreg-assigned pairs.
 ///
-/// Scope: only scalar phis (i32/i64/f32/f64). v128 synth locals are left
-/// on the existing memory path — out of scope for #540's first cut.
+/// Scope: scalar phis (i32/i64/f32/f64), and v128 on x86_64. On aarch64 v128
+/// synth locals stay on the memory path.
 ///
 /// Idempotent: a second call observes no `local_get` for synth locals and
 /// returns false.
@@ -8066,7 +8066,7 @@ fn saveTerminatorOperands(
     }
 }
 
-pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
+pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch, allocator: std.mem.Allocator) !bool {
     const synth_start = func.phi_synth_local_start orelse return false;
     const synth_end = func.phi_synth_local_end orelse return false;
     if (synth_start >= synth_end) return false;
@@ -8101,9 +8101,10 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, allocator: std.mem.
                 continue;
             }
             const dest = inst.dest orelse continue;
-            // Scope restriction: scalar only. v128 keeps the memory path.
             switch (inst.type) {
                 .i32, .i64, .f32, .f64 => {},
+                // The AArch64 backend has no parallel copy of vectors.
+                .v128 => if (target != .x86_64) continue,
                 else => continue,
             }
             slot.join_block = @intCast(bid_us);
@@ -18874,7 +18875,7 @@ test "coalescePhiLocalsToParallelCopy: rescues lost-copy hazard via sibling phi 
 
     try func.getBlock(b_exit).append(.{ .op = .{ .ret = v_list } });
 
-    try std.testing.expect(try coalescePhiLocalsToParallelCopy(&func, allocator));
+    try std.testing.expect(try coalescePhiLocalsToParallelCopy(&func, .x86_64, allocator));
     try std.testing.expectEqual(ir.Inst.Op{ .ret = v_prev }, func.getBlock(b_exit).instructions.items[0].op);
 
     for (func.blocks.items) |block| {
@@ -18924,7 +18925,7 @@ test "coalescePhiLocalsToParallelCopy: splits loop-exit critical edge for exit p
     try func.getBlock(b_exit).append(.{ .op = .{ .local_get = 1 }, .dest = v_res, .type = .i32 });
     try func.getBlock(b_exit).append(.{ .op = .{ .ret = v_res } });
 
-    try std.testing.expect(try coalescePhiLocalsToParallelCopy(&func, allocator));
+    try std.testing.expect(try coalescePhiLocalsToParallelCopy(&func, .x86_64, allocator));
 
     for (func.getBlock(b_header).instructions.items) |inst| {
         try std.testing.expect(inst.op != .parallel_copy);
@@ -18984,7 +18985,7 @@ test "coalescePhiLocalsToParallelCopy: rescues nested inner-loop lost-copy hazar
 
     try func.getBlock(b_ret).append(.{ .op = .{ .ret = v_zero } });
 
-    try std.testing.expect(try coalescePhiLocalsToParallelCopy(&func, allocator));
+    try std.testing.expect(try coalescePhiLocalsToParallelCopy(&func, .x86_64, allocator));
     try std.testing.expectEqual(v_prev, func.getBlock(b_inner_exit).instructions.items[0].op.store.val);
 
     for (func.blocks.items) |block| {
@@ -18992,6 +18993,43 @@ test "coalescePhiLocalsToParallelCopy: rescues nested inner-loop lost-copy hazar
             try std.testing.expect(inst.op != .local_get);
             try std.testing.expect(inst.op != .local_set);
         }
+    }
+}
+
+test "coalescePhiLocalsToParallelCopy: v128 loop variables leave the frame on x86_64 only" {
+    const allocator = std.testing.allocator;
+    for ([_]TargetArch{ .x86_64, .aarch64 }) |target| {
+        var func = ir.IrFunction.init(allocator, 0, 1, 1);
+        defer func.deinit();
+        func.phi_synth_local_start = 0;
+        func.phi_synth_local_end = 1;
+        const entry = try func.newBlock();
+        const loop = try func.newBlock();
+        const exit = try func.newBlock();
+        const init = func.newVReg();
+        const phi = func.newVReg();
+        const next = func.newVReg();
+        const more = func.newVReg();
+        try func.getBlock(entry).append(.{ .op = .{ .v128_const = 1 }, .dest = init, .type = .v128 });
+        try func.getBlock(entry).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = init } } });
+        try func.getBlock(entry).append(.{ .op = .{ .br = loop } });
+        try func.getBlock(loop).append(.{ .op = .{ .local_get = 0 }, .dest = phi, .type = .v128 });
+        try func.getBlock(loop).append(.{ .op = .{ .i32x4_binop = .{ .op = .add, .lhs = phi, .rhs = phi } }, .dest = next, .type = .v128 });
+        try func.getBlock(loop).append(.{ .op = .{ .v128_any_true = next }, .dest = more, .type = .i32 });
+        try func.getBlock(loop).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = next } } });
+        try func.getBlock(loop).append(.{ .op = .{ .br_if = .{ .cond = more, .then_block = loop, .else_block = exit } } });
+        try func.getBlock(exit).append(.{ .op = .{ .ret = next }, .type = .v128 });
+
+        try applyFunctionPostOptCodegenLowering(&func, target, allocator);
+        const insts = func.getBlock(loop).instructions.items;
+        const before_branch = insts[insts.len - 2].op;
+        if (target == .aarch64) {
+            try std.testing.expectEqual(next, before_branch.local_set.val);
+            continue;
+        }
+        try std.testing.expectEqualSlices(ir.Inst.ParallelCopy, &.{.{ .dst = phi, .src = next, .ty = .v128 }}, before_branch.parallel_copy);
+        // The exit reads the variable, so that `next` dies at the copy.
+        try std.testing.expectEqual(ir.Inst.Op{ .ret = phi }, func.getBlock(exit).instructions.items[0].op);
     }
 }
 

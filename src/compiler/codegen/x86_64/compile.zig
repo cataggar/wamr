@@ -13,6 +13,10 @@ const emit = @import("emit.zig");
 const simd = @import("simd.zig");
 const simd_abi = simd.abi;
 const simd_emit = simd.simd_emit;
+const fp_edits = @import("fp_edits.zig");
+const fp_emit = @import("fp_emit.zig");
+const fp_lower = @import("fp_lower.zig");
+const fp_regs = @import("fp_regs.zig");
 const codegen_cache = @import("../../codegen_cache.zig");
 const codegen_timing = @import("../timing.zig");
 const frame_attribution = @import("../frame_attribution.zig");
@@ -294,92 +298,9 @@ fn emitCmpEaxMemR10Disp8(code: *emit.CodeBuffer, disp: i32) !void {
     }
 }
 
-/// Emit a conditional skip over a trap-invalid-conversion call.
-/// `skip_cond_byte` is the second byte of a 0x0F-prefixed rel32 Jcc that
-/// branches past the trap when it evaluates to true (i.e. the "safe"
-/// condition). When false, fall through into the noreturn trap call.
-fn emitSkipIvcOnCond(code: *emit.CodeBuffer, skip_cond_byte: u8) !void {
-    try code.emitSlice(&.{ 0x0F, skip_cond_byte });
-    const p = code.len();
-    try code.emitI32(0);
+/// Noreturn trap for a float-to-integer conversion that is NaN or out of range.
+fn emitInvalidConversionTrap(code: *emit.CodeBuffer) !void {
     try emitTrapHelperCall(code, vmctx_trap_ivc_fn_field);
-    const after = code.len();
-    code.patchI32(p, @intCast(@as(i64, @intCast(after)) - @as(i64, @intCast(p + 4))));
-}
-
-/// Emit NaN + range checks for a non-saturating float→int trunc.
-/// Source float is in xmm0 (rax-aliased); uses xmm1 (rcx) and r11.
-/// On any failing check, calls trap_ivc_fn (noreturn). Otherwise falls
-/// through with xmm0 preserved.
-fn emitTruncRangeCheck(
-    code: *emit.CodeBuffer,
-    dst_is_i32: bool,
-    is_signed: bool,
-    is_f32: bool,
-) !void {
-    // NaN check: ucomi* xmm0, xmm0 sets PF=1 iff unordered. JNP skips trap.
-    if (is_f32) try code.ucomiss(.rax, .rax) else try code.ucomisd(.rax, .rax);
-    try emitSkipIvcOnCond(code, 0x8B); // JNP rel32
-
-    // Lower bound
-    const MinInfo = struct { bits: u64, inclusive_trap: bool };
-    const min_info: MinInfo = if (is_signed) blk: {
-        if (dst_is_i32) {
-            if (is_f32) {
-                break :blk .{ .bits = 0xCF000000, .inclusive_trap = false };
-            } else {
-                // f64 can represent -2^31 - 1 exactly; use inclusive trap.
-                break :blk .{ .bits = 0xC1E0000000200000, .inclusive_trap = true };
-            }
-        } else {
-            break :blk if (is_f32)
-                .{ .bits = 0xDF000000, .inclusive_trap = false }
-            else
-                .{ .bits = 0xC3E0000000000000, .inclusive_trap = false };
-        }
-    } else blk: {
-        // Unsigned: -1.0 inclusive
-        break :blk if (is_f32)
-            .{ .bits = 0xBF800000, .inclusive_trap = true }
-        else
-            .{ .bits = 0xBFF0000000000000, .inclusive_trap = true };
-    };
-    if (is_f32) {
-        try code.movRegImm32(.r11, @bitCast(@as(u32, @truncate(min_info.bits))));
-        try code.movdToXmm(.rcx, .r11);
-        try code.ucomiss(.rax, .rcx);
-    } else {
-        try code.movRegImm64(.r11, min_info.bits);
-        try code.movqToXmm(.rcx, .r11);
-        try code.ucomisd(.rax, .rcx);
-    }
-    // Strict (JB traps) -> skip with JNB (0x83). Inclusive (JBE traps) -> skip with JA (0x87).
-    try emitSkipIvcOnCond(code, if (min_info.inclusive_trap) @as(u8, 0x87) else @as(u8, 0x83));
-
-    // Upper bound: always JAE traps -> skip with JB (0x82).
-    const max_bits: u64 = if (is_signed) blk: {
-        if (dst_is_i32) {
-            break :blk if (is_f32) @as(u64, 0x4F000000) else @as(u64, 0x41E0000000000000);
-        } else {
-            break :blk if (is_f32) @as(u64, 0x5F000000) else @as(u64, 0x43E0000000000000);
-        }
-    } else blk: {
-        if (dst_is_i32) {
-            break :blk if (is_f32) @as(u64, 0x4F800000) else @as(u64, 0x41F0000000000000);
-        } else {
-            break :blk if (is_f32) @as(u64, 0x5F800000) else @as(u64, 0x43F0000000000000);
-        }
-    };
-    if (is_f32) {
-        try code.movRegImm32(.r11, @bitCast(@as(u32, @truncate(max_bits))));
-        try code.movdToXmm(.rcx, .r11);
-        try code.ucomiss(.rax, .rcx);
-    } else {
-        try code.movRegImm64(.r11, max_bits);
-        try code.movqToXmm(.rcx, .r11);
-        try code.ucomisd(.rax, .rcx);
-    }
-    try emitSkipIvcOnCond(code, 0x82); // JB rel32
 }
 
 /// Emit an inline wasm-memory bounds check.
@@ -2080,10 +2001,29 @@ fn gprEnv(reg_set: regalloc.RegSet, options: FunctionCompileOptions) gpr_constra
     return env;
 }
 
+/// Instructions that destroy registers other than the shared scratch ones,
+/// for the spill diagnostics.
+fn countGprClobbers(
+    func: *const ir.IrFunction,
+    env: *const gpr_constraints.Env,
+    const_vals: *const std.AutoHashMap(ir.VReg, i64),
+) u32 {
+    const shared = env.mask(&.{ .r10, .r11 });
+    var n: u32 = 0;
+    for (func.blocks.items) |block| {
+        for (block.instructions.items) |inst| {
+            const t = gpr_constraints.traits(env, const_vals, inst);
+            n += @intFromBool((t.scratch | t.clobber) & ~shared != 0);
+        }
+    }
+    return n;
+}
+
 /// By vreg: whether it needs a general-purpose register or a scalar slot.
 /// Covers every definition; a vreg beyond the end is never defined.
 fn gprCandidates(
     func: *const ir.IrFunction,
+    floats: *const fp_regs.FloatVregs,
     suppress_iconst: *const std.AutoHashMap(ir.VReg, void),
     fused_cmp_br_if: *const std.AutoHashMap(ir.VReg, u4),
     allocator: std.mem.Allocator,
@@ -2101,9 +2041,9 @@ fn gprCandidates(
     @memset(result, false);
     for (func.blocks.items) |block| {
         for (block.instructions.items) |inst| {
-            if (inst.dest) |d| result[d] = inst.type != .v128;
+            if (inst.dest) |d| result[d] = inst.type != .v128 and !floats.contains(d) and !floats.isConstant(d);
             if (inst.op == .parallel_copy) {
-                for (inst.op.parallel_copy) |p| result[p.dst] = p.ty != .v128;
+                for (inst.op.parallel_copy) |p| result[p.dst] = p.ty != .v128 and !floats.contains(p.dst);
             }
         }
     }
@@ -2362,12 +2302,13 @@ fn instPreservesRflags(inst: ir.Inst) bool {
 /// `.parallel_copy` instructions intervening. Fused condition VRegs emit only
 /// `cmp`/`test` at their definition, jump or conditionally move directly on
 /// `cc` at `.br_if`/`.select`, and are excluded from register allocation.
+/// Ordered float comparisons fuse the same way, except into a float `.select`:
+/// those are recorded in `fused_selects`, and their `cc` is meaningless.
 fn buildFusedCmpBrIf(
     func: *const ir.IrFunction,
-    suppress_iconst: *const std.AutoHashMap(ir.VReg, void),
+    fused_selects: *std.AutoHashMap(ir.VReg, fp_lower.SelectFusion),
     allocator: std.mem.Allocator,
 ) !std.AutoHashMap(ir.VReg, u4) {
-    _ = suppress_iconst;
     var use_counts = std.AutoHashMap(ir.VReg, u32).init(allocator);
     defer use_counts.deinit();
     var def_counts = std.AutoHashMap(ir.VReg, u32).init(allocator);
@@ -2417,6 +2358,11 @@ fn buildFusedCmpBrIf(
             if ((use_counts.get(cond_vreg) orelse 0) != 1) continue;
             if ((def_counts.get(cond_vreg) orelse 0) != 1) continue;
 
+            if (fp_lower.fuseSelect(insts[0..cons_idx], cons)) |fusion| {
+                try fused_selects.put(cond_vreg, fusion);
+                try fused.put(cond_vreg, 0);
+                continue;
+            }
             var i: usize = cons_idx;
             while (i > 0) {
                 i -= 1;
@@ -2429,6 +2375,8 @@ fn buildFusedCmpBrIf(
                             } else if (cand.op == .@"and") {
                                 try fused.put(cond_vreg, 0x5); // NZ / NE
                             }
+                        } else if (fp_lower.compareCond(cand.op)) |cond| {
+                            try fused.put(cond_vreg, @backingInt(cond));
                         }
                         break;
                     }
@@ -3297,6 +3245,8 @@ fn sha256Hex(data: []const u8, hex_out: *[64]u8) void {
 fn buildInlineDataRanges(
     allocator: std.mem.Allocator,
     table_patches: []const TablePatch,
+    literals_start: usize,
+    code_len: usize,
 ) ![]frame_attribution.InlineDataRange {
     var ranges: std.ArrayList(frame_attribution.InlineDataRange) = .empty;
     errdefer ranges.deinit(allocator);
@@ -3322,6 +3272,12 @@ fn buildInlineDataRanges(
             .native_end = @intCast(current_end),
         });
     }
+    if (literals_start < code_len) {
+        try ranges.append(allocator, .{
+            .native_start = @intCast(literals_start),
+            .native_end = @intCast(code_len),
+        });
+    }
     return ranges.toOwnedSlice(allocator);
 }
 
@@ -3335,6 +3291,7 @@ fn buildFrameAttribution(
     metric: regalloc.SpillMetric,
     frame_size: u32,
     code: []const u8,
+    literals_start: usize,
     call_patches: []const CallPatch,
     table_patches: []const TablePatch,
     raw_accesses: []const emit.FrameAccess,
@@ -3387,7 +3344,7 @@ fn buildFrameAttribution(
         offset.* = @intCast(patch.patch_offset);
     }
     std.mem.sort(u32, rel32_offsets, {}, std.sort.asc(u32));
-    const inline_data_ranges = try buildInlineDataRanges(allocator, table_patches);
+    const inline_data_ranges = try buildInlineDataRanges(allocator, table_patches, literals_start, code.len);
     errdefer allocator.free(inline_data_ranges);
 
     var code_hash: [64]u8 = undefined;
@@ -3846,6 +3803,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     };
     const func: *const ir.IrFunction = if (localized_func) |*lf| lf else func_in;
 
+    var float_vregs = try fp_regs.FloatVregs.collect(func, allocator);
+    defer float_vregs.deinit(allocator);
+
     var const_vals = try buildConstVals(func, allocator);
     defer const_vals.deinit();
 
@@ -3855,86 +3815,34 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     var suppress_iconst = try buildIconstSuppressWithOptions(func, &const_vals, options, allocator);
     defer suppress_iconst.deinit();
 
-    var fused_cmp_br_if = try buildFusedCmpBrIf(func, &suppress_iconst, allocator);
+    var fused_selects = std.AutoHashMap(ir.VReg, fp_lower.SelectFusion).init(allocator);
+    defer fused_selects.deinit();
+    var fused_cmp_br_if = try buildFusedCmpBrIf(func, &fused_selects, allocator);
     defer fused_cmp_br_if.deinit();
 
-    // Clobber points for the vector allocator and the spill diagnostics; the
-    // scalar allocator derives its own from `gpr_constraints.traits`.
-    // Uses block_order so numbering matches live-range computation.
     var vreg_types_opt: ?std.AutoHashMap(ir.VReg, ir.IrType) = if (has_v128) try simd_abi.buildVregTypes(func, allocator) else null;
     defer if (vreg_types_opt) |*vt| vt.deinit();
-    var clobber_points: std.ArrayList(regalloc.ClobberPoint) = .empty;
-    defer {
-        for (clobber_points.items) |*cp| {
-            if (cp.live_vregs) |*bs| bs.deinit(allocator);
-        }
-        clobber_points.deinit(allocator);
-    }
-    var clobber_is_full_call: std.ArrayList(bool) = .empty;
-    defer clobber_is_full_call.deinit(allocator);
-    {
-        var pos: u32 = 0;
-        for (block_order) |block_id| {
-            for (func.blocks.items[block_id].instructions.items) |ci| {
-                if (isFullCallClobber(ci.op)) {
-                    // Calls clobber caller-saved allocatable regs.
-                    // Runtime helpers are compiled as host calls
-                    // (same ABI), so they clobber caller-saved registers.
-                    try clobber_points.append(allocator, .{ .pos = pos, .regs_clobbered = x86_64_call_clobber_mask });
-                    if (has_v128) try clobber_is_full_call.append(allocator, true);
-                } else switch (ci.op) {
-                    .memory_copy => |mc| {
-                        if (smallFixedBulkMemLen(&const_vals, mc.len) == null) {
-                            try clobber_points.append(allocator, .{ .pos = pos, .regs_clobbered = x86_64_call_clobber_mask });
-                            if (has_v128) try clobber_is_full_call.append(allocator, true);
-                        }
-                    },
-                    .memory_fill => |mf| {
-                        if (smallFixedBulkMemLen(&const_vals, mf.len) == null) {
-                            try clobber_points.append(allocator, .{ .pos = pos, .regs_clobbered = x86_64_reg_clobber_mask(.rdi) });
-                            if (has_v128) try clobber_is_full_call.append(allocator, false);
-                        }
-                    },
-                    .atomic_rmw => |rmw| {
-                        if (rmw.op == .@"and" or rmw.op == .@"or" or rmw.op == .xor) {
-                            try clobber_points.append(allocator, .{ .pos = pos, .regs_clobbered = x86_64_reg_clobber_mask(.rdx) | x86_64_reg_clobber_mask(.r8) });
-                            if (has_v128) try clobber_is_full_call.append(allocator, false);
-                        }
-                    },
-                    .atomic_cmpxchg => {
-                        try clobber_points.append(allocator, .{ .pos = pos, .regs_clobbered = x86_64_reg_clobber_mask(.rdx) });
-                        if (has_v128) try clobber_is_full_call.append(allocator, false);
-                    },
-                    else => {},
-                }
-                pos += 1;
-            }
-        }
-    }
 
     if (timer) |t| t.end(.setup);
     if (timer) |t| t.begin();
     // Fully folded constants (#1088) and flags-only comparisons need no
     // location, so the scalar allocator never sees them.
     const diagnostics = spill_ctx != null or frame_attr_ctx != null;
-    if ((has_v128 or diagnostics) and liveness_opt == null) liveness_opt = try analysis.computeLiveness(func, allocator);
-    const live_ranges: []analysis.LiveRange = if (has_v128 or diagnostics)
+    if (diagnostics and liveness_opt == null) liveness_opt = try analysis.computeLiveness(func, allocator);
+    const live_ranges: []analysis.LiveRange = if (diagnostics)
         try analysis.computeLiveRangesFrom(func, &liveness_opt.?, block_order, allocator)
     else
         &.{};
     defer allocator.free(live_ranges);
+    // Those of scalar values that have a location, for the spill diagnostics.
     var alloc_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
     defer alloc_live_ranges.deinit(allocator);
-    var v128_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
-    defer v128_live_ranges.deinit(allocator);
     for (live_ranges) |range| {
-        if (range.type == .v128) {
-            try v128_live_ranges.append(allocator, range);
-        } else if (!suppress_iconst.contains(range.vreg) and !fused_cmp_br_if.contains(range.vreg)) {
-            try alloc_live_ranges.append(allocator, range);
-        }
+        if (range.type == .v128 or float_vregs.isConstant(range.vreg)) continue;
+        if (suppress_iconst.contains(range.vreg) or fused_cmp_br_if.contains(range.vreg)) continue;
+        try alloc_live_ranges.append(allocator, range);
     }
-    const gpr_candidates = try gprCandidates(func, &suppress_iconst, &fused_cmp_br_if, allocator);
+    const gpr_candidates = try gprCandidates(func, &float_vregs, &suppress_iconst, &fused_cmp_br_if, allocator);
     defer allocator.free(gpr_candidates);
     const block_depth = try analysis.loopDepthByBlockForFunc(func, allocator);
     defer allocator.free(block_depth);
@@ -3975,17 +3883,50 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     defer alloc_result.deinit();
     var diag_alloc: ?regalloc.AllocResult = if (diagnostics) try gpr_edits.diagnosticAllocation(allocator) else null;
     defer if (diag_alloc) |*da| da.deinit();
-    const v128_spill_base: i32 = if (has_v128) simd_abi.v128SpillBase(reg_set.spill_base, alloc_result.spill_count) else 0;
-    var v128_alloc_opt: ?regalloc.AllocResult = null;
-    defer if (v128_alloc_opt) |*va| va.deinit();
-    if (has_v128) {
-        var v128_clobbers = try simd_abi.buildV128Clobbers(clobber_points.items, clobber_is_full_call.items, allocator);
-        defer {
-            for (v128_clobbers.items) |*cp| if (cp.live_vregs) |*bs| bs.deinit(allocator);
-            v128_clobbers.deinit(allocator);
-        }
-        if (v128_clobbers.items.len > 0) try analysis.populateClobberLiveVregsFrom(func, &liveness_opt.?, block_order, v128_clobbers.items, allocator);
-        v128_alloc_opt = try regalloc.allocateFromRanges(allocator, simd_abi.v128RegSet(v128_spill_base), v128_clobbers.items, v128_live_ranges.items);
+
+    // The same again for the XMM bank, which holds v128 values too.
+    const uses_xmm = has_v128 or float_vregs.any();
+    var v128_alloc: regalloc.AllocResult = .{ .assignments = .init(allocator), .remat = .init(allocator), .spill_count = 0 };
+    defer v128_alloc.deinit();
+    var literals: fp_emit.LiteralPool = .{};
+    defer literals.deinit(allocator);
+    var float_constants = try float_vregs.rematerialiseConstants(func, &alloc_result, allocator);
+    defer float_constants.deinit();
+    const xmm_slots: fp_edits.Slots = .init(has_v128, reg_set.spill_base, alloc_result.spill_count);
+    var xmm_plan_opt: ?gpr_split.Plan = null;
+    defer if (xmm_plan_opt) |*p| p.deinit();
+    var xmm_edits: fp_edits.Applier = undefined;
+    var win64_used_xmms: [simd_abi.win64_callee_saved_xmms.len]bool = @splat(false);
+    if (uses_xmm) {
+        const xmm_candidates = try fp_regs.candidates(func, &float_vregs, has_v128, allocator);
+        defer allocator.free(xmm_candidates);
+        const xmm_env = fp_regs.allocEnv(has_v128);
+        const xmm_input: gpr_split.Input = .{
+            .func = func,
+            .block_order = block_order,
+            .env = &xmm_env,
+            .candidates = xmm_candidates,
+            .const_vals = &float_constants,
+            .block_depth = block_depth,
+        };
+        xmm_plan_opt = try gpr_split.plan(allocator, xmm_input);
+        const xmm_plan = &xmm_plan_opt.?;
+        if (builtin.mode == .debug) try gpr_split_check.check(allocator, xmm_input, xmm_plan);
+        xmm_edits = .{
+            .plan = xmm_plan,
+            .pool = xmm_env.regs,
+            .slots = xmm_slots,
+            .floats = &float_vregs,
+            .constants = &float_constants,
+            .literals = &literals,
+            .scalar = &alloc_result,
+            .v128 = &v128_alloc,
+        };
+        try xmm_edits.start();
+        if (diag_alloc) |*da| try xmm_edits.addSpilledFloats(da);
+        win64_used_xmms = simd_abi.computeWin64UsedXmms(xmm_env.regs, xmm_plan.used_regs, has_v128);
+        // Without v128 values the float slots directly extend the scalar ones.
+        if (has_v128) v128_alloc.spill_count = 2 * xmm_plan.slot_count else alloc_result.spill_count += xmm_plan.slot_count;
     }
     if (timer) |t| t.end(.regalloc);
 
@@ -4146,8 +4087,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         }
     }
 
+    const win64_xmm_count = simd_abi.countWin64UsedXmms(win64_used_xmms);
     var frameless = false;
-    if (!has_v128 and options.guard_page_bounds_elision and !uses_vmctx and alloc_result.spill_count == 0 and
+    if (!has_v128 and win64_xmm_count == 0 and options.guard_page_bounds_elision and !uses_vmctx and alloc_result.spill_count == 0 and
         func.result_count <= 1 and func.param_count <= max_reg_params)
     {
         var uses_stack_frame = false;
@@ -4192,14 +4134,11 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     // No push/pop at call sites (allocator handles clobbering), so after
     // push rbp (rsp=0 mod 16) + sub rsp + callee-save pushes, rsp must
     // be 0 mod 16 for direct CALL alignment.
-    const win64_used_xmms = if (v128_alloc_opt) |*va| simd_abi.computeWin64UsedXmms(va, has_v128) else @as([simd_abi.win64_callee_saved_xmms.len]bool, @splat(false));
-    const win64_xmm_count = simd_abi.countWin64UsedXmms(win64_used_xmms);
-    const v128_spill_count: u32 = if (v128_alloc_opt) |*va| va.spill_count else 0;
-    const lowest_spill: i32 = if (has_v128) simd_abi.lowestSpillByte(reg_set.spill_base, alloc_result.spill_count, v128_spill_base, v128_spill_count) else 0;
+    const lowest_spill: i32 = simd_abi.lowestSpillByte(reg_set.spill_base, alloc_result.spill_count, xmm_slots.base, v128_alloc.spill_count);
     const win64_xmm_save_off: i32 = if (win64_xmm_count > 0) simd_abi.alignDownNeg16(lowest_spill - @as(i32, @intCast(win64_xmm_count * 16))) else lowest_spill;
     const spill_slots = alloc_result.spill_count;
     const legacy_raw_size: u32 = (func.local_count + 64 + spill_slots + 1) * 8;
-    const raw_size: u32 = if (has_v128) @max(legacy_raw_size, @as(u32, @intCast(-win64_xmm_save_off))) else legacy_raw_size;
+    const raw_size: u32 = if (has_v128 or win64_xmm_count > 0) @max(legacy_raw_size, @as(u32, @intCast(-win64_xmm_save_off))) else legacy_raw_size;
     const aligned: u32 = (raw_size + 15) & ~@as(u32, 15);
     const frame_size: u32 = if (callee_save_count % 2 == 0) aligned else aligned | 8;
     if (options.native_fuel and frame_size + callee_save_count * 8 + 256 >
@@ -4223,6 +4162,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             allocator,
         );
     } else if (!frameless) {
+        try simd_abi.emitWin64XmmSave(&code, win64_xmm_save_off, win64_used_xmms);
         for (0..spill_count) |i| {
             if (param_direct_reg[i] != null or param_unused[i]) continue;
             try code.movMemReg(.rbp, -@as(i32, @intCast((i + 2) * 8)), param_regs[i + 1]);
@@ -4303,20 +4243,31 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     defer allocator.free(aligned_headers);
     code_layout.keepHotLoops(func, block_order, block_depth, aligned_headers);
 
+    const fp_ctx: fp_lower.Ctx = .{
+        .scalar = .{
+            .alloc = &alloc_result,
+            .const_vals = &const_vals,
+            .clean_u32_vregs = &clean_u32_vregs,
+            .guard_page_bounds_elision = options.guard_page_bounds_elision,
+            .emit_bounds_check = &emitMemBoundsCheck,
+            .literals = &literals,
+        },
+        .emit_invalid_conversion_trap = &emitInvalidConversionTrap,
+        .has_xmm_homes = float_vregs.any(),
+        .fused_selects = &fused_selects,
+        .win64_used_xmms = win64_used_xmms,
+        .win64_xmm_save_off = win64_xmm_save_off,
+    };
     const simd_ctx_val: ?simd.SimdCtx = if (has_v128) .{
-        .scalar_alloc = &alloc_result,
-        .v128_alloc = &v128_alloc_opt.?,
+        .scalar = &fp_ctx.scalar,
+        .v128_alloc = &v128_alloc,
         .vreg_types = &vreg_types_opt.?,
-        .const_vals = &const_vals,
-        .clean_u32_vregs = &clean_u32_vregs,
         .local_layout = &local_layout_opt.?,
         .call_result_layout = &call_result_layout_opt.?,
         .func_types = options.func_types,
         .func_type_indices = options.func_type_indices,
         .win64_used_xmms = win64_used_xmms,
         .win64_xmm_save_off = win64_xmm_save_off,
-        .guard_page_bounds_elision = options.guard_page_bounds_elision,
-        .emit_bounds_check = &emitMemBoundsCheck,
     } else null;
     const simd_ctx_ptr: ?*const simd.SimdCtx = if (simd_ctx_val) |*sc| sc else null;
     var last_was_ret = false;
@@ -4341,8 +4292,10 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             last_was_ret = isRet(inst.op);
             const native_start = code.len();
             try gpr_edits.applyThrough(&code, &alloc_result, 2 * ir_position);
-            try compileInstRA(&code, inst, &alloc_result, &const_vals, &suppress_iconst, &fused_cmp_br_if, &clean_u32_vregs, &branch_patches, &call_patches, &table_patches, import_count, &used_callee_saved, func.local_count, global_offsets, options, uses_memory_base, frameless, block_id == 0, &param_direct_reg, simd_ctx_ptr);
+            if (uses_xmm) try xmm_edits.applyThrough(&code, 2 * ir_position);
+            try compileInstRA(&code, inst, &alloc_result, &const_vals, &suppress_iconst, &fused_cmp_br_if, &clean_u32_vregs, &branch_patches, &call_patches, &table_patches, import_count, &used_callee_saved, func.local_count, global_offsets, options, uses_memory_base, frameless, block_id == 0, &param_direct_reg, &fp_ctx, simd_ctx_ptr);
             try gpr_edits.applyThrough(&code, &alloc_result, 2 * ir_position + 1);
+            if (uses_xmm) try xmm_edits.applyThrough(&code, 2 * ir_position + 1);
             if (frame_attr_ctx != null) {
                 try emitted_ir_ranges.append(allocator, .{
                     .native_start = @intCast(native_start),
@@ -4386,18 +4339,15 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     }
 
     if (!last_was_ret) {
-        if (simd_ctx_ptr) |sc| try simd_abi.emitWin64XmmRestore(&code, sc.win64_xmm_save_off, sc.win64_used_xmms);
-        var ci: usize = callee_saved_alloc.len;
-        while (ci > 0) {
-            ci -= 1;
-            if (used_callee_saved[ci]) try code.popReg(callee_saved_alloc[ci]);
-        }
+        try emitCalleeSavedRestore(&code, &fp_ctx, &used_callee_saved);
         if (frameless) {
             try code.ret();
         } else {
             try code.emitEpilogue();
         }
     }
+
+    const literals_start = try literals.emit(&code);
 
     if (spill_metric_value) |*metric| {
         const emitted = try countEmittedSpillTraffic(
@@ -4415,7 +4365,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             .func_idx = sc.func_idx,
             .func_name = func.name orelse "<anon>",
             .insts = analysis.countInstructions(func),
-            .clobbers = @intCast(clobber_points.items.len),
+            .clobbers = countGprClobbers(func, &gpr_env, &const_vals),
             .spill_count = alloc_result.spill_count,
             .metric = spill_metric_value.?,
         });
@@ -4432,6 +4382,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             spill_metric_value.?,
             frame_size,
             code.getCode(),
+            literals_start,
             call_patches.items,
             table_patches.items,
             frame_trace.accesses.items,
@@ -4495,7 +4446,10 @@ fn useVReg(
     }
     const alloc = alloc_result.get(vreg) orelse return scratch;
     switch (alloc) {
-        .reg => |preg| return @as(emit.Reg, @fromBackingInt(@intCast(preg))),
+        .reg => |preg| return fp_regs.gprFromPhys(preg) orelse {
+            try simd_emit.movqToGpr(code, scratch, fp_regs.xmmFromPhys(preg).?);
+            return scratch;
+        },
         .stack => |offset| {
             try code.movRegMem(scratch, .rbp, offset);
             return scratch;
@@ -4517,7 +4471,10 @@ fn useVRegPreserveFlags(
     }
     const alloc = alloc_result.get(vreg) orelse return scratch;
     switch (alloc) {
-        .reg => |preg| return @as(emit.Reg, @fromBackingInt(@intCast(preg))),
+        .reg => |preg| return fp_regs.gprFromPhys(preg) orelse {
+            try simd_emit.movqToGpr(code, scratch, fp_regs.xmmFromPhys(preg).?);
+            return scratch;
+        },
         .stack => |offset| {
             try code.movRegMem(scratch, .rbp, offset);
             return scratch;
@@ -4672,6 +4629,8 @@ fn emitCallRegArgMoves(
         // the constant directly into `target` in Phase 3 (after both
         // the reg→reg parallel move and the spill-slot loads).
         remat: ?regalloc.RematDef = null,
+        // f32/f64 home, loaded like a spill slot in Phase 2.
+        xmm: ?fp_regs.Xmm = null,
     };
     var infos: [6]ArgInfo = undefined;
     var i: u32 = 0;
@@ -4687,10 +4646,11 @@ fn emitCallRegArgMoves(
             };
         } else if (alloc_result.get(args[i])) |a| switch (a) {
             .reg => |preg| infos[i] = .{
-                .source = @fromBackingInt(@intCast(preg)),
+                .source = fp_regs.gprFromPhys(preg) orelse target,
                 .is_stack = false,
                 .stack_offset = 0,
                 .target = target,
+                .xmm = fp_regs.xmmFromPhys(preg),
             },
             .stack => |off| infos[i] = .{
                 .source = target,
@@ -4755,6 +4715,8 @@ fn emitCallRegArgMoves(
     while (i < max_reg_args) : (i += 1) {
         if (infos[i].is_stack) {
             try code.movRegMem(infos[i].target, .rbp, infos[i].stack_offset);
+        } else if (infos[i].xmm) |x| {
+            try simd_emit.movqToGpr(code, infos[i].target, x);
         }
     }
 
@@ -4779,9 +4741,10 @@ fn writeDef(
 ) !void {
     const alloc = alloc_result.get(dest) orelse return;
     switch (alloc) {
-        .reg => |preg| {
-            const dst = @as(emit.Reg, @fromBackingInt(@intCast(preg)));
+        .reg => |preg| if (fp_regs.gprFromPhys(preg)) |dst| {
             if (dst != result_reg) try code.movRegReg(dst, result_reg);
+        } else {
+            try simd_emit.movqFromGpr(code, fp_regs.xmmFromPhys(preg).?, result_reg);
         },
         .stack => |offset| {
             try code.movMemReg(.rbp, offset, result_reg);
@@ -4798,9 +4761,10 @@ fn writeDefI32(
 ) !void {
     const alloc = alloc_result.get(dest) orelse return;
     switch (alloc) {
-        .reg => |preg| {
-            const dst = @as(emit.Reg, @fromBackingInt(@intCast(preg)));
+        .reg => |preg| if (fp_regs.gprFromPhys(preg)) |dst| {
             try code.movRegReg32(dst, result_reg);
+        } else {
+            try simd_emit.movdFromGpr(code, fp_regs.xmmFromPhys(preg).?, result_reg);
         },
         .stack => |offset| {
             try code.zeroExtend32(result_reg);
@@ -4823,7 +4787,7 @@ fn writeDefTyped(
             .{ dest, @tagName(result_reg), @tagName(val_type), if (val_type == .i32) "32-bit (writeDefI32)" else "64-bit (writeDef)" },
         );
     }
-    if (val_type == .i32) {
+    if (val_type == .i32 or (val_type == .f32 and fp_regs.xmmOf(alloc_result, dest) != null)) {
         try writeDefI32(code, alloc_result, dest, result_reg);
     } else {
         try writeDef(code, alloc_result, dest, result_reg);
@@ -4834,7 +4798,7 @@ fn writeDefTyped(
 fn regOf(alloc_result: *const regalloc.AllocResult, vreg: ir.VReg) ?emit.Reg {
     const alloc = alloc_result.get(vreg) orelse return null;
     return switch (alloc) {
-        .reg => |preg| @as(emit.Reg, @fromBackingInt(@intCast(preg))),
+        .reg => |preg| fp_regs.gprFromPhys(preg),
         .stack => null,
     };
 }
@@ -4869,6 +4833,20 @@ fn emitParallelCopyConst(code: *emit.CodeBuffer, dst_reg: emit.Reg, remat: regal
                 try code.movRegImm64(dst_reg, @bitCast(v));
             }
         },
+    }
+}
+
+/// Restore every callee-saved register saved by the prologue.
+fn emitCalleeSavedRestore(
+    code: *emit.CodeBuffer,
+    fp_ctx: *const fp_lower.Ctx,
+    used_callee_saved: *const [callee_saved_alloc.len]bool,
+) !void {
+    try simd_abi.emitWin64XmmRestore(code, fp_ctx.win64_xmm_save_off, fp_ctx.win64_used_xmms);
+    var i: usize = callee_saved_alloc.len;
+    while (i > 0) {
+        i -= 1;
+        if (used_callee_saved[i]) try code.popReg(callee_saved_alloc[i]);
     }
 }
 
@@ -4920,6 +4898,7 @@ fn compileInstRA(
     frameless: bool,
     in_block0: bool,
     param_direct_reg: *const [8]?emit.Reg,
+    fp_ctx: *const fp_lower.Ctx,
     simd_ctx: ?*const simd.SimdCtx,
 ) !void {
     switch (inst.op) {
@@ -4944,18 +4923,43 @@ fn compileInstRA(
             try emitRematConst(code, dr, .{ .iconst_64 = val });
             try writeDef(code, alloc_result, dest, dr);
         },
-        .fconst_32 => |val| {
+        .fconst_32,
+        .fconst_64,
+        .f_neg,
+        .f_abs,
+        .f_sqrt,
+        .f_ceil,
+        .f_floor,
+        .f_trunc,
+        .f_nearest,
+        .f_min,
+        .f_max,
+        .f_copysign,
+        .trunc_f32_s,
+        .trunc_f64_s,
+        .trunc_f32_u,
+        .trunc_f64_u,
+        .trunc_sat_f32_s,
+        .trunc_sat_f64_s,
+        .trunc_sat_f32_u,
+        .trunc_sat_f64_u,
+        .convert_i32_s,
+        .convert_i32_u,
+        .convert_i64_s,
+        .convert_i64_u,
+        .demote_f64,
+        .promote_f32,
+        .reinterpret,
+        => try fp_lower.lower(code, inst, fp_ctx),
+
+        .f_eq, .f_ne, .f_lt, .f_gt, .f_le, .f_ge => {
             const dest = inst.dest orelse return;
-            const dr = destReg(alloc_result, dest);
-            try code.movRegImm32(dr, @bitCast(val));
-            // 32-bit write already zero-extends
-            try writeDef(code, alloc_result, dest, dr);
-        },
-        .fconst_64 => |val| {
-            const dest = inst.dest orelse return;
-            const dr = destReg(alloc_result, dest);
-            try code.movRegImm64(dr, @bitCast(val));
-            try writeDefTyped(code, alloc_result, dest, dr, inst.type);
+            if (fp_ctx.fused_selects.get(dest)) |fusion| return fp_lower.compareForSelect(code, inst, fusion, fp_ctx);
+            if (fused_cmp_br_if.contains(dest)) {
+                try fp_lower.compareFlags(code, inst, fp_ctx);
+                return;
+            }
+            try fp_lower.lower(code, inst, fp_ctx);
         },
 
         // ── Binary arithmetic ─────────────────────────────────────────
@@ -4972,42 +4976,9 @@ fn compileInstRA(
                 else => unreachable,
             };
 
-            // Float path: wasm f32/f64 add/sub/mul are lowered by the frontend
-            // into these integer ops with `inst.type == .f32/.f64`. Dispatch
-            // to SSE scalar ops through the GPR↔XMM bounce pattern used by
-            // f_min/f_max/f_sqrt. Logical ops (and/or/xor) don't have float
-            // variants; they'll fall through to the integer path below
-            // because the frontend never produces them with float type.
-            if (inst.type == .f32 or inst.type == .f64) {
-                const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
-                if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
-                const rhs_reg = try useVReg(code, alloc_result, bin.rhs, .rcx);
-                if (rhs_reg != .rcx) try code.movRegReg(.rcx, rhs_reg);
-                if (inst.type == .f32) {
-                    try code.movdToXmm(.rax, .rax);
-                    try code.movdToXmm(.rcx, .rcx);
-                    switch (inst.op) {
-                        .add => try code.addss(.rax, .rcx),
-                        .sub => try code.subss(.rax, .rcx),
-                        .mul => try code.mulss(.rax, .rcx),
-                        else => unreachable,
-                    }
-                    try code.movdFromXmm(.rax, .rax);
-                } else {
-                    try code.movqToXmm(.rax, .rax);
-                    try code.movqToXmm(.rcx, .rcx);
-                    switch (inst.op) {
-                        .add => try code.addsd(.rax, .rcx),
-                        .sub => try code.subsd(.rax, .rcx),
-                        .mul => try code.mulsd(.rax, .rcx),
-                        else => unreachable,
-                    }
-                    try code.movqFromXmm(.rax, .rax);
-                }
-                if (dr != .rax) try code.movRegReg(dr, .rax);
-                try writeDefTyped(code, alloc_result, dest, dr, inst.type);
-                return;
-            }
+            // The frontend lowers wasm f32/f64 add/sub/mul into these integer
+            // ops with a float `inst.type`.
+            if (fp_regs.definesFloat(inst)) return fp_lower.lower(code, inst, fp_ctx);
 
             if (inst.op == .@"and" and fused_cmp_br_if.contains(dest)) {
                 const pick_test_imm: ?struct { imm: i32, other: ir.VReg } = blk: {
@@ -5282,6 +5253,7 @@ fn compileInstRA(
             const dr = destReg(alloc_result, dest);
             if (in_block0 and idx < 8) {
                 if (param_direct_reg[idx]) |p_reg| {
+                    if (fp_ctx.xmmOf(dest) != null) return writeDefTyped(code, alloc_result, dest, p_reg, inst.type);
                     if (inst.type == .i32) {
                         try code.movRegReg32(dr, p_reg);
                         try writeDef(code, alloc_result, dest, dr);
@@ -5293,6 +5265,7 @@ fn compileInstRA(
                 }
             }
             const off: i32 = if (simd_ctx) |sc| sc.local_layout.offsetOf(idx) else -@as(i32, @intCast((idx + 2) * 8));
+            if (try fp_lower.tryLoadSlot(code, inst, .rbp, off, fp_ctx)) return;
             if (inst.type == .i32) {
                 try code.movRegMem32(dr, .rbp, off);
                 try writeDef(code, alloc_result, dest, dr);
@@ -5309,12 +5282,11 @@ fn compileInstRA(
                     try simd_emit.movdquStore(code, .rbp, off, vx);
                     return;
                 }
-                const src_reg = try useVReg(code, alloc_result, ls.val, .rax);
-                try code.movMemReg(.rbp, off, src_reg);
-                return;
             }
+            const off: i32 = if (simd_ctx) |sc| sc.local_layout.offsetOf(ls.idx) else -@as(i32, @intCast((ls.idx + 2) * 8));
+            if (try fp_lower.tryStoreSlot(code, ls.val, .rbp, off, fp_ctx)) return;
             const src_reg = try useVReg(code, alloc_result, ls.val, .rax);
-            try code.movMemReg(.rbp, -@as(i32, @intCast((ls.idx + 2) * 8)), src_reg);
+            try code.movMemReg(.rbp, off, src_reg);
         },
 
         // ── Return ────────────────────────────────────────────────────
@@ -5333,7 +5305,7 @@ fn compileInstRA(
                         if (suppress_iconst.contains(val)) {
                             if (const_vals.get(val)) |cv| break :blk cv;
                         } else if (alloc_result.get(val)) |loc| {
-                            if (loc == .reg and @as(emit.Reg, @fromBackingInt(@intCast(loc.reg))) == .rax) break :blk null;
+                            if (loc == .reg and fp_regs.gprFromPhys(loc.reg) == .rax) break :blk null;
                             if (const_vals.get(val)) |cv| {
                                 if (cv >= std.math.minInt(i32) and cv <= std.math.maxInt(i32)) break :blk cv;
                             }
@@ -5348,12 +5320,7 @@ fn compileInstRA(
                     }
                 }
             }
-            if (simd_ctx) |sc| try simd_abi.emitWin64XmmRestore(code, sc.win64_xmm_save_off, sc.win64_used_xmms);
-            var ci: usize = callee_saved_alloc.len;
-            while (ci > 0) {
-                ci -= 1;
-                if (used_callee_saved[ci]) try code.popReg(callee_saved_alloc[ci]);
-            }
+            try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
             if (frameless) {
                 try code.ret();
             } else {
@@ -5372,7 +5339,6 @@ fn compileInstRA(
                     const_vals,
                     sc.local_layout.hrp_save_off,
                 );
-                try simd_abi.emitWin64XmmRestore(code, sc.win64_xmm_save_off, sc.win64_used_xmms);
             } else {
                 if (options.declared_results) |declared| {
                     if (declared.len != vregs.len) return error.ReturnTypeMismatch;
@@ -5392,11 +5358,7 @@ fn compileInstRA(
                     }
                 }
             }
-            var ci: usize = callee_saved_alloc.len;
-            while (ci > 0) {
-                ci -= 1;
-                if (used_callee_saved[ci]) try code.popReg(callee_saved_alloc[ci]);
-            }
+            try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
             if (frameless) {
                 try code.ret();
             } else {
@@ -5538,11 +5500,7 @@ fn compileInstRA(
                     try code.movRegMem(.r11, .rbx, vmctx_funcptrs_field);
                     try code.movRegMem(.r11, .r11, @as(i32, @intCast(cl.func_idx * 8)));
                 }
-                var ci_t: usize = callee_saved_alloc.len;
-                while (ci_t > 0) {
-                    ci_t -= 1;
-                    if (used_callee_saved[ci_t]) try code.popReg(callee_saved_alloc[ci_t]);
-                }
+                try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
                 try code.movRegReg(.rsp, .rbp);
                 try code.popReg(.rbp);
                 if (lower_local_indirect) {
@@ -5654,11 +5612,7 @@ fn compileInstRA(
                 // Fallback tail: result already in rax; multi-result values
                 // already written through our HRP pass-through. Emit inline
                 // epilogue + ret; skip writeDefTyped (dest is dead).
-                var ci_f: usize = callee_saved_alloc.len;
-                while (ci_f > 0) {
-                    ci_f -= 1;
-                    if (used_callee_saved[ci_f]) try code.popReg(callee_saved_alloc[ci_f]);
-                }
+                try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
                 try code.emitEpilogue();
                 return;
             }
@@ -5801,11 +5755,7 @@ fn compileInstRA(
 
             const ci_real_tail: bool = ci.tail and total_stack_args == 0 and !hrp_on_stack;
             if (ci_real_tail) {
-                var ci_t: usize = callee_saved_alloc.len;
-                while (ci_t > 0) {
-                    ci_t -= 1;
-                    if (used_callee_saved[ci_t]) try code.popReg(callee_saved_alloc[ci_t]);
-                }
+                try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
                 try code.movRegReg(.rsp, .rbp);
                 try code.popReg(.rbp);
                 try code.jmpReg(.r11);
@@ -5816,11 +5766,7 @@ fn compileInstRA(
             if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
 
             if (ci.tail) {
-                var ci_f: usize = callee_saved_alloc.len;
-                while (ci_f > 0) {
-                    ci_f -= 1;
-                    if (used_callee_saved[ci_f]) try code.popReg(callee_saved_alloc[ci_f]);
-                }
+                try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
                 try code.emitEpilogue();
                 return;
             }
@@ -5904,11 +5850,7 @@ fn compileInstRA(
 
             const cr_real_tail: bool = cr.tail and total_stack_args == 0 and !hrp_on_stack;
             if (cr_real_tail) {
-                var ci_t: usize = callee_saved_alloc.len;
-                while (ci_t > 0) {
-                    ci_t -= 1;
-                    if (used_callee_saved[ci_t]) try code.popReg(callee_saved_alloc[ci_t]);
-                }
+                try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
                 try code.movRegReg(.rsp, .rbp);
                 try code.popReg(.rbp);
                 try code.jmpReg(.r11);
@@ -5919,11 +5861,7 @@ fn compileInstRA(
             if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
 
             if (cr.tail) {
-                var ci_f: usize = callee_saved_alloc.len;
-                while (ci_f > 0) {
-                    ci_f -= 1;
-                    if (used_callee_saved[ci_f]) try code.popReg(callee_saved_alloc[ci_f]);
-                }
+                try emitCalleeSavedRestore(code, fp_ctx, used_callee_saved);
                 try code.emitEpilogue();
                 return;
             }
@@ -5950,6 +5888,7 @@ fn compileInstRA(
             const dr = destReg(alloc_result, dest);
             const scratch_base_off: i32 = -@as(i32, @intCast((local_count + 18) * 8));
             const slot_off: i32 = scratch_base_off + @as(i32, @intCast(@as(u32, idx) * 8));
+            if (try fp_lower.tryLoadSlot(code, inst, .rbp, slot_off, fp_ctx)) return;
             try code.movRegMem(dr, .rbp, slot_off);
             try writeDefTyped(code, alloc_result, dest, dr, inst.type);
         },
@@ -5957,6 +5896,7 @@ fn compileInstRA(
         // ── Memory ────────────────────────────────────────────────────
         .load => |ld| {
             const dest = inst.dest orelse return;
+            if (try fp_lower.tryLoad(code, inst, ld, fp_ctx)) return;
             const elide_bounds = ld.bounds_known or options.guard_page_bounds_elision;
             const dr = destReg(alloc_result, dest);
             if (elide_bounds) {
@@ -6017,6 +5957,7 @@ fn compileInstRA(
             }
         },
         .store => |st| {
+            if (try fp_lower.tryStore(code, st, fp_ctx)) return;
             const elide_bounds = st.bounds_known or options.guard_page_bounds_elision;
             if (elide_bounds) {
                 if (const_vals.get(st.base)) |c| {
@@ -6345,28 +6286,8 @@ fn compileInstRA(
         .div_s, .div_u, .rem_s, .rem_u => |bin| {
             const dest = inst.dest orelse return;
 
-            // Float div: frontend lowers f32/f64 `div` into `.div_s` with
-            // inst.type == .f32/.f64. Dispatch to SSE divss/divsd. `.div_u`,
-            // `.rem_s`, `.rem_u` are never produced with float type.
-            if (inst.type == .f32 or inst.type == .f64) {
-                const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
-                if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
-                const rhs_reg = try useVReg(code, alloc_result, bin.rhs, .rcx);
-                if (rhs_reg != .rcx) try code.movRegReg(.rcx, rhs_reg);
-                if (inst.type == .f32) {
-                    try code.movdToXmm(.rax, .rax);
-                    try code.movdToXmm(.rcx, .rcx);
-                    try code.divss(.rax, .rcx);
-                    try code.movdFromXmm(.rax, .rax);
-                } else {
-                    try code.movqToXmm(.rax, .rax);
-                    try code.movqToXmm(.rcx, .rcx);
-                    try code.divsd(.rax, .rcx);
-                    try code.movqFromXmm(.rax, .rax);
-                }
-                try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-                return;
-            }
+            // The frontend lowers wasm f32/f64 `div` into `.div_s`.
+            if (fp_regs.definesFloat(inst)) return fp_lower.lower(code, inst, fp_ctx);
 
             // idiv clobbers rax+rdx: `gpr_constraints.traits` keeps operands
             // and live values out of rdx here.
@@ -6598,7 +6519,7 @@ fn compileInstRA(
                     .{ dest, @tagName(inst.type), sel.if_true, sel.if_false, sel.cond },
                 );
             }
-            const fused_cc = fused_cmp_br_if.get(sel.cond);
+            var fused_cc = fused_cmp_br_if.get(sel.cond);
             if (inst.type == .v128) {
                 const cc: u4 = if (fused_cc) |fcc| fcc else blk: {
                     const cond_reg = try useVReg(code, alloc_result, sel.cond, .rax);
@@ -6607,6 +6528,18 @@ fn compileInstRA(
                 };
                 try simd_abi.emitV128Select(code, dest, sel.if_true, sel.if_false, cc, simd_ctx.?.v128_alloc);
                 return;
+            }
+            if (fp_ctx.fused_selects.get(sel.cond)) |fusion| {
+                if (try fp_lower.selectFused(code, inst, sel, fusion, fp_ctx)) return;
+                // The mask is now NZ/NE in the flags, for the cmov below.
+                fused_cc = 0x5;
+            } else if (fp_lower.selectsInXmm(inst, sel, fp_ctx)) {
+                const cc: u4 = fused_cc orelse blk: {
+                    const cond_reg = try useVReg(code, alloc_result, sel.cond, .rax);
+                    try code.testRegReg32(cond_reg, cond_reg);
+                    break :blk 0x5; // NZ / NE
+                };
+                return fp_lower.select(code, inst, sel, cc, fp_ctx);
             }
             const cc: u4 = if (fused_cc) |fcc|
                 fcc
@@ -6655,6 +6588,7 @@ fn compileInstRA(
                 try simd_abi.writeDefV128(code, sc.v128_alloc, dest, dr);
                 return;
             }
+            if (try fp_lower.tryLoadSlot(code, inst, .r10, goff, fp_ctx)) return;
             const dr = destReg(alloc_result, dest);
             try code.movRegMem(dr, .r10, goff);
             try writeDefTyped(code, alloc_result, dest, dr, inst.type);
@@ -6675,6 +6609,7 @@ fn compileInstRA(
                 try simd_emit.movdquStore(code, .r10, goff, vx);
                 return;
             }
+            if (try fp_lower.tryStoreSlot(code, gs.val, .r10, goff, fp_ctx)) return;
             const val_reg = try useVReg(code, alloc_result, gs.val, .rax);
             try code.movMemReg(.r10, goff, val_reg);
         },
@@ -6728,654 +6663,9 @@ fn compileInstRA(
             try code.movsxd(dr, src_reg);
             try writeDefTyped(code, alloc_result, dest, dr, inst.type);
         },
-        .reinterpret => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            try writeDefTyped(code, alloc_result, dest, src_reg, inst.type);
-        },
-
-        // ── Float unary operations ─────────────────────────────────────
-        .f_neg => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            // XOR sign bit: for f64 flip bit 63, for f32 flip bit 31
-            if (inst.type == .f32) {
-                try code.emitSlice(&.{ 0x48, 0xB9 }); // mov rcx, imm64
-                try code.emitU64(0x0000000080000000);
-                try code.xorRegReg(.rax, .rcx);
-            } else {
-                try code.emitSlice(&.{ 0x48, 0xB9 }); // mov rcx, imm64
-                try code.emitU64(0x8000000000000000);
-                try code.xorRegReg(.rax, .rcx);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .f_abs => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            // AND clear sign bit
-            if (inst.type == .f32) {
-                try code.emitSlice(&.{ 0x48, 0xB9 }); // mov rcx, imm64
-                try code.emitU64(0x000000007FFFFFFF);
-                try code.andRegReg(.rax, .rcx);
-            } else {
-                try code.emitSlice(&.{ 0x48, 0xB9 }); // mov rcx, imm64
-                try code.emitU64(0x7FFFFFFFFFFFFFFF);
-                try code.andRegReg(.rax, .rcx);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .f_sqrt => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            if (inst.type == .f32) {
-                try code.movdToXmm(.rax, .rax);
-                try code.sqrtss(.rax, .rax);
-                try code.movdFromXmm(.rax, .rax);
-            } else {
-                try code.movqToXmm(.rax, .rax);
-                try code.sqrtsd(.rax, .rax);
-                try code.movqFromXmm(.rax, .rax);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .f_ceil, .f_floor, .f_trunc, .f_nearest => |vreg| {
-            // ROUNDSD/ROUNDSS (SSE4.1): 66 0F 3A 0B/0A xmm, xmm, imm8
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            const round_mode: u8 = switch (inst.op) {
-                .f_ceil => 0x0A,
-                .f_floor => 0x09,
-                .f_trunc => 0x0B,
-                .f_nearest => 0x08,
-                else => unreachable,
-            };
-            if (inst.type == .f32) {
-                try code.movdToXmm(.rax, .rax);
-                // ROUNDSS: 66 0F 3A 0A C0 imm8
-                try code.emitSlice(&.{ 0x66, 0x0F, 0x3A, 0x0A, 0xC0, round_mode });
-                try code.movdFromXmm(.rax, .rax);
-            } else {
-                try code.movqToXmm(.rax, .rax);
-                // ROUNDSD: 66 0F 3A 0B C0 imm8
-                try code.emitSlice(&.{ 0x66, 0x0F, 0x3A, 0x0B, 0xC0, round_mode });
-                try code.movqFromXmm(.rax, .rax);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-
-        // ── Float binary operations ───────────────────────────────────
-        .f_min, .f_max => |bin| {
-            const dest = inst.dest orelse return;
-            const rhs_reg = try useVReg(code, alloc_result, bin.rhs, .rcx);
-            if (rhs_reg != .rcx) try code.movRegReg(.rcx, rhs_reg);
-            const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
-            if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
-            // Wasm f32/f64 min/max:
-            //   1. If either operand is NaN → canonical qNaN.
-            //   2. If operands are bit-equal → bitwise OR (min) / AND (max)
-            //      so that min(-0,+0) = -0 and max(-0,+0) = +0.
-            //   3. Otherwise → MINSS/MINSD (MAXSS/MAXSD).
-            // MINSx/MAXSx alone fail both (1) (returns 2nd op on NaN) and
-            // (2) (returns 2nd op when equal) — hence the explicit checks.
-            // Scratch must stay within rax/rcx/r10/r11: no clobber is declared.
-            const is_min = inst.op == .f_min;
-            if (inst.type == .f32) {
-                // Offsets (f32, with UCOMISS for IEEE equality — handles ±0):
-                //  0   mov r10d, eax                         3
-                //  3   and r10d, 0x7FFFFFFF                  7
-                // 10   cmp r10d, 0x7F800000                  7
-                // 17   ja  nan  (rel8 = 65-19 = 46)          2
-                // 19   mov r10d, ecx                         3
-                // 22   and r10d, 0x7FFFFFFF                  7
-                // 29   cmp r10d, 0x7F800000                  7
-                // 36   ja  nan  (rel8 = 65-38 = 27)          2
-                // 38   movd xmm0, eax                        4
-                // 42   movd xmm1, ecx                        4
-                // 46   ucomiss xmm0, xmm1                    3
-                // 49   je  equal (rel8 = 61-51 = 10)         2
-                // 51   minss/maxss xmm0, xmm1                4
-                // 55   movd eax, xmm0                        4
-                // 59   jmp done (rel8 = 70-61 = 9)           2
-                // 61   or/and eax, ecx                       2
-                // 63   jmp done (rel8 = 70-65 = 5)           2
-                // 65   mov eax, 0x7FC00000                   5
-                // 70   <done>
-                const minmax_byte: u8 = if (is_min) 0x5D else 0x5F; // MINSS=5D, MAXSS=5F
-                const or_and_byte: u8 = if (is_min) 0x09 else 0x21; // OR=09, AND=21
-                try code.emitSlice(&.{
-                    0x41, 0x89, 0xC2, // mov r10d, eax
-                    0x41, 0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x7F, // and r10d, 0x7FFFFFFF
-                    0x41, 0x81, 0xFA, 0x00, 0x00, 0x80, 0x7F, // cmp r10d, 0x7F800000
-                    0x77, 0x2E, // ja nan (+46)
-                    0x41, 0x89, 0xCA, // mov r10d, ecx
-                    0x41, 0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x7F, // and r10d, 0x7FFFFFFF
-                    0x41, 0x81, 0xFA, 0x00, 0x00, 0x80, 0x7F, // cmp r10d, 0x7F800000
-                    0x77, 0x1B, // ja nan (+27)
-                    0x66, 0x0F, 0x6E, 0xC0, // movd xmm0, eax
-                    0x66, 0x0F, 0x6E, 0xC9, // movd xmm1, ecx
-                    0x0F, 0x2E, 0xC1, // ucomiss xmm0, xmm1
-                    0x74, 0x0A, // je equal (+10)
-                    0xF3, 0x0F, minmax_byte, 0xC1, // min/maxss xmm0, xmm1
-                    0x66, 0x0F, 0x7E, 0xC0, // movd eax, xmm0
-                    0xEB, 0x09, // jmp done (+9)
-                    or_and_byte, 0xC8, // or/and eax, ecx
-                    0xEB, 0x05, // jmp done (+5)
-                    0xB8, 0x00, 0x00, 0xC0, 0x7F, // mov eax, 0x7FC00000
-                });
-            } else {
-                // f64: same shape with UCOMISD for IEEE equality.
-                // Offsets:
-                //   0  mov r10, rax                          3
-                //   3  movabs r11, 0x7FFFFFFFFFFFFFFF       10
-                //  13  and r10, r11                          3
-                //  16  movabs r11, 0x7FF0000000000000       10
-                //  26  cmp r10, r11                          3
-                //  29  ja nan (rel8 = 94-31 = 63)            2
-                //  31  mov r10, rcx                          3
-                //  34  movabs r11, 0x7FFFFFFFFFFFFFFF       10
-                //  44  and r10, r11                          3
-                //  47  movabs r11, 0x7FF0000000000000       10
-                //  57  cmp r10, r11                          3
-                //  60  ja nan (rel8 = 94-62 = 32)            2
-                //  62  movq xmm0, rax                        5
-                //  67  movq xmm1, rcx                        5
-                //  72  ucomisd xmm0, xmm1                    4
-                //  76  je equal (rel8 = 89-78 = 11)          2
-                //  78  minsd/maxsd xmm0, xmm1                4
-                //  82  movq rax, xmm0                        5
-                //  87  jmp done (rel8 = 104-89 = 15)         2
-                //  89  or/and rax, rcx                       3
-                //  92  jmp done (rel8 = 104-94 = 10)         2
-                //  94  movabs rax, 0x7FF8000000000000       10
-                // 104  <done>
-                const minmax_byte: u8 = if (is_min) 0x5D else 0x5F;
-                const or_and_byte: u8 = if (is_min) 0x09 else 0x21;
-                try code.emitSlice(&.{
-                    0x49, 0x89, 0xC2, // mov r10, rax
-                    0x49, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // movabs r11, 0x7FFF...FF
-                    0x4D, 0x21, 0xDA, // and r10, r11
-                    0x49, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x7F, // movabs r11, 0x7FF0...00
-                    0x4D, 0x39, 0xDA, // cmp r10, r11
-                    0x77, 0x3F, // ja nan (+63)
-                    0x49, 0x89, 0xCA, // mov r10, rcx
-                    0x49, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // movabs r11, 0x7FFF...FF
-                    0x4D, 0x21, 0xDA, // and r10, r11
-                    0x49, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x7F, // movabs r11, 0x7FF0...00
-                    0x4D, 0x39, 0xDA, // cmp r10, r11
-                    0x77, 0x20, // ja nan (+32)
-                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
-                    0x66, 0x48, 0x0F, 0x6E, 0xC9, // movq xmm1, rcx
-                    0x66, 0x0F, 0x2E, 0xC1, // ucomisd xmm0, xmm1
-                    0x74, 0x0B, // je equal (+11)
-                    0xF2, 0x0F, minmax_byte, 0xC1, // min/maxsd xmm0, xmm1
-                    0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
-                    0xEB, 0x0F, // jmp done (+15)
-                    0x48, or_and_byte, 0xC8, // or/and rax, rcx
-                    0xEB, 0x0A, // jmp done (+10)
-                    0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F, // movabs rax, 0x7FF8...00
-                });
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .f_copysign => |bin| {
-            const dest = inst.dest orelse return;
-            const rhs_reg = try useVReg(code, alloc_result, bin.rhs, .rcx);
-            if (rhs_reg != .rcx) try code.movRegReg(.rcx, rhs_reg);
-            const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
-            if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
-            // copysign: magnitude from lhs, sign from rhs. As above, rdx is live.
-            if (inst.type == .f32) {
-                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
-                try code.emitU64(0x000000007FFFFFFF);
-                try code.andRegReg(.rax, .r11);
-                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
-                try code.emitU64(0x0000000080000000);
-                try code.andRegReg(.rcx, .r11);
-            } else {
-                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
-                try code.emitU64(0x7FFFFFFFFFFFFFFF);
-                try code.andRegReg(.rax, .r11);
-                try code.emitSlice(&.{ 0x49, 0xBB }); // mov r11, imm64
-                try code.emitU64(0x8000000000000000);
-                try code.andRegReg(.rcx, .r11);
-            }
-            try code.orRegReg(.rax, .rcx);
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-
-        // ── Float comparisons ─────────────────────────────────────────
-        // Operands are f32/f64 (via inst.type); result is i32 (0 or 1).
-        // Uses UCOMIS[SD] xmm0, xmm1, then SETcc. IEEE-754 unordered
-        // (NaN) rules: eq=0/ne=1 when unordered; lt/gt/le/ge all=0.
-        .f_eq, .f_ne, .f_lt, .f_gt, .f_le, .f_ge => |bin| {
-            const dest = inst.dest orelse return;
-            const rhs_reg = try useVReg(code, alloc_result, bin.rhs, .rcx);
-            if (rhs_reg != .rcx) try code.movRegReg(.rcx, rhs_reg);
-            const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
-            if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
-            if (inst.type == .f32) {
-                try code.movdToXmm(.rax, .rax); // xmm0 = lhs
-                try code.movdToXmm(.rcx, .rcx); // xmm1 = rhs
-                try code.ucomiss(.rax, .rcx);
-            } else {
-                try code.movqToXmm(.rax, .rax);
-                try code.movqToXmm(.rcx, .rcx);
-                try code.ucomisd(.rax, .rcx);
-            }
-            // UCOMIS flags:
-            //   equal     : ZF=1, PF=0, CF=0
-            //   a > b     : ZF=0, PF=0, CF=0
-            //   a < b     : ZF=0, PF=0, CF=1
-            //   unordered : ZF=1, PF=1, CF=1
-            //
-            // SETcc codes: B=2, AE=3, E=4, NE=5, BE=6, A=7, P=A, NP=B
-            switch (inst.op) {
-                .f_eq => {
-                    // ordered AND equal: SETE AND SETNP
-                    try code.setcc(0x4, .rax); // sete al
-                    try code.setcc(0xB, .r11); // setnp r11b
-                    try code.andRegReg(.rax, .r11);
-                },
-                .f_ne => {
-                    // unordered OR not-equal: SETNE OR SETP
-                    try code.setcc(0x5, .rax); // setne al
-                    try code.setcc(0xA, .r11); // setp r11b
-                    try code.orRegReg(.rax, .r11);
-                },
-                .f_lt => {
-                    // ordered AND below: SETB AND SETNP
-                    try code.setcc(0x2, .rax); // setb al
-                    try code.setcc(0xB, .r11); // setnp r11b
-                    try code.andRegReg(.rax, .r11);
-                },
-                .f_gt => {
-                    // above (already excludes unordered): SETA
-                    try code.setcc(0x7, .rax); // seta al
-                },
-                .f_le => {
-                    // ordered AND below-or-equal: SETBE AND SETNP
-                    try code.setcc(0x6, .rax); // setbe al
-                    try code.setcc(0xB, .r11); // setnp r11b
-                    try code.andRegReg(.rax, .r11);
-                },
-                .f_ge => {
-                    // above-or-equal (excludes unordered): SETAE
-                    try code.setcc(0x3, .rax); // setae al
-                },
-                else => unreachable,
-            }
-            try code.movzxByte(.rax, .rax);
-            // Result is i32; explicitly force i32 write (inst.type is the
-            // operand float type, not the result type).
-            try writeDefTyped(code, alloc_result, dest, .rax, .i32);
-        },
-
-        // ── Int/Float conversions ─────────────────────────────────────
-        .trunc_f32_s, .trunc_f64_s => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            const is_f32 = (inst.op == .trunc_f32_s);
-            if (is_f32) {
-                try code.movdToXmm(.rax, .rax);
-            } else {
-                try code.movqToXmm(.rax, .rax);
-            }
-            try emitTruncRangeCheck(code, inst.type == .i32, true, is_f32);
-            // Use the dest-width form so 32-bit trunc fills only EAX (and the
-            // upper 32 bits don't carry stale signed bits across writeDefTyped).
-            if (inst.type == .i32) {
-                if (is_f32) try code.cvttss2si32(.rax, .rax) else try code.cvttsd2si32(.rax, .rax);
-            } else {
-                if (is_f32) try code.cvttss2si(.rax, .rax) else try code.cvttsd2si(.rax, .rax);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .trunc_f32_u, .trunc_f64_u => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            const is_f32 = (inst.op == .trunc_f32_u);
-            if (is_f32) {
-                try code.movdToXmm(.rax, .rax);
-            } else {
-                try code.movqToXmm(.rax, .rax);
-            }
-            try emitTruncRangeCheck(code, inst.type == .i32, false, is_f32);
-            if (inst.type == .i32) {
-                // Unsigned i32 fits in signed i64; use 64-bit cvtt then truncate.
-                if (is_f32) try code.cvttss2si(.rax, .rax) else try code.cvttsd2si(.rax, .rax);
-            } else {
-                // Unsigned i64: split at 2^63. If src < 2^63 direct; else subtract
-                // 2^63, convert, then add back.
-                const split_bits: u64 = if (is_f32) 0x5F000000 else 0x43E0000000000000;
-                if (is_f32) {
-                    try code.movRegImm32(.r11, @bitCast(@as(u32, @truncate(split_bits))));
-                    try code.movdToXmm(.rcx, .r11);
-                    try code.ucomiss(.rax, .rcx);
-                } else {
-                    try code.movRegImm64(.r11, split_bits);
-                    try code.movqToXmm(.rcx, .r11);
-                    try code.ucomisd(.rax, .rcx);
-                }
-                // JB = src < 2^63 -> direct convert
-                try code.emitSlice(&.{ 0x0F, 0x82 });
-                const direct_patch = code.len();
-                try code.emitI32(0);
-                // High range: subtract 2^63, convert, add back
-                if (is_f32) {
-                    try code.subss(.rax, .rcx);
-                    try code.cvttss2si(.rax, .rax);
-                } else {
-                    try code.subsd(.rax, .rcx);
-                    try code.cvttsd2si(.rax, .rax);
-                }
-                try code.movRegImm64(.r11, 0x8000000000000000);
-                try code.addRegReg(.rax, .r11);
-                try code.emitSlice(&.{0xE9}); // JMP done
-                const done_patch = code.len();
-                try code.emitI32(0);
-                const direct_off = code.len();
-                if (is_f32) try code.cvttss2si(.rax, .rax) else try code.cvttsd2si(.rax, .rax);
-                code.patchI32(direct_patch, @intCast(@as(i64, @intCast(direct_off)) - @as(i64, @intCast(direct_patch + 4))));
-                const done_off = code.len();
-                code.patchI32(done_patch, @intCast(@as(i64, @intCast(done_off)) - @as(i64, @intCast(done_patch + 4))));
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .trunc_sat_f32_s, .trunc_sat_f64_s, .trunc_sat_f32_u, .trunc_sat_f64_u => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-
-            const is_f32 = (inst.op == .trunc_sat_f32_s or inst.op == .trunc_sat_f32_u);
-            const is_signed = (inst.op == .trunc_sat_f32_s or inst.op == .trunc_sat_f64_s);
-            const dst_is_i32 = (inst.type == .i32);
-
-            // Move source to xmm0
-            if (is_f32) try code.movdToXmm(.rax, .rax) else try code.movqToXmm(.rax, .rax);
-
-            // ── NaN check ──
-            // ucomis* sets PF=1 if unordered (NaN). NaN -> result = 0.
-            if (is_f32) try code.ucomiss(.rax, .rax) else try code.ucomisd(.rax, .rax);
-            try code.emitSlice(&.{ 0x0F, 0x8A }); // JP rel32
-            const nan_patch = code.len();
-            try code.emitI32(0);
-
-            // ── Lower bound check: if src < MIN_F  -> saturate to MIN_INT ──
-            // Compute MIN_F bits depending on (dst_is_i32, is_signed, is_f32).
-            // For unsigned: MIN_F = 0.0 (any 0-or-negative -> 0).
-            const min_f_bits: u64 = if (is_signed) blk: {
-                if (dst_is_i32) {
-                    // INT32_MIN = -2147483648.0
-                    break :blk if (is_f32) @as(u64, 0xCF000000) else @as(u64, 0xC1E0000000000000);
-                } else {
-                    // INT64_MIN = -9223372036854775808.0
-                    break :blk if (is_f32) @as(u64, 0xDF000000) else @as(u64, 0xC3E0000000000000);
-                }
-            } else 0; // 0.0 for unsigned
-
-            // Load MIN_F into xmm1 via R11
-            if (is_f32) {
-                try code.movRegImm32(.r11, @bitCast(@as(u32, @truncate(min_f_bits))));
-                try code.movdToXmm(.rcx, .r11);
-            } else {
-                try code.movRegImm64(.r11, min_f_bits);
-                try code.movqToXmm(.rcx, .r11);
-            }
-            // For signed, use UCOMIS; src < MIN_F if CF=1 -> JB
-            // For unsigned, src <= 0 -> JBE saturates to 0.
-            if (is_f32) try code.ucomiss(.rax, .rcx) else try code.ucomisd(.rax, .rcx);
-            try code.emitSlice(&.{ 0x0F, if (is_signed) @as(u8, 0x82) else @as(u8, 0x86) }); // JB / JBE rel32
-            const min_patch = code.len();
-            try code.emitI32(0);
-
-            // ── Upper bound check: if src >= MAX_BOUND_F -> saturate to MAX_INT ──
-            // MAX_BOUND_F is the smallest float >= the *exclusive* upper bound,
-            // i.e. (MAX_INT + 1) as a float, since MAX_INT itself isn't usually
-            // exactly representable.
-            const max_bound_bits: u64 = if (is_signed) blk: {
-                if (dst_is_i32) {
-                    // 2^31 = 2147483648.0
-                    break :blk if (is_f32) @as(u64, 0x4F000000) else @as(u64, 0x41E0000000000000);
-                } else {
-                    // 2^63 = 9223372036854775808.0
-                    break :blk if (is_f32) @as(u64, 0x5F000000) else @as(u64, 0x43E0000000000000);
-                }
-            } else blk: {
-                if (dst_is_i32) {
-                    // 2^32 = 4294967296.0
-                    break :blk if (is_f32) @as(u64, 0x4F800000) else @as(u64, 0x41F0000000000000);
-                } else {
-                    // 2^64 = 18446744073709551616.0
-                    break :blk if (is_f32) @as(u64, 0x5F800000) else @as(u64, 0x43F0000000000000);
-                }
-            };
-            if (is_f32) {
-                try code.movRegImm32(.r11, @bitCast(@as(u32, @truncate(max_bound_bits))));
-                try code.movdToXmm(.rcx, .r11);
-            } else {
-                try code.movRegImm64(.r11, max_bound_bits);
-                try code.movqToXmm(.rcx, .r11);
-            }
-            if (is_f32) try code.ucomiss(.rax, .rcx) else try code.ucomisd(.rax, .rcx);
-            // JAE = src >= MAX_BOUND -> saturate to MAX
-            try code.emitSlice(&.{ 0x0F, 0x83 });
-            const max_patch = code.len();
-            try code.emitI32(0);
-
-            // ── Normal conversion ──
-            if (!is_signed and !dst_is_i32) {
-                // Unsigned 64-bit trunc: cvttsx2si is signed, so split at 2^63.
-                // We've already verified 0 <= src < 2^64.
-                // If src >= 2^63: subtract 2^63, cvttsx2si, add back 2^63.
-                const split_bits: u64 = if (is_f32) 0x5F000000 else 0x43E0000000000000;
-                if (is_f32) {
-                    try code.movRegImm32(.r11, @bitCast(@as(u32, @truncate(split_bits))));
-                    try code.movdToXmm(.rcx, .r11);
-                    try code.ucomiss(.rax, .rcx);
-                } else {
-                    try code.movRegImm64(.r11, split_bits);
-                    try code.movqToXmm(.rcx, .r11);
-                    try code.ucomisd(.rax, .rcx);
-                }
-                // JB = src < 2^63 -> direct convert
-                try code.emitSlice(&.{ 0x0F, 0x82 });
-                const direct_patch = code.len();
-                try code.emitI32(0);
-                // High range: subtract 2^63, convert, add back
-                if (is_f32) {
-                    try code.subss(.rax, .rcx);
-                    try code.cvttss2si(.rax, .rax);
-                } else {
-                    try code.subsd(.rax, .rcx);
-                    try code.cvttsd2si(.rax, .rax);
-                }
-                try code.movRegImm64(.r11, 0x8000000000000000);
-                try code.addRegReg(.rax, .r11);
-                try code.emitSlice(&.{0xE9}); // JMP done
-                const u64_done_patch = code.len();
-                try code.emitI32(0);
-                // Direct path
-                const direct_off = code.len();
-                if (is_f32) try code.cvttss2si(.rax, .rax) else try code.cvttsd2si(.rax, .rax);
-                code.patchI32(direct_patch, @intCast(@as(i64, @intCast(direct_off)) - @as(i64, @intCast(direct_patch + 4))));
-                const u64_done_off = code.len();
-                code.patchI32(u64_done_patch, @intCast(@as(i64, @intCast(u64_done_off)) - @as(i64, @intCast(u64_done_patch + 4))));
-            } else if (dst_is_i32) {
-                if (is_signed) {
-                    // Signed i32: 32-bit cvtt; bound-check already ensured in-range.
-                    if (is_f32) try code.cvttss2si32(.rax, .rax) else try code.cvttsd2si32(.rax, .rax);
-                } else {
-                    // Unsigned i32 in [0, 2^32): use 64-bit signed cvt (fits in
-                    // positive i63), then low 32 bits are the unsigned result.
-                    if (is_f32) try code.cvttss2si(.rax, .rax) else try code.cvttsd2si(.rax, .rax);
-                }
-            } else {
-                // Signed i64
-                if (is_f32) try code.cvttss2si(.rax, .rax) else try code.cvttsd2si(.rax, .rax);
-            }
-            try code.emitSlice(&.{0xE9}); // JMP done
-            const done_patch = code.len();
-            try code.emitI32(0);
-
-            // ── NaN landing: result = 0 ──
-            const nan_off = code.len();
-            try code.xorReg32(.rax);
-            try code.emitSlice(&.{0xE9});
-            const nan_done_patch = code.len();
-            try code.emitI32(0);
-
-            // ── Underflow landing: result = MIN_INT ──
-            const min_off = code.len();
-            if (!is_signed) {
-                // unsigned -> 0
-                try code.xorReg32(.rax);
-            } else if (dst_is_i32) {
-                try code.movRegImm32(.rax, @bitCast(@as(u32, 0x80000000)));
-            } else {
-                try code.movRegImm64(.rax, 0x8000000000000000);
-            }
-            try code.emitSlice(&.{0xE9});
-            const min_done_patch = code.len();
-            try code.emitI32(0);
-
-            // ── Overflow landing: result = MAX_INT ──
-            const max_off = code.len();
-            if (!is_signed) {
-                if (dst_is_i32) try code.movRegImm32(.rax, @bitCast(@as(u32, 0xFFFFFFFF))) else try code.movRegImm64(.rax, 0xFFFFFFFFFFFFFFFF);
-            } else if (dst_is_i32) {
-                try code.movRegImm32(.rax, 0x7FFFFFFF);
-            } else {
-                try code.movRegImm64(.rax, 0x7FFFFFFFFFFFFFFF);
-            }
-
-            // ── done ──
-            const done_off = code.len();
-
-            code.patchI32(nan_patch, @intCast(@as(i64, @intCast(nan_off)) - @as(i64, @intCast(nan_patch + 4))));
-            code.patchI32(min_patch, @intCast(@as(i64, @intCast(min_off)) - @as(i64, @intCast(min_patch + 4))));
-            code.patchI32(max_patch, @intCast(@as(i64, @intCast(max_off)) - @as(i64, @intCast(max_patch + 4))));
-            code.patchI32(done_patch, @intCast(@as(i64, @intCast(done_off)) - @as(i64, @intCast(done_patch + 4))));
-            code.patchI32(nan_done_patch, @intCast(@as(i64, @intCast(done_off)) - @as(i64, @intCast(nan_done_patch + 4))));
-            code.patchI32(min_done_patch, @intCast(@as(i64, @intCast(done_off)) - @as(i64, @intCast(min_done_patch + 4))));
-
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
         .convert_s, .convert_u => {
             // Legacy ops, no longer emitted by the frontend (replaced by
             // .convert_i32_s/.convert_i64_s/.convert_i32_u/.convert_i64_u).
-        },
-        .convert_i32_s => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            // Use 32-bit CVTSI2S{S,D} so the source register is interpreted as a
-            // signed dword (so e.g. 0xFFFFFFFF -> -1.0, not 4294967295.0).
-            if (inst.type == .f32) {
-                try code.cvtsi2ss32(.rax, .rax);
-                try code.movdFromXmm(.rax, .rax);
-            } else {
-                try code.cvtsi2sd32(.rax, .rax);
-                try code.movqFromXmm(.rax, .rax);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .convert_i64_s => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            if (inst.type == .f32) {
-                try code.cvtsi2ss(.rax, .rax);
-                try code.movdFromXmm(.rax, .rax);
-            } else {
-                try code.cvtsi2sd(.rax, .rax);
-                try code.movqFromXmm(.rax, .rax);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .convert_i32_u => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            // Zero-extend low 32 bits to 64 bits via 32-bit move into eax, then use signed 64-bit conversion.
-            try code.movRegReg32(.rax, src_reg);
-            if (inst.type == .f32) {
-                try code.cvtsi2ss(.rax, .rax);
-                try code.movdFromXmm(.rax, .rax);
-            } else {
-                try code.cvtsi2sd(.rax, .rax);
-                try code.movqFromXmm(.rax, .rax);
-            }
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .convert_i64_u => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-
-            // Check if value >= 2^63 (sign bit set)
-            try code.testRegReg(.rax, .rax);
-            try code.emitSlice(&.{ 0x0F, 0x88 }); // JS rel32 (jump if sign bit set)
-            const large_patch = code.len();
-            try code.emitI32(0);
-
-            // Small path (< 2^63): treat as signed — cvtsi2s{s,d} is correct
-            if (inst.type == .f32) {
-                try code.cvtsi2ss(.rax, .rax);
-                try code.movdFromXmm(.rax, .rax);
-            } else {
-                try code.cvtsi2sd(.rax, .rax);
-                try code.movqFromXmm(.rax, .rax);
-            }
-            try code.emitSlice(&.{0xE9}); // JMP done
-            const done_patch = code.len();
-            try code.emitI32(0);
-
-            // Large path (>= 2^63): shift right by 1, convert, then multiply by 2
-            const large_off = code.len();
-            try code.movRegReg(.rcx, .rax); // save original
-            try code.emitSlice(&.{ 0x48, 0xD1, 0xE8 }); // shr rax, 1
-            // Preserve low bit: OR with original & 1
-            try code.andRegImm32(.rcx, 1); // rcx = original & 1
-            try code.orRegReg(.rax, .rcx); // rax = (original >> 1) | (original & 1)
-            if (inst.type == .f32) {
-                try code.cvtsi2ss(.rax, .rax);
-                try code.addss(.rax, .rax); // multiply by 2
-                try code.movdFromXmm(.rax, .rax);
-            } else {
-                try code.cvtsi2sd(.rax, .rax);
-                try code.addsd(.rax, .rax); // multiply by 2
-                try code.movqFromXmm(.rax, .rax);
-            }
-            const done_off = code.len();
-
-            code.patchI32(large_patch, @intCast(@as(i64, @intCast(large_off)) - @as(i64, @intCast(large_patch + 4))));
-            code.patchI32(done_patch, @intCast(@as(i64, @intCast(done_off)) - @as(i64, @intCast(done_patch + 4))));
-
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .demote_f64 => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            try code.movqToXmm(.rax, .rax);
-            try code.cvtsd2ss(.rax, .rax);
-            try code.movdFromXmm(.rax, .rax);
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
-        },
-        .promote_f32 => |vreg| {
-            const dest = inst.dest orelse return;
-            const src_reg = try useVReg(code, alloc_result, vreg, .rax);
-            if (src_reg != .rax) try code.movRegReg(.rax, src_reg);
-            try code.movdToXmm(.rax, .rax);
-            try code.cvtss2sd(.rax, .rax);
-            try code.movqFromXmm(.rax, .rax);
-            try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
         },
 
         // ── Atomics ────────────────────────────────────────────────
@@ -7572,10 +6862,8 @@ fn compileInstRA(
         // ── Stubs for ops not commonly hit ────────────────────────────
         // Phi must be lowered before codegen.
         .phi => unreachable,
-        .parallel_copy => |pairs| {
-            // The scalar pairs were emitted as a `gpr_split` edit.
-            if (simd_ctx) |sc| try simd_abi.emitV128ParallelCopy(code, pairs, sc.v128_alloc);
-        },
+        // Emitted as edits by the allocator of each register bank.
+        .parallel_copy => {},
 
         // #672 commit 4: AOT exception-handling ops on x86_64.
         //   try_table_begin / try_table_end emit no machine code; the
@@ -10571,7 +9859,9 @@ test "#798 x86_64: integer comparison folds immediate rhs and fuses across paral
     defer suppress.deinit();
     try std.testing.expect(suppress.contains(v_limit));
 
-    var fused = try buildFusedCmpBrIf(&func, &suppress, allocator);
+    var fused_selects = std.AutoHashMap(ir.VReg, fp_lower.SelectFusion).init(allocator);
+    defer fused_selects.deinit();
+    var fused = try buildFusedCmpBrIf(&func, &fused_selects, allocator);
     defer fused.deinit();
     try std.testing.expectEqual(@as(?u4, 0xC), fused.get(v_cond));
 
@@ -10629,7 +9919,9 @@ test "#798 x86_64: fuses single-use comparison into select via CMOVcc across RFL
     defer const_vals.deinit();
     var suppress = try buildIconstSuppress(&func, &const_vals, allocator);
     defer suppress.deinit();
-    var fused = try buildFusedCmpBrIf(&func, &suppress, allocator);
+    var fused_selects = std.AutoHashMap(ir.VReg, fp_lower.SelectFusion).init(allocator);
+    defer fused_selects.deinit();
+    var fused = try buildFusedCmpBrIf(&func, &fused_selects, allocator);
     defer fused.deinit();
     try std.testing.expectEqual(@as(?u4, 0xC), fused.get(v_cond));
 
@@ -11059,6 +10351,9 @@ test "VmCtx layout: call-free loop localizes call-spanning outer VRegs into regi
 
 test {
     _ = simd;
+    _ = fp_emit;
+    _ = @import("fp_lower_test.zig");
+    _ = fp_regs;
 }
 
 test {

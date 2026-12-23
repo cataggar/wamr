@@ -1,4 +1,5 @@
-//! x86-64 GPR allocation with block-local live-range splitting.
+//! x86-64 register allocation with block-local live-range splitting, run once
+//! for the GPRs and once for the XMM registers.
 //!
 //! x86-64 has fewer allocatable registers than hot integer kernels have live
 //! values, so an allocator that gives a value one location for its whole
@@ -209,6 +210,8 @@ const Planner = struct {
     /// Where a register-homed value with one definition is defined, and
     /// whether that definition also writes its slot.
     save_point: []SavePoint,
+    /// Values with a register home that crosses calls in a single block.
+    save_late: []bool,
     pinned: []u32,
     view: []View,
     initial: []View,
@@ -270,6 +273,7 @@ const Planner = struct {
             .next_use = try filled(a, u32, n_vregs, dead),
             .clean = try filled(a, bool, n_vregs, false),
             .save_point = try filled(a, SavePoint, n_vregs, .{}),
+            .save_late = try filled(a, bool, n_vregs, false),
             .pinned = try filled(a, u32, n_vregs, 0),
             .view = try filled(a, View, n_vregs, .unset),
             .initial = try filled(a, View, n_vregs, .unset),
@@ -549,21 +553,51 @@ const Planner = struct {
         return @as(usize, r) * self.in.block_order.len + oi;
     }
 
-    fn conflicts(self: *const Planner, r: u8, runs: []const Run, segs: []const Segment) bool {
+    const Conflict = struct {
+        /// Taken by another value, or destroyed in a bank that does not split
+        /// homes at calls.
+        blocked: bool = false,
+        /// Times an instruction on the way destroys the register, by block, and
+        /// the cost of saving and restoring it there.
+        crossed: u32 = 0,
+        cost: f32 = 0,
+    };
+
+    fn conflict(self: *const Planner, r: u8, runs: []const Run, segs: []const Segment) Conflict {
+        var result: Conflict = .{};
         for (runs) |run| {
             const heads = self.busy_head[self.headIndex(r, run.first) .. self.headIndex(r, run.last) + 1];
-            if (!std.mem.allEqual(u32, heads, none)) return true;
-        }
-        for (segs) |s| {
-            var i = self.busy_head[self.headIndex(r, s.order)];
-            while (i != none) {
-                const b = self.busy.items[i];
-                if (b.from >= s.to) break;
-                if (b.to > s.from) return true;
-                i = b.next;
+            if (std.mem.allEqual(u32, heads, none)) continue;
+            for (heads, run.first..) |head, order| {
+                self.addConflict(&result, head, .{ .order = @intCast(order), .from = 0, .to = none });
+                if (result.blocked) return result;
             }
         }
-        return false;
+        for (segs) |s| {
+            self.addConflict(&result, self.busy_head[self.headIndex(r, s.order)], s);
+            if (result.blocked) return result;
+        }
+        return result;
+    }
+
+    fn addConflict(self: *const Planner, result: *Conflict, head: u32, s: Segment) void {
+        var crossed = false;
+        var i = head;
+        while (i != none) {
+            const b = self.busy.items[i];
+            if (b.from >= s.to) break;
+            if (b.to > s.from) {
+                if (b.owner != none or !self.env.split_homes_at_calls) {
+                    result.blocked = true;
+                    return;
+                }
+                crossed = true;
+            }
+            i = b.next;
+        }
+        if (!crossed) return;
+        result.crossed += 1;
+        result.cost += 2 * self.freq[s.order];
     }
 
     fn occupyHome(self: *Planner, r: u8, oi: u32, from: u32, to: u32, who: u32) !void {
@@ -661,6 +695,10 @@ const Planner = struct {
     fn pickHome(self: *Planner, g: Global, runs: []const Run, segs: []const Segment, related: []const Affinity.Edge) ?u8 {
         var best: ?u8 = null;
         var best_score: f32 = 0;
+        // The same among registers destroyed on the way.
+        var split: ?u8 = null;
+        var split_score: f32 = 0;
+        var split_once = false;
         var m = self.allowed;
         while (m != 0) : (m &= m - 1) {
             const r: u8 = @intCast(@ctz(m));
@@ -674,11 +712,20 @@ const Planner = struct {
                 if (h == .reg and h.reg == r) score += e.weight;
             }
             if (score <= best_score) continue;
-            if (self.conflicts(r, runs, segs)) continue;
+            const c = self.conflict(r, runs, segs);
+            if (c.blocked) continue;
+            if (c.crossed > 0) {
+                if (score <= split_score or g.benefit <= c.cost) continue;
+                split = r;
+                split_score = score;
+                split_once = c.crossed == 1;
+                continue;
+            }
             best = r;
             best_score = score;
         }
-        return best;
+        self.save_late[g.vreg] = best == null and split_once;
+        return best orelse split;
     }
 
     const Affinity = struct {
@@ -907,7 +954,11 @@ const Planner = struct {
         if (!self.is_const[v] and !self.clean[v]) {
             self.acquireSlot(v, .before);
             const save = &self.save_point[v];
-            if (save.pos != none and self.freq[save.order] <= self.freq[self.order]) {
+            const defined = if (save.pos != none) self.freq[save.order] else 0;
+            const here = self.freq[self.order];
+            // With only one block to save it in, this one may be skipped on
+            // paths that reach the definition.
+            if (save.pos != none and (defined < here or (defined == here and !self.save_late[v]))) {
                 // Saving once where it is defined covers every eviction.
                 save.saved = true;
                 try self.saves.append(self.a, .{ .seq = 2 * save.pos + 1, .vreg = v, .op = .{
@@ -1087,7 +1138,8 @@ const Planner = struct {
             try self.edits.append(self.a, .{ .seq = seq, .vreg = v, .op = .{ .remat = r } });
             return self.setView(v, .{ .reg = r }, seq);
         }
-        var choice = self.chooseFree(v, self.wantedUntil(v), .{ .avoid = avoid, .new_callee_saved = false });
+        const hint = if (self.env.split_homes_at_calls and self.homedInReg(v)) self.home[v].reg else null;
+        var choice = self.chooseFree(v, self.wantedUntil(v), .{ .avoid = avoid, .hint = hint, .new_callee_saved = false });
         if (choice) |r| if (self.nextBusy(r, v, 4 * self.pos + 2) < 4 * next) {
             choice = null;
         };
