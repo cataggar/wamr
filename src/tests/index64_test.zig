@@ -6,10 +6,11 @@
 const std = @import("std");
 const wamr = @import("wamr");
 
+const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
 const expectModesPass = @import("trap_order_test.zig").expectModesPass;
 
 test "memory64: loads and stores keep all address bits" {
-    try expectModesPass(&.{.interp}, std.testing.allocator, "memory64-access",
+    try expectScriptPasses("memory64-access",
         \\(module
         \\  (memory i64 1 1)
         \\  (func (export "load") (param i64) (result i64) (i64.load (local.get 0)))
@@ -49,7 +50,7 @@ test "memory64: loads and stores keep all address bits" {
 }
 
 test "memory64: vectors, sizes and bulk operations keep all bits" {
-    try expectModesPass(&.{.interp}, std.testing.allocator, "memory64-bulk",
+    try expectScriptPasses("memory64-bulk",
         \\(module
         \\  (memory i64 1 3)
         \\  (data $d "abcd")
@@ -96,7 +97,7 @@ test "memory64: atomics keep all address bits" {
     //       (memory.atomic.notify (local.get 0) (i32.const 1)))
     //     (func (export "wait") (param i64) (result i32)
     //       (memory.atomic.wait64 offset=8 (local.get 0) (i64.const 1) (i64.const 0))))
-    try expectModesPass(&.{.interp}, std.testing.allocator, "memory64-atomics",
+    try expectScriptPasses("memory64-atomics",
         \\(module binary
         \\  "\00\61\73\6d\01\00\00\00\01\0f\03\60\01\7e\01\7e\60\01\7e\00\60\01\7e\01\7f\03\06\05\00\01\00\02"
         \\  "\02\05\04\01\07\01\01\07\26\05\04\6c\6f\61\64\00\00\05\73\74\6f\72\65\00\01\03\61\64\64\00\02\06"
@@ -134,7 +135,7 @@ test "static offsets must fit the address type of the memory" {
 }
 
 test "table64: indices keep all bits" {
-    try expectModesPass(&.{.interp}, std.testing.allocator, "table64",
+    try expectScriptPasses("table64",
         \\(module
         \\  (type $f (func (result i32)))
         \\  (table $t i64 2 5 funcref)
@@ -191,9 +192,42 @@ test "compiled code takes element offsets and maxima of 64 bits" {
         \\  (table $t i64 3 0x100000001 funcref)
         \\  (func $seven (result i32) (i32.const 7))
         \\  (elem (table $t) (i64.const 1) func $seven)
-        \\  (func (export "call") (param i64) (result i32) (call_indirect $t (type $f) (local.get 0))))
+        \\  (func (export "call") (param i64) (result i32) (call_indirect $t (type $f) (local.get 0)))
+        \\  (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0))))
         \\(assert_return (invoke "call" (i64.const 1)) (i32.const 7))
         \\(assert_trap (invoke "call" (i64.const 0)) "uninitialized element")
         \\(assert_trap (invoke "call" (i64.const 3)) "undefined element")
+        \\(assert_return (invoke "grow" (i64.const 1)) (i64.const 1))
+    );
+}
+
+test "memory64: active segments with 64-bit offsets" {
+    try expectScriptPasses("memory64-segments",
+        \\(module
+        \\  (memory i64 1)
+        \\  (table $t i64 3 funcref)
+        \\  (type $f (func (result i32)))
+        \\  (global $g i64 (i64.const 1))
+        \\  (func $seven (type $f) (i32.const 7))
+        \\  (data (i64.const 2) "a")
+        \\  (data (global.get $g) "b")
+        \\  (elem (table $t) (i64.const 2) func $seven)
+        \\  (func (export "load") (result i32) (i32.load (i64.const 0)))
+        \\  (func (export "call") (result i32) (call_indirect $t (type $f) (i64.const 2))))
+        \\(assert_return (invoke "load") (i32.const 0x616200))
+        \\(assert_return (invoke "call") (i32.const 7))
+        \\(assert_trap (module (memory i64 1) (data (i64.const 0x100000000) "a")) "out of bounds memory access")
+    );
+}
+
+test "memory64: the last page below 4 GiB cannot be allocated" {
+    // An address beyond 32 bits is compiled as one in that page.
+    try expectScriptPasses("memory64-last-page",
+        \\(module
+        \\  (memory i64 1)
+        \\  (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0)))
+        \\  (func (export "load") (param i64) (result i32) (i32.load8_u (local.get 0))))
+        \\(assert_return (invoke "grow" (i64.const 65535)) (i64.const -1))
+        \\(assert_trap (invoke "load" (i64.const 0x100000000)) "out of bounds memory access")
     );
 }

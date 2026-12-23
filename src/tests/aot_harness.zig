@@ -1043,6 +1043,7 @@ fn compileToAot(
             .min_pages = std.math.lossyCast(u32, mem.limits.min),
             .max_pages = if (mem.limits.max) |m| std.math.lossyCast(u32, m) else null,
             .is_shared = mem.is_shared,
+            .is_memory64 = mem.is_memory64,
         });
     }
 

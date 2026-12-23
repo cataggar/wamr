@@ -211,7 +211,6 @@ test "offsets keep 64 bits" {
 test "initializers of the wrong type are refused" {
     inline for (.{
         "(memory i64 1) (data (offset (i32.add (i32.const 1) (i32.const 2))) \"x\")",
-        "(memory i64 1) (global $g i64 (i64.const 0x100000005)) (data (global.get $g) \"x\")",
         "(memory 1) (data (i64.const 1) \"x\")",
         "(memory 1) (data (offset (i64.add (i64.const 1) (i64.const 1))) \"x\")",
         "(memory 1) (global $g i64 (i64.const 1)) (data (global.get $g) \"x\")",
@@ -444,7 +443,6 @@ test "initializers that cannot be computed are refused" {
         .{ error.CoreCompileFailed, "(import \"e\" \"g\" (global $g (mut i32))) (memory 1) (data (offset (i32.add (global.get $g) (i32.const 1))) \"x\")" },
         .{ error.CoreCompileFailed, "(import \"e\" \"g\" (global $g (mut i32))) (table 1 funcref) (func $f) (elem (offset (i32.add (global.get $g) (i32.const 1))) func $f)" },
         .{ error.CoreCompileFailed, "(import \"e\" \"g\" (global $g (mut i32))) (global i32 (i32.sub (global.get $g) (i32.const 1)))" },
-        .{ error.UnsupportedDataSegmentOffset, "(memory i64 1) (data (i64.const 0) \"x\")" },
         .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"r\" (global $r funcref)) (global funcref (global.get $r))" },
         .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"a\" (global $a i32)) (global i32 (i32.mul (global.get $a) (global.get $a)))" },
         .{ error.UnsupportedTableInitializer, "(import \"e\" \"r\" (global $r funcref)) (table 1 funcref (global.get $r))" },

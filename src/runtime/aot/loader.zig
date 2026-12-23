@@ -671,10 +671,12 @@ fn parseMemorySection(reader: *BinaryReader, module: *AotModule, allocator: std.
         const min_pages = try reader.readU32Le();
         const has_max = try reader.readByte();
         const max_pages: ?u64 = if (has_max != 0) @as(u64, try reader.readU32Le()) else null;
-        const is_shared = (try reader.readByte()) != 0;
+        const flags = try reader.readByte();
+        if (flags > 3) return error.InvalidSection;
         memory.* = .{
             .limits = .{ .min = min_pages, .max = max_pages },
-            .is_shared = is_shared,
+            .is_shared = flags & 1 != 0,
+            .is_memory64 = flags & 2 != 0,
         };
     }
     module.memories = mem_types;

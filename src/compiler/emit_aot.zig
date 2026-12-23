@@ -121,6 +121,7 @@ pub const MemoryEntry = struct {
     min_pages: u32,
     max_pages: ?u32,
     is_shared: bool = false,
+    is_memory64: bool = false,
 };
 
 pub const TableEntry = struct {
@@ -336,7 +337,7 @@ pub fn emit(
                 } else {
                     try tmp.append(allocator, 0);
                 }
-                try tmp.append(allocator, if (mem.is_shared) 1 else 0);
+                try tmp.append(allocator, @as(u8, @intFromBool(mem.is_shared)) | @as(u8, @intFromBool(mem.is_memory64)) << 1);
             }
             try emitSection(allocator, &buf, 9, tmp.items);
         }
@@ -746,6 +747,7 @@ test "emit: memory section round-trip" {
     const mem_entries = [_]MemoryEntry{
         .{ .min_pages = 2, .max_pages = null },
         .{ .min_pages = 1, .max_pages = 256, .is_shared = true },
+        .{ .min_pages = 1, .max_pages = null, .is_memory64 = true },
     };
     const data = try emit(allocator, &.{}, &.{}, &.{}, .{}, null, null, &mem_entries, null, null, null, null, null, null, null, null);
     defer allocator.free(data);
@@ -753,12 +755,15 @@ test "emit: memory section round-trip" {
     const module = try aot_loader.load(data, allocator);
     defer aot_loader.unload(&module, allocator);
 
-    try std.testing.expectEqual(@as(usize, 2), module.memories.len);
+    try std.testing.expectEqual(@as(usize, 3), module.memories.len);
     try std.testing.expectEqual(@as(u64, 2), module.memories[0].limits.min);
     try std.testing.expect(module.memories[0].limits.max == null);
     try std.testing.expectEqual(@as(u64, 1), module.memories[1].limits.min);
     try std.testing.expectEqual(@as(u64, 256), module.memories[1].limits.max.?);
     try std.testing.expect(module.memories[1].is_shared);
+    try std.testing.expect(!module.memories[1].is_memory64);
+    try std.testing.expect(module.memories[2].is_memory64);
+    try std.testing.expect(!module.memories[2].is_shared);
 }
 
 test "emit: locally-defined table section round-trip (#681)" {

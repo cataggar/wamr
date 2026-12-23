@@ -243,8 +243,6 @@ pub const Values = struct {
     pub fn dataEntry(self: Values, segment: types.DataSegment) error{ OutOfMemory, UnsupportedDataSegmentOffset }!emit_aot.DataSegmentEntry {
         if (segment.is_passive) return .{ .memory_idx = segment.memory_idx, .offset = .passive, .data = segment.data };
         const memory = definition(self.module, .memory, segment.memory_idx) orelse return error.UnsupportedDataSegmentOffset;
-        // Compiled code does not look at the upper half of an address yet.
-        if (memory.is_memory64) return error.UnsupportedDataSegmentOffset;
         const offset = try self.offsetEntry(segment.offset, memory.is_memory64) orelse return error.UnsupportedDataSegmentOffset;
         return .{ .memory_idx = segment.memory_idx, .offset = offset, .data = segment.data };
     }

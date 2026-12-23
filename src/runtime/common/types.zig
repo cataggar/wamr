@@ -643,11 +643,9 @@ pub const MemoryInstance = struct {
         allocator: std.mem.Allocator,
     ) shared_memory.CreateError!*MemoryInstance {
         if (!mem_type.is_shared) return error.InvalidLimits;
-        const max_u64 = mem_type.limits.max orelse return error.InvalidLimits;
-        if (mem_type.limits.min > max_u64 or max_u64 > max_addressable_pages)
+        const max_pages = @import("memory_limits.zig").maxSharedPages(mem_type) orelse
             return error.InvalidLimits;
         const initial_pages: u32 = @intCast(mem_type.limits.min);
-        const max_pages: u32 = @intCast(max_u64);
         const control = try shared_memory.Control.create(initial_pages, max_pages, allocator);
         errdefer {
             std.debug.assert(control.release());
