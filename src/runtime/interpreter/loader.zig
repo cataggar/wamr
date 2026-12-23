@@ -52,7 +52,6 @@ pub const LoadError = error{
     UndeclaredFuncRef,
     ImmutableArray,
     InvalidArrayElemType,
-    AtomicMemoryNotShared,
 };
 
 /// A streaming reader over the Wasm binary.

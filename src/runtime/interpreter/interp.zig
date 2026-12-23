@@ -86,6 +86,7 @@ pub const TrapError = error{
     UnknownFunction,
     UnknownOpcode,
     UnalignedAtomicAccess,
+    ExpectedSharedMemory,
     ThreadCancelled,
     UncaughtException,
 };
@@ -3395,7 +3396,7 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
                 else
                     null,
             ) catch |err| switch (err) {
-                error.NotShared => .not_equal,
+                error.NotShared => return error.ExpectedSharedMemory,
                 error.OutOfBounds => return error.OutOfBoundsMemoryAccess,
                 error.Unaligned => return error.UnalignedAtomicAccess,
                 error.InvalidAddress,
@@ -3432,7 +3433,7 @@ fn executeAtomicPrefix(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op:
                 else
                     null,
             ) catch |err| switch (err) {
-                error.NotShared => .not_equal,
+                error.NotShared => return error.ExpectedSharedMemory,
                 error.OutOfBounds => return error.OutOfBoundsMemoryAccess,
                 error.Unaligned => return error.UnalignedAtomicAccess,
                 error.InvalidAddress,

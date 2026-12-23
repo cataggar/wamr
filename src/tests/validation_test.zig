@@ -326,3 +326,21 @@ test "structs, arrays and casts" {
         },
     });
 }
+
+test "atomic operations work on a memory of one thread, except for waiting" {
+    try @import("trap_order_test.zig").expectScriptPasses("atomic-unshared",
+        \\(module
+        \\  (memory 1 1)
+        \\  (func (export "add") (param i32) (result i32) (i32.atomic.rmw.add (i32.const 8) (local.get 0)))
+        \\  (func (export "load") (result i64) (i64.atomic.load (i32.const 8)))
+        \\  (func (export "notify") (result i32) (memory.atomic.notify (i32.const 8) (i32.const 1)))
+        \\  (func (export "wait32") (result i32) (memory.atomic.wait32 (i32.const 8) (i32.const 0) (i64.const 0)))
+        \\  (func (export "wait64") (result i32) (memory.atomic.wait64 (i32.const 8) (i64.const 0) (i64.const 0))))
+        \\(assert_return (invoke "add" (i32.const 5)) (i32.const 0))
+        \\(assert_return (invoke "add" (i32.const 6)) (i32.const 5))
+        \\(assert_return (invoke "load") (i64.const 11))
+        \\(assert_return (invoke "notify") (i32.const 0))
+        \\(assert_trap (invoke "wait32") "expected shared memory")
+        \\(assert_trap (invoke "wait64") "expected shared memory")
+    );
+}

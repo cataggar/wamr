@@ -22,7 +22,6 @@ const i64_type: Type = .{ .vt = .i64 };
 const v128_type: Type = .{ .vt = .v128 };
 
 pub const Error = immediates.Error || error{
-    AtomicMemoryNotShared,
     DataCountRequired,
     ImmutableArray,
     InvalidAlignment,
@@ -989,7 +988,6 @@ pub const Checker = struct {
     fn checkAtomic(self: *Checker, ins: Instruction) Error!void {
         if (ins.sub == 0x03) return; // atomic.fence
         const address = try self.memoryOperand(ins);
-        if (!self.spaces.memories[ins.memory].is_shared) return error.AtomicMemoryNotShared;
         switch (ins.sub) {
             0x00...0x02 => { // notify, wait32, wait64
                 if (ins.alignment() != @as(u32, if (ins.sub == 0x02) 3 else 2)) return error.InvalidAlignment;

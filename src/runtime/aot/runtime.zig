@@ -868,6 +868,7 @@ pub const TrapReason = enum(u8) {
     host_import_failed,
     out_of_bounds_memory,
     unaligned_atomic,
+    expected_shared_memory,
     fuel_exhausted,
     timed_out,
     uncaught_exception,
@@ -1460,6 +1461,14 @@ fn aotTrapUnalignedFromHost(vmctx: *VmCtx) noreturn {
     std.process.exit(2);
 }
 
+/// Only threads that share a memory can wait for each other.
+fn aotTrapNotSharedFromHost() noreturn {
+    noteTrapReason(.expected_shared_memory);
+    if (isTrapCatching()) trapLongjmp();
+    std.debug.print("wasm trap: expected shared memory\n", .{});
+    std.process.exit(2);
+}
+
 /// Unwind a trap raised by a native host adapter. Unlike generated-code trap
 /// helpers, this deliberately skips return-address decoding because the
 /// caller lives in host code rather than the AOT text mapping.
@@ -1565,7 +1574,7 @@ pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u64, expected: u32, timeout_lo: u32,
         timeout_ns,
         threadCancellation(vmctx),
     ) catch |err| switch (err) {
-        error.NotShared => return 1,
+        error.NotShared => aotTrapNotSharedFromHost(),
         error.OutOfBounds => aotTrapOOBFromHost(vmctx),
         error.Unaligned => aotTrapUnalignedFromHost(vmctx),
         error.InvalidAddress,
@@ -1616,7 +1625,7 @@ pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u64, exp_lo: u32, exp_hi: u32, timeo
         timeout_ns,
         threadCancellation(vmctx),
     ) catch |err| switch (err) {
-        error.NotShared => return 1,
+        error.NotShared => aotTrapNotSharedFromHost(),
         error.OutOfBounds => aotTrapOOBFromHost(vmctx),
         error.Unaligned => aotTrapUnalignedFromHost(vmctx),
         error.InvalidAddress,

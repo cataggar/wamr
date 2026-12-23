@@ -270,6 +270,10 @@ pub fn printAotTrapError(
                 std.debug.print("Error: AOT execution failed: UnalignedAtomicAccess\n", .{});
                 return;
             },
+            .expected_shared_memory => {
+                std.debug.print("Error: AOT execution failed: ExpectedSharedMemory\n", .{});
+                return;
+            },
             .out_of_bounds_memory => {
                 std.debug.print("Error: AOT execution failed: OutOfBoundsMemoryAccess\n", .{});
                 return;
