@@ -197,3 +197,77 @@ test "a control interrupts codegen between functions at any job count" {
         try testing.expectError(error.CompileLimitExceeded, compile(allocator, wasm.items, .{ .target_arch = target, .jobs = jobs, .control = &brief }));
     };
 }
+
+test "a code size limit holds for functions taken from a codegen cache" {
+    var wasm = try buildModule();
+    defer wasm.deinit(allocator);
+    const compile = wamr.component_aot_compile.compileCoreWasmCached;
+    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| {
+        var metrics: Metrics = .{};
+        var produced: ?wamr.codegen_cache.Cache = null;
+        defer if (produced) |*cache| cache.deinit(allocator);
+        const expected = try compile(allocator, wasm.items, .{ .target_arch = target, .metrics = &metrics }, .{ .produced = &produced });
+        defer allocator.free(expected);
+        const cache = &produced.?;
+
+        // First every function comes from the cache, then two in three do.
+        for ([_]bool{ false, true }) |partial| {
+            if (partial) for (cache.functions, 0..) |*entry, i| if (i % 3 == 0) {
+                entry.ir_sha256 = @splat(0);
+            };
+            for ([_]u32{ 1, 8 }) |jobs| {
+                // Too small for one function, for the last one, and just right.
+                for ([_]usize{ 1, metrics.code_bytes - 1 }) |limit| {
+                    var control: Control = .{ .remaining_polls = 1_000_000, .max_code_bytes = limit };
+                    try testing.expectError(error.CodeLimitExceeded, compile(
+                        allocator,
+                        wasm.items,
+                        .{ .target_arch = target, .jobs = jobs, .control = &control },
+                        .{ .reuse = cache },
+                    ));
+                }
+                var control: Control = .{ .remaining_polls = 1_000_000, .max_code_bytes = metrics.code_bytes };
+                const actual = try compile(
+                    allocator,
+                    wasm.items,
+                    .{ .target_arch = target, .jobs = jobs, .control = &control },
+                    .{ .reuse = cache },
+                );
+                defer allocator.free(actual);
+                try testing.expectEqualSlices(u8, expected, actual);
+            }
+        }
+    }
+}
+
+test "a code size limit counts lazy entry stubs" {
+    var wasm = try buildModule();
+    defer wasm.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const module = try wamr.loader.load(wasm.items, arena.allocator());
+    var ir_module = try wamr.frontend.lowerModule(&module, allocator);
+    defer ir_module.deinit();
+
+    const all: [leaf_count + caller_count]bool = @splat(true);
+    const stubs_only = struct {
+        fn compile(module_ir: *const wamr.ir.IrModule, limit: usize) !usize {
+            var control: Control = .{ .remaining_polls = 1_000_000, .max_code_bytes = limit };
+            const result = try wamr.x86_64_compile.compileModuleCachedWithOptions(module_ir, null, allocator, .{
+                .control = &control,
+                .lazy_skip = &all,
+                .lazy_entry_stubs = &all,
+            });
+            defer {
+                allocator.free(result.code);
+                allocator.free(result.offsets);
+                for (result.cache_functions) |entry| entry.deinit(allocator);
+                allocator.free(result.cache_functions);
+            }
+            return result.code.len;
+        }
+    }.compile;
+    const size = try stubs_only(&ir_module, std.math.maxInt(usize));
+    try testing.expectEqual(size, try stubs_only(&ir_module, size));
+    try testing.expectError(error.CodeLimitExceeded, stubs_only(&ir_module, size - 1));
+}

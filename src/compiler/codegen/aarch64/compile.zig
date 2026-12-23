@@ -12486,14 +12486,11 @@ pub fn compileModuleCachedWithOptions(
             break :fresh fresh;
         };
         errdefer entry.deinit(allocator);
+        if (options.control) |c| try c.code(all_code.items.len, entry.code.len);
         if (reused) {
             stats.reused += 1;
             mod_reused += 1;
         } else {
-            if (options.control) |c| {
-                if (entry.code.len > c.max_code_bytes or all_code.items.len > c.max_code_bytes - entry.code.len)
-                    return error.CodeLimitExceeded;
-            }
             stats.recompiled += 1;
             mod_compiled += 1;
         }
