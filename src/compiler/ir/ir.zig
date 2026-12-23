@@ -257,15 +257,15 @@ pub const Inst = struct {
         // extras into the target ABI's return area layout, and the caller
         // retrieves them via `.call_result` ops emitted right after the call.
         // The primary result is delivered in `inst.dest`.
-        call: struct { func_idx: u32, args: []const VReg = &.{}, extra_results: u8 = 0, tail: bool = false },
-        call_indirect: struct { type_idx: u32, elem_idx: VReg, args: []const VReg = &.{}, extra_results: u8 = 0, table_idx: u32 = 0, tail: bool = false },
-        call_ref: struct { type_idx: u32, func_ref: VReg, args: []const VReg = &.{}, extra_results: u8 = 0, tail: bool = false },
+        call: struct { func_idx: u32, args: []const VReg = &.{}, extra_results: u16 = 0, tail: bool = false },
+        call_indirect: struct { type_idx: u32, elem_idx: VReg, args: []const VReg = &.{}, extra_results: u16 = 0, table_idx: u32 = 0, tail: bool = false },
+        call_ref: struct { type_idx: u32, func_ref: VReg, args: []const VReg = &.{}, extra_results: u16 = 0, tail: bool = false },
 
         // Retrieve the i-th extra result (i is 0-based among extras; i=0 is
         // the callee's 2nd result). Must immediately follow the corresponding
         // `.call`/`.call_indirect`. `inst.dest` receives the value; codegen
         // reads it from the caller's pre-reserved scratch slot.
-        call_result: u8,
+        call_result: u16,
 
         // Parametric
         select: struct { cond: VReg, if_true: VReg, if_false: VReg },

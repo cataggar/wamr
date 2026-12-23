@@ -245,6 +245,11 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     return ir_module;
 }
 
+/// How many results of a call come after the first.
+fn extraResults(count: u32) LowerError!u16 {
+    return std.math.cast(u16, count -| 1) orelse error.UnsupportedOpcode;
+}
+
 /// Lower a single Wasm function into IR.
 pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.FuncType, wasm_module: *const types.WasmModule, allocator: std.mem.Allocator) LowerError!ir.IrFunction {
     const param_count: u32 = @intCast(func_type.params.len);
@@ -1028,7 +1033,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     args[arg_count - 1 - i] = safePop(&vreg_stack);
                 }
                 const dest = ir_func.newVReg();
-                const extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call = .{
                     .func_idx = func_idx,
                     .args = args,
@@ -1399,7 +1404,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const ind_extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const ind_extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_indirect = .{
                     .type_idx = type_idx,
                     .elem_idx = elem_idx,
@@ -1443,7 +1448,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     args[arg_count - 1 - ai] = safePop(&vreg_stack);
                 }
                 const dest = ir_func.newVReg();
-                const extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call = .{
                     .func_idx = func_idx,
                     .args = args,
@@ -1469,7 +1474,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_indirect = .{
                     .type_idx = type_idx,
                     .elem_idx = elem_idx,
@@ -2292,7 +2297,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const cr_extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const cr_extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_ref = .{
                     .type_idx = type_idx,
                     .func_ref = func_ref,
@@ -2325,7 +2330,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const cr_extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const cr_extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_ref = .{
                     .type_idx = type_idx,
                     .func_ref = func_ref,

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const aot_harness = @import("aot_harness.zig");
+const wast_runner = @import("wast_runner.zig");
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
 const expectScriptPassesIn = @import("trap_order_test.zig").expectScriptPassesIn;
 
@@ -179,6 +180,23 @@ test "calls: twenty results in order" {
         \\(assert_return (invoke "indirect" (i32.const 0)) (i32.const 17))
         \\(assert_return (invoke "indirect" (i32.const 1)) (i32.const 17))
     );
+}
+
+test "calls: more results than fit eight bits in compiled code" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const keep_ends = comptime " (local.set $last)" ++ repeat(" (drop)", 298) ++ " (i64.sub (local.get $last))";
+    const many = comptime "(module (type $many (func (param i64) (result" ++ repeat(" i64", 300) ++ ")))\n" ++
+        "(table funcref (elem $f))\n(func $f (type $many) (local.get 0)" ++ repeat(" (i64.const 5)", 298) ++ " (i64.const 7))\n" ++
+        "(func (export \"direct\") (param i64) (result i64) (local $last i64) (call $f (local.get 0))" ++ keep_ends ++ ")\n" ++
+        "(func (export \"indirect\") (param i64) (result i64) (local $last i64) (call_indirect (type $many) (local.get 0) (i32.const 0))" ++ keep_ends ++ ")\n" ++
+        "(func (export \"ref\") (param i64) (result i64) (local $last i64) (call_ref $many (local.get 0) (ref.func $f))" ++ keep_ends ++ "))\n" ++
+        \\(assert_return (invoke "direct" (i64.const 49)) (i64.const 42))
+        \\(assert_return (invoke "indirect" (i64.const 49)) (i64.const 42))
+        \\(assert_return (invoke "ref" (i64.const 49)) (i64.const 42))
+    ;
+    const result = wast_runner.runMode(std.testing.allocator, many, "many-results", std.testing.io, .aot);
+    try std.testing.expectEqual(@as(u32, 0), result.failed + result.skipped);
+    try std.testing.expect(result.passed >= 3);
 }
 
 fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
