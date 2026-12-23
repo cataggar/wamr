@@ -3774,13 +3774,35 @@ fn localizeCallFreeLoopInvariants(
     return out_opt;
 }
 
+/// A copy of `func` in which every block ends at its first terminator, or null
+/// if that is so already. At -O0 the frontend leaves unreachable instructions
+/// behind terminators, and the register allocator does not plan for them.
+fn withoutDeadTails(func: *const ir.IrFunction, allocator: std.mem.Allocator) !?ir.IrFunction {
+    const liveLen = struct {
+        fn of(insts: []const ir.Inst) usize {
+            for (insts, 1..) |inst, n| if (verifier.isTerminator(inst.op)) return n;
+            return insts.len;
+        }
+    }.of;
+    for (func.blocks.items) |*block| {
+        if (liveLen(block.instructions.items) != block.instructions.items.len) break;
+    } else return null;
+    const out = try func.clone(allocator);
+    for (out.blocks.items) |*block| {
+        const n = liveLen(block.instructions.items);
+        for (block.instructions.items[n..]) |inst| inst.freeOwnedSlices(block.allocator);
+        block.instructions.shrinkRetainingCapacity(n);
+    }
+    return out;
+}
+
 /// #778: same as `compileFunctionRAWithGlobalOffsets`, but records the
 /// contiguous setup / liveness / regalloc spans into `timer` when codegen
 /// timing is live. `timer == null` is the normal (untimed) path.
 /// `spill_ctx` (≠ null) additionally requests the #808 Lever 1 per-function
 /// spill-cost diagnostic.
 fn compileFunctionRAWithGlobalOffsetsTimed(
-    func_in: *const ir.IrFunction,
+    func_given: *const ir.IrFunction,
     import_count: u32,
     global_offsets: []const u32,
     allocator: std.mem.Allocator,
@@ -3789,6 +3811,9 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
     frame_attr_ctx: ?FrameAttributionCtx,
     options: FunctionCompileOptions,
 ) !FuncCompileResult {
+    var trimmed_func = try withoutDeadTails(func_given, allocator);
+    defer if (trimmed_func) |*tf| tf.deinit();
+    const func_in: *const ir.IrFunction = if (trimmed_func) |*tf| tf else func_given;
     const has_v128 = simd_abi.functionNeedsTypedAbi(
         func_in,
         options.func_types,
@@ -8888,14 +8913,15 @@ test "compileFunctionRA: memory_size loads into allocated dest register" {
 
 test "compileFunctionRA: r12 allocated under register pressure" {
     // More simultaneously-live values than there are registers other than r12
-    // to r14 must reach r12, which is then preserved by the prologue/epilogue.
+    // to r14, also counting rbx and r15, must reach r12, which is then
+    // preserved by the prologue/epilogue.
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 1, 1, 1);
     defer func.deinit();
 
     const block_id = try func.newBlock();
     const block = func.getBlock(block_id);
-    var live: [x86_64_alloc_regs.len - 3 + 1]ir.VReg = undefined;
+    var live: [x86_64_alloc_regs.len - 3 + 2 + 1]ir.VReg = undefined;
     for (&live) |*v| {
         v.* = func.newVReg();
         try block.append(.{ .op = .{ .local_get = 0 }, .dest = v.*, .type = .i32 });
@@ -8917,6 +8943,33 @@ test "compileFunctionRA: r12 allocated under register pressure" {
     try std.testing.expect(containsBytes(code, &.{ 0x41, 0x54 }));
     // Epilogue should pop r12 (41 5C).
     try std.testing.expect(containsBytes(code, &.{ 0x41, 0x5C }));
+}
+
+test "compileFunctionRA: instructions behind a terminator are left out" {
+    const allocator = std.testing.allocator;
+    var codes: [2][]const u8 = undefined;
+    for ([_]bool{ false, true }, &codes) |dead, *code| {
+        var func = ir.IrFunction.init(allocator, 1, 1, 1);
+        defer func.deinit();
+        const entry = try func.newBlock();
+        const exit = try func.newBlock();
+        const v = func.newVReg();
+        try func.getBlock(entry).append(.{ .op = .{ .local_get = 0 }, .dest = v, .type = .i32 });
+        try func.getBlock(entry).append(.{ .op = .{ .br = exit } });
+        if (dead) {
+            const w = func.newVReg();
+            try func.getBlock(entry).append(.{ .op = .{ .add = .{ .lhs = v, .rhs = v } }, .dest = w, .type = .i32 });
+            const args = try allocator.dupe(ir.VReg, &.{ v, w });
+            try func.getBlock(entry).append(.{ .op = .{ .call = .{ .func_idx = 0, .args = args } } });
+            try func.getBlock(entry).append(.{ .op = .{ .br = exit } });
+        }
+        try func.getBlock(exit).append(.{ .op = .{ .ret = v } });
+        const result = try compileFunctionRA(&func, 0, allocator);
+        allocator.free(result.call_patches);
+        code.* = result.code;
+    }
+    defer for (codes) |code| allocator.free(code);
+    try std.testing.expectEqualSlices(u8, codes[0], codes[1]);
 }
 
 test "compileFunctionRA: low-pressure function does not save r12" {
