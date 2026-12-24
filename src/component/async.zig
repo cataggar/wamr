@@ -1087,8 +1087,8 @@ pub const Future = struct {
     /// byte size of the payload via `canonical_abi.sizeOfType`.
     elem_type_idx: u32 = 0,
     /// Buffered payload bytes, set when a writer arrives before a reader.
-    /// Owned by this `Future`; freed by the reader (on consumption) or by
-    /// the `future_drop_*` arm once both ends are closed.
+    /// Owned by this `Future`; freed by the reader (on consumption) or
+    /// when the future ends unread.
     payload: ?[]u8 = null,
     /// Set when a `future.read` arrives before any writer. The destination
     /// guest pointer is stashed so that a subsequent `future.write` can
@@ -1121,32 +1121,31 @@ pub const Future = struct {
     /// constants — see the cli-stdio-roundtrip regression note in
     /// `executor.popReadyEvent`.
     subtask_managed: bool = false,
-
     /// Set by `componentTrampoline` on the canon-lower-of-async-func
     /// path (#564) when the host returns a `.pending` future for a
-    /// non-empty-result async func. The host settle path (whoever
-    /// eventually transitions `state` to `.ready`/`.closed`) must copy
-    /// `payload` bytes into `guest_mem[async_lower_retptr..]` so the
-    /// guest observes the canonical-ABI lifted result at the address
-    /// it passed in to the lower trampoline.
-    ///
-    /// `null` for futures minted outside the canon-lower-async path
-    /// (e.g. `future.new` / `wasi:clocks` timer-futures whose lifted
-    /// result is unit and so have no payload). Today every P3 host
-    /// adapter completes synchronously and writes `mem[retptr..]`
-    /// directly from inside the trampoline; this field exists so any
-    /// genuinely-async host body (HTTP request inflight, DNS resolve,
-    /// long-blocking connect) can wire deferred completion later
-    /// without changing the trampoline contract.
+    /// non-empty-result async func, such as an outbound HTTP request.
+    /// The host settle path must copy `payload` bytes into
+    /// `guest_mem[async_lower_retptr..]` so the guest observes the
+    /// canonical-ABI lifted result at the address it passed in.
     async_lower_retptr: ?u32 = null,
+    /// Runs once when the future ends, with the payload if nobody read it, so
+    /// that the host can release the resources whose handles are in it.
+    on_end: ?*OnEnd = null,
 
     pub const State = enum { pending, ready, closed };
-
     pub const PendingRead = struct { guest_ptr: u32 };
+    /// Part of a host object, which `call` finds with `@fieldParentPtr`.
+    pub const OnEnd = struct {
+        call: *const fn (self: *OnEnd, unread: ?[]const u8) void,
+    };
 
-    /// Free any heap-owned state (currently just the buffered `payload`).
-    /// Safe to call multiple times.
+    /// Free any heap-owned state (the buffered `payload`). Safe to call
+    /// multiple times.
     pub fn deinit(self: *Future, allocator: std.mem.Allocator) void {
+        if (self.on_end) |hook| {
+            self.on_end = null;
+            hook.call(hook, self.payload);
+        }
         if (self.payload) |b| {
             allocator.free(b);
             self.payload = null;

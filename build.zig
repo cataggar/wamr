@@ -1465,6 +1465,26 @@ pub fn build(b: *std.Build) void {
         "Run ComponentInstance resource lifetime and concurrency tests",
     );
     component_resource_test_step.dependOn(&run_component_resource_unit_tests.step);
+    const http_ownership_module = b.createModule(.{
+        .root_source_file = b.path(
+            "src/tests/http_resource_ownership_test.zig",
+        ),
+        .target = target,
+        .optimize = optimize,
+    });
+    http_ownership_module.addImport("wamr", lib_module);
+    http_ownership_module.addAnonymousImport("resource_release_send", .{
+        .root_source_file = b.path("tests/regressions/resource-release/send.wasm"),
+    });
+    const http_ownership_tests = b.addTest(.{
+        .root_module = http_ownership_module,
+    });
+    const run_http_ownership_tests = b.addRunArtifact(
+        http_ownership_tests,
+    );
+    component_resource_test_step.dependOn(
+        &run_http_ownership_tests.step,
+    );
 
     const execution_context_runtime_tests = b.addTest(.{
         .root_module = test_module,
@@ -1917,6 +1937,7 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(minimal_wasi_test_step);
     test_step.dependOn(&run_lib_unit_tests.step);
+    test_step.dependOn(&run_http_ownership_tests.step);
     test_step.dependOn(&run_exe_unit_tests.step);
     test_step.dependOn(stable_resources_test_step);
     test_step.dependOn(execution_context_test_step);

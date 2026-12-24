@@ -787,19 +787,12 @@ pub const ComponentInstance = struct {
 
     /// Optional host hook invoked from the `canon resource.drop`
     /// canon-builtin (`dispatchCanonBuiltin.resource_drop`) after the
-    /// per-type resource table entry is removed. Host adapters that
-    /// keep kernel-side state for imported resources (e.g. POSIX fds
-    /// behind a `wasi:sockets/types.tcp-socket` handle) install this
-    /// hook so the kernel fd is released as soon as the guest drops
-    /// the wit-resource — matching wit-bindgen's expectation that
-    /// `[resource-drop]X` runs synchronously on guest drop. Without
-    /// the hook, host fds linger until the adapter's `deinit`, which
-    /// breaks tests like `sockets-tcp-bind::test_reuseaddr` that
-    /// rebind to the freshly-released ephemeral port. The hook
-    /// receives the same `(resource_idx, handle)` pair the canon
-    /// builtin was invoked with so the adapter can route to the
-    /// correct per-type cleanup. (#575) Not called for a borrowed
-    /// handle, nor for a resource that the component itself defines.
+    /// per-type resource table entry is removed, and after the member
+    /// `[resource-drop]NAME` of a `HostInstance`, which is what a host
+    /// should use to release a resource. The hook receives the same
+    /// `(resource_idx, handle)` pair the canon builtin was invoked
+    /// with. (#575) Not called for a borrowed handle, nor for a
+    /// resource that the component itself defines.
     on_resource_drop: ?*const fn (
         ctx: ?*anyopaque,
         ci: *ComponentInstance,

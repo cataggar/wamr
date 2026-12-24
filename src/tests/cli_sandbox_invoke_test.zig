@@ -868,6 +868,38 @@ test "cli e2e: wamrc serve reports an option without its value" {
     }
 }
 
+test "cli e2e: a component opens and drops more files than the host allows at once" {
+    if (comptime !(wamr.config.aot and can_exec_aot) or builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const component = "tests/regressions/resource-release/files.wasm";
+    const output = ".zig-cache/cli-resource-release";
+    cwd.createDirPath(io, output ++ "/files") catch return error.SkipZigTest;
+    defer cwd.deleteTree(io, output) catch {};
+    for ([_][]const u8{ "first", "second" }) |name| {
+        var path: [64]u8 = undefined;
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, output ++ "/files/{s}", .{name}), .data = name });
+    }
+
+    const limited = [_][]const u8{ "sh", "-c", "ulimit -n 64 && exec \"$@\"", "sh" };
+    const commands = [_][]const []const u8{
+        &limited ++ .{ wamrc_bin, "run", "-o", output ++ "/files.cwasm", component, "--map-dir", output ++ "/files::/" },
+        &limited ++ .{ wamr_bin, "run", "--map-dir", output ++ "/files::/", component },
+    };
+    for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+        errdefer std.debug.print("{s} {s}\n", .{ argv[4], argv[5] });
+        var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore });
+        errdefer child.kill(io);
+        // The exit code is 0, or the step that went wrong.
+        try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = 0 }), try child.wait(io));
+    }
+}
+
 test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, and atomic.wait timeout" {
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();

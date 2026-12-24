@@ -8,7 +8,9 @@ const std = @import("std");
 const adapter_mod = @import("wasi_cli_adapter.zig");
 const core_backend = @import("core_backend.zig");
 const ctypes = @import("types.zig");
+const http_message_ends = @import("http_message_ends.zig");
 const instance_mod = @import("instance.zig");
+const loader = @import("loader.zig");
 const timeout_watchdog = @import("../runtime/common/timeout_watchdog.zig");
 
 const WasiCliAdapter = adapter_mod.WasiCliAdapter;
@@ -41,7 +43,7 @@ pub const HttpInstance = struct {
             error.TableLimitExceeded => return error.TableLimitExceeded,
             else => return error.InstantiateFailed,
         };
-        errdefer inst.deinit();
+        errdefer releaseInstance(inst, adapter);
         if (options.request_fuel != null and !inst.allAotCoresFuelMetered()) return error.UnsupportedFuelArtifact;
         if (options.request_timeout_ms != null and !inst.allAotCoresHaveCancelPoints()) return error.UnsupportedTimeoutArtifact;
         inst.prepareSandboxRun(options.request_fuel);
@@ -92,9 +94,46 @@ pub const HttpInstance = struct {
     }
 
     pub fn deinit(self: *HttpInstance, adapter: *WasiCliAdapter) void {
-        self.inst.deinit();
+        releaseInstance(self.inst, adapter);
         self.providers.deinit(adapter.allocator);
         self.arena.deinit();
         adapter.allocator.destroy(self.arena);
     }
 };
+
+fn releaseInstance(
+    inst: *instance_mod.ComponentInstance,
+    adapter: *WasiCliAdapter,
+) void {
+    // The adapter lives as long as the server.
+    http_message_ends.releaseInstance(adapter, inst);
+    inst.deinit();
+}
+
+test "component resource safety: a failed serve instance releases host resources" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const component = try loader.load(
+        @embedFile("testdata/start-trap.wasm"),
+        arena.allocator(),
+    );
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    const listen: std.Io.net.IpAddress = .{
+        .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 },
+    };
+    try testing.expectError(
+        error.StartTrapped,
+        HttpInstance.init(
+            &component,
+            &adapter,
+            .{ .listen_address = listen },
+            .{},
+        ),
+    );
+    try testing.expectEqual(
+        @as(usize, 0),
+        adapter.stream_table.publishedCount(),
+    );
+}

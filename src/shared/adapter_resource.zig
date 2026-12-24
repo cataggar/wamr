@@ -1,10 +1,11 @@
-//! Conditional stable ownership for adapter-local WASI resource handles.
+//! Stable ownership for adapter-local WASI resource handles.
 //!
-//! The disabled specialization keeps the historical compact array fast path.
-//! Its leases are scoped pointers and must not cross mutation of the same
-//! table. Thread-enabled builds publish stable nodes and require callers to
-//! hold a retained lease while using a resource. Directory locks are never
-//! held while user destructors run.
+//! A resource lives until its handle is removed and the last lease is
+//! released. So a file stream, for example, keeps its file open when the guest
+//! drops the descriptor first. Until then, no other resource gets the number of
+//! the handle. So a child that holds a lease can also know its parent by number.
+//! The disabled specialization needs no locks. Directory locks are never held
+//! while user destructors run.
 
 const std = @import("std");
 const config = @import("config");
@@ -67,11 +68,39 @@ pub fn ResourceTableFor(
         chunk_capacity,
     );
 
+    // A resource of the disabled specialization.
+    const Node = struct {
+        entry: Entry,
+        allocator: std.mem.Allocator,
+        context: Context,
+        leases: usize = 0,
+        /// The handle is removed. The table keeps the node, and thereby the number,
+        /// until the last lease is released.
+        closing: bool = false,
+        destroyed: bool = false,
+        /// There is no table any more.
+        orphan: bool = false,
+
+        fn release(self: *@This()) void {
+            self.leases -= 1;
+            if (self.leases != 0 or !self.closing) return;
+            Destroyer.run(self.context, &self.entry);
+            if (self.orphan)
+                self.allocator.destroy(self)
+            else
+                self.destroyed = true;
+        }
+
+        fn isPublished(node: ?*const @This()) bool {
+            return if (node) |known| !known.closing else false;
+        }
+    };
+
     return struct {
         const Self = @This();
 
         pub const Lease = struct {
-            storage: if (enabled) Stable.Lease else ?*Entry,
+            storage: if (enabled) Stable.Lease else ?*Node,
             locked: bool = false,
 
             pub fn value(self: *Lease) *T {
@@ -95,13 +124,14 @@ pub fn ResourceTableFor(
 
             pub fn isClosing(self: *const Lease) bool {
                 if (comptime enabled) return self.storage.isClosing();
-                return false;
+                return self.storage.?.closing;
             }
 
             pub fn retain(self: *const Lease) Lease {
                 if (comptime enabled) {
                     return .{ .storage = self.storage.retain() };
                 }
+                self.storage.?.leases += 1;
                 return .{ .storage = self.storage };
             }
 
@@ -109,8 +139,9 @@ pub fn ResourceTableFor(
                 std.debug.assert(!self.locked);
                 if (comptime enabled) {
                     self.storage.release();
-                } else {
+                } else if (self.storage) |node| {
                     self.storage = null;
+                    node.release();
                 }
             }
 
@@ -120,7 +151,7 @@ pub fn ResourceTableFor(
 
             fn entry(self: *Lease) *Entry {
                 if (comptime enabled) return self.storage.value();
-                return self.storage.?;
+                return &self.storage.?.entry;
             }
         };
 
@@ -134,7 +165,7 @@ pub fn ResourceTableFor(
         init_mutex: InitMutex = .init,
         directory_mutex: DirectoryMutex = .init,
         stable: if (enabled) ?Stable else void = if (enabled) null else {},
-        entries: if (enabled) void else std.ArrayListUnmanaged(?Entry) =
+        entries: if (enabled) void else std.ArrayListUnmanaged(?*Node) =
             if (enabled) {} else .empty,
         published: if (enabled) void else usize = if (enabled) {} else 0,
         shutting_down: bool = false,
@@ -165,13 +196,21 @@ pub fn ResourceTableFor(
             defer self.directory_mutex.unlock();
             if (self.shutting_down) return error.TableShuttingDown;
 
+            const node = try self.allocator.create(Node);
+            errdefer self.allocator.destroy(node);
+            node.* = .{
+                .entry = .{ .value = value },
+                .allocator = self.allocator,
+                .context = self.context,
+            };
             const start: usize = if (reserve_zero) 1 else 0;
             if (reserve_zero and self.entries.items.len == 0) {
                 try self.entries.append(self.allocator, null);
             }
             for (self.entries.items[start..], start..) |slot, index| {
-                if (slot == null) {
-                    self.entries.items[index] = .{ .value = value };
+                if (slot == null or slot.?.destroyed) {
+                    if (slot) |old| self.allocator.destroy(old);
+                    self.entries.items[index] = node;
                     self.published += 1;
                     return @intCast(index);
                 }
@@ -180,7 +219,7 @@ pub fn ResourceTableFor(
                 return error.HandleExhausted;
             }
             const handle: u32 = @intCast(self.entries.items.len);
-            try self.entries.append(self.allocator, .{ .value = value });
+            try self.entries.append(self.allocator, node);
             self.published += 1;
             return handle;
         }
@@ -235,14 +274,14 @@ pub fn ResourceTableFor(
             self.directory_mutex.lock();
             defer self.directory_mutex.unlock();
             if (self.shutting_down or handle >= self.entries.items.len) return null;
-            if (self.entries.items[handle]) |*entry| {
-                return .{ .storage = entry };
-            }
-            return null;
+            const node = self.entries.items[handle];
+            if (!Node.isPublished(node)) return null;
+            node.?.leases += 1;
+            return .{ .storage = node };
         }
 
         /// Remove a published resource. Destruction is deferred until the
-        /// final enabled-build lease and always runs without a table lock.
+        /// final lease and always runs without a table lock.
         pub fn remove(self: *Self, handle: u32) bool {
             if (comptime enabled) {
                 const internal = externalToInternal(handle) orelse return false;
@@ -256,16 +295,29 @@ pub fn ResourceTableFor(
             }
 
             self.directory_mutex.lock();
-            if (handle >= self.entries.items.len or self.entries.items[handle] == null) {
+            if (handle >= self.entries.items.len or !Node.isPublished(self.entries.items[handle])) {
                 self.directory_mutex.unlock();
                 return false;
             }
-            var entry = self.entries.items[handle].?;
-            self.entries.items[handle] = null;
-            self.published -= 1;
+            const unused = self.retire(handle);
             self.directory_mutex.unlock();
-            Destroyer.run(self.context, &entry);
+            if (unused) |node| self.destroyNode(node);
             return true;
+        }
+
+        /// Take the handle at `index` away. Returns the node if it has no leases.
+        fn retire(self: *Self, index: usize) ?*Node {
+            const node = self.entries.items[index].?;
+            node.closing = true;
+            self.published -= 1;
+            if (node.leases != 0) return null;
+            self.entries.items[index] = null;
+            return node;
+        }
+
+        fn destroyNode(self: *Self, node: *Node) void {
+            Destroyer.run(self.context, &node.entry);
+            self.allocator.destroy(node);
         }
 
         /// Roll back an unpublished-to-the-guest insertion without invoking
@@ -288,14 +340,14 @@ pub fn ResourceTableFor(
                 self.directory_mutex.unlock();
                 return null;
             }
-            const entry = self.entries.items[handle] orelse {
+            if (!Node.isPublished(self.entries.items[handle])) {
                 self.directory_mutex.unlock();
                 return null;
-            };
-            self.entries.items[handle] = null;
-            self.published -= 1;
+            }
+            const node = self.retire(handle).?;
             self.directory_mutex.unlock();
-            return entry.value;
+            defer self.allocator.destroy(node);
+            return node.entry.value;
         }
 
         pub fn contains(self: *Self, handle: u32) bool {
@@ -317,8 +369,8 @@ pub fn ResourceTableFor(
             self.directory_mutex.lock();
             defer self.directory_mutex.unlock();
             if (self.shutting_down or handle >= self.entries.items.len) return null;
-            if (self.entries.items[handle]) |*entry| return &entry.value;
-            return null;
+            const node = self.entries.items[handle];
+            return if (Node.isPublished(node)) &node.?.entry.value else null;
         }
 
         pub fn publishedCount(self: *Self) usize {
@@ -358,7 +410,7 @@ pub fn ResourceTableFor(
             self.directory_mutex.lock();
             var filled: usize = 0;
             for (self.entries.items, 0..) |slot, index| {
-                if (slot != null and filled < handles.len) {
+                if (Node.isPublished(slot) and filled < handles.len) {
                     handles[filled] = @intCast(index);
                     filled += 1;
                 }
@@ -390,23 +442,11 @@ pub fn ResourceTableFor(
             self.shutting_down = true;
             self.directory_mutex.unlock();
 
-            while (true) {
+            for (0..self.entries.items.len) |index| {
                 self.directory_mutex.lock();
-                var entry_to_destroy: ?Entry = null;
-                for (self.entries.items) |*slot| {
-                    if (slot.*) |entry| {
-                        entry_to_destroy = entry;
-                        slot.* = null;
-                        self.published -= 1;
-                        break;
-                    }
-                }
+                const unused = if (Node.isPublished(self.entries.items[index])) self.retire(index) else null;
                 self.directory_mutex.unlock();
-                if (entry_to_destroy) |*entry| {
-                    Destroyer.run(self.context, entry);
-                } else {
-                    break;
-                }
+                if (unused) |node| self.destroyNode(node);
             }
         }
 
@@ -422,6 +462,15 @@ pub fn ResourceTableFor(
                 defer self.directory_mutex.unlock();
                 return self.published == 0;
             }
+        }
+
+        /// See `stable_resource`. Zero without WASI threads.
+        pub fn directoryBytes(self: *Self) usize {
+            if (comptime !enabled) return 0;
+            self.init_mutex.lock();
+            var table = self.stable;
+            self.init_mutex.unlock();
+            return if (table) |*active| active.directoryBytes() else 0;
         }
 
         pub fn leakCount(self: *Self) usize {
@@ -451,6 +500,9 @@ pub fn ResourceTableFor(
                     self.init_mutex.unlock();
                 }
             } else {
+                for (self.entries.items) |slot| if (slot) |node| {
+                    if (node.destroyed) self.allocator.destroy(node) else node.orphan = true;
+                };
                 self.entries.deinit(self.allocator);
             }
         }
@@ -535,7 +587,88 @@ test "adapter resource table preserves disabled and enabled handle conventions" 
     }
 }
 
-test "enabled adapter resource removal waits for the final lease" {
+test "adapter resource removal waits for the final lease" {
+    inline for (.{ false, true }) |enabled| {
+        const Table = ResourceTableFor(
+            enabled,
+            TestResource,
+            *std.atomic.Value(usize),
+            destroyTestResource,
+            false,
+            2,
+        );
+        var destroyed = std.atomic.Value(usize).init(0);
+        var table = Table.init(std.testing.allocator, &destroyed);
+        const handle = try table.publish(.{ .value = 41 });
+        var lease = table.acquire(handle).?;
+        var second = lease.retain();
+        try std.testing.expect(table.remove(handle));
+        try std.testing.expect(!table.contains(handle));
+
+        // The growing table does not move the resource or give its number away.
+        for (0..8) |i| try std.testing.expect(try table.publish(.{ .value = i }) != handle);
+        try std.testing.expect(lease.isClosing());
+        lease.release();
+        try std.testing.expectEqual(@as(usize, 0), destroyed.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 41), second.value().value);
+        second.release();
+        try std.testing.expectEqual(@as(usize, 1), destroyed.load(.monotonic));
+        if (!enabled) try std.testing.expectEqual(handle, try table.publish(.{ .value = 8 }));
+        try table.deinit();
+        try std.testing.expectEqual(@as(usize, if (enabled) 9 else 10), destroyed.load(.monotonic));
+    }
+}
+
+test "a lease outlives a table without threads" {
+    const Table = ResourceTableFor(false, TestResource, *std.atomic.Value(usize), destroyTestResource, false, 2);
+    var destroyed = std.atomic.Value(usize).init(0);
+    var table = Table.init(std.testing.allocator, &destroyed);
+    var leases = [_]Table.Lease{ table.acquire(try table.publish(.{ .value = 1 })).?, table.acquire(try table.publish(.{ .value = 2 })).? };
+    try std.testing.expect(table.remove(0));
+    leases[0].release();
+    try table.deinit();
+    try std.testing.expectEqual(@as(usize, 1), destroyed.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), leases[1].value().value);
+    leases[1].release();
+    try std.testing.expectEqual(@as(usize, 2), destroyed.load(.monotonic));
+}
+
+test "a destructor may publish into its own table" {
+    const Resource = struct {
+        value: usize,
+    };
+    const Context = struct {
+        table: *anyopaque,
+        publish: *const fn (*anyopaque, Resource) anyerror!u32,
+        published: ?u32 = null,
+    };
+    const destroy = struct {
+        fn run(context: *Context, resource: *Resource) void {
+            if (resource.value != 1) return;
+            context.published = context.publish(context.table, .{ .value = 2 }) catch
+                @panic("test publish failed");
+        }
+    }.run;
+    const Table = ResourceTableFor(false, Resource, *Context, destroy, false, 2);
+    const publish = struct {
+        fn run(table_opaque: *anyopaque, resource: Resource) !u32 {
+            const table: *Table = @ptrCast(@alignCast(table_opaque));
+            return table.publish(resource);
+        }
+    }.run;
+
+    var context: Context = undefined;
+    var table = Table.init(std.testing.allocator, &context);
+    context = .{ .table = &table, .publish = publish };
+    var lease = table.acquire(try table.publish(.{ .value = 1 })).?;
+    try std.testing.expect(table.remove(0));
+    lease.release();
+    try std.testing.expectEqual(@as(?u32, 1), context.published);
+    try std.testing.expect(table.contains(context.published.?));
+    try table.deinit();
+}
+
+test "enabled adapter resource removal waits for the lease of another thread" {
     const Table = ResourceTableFor(
         true,
         TestResource,

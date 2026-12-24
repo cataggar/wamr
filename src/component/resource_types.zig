@@ -36,6 +36,23 @@ fn named(import: u32, name: []const u8) Id {
     return std.hash.Wyhash.hash(import, name) | foreign_bit;
 }
 
+pub const Origin = struct { import: []const u8, name: []const u8 };
+
+/// The import and the name of a resource type that an imported instance exports.
+pub fn origin(component: *const ctypes.Component, id: Id) ?Origin {
+    if (id == unknown or definedSlot(id) != null) return null;
+    for (component.imports, 0..) |import, i| {
+        const index: u32 = @intCast(i);
+        for (instanceDecls(component, index) orelse continue) |decl| {
+            if (decl != .@"export") continue;
+            const e = decl.@"export";
+            if (e.desc != .type or e.desc.type != .sub_resource) continue;
+            if (named(index, e.name) == id) return .{ .import = import.name, .name = e.name };
+        }
+    }
+    return null;
+}
+
 /// The ids of all slots of the type index space.
 pub fn collect(allocator: std.mem.Allocator, sources: []const Source, component: *const ctypes.Component) error{OutOfMemory}![]const Id {
     const ids = try allocator.alloc(Id, sources.len);
