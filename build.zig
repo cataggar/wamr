@@ -758,6 +758,7 @@ pub fn build(b: *std.Build) void {
         "imported-memory",
         "shared-descriptors",
         "parent-teardown",
+        "affinity-probe",
         "child-trap",
         "child-proc-exit",
         "terminate-futex-waiter",
@@ -1913,6 +1914,14 @@ pub fn build(b: *std.Build) void {
     );
 
     const test_step = b.step("test", "Run unit tests");
+    if (target.result.os.tag == .linux) @import("build/cpu_affinity.zig").addTests(b, &.{ test_step, wasi_threads_test_step }, .{
+        .wamr = exe,
+        .wamrc = if (aot and aot_executable_target) wamrc else null,
+        .run_wasm = !aot or jit,
+        .guest_threads = if (lib_wasi_threads) 4 else 1,
+        .timeout_seconds = termination_timeout_seconds,
+        .bounded_runner = bounded_runner,
+    });
     test_step.dependOn(minimal_wasi_test_step);
     test_step.dependOn(&run_lib_unit_tests.step);
     test_step.dependOn(&run_exe_unit_tests.step);

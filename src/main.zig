@@ -437,8 +437,6 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         return 2;
     };
 
-    wamr.shared_memory.pinProcessToPrimaryCpu();
-
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
     const wasm_data = cwd.readFileAlloc(io, path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch |err| {
@@ -1613,7 +1611,6 @@ fn runInterpreterCore(
     sandbox: cli_sandbox.SandboxFlags,
     invoke_spec: ?cli_invoke.InvokeSpec,
 ) u8 {
-    wamr.shared_memory.pinProcessToPrimaryCpu();
     var module_arena = std.heap.ArenaAllocator.init(allocator);
     defer module_arena.deinit();
 
@@ -1881,7 +1878,6 @@ fn runAot(
     invoke_spec: ?cli_invoke.InvokeSpec,
     jit_tier_wasm: ?[]const u8,
 ) u8 {
-    wamr.shared_memory.pinProcessToPrimaryCpu();
     if (comptime aot_supported) {
         return runAotReal(
             io,

@@ -10,6 +10,9 @@ and AOT bindings enabled by `-Dlib_wasi_threads=true`.
   memory, matching the strict proposal shape.
 - `shared-descriptors`: a child uses the parent's preopen and stdout table.
 - `parent-teardown`: the CLI waits for a child after the parent entry returns.
+- `affinity-probe`: four guest threads wait while `cpu_affinity.zig` checks that
+  no thread of the process left the CPUs it was started with (Linux only). Runs
+  in every build, with one guest thread where WASI threads are disabled.
 - `child-trap` / `child-proc-exit`: child terminal outcomes reach the process.
 - `terminate-futex-waiter` / `terminate-poll-waiter`: a sibling parked in
   `memory.atomic.wait32` or in `poll_oneoff` is woken by group termination.
