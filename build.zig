@@ -2565,6 +2565,17 @@ pub fn build(b: *std.Build) void {
     const run_cli_sandbox_blocking_tests = b.addRunArtifact(cli_sandbox_blocking_tests);
     @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "WAMR_BIN", exe.getEmittedBin());
     @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    const cli_pipe_io_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cli_pipe_io_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_pipe_io_module.addImport("wamr", lib_module);
+    const run_cli_pipe_io_tests = b.addRunArtifact(b.addTest(.{
+        .root_module = cli_pipe_io_module,
+    }));
+    @import("build/environment.zig").setPath(run_cli_pipe_io_tests, "WAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_pipe_io_tests, "WAMRC_BIN", wamrc.getEmittedBin());
     test_cli_sandbox_step.dependOn(&run_cli_sandbox_tests.step);
     test_cli_sandbox_step.dependOn(&run_cli_sandbox_blocking_tests.step);
     const cli_paths_module = b.createModule(.{
@@ -2580,10 +2591,13 @@ pub fn build(b: *std.Build) void {
     test_cli_sandbox_step.dependOn(&run_cli_paths_tests.step);
     test_step.dependOn(&run_cli_paths_tests.step);
     test_jit_step.dependOn(&run_cli_paths_tests.step);
+    test_cli_sandbox_step.dependOn(&run_cli_pipe_io_tests.step);
     test_step.dependOn(&run_cli_sandbox_tests.step);
     test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
+    test_step.dependOn(&run_cli_pipe_io_tests.step);
     test_jit_step.dependOn(&run_cli_sandbox_tests.step);
     test_jit_step.dependOn(&run_cli_sandbox_blocking_tests.step);
+    test_jit_step.dependOn(&run_cli_pipe_io_tests.step);
     wasi_threads_test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
 
     // Miscompiles of the optimizing backend, reduced from random programs.

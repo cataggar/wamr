@@ -29,6 +29,8 @@ const task_cancellation = @import("../runtime/common/task_cancellation.zig");
 const platform = @import("../platform/platform.zig");
 const windows_poll = @import("../platform/windows_poll.zig");
 const path_functions = @import("path_functions.zig");
+const io_wait = @import("io_wait.zig");
+const fd_io = @import("fd_io.zig");
 
 const is_single_threaded = builtin.single_threaded;
 
@@ -38,136 +40,11 @@ const is_single_threaded = builtin.single_threaded;
 /// into a trap so the sibling unwinds instead of finishing its syscall.
 pub const terminated_result: i32 = -1;
 
-/// Longest a blocking host operation parks before re-checking the group's
-/// terminal outcome. This bounds how long a sibling can stay blocked in
-/// host I/O after termination begins.
-pub const blocking_slice_ms: i32 = 20;
-
-const BlockingWait = enum { ready, timed_out, terminated, failed };
-const PosixPollFd = if (builtin.os.tag == .windows) struct {} else std.posix.pollfd;
-
-fn activeExecutionTerminating(ctx: *wasi.WasiCtx) bool {
-    if (ctx.isTerminating() or ctx.isSandboxCancelled()) return true;
-    if (execution_context.current()) |thread_ctx| {
-        if (thread_ctx.threadGroup(thread_manager.ThreadManager)) |manager| {
-            return manager.isTerminatingForContext(thread_ctx);
-        }
-    }
-    return false;
-}
-
-fn activeWindowsCancelHandle(ctx: *wasi.WasiCtx) ?*anyopaque {
-    if (execution_context.current()) |thread_ctx| {
-        if (thread_ctx.threadGroup(thread_manager.ThreadManager)) |manager| {
-            if (manager.windowsCancelHandleForContext(thread_ctx)) |handle|
-                return handle;
-        }
-    }
-    return ctx.termination.windowsCancelHandle();
-}
-
-/// Wait for readiness on `fds` in bounded slices.
-///
-/// With threads enabled the wait is chopped into `blocking_slice_ms` pieces
-/// and the group's terminal outcome is re-checked between them, so an
-/// otherwise indefinite `poll` or stdin read cannot outlive termination.
-/// `timeout_ms < 0` means "wait indefinitely".
-fn waitForReadiness(
-    ctx: *wasi.WasiCtx,
-    fds: []PosixPollFd,
-    timeout_ms: i32,
-) BlockingWait {
-    if (comptime builtin.os.tag == .windows) unreachable;
-    const has_sandbox_cancel = ctx.sandbox_cancel_flag != null;
-    if (comptime !config.lib_wasi_threads) {
-        if (!has_sandbox_cancel) {
-            const ready = std.posix.poll(fds, timeout_ms) catch 0;
-            return if (ready > 0) .ready else .timed_out;
-        }
-    }
-    const slice_cap: i32 = if (has_sandbox_cancel) 10 else blocking_slice_ms;
-    var remaining_ms: i64 = timeout_ms;
-    while (true) {
-        if (activeExecutionTerminating(ctx)) return .terminated;
-        const slice: i32 = if (remaining_ms < 0)
-            slice_cap
-        else
-            @intCast(@min(remaining_ms, @as(i64, slice_cap)));
-        const ready = std.posix.poll(fds, slice) catch 0;
-        if (ready > 0) return .ready;
-        if (remaining_ms >= 0) {
-            remaining_ms -= slice;
-            if (remaining_ms <= 0) return .timed_out;
-        }
-    }
-}
-
-fn waitForWindowsReadiness(
-    ctx: *wasi.WasiCtx,
-    inputs: []windows_poll.ReadInput,
-    timeout_ms: i32,
-) BlockingWait {
-    if (comptime builtin.os.tag != .windows) unreachable;
-    const cancel_handle = activeWindowsCancelHandle(ctx);
-    const has_sandbox_cancel = ctx.sandbox_cancel_flag != null;
-    if (comptime !config.lib_wasi_threads) {
-        if (!has_sandbox_cancel) {
-            return switch (windows_poll.waitForReadiness(
-                ctx.allocator,
-                cancel_handle,
-                inputs,
-                timeout_ms,
-            )) {
-                .ready => .ready,
-                .timed_out => .timed_out,
-                .cancelled => .terminated,
-                .failed => .failed,
-            };
-        }
-    }
-    if (activeExecutionTerminating(ctx)) return .terminated;
-    if (cancel_handle != null and !has_sandbox_cancel) {
-        return switch (windows_poll.waitForReadiness(
-            ctx.allocator,
-            cancel_handle,
-            inputs,
-            timeout_ms,
-        )) {
-            .ready => .ready,
-            .timed_out => .timed_out,
-            .cancelled => .terminated,
-            .failed => .failed,
-        };
-    }
-
-    // Thread-enabled embedders that provide no manager event retain the
-    // bounded state-polling fallback. Real thread groups bind either the
-    // permanent process event or a task-epoch event and take the path above.
-    const win_slice_cap: i32 = if (has_sandbox_cancel) 10 else blocking_slice_ms;
-    var remaining_ms: i64 = timeout_ms;
-    while (true) {
-        if (activeExecutionTerminating(ctx)) return .terminated;
-        const slice: i32 = if (remaining_ms < 0)
-            win_slice_cap
-        else
-            @intCast(@min(remaining_ms, @as(i64, win_slice_cap)));
-        switch (windows_poll.waitForReadiness(
-            ctx.allocator,
-            activeWindowsCancelHandle(ctx),
-            inputs,
-            slice,
-        )) {
-            .ready => return .ready,
-            .cancelled => return .terminated,
-            .failed => return .failed,
-            .timed_out => {},
-        }
-        if (remaining_ms >= 0) {
-            remaining_ms -= slice;
-            if (remaining_ms <= 0) return .timed_out;
-        }
-    }
-}
+pub const blocking_slice_ms = io_wait.blocking_slice_ms;
+const BlockingWait = io_wait.BlockingWait;
+const PosixPollFd = io_wait.PosixPollFd;
+const waitForReadiness = io_wait.waitForReadiness;
+const waitForWindowsReadiness = io_wait.waitForWindowsReadiness;
 
 /// Get linear memory (memory index 0) from an ExecEnv.
 fn getMemory(env: *ExecEnv) ?[]u8 {
@@ -252,6 +129,7 @@ pub fn wasiFdWrite(env_opaque: *anyopaque) types.HostFnError!void {
 
     if (getCtx(env)) |ctx| {
         const result = ctxFdIoCore(ctx, mem, fd, iovs_ptr, iovs_len, nwritten_ptr, .write);
+        if (result == terminated_result) return interruptedHostError(env);
         env.pushI32(result) catch return error.StackOverflow;
         return;
     }
@@ -974,11 +852,9 @@ pub fn wasiFdFilestatSetTimes(env_opaque: *anyopaque) types.HostFnError!void {
     env.pushI32(ctxFdFilestatSetTimesCore(ctx, fd, atim, mtim, fst_flags)) catch return error.StackOverflow;
 }
 
-/// `wasi_snapshot_preview1.fd_fdstat_set_flags` — apply preview1 fdflags
-/// to the host fd. Currently maps APPEND and NONBLOCK to host O_*; the
-/// SYNC family is accepted only when zero (no-op) since we don't open
-/// host fds with O_DSYNC/O_RSYNC/O_SYNC and toggling them post-open
-/// isn't portable.
+/// `wasi_snapshot_preview1.fd_fdstat_set_flags` — apply preview1 fdflags.
+/// Inherited standard streams keep guest-local flags; owned descriptors map
+/// APPEND and NONBLOCK to host O_* where supported.
 /// Signature: (fd: i32, fdflags: i32) -> i32
 pub fn wasiFdFdstatSetFlags(env_opaque: *anyopaque) types.HostFnError!void {
     const env: *ExecEnv = @ptrCast(@alignCast(env_opaque));
@@ -1296,12 +1172,11 @@ pub fn ctxFdFdstatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32) 
     var lease = ctx.fd_table.acquire(u_fd) orelse return wasi_core.WASI_EBADF;
     defer lease.release();
     var entry = lease.snapshot();
-    // Refresh fdflags from the host fd when applicable so changes that
-    // happened outside `fd_fdstat_set_flags` (e.g. inheritance) are
-    // reflected. Stdio + regular files honour O_APPEND/O_NONBLOCK; the
-    // remaining preview1 sync flags don't have a portable readback
-    // path, so we trust whatever was stashed on the entry.
-    if (entryHostFd(entry)) |host_fd| {
+    // Owned descriptors mirror their host flags. Inherited stdio keeps a
+    // guest-local NONBLOCK flag so changing it cannot alter the shell's
+    // terminal or another process that shares the open file description.
+    if (entry.kind == .regular_file or entry.kind == .socket) {
+        const host_fd = entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
         if (builtin.os.tag == .linux) {
             const flags = std.os.linux.fcntl(host_fd, std.os.linux.F.GETFL, 0);
             if (std.os.linux.errno(flags) == .SUCCESS) {
@@ -1317,24 +1192,17 @@ pub fn ctxFdFdstatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32) 
     return writeFdstat(mem, buf_ptr, entry);
 }
 
-/// Look up the host fd backing an FdEntry. Returns null for directory
-/// entries (no host fd to act on directly — use `host_dir`). On
-/// Windows we don't have positional stdio fds (`std.posix.fd_t` is a
-/// HANDLE there), so stdio entries also return null — none of the
-/// host-fd consumers (Linux fcntl/fadvise/etc.) run on Windows anyway.
+/// Look up the host fd backing an FdEntry. Returns null for directories.
 fn entryHostFd(entry: wasi.FdEntrySnapshot) ?std.posix.fd_t {
+    if (entry.host_fd) |host_fd| return host_fd;
     return switch (entry.kind) {
-        .stdin => stdio_in_fd,
-        .stdout => stdio_out_fd,
-        .stderr => stdio_err_fd,
-        .regular_file, .socket => entry.host_fd,
+        .stdin => std.Io.File.stdin().handle,
+        .stdout => std.Io.File.stdout().handle,
+        .stderr => std.Io.File.stderr().handle,
+        .regular_file, .socket => null,
         .directory => null,
     };
 }
-
-const stdio_in_fd: ?std.posix.fd_t = if (builtin.os.tag == .windows) null else std.posix.STDIN_FILENO;
-const stdio_out_fd: ?std.posix.fd_t = if (builtin.os.tag == .windows) null else std.posix.STDOUT_FILENO;
-const stdio_err_fd: ?std.posix.fd_t = if (builtin.os.tag == .windows) null else std.posix.STDERR_FILENO;
 
 pub fn ctxFdPrestatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32) i32 {
     if (fd < 0) return wasi_core.WASI_EBADF;
@@ -1359,147 +1227,10 @@ pub fn ctxFdPrestatDirNameCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, path_ptr:
     return wasi_core.WASI_ESUCCESS;
 }
 
-pub const FdIoOp = enum { read, write };
-
-/// Linear-memory-driven fd_read/fd_write: parse the iov array, dispatch to
-/// posix syscalls on host_fd (regular files) or std.Io stream helpers
-/// (stdio). Updates `pos` for regular files and writes the byte count to
-/// `nresult_ptr`.
-pub fn ctxFdIoCore(
-    ctx: *wasi.WasiCtx,
-    mem: []u8,
-    fd: i32,
-    iovs_ptr: u32,
-    iovs_len: u32,
-    nresult_ptr: u32,
-    op: FdIoOp,
-) i32 {
-    if (fd < 0) return wasi_core.WASI_EBADF;
-    const u_fd: u32 = @intCast(fd);
-    var lease = ctx.fd_table.acquire(u_fd) orelse return wasi_core.WASI_EBADF;
-    defer lease.release();
-
-    var total: u32 = 0;
-    var i: u32 = 0;
-    while (i < iovs_len) : (i += 1) {
-        const iov = wasi_core.readIovec(mem, iovs_ptr, i) orelse return wasi_core.WASI_EINVAL;
-        if (iov.len > std.math.maxInt(u32) - total) break;
-        const slice = mem[iov.ptr..][0..iov.len];
-
-        switch (op) {
-            .write => {
-                const n = doWrite(ctx, &lease, slice) catch |e| return errnoToI32(e);
-                total += @intCast(n);
-                if (n < slice.len) break;
-            },
-            .read => {
-                const n = doRead(ctx, &lease, slice) catch |e| {
-                    if (e == error.Terminated) return terminated_result;
-                    return errnoToI32(e);
-                };
-                total += @intCast(n);
-                if (n < slice.len) break;
-            },
-        }
-    }
-
-    if (!wasi_core.memWriteU32(mem, nresult_ptr, total)) return wasi_core.WASI_EINVAL;
-    return wasi_core.WASI_ESUCCESS;
-}
-
-fn doWrite(ctx: *wasi.WasiCtx, lease: *wasi.FdTable.Lease, data: []const u8) !usize {
-    const entry = lease.snapshot();
-    switch (entry.kind) {
-        .stdout => {
-            const file = std.Io.File.stdout();
-            try file.writeStreamingAll(ctx.io, data);
-            return data.len;
-        },
-        .stderr => {
-            const file = std.Io.File.stderr();
-            try file.writeStreamingAll(ctx.io, data);
-            return data.len;
-        },
-        .regular_file => {
-            if ((entry.rights_base & wasi.RIGHTS_FD_WRITE) == 0) return error.BadFd;
-            const host_fd = entry.host_fd orelse return error.BadFd;
-            const file = std.Io.File{ .handle = host_fd, .flags = .{ .nonblocking = false } };
-            // Use the host open-file-description cursor. The kernel orders
-            // concurrent write(2) operations without a runtime lock held
-            // across blocking I/O.
-            file.writeStreamingAll(ctx.io, data) catch return error.IoError;
-            if (wasi.hostFilePosition(host_fd)) |position| {
-                lease.setPosition(position);
-            } else {
-                lease.advancePosition(data.len);
-            }
-            return data.len;
-        },
-        else => return error.BadFd,
-    }
-}
-
-fn doRead(ctx: *wasi.WasiCtx, lease: *wasi.FdTable.Lease, data: []u8) !usize {
-    const entry = lease.snapshot();
-    switch (entry.kind) {
-        .stdin => {
-            const file = if (entry.host_fd) |host_fd|
-                std.Io.File{ .handle = host_fd, .flags = .{ .nonblocking = false } }
-            else
-                std.Io.File.stdin();
-            if (comptime builtin.os.tag == .windows) {
-                if (config.lib_wasi_threads and ctx.sandbox_cancel_flag == null) {
-                    if (activeExecutionTerminating(ctx)) return error.Terminated;
-                    if (activeWindowsCancelHandle(ctx)) |cancel_handle| {
-                        return windows_poll.readCancellable(
-                            ctx.allocator,
-                            cancel_handle,
-                            file.handle,
-                            data,
-                        ) catch |err| switch (err) {
-                            error.Cancelled => error.Terminated,
-                            error.BadHandle => error.BadFd,
-                            else => error.IoError,
-                        };
-                    }
-                } else if (ctx.sandbox_cancel_flag != null) {
-                    var inputs = [_]windows_poll.ReadInput{.{ .handle = file.handle }};
-                    if (waitForWindowsReadiness(ctx, &inputs, -1) == .terminated)
-                        return error.Terminated;
-                }
-            } else if (config.lib_wasi_threads or ctx.sandbox_cancel_flag != null) {
-                var fds = [_]std.posix.pollfd{.{
-                    .fd = entry.host_fd orelse std.posix.STDIN_FILENO,
-                    .events = std.posix.POLL.IN,
-                    .revents = 0,
-                }};
-                if (waitForReadiness(ctx, &fds, -1) == .terminated)
-                    return error.Terminated;
-            }
-            const n = file.readStreaming(ctx.io, &.{data}) catch |err| switch (err) {
-                error.EndOfStream => 0,
-                else => return error.IoError,
-            };
-            return n;
-        },
-        .regular_file => {
-            if ((entry.rights_base & wasi.RIGHTS_FD_READ) == 0) return error.BadFd;
-            const host_fd = entry.host_fd orelse return error.BadFd;
-            const file = std.Io.File{ .handle = host_fd, .flags = .{ .nonblocking = false } };
-            const n = file.readStreaming(ctx.io, &.{data}) catch |err| switch (err) {
-                error.EndOfStream => 0,
-                else => return error.IoError,
-            };
-            if (wasi.hostFilePosition(host_fd)) |position| {
-                lease.setPosition(position);
-            } else {
-                lease.advancePosition(n);
-            }
-            return n;
-        },
-        else => return error.BadFd,
-    }
-}
+pub const FdIoOp = fd_io.FdIoOp;
+pub const ctxFdIoCore = fd_io.ctxFdIoCore;
+const doRead = fd_io.doRead;
+const doWrite = fd_io.doWrite;
 
 fn errnoToI32(e: anyerror) i32 {
     return switch (e) {
@@ -1616,7 +1347,10 @@ pub fn ctxFdPreadCore(
         if (iov.len == 0) continue;
         const dst = mem[iov.ptr..][0..iov.len];
         const rc = linux.pread(host_fd, dst.ptr, dst.len, cur_off);
-        if (linux.errno(rc) != .SUCCESS) return mapLinuxErrno(rc);
+        if (linux.errno(rc) != .SUCCESS) {
+            if (total != 0) break;
+            return mapLinuxErrno(rc);
+        }
         const n: u32 = @intCast(rc);
         total += n;
         cur_off += @intCast(n);
@@ -1661,7 +1395,10 @@ pub fn ctxFdPwriteCore(
         if (iov.len == 0) continue;
         const src = mem[iov.ptr..][0..iov.len];
         const rc = linux.pwrite(host_fd, src.ptr, src.len, cur_off);
-        if (linux.errno(rc) != .SUCCESS) return mapLinuxErrno(rc);
+        if (linux.errno(rc) != .SUCCESS) {
+            if (total != 0) break;
+            return mapLinuxErrno(rc);
+        }
         const n: u32 = @intCast(rc);
         total += n;
         cur_off += @intCast(n);
@@ -1955,6 +1692,20 @@ pub fn ctxFdFdstatSetFlagsCore(ctx: *wasi.WasiCtx, fd: i32, fdflags: u16) i32 {
     // Otherwise guests would see a silent success-on-no-op.
     if ((fdflags & (wasi.FDFLAGS_DSYNC | wasi.FDFLAGS_RSYNC | wasi.FDFLAGS_SYNC)) != 0) {
         return @intCast(@backingInt(wasi.Errno.notsup));
+    }
+
+    switch (entry.kind) {
+        .stdin, .stdout, .stderr => {
+            if ((fdflags & wasi.FDFLAGS_APPEND) != 0)
+                return @intCast(@backingInt(wasi.Errno.notsup));
+            if (comptime builtin.os.tag == .windows) {
+                if (entry.kind != .stdin and (fdflags & wasi.FDFLAGS_NONBLOCK) != 0)
+                    return @intCast(@backingInt(wasi.Errno.notsup));
+            }
+            lease.setFdFlags(fdflags);
+            return wasi_core.WASI_ESUCCESS;
+        },
+        else => {},
     }
 
     if (builtin.os.tag == .linux) {
@@ -2301,6 +2052,12 @@ fn pendingClockRemainingNs(
     return if (elapsed >= clock.timeout_ns) 0 else clock.timeout_ns - elapsed;
 }
 
+const poll_nval: i16 = @intCast(std.c.POLL.NVAL);
+const apple_output_nval_is_ready = switch (builtin.os.tag) {
+    .macos, .ios, .tvos, .watchos, .visionos => true,
+    else => false,
+};
+
 const PendingFd = struct {
     userdata: u64,
     /// `wasi.EVENTTYPE_FD_READ` or `wasi.EVENTTYPE_FD_WRITE`.
@@ -2311,6 +2068,9 @@ const PendingFd = struct {
     hangup: bool,
     /// Synthetic-error: when non-zero, emit as the per-event errno.
     errno: u16,
+    /// Apple poll(2) reports NVAL for some writable character devices even
+    /// though writes succeed, so stdout/stderr retain their ready semantics.
+    nval_ready: bool = false,
     /// Real-poll: index into the parallel `pollfds` array. `null`
     /// when the subscription is synthetic-ready / synthetic-error.
     pollfd_index: ?usize,
@@ -2516,11 +2276,23 @@ fn ctxPollOneoffCoreWithHooks(
 
                 switch (entry.kind) {
                     .stdout, .stderr => {
-                        if (want_write) {
-                            pending.ready = true;
-                        } else {
-                            // Reading from stdout/stderr: Linux returns EBADF.
+                        pending.nval_ready = apple_output_nval_is_ready;
+                        if (!want_write) {
                             pending.errno = @backingInt(wasi.Errno.badf);
+                        } else if (comptime builtin.os.tag == .windows) {
+                            pending.ready = true;
+                            pending.nbytes = 1;
+                        } else {
+                            const pfd_index = pollfds.items.len;
+                            pollfds.append(ctx.allocator, .{
+                                .fd = entryHostFd(entry).?,
+                                .events = std.posix.POLL.OUT,
+                                .revents = 0,
+                            }) catch {
+                                lease.release();
+                                return wasi_core.WASI_EINVAL;
+                            };
+                            pending.pollfd_index = pfd_index;
                         }
                     },
                     .stdin => {
@@ -2540,7 +2312,7 @@ fn ctxPollOneoffCoreWithHooks(
                         } else {
                             const pfd_index = pollfds.items.len;
                             pollfds.append(ctx.allocator, .{
-                                .fd = entry.host_fd orelse 0,
+                                .fd = entryHostFd(entry).?,
                                 .events = std.posix.POLL.IN,
                                 .revents = 0,
                             }) catch {
@@ -2551,10 +2323,19 @@ fn ctxPollOneoffCoreWithHooks(
                         }
                     },
                     .regular_file => {
-                        // Regular files are always ready under POSIX poll.
-                        // We emit ready immediately to avoid the syscall and
-                        // to stay platform-uniform.
                         pending.ready = true;
+                        pending.nbytes = 1;
+                        if (!want_write) {
+                            if (entry.host_fd) |host_fd| {
+                                const file = std.Io.File{ .handle = host_fd, .flags = .{ .nonblocking = false } };
+                                if (file.stat(ctx.io)) |stat| {
+                                    pending.nbytes = stat.size -| entry.pos;
+                                } else |_| {}
+                            } else {
+                                pending.errno = @backingInt(wasi.Errno.badf);
+                                pending.ready = false;
+                            }
+                        }
                     },
                     .directory => {
                         pending.errno = @backingInt(wasi.Errno.badf);
@@ -2620,7 +2401,7 @@ fn ctxPollOneoffCoreWithHooks(
                 switch (waitForReadiness(ctx, pollfds.items, 0)) {
                     .terminated => return terminated_result,
                     .ready, .timed_out => {},
-                    .failed => unreachable,
+                    .failed => return @intCast(@backingInt(wasi.Errno.io)),
                 }
             }
         }
@@ -2646,7 +2427,7 @@ fn ctxPollOneoffCoreWithHooks(
                         std.posix.POLL.OUT
                     else
                         std.posix.POLL.IN;
-                    if ((revents & (wanted | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                    if ((revents & (wanted | std.posix.POLL.HUP | std.posix.POLL.ERR | poll_nval)) != 0) {
                         has_ready = true;
                         break;
                     }
@@ -2701,6 +2482,19 @@ fn ctxPollOneoffCoreWithHooks(
                         std.posix.POLL.OUT
                     else
                         std.posix.POLL.IN;
+                    if ((revents & poll_nval) != 0) {
+                        writeEvent(
+                            mem,
+                            u_out + event_count * @as(u32, @intCast(wasi.EVENT_SIZE)),
+                            sub.userdata,
+                            if (sub.nval_ready) 0 else @backingInt(wasi.Errno.badf),
+                            sub.type_,
+                            if (sub.nval_ready) 1 else 0,
+                            0,
+                        );
+                        event_count += 1;
+                        continue;
+                    }
                     const hangup =
                         (revents & (std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0;
                     if ((revents & wanted) == 0 and !hangup) continue;
@@ -2710,7 +2504,11 @@ fn ctxPollOneoffCoreWithHooks(
                         sub.userdata,
                         0,
                         sub.type_,
-                        0,
+                        fd_io.pollNbytes(
+                            pollfds.items[pollfd_index].fd,
+                            sub.type_ == wasi.EVENTTYPE_FD_WRITE,
+                            hangup,
+                        ),
                         if (hangup) wasi.EVENT_FD_READWRITE_HANGUP else 0,
                     );
                     event_count += 1;
@@ -5146,6 +4944,60 @@ test "ctxPollOneoffCore: stderr fd_write → 1 ready event" {
     try std.testing.expectEqual(@as(u16, 0), pollTestEventErrno(&mem, 64, 0));
 }
 
+test "poll_oneoff: closed stdin descriptor returns BADF" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
+    _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
+    defer ctx.deinit();
+    try ctx.fd_table.insert(0, .{ .kind = .stdin, .host_fd = fds[0] });
+
+    var mem: [256]u8 = @splat(0);
+    pollTestWriteClockSub(&mem, 0, 1, wasi.CLOCKID_MONOTONIC, 100 * std.time.ns_per_ms, 0);
+    pollTestWriteFdSub(&mem, 1, 2, wasi.EVENTTYPE_FD_READ, 0);
+    try std.testing.expectEqual(
+        wasi_core.WASI_ESUCCESS,
+        ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248),
+    );
+    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
+    try std.testing.expectEqual(@as(u64, 2), pollTestEventUserdata(&mem, 128, 0));
+    try std.testing.expectEqual(
+        @backingInt(wasi.Errno.badf),
+        pollTestEventErrno(&mem, 128, 0),
+    );
+}
+
+test "poll_oneoff: closed stdout descriptor returns BADF" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.close(fds[0]);
+    _ = linux.close(fds[1]);
+
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
+    defer ctx.deinit();
+    try ctx.fd_table.insert(1, .{ .kind = .stdout, .host_fd = fds[1] });
+
+    var mem: [256]u8 = @splat(0);
+    pollTestWriteClockSub(&mem, 0, 1, wasi.CLOCKID_MONOTONIC, 100 * std.time.ns_per_ms, 0);
+    pollTestWriteFdSub(&mem, 1, 2, wasi.EVENTTYPE_FD_WRITE, 1);
+    try std.testing.expectEqual(
+        wasi_core.WASI_ESUCCESS,
+        ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248),
+    );
+    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
+    try std.testing.expectEqual(@as(u64, 2), pollTestEventUserdata(&mem, 128, 0));
+    try std.testing.expectEqual(
+        @backingInt(wasi.Errno.badf),
+        pollTestEventErrno(&mem, 128, 0),
+    );
+}
+
 test "ctxPollOneoffCore: bad fd → BADF event" {
     if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
@@ -5185,9 +5037,12 @@ test "ctxPollOneoffCore: directory fd → BADF event" {
 
 test "ctxPollOneoffCore: regular_file fd_read → ready event" {
     if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(testing_io, "poll-ready", .{ .read = true });
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
-    try ctx.fd_table.insert(60, .{ .kind = .regular_file });
+    try ctx.fd_table.insert(60, .{ .kind = .regular_file, .host_fd = file.handle });
     var mem: [256]u8 = @splat(0);
     pollTestWriteFdSub(&mem, 0, 0xE0, wasi.EVENTTYPE_FD_READ, 60);
 
@@ -5742,6 +5597,33 @@ test "poll_oneoff review: POSIX immediate and pipe readiness both emit" {
     try std.testing.expectEqual(@as(u32, 2), wasi_core.memReadU32(&mem, 248).?);
     try std.testing.expectEqual(@as(u64, 14), pollTestEventUserdata(&mem, 128, 0));
     try std.testing.expectEqual(@as(u64, 15), pollTestEventUserdata(&mem, 128, 1));
+}
+
+test "poll_oneoff: regular file at EOF is ready without hangup" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(testing_io, "poll-eof", .{ .read = true });
+    try file.writePositionalAll(testing_io, "x", 0);
+
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
+    defer ctx.deinit();
+    try ctx.fd_table.insert(120, .{
+        .kind = .regular_file,
+        .host_fd = file.handle,
+        .pos = 1,
+        .rights_base = wasi.RIGHTS_FD_READ,
+    });
+
+    var mem: [256]u8 = @splat(0);
+    pollTestWriteFdSub(&mem, 0, 16, wasi.EVENTTYPE_FD_READ, 120);
+    try std.testing.expectEqual(
+        wasi_core.WASI_ESUCCESS,
+        ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248),
+    );
+    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
+    try std.testing.expectEqual(@as(u64, 0), pollTestEventNbytes(&mem, 128, 0));
+    try std.testing.expectEqual(@as(u16, 0), pollTestEventFlags(&mem, 128, 0));
 }
 
 // ── sock_shutdown tests (#420 phase 8) ──────────────────────────────

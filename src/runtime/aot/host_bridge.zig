@@ -71,7 +71,10 @@ pub fn aotFdWrite(vmctx: *VmCtx, fd: i32, iovs_ptr: i32, iovs_len: i32, nwritten
     traceAdapter("fd_write", vmctx, .{ fd, iovs_ptr, iovs_len, nwritten_ptr });
     const mem = getMemoryFromCtx(vmctx) orelse return wasi_core.WASI_EINVAL;
     if (getCtx(vmctx)) |ctx| {
-        return host_functions.ctxFdIoCore(ctx, mem, fd, @bitCast(iovs_ptr), @bitCast(iovs_len), @bitCast(nwritten_ptr), .write);
+        const result = host_functions.ctxFdIoCore(ctx, mem, fd, @bitCast(iovs_ptr), @bitCast(iovs_len), @bitCast(nwritten_ptr), .write);
+        if (result == host_functions.terminated_result)
+            aot_runtime.aotCancelPoint(vmctx);
+        return result;
     }
     return wasi_core.fdWriteCore(mem, fd, @bitCast(iovs_ptr), @bitCast(iovs_len), @bitCast(nwritten_ptr));
 }

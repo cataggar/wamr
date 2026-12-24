@@ -983,6 +983,7 @@ fn decodeHttpTrailerFuture(
 }
 
 const streams = @import("../wasi/preview2/streams.zig");
+const fd_io = @import("../wasi/fd_io.zig");
 const stream_error = @import("stream_error.zig");
 const wasi_p2_core = @import("../wasi/preview2/core.zig");
 
@@ -10314,7 +10315,7 @@ pub const WasiCliAdapter = struct {
                 s.buffer = .empty;
                 stream_lease.release();
                 defer detached.deinit(self.allocator);
-                switch (target.write(detached.items, self.allocator)) {
+                switch (try self.writeStream(target, detached.items)) {
                     .ok => {},
                     .err, .closed => {
                         self.allocator.destroy(ctx);
@@ -10362,7 +10363,11 @@ pub const WasiCliAdapter = struct {
 
     fn writeViaStreamOnWrite(ctx_opaque: ?*anyopaque, bytes: []const u8) bool {
         const c: *WriteViaStreamCtx = @ptrCast(@alignCast(ctx_opaque.?));
-        return switch (c.target.write(bytes, c.adapter.allocator)) {
+        return switch (c.target.writeCancellable(
+            bytes,
+            c.adapter.allocator,
+            c.adapter.activeStreamCancelFlag(),
+        )) {
             .ok => true,
             .err, .closed => false,
         };
@@ -10373,7 +10378,11 @@ pub const WasiCliAdapter = struct {
         src: []const u8,
     ) async_mod.HostStreamAction {
         const c: *WriteViaStreamCtx = @ptrCast(@alignCast(ctx_opaque.?));
-        return switch (c.target.write(src, c.adapter.allocator)) {
+        return switch (c.target.writeCancellable(
+            src,
+            c.adapter.allocator,
+            c.adapter.activeStreamCancelFlag(),
+        )) {
             .ok => .progressed,
             .closed => .eof,
             .err => .err,
@@ -10517,7 +10526,7 @@ pub const WasiCliAdapter = struct {
                 const claim = resource.claim();
                 claim.acquire();
                 const fd = switch (resource.stream.sink) {
-                    .fd => |value| value,
+                    .fd => |value| value.fd,
                     .tcp_stream => |value| value,
                     else => {
                         claim.release();
@@ -10684,7 +10693,7 @@ pub const WasiCliAdapter = struct {
                 claim.acquire();
                 const ready = switch (resource.stream.sink) {
                     .buffer, .host_file, .callback, .closed => true,
-                    .fd => |fd| fdPollReady(fd, pollOutEvents()),
+                    .fd => |sink| fdPollReady(sink.fd, pollOutEvents()),
                     .tcp_stream => |fd| fdPollReady(fd, pollOutEvents()),
                     .tls => true,
                 };
@@ -10814,6 +10823,28 @@ pub const WasiCliAdapter = struct {
 
     pub fn isSandboxCancelled(self: *const WasiCliAdapter) bool {
         return self.sandbox_cancelled.load(.acquire);
+    }
+
+    fn activeStreamCancelFlag(self: *const WasiCliAdapter) ?*const std.atomic.Value(bool) {
+        return if (self.sandbox_timeout_active.load(.acquire))
+            &self.sandbox_cancelled
+        else
+            null;
+    }
+
+    fn writeStream(
+        self: *WasiCliAdapter,
+        stream: *streams.OutputStream,
+        bytes: []const u8,
+    ) !streams.StreamResult {
+        const result = stream.writeCancellable(
+            bytes,
+            self.allocator,
+            self.activeStreamCancelFlag(),
+        );
+        if (result == .err and result.err == .cancelled)
+            return error.ExecutionTimedOut;
+        return result;
     }
 
     fn blockUntilAnyReady(self: *WasiCliAdapter, handles: []const u32) !void {
@@ -11786,7 +11817,11 @@ pub const WasiCliAdapter = struct {
         // buffer that tests scan via `getStderrBytes`.
         self.stderr_operation_claim.acquire();
         defer self.stderr_operation_claim.release();
-        switch (self.stderr.write(line, self.allocator)) {
+        switch (self.stderr.writeCancellable(
+            line,
+            self.allocator,
+            self.activeStreamCancelFlag(),
+        )) {
             .ok, .err, .closed => {},
         }
     }
@@ -14105,7 +14140,7 @@ pub const WasiCliAdapter = struct {
             return error.OutOfBoundsMemory;
         self.stdout_operation_claim.acquire();
         defer self.stdout_operation_claim.release();
-        switch (self.stdout.write(bytes, self.allocator)) {
+        switch (try self.writeStream(&self.stdout, bytes)) {
             .ok => {},
             .err, .closed => return error.IoError,
         }
@@ -14325,7 +14360,7 @@ pub const WasiCliAdapter = struct {
             return;
         }
         defer owner.operation_claim.release();
-        switch (owner.stream.write(bytes, self.allocator)) {
+        switch (try self.writeStream(owner.stream, bytes)) {
             .ok => {},
             .err, .closed => return error.IoError,
         }
@@ -14380,7 +14415,7 @@ pub const WasiCliAdapter = struct {
             const stream = resource.stream;
             const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                 return error.OutOfBoundsMemory;
-            switch (stream.write(bytes, self.allocator)) {
+            switch (try self.writeStream(stream, bytes)) {
                 .ok => {},
                 .err, .closed => return error.IoError,
             }
@@ -14443,7 +14478,7 @@ pub const WasiCliAdapter = struct {
             const stream = resource.stream;
             const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                 return error.OutOfBoundsMemory;
-            switch (stream.write(bytes, self.allocator)) {
+            switch (try self.writeStream(stream, bytes)) {
                 .ok => {},
                 .err, .closed => return error.IoError,
             }
@@ -14917,7 +14952,7 @@ pub const WasiCliAdapter = struct {
             defer allocator.free(buf);
             @memset(buf, 0);
 
-            switch (stream.write(buf, self.allocator)) {
+            switch (try self.writeStream(stream, buf)) {
                 .ok => {},
                 .err, .closed => return error.IoError,
             }
@@ -14971,7 +15006,7 @@ pub const WasiCliAdapter = struct {
                 @memset(buf, 0);
                 while (remaining > 0) {
                     const n = @min(remaining, chunk_sz);
-                    switch (stream.write(buf[0..n], self.allocator)) {
+                    switch (try self.writeStream(stream, buf[0..n])) {
                         .ok => {},
                         .err, .closed => return error.IoError,
                     }
@@ -15087,7 +15122,7 @@ pub const WasiCliAdapter = struct {
                         .err => return error.IoError,
                     };
 
-                    switch (dst.write(buf[0..n], self.allocator)) {
+                    switch (try self.writeStream(dst, buf[0..n])) {
                         .ok => {},
                         .err, .closed => return error.IoError,
                     }
@@ -26753,7 +26788,7 @@ pub const WasiCliAdapter = struct {
         out: *streams.OutputStream,
         bytes: []const u8,
     ) !void {
-        switch (out.write(bytes, self.allocator)) {
+        switch (try self.writeStream(out, bytes)) {
             .ok => |n| if (n != bytes.len) return error.IoError,
             // `.closed` is the peer hanging up, which is a normal
             // client behaviour rather than a server fault; callers
@@ -62809,7 +62844,12 @@ test "wasi:io/streams output-stream.splice: closed pipe peer survives SIGPIPE an
         };
         var old_action: linux.Sigaction = undefined;
         std.posix.sigaction(linux.SIG.PIPE, &default_action, &old_action);
-        defer std.posix.sigaction(linux.SIG.PIPE, &old_action, null);
+        defer {
+            std.posix.sigaction(linux.SIG.PIPE, &old_action, null);
+            fd_io.resetSigpipeDispositionForTesting();
+        }
+        fd_io.resetSigpipeDispositionForTesting();
+        dst.sink.fd.suppress_sigpipe = fd_io.sigpipeHasDefaultAction();
         var mask_before: linux.sigset_t = undefined;
         try testing.expectEqual(
             .SUCCESS,
@@ -62870,7 +62910,12 @@ test "wasi:io/streams output-stream.blocking-splice: closed pipe peer survives S
         };
         var old_action: linux.Sigaction = undefined;
         std.posix.sigaction(linux.SIG.PIPE, &default_action, &old_action);
-        defer std.posix.sigaction(linux.SIG.PIPE, &old_action, null);
+        defer {
+            std.posix.sigaction(linux.SIG.PIPE, &old_action, null);
+            fd_io.resetSigpipeDispositionForTesting();
+        }
+        fd_io.resetSigpipeDispositionForTesting();
+        dst.sink.fd.suppress_sigpipe = fd_io.sigpipeHasDefaultAction();
         try WasiCliAdapter.outputStreamBlockingSplice(&adapter, &ci, &args, &results, testing.allocator);
         defer results[0].deinit(testing.allocator);
 

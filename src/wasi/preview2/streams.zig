@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tls = @import("tls");
 const net_io = @import("../net_io.zig");
+const fd_io = @import("../fd_io.zig");
 
 // ── wasi:io/streams — input-stream ──────────────────────────────────────────
 
@@ -221,7 +222,7 @@ pub const OutputStream = struct {
         /// Backed by a growable buffer (e.g., stdout capture).
         buffer: std.ArrayListUnmanaged(u8),
         /// Backed by a host file descriptor.
-        fd: std.posix.fd_t,
+        fd: FdSink,
         /// Backed by a host file. Writes use positional `pwrite`. When
         /// `append` is true, every write seeks to end-of-file first
         /// (sampled via `getEndPos`) so concurrent appenders interleave at
@@ -244,6 +245,11 @@ pub const OutputStream = struct {
         closed,
     };
 
+    pub const FdSink = struct {
+        fd: std.posix.fd_t,
+        suppress_sigpipe: bool,
+    };
+
     pub const CallbackSink = struct {
         context: ?*anyopaque,
         write: *const fn (?*anyopaque, []const u8) StreamResult,
@@ -264,26 +270,62 @@ pub const OutputStream = struct {
 
     /// Write bytes to the stream. Returns number of bytes written.
     pub fn write(self: *OutputStream, data: []const u8, allocator: std.mem.Allocator) StreamResult {
+        return self.writeCancellable(data, allocator, null);
+    }
+
+    /// Write bytes to the stream, aborting a wait for a nonblocking fd when
+    /// `cancel_flag` is set.
+    pub fn writeCancellable(
+        self: *OutputStream,
+        data: []const u8,
+        allocator: std.mem.Allocator,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) StreamResult {
         switch (self.sink) {
             .buffer => |*b| {
                 b.appendSlice(allocator, data) catch return .{ .err = .would_block };
                 return .{ .ok = data.len };
             },
-            .fd => |fd| {
-                // Raw fd sink for live host stdio (#474). Uses
-                // `std.Io.File.writeStreamingAll` which is the
-                // non-positional streaming writer (vs `pwrite`-style
-                // `host_file`), suitable for stdout/stderr/pipes. EAGAIN
-                // surfaces as `error.WouldBlock`; `BrokenPipe` /
-                // `NotOpenForWriting` are treated as `.closed`.
+            .fd => |sink| {
                 const io = std.Io.Threaded.global_single_threaded.io();
-                const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-                file.writeStreamingAll(io, data) catch |err| return switch (err) {
-                    error.WouldBlock => .{ .err = .would_block },
-                    error.BrokenPipe, error.NotOpenForWriting => .{ .closed = {} },
-                    else => .{ .err = .io_error },
-                };
-                return .{ .ok = data.len };
+                var written: usize = 0;
+                while (written < data.len) {
+                    if (cancel_flag) |flag| {
+                        if (flag.load(.acquire)) return .{ .err = .cancelled };
+                    }
+                    const n = fd_io.writeHost(
+                        io,
+                        sink.fd,
+                        data[written..],
+                        sink.suppress_sigpipe,
+                    ) catch |err| switch (err) {
+                        error.WouldBlock => {
+                            if (comptime builtin.os.tag == .windows)
+                                return .{ .err = .would_block };
+                            var pfd = [_]std.posix.pollfd{.{
+                                .fd = sink.fd,
+                                .events = std.posix.POLL.OUT,
+                                .revents = 0,
+                            }};
+                            while (true) {
+                                if (cancel_flag) |flag| {
+                                    if (flag.load(.acquire)) return .{ .err = .cancelled };
+                                }
+                                const ready = std.posix.poll(
+                                    &pfd,
+                                    if (cancel_flag == null) -1 else 10,
+                                ) catch return .{ .err = .io_error };
+                                if (ready > 0) break;
+                            }
+                            continue;
+                        },
+                        error.BrokenPipe => return .{ .closed = {} },
+                        else => return .{ .err = .io_error },
+                    };
+                    if (n == 0) return .{ .err = .io_error };
+                    written += n;
+                }
+                return .{ .ok = written };
             },
             .host_file => |*hf| {
                 const io = std.Io.Threaded.global_single_threaded.io();
@@ -370,7 +412,10 @@ pub const OutputStream = struct {
     /// (e.g. real stdout/stderr). The fd is borrowed; the stream does
     /// not close it on `deinit`.
     pub fn toFd(fd: std.posix.fd_t) OutputStream {
-        return .{ .sink = .{ .fd = fd } };
+        return .{ .sink = .{ .fd = .{
+            .fd = fd,
+            .suppress_sigpipe = fd_io.sigpipeHasDefaultAction(),
+        } } };
     }
 
     /// Create an output stream that writes to a host file at the given
@@ -467,6 +512,7 @@ pub const SpliceMode = enum {
 const LinuxSpliceEndpoint = struct {
     fd: std.posix.fd_t,
     offset: ?*u64 = null,
+    suppress_sigpipe: bool = false,
 };
 
 fn linuxInputSpliceEndpoint(stream: *InputStream) ?LinuxSpliceEndpoint {
@@ -480,9 +526,15 @@ fn linuxInputSpliceEndpoint(stream: *InputStream) ?LinuxSpliceEndpoint {
 
 fn linuxOutputSpliceEndpoint(stream: *OutputStream) ?LinuxSpliceEndpoint {
     return switch (stream.sink) {
-        .fd => |fd| .{ .fd = fd },
+        .fd => |sink| .{
+            .fd = sink.fd,
+            .suppress_sigpipe = sink.suppress_sigpipe,
+        },
         .host_file => |*hf| .{ .fd = hf.file.handle, .offset = &hf.offset },
-        .tcp_stream => |fd| .{ .fd = fd },
+        .tcp_stream => |fd| .{
+            .fd = fd,
+            .suppress_sigpipe = fd_io.sigpipeHasDefaultAction(),
+        },
         else => null,
     };
 }
@@ -520,83 +572,7 @@ fn linuxSpliceReady(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t, timeout_ms: i
     return linuxFdReady(in_fd, @intCast(std.c.POLL.IN), timeout_ms);
 }
 
-const SigpipeTestMutex = struct {
-    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
-
-    pub fn lock(self: *SigpipeTestMutex) void {
-        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null)
-            std.atomic.spinLoopHint();
-    }
-
-    pub fn unlock(self: *SigpipeTestMutex) void {
-        self.state.store(0, .release);
-    }
-};
-
-pub const sigpipe_test_state = if (builtin.is_test) struct {
-    pub var mutex: SigpipeTestMutex = .{};
-} else struct {};
-
-fn linuxSpliceNoSigpipe(
-    in_fd: std.posix.fd_t,
-    in_offset_arg: usize,
-    out_fd: std.posix.fd_t,
-    out_offset_arg: usize,
-    len: usize,
-    flags: usize,
-) usize {
-    const linux = std.os.linux;
-    var pipe_set = linux.sigemptyset();
-    linux.sigaddset(&pipe_set, .PIPE);
-
-    // SIGPIPE is synchronous to this thread. Block it only around splice,
-    // preserving both the caller's mask and any already-pending SIGPIPE.
-    var old_mask: linux.sigset_t = undefined;
-    const block_rc = linux.sigprocmask(linux.SIG.BLOCK, &pipe_set, &old_mask);
-    if (linux.errno(block_rc) != .SUCCESS) return block_rc;
-
-    var pending_before = linux.sigemptyset();
-    const pending_rc = linux.syscall2(
-        .rt_sigpending,
-        @intFromPtr(&pending_before),
-        linux.NSIG / 8,
-    );
-    if (linux.errno(pending_rc) != .SUCCESS) {
-        _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
-        return pending_rc;
-    }
-    const pipe_was_pending = linux.sigismember(&pending_before, .PIPE);
-
-    const rc = linux.syscall6(
-        .splice,
-        @as(usize, @bitCast(@as(isize, in_fd))),
-        in_offset_arg,
-        @as(usize, @bitCast(@as(isize, out_fd))),
-        out_offset_arg,
-        len,
-        flags,
-    );
-
-    // Consume only the SIGPIPE generated by this call. If one was already
-    // pending, standard-signal coalescing means consuming it would steal the
-    // caller's signal, so leave it pending.
-    if (linux.errno(rc) == .PIPE and !pipe_was_pending) {
-        const zero_timeout: linux.timespec = .{ .sec = 0, .nsec = 0 };
-        while (true) {
-            const wait_rc = linux.syscall4(
-                .rt_sigtimedwait,
-                @intFromPtr(&pipe_set),
-                0,
-                @intFromPtr(&zero_timeout),
-                linux.NSIG / 8,
-            );
-            if (linux.errno(wait_rc) != .INTR) break;
-        }
-    }
-
-    _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
-    return rc;
-}
+pub const sigpipe_test_state = fd_io.sigpipe_test_state;
 
 /// Try Linux `splice(2)` for descriptor-backed streams. Nonblocking mode is
 /// restricted to pipe-to-pipe transfers because `SPLICE_F_NONBLOCK` does not
@@ -633,14 +609,14 @@ pub fn splice(src: *InputStream, dst: *OutputStream, len: usize, mode: SpliceMod
     const splice_f_nonblock: usize = 2;
 
     while (true) {
-        const rc = linuxSpliceNoSigpipe(
-            in.fd,
-            in_offset_arg,
-            out.fd,
-            out_offset_arg,
-            len,
-            if (mode == .nonblocking) splice_f_nonblock else 0,
-        );
+        const rc = fd_io.linuxSigpipeOperation(.{ .splice = .{
+            .in_fd = in.fd,
+            .in_offset_arg = in_offset_arg,
+            .out_fd = out.fd,
+            .out_offset_arg = out_offset_arg,
+            .len = len,
+            .flags = if (mode == .nonblocking) splice_f_nonblock else 0,
+        } }, out.suppress_sigpipe);
         switch (linux.errno(rc)) {
             .SUCCESS => {
                 const n: usize = @intCast(rc);
@@ -766,6 +742,85 @@ test "OutputStream: write to fd writes through to peer (#474)" {
     }
 }
 
+test "OutputStream: nonblocking pipe write waits until all bytes are written" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .NONBLOCK = true })) != .SUCCESS)
+        return error.SkipZigTest;
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+
+    const Reader = struct {
+        fd: i32,
+        total: usize = 0,
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            var buf: [512]u8 = undefined;
+            while (self.total < 1024 * 1024) {
+                const rc = linux.read(self.fd, &buf, buf.len);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) return;
+                        self.total += @intCast(rc);
+                    },
+                    .INTR, .AGAIN => {},
+                    else => {
+                        self.failed = true;
+                        return;
+                    },
+                }
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+            }
+        }
+    };
+    var reader = Reader{ .fd = fds[0] };
+    const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    var joined = false;
+    defer if (!joined) {
+        _ = linux.close(fds[1]);
+        thread.join();
+    };
+
+    var stream = OutputStream.toFd(fds[1]);
+    var data: [1024 * 1024]u8 = @splat('x');
+    const result = stream.write(&data, std.testing.allocator);
+    thread.join();
+    joined = true;
+    try std.testing.expectEqual(data.len, result.ok);
+    try std.testing.expect(!reader.failed);
+    try std.testing.expectEqual(data.len, reader.total);
+}
+
+test "OutputStream: cancellation ends a nonblocking pipe wait" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .NONBLOCK = true })) != .SUCCESS)
+        return error.SkipZigTest;
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+
+    var fill: [4096]u8 = @splat('f');
+    while (linux.errno(linux.write(fds[1], &fill, fill.len)) == .SUCCESS) {}
+    var cancelled = std.atomic.Value(bool).init(false);
+    const Canceller = struct {
+        fn run(flag: *std.atomic.Value(bool)) void {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+            flag.store(true, .release);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&cancelled});
+    defer thread.join();
+
+    var stream = OutputStream.toFd(fds[1]);
+    try std.testing.expectEqual(
+        StreamResult{ .err = .cancelled },
+        stream.writeCancellable("x", std.testing.allocator, &cancelled),
+    );
+}
+
 test "OutputStream: write to fd returns closed when peer closed (#474)" {
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     if (comptime @import("builtin").os.tag == .linux) {
@@ -786,7 +841,11 @@ test "OutputStream: write to fd returns closed when peer closed (#474)" {
         };
         var oact: linux.Sigaction = undefined;
         std.posix.sigaction(linux.SIG.PIPE, &act, &oact);
-        defer std.posix.sigaction(linux.SIG.PIPE, &oact, null);
+        defer {
+            std.posix.sigaction(linux.SIG.PIPE, &oact, null);
+            fd_io.resetSigpipeDispositionForTesting();
+        }
+        fd_io.resetSigpipeDispositionForTesting();
 
         var stream = OutputStream.toFd(fds[1]);
         const r = stream.write("hello", std.testing.allocator);

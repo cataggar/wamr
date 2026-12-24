@@ -10,6 +10,7 @@ const config = @import("config");
 const stable_resource = @import("../shared/stable_resource.zig");
 const execution_context = @import("../runtime/common/execution_context.zig");
 const termination = @import("../runtime/common/termination.zig");
+const stdio_kind = @import("stdio_kind.zig");
 const Io = std.Io;
 const File = Io.File;
 
@@ -386,6 +387,7 @@ pub const FdEntrySnapshot = struct {
     kind: FdKind,
     host_fd: ?std.posix.fd_t,
     host_dir: ?std.Io.Dir,
+    stdio_needs_poll: bool,
     pos: u64,
     fdflags: u16,
     rights_base: u64,
@@ -405,6 +407,10 @@ pub fn FdEntryFor(comptime enabled: bool) type {
         mutex: EntryMutex = .init,
         kind: Kind,
         host_fd: ?std.posix.fd_t = null,
+        /// Cached classification for standard descriptors. Pipes, sockets and
+        /// terminals need readiness polling for guest NONBLOCK; regular files
+        /// and non-terminal character devices do not.
+        stdio_needs_poll: bool = true,
         /// Owned host directory handle for `directory` entries (preopens and
         /// `path_open` results). The descriptor table closes it exactly once.
         host_dir: ?std.Io.Dir = null,
@@ -425,6 +431,7 @@ pub fn FdEntryFor(comptime enabled: bool) type {
                 .kind = self.kind,
                 .host_fd = self.host_fd,
                 .host_dir = self.host_dir,
+                .stdio_needs_poll = self.stdio_needs_poll,
                 .pos = self.pos,
                 .fdflags = self.fdflags,
                 .rights_base = self.rights_base,
@@ -1012,9 +1019,18 @@ pub const WasiProcessState = struct {
         };
         errdefer ctx.fd_table.deinit() catch unreachable;
         // Pre-populate stdin(0), stdout(1), stderr(2)
-        try ctx.fd_table.insert(0, .{ .kind = .stdin });
-        try ctx.fd_table.insert(1, .{ .kind = .stdout });
-        try ctx.fd_table.insert(2, .{ .kind = .stderr });
+        try ctx.fd_table.insert(0, .{
+            .kind = .stdin,
+            .stdio_needs_poll = stdio_kind.needsPoll(io, File.stdin()),
+        });
+        try ctx.fd_table.insert(1, .{
+            .kind = .stdout,
+            .stdio_needs_poll = stdio_kind.needsPoll(io, File.stdout()),
+        });
+        try ctx.fd_table.insert(2, .{
+            .kind = .stderr,
+            .stdio_needs_poll = stdio_kind.needsPoll(io, File.stderr()),
+        });
         return ctx;
     }
 
