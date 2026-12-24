@@ -23,6 +23,7 @@ const OpSet = @import("pass_gate.zig").OpSet;
 const ScratchArena = @import("../scratch_arena.zig").ScratchArena;
 const verifier = @import("verifier.zig");
 const pass_jobs = @import("pass_jobs.zig");
+const switch_copies = @import("switch_copies.zig");
 
 pub const LoadFrameStack = @import("load_frames.zig").LoadFrameStack;
 
@@ -8173,6 +8174,13 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
         }
     }
 
+    // Before anything looks at the control flow: what the copies of a switch
+    // can overwrite depends on whether they are on its edges.
+    const joins = try allocator.alloc(?ir.BlockId, synth_count);
+    defer allocator.free(joins);
+    for (joins, info) |*join, it| join.* = if (it.eligible) it.join_block else null;
+    var changed = try switch_copies.splitEdges(func, synth_start, joins, allocator);
+
     // #820 lost-copy guard: drop any synth whose phi-destination is read
     // outside the loop whose latch would receive a back-edge parallel_copy.
     // Coalescing such a synth makes the latch copy clobber a value the
@@ -8184,7 +8192,6 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
             break;
         }
     }
-    var changed = false;
 
     if (have_eligible) {
         var dom = try analysis.computeDominators(func, allocator);

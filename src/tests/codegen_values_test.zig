@@ -344,3 +344,45 @@ test "AOT atomic wait and notify keep the carry of address plus offset" {
         \\(assert_trap (invoke "wait64" (i32.const 8)) "out of bounds memory access")
     );
 }
+
+test "AOT values: switches with more variables than a dispatch should copy" {
+    const count = 20;
+    try expectScriptPasses("switch-copies", comptime "(module\n" ++
+        // The cases fall through, share targets and go back to the loop from
+        // the switch itself.
+        "(func (export \"cases\") (param $pc i32) (param $fuel i32) (result i64)\n" ++
+        repeat("(local $l# i64)", count) ++
+        "(block $done (loop $top\n" ++
+        "(br_if $done (i32.eqz (local.get $fuel)))\n" ++
+        "(local.set $fuel (i32.sub (local.get $fuel) (i32.const 1)))\n" ++
+        repeat("(local.set $l# (i64.add (local.get $l#) (i64.const #)))", count) ++
+        "(block $c2 (block $c1 (block $c0 (br_table $c0 $c1 $c0 $top $c1 $c2 (local.get $pc)))\n" ++
+        repeat("(local.set $l# (i64.add (local.get $l#) (i64.extend_i32_u (local.get $pc))))", count) ++
+        "(local.set $pc (i32.const 4)))\n" ++
+        repeat("(local.set $l# (i64.rotl (local.get $l#) (i64.const #)))", count) ++
+        "(local.set $pc (i32.add (local.get $pc) (i32.const 1))))\n" ++
+        repeat("(local.set $l# (i64.mul (local.get $l#) (i64.const 3)))", count) ++
+        "(local.set $pc (i32.and (local.get $fuel) (i32.const 3))) (br $top)))\n" ++
+        "(i64.const 0)\n" ++ repeat("(i64.mul (i64.const 31)) (i64.xor (local.get $l#))", count) ++ ")\n" ++
+        // The switch is the loop: every value it copies is one it has read, the
+        // number among them. `$old` is one from before the last copy, and also
+        // what the loop would find in `$old` if it went on.
+        "(func (export \"self\") (param $pc i32) (result i64) (local $old i64)\n" ++
+        repeat("(local $l# i64)", count) ++
+        "(block $done (loop $self\n" ++
+        "(local.set $l3 (i64.add (local.get $l3) (local.get $old)))\n" ++
+        "(local.set $old (local.get $l7))\n" ++
+        repeat("(local.set $l# (i64.add (i64.mul (local.get $l#) (i64.const 3)) (i64.extend_i32_u (i32.add (local.get $pc) (i32.const #)))))", count) ++
+        "(local.get $pc) (local.set $pc (i32.sub (local.get $pc) (i32.const 1)))\n" ++
+        "(br_table $done $self $self $self)))\n" ++
+        "(local.get $old)\n" ++ repeat("(i64.mul (i64.const 31)) (i64.xor (local.get $l#))", count) ++ ")\n" ++
+        ")\n" ++
+        \\(assert_return (invoke "cases" (i32.const 0) (i32.const 9)) (i64.const -5661034370139267558))
+        \\(assert_return (invoke "cases" (i32.const 1) (i32.const 9)) (i64.const -5661034370139267558))
+        \\(assert_return (invoke "cases" (i32.const 2) (i32.const 10)) (i64.const 606048630743377813))
+        \\(assert_return (invoke "cases" (i32.const 3) (i32.const 3)) (i64.const 1060315633643039036))
+        \\(assert_return (invoke "cases" (i32.const 9) (i32.const 11)) (i64.const 2614357077177296657))
+        \\(assert_return (invoke "self" (i32.const 0)) (i64.const -1487480165684947104))
+        \\(assert_return (invoke "self" (i32.const 5)) (i64.const 5881230249819384508))
+    );
+}
