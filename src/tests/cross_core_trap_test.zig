@@ -394,7 +394,7 @@ test "a component cannot pass on an invalid value" {
         defer fixture.deinit();
         try fixture.inst.linkImports(providers);
         for ([_][]const u8{ "t:c/host", "t:c/component" }) |callee| {
-            var lines = std.mem.tokenizeScalar(u8, @embedFile("cross_core_trap_values_table"), '\n');
+            var lines = std.mem.tokenizeAny(u8, @embedFile("cross_core_trap_values_table"), "\r\n");
             while (lines.next()) |line| {
                 if (line[0] == '#') continue;
                 errdefer std.debug.print("{s}: {s}\n", .{ callee, line });
@@ -546,7 +546,7 @@ test "a component can only pass on the handles that it has" {
         // A lazily compiled module can only have one instance, and this one has several.
         if (options != null and options.?.lazy_jit) continue;
         for ([_][]const u8{ "t:c/host", "t:c/component" }) |provider| {
-            var lines = std.mem.tokenizeScalar(u8, @embedFile("cross_core_trap_resources_table"), '\n');
+            var lines = std.mem.tokenizeAny(u8, @embedFile("cross_core_trap_resources_table"), "\r\n");
             while (lines.next()) |line| {
                 if (line[0] == '#') continue;
                 var words = std.mem.tokenizeScalar(u8, line, ' ');
