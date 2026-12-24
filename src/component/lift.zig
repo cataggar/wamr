@@ -50,6 +50,9 @@ pub const Lift = struct {
     /// The component that passes the values on, with the handles that it lends. The caller
     /// gives them back. If null, handles are not checked.
     lent: ?*handles.Lent = null,
+    /// The lanes to lift, if their receiver reads them instead of the values. The handles
+    /// in them get the numbers that the receiver has.
+    renumber: ?[]u64 = null,
 
     /// Lift parameters from their core values.
     pub fn flatList(self: *Lift, types: []const ValType, lanes: []const u64, values: []InterfaceValue) Error!void {
@@ -85,7 +88,7 @@ pub const Lift = struct {
                 .u64 => .{ .u64 = lanes[0] },
                 .f32 => .{ .f32 = low },
                 .f64 => .{ .f64 = lanes[0] },
-                .own, .borrow => .{ .handle = try self.takeHandle(scalar, low) },
+                .own, .borrow => .{ .handle = try self.flatHandle(scalar, lanes) },
                 .future, .stream, .error_context => .{ .handle = low },
                 .string => .{ .string = try self.checkedString(pointer(lanes)) },
                 .list => .{ .list = try self.checkedList(pointer(lanes), null) },
@@ -228,6 +231,16 @@ pub const Lift = struct {
         return values;
     }
 
+    fn flatHandle(self: *Lift, t: ValType, lanes: []const u64) Error!u32 {
+        const number = try self.takeHandle(t, @truncate(lanes[0]));
+        if (self.renumber) |all| {
+            if (number == std.math.maxInt(u32)) return error.UnsupportedHandle;
+            const lane = (@intFromPtr(lanes.ptr) - @intFromPtr(all.ptr)) / @sizeOf(u64);
+            all[lane] = abi.encodeResourceWireAbi(number);
+        }
+        return number;
+    }
+
     /// The number that the host has for a handle.
     fn takeHandle(self: *Lift, t: ValType, wire: u32) Error!u32 {
         const lent = self.lent orelse return abi.decodeResourceWireAbi(wire);
@@ -236,6 +249,12 @@ pub const Lift = struct {
             .borrow => |index| handles.take(lent.instance, .borrow, self.registry.resourceId(index), wire, lent),
             else => unreachable,
         };
+    }
+
+    /// Check the value that the guest stored at `at`. Its receiver reads the memory.
+    pub fn check(self: *Lift, t: ValType, at: u32) Error!void {
+        try self.checkRange(at, abi.sizeOfType(self.registry, t), abi.alignOfType(self.registry, t));
+        try self.checkStored(t, at);
     }
 
     /// Check the value at `at`, whose bytes the caller found to be in memory.

@@ -2719,9 +2719,9 @@ pub fn dispatchCanonBuiltinWithCtx(
             while (i > 0) {
                 i -= 1;
                 lanes[i] = call_frame_mod.laneOf(env.pop() catch return error.StackUnderflow);
-                flat[i] = @truncate(lanes[i]);
             }
-            try checkTaskReturn(comp_inst, registry, info.results, info.opts, lanes, flat, allocator);
+            try checkTaskReturn(comp_inst, registry, info.results, info.opts, lanes, allocator);
+            for (flat, lanes) |*low, lane| low.* = @truncate(lane);
             wasi_cli_adapter.notifyInboundHttpTaskReturn(
                 thread_context,
                 flat,
@@ -2751,15 +2751,14 @@ fn handleTrap(what: []const u8, err: anyerror) ExecutionError {
     return error.Trap;
 }
 
-/// `task.return` keeps the core values of a result, so lift it once to check it. `kept`
-/// are the low halves of `lanes`.
+/// `task.return` keeps the core values of a result, so lift it once to check it. The
+/// handles in `lanes` get the numbers that the caller has.
 fn checkTaskReturn(
     comp_inst: *ComponentInstance,
     registry: TypeRegistry,
     results: ctypes.FuncType.ResultList,
     opts: []const ctypes.CanonOpt,
-    lanes: []const u64,
-    kept: []u32,
+    lanes: []u64,
     allocator: Allocator,
 ) ExecutionError!void {
     const t = switch (results) {
@@ -2770,24 +2769,28 @@ fn checkTaskReturn(
     const memory = if (comp_inst.resolveTopLevelMemory(lift_opts.memory_idx orelse 0)) |m| m.bytes() else null;
     var lent: handles_mod.Lent = .{ .instance = comp_inst };
     defer lent.giveBack();
-    var lift = Lift{ .registry = registry, .memory = memory, .encoding = lift_opts.string_encoding, .allocator = allocator, .lent = &lent };
-    var value: [1]InterfaceValue = undefined;
-    const spilled = abi.flattenCount(registry, t) > MAX_FLAT_PARAMS and lanes.len == 1;
-    const lifted = if (spilled)
-        lift.stored(&.{t}, @truncate(lanes[0]), &value)
-    else
-        lift.flatList(&.{t}, lanes[0..@min(lanes.len, abi.flattenCount(registry, t))], &value);
-    lifted catch |err| switch (err) {
-        // The loader does not know every type that an imported instance refers to.
-        error.InvalidTypeIndex, error.UnsupportedSignature => return,
-        else => return resultLiftFailed(null, err),
+    var lift = Lift{
+        .registry = registry,
+        .memory = memory,
+        .encoding = lift_opts.string_encoding,
+        .allocator = allocator,
+        .lent = &lent,
+        .renumber = lanes,
     };
-    defer value[0].deinit(allocator);
-    if (!handles_mod.hasDefinedHandles(registry, t)) return;
-    // The caller knows these resources by another number.
-    if (spilled) return resultLiftFailed(null, error.UnsupportedHandle);
-    const count = lowerFlatReg(kept, value[0], t, registry) catch |err| return resultLiftFailed(null, err);
-    if (count != kept.len) return resultLiftFailed(null, error.UnsupportedHandle);
+    const count = abi.flattenCount(registry, t);
+    if (count > MAX_FLAT_PARAMS and lanes.len == 1)
+        return lift.check(t, @truncate(lanes[0])) catch |err| taskReturnFailed(err);
+    var value: [1]InterfaceValue = undefined;
+    lift.flatList(&.{t}, lanes[0..@min(lanes.len, count)], &value) catch |err| return taskReturnFailed(err);
+    value[0].deinit(allocator);
+}
+
+fn taskReturnFailed(err: lift_mod.Error) ExecutionError!void {
+    return switch (err) {
+        // The loader does not know every type that an imported instance refers to.
+        error.InvalidTypeIndex, error.UnsupportedSignature => {},
+        else => resultLiftFailed(null, err),
+    };
 }
 
 /// Dispatch the WASIp3 async-canon surface (#478 sub-PR 3): subtask /

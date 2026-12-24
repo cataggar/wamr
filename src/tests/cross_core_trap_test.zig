@@ -553,6 +553,8 @@ test "a component can only pass on the handles that it has" {
                 var path: [32]u8 = undefined;
                 const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ provider, words.next().? });
                 const expected = words.next().?;
+                // The first resource has the number 0, which the guest must see as 1.
+                resources.numbers.clearRetainingCapacity();
                 var fixture = try Fixture.load(@embedFile("cross_core_trap_resources"), options);
                 defer fixture.deinit();
                 try fixture.inst.linkImports(providers);
@@ -567,6 +569,18 @@ test "a component can only pass on the handles that it has" {
                 wrong += 1;
             }
         }
+
+        // The host gets the representation of the resource and not the number of the guest.
+        errdefer std.debug.print("mode {s}, make-async\n", .{mode_name});
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_resources"), options);
+        defer fixture.deinit();
+        try fixture.inst.linkImports(providers);
+        var tasks: wamr.component_async.TaskManager = .{};
+        defer tasks.deinit(gpa);
+        const task = try executor.callComponentFuncAsync(fixture.inst, "t:c/definer/make-async", &.{.{ .u32 = 70 }}, &tasks, null, gpa);
+        const values = (try tasks.copyReturnValues(task, gpa)).?;
+        defer gpa.free(values);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 71, 0 }, values);
     }
     try std.testing.expectEqual(0, wrong);
 }
