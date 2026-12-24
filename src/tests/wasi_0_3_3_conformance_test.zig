@@ -404,7 +404,7 @@ test "WASI 0.3.3: cooperative threading thread-coop and thread-root (interp + AO
             const ret = (try tm.copyReturnValues(task, allocator)) orelse return error.MissingReturn;
             defer allocator.free(ret);
             try testing.expect(ret.len >= 1);
-            try testing.expectEqual(@as(u32, 0), ret[0]);
+            try testing.expectEqual(0, ret[0]);
         }
     }
 }
@@ -449,7 +449,7 @@ test "WASI 0.3.3: AOT cooperative worker accesses mutable globals after parent r
         );
         const ret = (try tm.copyReturnValues(task, allocator)) orelse return error.MissingReturn;
         defer allocator.free(ret);
-        try testing.expectEqual(@as(u32, 0), ret[0]);
+        try testing.expectEqual(0, ret[0]);
 
         const mem = (inst.firstBackendMemory() orelse return error.MissingMemory).data;
         try testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, mem[0..4], .little));

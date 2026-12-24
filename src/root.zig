@@ -189,6 +189,8 @@ pub const component_http_instance = @import("component/http_instance.zig");
 pub const http_message_ends = @import("component/http_message_ends.zig");
 pub const http_test_support = @import("component/http_test_support.zig");
 pub const component_lift = @import("component/lift.zig");
+pub const component_lower = @import("component/lower.zig");
+pub const wasi_error_codes = @import("component/wasi_error_codes.zig");
 
 /// Comptime Component Model canonical ABI reflection and host/guest bindings (`wit-zigar`, #1134).
 pub const component_canon_comptime = @import("component/canon_comptime.zig");

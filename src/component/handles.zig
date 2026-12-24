@@ -326,7 +326,7 @@ pub const Give = struct {
     }
 
     /// Hosts have more than one form for some values. The ones that are not expected here
-    /// have no handles.
+    /// have no handles, or lowering refuses them.
     fn one(self: Give, t: ValType, value: InterfaceValue) error{ OutOfMemory, UnsupportedHandle }!InterfaceValue {
         if (!hasHandles(self.registry, t)) return value;
         switch (t) {
@@ -355,12 +355,12 @@ pub const Give = struct {
                         try self.stored(map.value, at + layout.val_offset);
                     }
                 },
-                .record => |record| if (value == .record_val) {
+                .record => |record| if (value == .record_val and value.record_val.len == record.fields.len) {
                     const fields = try self.arena.alloc(InterfaceValue, record.fields.len);
                     for (record.fields, value.record_val[0..fields.len], fields) |field, old, *new| new.* = try self.one(field.type, old);
                     return .{ .record_val = fields };
                 },
-                .tuple => |tuple| if (value == .tuple_val) {
+                .tuple => |tuple| if (value == .tuple_val and value.tuple_val.len == tuple.fields.len) {
                     const fields = try self.arena.alloc(InterfaceValue, tuple.fields.len);
                     for (tuple.fields, value.tuple_val[0..fields.len], fields) |field, old, *new| new.* = try self.one(field, old);
                     return .{ .tuple_val = fields };

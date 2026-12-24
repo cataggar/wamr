@@ -437,6 +437,174 @@ test "a component cannot pass on an invalid value" {
     }
 }
 
+/// The functions of $K in numbers.wat.
+const NumberHost = struct {
+    fn mix(_: ?*anyopaque, _: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        const t = args[1].tuple_val;
+        const c: f32 = @bitCast(t[2].f32);
+        const o: f64 = if (args[2].option_val.payload) |p| @bitCast(p.f64) else 0;
+        const v = args[3].variant_val;
+        const bits: u64 = switch (v.payload.?.*) {
+            .u32 => |x| x,
+            .f64 => |x| x,
+            .s64 => |x| @bitCast(x),
+            .f32 => |x| x,
+            else => return error.InvalidArgs,
+        };
+        var sum = args[0].u64 +% t[0].u64 *% 3 +% bits *% 19;
+        sum +%= @bitCast(@as(i64, t[1].s8) * 5 + @as(i64, @trunc(c)) * 7);
+        sum +%= @bitCast(@as(i64, @intFromBool(args[2].option_val.is_some)) * 11 + @as(i64, @trunc(o)) * 13 + @as(i64, v.discriminant) * 17);
+        results[0] = .{ .u64 = sum };
+    }
+    fn narrow(_: ?*anyopaque, _: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        const t = args[1].tuple_val;
+        const o: i32 = args[2].option_val.payload.?.s16;
+        results[0] = .{ .s16 = @intCast(args[0].s8 + @as(i32, t[0].s16) * 3 + @as(i32, t[1].s8) * 5 + 7 + o * 11) };
+    }
+    fn long(_: ?*anyopaque, _: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        results[0] = .{ .s64 = args[0].s64 + 1 };
+    }
+    fn double(_: ?*anyopaque, _: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        results[0] = .{ .f64 = @bitCast(@as(f64, @bitCast(args[0].f64)) * 2) };
+    }
+    fn single(_: ?*anyopaque, _: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        results[0] = .{ .f32 = @bitCast(@as(f32, @bitCast(args[0].f32)) * 2) };
+    }
+    fn boxed(context: ?*anyopaque, inst: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, gpa: std.mem.Allocator) anyerror!void {
+        const field = try gpa.alloc(InterfaceValue, 1);
+        try double(context, inst, args, field, gpa);
+        results[0] = .{ .tuple_val = field };
+    }
+};
+
+test "numbers of every width keep their value" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    inline for ([_][]const u8{ "mix", "narrow", "long", "double", "single", "boxed" }) |name|
+        try host.members.put(gpa, name, .{ .func = .{ .call = &@field(NumberHost, name) } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/n", .{ .host_instance = &host });
+
+    const long: u64 = 0x1234_5678_9abc_def0;
+    const minus_seven: u64 = @bitCast(@as(i64, -7));
+    // The results of wasmtime 51.
+    const expected = [_]struct { []const u8, []const u64 }{
+        .{ "mix-word", &.{0x5000000100000050} },
+        .{ "mix-double", &.{0x11db000100000025} },
+        .{ "mix-long", &.{0x50000000ffffff7b} },
+        .{ "mix-single", &.{0x5000000f51d00011} },
+        .{ "narrow", &.{0xffffffffffffec6f} },
+        .{ "long", &.{long + 1} },
+        .{ "double", &.{@as(u64, @bitCast(@as(f64, 2.5)))} },
+        .{ "single", &.{@as(u32, @bitCast(@as(f32, 2.5)))} },
+        .{ "boxed", &.{@as(u64, @bitCast(@as(f64, 2.5)))} },
+        .{ "return-long", &.{long} },
+        .{ "return-mix", &.{ long, 0xffff_fffe, @bitCast(@as(f64, -2.5)), @as(u32, @bitCast(@as(f32, 1.25))) } },
+        .{ "return-variant", &.{ 2, minus_seven } },
+    };
+    var wrong: usize = 0;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        const mode_name = if (mode) |m| m.name else "interpreter";
+        const options = if (mode) |m| m.options else null;
+        // A lazily compiled module can only have one instance, and $C has two.
+        if (options != null and options.?.lazy_jit) continue;
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_numbers"), options);
+        defer fixture.deinit();
+        try fixture.inst.linkImports(providers);
+        for ([_][]const u8{ "t:c/host", "t:c/component" }) |provider| for (expected) |case| {
+            var path: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ provider, case[0] });
+            // Both ways to call an export: with values, and as a task that keeps the core values.
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa) catch |err| {
+                std.debug.print("mode {s}, {s}: {s}\n", .{ mode_name, name, @errorName(err) });
+                wrong += 1;
+                const fresh = try Fixture.load(@embedFile("cross_core_trap_numbers"), options);
+                fixture.deinit();
+                fixture = fresh;
+                try fixture.inst.linkImports(providers);
+                continue;
+            };
+            const lanes = (try tasks.copyReturnValues(task, gpa)).?;
+            defer gpa.free(lanes);
+            if (std.mem.eql(u64, case[1], lanes)) continue;
+            std.debug.print("mode {s}, {s}: {any} instead of {any}\n", .{ mode_name, name, lanes, case[1] });
+            wrong += 1;
+        };
+
+        // The arguments of "mix long", from the host.
+        const payload: InterfaceValue = .{ .s64 = -7 };
+        const some: InterfaceValue = .{ .f64 = @bitCast(@as(f64, -5.5)) };
+        for ([_][]const u8{ "t:c/host/mix", "t:c/component/mix" }) |name| {
+            var results: [1]InterfaceValue = undefined;
+            executor.callComponentFunc(fixture.inst, name, &.{
+                .{ .u64 = 0x100000001 },
+                .{ .tuple_val = &.{ .{ .u64 = 0x7000000000000002 }, .{ .s8 = -3 }, .{ .f32 = @bitCast(@as(f32, 4.5)) } } },
+                .{ .option_val = .{ .is_some = true, .payload = &some } },
+                .{ .variant_val = .{ .discriminant = 2, .payload = &payload } },
+            }, &results, gpa) catch |err| {
+                std.debug.print("mode {s}, {s}: {s}\n", .{ mode_name, name, @errorName(err) });
+                wrong += 1;
+                continue;
+            };
+            if (results[0].u64 == 0x50000000ffffff7b) continue;
+            std.debug.print("mode {s}, {s}: {x} instead of 0x50000000ffffff7b\n", .{ mode_name, name, results[0].u64 });
+            wrong += 1;
+        }
+    }
+    try std.testing.expectEqual(0, wrong);
+}
+
+/// Functions of the host in numbers.wat whose results have another kind than their type.
+const WrongNumberHost = struct {
+    fn mix(_: ?*anyopaque, _: *ComponentInstance, _: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        results[0] = .{ .u32 = 1 };
+    }
+    fn boxed(_: ?*anyopaque, _: *ComponentInstance, _: []const InterfaceValue, results: []InterfaceValue, gpa: std.mem.Allocator) anyerror!void {
+        const field = try gpa.alloc(InterfaceValue, 1);
+        field[0] = .{ .f32 = 0 };
+        results[0] = .{ .tuple_val = field };
+    }
+};
+
+test "a host function whose result has another kind than its type traps" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    inline for ([_][]const u8{ "narrow", "long", "double", "single" }) |name|
+        try host.members.put(gpa, name, .{ .func = .{ .call = &@field(NumberHost, name) } });
+    inline for ([_][]const u8{ "mix", "boxed" }) |name|
+        try host.members.put(gpa, name, .{ .func = .{ .call = &@field(WrongNumberHost, name) } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/n", .{ .host_instance = &host });
+
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        const options = if (mode) |m| m.options else null;
+        // A lazily compiled module can only have one instance, and $C has two.
+        if (options != null and options.?.lazy_jit) continue;
+        // A `u32` for a `u64`, and an `f32` in a `tuple<f64>`.
+        for ([_][]const u8{ "t:c/host/mix-word", "t:c/host/boxed" }) |name| {
+            errdefer std.debug.print("{s}\n", .{name});
+            var fixture = try Fixture.load(@embedFile("cross_core_trap_numbers"), options);
+            defer fixture.deinit();
+            try fixture.inst.linkImports(providers);
+            var results: [1]InterfaceValue = undefined;
+            if (executor.callComponentFunc(fixture.inst, name, &.{}, &results, gpa)) |_| {
+                results[0].deinit(gpa);
+                return error.TestUnexpectedResult;
+            } else |_| {}
+            try std.testing.expect(fixture.inst.hasTrapped());
+        }
+    }
+}
+
 /// Makes and uses the resources of "t:h/r". The number of a resource is a counter.
 const ResourceHost = struct {
     numbers: std.ArrayListUnmanaged(u32) = .empty,
@@ -580,7 +748,7 @@ test "a component can only pass on the handles that it has" {
         const task = try executor.callComponentFuncAsync(fixture.inst, "t:c/definer/make-async", &.{.{ .u32 = 70 }}, &tasks, null, gpa);
         const values = (try tasks.copyReturnValues(task, gpa)).?;
         defer gpa.free(values);
-        try std.testing.expectEqualSlices(u32, &.{ 0, 71, 0 }, values);
+        try std.testing.expectEqualSlices(u64, &.{ 0, 71, 0 }, values);
     }
     try std.testing.expectEqual(0, wrong);
 }

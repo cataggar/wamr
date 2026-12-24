@@ -42,7 +42,7 @@ pub const Task = struct {
     state: TaskState = .created,
     cancellation_source: *task_cancellation.Source,
     /// Return value buffer (set when state transitions to .returned).
-    return_values: []u32 = &.{},
+    return_values: []u64 = &.{},
     return_values_allocator: ?std.mem.Allocator = null,
     /// Waiters to notify when state changes.
     waitable_set: ?*WaitableSet = null,
@@ -298,9 +298,9 @@ pub const TaskManager = struct {
     }
 
     /// Transition a task to the returned state with values.
-    pub fn returnTask(self: *TaskManager, handle: u32, values: []u32) void {
+    pub fn returnTask(self: *TaskManager, handle: u32, values: []u64) void {
         const allocator = self.allocator orelse std.heap.page_allocator;
-        const owned = allocator.dupe(u32, values) catch {
+        const owned = allocator.dupe(u64, values) catch {
             self.cancelTask(handle);
             return;
         };
@@ -311,12 +311,12 @@ pub const TaskManager = struct {
     pub fn returnTaskOwned(
         self: *TaskManager,
         handle: u32,
-        values: []u32,
+        values: []u64,
         values_allocator: std.mem.Allocator,
     ) void {
         var waitable_set: ?*WaitableSet = null;
         var waitable_idx: ?u32 = null;
-        var old_values: []u32 = &.{};
+        var old_values: []u64 = &.{};
         var old_values_allocator: ?std.mem.Allocator = null;
         var accepted = false;
         self.mutex.lock();
@@ -493,20 +493,20 @@ pub const TaskManager = struct {
         self: *const TaskManager,
         handle: u32,
         allocator: std.mem.Allocator,
-    ) !?[]u32 {
+    ) !?[]u64 {
         const mutable: *TaskManager = @constCast(self);
         mutable.mutex.lock();
         defer mutable.mutex.unlock();
         const index = mutable.taskIndexLocked(handle) orelse return null;
         const task = self.tasks.items[index];
         if (task.state != .returned) return null;
-        return try allocator.dupe(u32, task.return_values);
+        return try allocator.dupe(u64, task.return_values);
     }
 
     pub fn returnValuesForTesting(
         self: *const TaskManager,
         handle: u32,
-    ) ?[]u32 {
+    ) ?[]u64 {
         if (!@import("builtin").is_test)
             @compileError("use copyReturnValues() outside tests");
         const mutable: *TaskManager = @constCast(self);
@@ -1664,7 +1664,7 @@ test "TaskManager: return and cancel are first-terminal under races" {
     const Racer = struct {
         manager: *TaskManager,
         handle: u32,
-        values: []u32,
+        values: []u64,
         gate: *std.atomic.Value(bool),
 
         fn cancel(self: *@This()) void {
@@ -1708,7 +1708,7 @@ test "TaskManager: return and cancel are first-terminal under races" {
                 }),
             );
         }
-        const values = try allocator.dupe(u32, &.{@intCast(round)});
+        const values = try allocator.dupe(u64, &.{@intCast(round)});
         var gate = std.atomic.Value(bool).init(false);
         var racer = Racer{
             .manager = &tm,
