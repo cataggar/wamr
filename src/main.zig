@@ -1965,7 +1965,10 @@ fn runAotReal(
 
     // 2. Load + instantiate the AOT image.
     const aot_module = aot_loader.load(data, allocator) catch |err| {
-        std.debug.print("Error: failed to load AOT module: {}\n", .{err});
+        if (err == error.InvalidVersion)
+            std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version})
+        else
+            std.debug.print("Error: failed to load AOT module: {}\n", .{err});
         return 1;
     };
     // Mirror the load/unload pairing used by every other `aot_loader.load`
@@ -2010,7 +2013,8 @@ fn runAotReal(
     defer aot_runtime.destroy(aot_inst);
 
     aot_runtime.mapCodeExecutable(aot_inst) catch |err| {
-        std.debug.print("Error: failed to map code as executable: {}\n", .{err});
+        const out_of_bounds = err == error.ElemSegmentOutOfBounds or err == error.DataSegmentOutOfBounds;
+        std.debug.print("Error: failed to {s}: {}\n", .{ if (out_of_bounds) "instantiate AOT module" else "map code as executable", err });
         return 1;
     };
     if (comptime wamr.config.jit) {

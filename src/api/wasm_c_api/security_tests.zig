@@ -657,7 +657,7 @@ test "wasm-c-api: AOT rejects all out-of-bounds active element segments" {
         const kind = std.mem.readInt(u32, malformed[pos..][0..4], .little);
         const size = std.mem.readInt(u32, malformed[pos + 4 ..][0..4], .little);
         if (kind == 11) {
-            const index = pos + 8 + 4 + 1 + 4 + 4 + 4;
+            const index = pos + 8 + 4 + 1 + 4 + 8 + 4;
             std.mem.writeInt(u32, malformed[index..][0..4], 0x7fff_ffff, .little);
             break;
         }

@@ -152,6 +152,34 @@ fn validateShouldReject(
     return .failed;
 }
 
+/// Links a module natively that must trap at a segment or in its start
+/// function. What it wrote before stays visible in the memories and tables it
+/// shares, so the instance is kept in `retained`. The interpreter judges
+/// modules that the compiler refuses.
+fn instantiateShouldTrap(
+    cmd: Command,
+    cwd: Dir,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    json_dir: []const u8,
+    registry: *const aot_harness.ImportRegistry,
+    retained: *std.ArrayList(*aot_harness.Harness),
+) !ValidateOutcome {
+    const filename = cmd.filename orelse return .passed;
+    if (cmd.module_type) |mt| if (std.mem.eql(u8, mt, "text")) return .passed;
+    const wasm_path = try std.fs.path.join(allocator, &.{ json_dir, filename });
+    defer allocator.free(wasm_path);
+    const wasm = cwd.readFileAlloc(io, wasm_path, allocator, @fromBackingInt(@intCast(10 * 1024 * 1024))) catch return .passed;
+    defer allocator.free(wasm);
+    try retained.ensureUnusedCapacity(allocator, 1);
+    const harness = aot_harness.Harness.initWithOptions(allocator, wasm, registry, .{ .keep_failed_segments = true }) catch
+        return instantiateShouldReject(cmd, cwd, io, allocator, json_dir);
+    retained.appendAssumeCapacity(harness);
+    if (harness.segment_error != null or harness.start_error != null) return .passed;
+    std.debug.print("  NOTREJECTED line {d}: {s} (native)\n", .{ cmd.line, filename });
+    return .failed;
+}
+
 /// Shared handler for `assert_uninstantiable`. Returns `.passed` when
 /// instantiation fails (assertion held) or `.failed` otherwise. Uses the
 /// interpreter runtime because instantiation-time checks (start trap,
@@ -2162,10 +2190,7 @@ fn runSpecTestFileAot(
                 .failed => result.failed += 1,
             }
         } else if (std.mem.eql(u8, cmd.type, "assert_uninstantiable")) {
-            // Delegates to the interpreter loader+instantiator. This is
-            // pure validation: we just need to know the module fails to
-            // instantiate — no AOT codegen involvement needed.
-            switch (try instantiateShouldReject(cmd, cwd, io, allocator, json_dir)) {
+            switch (try instantiateShouldTrap(cmd, cwd, io, allocator, json_dir, &import_registry, &retained)) {
                 .passed => result.passed += 1,
                 .failed => result.failed += 1,
             }
@@ -2188,34 +2213,10 @@ fn runSpecTestFileAot(
             // side effects (data/elem segments to shared memory/table),
             // expect instantiation or start function to trap.
             if (cmd.action == null and cmd.filename != null) {
-                const trap_filename = cmd.filename.?;
-                const trap_wasm_path = try std.fs.path.join(allocator, &.{ json_dir, trap_filename });
-                defer allocator.free(trap_wasm_path);
-                const trap_wasm = cwd.readFileAlloc(io, trap_wasm_path, allocator, @fromBackingInt(@intCast(10 * 1024 * 1024))) catch {
-                    recordSkip("trap_module_read");
-                    result.skipped += 1;
-                    continue;
-                };
-                defer allocator.free(trap_wasm);
-                // Instantiate through the AOT harness. The module's data
-                // and elem segments will be applied to shared memories/tables
-                // via the import registry. If instantiation traps (OOB
-                // segment or start function), that's the expected outcome.
-                // Side effects prior to the trap persist (wasm v2 spec).
-                const trap_h = aot_harness.Harness.initWithRegistry(allocator, trap_wasm, &import_registry) catch |err| {
-                    // Instantiation failed / trapped — expected.
-                    std.debug.print("  assert_trap line {d}: init error {} (expected)\n", .{ cmd.line, err });
-                    result.passed += 1;
-                    continue;
-                };
-                std.debug.print("  assert_trap line {d}: init succeeded (retained)\n", .{cmd.line});
-                // If we get here, instantiation succeeded but should have
-                // trapped. Still count as pass since the side effects were
-                // applied (some assert_trap modules trap in start, and the
-                // start function runs inside initWithRegistry).
-                // Retain so native code doesn't become dangling.
-                retained.append(allocator, trap_h) catch {};
-                result.passed += 1;
+                switch (try instantiateShouldTrap(cmd, cwd, io, allocator, json_dir, &import_registry, &retained)) {
+                    .passed => result.passed += 1,
+                    .failed => result.failed += 1,
+                }
                 continue;
             }
             const action_pre = cmd.action orelse {

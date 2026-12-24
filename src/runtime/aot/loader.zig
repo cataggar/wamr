@@ -11,6 +11,8 @@
 
 const std = @import("std");
 const types = @import("../common/types.zig");
+const link_values = @import("../common/link_values.zig");
+const SegmentOffset = link_values.SegmentOffset;
 const native_abi = @import("native_abi.zig");
 
 // ─── AOT section types ──────────────────────────────────────────────────────
@@ -54,20 +56,9 @@ pub const TargetInfo = struct {
 
 /// A data segment parsed from the AOT data section.
 pub const AotDataSegment = struct {
-    pub const OffsetKind = enum(u8) {
-        i32_const = 0,
-        global_get = 1,
-        passive = 2,
-    };
-
     memory_idx: u32,
-    offset_kind: OffsetKind,
-    offset: u32,
+    offset: SegmentOffset,
     data: []const u8,
-
-    pub fn isPassive(self: AotDataSegment) bool {
-        return self.offset_kind == .passive;
-    }
 };
 
 /// An import descriptor parsed from the AOT import section.
@@ -118,18 +109,16 @@ pub const AotGlobalInit = struct {
     mutability: u8,
     init_i64: i64 = 0,
     init_v128: u128 = 0,
+    /// Where the value comes from if it depends on an imported global.
+    source: ?link_values.GlobalExpression = null,
 };
 
 /// An element segment parsed from the AOT element section.
 pub const AotElemSegment = struct {
     table_idx: u32,
-    offset: u32,
+    /// Passive segments are only referenced by `table.init` / `elem.drop`.
+    offset: SegmentOffset,
     func_indices: []const u32,
-    /// If true, segment is only referenced by `table.init` / `elem.drop`
-    /// (no active initializer at instantiation). For active segments,
-    /// `offset` is the static table offset; for passive segments
-    /// `offset` is 0 and unused.
-    is_passive: bool = false,
 };
 
 /// A function type parsed from the AOT type section.
@@ -142,6 +131,8 @@ pub const AotFuncType = struct {
 };
 
 pub const AotModule = struct {
+    /// Owns everything that `load` allocated.
+    arena: std.heap.ArenaAllocator.State = .init,
     target_info: ?TargetInfo = null,
     text_section: ?[]const u8 = null,
     func_offsets: []const u32 = &.{},
@@ -252,10 +243,30 @@ const BinaryReader = struct {
     }
 
     fn readBytes(self: *BinaryReader, n: usize) LoadError![]const u8 {
-        if (self.pos + n > self.data.len) return error.UnexpectedEnd;
+        if (n > self.remaining()) return error.UnexpectedEnd;
         const slice = self.data[self.pos .. self.pos + n];
         self.pos += n;
         return slice;
+    }
+
+    fn readEnum(self: *BinaryReader, comptime T: type) LoadError!T {
+        return std.enums.fromInt(T, try self.readByte()) orelse error.InvalidSection;
+    }
+
+    /// Room for `count` entries that take at least `entry_size` bytes each.
+    fn allocate(self: *const BinaryReader, comptime T: type, allocator: std.mem.Allocator, count: u32, entry_size: usize) LoadError![]T {
+        if (count > self.remaining() / entry_size) return error.UnexpectedEnd;
+        return allocator.alloc(T, count) catch return error.OutOfMemory;
+    }
+
+    fn readCopy(self: *BinaryReader, allocator: std.mem.Allocator) LoadError![]const u8 {
+        return allocator.dupe(u8, try self.readBytes(try self.readU32Le())) catch return error.OutOfMemory;
+    }
+
+    fn readValTypes(self: *BinaryReader, allocator: std.mem.Allocator) LoadError![]const types.ValType {
+        const val_types = try self.allocate(types.ValType, allocator, try self.readU32Le(), 1);
+        for (val_types) |*val_type| val_type.* = try self.readEnum(types.ValType);
+        return val_types;
     }
 
     fn readU32Le(self: *BinaryReader) LoadError!u32 {
@@ -289,149 +300,46 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!AotModule 
     if (version != types.aot_version) return error.InvalidVersion;
 
     var module = AotModule{};
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    errdefer arena.deinit();
+    var seen: u32 = 0;
 
     // Parse sections
-    while (reader.remaining() >= 8) {
-        const section_type_raw = try reader.readU32Le();
-        const section_size = try reader.readU32Le();
-
-        if (reader.remaining() < section_size) return error.UnexpectedEnd;
-
-        const section_start = reader.pos;
-        const section_type: AotSectionType = @fromBackingInt(@intCast(section_type_raw));
-
-        switch (section_type) {
-            .target_info => {
-                module.target_info = try parseTargetInfo(&reader);
-            },
-            .text => {
-                module.text_section = try reader.readBytes(section_size);
-            },
-            .function => {
-                try parseFunctionSection(&reader, section_size, &module, allocator);
-            },
-            .@"export" => {
-                try parseExportSection(&reader, section_size, &module, allocator);
-            },
-            .data => {
-                try parseDataSection(&reader, section_size, &module, allocator);
-            },
-            .import => {
-                try parseImportSection(&reader, section_size, &module, allocator);
-            },
-            .memory => {
-                try parseMemorySection(&reader, section_size, &module, allocator);
-            },
-            .global => {
-                try parseGlobalSection(&reader, section_size, &module, allocator);
-            },
-            .elem => {
-                try parseElemSection(&reader, section_size, &module, allocator);
-            },
-            .start => {
-                if (section_size >= 4) {
-                    module.start_function = try reader.readU32Le();
-                }
-            },
-            .type => {
-                try parseTypeSection(&reader, section_size, &module, allocator);
-            },
-            .tag => {
-                try parseTagSection(&reader, section_size, &module, allocator);
-            },
-            .table => {
-                try parseTableSection(&reader, section_size, &module, allocator);
-            },
-            .name => {
-                try parseNameSection(&reader, section_size, &module, allocator);
-            },
-            else => {
-                // Skip unknown/unhandled sections
-                reader.pos += section_size;
-            },
+    while (reader.remaining() > 0) {
+        const section_id = try reader.readU32Le();
+        if (std.math.cast(u5, section_id)) |bit| {
+            if (seen & @as(u32, 1) << bit != 0) return error.InvalidSection;
+            seen |= @as(u32, 1) << bit;
         }
+        var section: BinaryReader = .{ .data = try reader.readBytes(try reader.readU32Le()) };
 
-        // Ensure we consumed exactly section_size bytes
-        reader.pos = section_start + section_size;
+        switch (@as(AotSectionType, @fromBackingInt(section_id))) {
+            .target_info => module.target_info = try parseTargetInfo(&section),
+            .text => module.text_section = section.data,
+            .function => try parseFunctionSection(&section, &module, arena.allocator()),
+            .@"export" => try parseExportSection(&section, &module, arena.allocator()),
+            .data => try parseDataSection(&section, &module, arena.allocator()),
+            .import => try parseImportSection(&section, &module, arena.allocator()),
+            .memory => try parseMemorySection(&section, &module, arena.allocator()),
+            .global => try parseGlobalSection(&section, &module, arena.allocator()),
+            .elem => try parseElemSection(&section, &module, arena.allocator()),
+            .start => module.start_function = try section.readU32Le(),
+            .type => try parseTypeSection(&section, &module, arena.allocator()),
+            .tag => try parseTagSection(&section, &module, arena.allocator()),
+            .table => try parseTableSection(&section, &module, arena.allocator()),
+            .name => try parseNameSection(&section, &module, arena.allocator()),
+            else => {}, // Skip unknown/unhandled sections
+        }
     }
 
+    module.arena = arena.state;
     return module;
 }
 
-/// Free all allocations owned by an AotModule.
+/// Free everything that `load` allocated.
 pub fn unload(module: *const AotModule, allocator: std.mem.Allocator) void {
-    if (module.func_offsets.len > 0) {
-        allocator.free(module.func_offsets);
-    }
-    if (module.local_func_type_indices.len > 0) {
-        allocator.free(module.local_func_type_indices);
-    }
-    for (module.func_types) |ft| {
-        if (ft.params.len > 0) allocator.free(ft.params);
-        if (ft.results.len > 0) allocator.free(ft.results);
-    }
-    if (module.func_types.len > 0) {
-        allocator.free(module.func_types);
-    }
-    for (module.exports) |exp| {
-        if (exp.name.len > 0) {
-            allocator.free(exp.name);
-        }
-    }
-    if (module.exports.len > 0) {
-        allocator.free(module.exports);
-    }
-    if (module.imported_tables.len > 0) {
-        allocator.free(module.imported_tables);
-    }
-    if (module.imported_memories.len > 0) {
-        allocator.free(module.imported_memories);
-    }
-    if (module.imported_globals.len > 0) {
-        allocator.free(module.imported_globals);
-    }
-    if (module.imported_tags.len > 0) {
-        allocator.free(module.imported_tags);
-    }
-    if (module.tag_types.len > 0) {
-        allocator.free(module.tag_types);
-    }
-    if (module.memories.len > 0) {
-        allocator.free(module.memories);
-    }
-    for (module.data_segments) |seg| {
-        if (seg.data.len > 0) {
-            allocator.free(seg.data);
-        }
-    }
-    if (module.data_segments.len > 0) {
-        allocator.free(module.data_segments);
-    }
-    if (module.tables.len > 0) {
-        allocator.free(module.tables);
-    }
-    for (module.imports) |imp| {
-        if (imp.module_name.len > 0) allocator.free(imp.module_name);
-        if (imp.field_name.len > 0) allocator.free(imp.field_name);
-    }
-    if (module.imports.len > 0) {
-        allocator.free(module.imports);
-    }
-    if (module.global_inits.len > 0) {
-        allocator.free(module.global_inits);
-    }
-    for (module.elem_segments) |seg| {
-        if (seg.func_indices.len > 0) allocator.free(seg.func_indices);
-    }
-    if (module.elem_segments.len > 0) {
-        allocator.free(module.elem_segments);
-    }
-    for (module.function_names) |fn_name| {
-        if (fn_name.name.len > 0) allocator.free(fn_name.name);
-    }
-    if (module.function_names.len > 0) {
-        allocator.free(module.function_names);
-    }
+    var arena = module.arena.promote(allocator);
+    arena.deinit();
 }
 
 // ─── Section parsers ────────────────────────────────────────────────────────
@@ -450,60 +358,26 @@ fn parseTargetInfo(reader: *BinaryReader) LoadError!TargetInfo {
     return info;
 }
 
-fn parseFunctionSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) {
-        module.func_count = 0;
-        return;
-    }
+fn parseFunctionSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
     // v7 layout: interleaved (offset:u32, type_idx:u32) pairs.
-    const needed = @as(usize, count) * 8;
-    if (reader.remaining() < needed) return error.UnexpectedEnd;
-
-    const offsets = allocator.alloc(u32, count) catch return error.OutOfMemory;
-    errdefer allocator.free(offsets);
-    const tidxs = allocator.alloc(u32, count) catch return error.OutOfMemory;
-    errdefer allocator.free(tidxs);
-    for (0..count) |i| {
-        offsets[i] = try reader.readU32Le();
-        tidxs[i] = try reader.readU32Le();
+    const count = try reader.readU32Le();
+    const offsets = try reader.allocate(u32, allocator, count, 8);
+    const tidxs = try reader.allocate(u32, allocator, count, 8);
+    for (offsets, tidxs) |*offset, *type_idx| {
+        offset.* = try reader.readU32Le();
+        type_idx.* = try reader.readU32Le();
     }
     module.func_offsets = offsets;
     module.local_func_type_indices = tidxs;
     module.func_count = count;
 }
 
-fn parseTypeSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const entries = allocator.alloc(AotFuncType, count) catch return error.OutOfMemory;
-    var initialized: usize = 0;
-    errdefer {
-        for (0..initialized) |i| {
-            if (entries[i].params.len > 0) allocator.free(entries[i].params);
-            if (entries[i].results.len > 0) allocator.free(entries[i].results);
-        }
-        allocator.free(entries);
+fn parseTypeSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const entries = try reader.allocate(AotFuncType, allocator, try reader.readU32Le(), 8);
+    for (entries) |*entry| {
+        const params = try reader.readValTypes(allocator);
+        entry.* = .{ .params = params, .results = try reader.readValTypes(allocator) };
     }
-
-    for (0..count) |i| {
-        const params_len = try reader.readU32Le();
-        const params_bytes = try reader.readBytes(params_len);
-        const params = allocator.alloc(types.ValType, params_len) catch return error.OutOfMemory;
-        for (0..params_len) |j| params[j] = @fromBackingInt(@intCast(params_bytes[j]));
-
-        const results_len = try reader.readU32Le();
-        const results_bytes = try reader.readBytes(results_len);
-        const results = allocator.alloc(types.ValType, results_len) catch return error.OutOfMemory;
-        for (0..results_len) |j| results[j] = @fromBackingInt(@intCast(results_bytes[j]));
-
-        entries[i] = .{ .params = params, .results = results };
-        initialized += 1;
-    }
-
     module.func_types = entries;
 }
 
@@ -511,18 +385,9 @@ fn parseTypeSection(reader: *BinaryReader, section_size: u32, module: *AotModule
 /// type indices, one per locally-declared tag. Matches the on-wire shape of
 /// the wasm tag section after the per-tag attribute byte (always 0x00 in
 /// MVP exception handling) is dropped during emit.
-fn parseTagSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-    const needed = @as(usize, count) * 4;
-    if (reader.remaining() < needed) return error.UnexpectedEnd;
-
-    const tag_types = allocator.alloc(u32, count) catch return error.OutOfMemory;
-    errdefer allocator.free(tag_types);
-    for (0..count) |i| {
-        tag_types[i] = try reader.readU32Le();
-    }
+fn parseTagSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const tag_types = try reader.allocate(u32, allocator, try reader.readU32Le(), 4);
+    for (tag_types) |*type_idx| type_idx.* = try reader.readU32Le();
     module.tag_types = tag_types;
 }
 
@@ -534,136 +399,62 @@ fn parseTagSection(reader: *BinaryReader, section_size: u32, module: *AotModule,
 /// locals). Each name is allocator-duped so it outlives the source AOT
 /// buffer. Purely diagnostic — used by the AOT trap helpers to render
 /// `local_func[N]` symbolically.
-fn parseNameSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const entries = allocator.alloc(types.NameSection.FunctionName, count) catch return error.OutOfMemory;
-    var initialized: usize = 0;
-    errdefer {
-        for (0..initialized) |i| {
-            if (entries[i].name.len > 0) allocator.free(entries[i].name);
-        }
-        allocator.free(entries);
-    }
-    for (0..count) |i| {
-        const idx = try reader.readU32Le();
-        const name_len = try reader.readU32Le();
-        if (reader.remaining() < name_len) return error.UnexpectedEnd;
-        const name_bytes = try reader.readBytes(name_len);
-        const owned = allocator.alloc(u8, name_len) catch return error.OutOfMemory;
-        @memcpy(owned, name_bytes);
-        entries[i] = .{ .index = idx, .name = owned };
-        initialized = i + 1;
+fn parseNameSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const entries = try reader.allocate(types.NameSection.FunctionName, allocator, try reader.readU32Le(), 8);
+    for (entries) |*entry| {
+        const index = try reader.readU32Le();
+        entry.* = .{ .index = index, .name = try reader.readCopy(allocator) };
     }
     module.function_names = entries;
 }
 
-fn parseExportSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const exports = allocator.alloc(types.ExportDesc, count) catch return error.OutOfMemory;
-    errdefer allocator.free(exports);
-
-    for (0..count) |i| {
-        const name_len = try reader.readU32Le();
-        const name_bytes = try reader.readBytes(name_len);
-        const name_copy = allocator.alloc(u8, name_len) catch return error.OutOfMemory;
-        @memcpy(name_copy, name_bytes);
-
-        const kind_raw = try reader.readByte();
-        const index = try reader.readU32Le();
-
-        exports[i] = .{
-            .name = name_copy,
-            .kind = @fromBackingInt(@intCast(kind_raw)),
-            .index = index,
-        };
+fn parseExportSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const exports = try reader.allocate(types.ExportDesc, allocator, try reader.readU32Le(), 9);
+    for (exports) |*entry| {
+        const name = try reader.readCopy(allocator);
+        const kind = try reader.readEnum(types.ExternalKind);
+        entry.* = .{ .name = name, .kind = kind, .index = try reader.readU32Le() };
     }
     module.exports = exports;
 }
 
-fn parseDataSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const segments = allocator.alloc(AotDataSegment, count) catch return error.OutOfMemory;
-    var initialized: usize = 0;
-    errdefer {
-        for (0..initialized) |i| {
-            if (segments[i].data.len > 0) allocator.free(segments[i].data);
-        }
-        allocator.free(segments);
-    }
-
-    for (0..count) |i| {
-        const offset_kind_raw = try reader.readByte();
-        const offset_kind: AotDataSegment.OffsetKind = switch (offset_kind_raw) {
-            0 => .i32_const,
-            1 => .global_get,
-            2 => .passive,
-            else => return error.InvalidSection,
-        };
+fn parseDataSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const segments = try reader.allocate(AotDataSegment, allocator, try reader.readU32Le(), 9);
+    for (segments) |*segment| {
+        const kind = try reader.readByte();
         const memory_idx = try reader.readU32Le();
-        const offset = try reader.readU32Le();
-        const data_len = try reader.readU32Le();
-        const data_bytes = try reader.readBytes(data_len);
-        const data_copy = allocator.alloc(u8, data_len) catch return error.OutOfMemory;
-        @memcpy(data_copy, data_bytes);
-
-        segments[i] = .{
-            .memory_idx = memory_idx,
-            .offset_kind = offset_kind,
-            .offset = offset,
-            .data = data_copy,
-        };
-        initialized += 1;
+        const offset = try readSegmentOffset(reader, kind);
+        segment.* = .{ .memory_idx = memory_idx, .offset = offset, .data = try reader.readCopy(allocator) };
     }
     module.data_segments = segments;
 }
 
-fn parseImportSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
+/// `kind` comes from the start of the segment.
+fn readSegmentOffset(reader: *BinaryReader, kind: u8) LoadError!SegmentOffset {
+    return switch (std.enums.fromInt(std.meta.Tag(SegmentOffset), kind) orelse return error.InvalidSection) {
+        .constant => .{ .constant = try reader.readU64Le() },
+        .global => .{ .global = try readGlobalExpression(reader) },
+        .passive => .passive,
+    };
+}
 
-    const import_descs = allocator.alloc(AotImportDesc, count) catch return error.OutOfMemory;
-    var initialized: usize = 0;
-    errdefer {
-        for (0..initialized) |i| {
-            if (import_descs[i].module_name.len > 0) allocator.free(import_descs[i].module_name);
-            if (import_descs[i].field_name.len > 0) allocator.free(import_descs[i].field_name);
-        }
-        allocator.free(import_descs);
-    }
+fn readGlobalExpression(reader: *BinaryReader) LoadError!link_values.GlobalExpression {
+    return .{ .global = try reader.readU32Le(), .factor = try reader.readU64Le(), .addend = try reader.readU64Le() };
+}
+
+fn parseImportSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const import_descs = try reader.allocate(AotImportDesc, allocator, try reader.readU32Le(), 11);
 
     var func_count: u32 = 0;
     var table_descs: std.ArrayList(ImportedTableDesc) = .empty;
-    errdefer table_descs.deinit(allocator);
     var memory_descs: std.ArrayList(ImportedMemoryDesc) = .empty;
-    errdefer memory_descs.deinit(allocator);
     var global_descs: std.ArrayList(ImportedGlobalDesc) = .empty;
-    errdefer global_descs.deinit(allocator);
     var tag_descs: std.ArrayList(ImportedTagDesc) = .empty;
-    errdefer tag_descs.deinit(allocator);
 
-    for (0..count) |i| {
-        const mod_name_len = try reader.readU32Le();
-        const mod_name_bytes = try reader.readBytes(mod_name_len);
-        const mod_name = allocator.alloc(u8, mod_name_len) catch return error.OutOfMemory;
-        @memcpy(mod_name, mod_name_bytes);
-
-        const field_name_len = try reader.readU32Le();
-        const field_name_bytes = try reader.readBytes(field_name_len);
-        const field_name = allocator.alloc(u8, field_name_len) catch return error.OutOfMemory;
-        @memcpy(field_name, field_name_bytes);
-
-        const kind_raw = try reader.readByte();
-        const kind: types.ExternalKind = @fromBackingInt(@intCast(kind_raw));
+    for (import_descs) |*desc| {
+        const mod_name = try reader.readCopy(allocator);
+        const field_name = try reader.readCopy(allocator);
+        const kind = try reader.readEnum(types.ExternalKind);
         var func_type_idx: u32 = 0;
 
         switch (kind) {
@@ -672,7 +463,7 @@ fn parseImportSection(reader: *BinaryReader, section_size: u32, module: *AotModu
                 func_count += 1;
             },
             .table => {
-                const elem_type: types.ValType = @fromBackingInt(@intCast(try reader.readByte()));
+                const elem_type = try reader.readEnum(types.ValType);
                 const min = try reader.readU32Le();
                 const has_max = try reader.readByte();
                 const max: ?u32 = if (has_max != 0) try reader.readU32Le() else null;
@@ -700,7 +491,7 @@ fn parseImportSection(reader: *BinaryReader, section_size: u32, module: *AotModu
                 }) catch return error.OutOfMemory;
             },
             .global => {
-                const val_type: types.ValType = @fromBackingInt(@intCast(try reader.readByte()));
+                const val_type = try reader.readEnum(types.ValType);
                 const mutable = (try reader.readByte()) != 0;
                 global_descs.append(allocator, .{
                     .module_name = mod_name,
@@ -722,131 +513,94 @@ fn parseImportSection(reader: *BinaryReader, section_size: u32, module: *AotModu
             },
         }
 
-        import_descs[i] = .{
+        desc.* = .{
             .module_name = mod_name,
             .field_name = field_name,
             .kind = kind,
             .func_type_idx = func_type_idx,
         };
-        initialized += 1;
     }
 
     module.imports = import_descs;
     module.import_function_count = func_count;
-    module.imported_tables = table_descs.toOwnedSlice(allocator) catch return error.OutOfMemory;
-    module.imported_memories = memory_descs.toOwnedSlice(allocator) catch return error.OutOfMemory;
-    module.imported_globals = global_descs.toOwnedSlice(allocator) catch return error.OutOfMemory;
-    module.imported_tags = tag_descs.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    module.imported_tables = table_descs.items;
+    module.imported_memories = memory_descs.items;
+    module.imported_globals = global_descs.items;
+    module.imported_tags = tag_descs.items;
 }
 
-fn parseTableSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const tbl_types = allocator.alloc(types.TableType, count) catch return error.OutOfMemory;
-    errdefer allocator.free(tbl_types);
-
-    for (0..count) |i| {
-        const elem_type: types.ValType = @fromBackingInt(@intCast(try reader.readByte()));
+fn parseTableSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const tbl_types = try reader.allocate(types.TableType, allocator, try reader.readU32Le(), 6);
+    for (tbl_types) |*table| {
+        const elem_type = try reader.readEnum(types.ValType);
         const min = try reader.readU32Le();
-        const has_max = try reader.readByte();
-        const max: ?u64 = if (has_max != 0) @as(u64, try reader.readU32Le()) else null;
-        tbl_types[i] = .{
+        const flags = try reader.readByte();
+        if (flags > 3) return error.InvalidSection;
+        const max: ?u64 = if (flags & 1 != 0) @as(u64, try reader.readU32Le()) else null;
+        table.* = .{
             .elem_type = elem_type,
             .limits = .{ .min = min, .max = max },
+            .init_expr = if (flags & 2 != 0) .{ .ref_func = try reader.readU32Le() } else null,
         };
     }
-
     module.tables = tbl_types;
 }
 
-fn parseMemorySection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const mem_types = allocator.alloc(types.MemoryType, count) catch return error.OutOfMemory;
-    errdefer allocator.free(mem_types);
-
-    for (0..count) |i| {
+fn parseMemorySection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const mem_types = try reader.allocate(types.MemoryType, allocator, try reader.readU32Le(), 6);
+    for (mem_types) |*memory| {
         const min_pages = try reader.readU32Le();
         const has_max = try reader.readByte();
         const max_pages: ?u64 = if (has_max != 0) @as(u64, try reader.readU32Le()) else null;
         const is_shared = (try reader.readByte()) != 0;
-        mem_types[i] = .{
+        memory.* = .{
             .limits = .{ .min = min_pages, .max = max_pages },
             .is_shared = is_shared,
         };
     }
-
     module.memories = mem_types;
 }
 
-fn parseGlobalSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const inits = allocator.alloc(AotGlobalInit, count) catch return error.OutOfMemory;
-    errdefer allocator.free(inits);
-
-    for (0..count) |i| {
-        const val_type = try reader.readByte();
-        const mutability = try reader.readByte();
+fn parseGlobalSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const inits = try reader.allocate(AotGlobalInit, allocator, try reader.readU32Le(), 10);
+    for (inits) |*global| {
+        const val_type = try reader.readEnum(types.ValType);
+        const flags = try reader.readByte();
+        if (flags > 3) return error.InvalidSection;
         var init_i64: i64 = 0;
         var init_v128: u128 = 0;
-        if (val_type == 0x7B) {
+        var source: ?link_values.GlobalExpression = null;
+        if (flags & 2 != 0) {
+            source = try readGlobalExpression(reader);
+        } else if (val_type == .v128) {
             const init_bytes = try reader.readBytes(16);
             init_v128 = std.mem.readInt(u128, init_bytes[0..16], .little);
         } else {
             const init_bytes = try reader.readBytes(8);
             init_i64 = std.mem.readInt(i64, init_bytes[0..8], .little);
         }
-        inits[i] = .{
-            .val_type = val_type,
-            .mutability = mutability,
+        global.* = .{
+            .val_type = @backingInt(val_type),
+            .mutability = flags & 1,
             .init_i64 = init_i64,
             .init_v128 = init_v128,
+            .source = source,
         };
     }
-
     module.global_inits = inits;
 }
 
-fn parseElemSection(reader: *BinaryReader, section_size: u32, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
-    if (section_size < 4) return error.InvalidSection;
-    const count = try reader.readU32Le();
-    if (count == 0) return;
-
-    const segs = allocator.alloc(AotElemSegment, count) catch return error.OutOfMemory;
-    var initialized: usize = 0;
-    errdefer {
-        for (0..initialized) |i| {
-            if (segs[i].func_indices.len > 0) allocator.free(segs[i].func_indices);
-        }
-        allocator.free(segs);
-    }
-
-    for (0..count) |i| {
-        const flag = try reader.readByte();
+fn parseElemSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const segments = try reader.allocate(AotElemSegment, allocator, try reader.readU32Le(), 9);
+    for (segments) |*segment| {
+        const kind = try reader.readByte();
         const table_idx = try reader.readU32Le();
-        const offset = try reader.readU32Le();
-        const n_funcs = try reader.readU32Le();
-        const indices = allocator.alloc(u32, n_funcs) catch return error.OutOfMemory;
-        for (0..n_funcs) |j| {
-            indices[j] = try reader.readU32Le();
-        }
-        segs[i] = .{
-            .table_idx = table_idx,
-            .offset = offset,
-            .func_indices = indices,
-            .is_passive = flag != 0,
-        };
-        initialized += 1;
+        const offset = try readSegmentOffset(reader, kind);
+        const indices = try reader.allocate(u32, allocator, try reader.readU32Le(), 4);
+        for (indices) |*index| index.* = try reader.readU32Le();
+        segment.* = .{ .table_idx = table_idx, .offset = offset, .func_indices = indices };
     }
-
-    module.elem_segments = segs;
+    module.elem_segments = segments;
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -991,17 +745,16 @@ test "AotModule: findExport" {
 }
 
 test "load: passive data segment preserves index and bytes" {
-    var data = @as([34]u8, @splat(0));
+    var data = @as([30]u8, @splat(0));
     writeU32Le(&data, 0, types.aot_magic);
     writeU32Le(&data, 4, types.aot_version);
     writeU32Le(&data, 8, 5); // data section
-    writeU32Le(&data, 12, 18);
+    writeU32Le(&data, 12, 14);
     writeU32Le(&data, 16, 1);
-    data[20] = @backingInt(AotDataSegment.OffsetKind.passive);
+    data[20] = @backingInt(std.meta.Tag(SegmentOffset).passive);
     writeU32Le(&data, 21, 0);
-    writeU32Le(&data, 25, 0);
-    writeU32Le(&data, 29, 1);
-    data[33] = 0xa5;
+    writeU32Le(&data, 25, 1);
+    data[29] = 0xa5;
 
     const allocator = std.testing.allocator;
     const module = try load(&data, allocator);
@@ -1009,7 +762,7 @@ test "load: passive data segment preserves index and bytes" {
 
     try std.testing.expectEqual(@as(usize, 1), module.data_segments.len);
     const segment = module.data_segments[0];
-    try std.testing.expect(segment.isPassive());
+    try std.testing.expectEqual(SegmentOffset.passive, segment.offset);
     try std.testing.expectEqual(@as(u32, 0), segment.memory_idx);
     try std.testing.expectEqualSlices(u8, &.{0xa5}, segment.data);
 }

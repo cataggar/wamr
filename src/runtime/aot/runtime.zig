@@ -8,7 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../common/types.zig");
 const aot_loader = @import("loader.zig");
-pub const active_data_segments = @import("data_segments.zig");
+pub const active_segments = @import("active_segments.zig");
 const table_refs = @import("table_refs.zig");
 const host_bridge = @import("host_bridge.zig");
 const host_trampolines = @import("host_trampolines.zig");
@@ -2356,6 +2356,7 @@ pub const RuntimeError = error{
     DataSegmentOutOfBounds,
     ElemSegmentOutOfBounds,
     InvalidElementFunction,
+    InvalidGlobalInitializer,
     WasmTrap,
     ThreadCancelled,
     /// AOT execution is unavailable on this build's target architecture
@@ -2379,7 +2380,6 @@ pub const RuntimeError = error{
 pub const ResourceLimits = struct {
     max_memory_pages: ?u32 = null,
     max_table_elements: ?u32 = null,
-    defer_data: bool = false,
 };
 
 pub fn instantiate(module: *const aot_loader.AotModule, allocator: std.mem.Allocator) RuntimeError!*AotInstance {
@@ -2457,14 +2457,14 @@ pub fn instantiateWithOverridesAndLimits(
     };
 
     // Per-segment drop flag. Active segments are marked dropped immediately
-    // since their bytes have already been applied at instantiation — the spec
+    // since `mapCodeExecutable` applies them before any code runs — the spec
     // treats their post-instantiation state as "as if elem.drop had already
     // executed", meaning a subsequent table.init with a non-zero src/len must
     // trap.
     if (module.elem_segments.len > 0) {
         const dropped = allocator.alloc(bool, module.elem_segments.len) catch return error.OutOfMemory;
         for (module.elem_segments, 0..) |seg, i| {
-            dropped[i] = !seg.is_passive;
+            dropped[i] = seg.offset != .passive;
         }
         inst.elem_segments_dropped = dropped;
     }
@@ -2474,7 +2474,7 @@ pub fn instantiateWithOverridesAndLimits(
         const dropped = allocator.alloc(bool, module.data_segments.len) catch
             return error.OutOfMemory;
         for (module.data_segments, 0..) |seg, i|
-            dropped[i] = !seg.isPassive();
+            dropped[i] = seg.offset != .passive;
         inst.data_segments_dropped = dropped;
     }
     errdefer if (inst.data_segments_dropped.len > 0)
@@ -2490,8 +2490,6 @@ pub fn instantiateWithOverridesAndLimits(
     inst.memories_owned = mem_alloc.owned;
     errdefer freeMemories(inst.memories, inst.memories_owned, allocator);
 
-    if (!limits.defer_data) try active_data_segments.apply(module, inst.memories, inst.globals);
-
     const table_alloc = try allocateTables(module, allocator, imported_table_overrides, limits.max_table_elements);
     inst.tables = table_alloc.tables;
     inst.tables_owned = table_alloc.owned;
@@ -2502,8 +2500,9 @@ pub fn instantiateWithOverridesAndLimits(
         // Compute required table size from element segments
         var max_size: u32 = 0;
         for (module.elem_segments) |seg| {
-            if (seg.is_passive) continue;
-            const end = std.math.add(u32, seg.offset, @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
+            if (seg.offset == .passive) continue;
+            const start = std.math.cast(u32, seg.offset.resolve(inst.globals) orelse return error.ElemSegmentOutOfBounds) orelse return error.ElemSegmentOutOfBounds;
+            const end = std.math.add(u32, start, @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
             if (end > max_size) max_size = end;
         }
         if (max_size > 0) {
@@ -4024,21 +4023,21 @@ pub fn mapTrackedExecutableCode(code: []const u8) RuntimeError!LazyCompiledFunc 
     return tiering_mod.mapTrackedExecutableCode(code);
 }
 
-/// Map the module's native code into executable memory.
+/// Map the module's native code into executable memory and write its active segments.
 /// After this call, `getFuncAddr` returns pointers suitable for execution.
+///
+/// If a segment is out of bounds, what the ones before it wrote stays. See `writeActiveSegments`.
 pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
+    try mapCode(inst);
+    try writeActiveSegments(inst);
+}
+
+/// The part of `mapCodeExecutable` before the active segments. The contents of imported memories and
+/// tables stay as they are, so the module can still be instantiated in another way if this fails.
+pub fn mapCode(inst: *AotInstance) RuntimeError!void {
     const module = inst.module;
     const total_funcs = module.import_function_count + module.func_count;
-    for (module.elem_segments) |seg| {
-        for (seg.func_indices) |index| {
-            if (index != std.math.maxInt(u32) and index >= total_funcs) return error.InvalidElementFunction;
-        }
-        if (seg.is_passive) continue;
-        if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
-        const table = inst.tables[seg.table_idx];
-        const end = std.math.add(u64, @as(u64, seg.offset), @intCast(seg.func_indices.len)) catch return error.ElemSegmentOutOfBounds;
-        if (end > table.elementCount()) return error.ElemSegmentOutOfBounds;
-    }
+    try active_segments.checkFunctions(module);
     const text_opt = module.text_section;
     const has_text = text_opt != null and text_opt.?.len > 0;
 
@@ -4147,29 +4146,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
             return error.OutOfMemory;
         const native_table = tbl.native_backing;
 
-        if (tbl_size > 0) {
-            // `0xFFFFFFFF` is a null element; zero its slot.
-            for (module.elem_segments) |seg| {
-                if (seg.is_passive) continue;
-                if (seg.table_idx != 0) continue;
-                for (seg.func_indices, 0..) |func_idx, j| {
-                    const dst = seg.offset + @as(u32, @intCast(j));
-                    try tbl.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
-                        types.TableElement.nullForType(tbl.table_type.elem_type)
-                    else
-                        .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
-                    if (func_idx == std.math.maxInt(u32)) {
-                        native_table[dst] = 0;
-                        if (dst < tbl.type_backing.len) tbl.type_backing[dst] = 0;
-                    } else {
-                        native_table[dst] = func_addrs[func_idx];
-                        if (dst < tbl.type_backing.len and func_idx < inst.func_sig_ids.len) {
-                            tbl.type_backing[dst] = inst.func_sig_ids[func_idx];
-                        }
-                    }
-                }
-            }
-        }
+        try writeInitialValue(inst, func_addrs, 0);
         inst.func_table = native_table;
     }
 
@@ -4205,28 +4182,7 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
                 tbl_i.resizeAotBacking(inst.allocator, sz) catch
                     return error.OutOfMemory;
                 const backing = tbl_i.native_backing;
-                if (sz > 0) {
-                    for (module.elem_segments) |seg| {
-                        if (seg.is_passive) continue;
-                        if (seg.table_idx != idx) continue;
-                        for (seg.func_indices, 0..) |func_idx, j| {
-                            const dst = seg.offset + @as(u32, @intCast(j));
-                            try tbl_i.writeInitialization(dst, if (func_idx == std.math.maxInt(u32))
-                                types.TableElement.nullForType(tbl_i.table_type.elem_type)
-                            else
-                                .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
-                            if (func_idx == std.math.maxInt(u32)) {
-                                backing[dst] = 0;
-                                if (dst < tbl_i.type_backing.len) tbl_i.type_backing[dst] = 0;
-                            } else {
-                                backing[dst] = func_addrs[func_idx];
-                                if (dst < tbl_i.type_backing.len and func_idx < inst.func_sig_ids.len) {
-                                    tbl_i.type_backing[dst] = inst.func_sig_ids[func_idx];
-                                }
-                            }
-                        }
-                    }
-                }
+                try writeInitialValue(inst, func_addrs, idx);
                 extra[idx - 1] = backing;
                 info[idx] = .{
                     .ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0,
@@ -4242,6 +4198,50 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
     }
 
     try subscribeVmCtxToTables(inst);
+}
+
+/// Other instances can call the functions of this one from here on, even if a segment is out of
+/// bounds. The instance must live as long as its imported tables then.
+pub fn writeActiveSegments(inst: *AotInstance) RuntimeError!void {
+    try writeActiveElements(inst);
+    try active_segments.writeData(inst.module, inst.memories, inst.globals);
+}
+
+/// The first part of `writeActiveSegments`.
+pub fn writeActiveElements(inst: *AotInstance) RuntimeError!void {
+    for (inst.module.elem_segments) |seg| {
+        if (seg.offset == .passive) continue;
+        if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
+        const table = inst.tables[seg.table_idx];
+        table.lock();
+        defer table.unlock();
+        const start = try active_segments.elementStart(seg, table, inst.globals);
+        for (seg.func_indices, start..) |func_idx, i| try initializeElement(inst, inst.funcptrs, table, i, func_idx);
+    }
+}
+
+/// The initial value of a table that the module defines.
+fn writeInitialValue(inst: *AotInstance, func_addrs: []const usize, index: usize) RuntimeError!void {
+    const module = inst.module;
+    const table = inst.tables[index];
+    const imported = module.importedTables().len;
+    if (index < imported or index - imported >= module.tables.len) return;
+    const initial = module.tables[index - imported].init_expr orelse return;
+    for (0..table.elements.len) |i| try initializeElement(inst, func_addrs, table, i, initial.ref_func);
+}
+
+fn initializeElement(inst: *AotInstance, func_addrs: []const usize, table: *types.TableInstance, i: usize, func_idx: u32) RuntimeError!void {
+    const is_null = func_idx == std.math.maxInt(u32);
+    try table.writeInitialization(i, if (is_null)
+        types.TableElement.nullForType(table.table_type.elem_type)
+    else
+        .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
+    table.native_backing[i] = if (is_null) 0 else func_addrs[func_idx];
+    if (i >= table.type_backing.len) return;
+    if (is_null)
+        table.type_backing[i] = 0
+    else if (func_idx < inst.func_sig_ids.len)
+        table.type_backing[i] = inst.func_sig_ids[func_idx];
 }
 
 /// Call an AOT-compiled function by index.
@@ -5313,13 +5313,15 @@ fn allocateGlobals(
 
     for (module.global_inits, 0..) |ginit, i| {
         const slot = imports.len + i;
-        const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
         const vt: types.ValType = @fromBackingInt(@intCast(ginit.val_type));
         // Tag the stored Value per the declared val_type so later
         // packing/unpacking through globals_buf preserves ref types
         // (funcref idx ↔ native ptr conversion happens in
         // globalValueToI64 / globalValueFromI64).
-        const val: types.Value = switch (vt) {
+        const val: types.Value = if (ginit.source) |source| linked: {
+            const value = source.evaluate(globals[0..slot]) orelse return error.InvalidGlobalInitializer;
+            break :linked convertGlobalValue(value, vt) orelse return error.InvalidGlobalInitializer;
+        } else switch (vt) {
             .i32 => .{ .i32 = @as(i32, @truncate(ginit.init_i64)) },
             .i64 => .{ .i64 = ginit.init_i64 },
             .f32 => .{ .f32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(ginit.init_i64))))) },
@@ -5331,6 +5333,7 @@ fn allocateGlobals(
             .nonexternref => .{ .nonexternref = if (ginit.init_i64 == 0) null else @as(u32, @truncate(@as(u64, @bitCast(ginit.init_i64)) - 1)) },
             else => .{ .i64 = ginit.init_i64 },
         };
+        const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
         g.* = .{
             .global_type = .{
                 .val_type = vt,
@@ -5344,6 +5347,20 @@ fn allocateGlobals(
     }
 
     return .{ .globals = globals, .owned = owned };
+}
+
+/// The value of a global of one type as the initial value of one of another type.
+fn convertGlobalValue(value: types.Value, vt: types.ValType) ?types.Value {
+    if (std.meta.activeTag(value) == vt) return value;
+    const handle = switch (value) {
+        .externref, .nonexternref => |handle| handle,
+        else => return null,
+    };
+    return switch (vt) {
+        .externref => .{ .externref = handle },
+        .nonexternref => if (handle != null) .{ .nonexternref = handle } else null,
+        else => null,
+    };
 }
 
 fn defaultGlobalZero(vt: types.ValType) types.Value {
@@ -5739,8 +5756,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
     const data_segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .i32_const,
-            .offset = 7,
+            .offset = .{ .constant = 7 },
             .data = &data,
         },
     };
@@ -5755,8 +5771,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
     const importer_segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .i32_const,
-            .offset = 8,
+            .offset = .{ .constant = 8 },
             .data = &importer_data,
         },
     };
@@ -5767,6 +5782,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
 
     const exporter_inst = try instantiate(&exporter_module, std.testing.allocator);
     defer destroy(exporter_inst);
+    try mapCodeExecutable(exporter_inst);
     try std.testing.expectEqual(@as(usize, 1), exporter_inst.memories[0].referenceCount());
     try std.testing.expectEqual(@as(u8, 0xa5), exporter_inst.memories[0].data[7]);
 
@@ -5775,6 +5791,7 @@ test "#660 item 4: borrowed memory overrides are retained until importer destroy
     try std.testing.expectEqual(exporter_inst.memories[0], importer_inst.memories[0]);
     try std.testing.expect(!importer_inst.memories_owned[0]);
     try std.testing.expectEqual(@as(usize, 2), exporter_inst.memories[0].referenceCount());
+    try mapCodeExecutable(importer_inst);
     try std.testing.expectEqual(@as(u8, 0x5a), exporter_inst.memories[0].data[8]);
 
     destroy(importer_inst);
@@ -5822,8 +5839,7 @@ test "passive data memory.init copies bytes and data.drop records state" {
     const segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .passive,
-            .offset = 0,
+            .offset = .passive,
             .data = &payload,
         },
     };
@@ -5860,14 +5876,12 @@ test "active data global.get offset preserves source segment indices" {
     const segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .global_get,
-            .offset = 0,
+            .offset = .{ .global = .{ .global = 0 } },
             .data = &active,
         },
         .{
             .memory_idx = 0,
-            .offset_kind = .passive,
-            .offset = 0,
+            .offset = .passive,
             .data = &passive,
         },
     };
@@ -5894,6 +5908,7 @@ test "active data global.get offset preserves source segment indices" {
         &.{},
     );
     defer destroy(inst);
+    try mapCodeExecutable(inst);
     try std.testing.expectEqual(@as(u8, 0xa5), inst.memories[0].data[7]);
     try std.testing.expect(inst.data_segments_dropped[0]);
     try std.testing.expect(!inst.data_segments_dropped[1]);
@@ -5916,8 +5931,7 @@ test "active data global.get out of bounds fails instantiation" {
     const segments = [_]aot_loader.AotDataSegment{
         .{
             .memory_idx = 0,
-            .offset_kind = .global_get,
-            .offset = 0,
+            .offset = .{ .global = .{ .global = 0 } },
             .data = &payload,
         },
     };
@@ -5934,18 +5948,9 @@ test "active data global.get out of bounds fails instantiation" {
     defer imported.release(allocator);
     const overrides = [_]?*types.GlobalInstance{imported};
 
-    try std.testing.expectError(
-        error.DataSegmentOutOfBounds,
-        instantiateWithOverrides(
-            &module,
-            allocator,
-            &.{},
-            &.{},
-            &overrides,
-            &.{},
-            &.{},
-        ),
-    );
+    const inst = try instantiateWithOverrides(&module, allocator, &.{}, &.{}, &overrides, &.{}, &.{});
+    defer destroy(inst);
+    try std.testing.expectError(error.DataSegmentOutOfBounds, mapCodeExecutable(inst));
 }
 
 test "getFuncAddr: returns null without text section" {

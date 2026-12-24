@@ -9,7 +9,7 @@ pub const CONFIG_SCHEMA_VERSION: i64 = 1;
 pub const CAPTURE_SCHEMA_VERSION: i64 = 1;
 pub const REPORT_SCHEMA_VERSION: i64 = 1;
 pub const AOT_MAGIC: u32 = 0x746F6100;
-pub const AOT_VERSION: u32 = 11;
+pub const AOT_VERSION: u32 = 12;
 pub const AOT_TEXT_SECTION: u32 = 2;
 pub const AOT_FUNCTION_SECTION: u32 = 3;
 

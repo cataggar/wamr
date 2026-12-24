@@ -14,6 +14,7 @@ const ir_print = wamr.ir_print;
 const ir = wamr.ir;
 const regalloc = wamr.regalloc;
 const codegen_cache = wamr.codegen_cache;
+const initializers = wamr.initializers;
 
 const TargetArch = passes.TargetArch;
 
@@ -289,7 +290,10 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             std.debug.print("error: unikraft-x86_64 requires --target=x86_64 and a SysV host compiler\n", .{});
             return error.UnsupportedNativeTarget;
         }
-        try wamr.native_profile.validate(module, &ir_module);
+        wamr.native_profile.validate(module, &ir_module) catch {
+            std.debug.print("Error: the module uses something that --profile=unikraft-x86_64 does not support, such as an import that is not a function\n", .{});
+            std.process.exit(1);
+        };
     }
 
     // Build a func-index → exported-name lookup. Wasm name custom
@@ -542,15 +546,20 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
 
     // 6. Emit AOT binary
     // Build data segment entries from the parsed wasm module
+    const initial_values: initializers.Values = try .init(allocator, &module);
+    defer initial_values.deinit();
     var data_segs: std.ArrayList(emit_aot.DataSegmentEntry) = .empty;
     defer data_segs.deinit(allocator);
     for (module.data_segments, 0..) |seg, seg_idx| {
-        const entry = emit_aot.dataSegmentEntry(seg) catch {
-            std.debug.print(
-                "Error: data segment {d} has an unsupported active offset expression\n",
-                .{seg_idx},
-            );
-            std.process.exit(1);
+        const entry = initial_values.dataEntry(seg) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedDataSegmentOffset => {
+                std.debug.print(
+                    "Error: data segment {d} has an unsupported active offset expression\n",
+                    .{seg_idx},
+                );
+                std.process.exit(1);
+            },
         };
         try data_segs.append(allocator, entry);
     }
@@ -641,49 +650,30 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     // (e.g. wit-component's `(table $imports)`) unallocated at runtime.
     var table_entries: std.ArrayList(emit_aot.TableEntry) = .empty;
     defer table_entries.deinit(allocator);
-    for (module.tables) |t| {
+    for (module.tables, 0..) |t, table_idx| {
+        const initial_function = initial_values.tableFunction(t) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedTableInitializer => {
+                std.debug.print("Error: table {d} has an unsupported initial value\n", .{table_idx});
+                std.process.exit(1);
+            },
+        };
         try table_entries.append(allocator, .{
             .elem_type = t.elem_type,
             .min = @intCast(t.limits.min),
             .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .initial_function = initial_function,
         });
     }
 
-    // Build global entries in wasm-flat order (imported globals first, then
-    // local globals) so codegen offsets match runtime storage.
-    var global_entries: std.ArrayList(emit_aot.GlobalEntry) = .empty;
-    defer global_entries.deinit(allocator);
-    var tmp_globals: std.ArrayList(*wamr.types.GlobalInstance) = .empty;
-    defer {
-        for (tmp_globals.items) |g| allocator.destroy(g);
-        tmp_globals.deinit(allocator);
-    }
-    for (module.imports) |imp| {
-        if (imp.kind != .global) continue;
-        const gt = imp.global_type orelse continue;
-        const val = defaultZeroValue(gt.val_type);
-        const gi = try allocator.create(wamr.types.GlobalInstance);
-        gi.* = .{ .global_type = gt, .value = val };
-        try tmp_globals.append(allocator, gi);
-        try global_entries.append(allocator, .{
-            .val_type = @backingInt(gt.val_type),
-            .mutability = if (gt.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        });
-    }
-    for (module.globals) |g| {
-        const val = wamr.instance.evalInitExpr(g.init_expr, tmp_globals.items, null) catch defaultZeroValue(g.global_type.val_type);
-        const gi = try allocator.create(wamr.types.GlobalInstance);
-        gi.* = .{ .global_type = g.global_type, .value = val };
-        try tmp_globals.append(allocator, gi);
-        try global_entries.append(allocator, .{
-            .val_type = @backingInt(g.global_type.val_type),
-            .mutability = if (g.global_type.mutability == .mutable) @as(u8, 1) else @as(u8, 0),
-            .init_i64 = valueToI64(val),
-            .init_v128 = valueToV128(val),
-        });
-    }
+    const global_entries = initial_values.globalEntries() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.UnsupportedGlobalInitializer => {
+            std.debug.print("Error: a global has an unsupported initializer\n", .{});
+            std.process.exit(1);
+        },
+    };
+    defer allocator.free(global_entries);
 
     // Build element segment entries. Each entry owns a freshly-allocated
     // `func_indices` slice (borrowed by `emit_aot.emit` for the duration of
@@ -697,28 +687,15 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         }
         elem_entries.deinit(allocator);
     }
-    for (module.elements) |seg| {
-        if (seg.is_declarative) continue;
-        const offset: u32 = if (seg.is_passive) 0 else blk: {
-            const off = seg.offset orelse continue;
-            break :blk switch (off) {
-                .i32_const => |v| @as(u32, @bitCast(v)),
-                else => continue,
-            };
+    for (module.elements, 0..) |seg, seg_idx| {
+        const entry = initial_values.elemEntry(seg) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedElementSegment => {
+                std.debug.print("Error: element segment {d} depends on an unsupported constant expression\n", .{seg_idx});
+                std.process.exit(1);
+            },
         };
-        // Extract function indices from the segment. Use 0xFFFFFFFF as a
-        // null sentinel (wasm funcidx 0 is a valid function). The runtime
-        // writes 0 into the native backing for null entries.
-        const indices = try allocator.alloc(u32, seg.func_indices.len);
-        for (seg.func_indices, 0..) |fi, j| {
-            indices[j] = fi orelse 0xFFFFFFFF;
-        }
-        try elem_entries.append(allocator, .{
-            .table_idx = seg.table_idx,
-            .offset = offset,
-            .func_indices = indices,
-            .is_passive = seg.is_passive,
-        });
+        try elem_entries.append(allocator, entry);
     }
 
     // Build func-type entries from the parsed wasm module. One entry per
@@ -789,7 +766,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         if (data_segs.items.len > 0) data_segs.items else null,
         if (import_entries.items.len > 0) import_entries.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,
-        if (global_entries.items.len > 0) global_entries.items else null,
+        if (global_entries.len > 0) global_entries else null,
         if (elem_entries.items.len > 0) elem_entries.items else null,
         module.start_function,
         if (func_type_entries.items.len > 0) func_type_entries.items else null,
@@ -902,40 +879,6 @@ fn loadCacheCompat(
         return null;
     }
     return cache;
-}
-
-fn defaultZeroValue(vt: wamr.types.ValType) wamr.types.Value {
-    return switch (vt) {
-        .i32 => .{ .i32 = 0 },
-        .i64 => .{ .i64 = 0 },
-        .f32 => .{ .f32 = 0 },
-        .f64 => .{ .f64 = 0 },
-        .v128 => .{ .v128 = 0 },
-        .funcref => .{ .funcref = null },
-        .externref => .{ .externref = null },
-        .nonfuncref => .{ .nonfuncref = null },
-        .nonexternref => .{ .nonexternref = null },
-        else => .{ .i64 = 0 },
-    };
-}
-
-fn valueToI64(v: wamr.types.Value) i64 {
-    return switch (v) {
-        .i32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .i64 => |x| x,
-        .f32 => |x| @as(i64, @as(u32, @bitCast(x))),
-        .f64 => |x| @as(i64, @bitCast(x)),
-        .funcref, .nonfuncref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        .externref, .nonexternref => |maybe| if (maybe) |x| @as(i64, @as(u32, x)) + 1 else 0,
-        else => 0,
-    };
-}
-
-fn valueToV128(v: wamr.types.Value) u128 {
-    return switch (v) {
-        .v128 => |x| x,
-        else => 0,
-    };
 }
 
 fn writeStdout(io: std.Io, text: []const u8) void {

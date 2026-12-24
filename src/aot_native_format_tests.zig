@@ -57,6 +57,20 @@ test "native format: null funcref sentinel is not an out of range function index
     module.elements = &.{invalid};
     try std.testing.expectError(error.InvalidIndex, module.validate());
 }
+test "native format: globals have the values that wamrc computed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const module = try format.load(@import("native_fixture").tables, arena.allocator(), format.abi.cpu_features);
+    const expected = [_]struct { bool, format.Value }{
+        .{ false, .{ .i32 = -7 } }, .{ false, .{ .f64 = 1.5 } }, .{ false, .{ .f64 = 1.5 } },
+        .{ true, .{ .f32 = 0.5 } }, .{ false, .{ .i64 = 42 } },  .{ true, .{ .i32 = -14 } },
+    };
+    try std.testing.expectEqual(expected.len, module.globals.len);
+    for (expected, module.globals) |value, global| {
+        try std.testing.expectEqual(value[0], global.mutable);
+        try std.testing.expectEqual(value[1], format.Value.fromRaw(global.value_type, global.bits));
+    }
+}
 test "native format: format runtime ABI target and CPU rejection" {
     const cases = [_]struct { offset: usize, value: u8, expected: anyerror }{
         .{ .offset = 0, .value = 1, .expected = error.InvalidMagic },

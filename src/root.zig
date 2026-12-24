@@ -92,6 +92,9 @@ pub const frontend = @import("compiler/frontend.zig");
 /// AOT binary file emitter.
 pub const emit_aot = @import("compiler/emit_aot.zig");
 
+/// Initial values of globals, memories and tables in an AOT binary file.
+pub const initializers = @import("compiler/initializers.zig");
+
 /// x86-64 machine code emitter.
 pub const x86_64_emit = @import("compiler/codegen/x86_64/emit.zig");
 

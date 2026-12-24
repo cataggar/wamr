@@ -1,4 +1,10 @@
 (module
+  (global $int i32 (i32.const -7))
+  (global $float f64 (f64.const 1.5))
+  (global $copy f64 (global.get $float))
+  (global $single (mut f32) (f32.const 0.5))
+  (global $sum i64 (i64.add (i64.const 40) (i64.const 2)))
+  (global $twice (mut i32) (i32.mul (global.get $int) (i32.const 2)))
   (type $value_type (func (result i32)))
   (table 4 8 funcref)
   (func $value (type $value_type) i32.const 42)

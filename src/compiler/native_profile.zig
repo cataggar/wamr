@@ -124,8 +124,7 @@ pub fn validateModule(module: anytype) error{UnsupportedNativeFeature}!void {
         if (t.elem_type != .funcref or t.is_table64 or t.init_expr != null) return error.UnsupportedNativeFeature;
     }
     for (module.elements) |segment| {
-        // The existing container emitter omits declarative segments, which
-        // would change the source index space used by table.init/elem.drop.
+        // Declarative segments serve reference instructions, which are not supported.
         if (segment.is_declarative) return error.UnsupportedNativeFeature;
         if (segment.kind != .func_ref) return error.UnsupportedNativeFeature;
         if (!segment.is_passive) {
@@ -295,6 +294,12 @@ test "native profile: rejects scalar ABI overflow before lowering" {
     try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
     module.types = &.{.{ .params = &(@as([6]wamr.types.ValType, @splat(.i32))), .results = &.{} }};
     module.imports = &.{.{ .module_name = "env", .field_name = "too_many", .kind = .function, .func_type_idx = 0 }};
+    try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
+}
+
+test "native profile: rejects imported globals, which initial values could depend on" {
+    var module: wamr.types.WasmModule = .{};
+    module.imports = &.{.{ .module_name = "env", .field_name = "base", .kind = .global, .global_type = .{ .val_type = .i32, .mutability = .immutable } }};
     try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
 }
 

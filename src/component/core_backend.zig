@@ -58,6 +58,13 @@ pub const CoreInstanceBackend = union(enum) {
     interp: *core_types.ModuleInstance,
     aot: *aot_runtime.AotInstance,
 
+    pub fn destroy(self: CoreInstanceBackend) void {
+        switch (self) {
+            .interp => |instance| @import("../runtime/interpreter/instance.zig").destroy(instance),
+            .aot => |instance| aot_runtime.destroy(instance),
+        }
+    }
+
     /// Return the `MemoryInstance` at `mem_idx` (0 is the canonical
     /// memory) on this backend, or null if the backend has no memory
     /// at that index.

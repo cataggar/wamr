@@ -9,19 +9,15 @@
 
 const std = @import("std");
 const types = @import("../runtime/common/types.zig");
+const link_values = @import("../runtime/common/link_values.zig");
+const SegmentOffset = link_values.SegmentOffset;
 pub const native_abi = @import("../runtime/aot/native_abi.zig");
 
 /// AOT binary magic number ("\0aot" little-endian).
 pub const aot_magic: u32 = 0x746f6100;
 
 /// AOT format version.
-pub const aot_version: u32 = 11;
-
-pub const DataSegmentOffsetKind = enum(u8) {
-    i32_const = 0,
-    global_get = 1,
-    passive = 2,
-};
+pub const aot_version: u32 = 12;
 
 /// Export kinds (matches WebAssembly spec §2.5 and runtime ExternalKind).
 pub const ExternalKind = enum(u8) {
@@ -96,40 +92,9 @@ pub const ExportEntry = struct {
 
 pub const DataSegmentEntry = struct {
     memory_idx: u32,
-    offset_kind: DataSegmentOffsetKind,
-    offset: u32,
+    offset: SegmentOffset,
     data: []const u8,
 };
-
-pub const DataSegmentError = error{UnsupportedDataSegmentOffset};
-
-pub fn dataSegmentEntry(
-    segment: types.DataSegment,
-) DataSegmentError!DataSegmentEntry {
-    if (segment.is_passive) {
-        return .{
-            .memory_idx = segment.memory_idx,
-            .offset_kind = .passive,
-            .offset = 0,
-            .data = segment.data,
-        };
-    }
-    return switch (segment.offset) {
-        .i32_const => |value| .{
-            .memory_idx = segment.memory_idx,
-            .offset_kind = .i32_const,
-            .offset = @bitCast(value),
-            .data = segment.data,
-        },
-        .global_get => |index| .{
-            .memory_idx = segment.memory_idx,
-            .offset_kind = .global_get,
-            .offset = index,
-            .data = segment.data,
-        },
-        else => error.UnsupportedDataSegmentOffset,
-    };
-}
 
 pub const ImportEntry = struct {
     module_name: []const u8,
@@ -161,6 +126,8 @@ pub const TableEntry = struct {
     elem_type: types.ValType,
     min: u32,
     max: ?u32,
+    /// The function that every element refers to at first; none if they are null.
+    initial_function: ?u32 = null,
 };
 
 pub const GlobalEntry = struct {
@@ -168,16 +135,15 @@ pub const GlobalEntry = struct {
     mutability: u8,
     init_i64: i64 = 0,
     init_v128: u128 = 0,
+    /// Where the value comes from if it depends on an imported global.
+    source: ?link_values.GlobalExpression = null,
 };
 
 pub const ElemEntry = struct {
     table_idx: u32,
-    offset: u32,
+    /// Active segments are applied at instantiation and appear as already dropped to `table.init`.
+    offset: SegmentOffset,
     func_indices: []const u32,
-    /// When true, the segment has no active initializer and is only usable
-    /// via `table.init`. Active segments (is_passive = false) are applied
-    /// at instantiation and appear as already-dropped to `table.init`.
-    is_passive: bool = false,
 };
 
 /// Minimal `func`-kind FuncType descriptor for the AOT type section.
@@ -292,9 +258,9 @@ pub fn emit(
             defer tmp.deinit(allocator);
             try appendU32Le(&tmp, allocator, @intCast(segments.len));
             for (segments) |seg| {
-                try tmp.append(allocator, @backingInt(seg.offset_kind));
+                try tmp.append(allocator, @backingInt(std.meta.activeTag(seg.offset)));
                 try appendU32Le(&tmp, allocator, seg.memory_idx);
-                try appendU32Le(&tmp, allocator, seg.offset);
+                try appendSegmentOffset(&tmp, allocator, seg.offset);
                 try appendU32Le(&tmp, allocator, @intCast(seg.data.len));
                 try tmp.appendSlice(allocator, seg.data);
             }
@@ -375,7 +341,7 @@ pub fn emit(
         }
     }
 
-    // Section 10: globals (val_type, mutability, init payload per entry).
+    // Section 10: globals of the module itself (val_type, flags, init payload per entry).
     // Scalar/reference globals carry 8 bytes; v128 globals carry 16 bytes.
     if (globals) |global_list| {
         if (global_list.len > 0) {
@@ -384,8 +350,10 @@ pub fn emit(
             try appendU32Le(&tmp, allocator, @intCast(global_list.len));
             for (global_list) |g| {
                 try tmp.append(allocator, g.val_type);
-                try tmp.append(allocator, g.mutability);
-                if (g.val_type == 0x7B) {
+                try tmp.append(allocator, g.mutability | @as(u8, if (g.source != null) 2 else 0));
+                if (g.source) |source| {
+                    try appendGlobalExpression(&tmp, allocator, source);
+                } else if (g.val_type == 0x7B) {
                     try tmp.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u128, g.init_v128)));
                 } else {
                     try tmp.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(i64, g.init_i64)));
@@ -402,9 +370,9 @@ pub fn emit(
             defer tmp.deinit(allocator);
             try appendU32Le(&tmp, allocator, @intCast(elem_list.len));
             for (elem_list) |e| {
-                try tmp.append(allocator, if (e.is_passive) 1 else 0);
+                try tmp.append(allocator, @backingInt(std.meta.activeTag(e.offset)));
                 try appendU32Le(&tmp, allocator, e.table_idx);
-                try appendU32Le(&tmp, allocator, e.offset);
+                try appendSegmentOffset(&tmp, allocator, e.offset);
                 try appendU32Le(&tmp, allocator, @intCast(e.func_indices.len));
                 for (e.func_indices) |fi| {
                     try appendU32Le(&tmp, allocator, fi);
@@ -436,9 +404,10 @@ pub fn emit(
     }
 
     // Section 15: locally-defined tables (#681). Wire format mirrors the
-    // imported-table tail in section 8:
-    //   elem_type (u8), min (u32 LE), has_max (u8), max (u32 LE if has_max).
-    // Richer TableType fields (`elem_tidx`, `init_expr`, `is_table64`) are
+    // imported-table tail in section 8, with an initial value:
+    //   elem_type (u8), min (u32 LE), flags (u8: 1 max, 2 initial function),
+    //   max (u32 LE if flagged), initial function (u32 LE if flagged).
+    // The other TableType fields (`elem_tidx`, `is_table64`) are
     // intentionally not round-tripped — imported tables don't carry them
     // either, and the AOT runtime ignores them when allocating tables.
     if (tables) |tbl_list| {
@@ -449,12 +418,9 @@ pub fn emit(
             for (tbl_list) |t| {
                 try tmp.append(allocator, @backingInt(t.elem_type));
                 try appendU32Le(&tmp, allocator, t.min);
-                if (t.max) |max| {
-                    try tmp.append(allocator, 1);
-                    try appendU32Le(&tmp, allocator, max);
-                } else {
-                    try tmp.append(allocator, 0);
-                }
+                try tmp.append(allocator, @as(u8, @intFromBool(t.max != null)) | @as(u8, if (t.initial_function != null) 2 else 0));
+                if (t.max) |max| try appendU32Le(&tmp, allocator, max);
+                if (t.initial_function) |index| try appendU32Le(&tmp, allocator, index);
             }
             try emitSection(allocator, &buf, 15, tmp.items);
         }
@@ -495,6 +461,25 @@ fn emitSection(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), section_ty
 
 fn appendU32Le(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: u32) !void {
     try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, val)));
+}
+
+fn appendU64Le(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: u64) !void {
+    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u64, val)));
+}
+
+/// Everything but the kind, which goes to the start of a segment.
+fn appendSegmentOffset(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, offset: SegmentOffset) !void {
+    switch (offset) {
+        .constant => |value| try appendU64Le(buf, allocator, value),
+        .global => |expression| try appendGlobalExpression(buf, allocator, expression),
+        .passive => {},
+    }
+}
+
+fn appendGlobalExpression(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, expression: link_values.GlobalExpression) !void {
+    try appendU32Le(buf, allocator, expression.global);
+    try appendU64Le(buf, allocator, expression.factor);
+    try appendU64Le(buf, allocator, expression.addend);
 }
 
 /// Build the 40-byte TargetInfo payload matching the loader struct layout:
@@ -567,34 +552,6 @@ test "emit: one function offset produces valid function section" {
         pos += sec_size;
     }
     try std.testing.expect(found_func_section);
-}
-
-test "dataSegmentEntry preserves global.get and rejects unsupported offsets" {
-    const bytes = "x";
-    const global = try dataSegmentEntry(.{
-        .memory_idx = 0,
-        .offset = .{ .global_get = 3 },
-        .data = bytes,
-    });
-    try std.testing.expectEqual(DataSegmentOffsetKind.global_get, global.offset_kind);
-    try std.testing.expectEqual(@as(u32, 3), global.offset);
-
-    const passive = try dataSegmentEntry(.{
-        .memory_idx = 0,
-        .offset = .{ .i32_const = 99 },
-        .data = bytes,
-        .is_passive = true,
-    });
-    try std.testing.expectEqual(DataSegmentOffsetKind.passive, passive.offset_kind);
-
-    try std.testing.expectError(
-        error.UnsupportedDataSegmentOffset,
-        dataSegmentEntry(.{
-            .memory_idx = 0,
-            .offset = .{ .bytecode = &.{ 0x41, 0x00 } },
-            .data = bytes,
-        }),
-    );
 }
 
 test "emit: export section encodes name, kind, and index" {

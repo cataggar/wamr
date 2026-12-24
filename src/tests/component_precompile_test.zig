@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const wamr = @import("wamr");
+const SegmentOffset = wamr.initializers.SegmentOffset;
 const aot_harness = @import("aot_harness.zig");
 
 const config = wamr.config;
@@ -162,15 +163,8 @@ test "#979 component AOT core compile preserves mixed data segment indices" {
         defer aot_loader_mod.unload(&module, allocator);
 
         try std.testing.expectEqual(@as(usize, 2), module.data_segments.len);
-        try std.testing.expectEqual(
-            aot_loader_mod.AotDataSegment.OffsetKind.global_get,
-            module.data_segments[0].offset_kind,
-        );
-        try std.testing.expectEqual(@as(u32, 0), module.data_segments[0].offset);
-        try std.testing.expectEqual(
-            aot_loader_mod.AotDataSegment.OffsetKind.passive,
-            module.data_segments[1].offset_kind,
-        );
+        try std.testing.expectEqual(SegmentOffset{ .global = .{ .global = 0 } }, module.data_segments[0].offset);
+        try std.testing.expectEqual(SegmentOffset.passive, module.data_segments[1].offset);
     }
 }
 
