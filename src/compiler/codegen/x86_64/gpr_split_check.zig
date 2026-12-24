@@ -740,6 +740,24 @@ test "a loop variable's next value is computed in the variable's location" {
     }
 }
 
+test "parameters do not take each other's registers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var func = ir.IrFunction.init(a, 2, 1, 2);
+    const entry = try func.newBlock();
+    var params: [2]ir.VReg = undefined;
+    try testLoads(&func, entry, &params);
+    // Passed on in the opposite order.
+    const args = try a.dupe(ir.VReg, &.{ params[1], params[0] });
+    const result = func.newVReg();
+    try func.getBlock(entry).append(.{ .op = .{ .call = .{ .func_idx = 0, .args = args } }, .dest = result, .type = .i64 });
+    try func.getBlock(entry).append(.{ .op = .{ .ret = result }, .type = .i64 });
+
+    const t = try TestPlan.init(a, &func, &test_env, &.{0});
+    for (t.plan.entry_defs[0..2], test_env.arg_regs[0..2]) |r, own| try testing.expectEqual(own.?, r);
+}
+
 test "a plan that names a register outside the environment is rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -45,7 +45,7 @@ The baseline frame is therefore kept until the optimized continuation returns. T
 
 ## Native stack
 
-An activation that transfers holds its baseline frame and the stack arguments (each under 4 KiB) on top of the optimized frame, which is at least 520 bytes. A recursive function whose every activation transfers would therefore reach a much smaller depth than in baseline code.
+An activation that transfers holds its baseline frame and the stack arguments (each under 4 KiB) on top of the optimized frame. A recursive function whose every activation transfers would therefore reach a much smaller depth than in baseline code.
 
 Checking that each transfer fits does not prevent this: the outer activations would use up the space that the inner ones still need for their baseline frames. Instead, a transfer must fit, with its arguments and optimized frame, into the top eighth of the stack below the shallowest activation that polled on the thread. Anything polled after a transfer is deeper than it, so all live transfers share that one eighth, and together they add at most that much. An activation too deep to transfer stays in baseline code and stops polling.
 
@@ -53,7 +53,7 @@ The other seven eighths lie below every continuation when it starts. Its prologu
 
 The stack bounds come from the system the first time a thread wants to transfer. Without them (for example, no `/proc` in a static Linux build) OSR stays in baseline code.
 
-This limits only what OSR adds. A stack overflow in guest code is still fatal, and Tier-1 has the same large frames: once a small recursive function has been promoted, it reaches about a sixth of its baseline depth.
+This limits only what OSR adds. A stack overflow in guest code is still fatal. Promotion to Tier-1 does not bring it closer for small recursive functions, whose optimized frames are smaller than their baseline ones.
 
 ## Continuations
 

@@ -67,8 +67,73 @@ const nops = [_][]const u8{
     &.{ 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
 };
 
+/// The `rel32` of a branch, filled in once every block has its offset.
+pub const BranchPatch = struct {
+    patch_offset: usize,
+    target_block: ir.BlockId,
+};
+
+/// Lets the block that starts at `start` and ends `code` fall through to
+/// `next`, the block laid out behind it, if it ends in `jmp next` or in
+/// `jcc next; jmp other`. The latter becomes `jncc other`. Returns whether the
+/// final jump was dropped.
+pub fn fallThrough(code: *emit.CodeBuffer, patches: *std.ArrayList(BranchPatch), start: usize, next: ir.BlockId) bool {
+    const items = patches.items;
+    if (items.len == 0) return false;
+    const jmp = items[items.len - 1];
+    if (jmp.patch_offset + 4 != code.len()) return false;
+    if (jmp.target_block != next) {
+        if (items.len < 2) return false;
+        const jcc = &items[items.len - 2];
+        // In front of a block that only jumps there is the `jcc` of another one.
+        if (jcc.patch_offset < start or jcc.patch_offset + 5 != jmp.patch_offset) return false;
+        const opcode = &code.bytes.items[jcc.patch_offset - 1];
+        if (jcc.target_block != next or opcode.* & 0xf0 != 0x80) return false;
+        // The lowest bit of a condition code negates it.
+        opcode.* ^= 1;
+        jcc.target_block = jmp.target_block;
+    }
+    code.truncate(code.len() - 5);
+    _ = patches.pop();
+    return true;
+}
+
 const testing = std.testing;
 const compile = @import("compile.zig");
+
+test "a block falls through to the next one whichever way its branch goes" {
+    const Branch = struct { enum(u8) { jb = 0x82, jae = 0x83, jmp = 0xe9 }, ir.BlockId };
+    const Case = struct { blocks: []const []const Branch, left: []const Branch };
+    for ([_]Case{
+        .{ .blocks = &.{&.{ .{ .jb, 5 }, .{ .jmp, 1 } }}, .left = &.{.{ .jb, 5 }} },
+        .{ .blocks = &.{&.{ .{ .jb, 1 }, .{ .jmp, 5 } }}, .left = &.{.{ .jae, 5 }} },
+        .{ .blocks = &.{&.{ .{ .jb, 1 }, .{ .jmp, 1 } }}, .left = &.{.{ .jb, 1 }} },
+        .{ .blocks = &.{&.{ .{ .jb, 5 }, .{ .jmp, 6 } }}, .left = &.{ .{ .jb, 5 }, .{ .jmp, 6 } } },
+        // Other blocks may branch to the second one, so its jump has to stay.
+        .{ .blocks = &.{ &.{ .{ .jb, 2 }, .{ .jmp, 1 } }, &.{.{ .jmp, 5 }} }, .left = &.{ .{ .jb, 2 }, .{ .jmp, 5 } } },
+    }) |case| {
+        var code: emit.CodeBuffer = .init(testing.allocator);
+        defer code.deinit();
+        var patches: std.ArrayList(BranchPatch) = .empty;
+        defer patches.deinit(testing.allocator);
+        for (case.blocks, 1..) |branches, next| {
+            const start = code.len();
+            for (branches) |b| {
+                if (b[0] != .jmp) try code.emitByte(0x0f);
+                try code.emitByte(@backingInt(b[0]));
+                try patches.append(testing.allocator, .{ .patch_offset = code.len(), .target_block = b[1] });
+                try code.emitI32(0);
+            }
+            _ = fallThrough(&code, &patches, start, @intCast(next));
+        }
+        try testing.expectEqual(case.left.len, patches.items.len);
+        for (patches.items, case.left) |p, b| {
+            try testing.expectEqual(@backingInt(b[0]), code.bytes.items[p.patch_offset - 1]);
+            try testing.expectEqual(b[1], p.target_block);
+        }
+        try testing.expectEqual(patches.items[patches.items.len - 1].patch_offset + 4, code.len());
+    }
+}
 
 /// `depth` nested loops, each of a header and a latch, around one `xor` or
 /// one call.

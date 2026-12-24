@@ -931,7 +931,8 @@ pub fn buildObjdumpArgv(
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(allocator, &.{ "objdump", "-D", "-b", "binary" });
     if (std.mem.eql(u8, arch, "x86_64")) {
-        try argv.appendSlice(allocator, &.{ "-m", "i386:x86-64", "-M", "intel" });
+        // By default the bytes of an instruction longer than 7 take two lines.
+        try argv.appendSlice(allocator, &.{ "-m", "i386:x86-64", "-M", "intel", "--insn-width=15" });
     } else {
         try argv.appendSlice(allocator, &.{ "-m", "aarch64" });
     }
@@ -2452,11 +2453,17 @@ pub fn loadFrameMetadataFromJson(
         const top_ir_op = try optionalStringField(aobj, "ir_opcode");
 
         var comps: []AccessComponent = &.{};
-        var encoded_base: ?[]const u8 = null;
-        var encoded_offset: ?i64 = null;
+        const encoded_base = try optionalStringField(aobj, "encoded_base");
+        const encoded_offset = optionalIntField(aobj, "encoded_offset") catch null;
         var addressing_mode: ?[]const u8 = null;
 
         if (schema_version == 1) {
+            // Given only where the instruction does not use `base`.
+            if ((encoded_base == null) != (encoded_offset == null) or
+                (encoded_base != null and !isValidEncodedBase(architecture, encoded_base)))
+            {
+                return fail("{s}: invalid encoded address at {d}", .{ path, start });
+            }
             const single = try CompValidator.parseAndValidate(
                 allocator,
                 path,
@@ -2475,8 +2482,6 @@ pub fn loadFrameMetadataFromJson(
             comps = try allocator.alloc(AccessComponent, 1);
             comps[0] = single;
         } else {
-            encoded_base = try optionalStringField(aobj, "encoded_base");
-            encoded_offset = optionalIntField(aobj, "encoded_offset") catch null;
             addressing_mode = try optionalStringField(aobj, "addressing_mode");
             if (!isValidEncodedBase(architecture, encoded_base) or encoded_offset == null or !isValidAddressingMode(addressing_mode)) {
                 return fail("{s}: schema-v2 access at {d} lacks encoded address", .{ path, start });
@@ -2754,8 +2759,8 @@ pub fn validateMetadataDisassembly(
         const operand = operand_opt orelse {
             return fail("metadata access at +0x{x} is not a frame load/store: {s}", .{ start, inst.text });
         };
-        const expected_base = if (metadata.schema_version == 1) access.base else (access.encoded_base orelse access.base);
-        const expected_offset = if (metadata.schema_version == 1) access.frame_offset else (access.encoded_offset orelse access.frame_offset);
+        const expected_base = access.encoded_base orelse access.base;
+        const expected_offset = access.encoded_offset orelse access.frame_offset;
         if (!std.mem.eql(u8, operand.kind, access.kind) or !std.mem.eql(u8, operand.base, expected_base)) {
             return fail(
                 "metadata access kind/base mismatch at +0x{x}: {s}/{s} vs {s}/{s}",
@@ -5082,6 +5087,31 @@ test "FrameAttributionUnitTests.test_disassembly_mapping_mismatch_fails" {
     };
     try std.testing.expectError(error.AttributionFailed, validateMetadataDisassembly(alloc, &meta, &instructions));
     try std.testing.expect(std.mem.indexOf(u8, lastError(), "offset mismatch") != null);
+}
+
+test "FrameAttributionUnitTests.test_x86_slot_encoded_through_rsp" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const base_json = try makeDefaultX86MetadataJson(alloc, &TEST_LOAD_STORE_X86);
+    const json = try replaceFirst(alloc, base_json, "\"ir_opcode\": \"add\"", "\"ir_opcode\": \"add\", \"encoded_base\": \"rsp\", \"encoded_offset\": 16");
+    const info = makeTestArtifactInfo(&TEST_LOAD_STORE_X86, "x86_64");
+    const meta = try loadFrameMetadataFromJson(alloc, "metadata.json", json, 7, &TEST_LOAD_STORE_X86, AOT_VERSION, &TEST_LOAD_STORE_X86, 0, info);
+    var instructions = [_]Instruction{
+        .{ .address = 0x1000, .offset = 0, .size = TEST_LOAD_X86.len, .text = "mov rax,QWORD PTR [rsp+0x10]" },
+        .{ .address = 0x1000 + TEST_LOAD_X86.len, .offset = TEST_LOAD_X86.len, .size = TEST_STORE_X86.len, .text = "mov QWORD PTR [rbp-0x230],rax" },
+    };
+    try validateMetadataDisassembly(alloc, &meta, &instructions);
+    try std.testing.expectEqual(-560, meta.accesses[0].frame_offset);
+    instructions[0].text = "mov rax,QWORD PTR [rsp+0x18]";
+    try std.testing.expectError(error.AttributionFailed, validateMetadataDisassembly(alloc, &meta, &instructions));
+
+    const bad = try replaceFirst(alloc, json, "\"encoded_base\": \"rsp\"", "\"encoded_base\": \"rcx\"");
+    try std.testing.expectError(
+        error.AttributionFailed,
+        loadFrameMetadataFromJson(alloc, "metadata.json", bad, 7, &TEST_LOAD_STORE_X86, AOT_VERSION, &TEST_LOAD_STORE_X86, 0, info),
+    );
 }
 
 test "FrameAttributionUnitTests.test_inline_br_table_ranges_split_disassembly" {

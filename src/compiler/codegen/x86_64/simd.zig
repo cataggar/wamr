@@ -87,8 +87,7 @@ pub fn emitTypedCall(
             ci_t -= 1;
             if (used_callee_saved[ci_t]) try code.popReg(callee_saved_regs[ci_t]);
         }
-        try code.movRegReg(.rsp, .rbp);
-        try code.popReg(.rbp);
+        try code.leaveFrame();
         switch (target) {
             .direct => |local_idx| {
                 try code.emitByte(0xE9); // JMP rel32

@@ -50,7 +50,10 @@ pub inline fn emitModrm(code: *CodeBuffer, mod: u2, reg: u3, rm: u3) !void {
     try code.emitByte((@as(u8, mod) << 6) | (@as(u8, reg) << 3) | rm);
 }
 
-pub fn emitMemDisp(code: *CodeBuffer, reg_field: u3, base: Reg, disp: i32) !void {
+pub fn emitMemDisp(code: *CodeBuffer, reg_field: u3, frame_base: Reg, frame_disp: i32) !void {
+    const encoded = code.stackOperand(frame_base, frame_disp);
+    const base = encoded.base;
+    const disp = encoded.disp;
     const base_low = base.low3();
     const needs_sib = (base_low == 4); // rsp or r12
     if (disp == 0 and base_low != 5) { // not rbp or r13
@@ -799,6 +802,11 @@ test "simd_emit: key SSE2/SSSE3/SSE4.1/SSE4.2 encodings" {
 
     try movdquLoad(&code, .xmm8, .rbp, -32);
     try std.testing.expectEqualSlices(u8, &.{ 0xF3, 0x44, 0x0F, 0x6F, 0x45, 0xE0 }, code.bytes.items);
+
+    code.bytes.clearRetainingCapacity();
+    code.frame_depth = 48;
+    try movdquLoad(&code, .xmm8, .rbp, -32); // [rsp + 16]
+    try std.testing.expectEqualSlices(u8, &.{ 0xF3, 0x44, 0x0F, 0x6F, 0x44, 0x24, 0x10 }, code.bytes.items);
 
     code.bytes.clearRetainingCapacity();
     try pcmpgtq(&code, .xmm13, .xmm14);

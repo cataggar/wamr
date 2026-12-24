@@ -1212,6 +1212,11 @@ const Planner = struct {
             const h = self.home[self.copy_target[d]];
             if (h == .reg) return h.reg;
         }
+        // A parameter in the register of another one, on its way to a call for
+        // instance, would send that one through the frame.
+        if (oi == 0 and inst.op == .local_get and inst.op.local_get < constraints.max_arg_regs) {
+            if (self.env.arg_regs[inst.op.local_get]) |r| return r;
+        }
         const next = self.next_use[d];
         if (next < at_exit) {
             if (constraints.argHint(self.env, self.instAt(oi, next), d)) |r| return r;
