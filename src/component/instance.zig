@@ -624,9 +624,9 @@ pub const ComponentInstance = struct {
         inst: *aot_runtime.AotInstance,
         start_idx: u32,
     }) = .empty,
-    /// Compiled core instances that are not complete, or failed. Tables of other instances
-    /// can refer to their functions already, so they live as long as those.
-    unfinished_core_instances: std.ArrayListUnmanaged(CoreInstanceEntry) = .empty,
+    /// Compiled core instances with an active segment that is out of bounds. Tables of other
+    /// instances can refer to their functions, so they live as long as those.
+    failed_core_instances: std.ArrayListUnmanaged(CoreInstanceEntry) = .empty,
     /// Whether the start function has been executed.
     started: bool = false,
     /// True while a cooperative `--timeout` watchdog is armed for this component tree.
@@ -2638,8 +2638,8 @@ pub const ComponentInstance = struct {
         }
         self.pending_core_starts.deinit(self.allocator);
         self.pending_aot_starts.deinit(self.allocator);
-        for (self.unfinished_core_instances.items) |entry| entry.destroy();
-        self.unfinished_core_instances.deinit(self.allocator);
+        for (self.failed_core_instances.items) |entry| entry.destroy();
+        self.failed_core_instances.deinit(self.allocator);
         if (self.core_instances.len > 0) {
             for (self.core_instances) |entry| entry.destroy();
             self.allocator.free(self.core_instances);
@@ -3081,19 +3081,17 @@ pub fn instantiateWithOptions(
                                 if (aot_only) return error.AotImportUnresolvable;
                                 break :aot_blk;
                             };
-                            inst.unfinished_core_instances.append(inst.allocator, .{ .aot_inst = aot_inst_ptr }) catch {
-                                aot_runtime.destroy(aot_inst_ptr);
-                                return error.OutOfMemory;
-                            };
+                            var core: ComponentInstance.CoreInstanceEntry = .{ .aot_inst = aot_inst_ptr };
+                            var is_stored = false;
+                            defer if (!is_stored) core.destroy();
                             if (comptime config.lib_wasi_threads)
                                 aot_inst_ptr.setThreadManager(&inst.thread_manager);
-                            aot_runtime.mapCodeExecutable(aot_inst_ptr) catch |err| {
+                            aot_runtime.mapCode(aot_inst_ptr) catch |err| {
                                 std.log.warn("aot core code-map failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
                                 if (aot_only) return error.AotImportUnresolvable;
                                 break :aot_blk;
                             };
-                            var lazy_driver: ?core_backend.LazyJitHandle = null;
-                            lazy_driver = inst.options.attachLazyJit(precompiled_entry, aot_inst_ptr, allocator) catch |err| switch (err) {
+                            core.lazy_driver = inst.options.attachLazyJit(precompiled_entry, aot_inst_ptr, allocator) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 error.LazyJitSidecarUnavailable => {
                                     std.log.warn(
@@ -3104,21 +3102,25 @@ pub fn instantiateWithOptions(
                                     break :aot_blk;
                                 },
                             };
-                            inst.unfinished_core_instances.items[inst.unfinished_core_instances.items.len - 1].lazy_driver = lazy_driver;
-                            // Defer the AOT core module's `(start ...)` until
-                            // `runDeferredCoreStarts`, after all sibling cores
-                            // are wired and trampolines are bound (#308 AOT
-                            // analogue).
-                            if (aot_module_ptr.start_function) |start_idx| {
-                                inst.pending_aot_starts.append(allocator, .{
-                                    .inst = aot_inst_ptr,
-                                    .start_idx = start_idx,
-                                }) catch {
-                                    if (aot_only) return error.AotImportUnresolvable;
-                                    break :aot_blk;
-                                };
-                            }
-                            cis[ci_idx] = inst.unfinished_core_instances.pop().?;
+                            try inst.failed_core_instances.ensureUnusedCapacity(inst.allocator, 1);
+                            try inst.pending_aot_starts.ensureUnusedCapacity(allocator, 1);
+
+                            // The segments change tables and memories of other instances. The
+                            // interpreter must not start over from here on.
+                            is_stored = true;
+                            aot_runtime.writeActiveSegments(aot_inst_ptr) catch |err| {
+                                inst.failed_core_instances.appendAssumeCapacity(core);
+                                if (err == error.OutOfMemory) return error.OutOfMemory;
+                                std.log.warn("aot core instantiate failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
+                                if (aot_only) return error.CoreModuleInstantiateFailed;
+                                // Like after a failure in the interpreter.
+                                continue;
+                            };
+                            // Runs in `runDeferredCoreStarts`, when all sibling cores are wired and
+                            // trampolines are bound (#308).
+                            if (aot_module_ptr.start_function) |start_idx|
+                                inst.pending_aot_starts.appendAssumeCapacity(.{ .inst = aot_inst_ptr, .start_idx = start_idx });
+                            cis[ci_idx] = core;
                             // AOT cross-instance overrides were resolved
                             // above before instantiation; unresolved imports
                             // either fall back to interp or use a trap stub.

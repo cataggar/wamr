@@ -210,32 +210,33 @@ test "initializers of the wrong type are refused" {
     }
 }
 
-test "elements of a core instance that failed can be called" {
-    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+/// The first module is instantiated without imports, the others get its exports as "m".
+/// `arena` must live as long as the result.
+fn instantiateCores(
+    arena: std.mem.Allocator,
+    sources: []const struct { wat: []const u8, compiled: bool = true },
+    lazy_jit_attach: ?wamr.component_core_backend.LazyJitAttachHook,
+) !*wamr.component_instance.ComponentInstance {
     const component_types = wamr.component_types;
-    const sources = .{
-        \\(module (type $f (func (result i32))) (table (export "t") 2 funcref)
-        \\  (func (export "call") (result i32) (call_indirect (type $f) (i32.const 0))))
-        ,
-        \\(module (import "m" "t" (table 2 funcref)) (func $f (result i32) (i32.const 13))
-        \\  (elem (i32.const 0) func $f) (elem (i32.const 2) func $f))
-    };
-    var modules: [2]component_types.CoreModule = undefined;
-    var compiled: [2]wamr.component_instance.PrecompiledCore = undefined;
-    inline for (sources, 0..) |wat, i| {
-        modules[i] = .{ .data = try assemble(wat) };
-        compiled[i] = .{ .module_idx = i, .cwasm_bytes = try compile.compileCoreWasm(allocator, modules[i].data, .{}) };
+    const modules = try arena.alloc(component_types.CoreModule, sources.len);
+    const instances = try arena.alloc(component_types.CoreInstanceExpr, sources.len);
+    var compiled: std.ArrayList(wamr.component_instance.PrecompiledCore) = .empty;
+    for (sources, modules, instances, 0..) |source, *module, *instance, i| {
+        var parsed = try wabt.text.Parser.parseModule(arena, source.wat);
+        module.* = .{ .data = try wabt.binary.writer.writeModule(arena, &parsed) };
+        instance.* = .{ .instantiate = .{
+            .module_idx = @intCast(i),
+            .args = if (i == 0) &.{} else &.{.{ .name = "m", .instance_idx = 0 }},
+        } };
+        if (source.compiled) try compiled.append(arena, .{
+            .module_idx = @intCast(i),
+            .cwasm_bytes = try compile.compileCoreWasm(arena, module.data, .{}),
+        });
     }
-    defer for (modules, compiled) |module, core| {
-        allocator.free(module.data);
-        allocator.free(core.cwasm_bytes);
-    };
-    const component: component_types.Component = .{
-        .core_modules = &modules,
-        .core_instances = &.{
-            .{ .instantiate = .{ .module_idx = 0, .args = &.{} } },
-            .{ .instantiate = .{ .module_idx = 1, .args = &.{.{ .name = "m", .instance_idx = 0 }} } },
-        },
+    const component = try arena.create(component_types.Component);
+    component.* = .{
+        .core_modules = modules,
+        .core_instances = instances,
         .core_types = &.{},
         .components = &.{},
         .instances = &.{},
@@ -245,13 +246,112 @@ test "elements of a core instance that failed can be called" {
         .imports = &.{},
         .exports = &.{},
     };
-    const instance = try wamr.component_instance.instantiateWithOptions(&component, allocator, .{ .precompiled_cores = &compiled });
+    return wamr.component_instance.instantiateWithOptions(component, allocator, .{
+        .precompiled_cores = compiled.items,
+        .lazy_jit_attach = lazy_jit_attach,
+    });
+}
+
+/// Calls the function in slot 0 of its table. The start functions count at addresses 0 and 4.
+const core_with_table =
+    \\(module (type $f (func (result i32))) (table (export "t") 2 funcref) (memory (export "mem") 1)
+    \\  (func (export "call") (result i32) (call_indirect (type $f) (i32.const 0)))
+    \\  (func $start (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))) (start $start))
+;
+const core_imports =
+    \\(import "m" "t" (table 2 funcref)) (import "m" "mem" (memory 1))
+    \\(func $start (i32.store (i32.const 4) (i32.add (i32.load (i32.const 4)) (i32.const 1)))) (start $start)
+    \\(func $f (result i32) (i32.const 13)) (elem (i32.const 0) func $f)
+;
+
+fn callCompiledCore(inst: *wamr.aot_runtime.AotInstance) !i32 {
+    const index = wamr.aot_runtime.findExportFunc(inst, "call") orelse return error.TestFailed;
+    var results: [1]wamr.aot_runtime.ScalarResult = undefined;
+    return (try wamr.aot_runtime.callFuncScalar(inst, index, &.{}, &.{.i32}, &.{}, &results))[0].i32;
+}
+
+test "elements of a core instance that failed can be called" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "(module " ++ core_imports ++ "(elem (i32.const 2) func $f))",
+        "(module " ++ core_imports ++ "(data (i32.const 65536) \"x\"))",
+    }) |failing| {
+        const instance = try instantiateCores(arena.allocator(), &.{
+            .{ .wat = core_with_table },
+            .{ .wat = failing },
+            .{ .compiled = false, .wat =
+            \\(module (type $f (func (result i32))) (import "m" "t" (table 2 funcref))
+            \\  (func (export "call") (result i32) (call_indirect (type $f) (i32.const 0))))
+            },
+        }, null);
+        defer instance.deinit();
+        try std.testing.expect(instance.core_instances[1].backend() == null);
+        const exporter = instance.core_instances[0].aot_inst orelse return error.TestFailed;
+        // The interpreter did not try again and replace the owner of the element.
+        const element = exporter.tables[0].elements[0];
+        try std.testing.expectEqual(1, instance.failed_core_instances.items.len);
+        try std.testing.expect(element.aot_inst == @as(?*anyopaque, instance.failed_core_instances.items[0].aot_inst.?));
+        try std.testing.expect(element.module_inst == null);
+        try std.testing.expectEqual(13, try callCompiledCore(exporter));
+
+        // The interpreter does not call compiled functions, but says so.
+        const interpreted = instance.core_instances[2].module_inst orelse return error.TestFailed;
+        const env = try wamr.exec_env.ExecEnv.create(interpreted, 1024, allocator);
+        defer env.destroy();
+        try std.testing.expectError(error.IndirectCallTypeMismatch, wamr.interp.executeFunction(env, 0));
+
+        // Only the start function of the complete instance runs.
+        try instance.linkImports(.empty);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0 }, exporter.memories[0].data[0..5]);
+    }
+}
+
+test "a start function that traps runs once" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const instance = try instantiateCores(arena.allocator(), &.{
+        .{ .wat = core_with_table },
+        .{ .wat =
+        \\(module (import "m" "mem" (memory 1)) (func $start
+        \\  (i32.store (i32.const 4) (i32.add (i32.load (i32.const 4)) (i32.const 1))) unreachable) (start $start))
+        },
+    }, null);
+    defer instance.deinit();
+    const memory = instance.core_instances[0].aot_inst.?.memories[0];
+    try std.testing.expectError(error.StartFunctionFailed, instance.linkImports(.empty));
+    try std.testing.expectError(error.LinkAlreadyPoisoned, instance.linkImports(.empty));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 1 }, memory.data[0..5]);
+}
+
+test "nothing is written before the interpreter takes over" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const core_backend = wamr.component_core_backend;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var context: u8 = 0;
+    const instance = try instantiateCores(arena.allocator(), &.{
+        .{ .wat = core_with_table },
+        .{ .wat =
+        \\(module (import "m" "t" (table 2 funcref)) (func $f (result i32) (i32.const 13)) (elem (i32.const 0) func $f)
+        \\  (global $n (export "n") (mut i32) (i32.const 0))
+        \\  (func $start (global.set $n (i32.add (global.get $n) (i32.const 1)))) (start $start))
+        },
+    }, .{ .ctx = &context, .attach_fn = struct {
+        fn attach(_: *anyopaque, core: *const core_backend.PrecompiledCore, _: *wamr.aot_runtime.AotInstance, _: std.mem.Allocator) core_backend.LazyJitAttachError!?core_backend.LazyJitHandle {
+            return if (core.module_idx == 1) error.LazyJitSidecarUnavailable else null;
+        }
+    }.attach });
     defer instance.deinit();
     const exporter = instance.core_instances[0].aot_inst orelse return error.TestFailed;
-    try std.testing.expect(instance.core_instances[1].aot_inst == null);
-    const index = wamr.aot_runtime.findExportFunc(exporter, "call") orelse return error.TestFailed;
-    var results: [1]wamr.aot_runtime.ScalarResult = undefined;
-    try std.testing.expectEqual(13, (try wamr.aot_runtime.callFuncScalar(exporter, index, &.{}, &.{.i32}, &.{}, &results))[0].i32);
+    const interpreted = instance.core_instances[1].module_inst orelse return error.TestFailed;
+    try std.testing.expect(exporter.tables[0].elements[0].module_inst == interpreted);
+    // Compiled code would find a function of the instance here that was given up.
+    try std.testing.expectEqual(0, exporter.tables[0].native_backing[0]);
+    try instance.linkImports(.empty);
+    try std.testing.expectEqual(1, interpreted.globals[0].value.i32);
 }
 
 test "data offsets from extended constant expressions" {

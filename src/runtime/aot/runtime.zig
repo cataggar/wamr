@@ -4026,15 +4026,15 @@ pub fn mapTrackedExecutableCode(code: []const u8) RuntimeError!LazyCompiledFunc 
 /// Map the module's native code into executable memory and write its active segments.
 /// After this call, `getFuncAddr` returns pointers suitable for execution.
 ///
-/// If a segment is out of bounds, what the ones before it wrote stays, and an imported table can
-/// refer to functions of `inst` then: destroy it only when nothing can reach that table any more.
+/// If a segment is out of bounds, what the ones before it wrote stays. See `writeActiveSegments`.
 pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
-    try mapCodeAndWriteElements(inst);
-    try active_segments.writeData(inst.module, inst.memories, inst.globals);
+    try mapCode(inst);
+    try writeActiveSegments(inst);
 }
 
-/// The part of `mapCodeExecutable` before the active data segments.
-pub fn mapCodeAndWriteElements(inst: *AotInstance) RuntimeError!void {
+/// The part of `mapCodeExecutable` before the active segments. The contents of imported memories and
+/// tables stay as they are, so the module can still be instantiated in another way if this fails.
+pub fn mapCode(inst: *AotInstance) RuntimeError!void {
     const module = inst.module;
     const total_funcs = module.import_function_count + module.func_count;
     try active_segments.checkFunctions(module);
@@ -4198,17 +4198,25 @@ pub fn mapCodeAndWriteElements(inst: *AotInstance) RuntimeError!void {
     }
 
     try subscribeVmCtxToTables(inst);
+}
 
-    // Last, because other instances can call these functions from here on, even if a later segment
-    // is out of bounds.
-    for (module.elem_segments) |seg| {
+/// Other instances can call the functions of this one from here on, even if a segment is out of
+/// bounds. The instance must live as long as its imported tables then.
+pub fn writeActiveSegments(inst: *AotInstance) RuntimeError!void {
+    try writeActiveElements(inst);
+    try active_segments.writeData(inst.module, inst.memories, inst.globals);
+}
+
+/// The first part of `writeActiveSegments`.
+pub fn writeActiveElements(inst: *AotInstance) RuntimeError!void {
+    for (inst.module.elem_segments) |seg| {
         if (seg.offset == .passive) continue;
         if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
         const table = inst.tables[seg.table_idx];
         table.lock();
         defer table.unlock();
         const start = try active_segments.elementStart(seg, table, inst.globals);
-        for (seg.func_indices, start..) |func_idx, i| try initializeElement(inst, func_addrs, table, i, func_idx);
+        for (seg.func_indices, start..) |func_idx, i| try initializeElement(inst, inst.funcptrs, table, i, func_idx);
     }
 }
 

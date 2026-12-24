@@ -891,7 +891,10 @@ fn instantiateAotImpl(
     defer table_snapshots.end();
     errdefer if (!state_committed) table_snapshots.restore();
 
-    aot_runtime.mapCodeAndWriteElements(aot_inst) catch |err| {
+    aot_runtime.mapCode(aot_inst) catch |err| {
+        return failWithTrap(trap_out, @errorName(err));
+    };
+    aot_runtime.writeActiveElements(aot_inst) catch |err| {
         return failWithTrap(trap_out, @errorName(err));
     };
 
