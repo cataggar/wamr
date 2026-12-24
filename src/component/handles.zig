@@ -507,6 +507,27 @@ fn any(registry: abi.TypeRegistry, t: ValType, visitor: anytype) bool {
     return false;
 }
 
+test "Handles: removed entries do not pile up in the way of a search" {
+    const testing = std.testing;
+    var handles: Handles = .{};
+    defer handles.deinit(testing.allocator);
+    // The first 110 handles stay, and the others come and go.
+    for (0..20_000) |number| {
+        const key: Handles.Key = .{ .resource = resource_types.foreignSlot(1), .number = @intCast(number) };
+        try handles.add(testing.allocator, .own, key);
+        if (number < 110) continue;
+        const entry = (try handles.find(key)).?;
+        entry.value_ptr.owned = 0;
+        handles.removeIfUnused(entry);
+    }
+    try testing.expectEqual(110, handles.entries.count());
+    const capacity = handles.entries.capacity();
+    try testing.expectEqual(256, capacity);
+    var removed: u32 = 0;
+    for (handles.entries.metadata.?[0..capacity]) |slot| removed += @intFromBool(slot.isTombstone());
+    try testing.expect(removed <= capacity / 2);
+}
+
 test "Give: a host that leaves out a handle does not make the guest trap" {
     const testing = std.testing;
     const types = [_]ctypes.TypeDef{
