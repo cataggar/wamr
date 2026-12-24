@@ -85,7 +85,7 @@ test "wasm-c-api: concurrent AOT table imports admit one owner" {
     const cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_table_caller_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(cwasm);
 
@@ -591,7 +591,7 @@ test "wasm-c-api: data segment failures leave imported memory unchanged" {
     if (comptime config.aot) {
         if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
         const aot_compile = @import("../../component/aot_compile.zig");
-        const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_memory_rollback_wasm, .{ .pass_preset = .fast });
+        const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_memory_rollback_wasm, .{});
         defer testing.allocator.free(cwasm);
         const eng = engine.wasm_engine_new().?;
         defer engine.wasm_engine_delete(eng);
@@ -621,7 +621,7 @@ test "wasm-c-api: AOT rejects all out-of-bounds active element segments" {
     if (comptime !config.aot) return error.SkipZigTest;
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_two_segment_oob_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_two_segment_oob_wasm, .{});
     defer testing.allocator.free(cwasm);
     const eng = engine.wasm_engine_new().?;
     defer engine.wasm_engine_delete(eng);
@@ -682,7 +682,7 @@ test "wasm-c-api: AOT guest table grow preserves non-null funcref metadata" {
     if (comptime !config.aot) return error.SkipZigTest;
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_table_grow_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_table_grow_wasm, .{});
     defer testing.allocator.free(cwasm);
     const eng = engine.wasm_engine_new().?;
     defer engine.wasm_engine_delete(eng);
@@ -720,7 +720,7 @@ test "wasm-c-api: AOT cross-table host funcrefs survive set and grow" {
     if (comptime !config.aot) return error.SkipZigTest;
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_cross_table_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_cross_table_wasm, .{});
     defer testing.allocator.free(cwasm);
     const eng = engine.wasm_engine_new().?;
     defer engine.wasm_engine_delete(eng);
@@ -794,7 +794,7 @@ test "wasm-c-api: AOT cross-table host funcrefs survive set and grow" {
         0x0e, 0x01, 0x0c, 0x00, 0xd2, 0x00, 0x24, 0x00, 0x41, 0x00, 0xd2, 0x00,
         0x26, 0x00, 0x0b,
     };
-    const compiled = try aot_compile.compileCoreWasm(testing.allocator, &imported, .{ .pass_preset = .fast });
+    const compiled = try aot_compile.compileCoreWasm(testing.allocator, &imported, .{});
     defer testing.allocator.free(compiled);
     var code = c_types.WasmByteVec{ .size = compiled.len, .data = compiled.ptr };
     const mod2 = ext.wamr_module_new_precompiled(store, &code).?;
@@ -834,7 +834,7 @@ test "wasm-c-api: explicit AOT WASI imports retain identity and callable instanc
         0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00,
     };
     const aot_compile = @import("../../component/aot_compile.zig");
-    const compiled = try aot_compile.compileCoreWasm(testing.allocator, &wasm, .{ .pass_preset = .fast });
+    const compiled = try aot_compile.compileCoreWasm(testing.allocator, &wasm, .{});
     defer testing.allocator.free(compiled);
     const eng = engine.wasm_engine_new().?;
     defer engine.wasm_engine_delete(eng);
@@ -874,7 +874,7 @@ test "wasm-c-api: imported AOT global reads live state during host callback" {
     const cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_aot_live_imported_global_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(cwasm);
 
@@ -961,7 +961,7 @@ test "wasm-c-api: failed AOT table synchronization restores imported table" {
     const cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_memory_table_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(cwasm);
 
@@ -1047,7 +1047,7 @@ test "wasm-c-api: AOT active segment remains callable after table synchronizatio
     const cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_aot_imported_table_segment_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(cwasm);
 
@@ -1098,7 +1098,7 @@ test "wasm-c-api: nested AOT callback reads innermost shared global state" {
     const cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_aot_nested_global_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(cwasm);
 
@@ -1254,7 +1254,7 @@ test "wasm-c-api: AOT C reference reads track live guest state" {
     const observer = func.wasm_func_new(store, observer_ft, &Observer.cb).?;
     defer refs.wasm_func_delete(observer);
 
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_ref_regression_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_aot_ref_regression_wasm, .{});
     defer testing.allocator.free(cwasm);
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
@@ -1341,7 +1341,7 @@ test "wasm-c-api: AOT C reference reads track live guest state" {
     const global_cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_aot_externref_global_mutation_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(global_cwasm);
     var global_bytes: c_types.WasmByteVec = .{};
@@ -1524,7 +1524,7 @@ test "wasm-c-api: guest funcref mutations stay live and cross-store refs are rej
     const caller_cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_table_caller_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(caller_cwasm);
     var caller_bytes: c_types.WasmByteVec = .{};
@@ -1546,7 +1546,7 @@ test "wasm-c-api: guest funcref mutations stay live and cross-store refs are rej
     const global_cwasm = try aot_compile.compileCoreWasm(
         testing.allocator,
         &test_funcref_global_mutation_wasm,
-        .{ .pass_preset = .fast },
+        .{},
     );
     defer testing.allocator.free(global_cwasm);
     var aot_global_bytes: c_types.WasmByteVec = .{};

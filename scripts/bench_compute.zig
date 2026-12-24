@@ -1167,7 +1167,7 @@ pub fn renderJson(allocator: Allocator, report: *const Report) ![]u8 {
     const a = arena.allocator();
 
     var root: std.json.ObjectMap = .empty;
-    try root.put(a, "schema_version", .{ .integer = 1 });
+    try root.put(a, "schema_version", .{ .integer = 2 });
     try root.put(a, "kind", .{ .string = "wamr-compute-benchmark" });
 
     var host_obj: std.json.ObjectMap = .empty;
@@ -1471,7 +1471,7 @@ fn benchmark(init: std.process.Init, options: Options) !void {
 
     var engines: std.ArrayList(EngineMeta) = .empty;
     try engines.append(allocator, .{ .key = "wamr_aot", .label = "wamr AOT", .binary_path = wamr_path, .version = wamr_ver });
-    try engines.append(allocator, .{ .key = "wamr_jit_fast", .label = "wamr JIT .fast", .binary_path = wamr_path, .version = wamr_ver });
+    try engines.append(allocator, .{ .key = "wamr_jit", .label = "wamr JIT", .binary_path = wamr_path, .version = wamr_ver });
     try engines.append(allocator, .{ .key = "wamr_jit_full", .label = "wamr JIT .full", .binary_path = wamr_path, .version = wamr_ver });
     if (wasmtime_path) |p| {
         try engines.append(allocator, .{ .key = "wasmtime_aot", .label = "wasmtime AOT", .binary_path = p, .version = wasmtime_ver });
@@ -1645,7 +1645,7 @@ fn benchmark(init: std.process.Init, options: Options) !void {
             ));
         }
 
-        // 2. wamr JIT .fast
+        // 2. wamr JIT
         try target_list.append(allocator, try measureExecution(
             allocator,
             gpa,
@@ -1653,8 +1653,8 @@ fn benchmark(init: std.process.Init, options: Options) !void {
             scratch.path,
             &base_env,
             spec,
-            "wamr_jit_fast",
-            "wamr JIT .fast",
+            "wamr_jit",
+            "wamr JIT",
             &.{ wamr_path, "run", wasm_path },
             options.samples,
             options.warmup,
@@ -1774,7 +1774,7 @@ fn benchmark(init: std.process.Init, options: Options) !void {
     }
 
     var compute_geomeans: std.ArrayList(GeomeanEntry) = .empty;
-    if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_fast_over_aot", "wamr JIT .fast / wamr AOT (tracks #1144)", "wamr_jit_fast", "wamr_aot")) |gm| {
+    if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_over_aot", "wamr JIT / wamr AOT (tracks #1144)", "wamr_jit", "wamr_aot")) |gm| {
         try compute_geomeans.append(allocator, gm);
     }
     if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_full_over_aot", "wamr JIT .full / wamr AOT (tracks #1144)", "wamr_jit_full", "wamr_aot")) |gm| {
@@ -1784,7 +1784,7 @@ fn benchmark(init: std.process.Init, options: Options) !void {
         if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_aot_over_wasmtime_aot", "wamr AOT / wasmtime AOT (< 1.0x = wamr faster)", "wamr_aot", "wasmtime_aot")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
-        if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_fast_over_wasmtime_jit", "wamr JIT .fast / wasmtime JIT (< 1.0x = wamr faster)", "wamr_jit_fast", "wasmtime_jit")) |gm| {
+        if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_over_wasmtime_jit", "wamr JIT / wasmtime JIT (< 1.0x = wamr faster)", "wamr_jit", "wasmtime_jit")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
     }
@@ -1792,7 +1792,7 @@ fn benchmark(init: std.process.Init, options: Options) !void {
         if (try buildGeomeanEntry(allocator, compute_results.items, "zwasm_aot_over_wamr_aot", "zwasm AOT / wamr AOT (> 1.0x = wamr faster)", "zwasm_aot", "wamr_aot")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
-        if (try buildGeomeanEntry(allocator, compute_results.items, "zwasm_jit_over_wamr_jit_fast", "zwasm JIT / wamr JIT .fast (> 1.0x = wamr faster)", "zwasm_jit", "wamr_jit_fast")) |gm| {
+        if (try buildGeomeanEntry(allocator, compute_results.items, "zwasm_jit_over_wamr_jit", "zwasm JIT / wamr JIT (> 1.0x = wamr faster)", "zwasm_jit", "wamr_jit")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
     }
@@ -2096,7 +2096,7 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_text, .{});
     defer parsed.deinit();
     const root_obj = parsed.value.object;
-    try std.testing.expectEqual(@as(i64, 1), root_obj.get("schema_version").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), root_obj.get("schema_version").?.integer);
     try std.testing.expectEqualStrings("wamr-compute-benchmark", root_obj.get("kind").?.string);
     try std.testing.expectEqual(@as(usize, 2), root_obj.get("compile").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 1), root_obj.get("coldstart").?.array.items.len);

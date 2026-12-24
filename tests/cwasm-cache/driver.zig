@@ -3,7 +3,7 @@
 //! Runs the just-built `-Djit=true` `wamr` against a tiny WASI module and
 //! checks, via the `WAMR_AOT_DEBUG=1` cache diagnostics on stderr, that:
 //!   * the first run misses and stores an entry; the next run hits;
-//!   * a different pass preset (`WAMR_JIT_FULL_OPT=1`) or `--fuel` misses;
+//!   * a different JIT tier (`WAMR_JIT_FULL_OPT=1`, x86_64) or `--fuel` misses;
 //!   * a corrupt entry falls back to a fresh compile and is replaced;
 //!   * an unusable cache directory never fails the run;
 //!   * `--cache-clear` with no input clears only cache-owned files and exits;
@@ -177,13 +177,16 @@ pub fn main(init: std.process.Init) !void {
     try ctx.expectRun("no --cache leaves cache untouched", &.{}, &.{}, "");
     try expectEntries(io, "no --cache leaves cache untouched", cache_dir, 1);
 
-    try ctx.expectRun("full preset misses", &.{.{ "WAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, "cwasm cache miss");
-    try ctx.expectRun("full preset hits", &.{.{ "WAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, "cwasm cache hit");
+    // Without a baseline tier the default is the same fully optimized code.
+    const tiered = builtin.cpu.arch == .x86_64;
+    const entries: usize = if (tiered) 3 else 2;
+    try ctx.expectRun("full optimization has its own entry", &.{.{ "WAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, if (tiered) "cwasm cache miss" else "cwasm cache hit");
+    try ctx.expectRun("full optimization hits", &.{.{ "WAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, "cwasm cache hit");
     try ctx.expectRun("fuel misses", &.{}, &.{ cache_flag, "--fuel=100000000" }, "cwasm cache miss");
     try ctx.expectRun("fuel hits", &.{}, &.{ cache_flag, "--fuel=100000000" }, "cwasm cache hit");
-    try expectEntries(io, "option-sensitive keys", cache_dir, 3);
+    try expectEntries(io, "option-sensitive keys", cache_dir, entries);
 
-    if (try corruptEntries(io, allocator, cache_dir) != 3) return error.TestFailed;
+    if (try corruptEntries(io, allocator, cache_dir) != entries) return error.TestFailed;
     try ctx.expectRun("corrupt entry recompiles", &.{}, &.{cache_flag}, "cwasm cache miss");
     try ctx.expectRun("corrupt entry replaced", &.{}, &.{cache_flag}, "cwasm cache hit");
 
@@ -206,7 +209,7 @@ pub fn main(init: std.process.Init) !void {
     try cwd.symLink(io, cache_dir, link, .{ .is_directory = true });
     const link_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{link});
     try ctx.expectRun("symlinked dir refused", &.{}, &.{link_flag}, "InsecureCacheDir");
-    try expectEntries(io, "symlinked dir refused", cache_dir, 3);
+    try expectEntries(io, "symlinked dir refused", cache_dir, entries);
 
     // `--cache-clear` applies the same checks: nothing is deleted through a
     // final or intermediate symlink, or in a shared directory.
@@ -217,7 +220,7 @@ pub fn main(init: std.process.Init) !void {
     const via_parent = try std.fs.path.join(allocator, &.{ scratch_link, "cache" });
     const via_parent_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{via_parent});
     try ctx.expectExit("clear refuses intermediate symlink", "run", &.{ via_parent_flag, "--cache-clear" }, 1, "refusing to clear");
-    try expectEntries(io, "clear refuses symlinks", cache_dir, 3);
+    try expectEntries(io, "clear refuses symlinks", cache_dir, entries);
     const planted = try std.fs.path.join(allocator, &.{ shared, "0000000000000000000000000000000000000000000000000000000000000000.cwasm" });
     try cwd.writeFile(io, .{ .sub_path = planted, .data = "not yours" });
     try ctx.expectExit("clear refuses shared dir", "run", &.{ shared_flag, "--cache-clear" }, 1, "refusing to clear");

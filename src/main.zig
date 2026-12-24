@@ -178,13 +178,6 @@ fn runVersion(io: std.Io, args: []const []const u8) !u8 {
     return 0;
 }
 
-/// Optimization-pass preset for in-process JIT (`WAMR_JIT_FULL_OPT=1` selects `.full`).
-fn jitPassPresetFromEnv(env: *const std.process.Environ.Map) wamr.passes.PassPreset {
-    const v = env.get("WAMR_JIT_FULL_OPT") orelse return .fast;
-    const on = !(v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false"));
-    return if (on) .full else .fast;
-}
-
 fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []const []const u8) !u8 {
     if (run_args.len == 1 and std.mem.eql(u8, run_args[0], "help")) {
         writeStdout(init.io, run_usage);
@@ -580,7 +573,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         const requested_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map);
         const tier: wamr.component_aot_compile.JitTier = if (sandbox.fuel != null) .ssa else requested_tier;
         const compiled = wamr.cwasm_cache.compileCoreWasm(allocator, cache_session.handle(), wasm_data, .{
-            .pass_preset = jitPassPresetFromEnv(init.environ_map),
+            .jobs = wamr.parallel.defaultJobs(),
             .fuel_points = sandbox.fuel != null,
             .cancel_points = sandbox.timeout_ms != null,
             .jit_tier = tier,
@@ -1059,7 +1052,7 @@ fn loadComponentManifestOrPrint(
         if (!exists) {
             if (comptime wamr.config.jit) {
                 const in_mem = wamr.component_aot_compile.precompileComponentInMemoryCached(allocator, wasm_data, .{
-                    .pass_preset = jitPassPresetFromEnv(init.environ_map),
+                    .jobs = wamr.parallel.defaultJobs(),
                     .jit_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map),
                     .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
                     .osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map),

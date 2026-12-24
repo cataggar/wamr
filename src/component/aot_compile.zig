@@ -99,14 +99,9 @@ pub const PrecompileOptions = struct {
     /// `-O0` we know it's in the optimization pipeline; if it persists the
     /// bug is in the frontend / SSA / codegen.
     optimize: bool = true,
-    /// #860: which pass pipeline to run when `optimize` is true. Defaults
-    /// to `.full` (today's `defaultPassesForTarget` pipeline, unchanged)
-    /// so `wamrc compile`'s output is untouched by this option's
-    /// existence; the in-process JIT call sites in `src/main.zig`
-    /// explicitly pass `.fast` as their default (overridable via
-    /// `WAMR_JIT_FULL_OPT`) since compile latency there is part of the
-    /// user-visible cold start rather than a one-time cost amortized
-    /// over many runs of a cached `.cwasm`.
+    /// Which pass pipeline to run when `optimize` is true. Only the
+    /// freestanding JIT (`src/api/jit.zig`) offers `.fast`. The baseline tier
+    /// always compiles what it does not support with `.full`.
     pass_preset: passes.PassPreset = .full,
     /// #761 Phase 2: per-core codegen cache directory. When non-null,
     /// `precompileComponent` reads `<dir>/core<N>.cache` for each core
@@ -352,13 +347,13 @@ pub fn compileCoreWasmCached(
         const target_abi = codegen_cache.TargetAbi.forHost(opts.target_arch);
         var base_res = jit_tiering.compileModuleBaseline(allocator, &module, .{
             .jit_tier = opts.jit_tier,
-            .fallback_preset = opts.pass_preset,
             .verify_mode = opts.verify_mode,
             .guard_page_bounds_elision = jit_tiering.hostGuardPageBoundsElision(&module),
             .cancel_points = opts.cancel_points or jit_tiering.moduleUsesThreads(&module),
             .osr = opts.osr != .off,
             .lazy_skip = if (opts.jit_tier == .tiered and !jit_tiering.moduleHasSharedTable(&module)) opts.baseline_lazy_skip else &.{},
             .lazy_entry_stubs = opts.baseline_lazy_entry_stubs,
+            .jobs = opts.jobs,
         }) catch return error.CoreCompileFailed;
         defer base_res.deinit(allocator);
         if (opts.metrics) |m| m.code_bytes = base_res.code.len;

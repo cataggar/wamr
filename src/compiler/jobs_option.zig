@@ -3,7 +3,7 @@
 const std = @import("std");
 const parallel = @import("wamr").parallel;
 
-/// `wamrc` is the only caller of the compiler that starts threads by default.
+/// Threads to compile with unless the option says otherwise.
 pub fn default() u32 {
     return parallel.defaultJobs();
 }

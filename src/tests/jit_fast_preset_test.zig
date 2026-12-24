@@ -1,4 +1,4 @@
-//! #860 — fast/baseline compile preset for the in-process JIT path.
+//! #860 — the `.fast` compile preset, which the freestanding JIT offers.
 //!
 //! Two things are verified here:
 //!

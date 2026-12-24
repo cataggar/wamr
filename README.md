@@ -50,10 +50,13 @@ JIT fallback for components with no sidecar manifest. See issue
 [#863](https://github.com/cataggar/wamr/issues/863) for the full plan
 and design rationale.
 
-By default the JIT compiles with a fast/baseline pass preset tuned for
-low compile latency rather than peak steady-state throughput (set
-`WAMR_JIT_FULL_OPT=1` to opt into the same fully-optimized pipeline
-`wamrc compile` uses, at the cost of compile latency). See
+On x86_64 the JIT first compiles with a fast single-pass baseline
+compiler and moves hot functions and loops to optimized code in the
+background. Functions the baseline compiler does not support, such as
+those with vectors or tail calls, go straight to the optimizer that
+`wamrc compile` uses. On other architectures, and with
+`WAMR_JIT_FULL_OPT=1`, that optimizer compiles the whole module before
+the program starts, in parallel if that helps. See
 [docs/bench/jit-cold-start-comparison-2026-07-10.md](docs/bench/jit-cold-start-comparison-2026-07-10.md)
 for measured cold-start and throughput numbers across every mode
 (two-step AOT, `wamrc run`, both JIT presets, and wasmtime).

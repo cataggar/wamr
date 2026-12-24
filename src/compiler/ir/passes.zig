@@ -10184,12 +10184,9 @@ pub fn defaultPassesForTargetWithOptions(target: TargetArch, options: CompileOpt
 }
 
 /// #860: selects which pass pipeline `compileCoreWasm`/`precompileComponent`
-/// runs. `wamrc compile`'s on-disk `.cwasm` is written once and reused
-/// across many runs, so its default (`.full`) optimizes for steady-state
-/// throughput. The in-process JIT path compiles synchronously on every
-/// `wamr run`/`wamr serve` invocation — compile latency is part of the
-/// user-visible cold start — so it defaults to `.fast` instead (see
-/// `jit_fast_passes` / `x86_64_jit_fast_passes` below).
+/// runs. `wamrc`, `wamr run`, `wamr serve` and the C API use `.full`. Callers of
+/// the freestanding JIT (`src/api/jit.zig`), whose compile budgets are tight,
+/// may choose `.fast` (see `jit_fast_passes` / `x86_64_jit_fast_passes` below).
 pub const PassPreset = enum { full, fast };
 
 /// #860 fast/baseline JIT preset: keeps only the cheap, purely-local

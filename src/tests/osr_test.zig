@@ -433,6 +433,49 @@ test "baseline code and OSR pass more than 16 arguments of every type" {
     try expectOsrMatches(wat, "run", &.{.{ .i32 = 30 }});
 }
 
+test "functions the baseline refuses keep their place at any number of compile threads" {
+    if (comptime !supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var wat: std.ArrayList(u8) = .empty;
+    try wat.appendSlice(a, "(module (func $f0 (param $x i32) (result i32) (local.get $x))\n");
+    const last = 60;
+    for (1..last + 1) |i| {
+        const has_vectors = i % 3 == 0;
+        try wat.print(a, "(func $f{d} (param $x i32) (result i32) {s}\n", .{ i, if (has_vectors) "(local $v v128)" else "" });
+        // Relative calls to the function before this one and to a far one.
+        try wat.print(a, "(local.set $x (i32.add (call $f{d} (local.get $x)) (call $f{d} (i32.const {d}))))\n", .{ i - 1, if (i > 3) i % 3 else 0, i });
+        if (has_vectors) {
+            for (0..60) |k| try wat.print(a, "(local.set $v (i32x4.add (i32x4.mul (local.get $v) (i32x4.splat (i32.const {d}))) (i32x4.splat (local.get $x))))\n", .{i * k + 3});
+            try wat.appendSlice(a, "(local.set $x (i32x4.extract_lane 2 (local.get $v)))\n");
+        }
+        try wat.appendSlice(a, "(local.get $x))\n");
+    }
+    try wat.print(a, "(export \"run\" (func $f{d})))", .{last});
+    const wasm = try assembleIn(a, wat.items);
+    const module = try wamr.loader.load(wasm, a);
+
+    var one = try jit_tiering.compileModuleBaseline(gpa, &module, .{ .jit_tier = .baseline });
+    defer one.deinit(gpa);
+    var many = try jit_tiering.compileModuleBaseline(gpa, &module, .{ .jit_tier = .baseline, .jobs = 8 });
+    defer many.deinit(gpa);
+    try std.testing.expectEqual(last / 3, one.ssa_fallback_count);
+    try std.testing.expectEqualSlices(u32, one.offsets, many.offsets);
+    try std.testing.expectEqualSlices(bool, one.fell_back_to_ssa, many.fell_back_to_ssa);
+    try std.testing.expectEqualSlices(u8, one.code, many.code);
+
+    const cwasm = try aot_compile.compileCoreWasm(gpa, wasm, .{ .jit_tier = .baseline, .jobs = 8 });
+    defer gpa.free(cwasm);
+    const aot_module = try aot_loader.load(cwasm, gpa);
+    defer aot_loader.unload(&aot_module, gpa);
+    const inst = try aot_runtime.instantiate(&aot_module, gpa);
+    defer aot_runtime.destroy(inst);
+    try aot_runtime.mapCodeExecutable(inst);
+    const args = [_]types.Value{.{ .i32 = 77 }};
+    try std.testing.expectEqual(try interpret(wasm, "run", &args), try execute(inst, wasm, "run", &args));
+}
+
 test "OSR forwards the hidden return pointer in a register and on the stack" {
     if (comptime !supported) return error.SkipZigTest;
     // One local plus the pointer fits the argument registers.

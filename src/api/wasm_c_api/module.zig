@@ -12,6 +12,7 @@ const core_types = @import("../../runtime/common/types.zig");
 const interp_loader = @import("../../runtime/interpreter/loader.zig");
 const aot_loader = @import("../../runtime/aot/loader.zig");
 const aot_compile = @import("../../component/aot_compile.zig");
+const parallel = @import("../../compiler/parallel.zig");
 const c = @import("c_types.zig");
 const ty = @import("types.zig");
 const engine = @import("engine.zig");
@@ -303,9 +304,7 @@ pub const ModuleObj = struct {
         if (requiresInterpreterTypedRefs(&parsed)) return null;
 
         const owned = alloc().dupe(u8, bytes) catch return null;
-        const cwasm = aot_compile.compileCoreWasm(alloc(), owned, .{
-            .pass_preset = .fast,
-        }) catch {
+        const cwasm = aot_compile.compileCoreWasm(alloc(), owned, .{ .jobs = parallel.defaultJobs() }) catch {
             alloc().free(owned);
             return null;
         };
@@ -648,7 +647,7 @@ pub export fn wasm_module_validate(
     }
 
     if (comptime config.jit) {
-        const cwasm = aot_compile.compileCoreWasm(alloc(), bytes, .{ .pass_preset = .fast }) catch return false;
+        const cwasm = aot_compile.compileCoreWasm(alloc(), bytes, .{ .jobs = parallel.defaultJobs() }) catch return false;
         alloc().free(cwasm);
         return true;
     }
