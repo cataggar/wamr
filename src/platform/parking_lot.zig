@@ -69,6 +69,12 @@ fn currentParkSlot() usize {
     return (slot - 1) & (ParkingLot.park_word_count - 1);
 }
 
+/// Stop a thread at the points where another one can overtake it.
+const test_hooks = struct {
+    var before_drain_sleep: ?*const fn (*ParkingLot) void = null;
+    var after_leave: ?*const fn () void = null;
+};
+
 const Waiter = struct {
     next: ?*Waiter = null,
     key: usize,
@@ -551,8 +557,12 @@ pub const ParkingLot = struct {
         _ = self.lifecycle.fetchOr(closing_bit, .acq_rel);
         self.closeAll();
 
-        while (self.lifecycle.load(.acquire) & active_mask != 0) {
+        while (true) {
+            // One read for the test and for the sleep: the last waiter wakes
+            // the word once, so a newer value must not be slept on unchecked.
             const observed = self.lifecycle.load(.acquire);
+            if (observed & active_mask == 0) break;
+            if (comptime builtin.is_test) if (test_hooks.before_drain_sleep) |hook| hook(self);
             _ = osWait(&self.lifecycle.raw, observed, null) catch |err| switch (err) {
                 error.InvalidAddress,
                 error.InvalidArgument,
@@ -609,10 +619,13 @@ pub const ParkingLot = struct {
         }
     }
 
+    /// Once the count is given up, `deinit` may return and the owner may free
+    /// the lot. The wake only names its address, which every OS accepts for
+    /// memory that is gone.
     fn leave(self: *ParkingLot) void {
         const old = self.lifecycle.fetchSub(1, .release);
+        if (comptime builtin.is_test) if (test_hooks.after_leave) |hook| hook();
         if (old == closing_bit | 1) {
-            _ = self.lifecycle.load(.acquire);
             osWakeAll(&self.lifecycle.raw) catch |err| switch (err) {
                 error.InvalidAddress,
                 error.InvalidArgument,
@@ -1230,6 +1243,53 @@ test "ParkingLot: deinit wakes and drains waiters" {
     lot.deinit();
     thread.join();
     try std.testing.expectEqual(WaitResult.closed, result);
+}
+
+fn leaveBeforeSleep(lot: *ParkingLot) void {
+    test_hooks.before_drain_sleep = null;
+    lot.leave();
+}
+
+test "ParkingLot: deinit returns when the last waiter leaves before it sleeps" {
+    if (comptime !parking_supported) return error.SkipZigTest;
+    var lot = ParkingLot.init();
+    try std.testing.expect(lot.enter());
+    test_hooks.before_drain_sleep = leaveBeforeSleep;
+    defer test_hooks.before_drain_sleep = null;
+
+    var finished = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(l: *ParkingLot, done: *std.atomic.Value(bool)) void {
+            l.deinit();
+            done.store(true, .release);
+        }
+    }.run, .{ &lot, &finished });
+    const deadline = monotonicNowNs() +| (2 * std.time.ns_per_s);
+    while (!finished.load(.acquire) and monotonicNowNs() < deadline) platform.usleep(50);
+    const in_time = finished.load(.acquire);
+    if (!in_time) try osWakeAll(&lot.lifecycle.raw);
+    thread.join();
+    try std.testing.expect(in_time);
+}
+
+var left_lot: *ParkingLot = undefined;
+
+fn freeLeftLot() void {
+    std.heap.page_allocator.destroy(left_lot);
+}
+
+test "ParkingLot: a waiter does not touch the lot after it has left" {
+    if (comptime !parking_supported) return error.SkipZigTest;
+    const lot = try std.heap.page_allocator.create(ParkingLot);
+    lot.* = .init();
+    try std.testing.expect(lot.enter());
+    // `deinit` has closed the lot. It returns and the owner frees the lot as
+    // soon as the count is zero, which unmaps the page here.
+    _ = lot.lifecycle.fetchOr(ParkingLot.closing_bit, .acq_rel);
+    left_lot = lot;
+    test_hooks.after_leave = freeLeftLot;
+    defer test_hooks.after_leave = null;
+    lot.leave();
 }
 
 test "ParkingLot: platform error mapping" {
