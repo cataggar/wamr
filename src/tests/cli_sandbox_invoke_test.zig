@@ -35,6 +35,11 @@ fn appendSection(wasm: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator
     try wasm.appendSlice(allocator, payload);
 }
 
+fn appendName(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, name: []const u8) !void {
+    try appendUleb(list, allocator, @intCast(name.len));
+    try list.appendSlice(allocator, name);
+}
+
 fn appendFuncBody(code: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, locals: []const u8, body: []const u8) !void {
     const total: u32 = @intCast(locals.len + body.len);
     try appendUleb(code, allocator, total);
@@ -160,6 +165,76 @@ fn buildTestModule(allocator: std.mem.Allocator) ![]u8 {
     try appendFuncBody(&code_sec, allocator, &.{0}, &.{ 0xD0, 0x70, 0x20, 0, 0xFC, 0x0F, 0x00, 0x0B });
 
     try appendSection(&wasm, allocator, 10, code_sec.items);
+    return wasm.toOwnedSlice(allocator);
+}
+
+/// Build a WASI Preview 1 command that writes its NUL-separated environment
+/// buffer to stdout.
+fn buildEnvironmentModule(allocator: std.mem.Allocator) ![]u8 {
+    var wasm: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer wasm.deinit(allocator);
+    try wasm.appendSlice(allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
+
+    try appendSection(&wasm, allocator, 1, &.{
+        3,
+        0x60,
+        2,
+        0x7F,
+        0x7F,
+        1,
+        0x7F,
+        0x60,
+        4,
+        0x7F,
+        0x7F,
+        0x7F,
+        0x7F,
+        1,
+        0x7F,
+        0x60,
+        0,
+        0,
+    });
+
+    var imports: std.ArrayListUnmanaged(u8) = .empty;
+    defer imports.deinit(allocator);
+    try appendUleb(&imports, allocator, 3);
+    for ([_]struct { name: []const u8, type_index: u32 }{
+        .{ .name = "environ_sizes_get", .type_index = 0 },
+        .{ .name = "environ_get", .type_index = 0 },
+        .{ .name = "fd_write", .type_index = 1 },
+    }) |import| {
+        try appendName(&imports, allocator, "wasi_snapshot_preview1");
+        try appendName(&imports, allocator, import.name);
+        try imports.append(allocator, 0);
+        try appendUleb(&imports, allocator, import.type_index);
+    }
+    try appendSection(&wasm, allocator, 2, imports.items);
+    try appendSection(&wasm, allocator, 3, &.{ 1, 2 });
+    try appendSection(&wasm, allocator, 5, &.{ 1, 0, 1 });
+
+    var exports: std.ArrayListUnmanaged(u8) = .empty;
+    defer exports.deinit(allocator);
+    try appendUleb(&exports, allocator, 2);
+    try appendName(&exports, allocator, "memory");
+    try exports.appendSlice(allocator, &.{ 2, 0 });
+    try appendName(&exports, allocator, "_start");
+    try exports.appendSlice(allocator, &.{ 0, 3 });
+    try appendSection(&wasm, allocator, 7, exports.items);
+
+    var code: std.ArrayListUnmanaged(u8) = .empty;
+    defer code.deinit(allocator);
+    try appendUleb(&code, allocator, 1);
+    try appendFuncBody(&code, allocator, &.{0}, &.{
+        0x41, 0,    0x41, 4,    0x10, 0,    0x1A,
+        0x41, 0x80, 0x08, 0x41, 0x80, 0x10, 0x10,
+        1,    0x1A, 0x41, 8,    0x41, 0x80, 0x10,
+        0x36, 2,    0,    0x41, 12,   0x41, 4,
+        0x28, 2,    0,    0x36, 2,    0,    0x41,
+        1,    0x41, 8,    0x41, 1,    0x41, 16,
+        0x10, 2,    0x1A, 0x0B,
+    });
+    try appendSection(&wasm, allocator, 10, code.items);
     return wasm.toOwnedSlice(allocator);
 }
 
@@ -590,13 +665,20 @@ const CliResult = struct {
     }
 };
 
-fn runBin(allocator: std.mem.Allocator, io: std.Io, bin: []const u8, args: []const []const u8) !CliResult {
+fn runBinEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    bin: []const u8,
+    args: []const []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) !CliResult {
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.append(allocator, bin);
     try argv.appendSlice(allocator, args);
     const res = try std.process.run(allocator, io, .{
         .argv = argv.items,
+        .environ_map = environ_map,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
@@ -605,6 +687,184 @@ fn runBin(allocator: std.mem.Allocator, io: std.Io, bin: []const u8, args: []con
         else => 255,
     };
     return .{ .exit_code = code, .stdout = res.stdout, .stderr = res.stderr };
+}
+
+fn runBin(allocator: std.mem.Allocator, io: std.Io, bin: []const u8, args: []const []const u8) !CliResult {
+    return runBinEnv(allocator, io, bin, args, null);
+}
+
+fn expectEnvironment(actual: []const u8, expected: []const []const u8) !void {
+    var found: usize = 0;
+    var remaining = actual;
+    while (remaining.len > 0) {
+        const end = std.mem.indexOfScalar(u8, remaining, 0) orelse {
+            std.debug.print("environment output lacks a trailing NUL: {any}\n", .{remaining});
+            return error.TestUnexpectedResult;
+        };
+        const entry = remaining[0..end];
+        var matches: usize = 0;
+        for (expected) |want| {
+            if (std.mem.eql(u8, entry, want)) matches += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), matches);
+        found += 1;
+        remaining = remaining[end + 1 ..];
+    }
+    try testing.expectEqual(expected.len, found);
+}
+
+test "cli e2e: guest environment is explicit and deduplicated for core modules and components" {
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var parent_env = try testing.environ.createMap(testing.allocator);
+    defer parent_env.deinit();
+    const wamr_bin = parent_env.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = parent_env.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    {
+        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        f.close(io);
+    }
+
+    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const wasm_name = "cli-guest-env.wasm";
+    const cwasm_name = "cli-guest-env.cwasm";
+    const wamrc_cwasm_name = "cli-guest-env-wamrc.cwasm";
+    const wasm_path = ".zig-cache/" ++ wasm_name;
+    const cwasm_path = ".zig-cache/" ++ cwasm_name;
+    const wamrc_cwasm_path = ".zig-cache/" ++ wamrc_cwasm_name;
+    const wasm = try buildEnvironmentModule(testing.allocator);
+    defer testing.allocator.free(wasm);
+    try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm });
+    defer cache_dir.deleteFile(io, wasm_name) catch {};
+
+    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
+    const has_aot = wamr.config.aot and can_exec_aot;
+    const artifact = if (can_run_core_wasm) wasm_path else if (has_aot) blk: {
+        const compile = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_path });
+        defer compile.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), compile.exit_code);
+        break :blk cwasm_path;
+    } else return error.SkipZigTest;
+    defer if (has_aot and !can_run_core_wasm) cache_dir.deleteFile(io, cwasm_name) catch {};
+
+    var child_env = std.process.Environ.Map.init(testing.allocator);
+    defer child_env.deinit();
+    try child_env.put("A", "host");
+    try child_env.put("B", "two");
+    try child_env.put("HOST_SET", "from-host");
+
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", artifact }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{});
+    }
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "A=1", artifact }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{"A=1"});
+    }
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "HOST_SET", artifact }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{"HOST_SET=from-host"});
+    }
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "MISSING", artifact }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{});
+    }
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+            "run", "--inherit-env", "--env", "A=1", "--env", "A=2", artifact,
+        }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{ "A=2", "B=two", "HOST_SET=from-host" });
+    }
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+            "run", "--env", "MISSING=old", "--env", "MISSING", artifact,
+        }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{"MISSING=old"});
+    }
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "", artifact }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{});
+    }
+    {
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "=VALUE", artifact }, &child_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{"=VALUE"});
+    }
+
+    if (has_aot) {
+        defer cache_dir.deleteFile(io, wamrc_cwasm_name) catch {};
+        var wamrc_env = std.process.Environ.Map.init(testing.allocator);
+        defer wamrc_env.deinit();
+        try wamrc_env.put("A", "host");
+        try wamrc_env.put("WAMR_BIN", wamr_bin);
+        const result = try runBinEnv(testing.allocator, io, wamrc_bin, &.{
+            "run", "--env", "A=1", "-o", wamrc_cwasm_path, wasm_path,
+        }, &wamrc_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+        try expectEnvironment(result.stdout, &.{"A=1"});
+    }
+
+    if (has_aot) {
+        const component = "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip3/cli-env.wasm";
+        var component_file = cwd.openFile(io, component, .{}) catch return;
+        component_file.close(io);
+        const output_dir = ".zig-cache/cli-guest-env-component";
+        const manifest = output_dir ++ "/cli-env.cwasm.json";
+        cwd.createDirPath(io, output_dir) catch return error.SkipZigTest;
+        defer cwd.deleteTree(io, output_dir) catch {};
+        const compile = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile-component", "-o", manifest, component });
+        defer compile.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), compile.exit_code);
+
+        var component_env = std.process.Environ.Map.init(testing.allocator);
+        defer component_env.deinit();
+        try component_env.put("foo", "old");
+        try component_env.put("baz", "old");
+        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+            "run",   "--precompiled-manifest", manifest,  "--inherit-env",
+            "--env", "foo=ignored",            "--env",   "foo=bar",
+            "--env", "baz=42",                 component, "a",
+            "b",     "42",
+        }, &component_env);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), result.exit_code);
+    }
+}
+
+test "cli e2e: wamrc serve reports an option without its value" {
+    const io = testing.io;
+    var parent_env = try testing.environ.createMap(testing.allocator);
+    defer parent_env.deinit();
+    const wamrc_bin = parent_env.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    for ([_][]const u8{
+        "--addr",       "--allow-net",          "--env",
+        "--fuel",       "--log-format",         "--log-level",
+        "--max-memory", "--max-table-elements", "--precompiled-manifest",
+        "--timeout",    "--tls-cert",           "--tls-key",
+        "--tls-pem",
+    }) |option| {
+        errdefer std.debug.print("{s}\n", .{option});
+        const result = try runBin(testing.allocator, io, wamrc_bin, &.{ "serve", "app.wasm", option });
+        defer result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), result.exit_code);
+        try testing.expect(std.mem.indexOf(u8, result.stderr, "requires a value") != null);
+    }
 }
 
 test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, and atomic.wait timeout" {

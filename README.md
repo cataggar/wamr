@@ -23,6 +23,20 @@ See [INSTALL.md](INSTALL.md) for alternative installation methods and detailed i
  - **wamrc**: AOT compiler — compile a `.wasm` module to a native `.cwasm` binary (`wamrc compile foo.wasm`)
  - **wamr**: run a precompiled `.cwasm` file (`wamr run foo.cwasm`), or a plain `.wasm` module directly when built with `-Djit=true` — see [JIT mode](#jit-mode) below
 
+### Guest environment
+
+`wamr run` and `wamr serve` start guests with an empty environment. Pass
+`--env NAME=VALUE` to set one variable, or `--env NAME` to copy a variable
+from the host when it exists. Pass `--inherit-env` to expose the full host
+environment. These options can be combined; explicit `--env` values override
+inherited values, repeated names use the last explicit value, and the guest
+receives no duplicate names.
+
+`wamrc run` and `wamrc serve` forward the same options. Host environment
+variables used by the runtime itself, including `WAMR_LOG_LEVEL`,
+`WAMR_LOG_FORMAT`, `WAMR_CONFIG_*`, JIT settings, and cache-directory
+settings, remain available to the runtime without being exposed to the guest.
+
 ## JIT mode
 
 By default `wamr` is **AOT-only**: it links only the runtime, not the
@@ -164,7 +178,7 @@ WASI conformance ([WebAssembly/wasi-testsuite][wts]):
 ```console
 $ git submodule update --init tests/wasi-testsuite
 $ pip install -r tests/wasi-testsuite/test-runner/requirements.txt
-$ zig build wasi-testsuite      # WASI Preview 1 + Preview 2 — 70 / 72 passing
+$ zig build wasi-testsuite      # WASI Preview 1 + Preview 2 — 71 / 72 passing
 $ zig build wasi-p3-testsuite-unfiltered # WASI Preview 3 — 55 / 55 passing
 $ zig build wasi-p3-testsuite-jit-unfiltered -Djit=true # Same 55-fixture contract with no sidecars
 $ zig build wasi-p3-parity      # Same fixtures via wamr + wasmtime, diff the reports
@@ -235,10 +249,9 @@ merge queue.
 `wasi:sockets`) plus the Component Model features required by WASI 0.3.3
 (`map<K, V>`, `implements` / `@external-id`, and cooperative threading
 `0x26..0x2d` with per-thread `context.{get,set}`). The Preview 1 gate is
-green (`zig build wasi-testsuite` — **70 / 72** Preview 1 fixtures; the 2
-skips are a narrow environ-inheritance behavioral mismatch and a flaky
-upstream fixture that compares clock reads without accounting for second
-rollover, not crashes). The Preview 3 gate
+green (`zig build wasi-testsuite` — **71 / 72** Preview 1 fixtures; the
+remaining skip is a flaky upstream fixture that compares clock reads without
+accounting for second rollover, not a crash). The Preview 3 gate
 (`zig build wasi-p3-testsuite-unfiltered`) executes all 55 fixtures:
 all 55 pass through both manifest AOT and no-sidecar JIT, and
 `zig build test-wasi-0-3-3` verifies cumulative WASI 0.3.3 features in

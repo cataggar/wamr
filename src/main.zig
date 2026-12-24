@@ -5,6 +5,7 @@ const cli_sandbox = @import("cli/sandbox.zig");
 const cli_invoke = @import("cli/invoke.zig");
 const cli_cache = @import("cli/cache.zig");
 const cli_bind_addr = @import("cli/bind_addr.zig");
+const cli_guest_env = @import("cli/guest_env.zig");
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
 // CLI threshold at info prevents in-process JIT optimization messages from
@@ -186,7 +187,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     var wasm_path: ?[]const u8 = null;
     var wasm_args: std.ArrayListUnmanaged([]const u8) = .empty;
     defer wasm_args.deinit(allocator);
-    var env_flags: std.ArrayListUnmanaged([]const u8) = .empty;
+    var env_flags: cli_guest_env.Flags = .{};
     defer env_flags.deinit(allocator);
     var map_dirs: std.ArrayListUnmanaged(MapDir) = .empty;
     defer map_dirs.deinit(allocator);
@@ -254,21 +255,12 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 .err => |rc| return rc,
                 .not_matched => {},
             }
-            if (std.mem.eql(u8, arg, "--env") or std.mem.startsWith(u8, arg, "--env=")) {
-                const spec = if (std.mem.eql(u8, arg, "--env")) blk: {
-                    i += 1;
-                    if (i >= run_args.len) {
-                        std.debug.print("error: --env requires KEY=VALUE\n", .{});
-                        return 2;
-                    }
-                    break :blk run_args[i];
-                } else arg["--env=".len..];
-                if (std.mem.indexOfScalar(u8, spec, '=') == null) {
-                    std.debug.print("error: --env value '{s}' is missing '='\n", .{spec});
-                    return 2;
-                }
-                try env_flags.append(allocator, spec);
-            } else if (std.mem.eql(u8, arg, "--map-dir") or std.mem.startsWith(u8, arg, "--map-dir=")) {
+            switch (try env_flags.tryParseArg(allocator, run_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
+            if (std.mem.eql(u8, arg, "--map-dir") or std.mem.startsWith(u8, arg, "--map-dir=")) {
                 const spec = if (std.mem.eql(u8, arg, "--map-dir")) blk: {
                     i += 1;
                     if (i >= run_args.len) {
@@ -429,6 +421,8 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         std.debug.print("error: missing wasm/cwasm file — usage: wamr run <file> [args...]\n", .{});
         return 2;
     };
+    var guest_environment = try cli_guest_env.build(allocator, init.environ_map, env_flags);
+    defer guest_environment.deinit();
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
@@ -448,7 +442,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             allocator,
             wasm_data,
             wasm_args.items,
-            env_flags.items,
+            guest_environment.encoded.items,
             init.environ_map,
             map_dirs.items,
             benchmark_wasi_thread_manager_enabled,
@@ -471,22 +465,8 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
                 return 2;
             };
-            // For components: prefer explicit --env entries; otherwise inherit
-            // the host environment. EnvVar slices borrow from the existing
-            // environ_map (lifetime: the entire process).
-            var env_list: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.EnvVar) = .empty;
-            defer env_list.deinit(allocator);
-            if (env_flags.items.len > 0) {
-                for (env_flags.items) |kv| {
-                    const eq = std.mem.indexOfScalar(u8, kv, '=').?;
-                    env_list.append(allocator, .{ .name = kv[0..eq], .value = kv[eq + 1 ..] }) catch {};
-                }
-            } else {
-                var it = init.environ_map.array_hash_map.iterator();
-                while (it.next()) |kv| {
-                    env_list.append(allocator, .{ .name = kv.key_ptr.*, .value = kv.value_ptr.* }) catch {};
-                }
-            }
+            const env_list = try guest_environment.allocEntries(wamr.wasi_cli_adapter.EnvVar, allocator);
+            defer allocator.free(env_list);
             // `WAMR_LOG_LEVEL` is consulted only when `--log-level` was
             // not passed on the command line; the CLI flag wins. Mirrors
             // RUST_LOG / similar conventions. (#583 B5)
@@ -539,7 +519,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             component_core_opts.fuel = comp_fuel;
             component_core_opts.timeout_ms = sandbox.timeout_ms;
 
-            return runComponent(wasm_data, allocator, path, wasm_args.items, env_list.items, map_dirs.items, allow_net.items, effective_log_level, effective_log_format, cfg_entries, keyvalue_store_path, component_core_opts);
+            return runComponent(wasm_data, allocator, path, wasm_args.items, env_list, map_dirs.items, allow_net.items, effective_log_level, effective_log_format, cfg_entries, keyvalue_store_path, component_core_opts);
         }
     }
 
@@ -550,8 +530,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             wasm_data,
             path,
             wasm_args.items,
-            env_flags.items,
-            init.environ_map,
+            guest_environment.encoded.items,
             map_dirs.items,
             stack_size,
             benchmark_wasi_thread_manager_enabled,
@@ -590,7 +569,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             allocator,
             compiled.cwasm,
             wasm_args.items,
-            env_flags.items,
+            guest_environment.encoded.items,
             init.environ_map,
             map_dirs.items,
             benchmark_wasi_thread_manager_enabled,
@@ -644,7 +623,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     var wasm_path: ?[]const u8 = null;
     var wasm_args: std.ArrayListUnmanaged([]const u8) = .empty;
     defer wasm_args.deinit(allocator);
-    var env_flags: std.ArrayListUnmanaged([]const u8) = .empty;
+    var env_flags: cli_guest_env.Flags = .{};
     defer env_flags.deinit(allocator);
     var allow_net: std.ArrayListUnmanaged([]const u8) = .empty;
     defer allow_net.deinit(allocator);
@@ -669,6 +648,11 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                 .not_matched => {},
             }
             switch (cli_cache.tryParseArg(&cache_flags, serve_args, &i)) {
+                .matched => continue,
+                .err => |rc| return rc,
+                .not_matched => {},
+            }
+            switch (try env_flags.tryParseArg(allocator, serve_args, &i)) {
                 .matched => continue,
                 .err => |rc| return rc,
                 .not_matched => {},
@@ -744,20 +728,6 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                     return 2;
                 }
                 tls_pem_path = spec;
-            } else if (std.mem.eql(u8, arg, "--env") or std.mem.startsWith(u8, arg, "--env=")) {
-                const spec = if (std.mem.eql(u8, arg, "--env")) blk: {
-                    i += 1;
-                    if (i >= serve_args.len) {
-                        std.debug.print("error: --env requires KEY=VALUE\n", .{});
-                        return 2;
-                    }
-                    break :blk serve_args[i];
-                } else arg["--env=".len..];
-                if (std.mem.indexOfScalar(u8, spec, '=') == null) {
-                    std.debug.print("error: --env value '{s}' is missing '='\n", .{spec});
-                    return 2;
-                }
-                try env_flags.append(allocator, spec);
             } else if (std.mem.eql(u8, arg, "--allow-net") or std.mem.startsWith(u8, arg, "--allow-net=")) {
                 const spec = if (std.mem.eql(u8, arg, "--allow-net")) blk: {
                     i += 1;
@@ -842,6 +812,8 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
         std.debug.print("error: missing component file — usage: wamr serve [options] <component.wasm>\n", .{});
         return 2;
     };
+    var guest_environment = try cli_guest_env.build(allocator, init.environ_map, env_flags);
+    defer guest_environment.deinit();
 
     // TLS flag validation (#609): cert/key are load-bearing together;
     // the combined PEM is mutually exclusive with the split pair.
@@ -875,22 +847,8 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
         return 2;
     }
 
-    // For components: prefer explicit --env entries; otherwise inherit
-    // the host environment. EnvVar slices borrow from environ_map (which
-    // lives for the entire process).
-    var env_list: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.EnvVar) = .empty;
-    defer env_list.deinit(allocator);
-    if (env_flags.items.len > 0) {
-        for (env_flags.items) |kv| {
-            const eq = std.mem.indexOfScalar(u8, kv, '=').?;
-            env_list.append(allocator, .{ .name = kv[0..eq], .value = kv[eq + 1 ..] }) catch {};
-        }
-    } else {
-        var it = init.environ_map.array_hash_map.iterator();
-        while (it.next()) |kv| {
-            env_list.append(allocator, .{ .name = kv.key_ptr.*, .value = kv.value_ptr.* }) catch {};
-        }
-    }
+    const env_list = try guest_environment.allocEntries(wamr.wasi_cli_adapter.EnvVar, allocator);
+    defer allocator.free(env_list);
 
     // `--log-level` wins over `WAMR_LOG_LEVEL` (consulted only when the
     // flag is absent). (#583 B5)
@@ -945,7 +903,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     // Default to wasmtime's `127.0.0.1:8080` when `--addr` is omitted.
     const bind_addr = addr orelse (std.Io.net.IpAddress.parse("127.0.0.1", 8080) catch unreachable);
-    return runHttpComponent(wasm_data, allocator, path, wasm_args.items, env_list.items, allow_net.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts, serve_fuel, sandbox.timeout_ms);
+    return runHttpComponent(wasm_data, allocator, path, wasm_args.items, env_list, allow_net.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts, serve_fuel, sandbox.timeout_ms);
 }
 
 fn parseMapDir(spec: []const u8) !MapDir {
@@ -1596,8 +1554,7 @@ fn runInterpreterCore(
     wasm_data: []const u8,
     wasm_path: []const u8,
     wasm_args: []const []const u8,
-    env_flags: []const []const u8,
-    environ_map: *const std.process.Environ.Map,
+    guest_env: []const []const u8,
     map_dirs: []const MapDir,
     stack_size: u32,
     benchmark_wasi_thread_manager_enabled: bool,
@@ -1641,29 +1598,7 @@ fn runInterpreterCore(
     defer wasi_ctx.deinit();
     wasi_ctx.setArgs(argv.items) catch return 1;
 
-    var env_buf: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer env_buf.deinit(allocator);
-    if (env_flags.len > 0) {
-        env_buf.ensureTotalCapacity(allocator, env_flags.len) catch return 1;
-        for (env_flags) |kv| env_buf.appendAssumeCapacity(kv);
-    } else {
-        var it = environ_map.array_hash_map.iterator();
-        while (it.next()) |kv| {
-            const joined = std.fmt.allocPrint(
-                allocator,
-                "{s}={s}",
-                .{ kv.key_ptr.*, kv.value_ptr.* },
-            ) catch return 1;
-            env_buf.append(allocator, joined) catch {
-                allocator.free(joined);
-                return 1;
-            };
-        }
-    }
-    defer if (env_flags.len == 0) {
-        for (env_buf.items) |entry| allocator.free(entry);
-    };
-    wasi_ctx.setEnv(env_buf.items) catch return 1;
+    wasi_ctx.setEnv(guest_env) catch return 1;
     for (map_dirs) |mapping| {
         _ = wasi_ctx.openMappedDir(mapping.host_path, mapping.guest_name) catch |err| {
             std.debug.print(
@@ -1863,8 +1798,8 @@ fn runAot(
     allocator: std.mem.Allocator,
     data: []const u8,
     wasm_args: []const []const u8,
-    env_flags: []const []const u8,
-    environ_map: *const std.process.Environ.Map,
+    guest_env: []const []const u8,
+    host_env: *const std.process.Environ.Map,
     map_dirs: []const MapDir,
     benchmark_wasi_thread_manager_enabled: bool,
     sandbox: cli_sandbox.SandboxFlags,
@@ -1877,8 +1812,8 @@ fn runAot(
             allocator,
             data,
             wasm_args,
-            env_flags,
-            environ_map,
+            guest_env,
+            host_env,
             map_dirs,
             benchmark_wasi_thread_manager_enabled,
             sandbox,
@@ -1896,8 +1831,8 @@ fn runAotReal(
     allocator: std.mem.Allocator,
     data: []const u8,
     wasm_args: []const []const u8,
-    env_flags: []const []const u8,
-    environ_map: *const std.process.Environ.Map,
+    guest_env: []const []const u8,
+    host_env: *const std.process.Environ.Map,
     map_dirs: []const MapDir,
     benchmark_wasi_thread_manager_enabled: bool,
     sandbox: cli_sandbox.SandboxFlags,
@@ -1925,25 +1860,7 @@ fn runAotReal(
     for (wasm_args, 0..) |a, i| argv_buf[1 + i] = a;
     ctx.setArgs(argv_buf) catch return 1;
 
-    var env_buf: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer env_buf.deinit(allocator);
-    if (env_flags.len > 0) {
-        env_buf.ensureTotalCapacity(allocator, env_flags.len) catch return 1;
-        for (env_flags) |kv| env_buf.appendAssumeCapacity(kv);
-    } else {
-        var it = environ_map.array_hash_map.iterator();
-        while (it.next()) |kv| {
-            const joined = std.fmt.allocPrint(allocator, "{s}={s}", .{ kv.key_ptr.*, kv.value_ptr.* }) catch return 1;
-            env_buf.append(allocator, joined) catch {
-                allocator.free(joined);
-                return 1;
-            };
-        }
-    }
-    defer if (env_flags.len == 0) {
-        for (env_buf.items) |s| allocator.free(s);
-    };
-    ctx.setEnv(env_buf.items) catch return 1;
+    ctx.setEnv(guest_env) catch return 1;
 
     for (map_dirs) |md| {
         _ = ctx.openMappedDir(md.host_path, md.guest_name) catch |err| {
@@ -2009,8 +1926,8 @@ fn runAotReal(
     if (comptime wamr.config.jit) {
         if (jit_tier_wasm) |raw_wasm| {
             wamr.component_jit_tiering.attachTiering(aot_inst, raw_wasm, .{
-                .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(environ_map),
-                .osr = wamr.component_jit_tiering.osrModeFromEnv(environ_map),
+                .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(host_env),
+                .osr = wamr.component_jit_tiering.osrModeFromEnv(host_env),
                 .borrow_wasm_bytes = true,
             }, allocator) catch |err| {
                 std.debug.print("Error: failed to attach tiered JIT: {s}\n", .{@errorName(err)});
@@ -2209,6 +2126,8 @@ const top_usage =
 ;
 
 const run_usage_options =
+    \\Guests receive no environment variables by default.
+    \\
     \\Options:
 ++ cli_sandbox.usage_options ++ cli_cache.usage_options ++
     \\  --invoke <fn>[=a,b,...]  Invoke a named exported core function with
@@ -2216,7 +2135,11 @@ const run_usage_options =
     \\                           print typed results to stdout (one per line).
     \\  --stack-size=<slots>     Interpreter operand-stack slots (interpreter
     \\                           builds only; rejected in AOT/JIT builds).
-    \\  --env KEY=VALUE          Set a WASI environment variable (repeatable)
+    \\  --env NAME[=VALUE]       Pass a guest environment variable. Without
+    \\                           `=VALUE`, copy NAME from the host if set.
+    \\                           Repeatable; the last value wins.
+    \\  --inherit-env            Pass the host environment to the guest.
+    \\                           Explicit --env values override inherited ones.
     \\  --map-dir HOST::GUEST    Pre-open `HOST` host directory as `GUEST`
     \\                           inside the guest WASI sandbox (repeatable)
     \\  --allow-net CIDR         For components: allow wasi:sockets bind /
@@ -2324,6 +2247,8 @@ else
     run_usage_intro_aot_only ++ run_usage_options;
 
 const serve_usage_options =
+    \\Guests receive no environment variables by default.
+    \\
     \\Options:
 ++ cli_sandbox.usage_options ++ cli_cache.usage_options ++
     \\  --addr <ip:port>         Bind address (an IP literal + port, no
@@ -2333,7 +2258,11 @@ const serve_usage_options =
     \\                           requests a kernel-assigned ephemeral port
     \\                           and prints the resolved address to stdout
     \\                           (handy for test drivers).
-    \\  --env KEY=VALUE          Set a WASI environment variable (repeatable)
+    \\  --env NAME[=VALUE]       Pass a guest environment variable. Without
+    \\                           `=VALUE`, copy NAME from the host if set.
+    \\                           Repeatable; the last value wins.
+    \\  --inherit-env            Pass the host environment to the guest.
+    \\                           Explicit --env values override inherited ones.
     \\  --log-level NAME         Filter `wasi:logging` calls below NAME. One
     \\                           of trace|debug|info|warn|error|critical
     \\                           (default: trace = admit all). Falls back to

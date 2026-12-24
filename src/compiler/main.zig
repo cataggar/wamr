@@ -1062,6 +1062,16 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []cons
             target_arch = parseTargetArchOrDie(sub_args[i]);
         } else if (std.mem.startsWith(u8, a, "--target=")) {
             target_arch = parseTargetArchOrDie(a["--target=".len..]);
+        } else if (std.mem.eql(u8, a, "--env")) {
+            try forward_args.append(allocator, a);
+            if (i + 1 >= sub_args.len) {
+                std.debug.print("error: --env requires NAME[=VALUE]\n", .{});
+                std.process.exit(1);
+            }
+            i += 1;
+            try forward_args.append(allocator, sub_args[i]);
+        } else if (std.mem.startsWith(u8, a, "--env=") or std.mem.eql(u8, a, "--inherit-env")) {
+            try forward_args.append(allocator, a);
         } else if (a.len > 0 and a[0] == '-' and input_path == null) {
             std.debug.print("error: unknown option '{s}' — try `wamrc run help`\n", .{a});
             std.process.exit(1);
@@ -1287,7 +1297,14 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
     var forward_args: std.ArrayList([]const u8) = .empty;
     defer forward_args.deinit(allocator);
 
-    const forwardable_value_flags = [_][]const u8{ "--addr", "--tls-cert", "--tls-key", "--tls-pem", "--env", "--log-level" };
+    // Every option of `wamr serve` that takes a value.
+    const forwardable_value_flags = [_][]const u8{
+        "--addr",       "--allow-net",          "--env",
+        "--fuel",       "--log-format",         "--log-level",
+        "--max-memory", "--max-table-elements", "--precompiled-manifest",
+        "--timeout",    "--tls-cert",           "--tls-key",
+        "--tls-pem",
+    };
 
     var i: usize = 0;
     var saw_dashdash = false;
@@ -1318,11 +1335,12 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
             // the following value token too.
             for (forwardable_value_flags) |flag| {
                 if (std.mem.eql(u8, a, flag)) {
-                    try forward_args.append(allocator, a);
-                    if (i + 1 < sub_args.len) {
-                        i += 1;
-                        try forward_args.append(allocator, sub_args[i]);
+                    if (i + 1 >= sub_args.len) {
+                        std.debug.print("error: {s} requires a value\n", .{flag});
+                        std.process.exit(1);
                     }
+                    i += 1;
+                    try forward_args.appendSlice(allocator, &.{ a, sub_args[i] });
                     break :fwd;
                 }
                 if (std.mem.startsWith(u8, a, flag) and a.len > flag.len and a[flag.len] == '=') {
@@ -1686,6 +1704,7 @@ const run_usage =
     \\Anything after `--` (or any positional after the input) is forwarded
     \\verbatim to `wamr run`. The `wamr` binary is located via
     \\$WAMR_BIN, then a sibling of wamrc, then PATH.
+    \\Guests receive no environment variables by default.
     \\
     \\Options:
     \\  -o <file>                     Override the artifact path (a `.cwasm`
@@ -1695,6 +1714,9 @@ const run_usage =
     \\  --target=<x86_64|aarch64>     Target architecture (default: host)
     \\  --jobs <N>                    Threads to compile with (default: one per
     \\                                 CPU); goes before the input
+    \\  --env NAME[=VALUE]             Forward a guest environment variable;
+    \\                                 NAME copies it from wamrc's environment
+    \\  --inherit-env                  Forward wamrc's full environment
     \\
 ;
 
@@ -1716,6 +1738,7 @@ const serve_usage =
     \\Anything after `--` (or any other positional / option after the
     \\input) is also forwarded to `wamr serve`. The `wamr` binary is
     \\located via $WAMR_BIN, then a sibling of wamrc, then PATH.
+    \\Guests receive no environment variables by default.
     \\
     \\Options:
     \\  -o <file>                     Override the manifest path
@@ -1728,6 +1751,9 @@ const serve_usage =
     \\                                 127.0.0.1:8080)
     \\  --tls-cert / --tls-key / --tls-pem PATH
     \\                                Forwarded to `wamr serve` for HTTPS
+    \\  --env NAME[=VALUE]             Forward a guest environment variable;
+    \\                                 NAME copies it from wamrc's environment
+    \\  --inherit-env                  Forward wamrc's full environment
     \\
 ;
 
@@ -1762,7 +1788,9 @@ const verify_usage =
     \\  --map-dir HOST::GUEST    Mount a host directory on both runs.
     \\                           Translates to `--dir` for wasmtime and
     \\                           `--map-dir` for wamr. Repeatable.
-    \\  --env KEY=VALUE          Pass an env var to both runs. Repeatable.
+    \\  --env NAME[=VALUE]       Pass an env var to both runs. Without
+    \\                           `=VALUE`, copy NAME from the host if set.
+    \\                           Repeatable.
     \\  --max-runtime <SEC>      Per-runtime watchdog (default 60).
     \\                           Killed and reported as divergence if
     \\                           exceeded. 0 disables the watchdog.

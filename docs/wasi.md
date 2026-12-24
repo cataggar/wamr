@@ -13,11 +13,10 @@ seam where each interface name is version-multiplexed onto the matching
 `HostInstance`.
 
 * Adapter source: ~16 k LOC, single Zig file (`wasi_cli_adapter.zig`).
-* P1 conformance gate: `zig build wasi-testsuite` — **70 / 72** passing
-  (C + Rust + AssemblyScript suites; the 2 skips are a narrow
-  environ-inheritance behavioral mismatch and a flaky upstream fixture
-  that compares clock reads without accounting for second rollover,
-  not crashes).
+* P1 conformance gate: `zig build wasi-testsuite` — **71 / 72** passing
+  (C + Rust + AssemblyScript suites; the remaining skip is a flaky upstream
+  fixture that compares clock reads without accounting for second rollover,
+  not a crash).
 * P3 conformance and parity: all 55 `wasm32-wasip3` fixtures from
   `wasi-testsuite` `prod/testsuite-base` (`de056c60`, WASI 0.3.2) pass in
   both manifest AOT and no-sidecar JIT; Wasmtime 51.0.2 passes 53 / 55
@@ -59,6 +58,14 @@ seam where each interface name is version-multiplexed onto the matching
 | `wasi:threads`     | ✅ (Preview 1 + CM) | ✅ (CM built-ins) | Preview-1 `wasi.thread-spawn` is production-wired for interpreter and AOT builds on x86_64/AArch64 behind `-Dlib_wasi_threads=true`; Component Model thread and backpressure canonical built-ins (`0x08`, `0x24`–`0x2d`, `0x40`–`0x42`) and OS-thread-backed shared-everything threads (`is_shared = true`) integrated with `ThreadManager` are implemented (`#972 B1.7/E3`). |
 
 ✅ = shipped + gated by the conformance suite. — = not in scope today.
+
+Guest environments are capability-style inputs: `wamr run` and `wamr serve`
+pass no host variables by default. `--env NAME=VALUE` supplies one value,
+`--env NAME` copies a set host value, and `--inherit-env` opts into the full
+host environment. Explicit values override inherited values and repeated names
+are deduplicated with the last explicit value winning. Runtime configuration
+such as `WAMR_LOG_LEVEL`, `WAMR_CONFIG_*`, JIT settings, and cache directories
+is read from the host independently of `wasi:cli/environment`.
 
 ## Detail table
 
@@ -578,7 +585,7 @@ $ pip install -r tests/wasi-testsuite/test-runner/requirements.txt
 ### Run the gates
 
 ```console
-$ zig build wasi-testsuite                            # WASI Preview 1 — 70 / 72
+$ zig build wasi-testsuite                            # WASI Preview 1 — 71 / 72
 $ zig build wasi-p2-testsuite                         # Curated components — 5 / 5
 $ zig build wasi-p3-testsuite-unfiltered              # Preview 3 AOT — 55 / 55
 $ zig build wasi-p3-testsuite-jit-unfiltered -Djit=true # Preview 3 JIT — 55 / 55

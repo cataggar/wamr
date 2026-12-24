@@ -11,12 +11,3 @@ name = "WASI C tests [wasm32-wasip1]"
 [[suite.test]]
 name = "clock_gettime-monotonic"
 action = "skip"
-
-[[suite]]
-name = "WASI AssemblyScript tests [wasm32-wasip1]"
-
-# The wamr CLI inherits the host environment when no `--env` flags are passed;
-# this fixture expects an empty environment.
-[[suite.test]]
-name = "environ_sizes_get-no-variables"
-action = "skip"
