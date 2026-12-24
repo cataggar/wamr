@@ -6796,50 +6796,32 @@ fn compileInstRA(
             const timeout_reg = try useVReg(code, alloc_result, aw.timeout, .rcx);
             if (timeout_reg != .rcx) try code.movRegReg(.rcx, timeout_reg);
 
-            // Set up ABI args and call the appropriate helper
-            try code.movRegReg(param_regs[0], .rbx);
-
-            if (aw.size == 4) {
-                if (comptime builtin.os.tag == .windows) {
-                    // Win64: rcx=vmctx, rdx=addr, r8=expected, r9=timeout_lo, [rsp+32]=timeout_hi
-                    try code.movRegReg(.r9, .rcx); // timeout_lo (lower 32 bits)
-                    try code.movRegReg(.r10, .rcx);
-                    try code.emitSlice(&.{ 0x48, 0xC1, 0xEA, 0x20 }); // shr r10, 32 (wrong reg)
-                    // Simplified: pass timeout as two u32 halves
-                    try code.movRegReg(.r8, .rax); // expected
-                    try code.movRegReg(.rdx, .r11); // addr
-                } else {
-                    // SysV: rdi=vmctx, rsi=addr, rdx=expected, rcx=timeout_lo, r8=timeout_hi
-                    try code.movRegReg(.r8, .rcx);
-                    try code.emitSlice(&.{ 0x49, 0xC1, 0xE8, 0x20 }); // shr r8, 32
-                    try code.zeroExtend32(.rcx); // timeout_lo
-                    try code.movRegReg(.rdx, .rax); // expected
-                    try code.movRegReg(.rsi, .r11); // addr
-                }
-                try code.movRegMem(.rax, param_regs[0], vmctx_futex_wait32_fn_field);
-            } else {
-                // wait64 — expected is i64, split into lo/hi
-                if (comptime builtin.os.tag == .windows) {
-                    try code.movRegReg(.r8, .rax); // exp_lo
-                    try code.movRegReg(.r9, .rax);
-                    try code.emitSlice(&.{ 0x49, 0xC1, 0xE9, 0x20 }); // shr r9, 32 = exp_hi
-                    try code.zeroExtend32(.r8); // exp_lo
-                    try code.movRegReg(.rdx, .r11); // addr
-                } else {
-                    try code.movRegReg(.rdx, .rax); // exp_lo
-                    try code.movRegReg(.rcx, .rax);
-                    try code.emitSlice(&.{ 0x48, 0xC1, 0xE9, 0x20 }); // shr rcx, 32 = exp_hi
-                    try code.zeroExtend32(.rdx); // exp_lo
-                    try code.movRegReg(.rsi, .r11); // addr
-                }
-                try code.movRegMem(.rax, param_regs[0], vmctx_futex_wait64_fn_field);
+            // The helper takes 64-bit operands as two u32, the low half first.
+            const Half = struct { reg: emit.Reg, high: bool = false };
+            const args: []const Half = if (aw.size == 4)
+                &.{ .{ .reg = .r11 }, .{ .reg = .rax }, .{ .reg = .rcx }, .{ .reg = .rcx, .high = true } }
+            else
+                &.{ .{ .reg = .r11 }, .{ .reg = .rax }, .{ .reg = .rax, .high = true }, .{ .reg = .rcx }, .{ .reg = .rcx, .high = true } };
+            const on_win64 = comptime builtin.os.tag == .windows;
+            const shadow = 32;
+            const stack_adjust = if (on_win64) shadow + 16 else 0;
+            if (stack_adjust > 0) try code.subRegImm32(.rsp, stack_adjust);
+            // Last argument first: rcx, which holds the timeout, is an argument too.
+            var i = args.len;
+            while (i > 0) {
+                i -= 1;
+                const in_reg = i + 1 < param_regs.len;
+                const to: emit.Reg = if (in_reg) param_regs[i + 1] else .r10;
+                if (args[i].high) {
+                    try code.movRegReg(to, args[i].reg);
+                    try code.shiftRegImm8(to, 5, 32, true);
+                } else try code.movRegReg32(to, args[i].reg);
+                if (!in_reg) try code.movMemReg(.rsp, @intCast(shadow + (i + 1 - param_regs.len) * 8), to);
             }
-
-            const shadow2: u32 = if (comptime builtin.os.tag == .windows) 48 else 0;
-            const stack_adjust2: u32 = (shadow2 + 15) & ~@as(u32, 15);
-            if (stack_adjust2 > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust2));
+            try code.movRegReg(param_regs[0], .rbx);
+            try code.movRegMem(.rax, .rbx, if (aw.size == 4) vmctx_futex_wait32_fn_field else vmctx_futex_wait64_fn_field);
             try code.callReg(.rax);
-            if (stack_adjust2 > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust2));
+            if (stack_adjust > 0) try code.addRegImm32(.rsp, stack_adjust);
             try writeDefTyped(code, alloc_result, dest, .rax, .i32);
         },
 
