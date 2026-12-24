@@ -150,26 +150,25 @@ pub fn fdPrestatDirNameCore() i32 {
 /// Core logic for `clock_time_get`.  Writes the current time in
 /// nanoseconds to `time_ptr` for the supported clock IDs.
 pub fn clockTimeGetCore(mem: []u8, clock_id: i32, time_ptr: u32) i32 {
-    const nanos: u64 = switch (clock_id) {
-        WASI_CLOCK_REALTIME, WASI_CLOCK_MONOTONIC => platform.timeGetBootUs() * std.time.ns_per_us,
-        WASI_CLOCK_PROCESS_CPUTIME, WASI_CLOCK_THREAD_CPUTIME => if (comptime builtin.os.tag == .linux) blk: {
-            const linux = std.os.linux;
-            var ts: linux.timespec = undefined;
-            const id: linux.clockid_t = @fromBackingInt(@intCast(@as(u32, @intCast(clock_id))));
-            const rc = linux.clock_gettime(id, &ts);
-            if (linux.errno(rc) != .SUCCESS or ts.sec < 0 or ts.nsec < 0) {
-                return WASI_EINVAL;
-            }
-            const seconds: u64 = @intCast(ts.sec);
-            const nanoseconds: u64 = @intCast(ts.nsec);
-            if (seconds > (std.math.maxInt(u64) - nanoseconds) / std.time.ns_per_s) {
-                return WASI_EINVAL;
-            }
-            break :blk seconds * std.time.ns_per_s + nanoseconds;
-        } else return WASI_ENOSYS,
-        else => return WASI_EINVAL,
+    if (clock_id < 0 or clock_id > WASI_CLOCK_THREAD_CPUTIME) return WASI_EINVAL;
+    const nanos: u64 = if (comptime builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        var ts: linux.timespec = undefined;
+        const id: linux.clockid_t = @fromBackingInt(@intCast(@as(u32, @intCast(clock_id))));
+        const rc = linux.clock_gettime(id, &ts);
+        if (linux.errno(rc) != .SUCCESS or ts.sec < 0 or ts.nsec < 0) return WASI_EINVAL;
+        const seconds: u64 = @intCast(ts.sec);
+        const nanoseconds: u64 = @intCast(ts.nsec);
+        if (seconds > (std.math.maxInt(u64) - nanoseconds) / std.time.ns_per_s) return WASI_EINVAL;
+        break :blk seconds * std.time.ns_per_s + nanoseconds;
+    } else switch (clock_id) {
+        WASI_CLOCK_REALTIME => blk: {
+            const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
+            break :blk std.math.cast(u64, now.nanoseconds) orelse return WASI_EINVAL;
+        },
+        WASI_CLOCK_MONOTONIC => platform.timeGetBootUs() * std.time.ns_per_us,
+        else => return WASI_ENOSYS,
     };
-
     return if (memWriteU64(mem, time_ptr, nanos)) WASI_ESUCCESS else WASI_EINVAL;
 }
 
@@ -426,7 +425,8 @@ test "clockTimeGetCore: realtime succeeds" {
     const result = clockTimeGetCore(&mem, WASI_CLOCK_REALTIME, 0);
     try std.testing.expectEqual(WASI_ESUCCESS, result);
     const nanos = std.mem.readInt(u64, mem[0..8], .little);
-    try std.testing.expect(nanos > 0);
+    const year_2025 = 1_735_689_600 * std.time.ns_per_s;
+    try std.testing.expect(nanos > year_2025);
 }
 
 test "clockTimeGetCore: monotonic succeeds" {
