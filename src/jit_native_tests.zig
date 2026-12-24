@@ -305,12 +305,21 @@ test "native JIT preserves checked scalar imports under both presets" {
 }
 
 test "native JIT rejects an oversized generated native frame" {
-    const large_frame =
+    // The results of all calls are live at once, so each needs a slot.
+    const calls = 1200;
+    const start =
         "\x00asm\x01\x00\x00\x00" ++
-        "\x01\x04\x01\x60\x00\x00" ++
+        "\x01\x05\x01\x60\x00\x01\x7f" ++
+        "\x02\x09\x01\x03env\x01f\x00\x00" ++
         "\x03\x02\x01\x00" ++
-        "\x0a\x07\x01\x05\x01\xd0\x0f\x7f\x0b";
-    try std.testing.expectError(error.UnsupportedNativeFeature, jit.compile(std.testing.allocator, large_frame, .{}));
+        "\x0a\x94\x1c\x01\x91\x1c\x00";
+    const add_i32 = 0x6a;
+    var large_frame: [start.len + 3 * calls]u8 = undefined;
+    @memcpy(large_frame[0..start.len], start);
+    for (0..calls) |i| large_frame[start.len + 2 * i ..][0..2].* = .{ 0x10, 0 };
+    @memset(large_frame[start.len + 2 * calls ..], add_i32);
+    large_frame[large_frame.len - 1] = 0x0b;
+    try std.testing.expectError(error.UnsupportedNativeFeature, jit.compile(std.testing.allocator, &large_frame, .{}));
 }
 
 test "native JIT bounded load preserves shared phase instrumentation" {
