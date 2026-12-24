@@ -317,3 +317,30 @@ test "AOT values: tail calls with stack arguments" {
     else
         ""));
 }
+
+test "AOT atomic wait and notify keep the carry of address plus offset" {
+    // The WABT text parser cannot spell atomics, so this is the binary of:
+    //   (module (memory 1 1 shared)
+    //     (func (export "notify") (param i32) (result i32)
+    //       (memory.atomic.notify offset=8 (local.get 0) (i32.const 1)))
+    //     (func (export "notify far") (param i32) (result i32)
+    //       (memory.atomic.notify offset=0xfffffff8 (local.get 0) (i32.const 1)))
+    //     (func (export "wait32") (param i32) (result i32)
+    //       (memory.atomic.wait32 offset=8 (local.get 0) (i32.const 1) (i64.const 0)))
+    //     (func (export "wait64") (param i32) (result i32)
+    //       (memory.atomic.wait64 offset=0xfffffff8 (local.get 0) (i64.const 1) (i64.const 0))))
+    try expectModesPass(&.{.aot}, std.testing.allocator, "atomic-carry",
+        \\(module binary
+        \\  "\00\61\73\6d\01\00\00\00\01\06\01\60\01\7f\01\7f\03\05\04\00\00\00\00\05\04\01\03\01\01\07\29\04"
+        \\  "\06\6e\6f\74\69\66\79\00\00\0a\6e\6f\74\69\66\79\20\66\61\72\00\01\06\77\61\69\74\33\32\00\02\06"
+        \\  "\77\61\69\74\36\34\00\03\0a\39\04\0a\00\20\00\41\01\fe\00\02\08\0b\0e\00\20\00\41\01\fe\00\02\f8"
+        \\  "\ff\ff\ff\0f\0b\0c\00\20\00\41\01\42\00\fe\01\02\08\0b\10\00\20\00\42\01\42\00\fe\02\03\f8\ff\ff"
+        \\  "\ff\0f\0b")
+        \\(assert_return (invoke "notify" (i32.const 0)) (i32.const 0))
+        \\(assert_return (invoke "wait32" (i32.const 0)) (i32.const 1))
+        \\(assert_trap (invoke "notify" (i32.const -8)) "out of bounds memory access")
+        \\(assert_trap (invoke "notify far" (i32.const 8)) "out of bounds memory access")
+        \\(assert_trap (invoke "wait32" (i32.const -8)) "out of bounds memory access")
+        \\(assert_trap (invoke "wait64" (i32.const 8)) "out of bounds memory access")
+    );
+}

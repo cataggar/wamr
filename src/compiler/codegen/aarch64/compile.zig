@@ -11185,7 +11185,7 @@ fn emitAtomicNotify(
     clobbered |= @as(u16, 1) << 1;
     try code.uxtw(.x1, .x1);
     if (an.offset > 0) {
-        try code.movImm32(RegMap.tmp0, @intCast(an.offset));
+        try code.movImm64(RegMap.tmp0, an.offset);
         try code.addRegReg(.x1, .x1, RegMap.tmp0);
     }
     // x2 = count
@@ -11239,7 +11239,7 @@ fn emitAtomicWait(
     clobbered |= @as(u16, 1) << 1;
     try code.uxtw(.x1, .x1);
     if (aw.offset > 0) {
-        try code.movImm32(RegMap.tmp0, @intCast(aw.offset));
+        try code.movImm64(RegMap.tmp0, aw.offset);
         try code.addRegReg(.x1, .x1, RegMap.tmp0);
     }
 

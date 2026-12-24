@@ -181,27 +181,26 @@ fn buildV128ParamModule(allocator: std.mem.Allocator) ![]u8 {
 
 /// Build a module with `(memory 1 1 shared)` and `park() -> i32` executing
 /// `memory.atomic.wait32(addr=0, expected=0, timeout=-1)` (blocks indefinitely).
+/// Exports `wait32` and `wait64`, which wait at address 8 for at most
+/// `param 0 << param 1` nanoseconds. Nobody wakes them.
 fn buildAtomicWaitModule(allocator: std.mem.Allocator) ![]u8 {
     var wasm: std.ArrayListUnmanaged(u8) = .empty;
     errdefer wasm.deinit(allocator);
     try wasm.appendSlice(allocator, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
-    try appendSection(&wasm, allocator, 1, &.{ 1, 0x60, 0, 1, 0x7F }); // () -> i32
-    try appendSection(&wasm, allocator, 3, &.{ 1, 0 });
+    try appendSection(&wasm, allocator, 1, &.{ 1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F }); // (i32, i32) -> i32
+    try appendSection(&wasm, allocator, 3, &.{ 2, 0, 0 });
     // Shared memory: flags=0x03 (has_max | is_shared), min=1, max=1
     try appendSection(&wasm, allocator, 5, &.{ 1, 0x03, 0x01, 0x01 });
-    try appendSection(&wasm, allocator, 7, &.{ 1, 4, 'p', 'a', 'r', 'k', 0x00, 0 });
+    try appendSection(&wasm, allocator, 7, &.{ 2, 6, 'w', 'a', 'i', 't', '3', '2', 0x00, 0, 6, 'w', 'a', 'i', 't', '6', '4', 0x00, 1 });
     var code_sec: std.ArrayListUnmanaged(u8) = .empty;
     defer code_sec.deinit(allocator);
-    try appendUleb(&code_sec, allocator, 1);
-    // i32.const 0; i32.const 0; i64.const -1 (0x7F); memory.atomic.wait32 align=2 offset=0; end
-    try appendFuncBody(&code_sec, allocator, &.{0}, &.{
-        0x41, 0x00,
-        0x41, 0x00,
-        0x42, 0x7F,
-        0xFE, 0x01,
-        0x02, 0x00,
-        0x0B,
-    });
+    try appendUleb(&code_sec, allocator, 2);
+    // local.get 0; i64.extend_i32_s; local.get 1; i64.extend_i32_u; i64.shl
+    const limit = [_]u8{ 0x20, 0, 0xAC, 0x20, 1, 0xAD, 0x86 };
+    // i32.const 0; i32.const 0; limit; memory.atomic.wait32 align=4 offset=8; end
+    try appendFuncBody(&code_sec, allocator, &.{0}, &([_]u8{ 0x41, 0, 0x41, 0 } ++ limit ++ [_]u8{ 0xFE, 0x01, 2, 8, 0x0B }));
+    // i32.const 0; i64.const 0; limit; memory.atomic.wait64 align=8 offset=8; end
+    try appendFuncBody(&code_sec, allocator, &.{0}, &([_]u8{ 0x41, 0, 0x42, 0 } ++ limit ++ [_]u8{ 0xFE, 0x02, 3, 8, 0x0B }));
     try appendSection(&wasm, allocator, 10, code_sec.items);
     return wasm.toOwnedSlice(allocator);
 }
@@ -452,54 +451,66 @@ test "aot sandbox: combined fuel + timeout stops on timeout before huge fuel exp
     try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
 }
 
-test "sandbox: timeout interrupts blocking memory.atomic.wait32 in interpreter and AOT" {
+test "sandbox: atomic waits end at their own time limit or at the timeout" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     const wasm = try buildAtomicWaitModule(testing.allocator);
     defer testing.allocator.free(wasm);
+    const cwasm = if (comptime can_exec_aot) try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+        .pass_preset = .fast,
+        .cancel_points = true,
+    });
+    defer if (comptime can_exec_aot) testing.allocator.free(cwasm);
 
-    // 1. Interpreter via wamr.SandboxOptions.timeout_ms
-    {
-        var rt = wamr.wamr.Runtime.init(testing.allocator);
-        defer rt.deinit();
-        var mod = try rt.loadModule(wasm);
-        defer mod.deinit();
-        var inst = try mod.instantiateWithSandbox(.{ .timeout_ms = 40 });
-        defer inst.deinit();
-        try testing.expectError(error.ExecutionTimedOut, inst.callI32("park", &.{}));
-    }
+    for ([_][]const u8{ "wait32", "wait64" }) |name| {
+        // No limit, limits that need the upper half, and limits that expire first.
+        for ([_][2]i32{ .{ -1, 0 }, .{ 1, 33 }, .{ 257, 32 }, .{ 0, 0 }, .{ 1, 0 }, .{ 2_000_000, 0 } }) |args| {
+            const expires = args[0] >= 0 and args[1] == 0;
+            const timeout: u64 = if (expires) 10_000 else 40;
+            errdefer std.debug.print("{s}({d} << {d})\n", .{ name, args[0], args[1] });
 
-    // 2. AOT/JIT
-    if (comptime can_exec_aot) {
-        const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
-            .pass_preset = .fast,
-            .cancel_points = true,
-        });
-        defer testing.allocator.free(cwasm);
-        const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
-        defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
-        const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
-        defer wamr.aot_runtime.destroy(inst);
-        try wamr.aot_runtime.mapCodeExecutable(inst);
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var wd = wamr.timeout_watchdog.Watchdog.init(io);
-        try wd.start(40, struct {
-            fn cb(ctx: ?*anyopaque) void {
-                const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
-                ai.requestCancel();
+            // 1. Interpreter via wamr.SandboxOptions.timeout_ms
+            {
+                var rt = wamr.wamr.Runtime.init(testing.allocator);
+                defer rt.deinit();
+                var mod = try rt.loadModule(wasm);
+                defer mod.deinit();
+                var inst = try mod.instantiateWithSandbox(.{ .timeout_ms = timeout });
+                defer inst.deinit();
+                const result = inst.callI32(name, &args);
+                if (expires) try testing.expectEqual(2, try result) else try testing.expectError(error.ExecutionTimedOut, result);
             }
-        }.cb, @ptrCast(inst), true);
-        defer wd.stop();
 
-        const park_idx = wamr.aot_runtime.findExportFunc(inst, "park").?;
-        var res_buf: [1]wamr.aot_runtime.ScalarResult = undefined;
-        try testing.expectError(
-            error.WasmTrap,
-            wamr.aot_runtime.callFuncScalar(inst, park_idx, &.{}, &.{.i32}, &.{}, &res_buf),
-        );
-        wd.stop();
-        try testing.expect(wd.didTimeout());
-        try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+            // 2. AOT/JIT
+            if (comptime can_exec_aot) {
+                const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
+                defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+                const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+                defer wamr.aot_runtime.destroy(inst);
+                try wamr.aot_runtime.mapCodeExecutable(inst);
+
+                const io = std.Io.Threaded.global_single_threaded.io();
+                var wd = wamr.timeout_watchdog.Watchdog.init(io);
+                try wd.start(timeout, struct {
+                    fn cb(ctx: ?*anyopaque) void {
+                        const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+                        ai.requestCancel();
+                    }
+                }.cb, @ptrCast(inst), true);
+                defer wd.stop();
+
+                const func = wamr.aot_runtime.findExportFunc(inst, name).?;
+                var buffer: [1]wamr.aot_runtime.ScalarResult = undefined;
+                const result = wamr.aot_runtime.callFuncScalar(inst, func, &.{ .i32, .i32 }, &.{.i32}, &.{ .{ .i32 = args[0] }, .{ .i32 = args[1] } }, &buffer);
+                if (expires) {
+                    try testing.expectEqual(2, (try result)[0].i32);
+                } else {
+                    try testing.expectError(error.WasmTrap, result);
+                    wd.stop();
+                    try testing.expect(wd.didTimeout());
+                    try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+                }
+            }
+        }
     }
 }
 
@@ -831,7 +842,7 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
         try testing.expect(std.mem.indexOf(u8, r_to.stderr, "timed out") != null);
 
         if (can_run_core_wasm) {
-            const r_wait = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=50", "--invoke", "park", wait_path });
+            const r_wait = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=50", "--invoke", "wait32=-1,0", wait_path });
             defer r_wait.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 1), r_wait.exit_code);
             try testing.expect(std.mem.indexOf(u8, r_wait.stderr, "timed out") != null);
