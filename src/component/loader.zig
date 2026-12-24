@@ -12,6 +12,7 @@ const std = @import("std");
 const ctypes = @import("types.zig");
 const core_types = @import("../runtime/common/types.zig");
 const leb128_mod = @import("../shared/utils/leb128.zig");
+const resource_types = @import("resource_types.zig");
 
 pub const LoadError = error{
     InvalidMagic,
@@ -140,16 +141,13 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
     // target type def we don't materialize. Required to resolve real
     // wasm32-wasip2 components where types and aliases interleave.
     var type_indexspace: std.ArrayListUnmanaged(?u32) = .empty;
+    var type_sources: std.ArrayListUnmanaged(resource_types.Source) = .empty;
     // Core-func index space contributors in binary declaration order.
     // Each canon that produces a core func and each `core(.func)` alias
     // appends one entry as it is parsed.
     var core_func_indexspace: std.ArrayListUnmanaged(ctypes.CoreFuncContributor) = .empty;
-    // Component-instance index space contributors in binary
-    // declaration order. Required for `wasm-tools compose` output
-    // where instance and alias-of-instance sections interleave —
-    // the legacy "imports then instances then aliases" walk in
-    // `indexspace.resolveCompInstance` only handles non-interleaved
-    // layouts (issue #355).
+    // Component-instance index space contributors in binary declaration
+    // order, because sections interleave (#355).
     var comp_instance_indexspace: std.ArrayListUnmanaged(ctypes.CompInstanceContributor) = .empty;
     // Parent type_indexspace slot contributed by each alias (or null
     // for aliases that don't add a type slot). Indexed by alias
@@ -225,6 +223,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                     if (sort == .type) {
                         try alias_type_slot.append(allocator, @intCast(type_indexspace.items.len));
                         try type_indexspace.append(allocator, null);
+                        try type_sources.append(allocator, .{ .alias = local_idx });
                     } else {
                         try alias_type_slot.append(allocator, null);
                     }
@@ -249,6 +248,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                     const local_idx: u32 = @intCast(type_defs.items.len);
                     try type_defs.append(allocator, try parseTypeDef(&reader, allocator));
                     try type_indexspace.append(allocator, local_idx);
+                    try type_sources.append(allocator, .{ .type = local_idx });
                 }
             },
             .canon => {
@@ -286,7 +286,10 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                     const local_idx: u32 = @intCast(imports.items.len);
                     const imp = try parseImport(&reader, allocator);
                     try imports.append(allocator, imp);
-                    if (imp.desc == .type) try type_indexspace.append(allocator, null);
+                    if (imp.desc == .type) {
+                        try type_indexspace.append(allocator, null);
+                        try type_sources.append(allocator, .{ .import = local_idx });
+                    }
                     // Instance-typed imports contribute to the
                     // component-instance index space (issue #355).
                     if (imp.desc == .instance) {
@@ -301,22 +304,18 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                     const local_idx: u32 = @intCast(exports.items.len);
                     const exp = try parseTopLevelExport(&reader, allocator);
                     try exports.append(allocator, exp);
-                    // An `(export <name> (instance N))` decl contributes a
-                    // new compinstance-indexspace slot that aliases the
-                    // referenced instance (per Binary.md: every top-level
-                    // export adds a fresh slot in its sort's indexspace).
-                    // Required for binaries like wit-component 0.245's
-                    // P3 components that intersperse two `wasi:cli/run`
-                    // instance exports with an inner instance section
-                    // between them — without this, downstream index
-                    // lookups for the second export miss the slot
-                    // contributed by the first export and either return
-                    // null or land on the wrong instance. (#520)
-                    if (exp.sort_idx) |si| {
-                        if (si.sort == .instance) {
-                            try comp_instance_indexspace.append(allocator, .{ .exported_alias = local_idx });
-                        }
-                    }
+                    // Per Binary.md, every top-level export adds a slot to the
+                    // index space of its sort that aliases the exported item,
+                    // and later sections refer to it (#520).
+                    if (exp.sort_idx) |si| switch (si.sort) {
+                        .instance => try comp_instance_indexspace.append(allocator, .{ .exported_alias = local_idx }),
+                        .type => {
+                            if (si.idx >= type_indexspace.items.len) return error.InvalidEncoding;
+                            try type_indexspace.append(allocator, null); // see below
+                            try type_sources.append(allocator, .{ .@"export" = local_idx });
+                        },
+                        else => {},
+                    };
                 }
             },
             .value => {
@@ -330,13 +329,9 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
         if (reader.pos != section_start + section_size) return error.InvalidSectionSize;
     }
 
-    // Post-parse: resolve top-level type-aliases against imported instance
-    // type bodies. Required for components that import a separate
-    // `wasi:clocks/types@0.3.x` instance to expose `duration` (and
-    // similar) shared types — without this, `canon.lower` lift/lower
-    // of values whose declared type goes through such an alias trips
-    // `CompoundNeedsRegistry`. See `resolveTopLevelTypeAliases` for the
-    // full algorithm and limitations. (#534)
+    // Resolve type aliases against the types of imported instances. A component
+    // that imports `wasi:clocks/types@0.3.x` for `duration` needs it. See
+    // `resolveTopLevelTypeAliases` for the algorithm and its limits. (#534)
     try resolveTopLevelTypeAliases(
         allocator,
         aliases.items,
@@ -347,9 +342,12 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
         &type_indexspace,
     );
 
+    for (type_sources.items, 0..) |source, slot| if (source == .@"export") {
+        type_indexspace.items[slot] = type_indexspace.items[exports.items[source.@"export"].sort_idx.?.idx];
+    };
     try validateMapTypeDefs(type_defs.items, type_indexspace.items, allocator, 0);
 
-    return .{
+    var component: ctypes.Component = .{
         .core_modules = try core_modules.toOwnedSlice(allocator),
         .core_instances = try core_instances.toOwnedSlice(allocator),
         .core_types = try core_type_defs.toOwnedSlice(allocator),
@@ -366,6 +364,8 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
         .comp_instance_indexspace = try comp_instance_indexspace.toOwnedSlice(allocator),
         .alias_type_slot = try alias_type_slot.toOwnedSlice(allocator),
     };
+    component.resource_ids = try resource_types.collect(allocator, type_sources.items, &component);
+    return component;
 }
 
 // ── Top-level type-alias resolution (#534) ─────────────────────────────────
@@ -781,10 +781,10 @@ fn remapInstanceBodyValType(
         .option => |i| .{ .option = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .result => |i| .{ .result = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
         .type_idx => |i| .{ .type_idx = (try mapIdx(allocator, slots, i, type_defs, type_indexspace, memo, depth)) orelse return null },
-        // `.own` / `.borrow` reference resource types (i32 handles whose
-        // layout the registry never consults), and `.future` / `.stream`
-        // / `.error_context` are likewise i32-shaped. Primitives carry no
-        // index. None need remapping for canonical-ABI layout.
+        // The index is local to the source body, so mark the resource type as unknown.
+        .own => .{ .own = std.math.maxInt(u32) },
+        .borrow => .{ .borrow = std.math.maxInt(u32) },
+        // `.future`, `.stream` and `.error_context` are i32-shaped.
         else => vt,
     };
 }

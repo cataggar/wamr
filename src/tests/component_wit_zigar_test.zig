@@ -625,16 +625,11 @@ test "#1134: benchmark comptime CanonLift vs dynamic InterfaceValue host dispatc
     const t2 = std.Io.Clock.Timestamp.now(io, .awake);
     i = 0;
     while (i < iterations) : (i += 1) {
-        const rec_td = reg.get(0).?.record;
-        const rec_vals = try allocator.alloc(abi.InterfaceValue, rec_td.fields.len);
-        defer allocator.free(rec_vals);
-        rec_vals[0] = try abi.liftFlat(&.{@truncate(flat_args[0])}, rec_td.fields[0].type);
-        rec_vals[1] = try abi.liftFlat(&.{@truncate(flat_args[1])}, rec_td.fields[1].type);
-        rec_vals[2] = try abi.liftFlat(&.{ @truncate(flat_args[2]), @truncate(flat_args[2] >> 32) }, rec_td.fields[2].type);
         const dyn_args = try allocator.alloc(abi.InterfaceValue, 2);
         defer allocator.free(dyn_args);
-        dyn_args[0] = .{ .record_val = rec_vals };
-        dyn_args[1] = try abi.liftFlat(&.{@truncate(flat_args[3])}, .s32);
+        var lift = wamr.component_lift.Lift{ .registry = reg, .memory = null, .allocator = allocator };
+        try lift.flatList(&.{ .{ .record = 0 }, .s32 }, &flat_args, dyn_args);
+        defer for (dyn_args) |arg| arg.deinit(allocator);
         var dyn_results = [_]abi.InterfaceValue{.{ .s64 = 0 }};
         try adapter.call(null, &comp_inst, dyn_args, &dyn_results, allocator);
         var core_out: [2]u32 = undefined;

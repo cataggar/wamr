@@ -13,11 +13,8 @@
 ;; `unreachable executed at adapter line 2335: host exit implementation
 ;; didn't exit!` defensive assertion SIGSEGV'd the host (exit 139).
 ;;
-;; After the fix, the dispatcher reads
-;; `wasi_cli_adapter.takePendingWasiExitCode()` (pinned by `cliExit` /
-;; `cliExitWithCode` immediately before they raise `error.WasiExit`) and
-;; calls `std.process.exit` directly — mirroring the existing
-;; `aotProcExit` precedent at `src/runtime/aot/host_bridge.zig:464`.
+;; After the fix, the exit ends the guest call and `runLoadedComponent` returns
+;; the exit code of the adapter.
 ;;
 ;; Why discriminant 1 and not 7: `wasi:cli/exit.exit` takes a
 ;; `result<_, _>` — there's no payload-typed exit code, just the

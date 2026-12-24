@@ -840,6 +840,9 @@ pub const Component = struct {
     /// `CompoundNeedsRegistry`. Empty when the component was
     /// constructed without a loader (hand-authored fixtures).
     alias_type_slot: []const ?u32 = &.{},
+    /// For each slot of the type index space, which resource type it names. See
+    /// `resource_types.zig`. Empty if the component was constructed without a loader.
+    resource_ids: []const u64 = &.{},
 };
 
 /// A single contributor to the core-func index space.

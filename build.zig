@@ -1898,6 +1898,10 @@ pub fn build(b: *std.Build) void {
         "Run lazy-JIT unit, smoke, and regression tests",
     );
     test_lazy_jit_step.dependOn(&run_exe_unit_tests.step);
+    const cross_core_trap_step = b.step(
+        "test-cross-core-trap",
+        "Test traps behind imports of other core modules",
+    );
 
     const test_cwasm_cache_step = b.step(
         "test-cwasm-cache",
@@ -2176,6 +2180,39 @@ pub fn build(b: *std.Build) void {
             run.step.dependOn(b.getInstallStep());
             run.expectExitCode(f.expected_exit);
             test_step.dependOn(&run.step);
+        }
+    }
+
+    // A trap, a failed import or an exit behind another core module must reach the
+    // CLI: the message of the innermost cause and the exit code.
+    if (aot_executable_target and target.result.os.tag != .windows) {
+        const fixtures = [_]struct { name: []const u8, exit_code: u8 = 1, message: ?[]const u8 = null }{
+            .{ .name = "run-divide.wasm", .message = "integer divide by zero" },
+            .{ .name = "run-unlinked.wasm", .message = "import 'a.f' failed" },
+            .{ .name = "run-exit.wasm", .exit_code = 7 },
+        };
+        for (fixtures) |f| {
+            const file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}", .{f.name}));
+            const aot_run = b.addRunArtifact(wamrc);
+            aot_run.addArgs(&.{ "run", "-o" });
+            _ = aot_run.addOutputFileArg(b.fmt("{s}.cwasm", .{f.name}));
+            aot_run.addFileArg(file);
+            @import("build/environment.zig").setPath(aot_run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+            aot_run.step.dependOn(b.getInstallStep());
+            aot_run.expectExitCode(f.exit_code);
+            if (f.message) |message| aot_run.expectStdErrMatch(message);
+            test_step.dependOn(&aot_run.step);
+            cross_core_trap_step.dependOn(&aot_run.step);
+            if (jit) {
+                const jit_run = b.addRunArtifact(exe);
+                jit_run.addArg("run");
+                jit_run.addFileArg(file);
+                jit_run.expectExitCode(f.exit_code);
+                if (f.message) |message| jit_run.expectStdErrMatch(message);
+                test_step.dependOn(&jit_run.step);
+                test_jit_step.dependOn(&jit_run.step);
+                cross_core_trap_step.dependOn(&jit_run.step);
+            }
         }
     }
 
@@ -2687,6 +2724,36 @@ pub fn build(b: *std.Build) void {
     });
     const run_component_aot_canonlift_tests = b.addRunArtifact(component_aot_canonlift_tests);
     test_step.dependOn(&run_component_aot_canonlift_tests.step);
+
+    // A trap behind an import of another core module or component.
+    const cross_core_trap_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cross_core_trap_test.zig"),
+        .target = target,
+        // The self-hosted x86_64 backend cannot assemble v128_call.zig, so
+        // Debug builds need LLVM too.
+        .optimize = .safe,
+    });
+    cross_core_trap_module.addImport("wamr", lib_module);
+    for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async", "exit", "start-exit", "run-exit", "values", "resources", "poll", "cancel", "thread" }) |name| {
+        cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}", .{name}), .{
+            .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.wasm", .{name})),
+        });
+    }
+    for ([_][]const u8{ "values", "resources" }) |name| {
+        cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}_table", .{name}), .{
+            .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.txt", .{name})),
+        });
+    }
+    const run_cross_core_trap_tests = b.addRunArtifact(b.addTest(.{ .root_module = cross_core_trap_module }));
+    test_step.dependOn(&run_cross_core_trap_tests.step);
+    test_jit_step.dependOn(&run_cross_core_trap_tests.step);
+    test_lazy_jit_step.dependOn(&run_cross_core_trap_tests.step);
+    cross_core_trap_step.dependOn(&run_cross_core_trap_tests.step);
+    // Cancelling a task only interrupts a guest in these builds.
+    if (lib_wasi_threads) {
+        aot_thread_spawn_step.dependOn(&run_cross_core_trap_tests.step);
+        thread_lifecycle_test_step.dependOn(&run_cross_core_trap_tests.step);
+    }
 
     // WASI v0.3.3 cumulative component conformance suite (map<K, V>,
     // implements/@external-id, wasi:http/filter@0.3.3, wasi:clocks/timezone@0.3.3,

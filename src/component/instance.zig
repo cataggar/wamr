@@ -10,6 +10,7 @@ const core_types = @import("../runtime/common/types.zig");
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const executor_mod = @import("executor.zig");
 const indexspace = @import("indexspace.zig");
+const resource_types = @import("resource_types.zig");
 const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
 const core_backend = @import("core_backend.zig");
@@ -287,6 +288,7 @@ pub const InterfaceValue = @import("canonical_abi.zig").InterfaceValue;
 /// follows the standard canonical-ABI convention: the callee allocates
 /// into `allocator`; the trampoline that invoked the host func owns the
 /// resulting values and is responsible for lifting them back into core memory.
+/// It frees `args` too, so results must not refer to what the arguments own.
 pub const HostFunc = struct {
     /// Opaque context pointer forwarded to `call`.
     context: ?*anyopaque = null,
@@ -558,6 +560,7 @@ pub const ComponentInstance = struct {
     /// silently assumed resource indices were dense over locally declared
     /// resources) no longer corrupts on aliased or imported resources.
     resource_tables: ResourceTableRegistry,
+    handles: @import("handles.zig").Handles = .{},
     /// Exported functions (component-level func index → core func index + instance).
     exported_funcs: std.StringHashMapUnmanaged(ExportedFunc),
     /// Resolved imports keyed by import name.
@@ -663,6 +666,9 @@ pub const ComponentInstance = struct {
     /// `deinit()` path. `ComponentInstance.deinit` walks this slice
     /// before tearing down its own state. (Issue #355.)
     sub_instances: []?*ComponentInstance = &.{},
+    parent: ?*ComponentInstance = null,
+    /// Set on the outermost component, see `markTrapped`.
+    trapped: std.atomic.Value(bool) = .init(false),
     /// Forwarding-`HostFunc` contexts owned by THIS instance — i.e. the
     /// instance whose `imports` map borrows them. Created during
     /// `linkImports` when wiring sub-component imports back to a parent
@@ -793,7 +799,8 @@ pub const ComponentInstance = struct {
     /// rebind to the freshly-released ephemeral port. The hook
     /// receives the same `(resource_idx, handle)` pair the canon
     /// builtin was invoked with so the adapter can route to the
-    /// correct per-type cleanup. (#575)
+    /// correct per-type cleanup. (#575) Not called for a borrowed
+    /// handle, nor for a resource that the component itself defines.
     on_resource_drop: ?*const fn (
         ctx: ?*anyopaque,
         ci: *ComponentInstance,
@@ -1291,6 +1298,20 @@ pub const ComponentInstance = struct {
         }
     }
 
+    /// Guest code stopped in the middle of a call (see `CallFrame.guestEntered`), so no
+    /// component of the tree may be entered again. The embedder has to instantiate it anew.
+    pub fn markTrapped(self: *const ComponentInstance) void {
+        @constCast(self.outermost()).trapped.store(true, .release);
+    }
+
+    pub fn hasTrapped(self: *const ComponentInstance) bool {
+        return self.outermost().trapped.load(.acquire);
+    }
+
+    fn outermost(self: *const ComponentInstance) *const ComponentInstance {
+        return if (self.parent) |parent| parent.outermost() else self;
+    }
+
     pub fn isSandboxCancelled(self: *const ComponentInstance) bool {
         return self.sandbox_cancelled.load(.acquire);
     }
@@ -1309,9 +1330,9 @@ pub const ComponentInstance = struct {
         }
     }
 
-    /// Signal cooperative cancellation to all AOT cores in this component tree.
-    /// Does not call `thread_manager.signalTrap()` because that permanently
-    /// poisons long-lived `wamr serve` instances for subsequent requests.
+    /// Stop the guest calls of all AOT cores in this component tree. A call that this
+    /// stops counts as a trap. The request does not: if it comes too late, the instance
+    /// stays usable after `clearSandboxCancel`, which `signalTrap()` would prevent.
     pub fn requestSandboxCancel(self: *ComponentInstance) void {
         self.sandbox_cancelled.store(true, .release);
         for (self.core_instances) |entry| {
@@ -1620,15 +1641,8 @@ pub const ComponentInstance = struct {
         return null;
     }
 
-    /// AOT analogue of `reallocOwner`. Walks `core_instances` looking
-    /// for an `aot_inst` that exports `cabi_realloc`. Required because
-    /// fully-precompiled components have no interp `module_inst` on any
-    /// `core_instances` entry, and `hostAllocGuest`'s interp fallback
-    /// otherwise returns null — surfacing as `error.IoError` from
-    /// `getEnvironment` / `read-via-stream` / any other adapter that
-    /// must materialise a host-built `list` / `string` into guest
-    /// memory before lowering. Pairs with the canon-lower-aot
-    /// dispatcher widening in this PR (issue #707).
+    /// AOT analogue of `reallocOwner`. Fully precompiled components have no
+    /// interpreter instance that could own `cabi_realloc` (issue #707).
     fn reallocOwnerAot(self: *const ComponentInstance) ?*aot_runtime.AotInstance {
         for (self.core_instances) |entry| {
             const ai = entry.aot_inst orelse continue;
@@ -1650,7 +1664,7 @@ pub const ComponentInstance = struct {
             defer env.destroy();
             var frame: executor.CallFrame = .{ .interp = executor.InterpFrame.init(env) };
             defer frame.deinit();
-            return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch null;
+            return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch self.reallocFailed(&frame);
         }
 
         if (self.realloc_env_owner != owner) {
@@ -1661,7 +1675,12 @@ pub const ComponentInstance = struct {
         const env = self.realloc_env orelse return null;
         var frame: executor.CallFrame = .{ .interp = executor.InterpFrame.init(env) };
         defer frame.deinit();
-        return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch null;
+        return executor.callRealloc(&frame, local_idx, 0, 0, alignment, size) catch self.reallocFailed(&frame);
+    }
+
+    fn reallocFailed(self: *const ComponentInstance, frame: *const call_frame_mod.CallFrame) ?u32 {
+        if (frame.guestEntered()) self.markTrapped();
+        return null;
     }
 
     pub const AcquiredCallEnv = struct {
@@ -1714,7 +1733,7 @@ pub const ComponentInstance = struct {
 
     /// Allocate `size` bytes inside the canonical guest linear memory
     /// (or the test_mem shim, if installed) aligned to `align_`. Returns
-    /// the guest-side pointer, or null on failure.
+    /// the guest-side pointer, or null on failure and after a trap.
     ///
     /// Used by host-side adapter callbacks that must materialize
     /// host-constructed lists / strings into guest memory before the
@@ -1722,6 +1741,7 @@ pub const ComponentInstance = struct {
     pub fn hostAllocGuest(self: *ComponentInstance, size: u32, align_: u32) ?u32 {
         _ = @atomicRmw(usize, &self.realloc_call_count, .Add, 1, .monotonic);
         if (self.test_mem) |tm| return tm.alloc(size, align_);
+        if (self.hasTrapped()) return null;
         const saved_may_leave = @atomicLoad(bool, &self.may_leave, .acquire);
         @atomicStore(bool, &self.may_leave, false, .release);
         defer @atomicStore(bool, &self.may_leave, saved_may_leave, .release);
@@ -1744,11 +1764,9 @@ pub const ComponentInstance = struct {
                             .aot = call_frame_mod.AotFrame.init(t.ai, self.allocator),
                         };
                         defer frame.deinit();
-                        return executor.callRealloc(&frame, t.local_idx, 0, 0, a, size) catch null;
+                        return executor.callRealloc(&frame, t.local_idx, 0, 0, a, size) catch self.reallocFailed(&frame);
                     },
-                    .interp => |t| {
-                        return self.callInterpRealloc(t.mi, t.local_idx, a, size);
-                    },
+                    .interp => |t| return self.callInterpRealloc(t.mi, t.local_idx, a, size),
                 }
             }
         }
@@ -1766,7 +1784,7 @@ pub const ComponentInstance = struct {
             const aot_call_frame = @import("call_frame.zig");
             var frame: executor.CallFrame = .{ .aot = aot_call_frame.AotFrame.init(ai, self.allocator) };
             defer frame.deinit();
-            return executor.callRealloc(&frame, CoreFuncIdxLocal.from(realloc_idx), 0, 0, a, size) catch null;
+            return executor.callRealloc(&frame, CoreFuncIdxLocal.from(realloc_idx), 0, 0, a, size) catch self.reallocFailed(&frame);
         }
         const realloc_owner = self.reallocOwner() orelse return null;
         const realloc_local = realloc_owner.getExportFunc("cabi_realloc") orelse return null;
@@ -1840,7 +1858,7 @@ pub const ComponentInstance = struct {
 
     /// Test-only: enable a backing `TestGuestMem` so `hostAllocGuest`,
     /// `hostAllocAndWrite`, `writableGuestBytes`, and `readGuestBytes`
-    /// operate on a self-contained buffer. Sets `test_mem` and
+    /// operate on a self-contained buffer. Sets `test_mem`, `handles` and
     /// `allocator`; other fields are left untouched (callers using
     /// `var ci: ComponentInstance = undefined` keep their UB-on-read
     /// invariant for fields they don't initialize).
@@ -1849,6 +1867,7 @@ pub const ComponentInstance = struct {
         errdefer allocator.destroy(tm);
         tm.* = try TestGuestMem.init(allocator, size);
         self.test_mem = tm;
+        self.handles = .{};
         self.allocator = allocator;
     }
 
@@ -2255,18 +2274,9 @@ pub const ComponentInstance = struct {
                             // registry to the forwarding ctx as-is, the cross-
                             // memory rewriter's `valTypeHasPtrLen` walks the
                             // outer indexspace at the local index and gets back
-                            // garbage (e.g. the keyvault repro's tcgc.compile
-                            // result type — `result<string,string>` — resolved
-                            // through the OUTER registry to an `.instance`
-                            // TypeDef and `needs_rewrite` came back `false`).
-                            // That caused the lifted string ptr — which points
-                            // into TCGC's 31 MiB memory — to never get
-                            // translated into the caller's (codegen-cli's)
-                            // 22 MiB memory; canon-lift validation then tripped
-                            // and the AOT dispatcher returned a sentinel that
-                            // the guest tried to JSON.parse as a `len`, leading
-                            // to the `unreachable` crash. (#743 / sibling of
-                            // #719 / #729 — same instance-type-local index bug.)
+                            // garbage, so a lifted string ptr into the callee's
+                            // memory was not translated into the caller's
+                            // (#743 / sibling of #719 / #729).
                             //
                             // Build a per-trampoline extension that materializes
                             // the instance body's local type space at an absolute
@@ -2481,6 +2491,7 @@ pub const ComponentInstance = struct {
     fn runDeferredCoreStarts(self: *ComponentInstance) !void {
         const inst_mod = @import("../runtime/interpreter/instance.zig");
         const interp = @import("../runtime/interpreter/interp.zig");
+        errdefer self.markTrapped();
         defer self.pending_core_starts.clearRetainingCapacity();
         defer self.pending_aot_starts.clearRetainingCapacity();
 
@@ -2490,7 +2501,7 @@ pub const ComponentInstance = struct {
             defer env.destroy();
             interp.executeFunction(env, start_idx) catch {
                 if (env.host_trap) |ht| {
-                    std.debug.print(
+                    if (!std.mem.eql(u8, ht.err_name, "WasiExit")) std.debug.print(
                         "[component init trap] core_func_idx={d} import='{s}.{s}' stage={s} error={s}\n",
                         .{ ht.core_func_idx, ht.import_module_name, ht.import_field_name, @tagName(ht.stage), ht.err_name },
                     );
@@ -2501,9 +2512,9 @@ pub const ComponentInstance = struct {
 
         for (self.pending_aot_starts.items) |entry| {
             aot_runtime.callFunc(entry.inst, entry.start_idx, void) catch |err| {
-                std.debug.print(
+                if (err != error.WasmTrap or aot_runtime.lastTrapReason(entry.inst) != .guest_exit) std.debug.print(
                     "[component init trap] aot start_func={d} error={s}\n",
-                    .{ entry.start_idx, @errorName(err) },
+                    .{ entry.start_idx, if (err == error.WasmTrap) aot_runtime.trapReasonText(aot_runtime.lastTrapReason(entry.inst)) else @errorName(err) },
                 );
                 return inst_mod.InstantiationError.StartFunctionFailed;
             };
@@ -2513,28 +2524,24 @@ pub const ComponentInstance = struct {
     /// Execute the component's start function if one is defined and not yet run.
     pub fn executeStart(self: *ComponentInstance) !void {
         if (self.started) return;
+        if (self.hasTrapped()) return error.CannotEnterInstance;
         self.started = true;
 
         const start = self.component.start orelse return;
 
-        // The start function references a canon index which should be
-        // a canon lift that we've already mapped to an exported func.
-        // Walk exports to find the matching canon func.
-        if (start.func_idx < self.component.canons.len) {
-            const canon = self.component.canons[start.func_idx];
-            switch (canon) {
-                .lift => |lift| {
-                    if (self.core_instances.len > 0) {
-                        if (self.core_instances[0].module_inst) |mod_inst| {
-                            const interp = @import("../runtime/interpreter/interp.zig");
-                            const env = ExecEnv.create(mod_inst, 8192, self.allocator) catch return;
-                            defer env.destroy();
-                            interp.executeFunction(env, lift.core_func_idx) catch return;
-                        }
-                    }
-                },
-                else => {},
-            }
+        // The start function references a canon index, which should be a canon lift.
+        if (start.func_idx >= self.component.canons.len or self.core_instances.len == 0) return;
+        switch (self.component.canons[start.func_idx]) {
+            .lift => |lift| if (self.core_instances[0].module_inst) |mod_inst| {
+                const interp = @import("../runtime/interpreter/interp.zig");
+                const env = ExecEnv.create(mod_inst, 8192, self.allocator) catch return;
+                defer env.destroy();
+                interp.executeFunction(env, lift.core_func_idx) catch {
+                    self.markTrapped();
+                    return error.StartFunctionFailed;
+                };
+            },
+            else => {},
         }
     }
 
@@ -2580,6 +2587,7 @@ pub const ComponentInstance = struct {
         self.synthetic_host_instances.deinit(self.allocator);
 
         self.resource_tables.deinit();
+        self.handles.deinit(self.allocator);
 
         // Unlink every public async handle first; stable nodes defer their
         // exact-once destructors until the final in-flight lease releases.
@@ -3448,6 +3456,7 @@ pub fn instantiateWithOptions(
                                     .lower_opts = executor_mod.LowerOptions.fromOpts(lower.opts),
                                     .extended_types = ext.extension_types,
                                     .extended_indexspace = ext.extension_indexspace,
+                                    .extended_resource_ids = resource_types.collectForFunction(allocator, component, lower.func_idx, rft.decls) catch &.{},
                                     .is_async_func = ft.is_async,
                                 };
                                 inst.trampoline_ctxs.append(allocator, ctx_ptr) catch {
@@ -3735,18 +3744,12 @@ pub fn instantiateWithOptions(
                         // path keeps handling them.
                         continue;
                     }
-                    // Propagate the parent's instantiation options
-                    // (precompiled_cores, aot_only) into the sub-
-                    // component so composed components produced by
-                    // `wabt component compose -d` — whose actual cores
-                    // live inside nested sub-components — pick up the
-                    // precompiled artifacts that `wamr run` emits for
-                    // them. `PrecompiledCore.component` scopes each
-                    // entry to a specific (sub-)component pointer so
-                    // sibling sub-components don't collide on shared
-                    // local `module_idx` values. (#662 phase D)
+                    // `PrecompiledCore.component` scopes the entries of
+                    // `precompiled_cores` to one (sub-)component each, so
+                    // siblings do not collide on `module_idx`. (#662 phase D)
                     subs[i] = instantiateWithOptions(subcomp, allocator, inst.options) catch
                         return error.SubComponentInstantiateFailed;
+                    subs[i].?.parent = inst;
                 },
             }
         }
@@ -4878,6 +4881,7 @@ fn buildLoweredComponentTrampolineCtx(
         .lower_opts = executor_mod.LowerOptions.fromOpts(lower.opts),
         .extended_types = ext.extension_types,
         .extended_indexspace = ext.extension_indexspace,
+        .extended_resource_ids = try resource_types.collectForFunction(allocator, component, lower.func_idx, rft.decls),
         .is_async_func = ft.is_async,
     };
     ext_owned_by_ctx = true;
@@ -4955,10 +4959,7 @@ fn installCanonLowerBackedCrossInstanceThunk(
     const ft = module.func_types[imp.func_type_idx];
 
     const canonical_abi = @import("canonical_abi.zig");
-    const registry = if (ctx_ptr.extended_types.len > 0)
-        canonical_abi.TypeRegistry.fromExtended(ctx_ptr.comp_inst.component, ctx_ptr.extended_types, ctx_ptr.extended_indexspace)
-    else
-        canonical_abi.TypeRegistry.init(ctx_ptr.comp_inst.component);
+    const registry = ctx_ptr.typeRegistry();
     var flat_result_count: u32 = 0;
     for (ctx_ptr.result_types) |rt| flat_result_count += canonical_abi.flattenCount(registry, rt);
     const is_async_lower = ctx_ptr.lower_opts.is_async or ctx_ptr.is_async_func;
@@ -5201,13 +5202,10 @@ fn rewriteInstanceTypeValType(decls: []const ctypes.Decl, vt: ctypes.ValType) ct
 /// `base` is the offset where the extension starts in the absolute
 /// indexspace (i.e. `component.type_indexspace.len`, or `types.len` when
 /// the component has no indexspace).
-///
-/// Resource handle indices (`.own` / `.borrow`) carry resource identity
-/// rather than structural type info and are left unchanged.
 fn rewriteValTypeAbsolute(base: u32, vt: ctypes.ValType) ctypes.ValType {
     return switch (vt) {
-        // Resource identity: do not rewrite.
-        .own, .borrow => vt,
+        .own => |i| .{ .own = base + i },
+        .borrow => |i| .{ .borrow = base + i },
         // Structural compound refs: rebase index into extension.
         .record => |i| .{ .record = base + i },
         .variant => |i| .{ .variant = base + i },
@@ -5448,10 +5446,8 @@ fn buildInstanceTypeExtension(
             //     `CompoundNeedsRegistry` (issue #310, e.g. TinyGo
             //     `_initialize` calling `wasi:clocks/wall-clock.now`
             //     whose result type is `(export "datetime" (type (eq 0)))`).
-            //   * `.sub_resource`: introduces a fresh resource type.
-            //     Resource handles (`.own`/`.borrow`) push i32 directly
-            //     without consulting the registry, so leaving this null
-            //     is correct.
+            //   * `.sub_resource`: introduces a fresh resource type, which
+            //     `extended_resource_ids` names.
             switch (e.desc.type) {
                 .eq => |target| {
                     // The .eq target must be a prior slot (type indexspace

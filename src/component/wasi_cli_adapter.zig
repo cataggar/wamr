@@ -43,10 +43,12 @@ const ctypes = @import("types.zig");
 const abi = @import("canonical_abi.zig");
 const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
+const HttpInstance = @import("http_instance.zig").HttpInstance;
 const core_backend = @import("core_backend.zig");
 const debugAotEnabled = core_backend.debugAotEnabled;
 const adapter_resource = @import("../shared/adapter_resource.zig");
 const stable_resource = @import("../shared/stable_resource.zig");
+const aot_runtime = @import("../runtime/aot/runtime.zig");
 const execution_context = @import("../runtime/common/execution_context.zig");
 const timeout_watchdog = @import("../runtime/common/timeout_watchdog.zig");
 const task_cancellation = @import("../runtime/common/task_cancellation.zig");
@@ -56,50 +58,6 @@ pub const keyvalue_persistence = @import("keyvalue_persistence.zig");
 pub const http2 = @import("http2.zig");
 
 const tls = @import("tls");
-
-// ── Pending `wasi:cli/exit` code handoff to the AOT dispatcher (#760) ───────
-//
-// `WasiCliAdapter.cliExit` / `.cliExitWithCode` raise `error.WasiExit` after
-// stashing the requested exit code on `self.exit_code`. Under the
-// interpreter that error unwinds Zig-style to `runLoadedComponent`'s catch
-// arm, which reads `adapter.exit_code` and returns a normal `RunOutcome`.
-//
-// Under the AOT host-import dispatchers
-// (`executor.wamrAotDispatchComponentTrampoline{,Aot}`) the C calling
-// convention can't propagate a Zig error back to the AOT codegen caller —
-// historically the catch arm returned `status=1` and `genericDispatcher`
-// wrote the post-#714 `0xdeaddeaddeaddead` sentinel into the guest's
-// return slot. The wit-bindgen-generated `wasi:cli/exit.exit` lift then
-// saw a value where the call was supposed to have unwound, tripping
-// `unreachable executed at adapter line 2335: host exit implementation
-// didn't exit!` in the WASIp1 → preview2 adapter and SIGSEGV'ing the host.
-//
-// Fix: `cliExit` / `cliExitWithCode` pin the code in this thread-local
-// before returning; the AOT dispatcher reads (and clears) it on
-// `error.WasiExit` and calls `std.process.exit` directly. Raw-WASIp1
-// `aotProcExit` instead unwinds through the call-local trap state when one is
-// armed, so its parent-owned thread group can be joined before the CLI exits.
-//
-// Thread-local so multi-instance / multi-thread embeddings stay isolated.
-// Use `recordPendingWasiExit` / `takePendingWasiExitCode` rather than
-// touching the variable directly so a future raiser of `error.WasiExit`
-// can't forget the wiring (rubber-duck #3).
-pub threadlocal var pending_wasi_exit_code: ?u32 = null;
-
-/// Pin the exit code a `cliExit` / `cliExitWithCode` caller wants the AOT
-/// dispatcher to surface as the host process exit code. Always called
-/// *immediately* before returning `error.WasiExit`.
-pub fn recordPendingWasiExit(code: u32) void {
-    pending_wasi_exit_code = code;
-}
-
-/// Read and clear the pinned exit code. The clear is what keeps stale TLS
-/// from one test or one nested run leaking into the next.
-pub fn takePendingWasiExitCode() ?u32 {
-    const code = pending_wasi_exit_code;
-    pending_wasi_exit_code = null;
-    return code;
-}
 
 // ── Local TypeDef table for hand-lowered list<compound> shapes (#402) ───────
 //
@@ -9849,7 +9807,7 @@ pub const WasiCliAdapter = struct {
     }
 
     /// Register `wasi:cli/exit`. `exit` and `exit-with-code` set
-    /// `self.exit_code` and surface as `error.Trap`; `runLoadedComponent`
+    /// `self.exit_code` and surface as `error.WasiExit`; `runLoadedComponent`
     /// translates that into a normal `RunOutcome` carrying the code.
     pub fn populateWasiCliExit(
         self: *WasiCliAdapter,
@@ -10915,7 +10873,7 @@ pub const WasiCliAdapter = struct {
                 errdefer allocator.free(handles);
                 for (handles, 0..) |*handle, i| {
                     const off = i * 4;
-                    handle.* = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                    handle.* = abi.decodeResourceWireAbi(std.mem.readInt(u32, bytes[off..][0..4], .little));
                 }
                 break :blk handles;
             },
@@ -11014,9 +10972,8 @@ pub const WasiCliAdapter = struct {
         const handles = try self.readPollableHandlesFromArg(ci, args[0], allocator);
         defer allocator.free(handles);
 
-        if (handles.len > 0) {
-            try self.blockUntilAnyReady(handles);
-        }
+        if (handles.len == 0) return error.EmptyPollList;
+        try self.blockUntilAnyReady(handles);
         const ready = try self.readyPollableIndices(handles, allocator);
         defer allocator.free(ready);
         results[0] = try lowerReadyIndexList(ci, ready, allocator);
@@ -14183,9 +14140,17 @@ pub const WasiCliAdapter = struct {
         results[0] = .{ .handle = handle };
     }
 
+    fn endGuest(self: *WasiCliAdapter, code: u32) error{WasiExit} {
+        self.exit_state_claim.acquire();
+        self.exit_code = code;
+        self.exit_state_claim.release();
+        aot_runtime.exitUnlessTrapsUnwind(@truncate(code));
+        return error.WasiExit;
+    }
+
     /// `wasi:cli/exit.exit: (result<_, _>) -> ()`. The arg is a
     /// `result<_, _>` discriminant where `0` (ok) → exit 0, `1` (err) →
-    /// exit 1. Sets `self.exit_code` then traps so the run unwinds.
+    /// exit 1. Sets `self.exit_code`, then fails so that the guest call ends.
     fn cliExit(
         ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
@@ -14198,18 +14163,7 @@ pub const WasiCliAdapter = struct {
             .result_val => |rv| if (rv.is_ok) @as(u32, 0) else 1,
             else => 0,
         } else 0;
-        self.exit_state_claim.acquire();
-        self.exit_code = code;
-        self.exit_state_claim.release();
-        // #760: pin the code in TLS so the AOT host-import dispatcher
-        // can call `std.process.exit(code)` on this `error.WasiExit`
-        // rather than writing the post-#714 sentinel into the guest's
-        // return slot (which causes the wit-bindgen WASIp1 adapter to
-        // trip its "host exit implementation didn't exit!" assertion).
-        // The interpreter path is unchanged — it keeps reading
-        // `self.exit_code` from `runLoadedComponent`'s catch arm.
-        recordPendingWasiExit(code);
-        return error.WasiExit;
+        return self.endGuest(code);
     }
 
     /// `wasi:cli/exit.exit-with-code: (u8) -> ()`. Sets the exit code
@@ -14229,12 +14183,7 @@ pub const WasiCliAdapter = struct {
             .u64 => |v| @truncate(v),
             else => 0,
         } else 0;
-        self.exit_state_claim.acquire();
-        self.exit_code = code;
-        self.exit_state_claim.release();
-        // #760: see `cliExit` above for the TLS handoff rationale.
-        recordPendingWasiExit(code);
-        return error.WasiExit;
+        return self.endGuest(code);
     }
 
     /// `wasi:cli/environment.get-environment: () -> list<tuple<string,string>>`.
@@ -22060,6 +22009,7 @@ pub const WasiCliAdapter = struct {
         allocator: Allocator,
     ) void {
         var future_lease = ci.futures.acquire(future_handle) orelse {
+            _ = ci.handles.takePending(future_handle);
             ci.allocator.free(payload_bytes);
             return;
         };
@@ -22067,6 +22017,7 @@ pub const WasiCliAdapter = struct {
         if (fut.async_lower_retptr) |retptr| {
             if (ci.writableGuestBytes(retptr, @intCast(payload_bytes.len))) |dst| {
                 @memcpy(dst, payload_bytes);
+                if (ci.handles.takePending(future_handle)) |result| result.receive(ci);
             }
         }
         if (fut.payload) |old| ci.allocator.free(old);
@@ -22087,6 +22038,7 @@ pub const WasiCliAdapter = struct {
         ci: *ComponentInstance,
         future_handle: u32,
     ) void {
+        _ = ci.handles.takePending(future_handle);
         var future_lease = ci.futures.acquire(future_handle) orelse return;
         const future = future_lease.value();
         future.state = .ready;
@@ -31213,9 +31165,22 @@ pub const WasiCliAdapter = struct {
         var peer_initial_window_size: i64 = http2.default_initial_window_size;
         var peer_max_frame_size: u24 = http2.default_max_frame_size;
         var last_client_stream_id: u31 = 0;
+        // The highest stream whose request was complete and went to the component.
+        var last_dispatched_stream_id: u31 = 0;
         var continuation_stream_id: ?u31 = null;
 
         while (true) {
+            // Only a request can trap the component.
+            if (last_dispatched_stream_id != 0 and ci.hasTrapped()) {
+                // The client may send the requests of all streams above the one in GOAWAY
+                // again. An incomplete request below it did not reach the component either,
+                // which only REFUSED_STREAM can say (RFC 9113 §6.8 and §8.7).
+                for (streams_map.keys()) |stream_id| {
+                    if (stream_id < last_dispatched_stream_id) self.sendHttp2RstStream(output, stream_id, .refused_stream);
+                }
+                self.sendHttp2Goaway(output, last_dispatched_stream_id, .internal_error, "component trapped");
+                return;
+            }
             const raw_frame = (reader.readHttp2Frame(
                 self.allocator,
                 http2.default_max_frame_size,
@@ -31471,6 +31436,7 @@ pub const WasiCliAdapter = struct {
                         if (st.end_stream_received) {
                             var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                             defer completed.deinit(self.allocator);
+                            last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                             self.dispatchHttp2CompletedStream(
                                 ci,
                                 handler_name,
@@ -31531,6 +31497,7 @@ pub const WasiCliAdapter = struct {
                         if (st.end_stream_received) {
                             var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                             defer completed.deinit(self.allocator);
+                            last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                             self.dispatchHttp2CompletedStream(
                                 ci,
                                 handler_name,
@@ -31583,6 +31550,7 @@ pub const WasiCliAdapter = struct {
                         st.end_stream_received = true;
                         var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                         defer completed.deinit(self.allocator);
+                        last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                         self.dispatchHttp2CompletedStream(
                             ci,
                             handler_name,
@@ -36205,11 +36173,11 @@ pub fn populateWasiProviders(
 /// `opts.aot_only = true` (set by `wamr run`) turns the legacy silent
 /// interp fallback into a typed `error.AotImportUnresolvable` instead
 /// (see issue #644).
-const ComponentWatchdogTarget = struct {
+pub const ComponentWatchdogTarget = struct {
     ci: *ComponentInstance,
     adapter: *WasiCliAdapter,
 
-    fn trigger(ctx: ?*anyopaque) void {
+    pub fn trigger(ctx: ?*anyopaque) void {
         const self: *ComponentWatchdogTarget = @ptrCast(@alignCast(ctx.?));
         self.adapter.sandbox_cancelled.store(true, .release);
         self.ci.requestSandboxCancel();
@@ -36302,6 +36270,7 @@ pub fn runLoadedComponent(
     inst.linkImports(providers) catch |err| switch (err) {
         error.StartFunctionFailed => {
             wd.stop();
+            if (adapter.exit_code) |code| return .{ .is_ok = code == 0, .exit_code = code };
             if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
             if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
             return error.StartTrapped;
@@ -36471,6 +36440,7 @@ pub fn runLoadedComponentP3(
     inst.linkImports(providers) catch |err| switch (err) {
         error.StartFunctionFailed => {
             wd.stop();
+            if (adapter.exit_code) |code| return .{ .is_ok = code == 0, .exit_code = code };
             if (wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
             if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
             return error.StartTrapped;
@@ -36902,74 +36872,19 @@ pub fn serveLoadedHttpComponent(
     if (serve_forever) blockHttpShutdownSignals();
     defer if (serve_forever) disarmHttpShutdown();
 
-    const inst = instance_mod.instantiateWithOptions(
-        component,
-        allocator,
-        opts,
-    ) catch |err| switch (err) {
-        error.AotImportUnresolvable => return error.AotImportUnresolvable,
-        error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
-        error.TableLimitExceeded => return error.TableLimitExceeded,
-        else => return error.InstantiateFailed,
-    };
-    defer inst.deinit();
-
-    if (options.request_fuel != null and !inst.allAotCoresFuelMetered()) return error.UnsupportedFuelArtifact;
-    if (options.request_timeout_ms != null and !inst.allAotCoresHaveCancelPoints()) return error.UnsupportedTimeoutArtifact;
     adapter.http_request_fuel = options.request_fuel;
     adapter.http_request_timeout_ms = options.request_timeout_ms;
-    inst.prepareSandboxRun(options.request_fuel);
-
-    var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
-    defer providers.deinit(adapter.allocator);
-
-    populateWasiProviders(adapter, component, &providers) catch return error.OutOfMemory;
-    {
-        adapter.sandbox_cancelled.store(false, .release);
-        adapter.sandbox_timeout_active.store(options.request_timeout_ms != null, .release);
-        inst.setSandboxTimeoutActive(options.request_timeout_ms != null);
-        var init_target = ComponentWatchdogTarget{ .ci = inst, .adapter = adapter };
-        var init_wd = timeout_watchdog.Watchdog.init(std.Io.Threaded.global_single_threaded.io());
-        init_wd.start(options.request_timeout_ms, ComponentWatchdogTarget.trigger, @ptrCast(&init_target), true) catch {
-            adapter.sandbox_timeout_active.store(false, .release);
-            inst.setSandboxTimeoutActive(false);
-            return error.OutOfMemory;
-        };
-        defer {
-            init_wd.stop();
-            adapter.sandbox_timeout_active.store(false, .release);
-            adapter.sandbox_cancelled.store(false, .release);
-            inst.clearSandboxCancel();
-        }
-        inst.linkImports(providers) catch |err| switch (err) {
-            error.StartFunctionFailed => {
-                init_wd.stop();
-                if (init_wd.didTimeout() or inst.lastSandboxTrapReason() == .timed_out) return error.ExecutionTimedOut;
-                if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
-                return error.StartTrapped;
-            },
-            else => return error.LinkFailed,
-        };
-    }
-
-    // Mirror the P3 cli/run path so `incoming-handler.handle` can use
-    // `wasi:clocks` timers / cancel propagation while servicing a
-    // request — the http-service fixture's handler does not exercise
-    // either today, but the wiring is essentially free and keeps the
-    // two dispatchers behaviourally aligned. (#570 / #551.)
-    inst.async_event_driver = &WasiCliAdapter.driveAsyncEvents;
-    inst.async_event_driver_ctx = adapter;
-    inst.async_cancel_driver = &WasiCliAdapter.cancelAllPendingTimers;
-    inst.async_future_drop_driver = &WasiCliAdapter.cancelPendingHttpFetchForFuture;
+    var served_instance = try HttpInstance.init(component, adapter, options, opts);
+    defer served_instance.deinit(adapter);
 
     // Prefer the P3 (`@0.3.x`) export when present; fall back to the
     // legacy 0.2 dispatch otherwise. The P3 path goes through
     // `serveOneHttpConnectionP3` → `dispatchHttpHandlerP3` (async-lifted
     // `result<response, error-code>`); the 0.2 path uses the
     // `response-outparam`-based ABI. (#570)
-    const handler_name_p3 = (try findHttpIncomingHandlerExportNameP3(component, inst, allocator));
+    const handler_name_p3 = (try findHttpIncomingHandlerExportNameP3(component, served_instance.inst, allocator));
     const handler_name = handler_name_p3 orelse
-        ((try findHttpIncomingHandlerExportName(component, inst, allocator)) orelse
+        ((try findHttpIncomingHandlerExportName(component, served_instance.inst, allocator)) orelse
             return error.NoIncomingHandlerExport);
     defer allocator.free(handler_name);
     const dispatch_p3 = handler_name_p3 != null;
@@ -37061,10 +36976,17 @@ pub fn serveLoadedHttpComponent(
         {
             defer accepted.close(io);
             if (dispatch_p3) {
-                serveOneHttpConnectionP3(adapter, inst, handler_name, accepted, options.tls_config);
+                serveOneHttpConnectionP3(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
             } else {
-                serveOneHttpConnectionWithTls(adapter, inst, handler_name, accepted, options.tls_config);
+                serveOneHttpConnectionWithTls(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
             }
+        }
+        // Until there is a new instance, every request is answered with an error.
+        if (served_instance.inst.hasTrapped()) {
+            if (HttpInstance.init(component, adapter, options, opts)) |fresh| {
+                served_instance.deinit(adapter);
+                served_instance = fresh;
+            } else |err| std.log.warn("cannot replace the trapped component instance: {s}", .{@errorName(err)});
         }
         served += 1;
     }
@@ -37563,9 +37485,9 @@ test "WasiCliAdapter: hello-world fixture (cli/stdout + io/streams + run)" {
 
     // type 0: get-stdout : () -> own<output-stream>
     const t0_results: ctypes.FuncType.ResultList = .{ .unnamed = .{ .own = RES_TYPE_IDX } };
-    // type 1: write-and-flush : (own<output-stream>, list<u8>) -> result<_,_>
+    // type 1: write-and-flush : (borrow<output-stream>, list<u8>) -> result<_,_>
     const t1_params = [_]ctypes.NamedValType{
-        .{ .name = "this", .type = .{ .own = RES_TYPE_IDX } },
+        .{ .name = "this", .type = .{ .borrow = RES_TYPE_IDX } },
         .{ .name = "data", .type = .{ .list = 4 } }, // list type at type idx 4
     };
     // type 2: drop : (own<output-stream>) -> ()
@@ -37722,7 +37644,7 @@ test "runLoadedComponent: matches versioned WASI import names" {
 
     const RES_TYPE_IDX: u32 = 100;
     const t1_params = [_]ctypes.NamedValType{
-        .{ .name = "this", .type = .{ .own = RES_TYPE_IDX } },
+        .{ .name = "this", .type = .{ .borrow = RES_TYPE_IDX } },
         .{ .name = "data", .type = .{ .list = 4 } },
     };
     const t2_params = [_]ctypes.NamedValType{
@@ -38347,10 +38269,10 @@ test "wasi:io/poll.poll returns ready indices and drops pollables (#199)" {
     try ci.enableTestMem(testing.allocator, 4096);
     defer ci.disableTestMem();
 
-    // Build the list<u32> arg in test_mem (each pollable handle is u32).
+    // Build the list of handles in test_mem, as the guest has them.
     var arg_bytes: [8]u8 = undefined;
-    std.mem.writeInt(u32, arg_bytes[0..4], pending_handle, .little);
-    std.mem.writeInt(u32, arg_bytes[4..8], ready_handle, .little);
+    std.mem.writeInt(u32, arg_bytes[0..4], abi.encodeResourceWireAbi(pending_handle), .little);
+    std.mem.writeInt(u32, arg_bytes[4..8], abi.encodeResourceWireAbi(ready_handle), .little);
     const arg_ptr = ci.hostAllocAndWrite(&arg_bytes, 1) orelse return error.OutOfMemory;
     const args: [1]InterfaceValue = .{.{ .list = .{ .ptr = arg_ptr, .len = 2 } }};
     var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
@@ -38380,7 +38302,7 @@ test "wasi:io/poll.poll advances deterministic clock for timers (#199)" {
     defer ci.disableTestMem();
 
     var arg_bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, arg_bytes[0..4], timer_handle, .little);
+    std.mem.writeInt(u32, arg_bytes[0..4], abi.encodeResourceWireAbi(timer_handle), .little);
     const arg_ptr = ci.hostAllocAndWrite(&arg_bytes, 1) orelse return error.OutOfMemory;
     const args: [1]InterfaceValue = .{.{ .list = .{ .ptr = arg_ptr, .len = 1 } }};
     var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
@@ -51555,27 +51477,11 @@ test "populateWasiCliP3: cliExitWithCode(7) routes through P3 exit iface (#482)"
     const args: [1]InterfaceValue = .{.{ .u8 = 7 }};
     var ci: ComponentInstance = undefined;
 
-    // #760: reset the TLS so an earlier test (or a stale `recordPendingWasiExit`
-    // call from a prior cliExit invocation in this thread) can't fool the
-    // assertion below into thinking the call set it.
-    _ = takePendingWasiExitCode();
-    // And again on the way out so this test doesn't leave stale state
-    // for a sibling test in the same thread (rubber-duck #3).
-    defer _ = takePendingWasiExitCode();
-
     try testing.expectError(error.WasiExit, member.func.call.?(member.func.context, &ci, &args, &.{}, testing.allocator));
     try testing.expectEqual(@as(?u32, 7), adapter.exit_code);
-    // #760: the AOT host-import dispatcher reads the requested exit code
-    // from this TLS to drive `std.process.exit`; the historical bug was
-    // that `cliExitWithCode` only set `adapter.exit_code`, leaving the
-    // dispatcher to write a sentinel into the guest's return slot.
-    try testing.expectEqual(@as(?u32, 7), pending_wasi_exit_code);
 }
 
-// #760: companion coverage for the 0.2 / non-P3 `cliExit` (result-typed
-// arg form). Asserts both result discriminants pin the matching exit
-// code into the TLS the AOT host-import dispatcher consumes.
-test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" {
+test "wasi:cli/exit.exit records the exit code" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
@@ -51588,10 +51494,6 @@ test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" 
     const member = adapter.cli_exit_iface.members.get("exit") orelse return error.MissingMember;
     var ci: ComponentInstance = undefined;
 
-    // Drain any prior TLS pin so we can attribute observations to this test.
-    _ = takePendingWasiExitCode();
-    defer _ = takePendingWasiExitCode();
-
     // result<_, _>.ok → exit code 0.
     {
         const ok_args: [1]InterfaceValue = .{.{ .result_val = .{ .is_ok = true, .payload = null } }};
@@ -51600,11 +51502,7 @@ test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" 
             member.func.call.?(member.func.context, &ci, &ok_args, &.{}, testing.allocator),
         );
         try testing.expectEqual(@as(?u32, 0), adapter.exit_code);
-        try testing.expectEqual(@as(?u32, 0), pending_wasi_exit_code);
     }
-    // Drain between sub-cases — `takePendingWasiExitCode` clears, but
-    // we re-record below so the second assertion is meaningful.
-    _ = takePendingWasiExitCode();
 
     // result<_, _>.err → exit code 1.
     {
@@ -51614,20 +51512,7 @@ test "wasi:cli/exit.exit (0.2 result-typed) pins TLS for AOT dispatcher (#760)" 
             member.func.call.?(member.func.context, &ci, &err_args, &.{}, testing.allocator),
         );
         try testing.expectEqual(@as(?u32, 1), adapter.exit_code);
-        try testing.expectEqual(@as(?u32, 1), pending_wasi_exit_code);
     }
-}
-
-// #760: `takePendingWasiExitCode` must drain the TLS so it can't leak
-// across nested runs or sibling tests in the same thread.
-test "takePendingWasiExitCode drains the pinned code (#760)" {
-    const testing = std.testing;
-    _ = takePendingWasiExitCode(); // ensure clean entry
-    recordPendingWasiExit(42);
-    try testing.expectEqual(@as(?u32, 42), pending_wasi_exit_code);
-    try testing.expectEqual(@as(?u32, 42), takePendingWasiExitCode());
-    try testing.expectEqual(@as(?u32, null), pending_wasi_exit_code);
-    try testing.expectEqual(@as(?u32, null), takePendingWasiExitCode());
 }
 
 test "populateWasiCliP3: stdinReadViaStreamP3 attaches lazy host source (#482, #537)" {

@@ -275,12 +275,19 @@ pub fn trapMessageForInterpError(err: anyerror) []const u8 {
 
 pub fn trapMessageForAotError(reason: aot_runtime.TrapReason, err: anyerror) []const u8 {
     return switch (reason) {
+        inline .unreachable_or_invalid_table_use,
+        .integer_divide_by_zero,
+        .integer_overflow,
+        .invalid_conversion_to_integer,
+        .stack_overflow,
+        .host_import_failed,
+        => |tag| "wasm trap: " ++ comptime aot_runtime.trapReasonText(tag),
         .out_of_bounds_memory => "wasm trap: out of bounds memory access",
         .unaligned_atomic => "wasm trap: unaligned atomic",
         .fuel_exhausted => "wasm trap: fuel exhausted",
         .timed_out => "wasm trap: execution timed out",
         .uncaught_exception => "wasm trap: uncaught exception",
-        .unknown => switch (err) {
+        .unknown, .guest_exit => switch (err) {
             error.WasmTrap => "wasm trap",
             error.ArgCountMismatch => "argument count mismatch",
             error.InvalidArgType => "argument type mismatch",

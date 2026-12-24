@@ -256,6 +256,16 @@ pub fn printAotTrapError(
                 std.debug.print("error: fuel exhausted\n", .{});
                 return;
             },
+            .unreachable_or_invalid_table_use,
+            .integer_divide_by_zero,
+            .integer_overflow,
+            .invalid_conversion_to_integer,
+            .stack_overflow,
+            .host_import_failed,
+            => |reason| {
+                std.debug.print("Error: AOT execution failed: {s}\n", .{wamr.aot_runtime.trapReasonText(reason)});
+                return;
+            },
             .unaligned_atomic => {
                 std.debug.print("Error: AOT execution failed: UnalignedAtomicAccess\n", .{});
                 return;
@@ -268,7 +278,7 @@ pub fn printAotTrapError(
                 std.debug.print("Error: AOT execution failed: UncaughtException\n", .{});
                 return;
             },
-            .unknown => {},
+            .unknown, .guest_exit => {},
         }
     }
     std.debug.print("Error: AOT execution failed: {}\n", .{err});

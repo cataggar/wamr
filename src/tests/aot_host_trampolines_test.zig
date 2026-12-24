@@ -5,6 +5,9 @@ const executor = @import("../component/executor.zig");
 const instance = @import("../component/instance.zig");
 const ctypes = @import("../component/types.zig");
 const core_types = @import("../runtime/common/types.zig");
+const aot_compile = @import("../component/aot_compile.zig");
+const aot_loader = @import("../runtime/aot/loader.zig");
+const aot_runtime = @import("../runtime/aot/runtime.zig");
 
 const memory_core_wasm = [_]u8{
     0x00, 0x61, 0x73, 0x6d,
@@ -63,8 +66,44 @@ fn expectStoredPtrLen(mem: []const u8, offset: u32, expected_ptr: u32, expected_
     try std.testing.expectEqual(expected_len, std.mem.readInt(u32, mem[offset + 4 ..][0..4], .little));
 }
 
+/// Call `genericDispatcher(packed_id, ...)` from compiled code and expect it to
+/// end the guest call.
+fn expectImportEndsGuestCall(packed_id: u64) !void {
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    // (module (import "m" "f" (func $f (param i32) (result i64)))
+    //   (global $after (mut i32) (i32.const 0))
+    //   (func (export "run") (result i64) (call $f (i32.const 1)) (global.set $after (i32.const 1))))
+    const guest = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60,
+        0x01, 0x7f, 0x01, 0x7e, 0x60, 0x00, 0x01, 0x7e, 0x02, 0x07, 0x01, 0x01,
+        0x6d, 0x01, 0x66, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x06, 0x06, 0x01,
+        0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e,
+        0x00, 0x01, 0x0a, 0x0c, 0x01, 0x0a, 0x00, 0x41, 0x01, 0x10, 0x00, 0x41,
+        0x01, 0x24, 0x00, 0x0b,
+    };
+    const Import = struct {
+        threadlocal var id: u64 = 0;
+        fn call(vmctx: u64, arg: u64) callconv(.c) u64 {
+            return host_trampolines.genericDispatcher(id, vmctx, arg, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+    };
+    Import.id = packed_id;
+    const allocator = std.testing.allocator;
+    const cwasm = try aot_compile.compileCoreWasm(allocator, &guest, .{});
+    defer allocator.free(cwasm);
+    var module = try aot_loader.load(cwasm, allocator);
+    defer aot_loader.unload(&module, allocator);
+    const inst = try aot_runtime.instantiateWithOverridesAndLimits(&module, allocator, &.{}, &.{}, &.{}, &.{@ptrCast(&Import.call)}, &.{}, .{});
+    defer aot_runtime.destroy(inst);
+    try aot_runtime.mapCodeExecutable(inst);
+    var results: [1]aot_runtime.ScalarResult = undefined;
+    try std.testing.expectError(error.WasmTrap, aot_runtime.callFuncScalar(inst, 1, &.{}, &.{.i64}, &.{}, &results));
+    try std.testing.expectEqual(aot_runtime.TrapReason.host_import_failed, aot_runtime.lastTrapReason(inst));
+    try std.testing.expectEqual(@as(i32, 0), inst.globals[0].value.i32);
+}
+
 test "#648 phase 1: trampoline pool allocates mmap-backed stub slots" {
-    if (builtin.os.tag == .windows or (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     // Allocated up front: memory mapped after the pool is freed could land on
@@ -110,14 +149,8 @@ test "#648 phase 1: trampoline pool allocates mmap-backed stub slots" {
     try std.testing.expectEqual(@as(u32, 4), pool.next_slot);
     try std.testing.expectEqual(@as(u32, 22), pool.slots[1].canon_lower_idx);
     try std.testing.expectEqual(@intFromPtr(&fake_component_2), @intFromPtr(pool.slots[2].component_inst));
-    // Slot 3 was allocated via `allocSlot` (no ctx), so genericDispatcher
-    // hits the `entry.ctx orelse` arm and returns DISPATCH_FAILURE_SENTINEL
-    // (#708). Pre-708 this returned 0, which looked like a legitimate empty
-    // handle / zero-length value to the guest.
-    try std.testing.expectEqual(
-        host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(pool.packedSlot(3), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
-    );
+    // Slot 3 was allocated via `allocSlot`, which leaves its context null.
+    try expectImportEndsGuestCall(pool.packedSlot(3));
 
     pool.deinit(allocator);
     if (builtin.os.tag == .linux) {
@@ -528,8 +561,8 @@ test "#689: trampoline stub forwards 8 i32 args (cap)" {
 
 // --- #708: non-zero sentinel + loud state-machine warns ---
 
-test "#708: genericDispatcher returns sentinel on host-fn error" {
-    if (builtin.os.tag == .windows or (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)) return error.SkipZigTest;
+test "genericDispatcher ends the guest call on host-fn error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const Host = struct {
         fn failing(_: ?*anyopaque, _: *instance.ComponentInstance, _: []const instance.InterfaceValue, _: []instance.InterfaceValue, _: std.mem.Allocator) !void {
@@ -555,26 +588,15 @@ test "#708: genericDispatcher returns sentinel on host-fn error" {
     const lowered_results = [_]core_types.ValType{};
     _ = try pool.allocSlotWithCtx(@ptrCast(&ctx), .{ .param_types = &lowered_params, .result_types = &lowered_results });
 
-    // Pre-708 this collapsed to 0; the guest saw a legitimate-looking zero
-    // handle / length / discriminant and threaded the failure several more
-    // ops before crashing somewhere unrelated. Sentinel makes the first
-    // downstream use trip a wit-bindgen `unreachable` with a stack
-    // pointing at this import.
-    try std.testing.expectEqual(
-        host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(pool.packedSlot(0), 1, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    );
+    try expectImportEndsGuestCall(pool.packedSlot(0));
 }
 
-test "#708: genericDispatcher returns sentinel for an unregistered pool" {
-    try std.testing.expectEqual(
-        host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    );
+test "genericDispatcher ends the guest call for an unregistered pool" {
+    try expectImportEndsGuestCall(0);
 }
 
-test "#708: genericDispatcher returns sentinel for out-of-range slot index" {
-    if (builtin.os.tag == .windows or (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)) return error.SkipZigTest;
+test "genericDispatcher ends the guest call for an out-of-range slot index" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     var pool = try host_trampolines.TrampolinePool.init(std.testing.allocator);
     defer pool.deinit(std.testing.allocator);
@@ -583,10 +605,7 @@ test "#708: genericDispatcher returns sentinel for out-of-range slot index" {
     _ = try pool.allocSlot(@ptrCast(&dummy), 0);
 
     // Slot 7 was never allocated.
-    try std.testing.expectEqual(
-        host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(pool.packedSlot(7), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    );
+    try expectImportEndsGuestCall(pool.packedSlot(7));
 }
 
 test "AOT generic trampolines retain their owning pool" {
@@ -631,10 +650,7 @@ test "AOT generic trampolines retain their owning pool" {
         break :blk temporary.packedSlot(0);
     };
     const second_stub = try second.allocSlotWithCtx(@ptrCast(&second_ctx), sig);
-    try std.testing.expectEqual(
-        host_trampolines.DISPATCH_FAILURE_SENTINEL,
-        host_trampolines.genericDispatcher(stale, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    );
+    try expectImportEndsGuestCall(stale);
     const Stub = *const fn () callconv(.c) u64;
     if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) {
         try std.testing.expectEqual(@as(u64, 11), @as(Stub, @ptrCast(first_stub))());

@@ -3522,9 +3522,8 @@ pub fn callTypedExportByLocal(
     const cls = comptime classifyZigFn(FnType, lower_opts);
     const ZigReturn = CanonLower(FnType, opts).ZigReturn;
 
-    if (local.core_instance_idx >= owner_inst.core_instances.len) {
-        return error.FunctionNotFound;
-    }
+    if (owner_inst.hasTrapped()) return error.CannotEnterInstance;
+    if (local.core_instance_idx >= owner_inst.core_instances.len) return error.FunctionNotFound;
     const core_entry = owner_inst.core_instances[local.core_instance_idx];
 
     var default_mem_idx: u32 = 0;
@@ -3598,7 +3597,7 @@ pub fn callTypedExportByLocal(
         return error.FunctionNotFound;
     };
     defer frame.deinit();
-
+    errdefer if (frame.guestEntered()) owner_inst.markTrapped();
     var active_ctx_scope = if (acquired_call_env) |ace|
         ace.env.thread_context.enter()
     else if (core_entry.aot_inst) |ai|

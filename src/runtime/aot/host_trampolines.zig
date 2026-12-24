@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("../../platform/platform.zig");
 const core_types = @import("../common/types.zig");
+const aot_runtime = @import("runtime.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const page_size = std.heap.page_size_min;
@@ -56,12 +57,10 @@ pub const STUB_BYTES: usize = switch (builtin.cpu.arch) {
 ///   * This commit (#756): `4096` runtime-tunable.
 pub const DEFAULT_MAX_SLOTS: u32 = 4096;
 
-/// Comptime hard ceiling on per-pool slot count. Used to size the
-/// `g_dispatch_warn_once` fixed-bit-set (whose width must be
-/// comptime-known) and to guard against `--max-trampoline-slots
-/// 4000000000` accidents. Increase only when a real workload needs
-/// more than 64 K imports per component instance. The bit set
-/// itself is 8 KB at this size.
+/// Comptime hard ceiling on per-pool slot count. Guards against
+/// `--max-trampoline-slots 4000000000` accidents, and slot numbers must
+/// fit in `SlotId`. Increase only when a real workload needs more than
+/// 64 K imports per component instance.
 pub const MAX_SLOTS_HARD: u32 = 65536;
 
 /// Process-wide runtime cap, mutable so embedders / `wamr run`'s
@@ -91,28 +90,10 @@ pub const LoweredSig = struct {
 pub const DispatchResult = extern struct {
     status: u32,
     value: u64,
-    /// On `status != 0`, optional pointer to a `@errorName()` C string set
-    /// by the wrapper before returning. `genericDispatcher` surfaces it in
-    /// the one-shot per-slot warning so the underlying lift/lower failure
-    /// is visible in release builds without needing `WAMR_AOT_DEBUG=1`.
-    /// Issue #707.
+    /// On `status != 0`, an optional `@errorName()` or message that says why the
+    /// import failed. The dispatcher reports it before it traps the guest.
     err_name: ?[*:0]const u8 = null,
 };
-
-/// Sentinel u64 returned to the guest by `genericDispatcher` when a
-/// dispatcher arm reports `status != 0` (or when the slot-lookup
-/// state machine has hit an invariant violation). Chosen to be
-/// non-zero, non-aligned, and outside every plausible canon-ABI
-/// "small integer" range (handles, lengths, discriminants) so that
-/// the *first* downstream use in guest code trips a wit-bindgen
-/// `unreachable`, producing a stack trace pointing at the failing
-/// import. Returning `0` instead — which we did until #708 — looks
-/// like a legitimate empty handle / zero-length buffer / first
-/// discriminant arm, so the guest happily threads the failure
-/// through several more operations before crashing somewhere
-/// unrelated. Pair-with the per-slot warn-once line emitted by
-/// `genericDispatcher` for the operator-side context.
-pub const DISPATCH_FAILURE_SENTINEL: u64 = 0xDEAD_DEAD_DEAD_DEAD;
 
 extern fn wamrAotDispatchComponentTrampoline(
     ctx_opaque: *anyopaque,
@@ -343,55 +324,29 @@ pub const Slot = struct {
     direct_wide_fn: ?DirectCallbackWide = null,
 };
 
-// One-shot per-slot "silent zero" warning. The trampoline pool collapses
-// any non-zero dispatcher status into `return 0` to the guest so we don't
-// corrupt the caller's wasm return-slot stack (we have no way to raise a
-// trap from this calling convention). That mask is what historically hid
-// every `UnsupportedSignature` regression — see issues #687, #689, #691,
-// #707 — because the guest sees the dispatch as a successful zero-return
-// rather than a trap. To surface the failure without spamming stderr on
-// hot paths, warn at most once per `(slot)` site via a 256-bit set
-// (one bit per `MAX_SLOTS` entry). Released-build visible.
-// `ArrayBitSet` (not `IntegerBitSet`) because `MAX_SLOTS_HARD` is
-// 65536 bits = 8 KB — too wide for the single-integer backing
-// `IntegerBitSet` uses. The bit set is reset only at process start,
-// so the 8 KB resident cost is negligible.
-var g_dispatch_warn_once: std.bit_set.ArrayBitSet(usize, MAX_SLOTS) = .empty;
-var g_dispatch_warn_mutex: platform.Mutex = .init;
-
-fn warnOnce(slot: u32) bool {
-    if (slot >= MAX_SLOTS) return false;
-    g_dispatch_warn_mutex.lock();
-    defer g_dispatch_warn_mutex.unlock();
-    if (g_dispatch_warn_once.isSet(slot)) return false;
-    g_dispatch_warn_once.set(slot);
-    return true;
+/// End the guest call that is waiting for this import. An import that fails has
+/// no result, so the guest must not go on: a made-up value would reach its
+/// control flow and memory. A trap in guest code that the import ran ends the
+/// caller for the same reason; any other failure than `wasi:cli/exit` is reported
+/// here.
+fn trapGuest(packed_id: u64, kind: ?DispatchKind, err_name: ?[*:0]const u8) noreturn {
+    if (!aot_runtime.nestedCallTrapped()) {
+        const kind_name = if (kind) |k| @tagName(k) else "unknown";
+        const cause = if (err_name) |name| std.mem.span(name) else "unknown";
+        if (std.mem.eql(u8, cause, "WasiExit")) aot_runtime.trapFromImport(.guest_exit);
+        if (aot_runtime.activeImport(stubAddress(packed_id))) |import| {
+            std.log.warn("[aot dispatch] import '{s}.{s}' failed, trapping: kind={s} err={s}", .{ import.module_name, import.field_name, kind_name, cause });
+        } else {
+            std.log.warn("[aot dispatch] function behind slot {d} failed, trapping: kind={s} err={s}", .{ @as(SlotId, @bitCast(packed_id)).slot, kind_name, cause });
+        }
+    }
+    aot_runtime.trapFromImport(.host_import_failed);
 }
 
 pub fn genericDispatcher(packed_id: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) callconv(.c) u64 {
-    const slot: u16 = @truncate(packed_id);
-    const lookup = lookupSlot(packed_id);
-    if (!lookup.pool_found) {
-        std.log.warn(
-            "[aot dispatch] called with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
-            .{ slot, DISPATCH_FAILURE_SENTINEL },
-        );
-        return DISPATCH_FAILURE_SENTINEL;
-    }
-    const entry = lookup.entry orelse {
-        std.log.warn(
-            "[aot dispatch] slot={d} out of range (next_slot={d}); returning sentinel 0x{x:0>16}",
-            .{ slot, lookup.next_slot, DISPATCH_FAILURE_SENTINEL },
-        );
-        return DISPATCH_FAILURE_SENTINEL;
-    };
-    const ctx = entry.ctx orelse {
-        std.log.warn(
-            "[aot dispatch] slot={d} has null ctx (kind={s}); returning sentinel 0x{x:0>16}",
-            .{ slot, @tagName(entry.dispatch_kind), DISPATCH_FAILURE_SENTINEL },
-        );
-        return DISPATCH_FAILURE_SENTINEL;
-    };
+    aot_runtime.enterImportCall();
+    const entry = lookupSlot(packed_id) catch |err| trapGuest(packed_id, null, @errorName(err));
+    const ctx = entry.ctx orelse trapGuest(packed_id, entry.dispatch_kind, "null context");
     const dispatched = switch (entry.dispatch_kind) {
         .canon_lower => wamrAotDispatchComponentTrampoline(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .canon_lower_aot => wamrAotDispatchComponentTrampolineAot(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
@@ -407,23 +362,7 @@ pub fn genericDispatcher(packed_id: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4:
             DispatchResult{ .status = 1, .value = 0, .err_name = "null direct_callback".ptr },
         .direct_callback_wide => DispatchResult{ .status = 1, .value = 0, .err_name = "wide dispatcher routed through regular stub".ptr },
     };
-    if (dispatched.status != 0) {
-        // Surface the failure once per slot. The `trap_stub` kind is an
-        // explicit, expected trap path — it has already printed its own
-        // diagnostic and the slot pre-emptively means "this import is
-        // known-unbound", so no extra warning helps.
-        if (entry.dispatch_kind != .trap_stub and warnOnce(slot)) {
-            const err_str: []const u8 = if (dispatched.err_name) |p|
-                std.mem.span(p)
-            else
-                "(unknown — wrapper did not populate err_name)";
-            std.log.warn(
-                "[aot dispatch] slot={d} kind={s} status={d} err={s}: returning sentinel 0x{x:0>16} to guest (likely UnsupportedSignature in canon-lower/aot lift/lower path); set WAMR_AOT_DEBUG=1 for the underlying error.",
-                .{ slot, @tagName(entry.dispatch_kind), dispatched.status, err_str, DISPATCH_FAILURE_SENTINEL },
-            );
-        }
-        return DISPATCH_FAILURE_SENTINEL;
-    }
+    if (dispatched.status != 0) trapGuest(packed_id, entry.dispatch_kind, dispatched.err_name);
     return dispatched.value;
 }
 
@@ -449,39 +388,9 @@ pub fn genericDispatcherWide(
     a14: u64,
     a15: u64,
 ) callconv(.c) u64 {
-    const slot: u16 = @truncate(packed_id);
-    const lookup = lookupSlot(packed_id);
-    if (!lookup.pool_found) {
-        std.log.warn(
-            "[aot dispatch] wide call with no active TrampolinePool (slot={d}); returning sentinel 0x{x:0>16}",
-            .{ slot, DISPATCH_FAILURE_SENTINEL },
-        );
-        return DISPATCH_FAILURE_SENTINEL;
-    }
-    const entry = lookup.entry orelse {
-        std.log.warn(
-            "[aot dispatch] wide slot={d} out of range (next_slot={d}); returning sentinel 0x{x:0>16}",
-            .{ slot, lookup.next_slot, DISPATCH_FAILURE_SENTINEL },
-        );
-        return DISPATCH_FAILURE_SENTINEL;
-    };
-    const ctx = entry.ctx orelse {
-        std.log.warn(
-            "[aot dispatch] wide slot={d} has null ctx (kind={s}); returning sentinel 0x{x:0>16}",
-            .{ slot, @tagName(entry.dispatch_kind), DISPATCH_FAILURE_SENTINEL },
-        );
-        return DISPATCH_FAILURE_SENTINEL;
-    };
-    if (entry.dispatch_kind != .cross_instance_wide and
-        entry.dispatch_kind != .canon_lower_aot_wide and
-        entry.dispatch_kind != .direct_callback_wide)
-    {
-        std.log.warn(
-            "[aot dispatch] wide slot={d} has non-wide kind={s}; returning sentinel 0x{x:0>16}",
-            .{ slot, @tagName(entry.dispatch_kind), DISPATCH_FAILURE_SENTINEL },
-        );
-        return DISPATCH_FAILURE_SENTINEL;
-    }
+    aot_runtime.enterImportCall();
+    const entry = lookupSlot(packed_id) catch |err| trapGuest(packed_id, null, @errorName(err));
+    const ctx = entry.ctx orelse trapGuest(packed_id, entry.dispatch_kind, "null context");
 
     const dispatched = switch (entry.dispatch_kind) {
         .cross_instance_wide => wamrAotDispatchCrossInstanceWide(
@@ -547,21 +456,9 @@ pub fn genericDispatcherWide(
             )
         else
             DispatchResult{ .status = 1, .value = 0, .err_name = "null direct_callback_wide".ptr },
-        else => unreachable,
+        else => DispatchResult{ .status = 1, .value = 0, .err_name = "regular dispatcher routed through wide stub" },
     };
-    if (dispatched.status != 0) {
-        if (warnOnce(slot)) {
-            const err_str: []const u8 = if (dispatched.err_name) |p|
-                std.mem.span(p)
-            else
-                "(unknown — wrapper did not populate err_name)";
-            std.log.warn(
-                "[aot dispatch] wide slot={d} status={d} err={s}: returning sentinel 0x{x:0>16}",
-                .{ slot, dispatched.status, err_str, DISPATCH_FAILURE_SENTINEL },
-            );
-        }
-        return DISPATCH_FAILURE_SENTINEL;
-    }
+    if (dispatched.status != 0) trapGuest(packed_id, entry.dispatch_kind, dispatched.err_name);
     return dispatched.value;
 }
 
@@ -572,29 +469,30 @@ const Registration = struct {
     mutex: platform.Mutex = .init,
     generation: u32 = 0,
     slots: ?[]const Slot = null,
+    /// Address of the stub for slot 0.
+    stubs: usize = 0,
 };
 var g_pools: [4096]Registration = @splat(.{});
 
-const SlotLookup = struct {
-    pool_found: bool = false,
-    next_slot: u32 = 0,
-    entry: ?Slot = null,
-};
-
-fn lookupSlot(packed_id: u64) SlotLookup {
+fn lookupSlot(packed_id: u64) error{ NoActivePool, SlotOutOfRange }!Slot {
     const id: SlotId = @bitCast(packed_id);
-    if (id.pool_id == 0 or id.pool_id > g_pools.len) return .{};
+    if (id.pool_id == 0 or id.pool_id > g_pools.len) return error.NoActivePool;
     const reg = &g_pools[id.pool_id - 1];
     reg.mutex.lock();
     defer reg.mutex.unlock();
-    if (reg.generation != id.generation) return .{};
-    const slots = reg.slots orelse return .{};
+    if (reg.generation != id.generation) return error.NoActivePool;
+    const slots = reg.slots orelse return error.NoActivePool;
     // Copy under the lock, but never hold it across a reentrant host call.
-    return .{
-        .pool_found = true,
-        .next_slot = @intCast(slots.len),
-        .entry = if (id.slot < slots.len) slots[id.slot] else null,
-    };
+    return if (id.slot < slots.len) slots[id.slot] else error.SlotOutOfRange;
+}
+
+fn stubAddress(packed_id: u64) usize {
+    const id: SlotId = @bitCast(packed_id);
+    if (id.pool_id == 0 or id.pool_id > g_pools.len) return 0;
+    const reg = &g_pools[id.pool_id - 1];
+    reg.mutex.lock();
+    defer reg.mutex.unlock();
+    return if (reg.generation == id.generation) reg.stubs + @as(usize, id.slot) * STUB_BYTES else 0;
 }
 
 pub const DirectSlot = struct {
@@ -617,11 +515,12 @@ pub fn directDispatcher(
     a8: u64,
     a9: u64,
 ) callconv(.c) u64 {
-    const entry = lookupSlot(packed_id).entry orelse return DISPATCH_FAILURE_SENTINEL;
-    const ctx = entry.ctx orelse return DISPATCH_FAILURE_SENTINEL;
-    const cb = entry.direct_fn orelse return DISPATCH_FAILURE_SENTINEL;
+    aot_runtime.enterImportCall();
+    const entry = lookupSlot(packed_id) catch |err| trapGuest(packed_id, null, @errorName(err));
+    const ctx = entry.ctx orelse trapGuest(packed_id, entry.dispatch_kind, "null context");
+    const cb = entry.direct_fn orelse trapGuest(packed_id, entry.dispatch_kind, "null callback");
     const dispatched = cb(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
-    if (dispatched.status != 0) return DISPATCH_FAILURE_SENTINEL;
+    if (dispatched.status != 0) trapGuest(packed_id, entry.dispatch_kind, dispatched.err_name);
     return dispatched.value;
 }
 
@@ -645,9 +544,10 @@ pub fn directDispatcherWide(
     a14: u64,
     a15: u64,
 ) callconv(.c) u64 {
-    const entry = lookupSlot(packed_id).entry orelse return DISPATCH_FAILURE_SENTINEL;
-    const ctx = entry.ctx orelse return DISPATCH_FAILURE_SENTINEL;
-    const cb = entry.direct_wide_fn orelse return DISPATCH_FAILURE_SENTINEL;
+    aot_runtime.enterImportCall();
+    const entry = lookupSlot(packed_id) catch |err| trapGuest(packed_id, null, @errorName(err));
+    const ctx = entry.ctx orelse trapGuest(packed_id, entry.dispatch_kind, "null context");
+    const cb = entry.direct_wide_fn orelse trapGuest(packed_id, entry.dispatch_kind, "null callback");
     const dispatched = cb(
         ctx,
         &entry.lowered_sig,
@@ -668,7 +568,7 @@ pub fn directDispatcherWide(
         a14,
         a15,
     );
-    if (dispatched.status != 0) return DISPATCH_FAILURE_SENTINEL;
+    if (dispatched.status != 0) trapGuest(packed_id, entry.dispatch_kind, dispatched.err_name);
     return dispatched.value;
 }
 
@@ -823,6 +723,7 @@ pub const TrampolinePool = struct {
                 if (reg.slots != null or reg.generation == std.math.maxInt(u32)) continue;
                 reg.generation += 1;
                 reg.slots = self.slots[0..0];
+                reg.stubs = @intFromPtr(self.memory.ptr);
                 self.pool_id = @intCast(i + 1);
                 break;
             } else return error.OutOfTrampolineSlots;

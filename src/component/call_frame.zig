@@ -3,7 +3,7 @@
 //!
 //! Wraps either an interpreter `ExecEnv` (`InterpFrame`) or an AOT
 //! `AotInstance` (`AotFrame`) so that `pushInterfaceValue`,
-//! `popInterfaceValue`, `callRealloc`, and the core-function dispatch in
+//! `callRealloc`, and the core-function dispatch in
 //! `callComponentFuncByLocal` can be written once and target both
 //! engines (issue #650).
 //!
@@ -16,9 +16,8 @@
 //!
 //!   * `pushSlot(v)`        — push one core value in canonical order.
 //!   * `popSlot(t)`         — pop one core value, coerced to type `t`.
-//!   * `popSlotsU32(out)`   — pop `out.len` slots into `out` in canonical
-//!                            forward order (interp's stack is LIFO, so
-//!                            it writes back-to-front into `out`).
+//!   * `popLane()`          — pop the bits of one core value of any type
+//!                            (the last one first, on both engines).
 //!   * `pushSlotsU32(in)`   — push i32-flat slots in canonical order.
 //!   * `memory(idx)`        — borrow the active linear memory (may be
 //!                            invalidated by any subsequent realloc /
@@ -39,7 +38,7 @@
 //! abstraction. Every canon-ABI shape that the interp path
 //! supports — record/tuple/variant/option/result/flags/list/string
 //! and multi-slot scalars — is supported on the AOT path through
-//! the same `pushInterfaceValue` / `popInterfaceValue` walks.
+//! the same `pushInterfaceValue` and `Lift` walks.
 
 const std = @import("std");
 const core_types = @import("../runtime/common/types.zig");
@@ -63,6 +62,17 @@ pub const CoreFuncIdxLocal = enum(u32) {
     }
 };
 
+/// The bits of a core value. A 32-bit value has zeros above.
+pub fn laneOf(v: core_types.Value) u64 {
+    return switch (v) {
+        .i32 => |i| @as(u32, @bitCast(i)),
+        .i64 => |i| @bitCast(i),
+        .f32 => |f| @as(u32, @bitCast(f)),
+        .f64 => |f| @bitCast(f),
+        else => 0,
+    };
+}
+
 pub const FrameError = error{
     StackOverflow,
     StackUnderflow,
@@ -76,6 +86,9 @@ pub const FrameError = error{
 /// and `interp.executeFunction` into the abstraction.
 pub const InterpFrame = struct {
     env: *ExecEnv,
+    /// Set when a guest call failed.
+    last_error: ?anyerror = null,
+    entered: bool = false,
 
     pub fn init(env: *ExecEnv) InterpFrame {
         return .{ .env = env };
@@ -95,17 +108,8 @@ pub const InterpFrame = struct {
         };
     }
 
-    /// Fills `out` with the next `out.len` core slots in **canonical
-    /// forward order** — i.e. `out[0]` is the slot that was pushed
-    /// first (lowest stack index of the window). The interp stack is
-    /// LIFO so we pop back-to-front into `out`.
-    pub fn popSlotsU32(self: *InterpFrame, out: []u32) FrameError!void {
-        var i = out.len;
-        while (i > 0) {
-            i -= 1;
-            const v = self.env.popI32() catch return error.StackUnderflow;
-            out[i] = @bitCast(v);
-        }
+    pub fn popLane(self: *InterpFrame) FrameError!u64 {
+        return laneOf(self.env.pop() catch return error.StackUnderflow);
     }
 
     pub fn pushSlotsU32(self: *InterpFrame, in: []const u32) FrameError!void {
@@ -129,7 +133,11 @@ pub const InterpFrame = struct {
         self.env.pushI32(@bitCast(old_size)) catch return error.StackOverflow;
         self.env.pushI32(@bitCast(alignment)) catch return error.StackOverflow;
         self.env.pushI32(@bitCast(new_size)) catch return error.StackOverflow;
-        interp.executeFunction(self.env, realloc_idx.value()) catch return error.ReallocFailed;
+        self.entered = true;
+        interp.executeFunction(self.env, realloc_idx.value()) catch |err| {
+            self.last_error = err;
+            return error.ReallocFailed;
+        };
         const result = self.env.popI32() catch return error.StackUnderflow;
         return @bitCast(result);
     }
@@ -137,7 +145,7 @@ pub const InterpFrame = struct {
     /// Drive the core function `func_idx` with whatever args have
     /// already been pushed via `pushSlot` / `pushSlotsU32`. Results
     /// are left on the stack for the caller to pop via `popSlot` /
-    /// `popSlotsU32`. `param_types` and `result_types` are advisory
+    /// `popLane`. `param_types` and `result_types` are advisory
     /// for the interp (the real signature is read from the module);
     /// they are kept in the API to keep the two impls symmetric.
     pub fn executeCore(
@@ -148,7 +156,11 @@ pub const InterpFrame = struct {
     ) FrameError!void {
         _ = param_types;
         _ = result_types;
-        interp.executeFunction(self.env, func_idx.value()) catch return error.TrapInCoreFunction;
+        self.entered = true;
+        interp.executeFunction(self.env, func_idx.value()) catch |err| {
+            self.last_error = err;
+            return error.TrapInCoreFunction;
+        };
     }
 };
 
@@ -171,11 +183,15 @@ pub const AotFrame = struct {
     /// Inline fast-path storage for up to 4 scalar results.
     inline_results: [4]aot_runtime.ScalarResult = undefined,
     /// Results from the most recent `executeCore`, consumed by
-    /// `popSlot` / `popSlotsU32`.
+    /// `popSlot` / `popLane`.
     results: []aot_runtime.ScalarResult = &.{},
     results_heap: bool = false,
     result_cursor: usize = 0,
     allocator: Allocator,
+    /// Set when a guest call failed.
+    last_error: ?aot_runtime.ScalarCallError = null,
+    /// Set once a guest call returned or trapped.
+    entered: bool = false,
 
     pub fn init(ai: *aot_runtime.AotInstance, allocator: Allocator) AotFrame {
         return .{
@@ -183,6 +199,18 @@ pub const AotFrame = struct {
             .args = .empty,
             .arg_types = .empty,
             .allocator = allocator,
+        };
+    }
+
+    /// Why the last guest call failed, or null if whoever set the limit, the
+    /// deadline or the exit code reports it.
+    pub fn trapDescription(self: *const AotFrame) ?[]const u8 {
+        const err = self.last_error orelse return null;
+        if (err == error.ThreadCancelled) return null;
+        if (err != error.WasmTrap) return @errorName(err);
+        return switch (aot_runtime.lastTrapReason(self.ai)) {
+            .unknown, .fuel_exhausted, .timed_out, .guest_exit => null,
+            else => |reason| aot_runtime.trapReasonText(reason),
         };
     }
 
@@ -242,13 +270,16 @@ pub const AotFrame = struct {
         };
     }
 
-    pub fn popSlotsU32(self: *AotFrame, out: []u32) FrameError!void {
-        var i = out.len;
-        while (i > 0) {
-            i -= 1;
-            const v = try self.popSlot(.i32);
-            out[i] = @bitCast(v.i32);
-        }
+    pub fn popLane(self: *AotFrame) FrameError!u64 {
+        if (self.result_cursor == 0) return error.StackUnderflow;
+        self.result_cursor -= 1;
+        return switch (self.results[self.result_cursor]) {
+            .i32 => |x| @as(u32, @bitCast(x)),
+            .i64 => |x| @bitCast(x),
+            .f32 => |x| @as(u32, @bitCast(x)),
+            .f64 => |x| @bitCast(x),
+            else => error.StackUnderflow,
+        };
     }
 
     pub fn pushSlotsU32(self: *AotFrame, in: []const u32) FrameError!void {
@@ -258,6 +289,12 @@ pub const AotFrame = struct {
     pub fn memory(self: *AotFrame, memory_idx: u32) ?[]u8 {
         if (memory_idx >= self.ai.memories.len) return null;
         return self.ai.memories[memory_idx].data;
+    }
+
+    /// Any other error than a trap or a cancellation comes before guest code runs.
+    fn guestCallFailed(self: *AotFrame, err: aot_runtime.ScalarCallError) void {
+        self.last_error = err;
+        if (err == error.WasmTrap or err == error.ThreadCancelled) self.entered = true;
     }
 
     pub fn realloc(
@@ -284,7 +321,11 @@ pub const AotFrame = struct {
             &result_types,
             &args,
             &rbuf,
-        ) catch return error.ReallocFailed;
+        ) catch |err| {
+            self.guestCallFailed(err);
+            return error.ReallocFailed;
+        };
+        self.entered = true;
         return switch (rres[0]) {
             .i32 => |x| @bitCast(x),
             else => error.ReallocFailed,
@@ -337,7 +378,11 @@ pub const AotFrame = struct {
             result_types,
             active_args,
             results_out,
-        ) catch return error.TrapInCoreFunction;
+        ) catch |err| {
+            self.guestCallFailed(err);
+            return error.TrapInCoreFunction;
+        };
+        self.entered = true;
 
         // Reset args for the next call (e.g. a subsequent post_return).
         self.inline_arg_len = 0;
@@ -378,10 +423,10 @@ pub const CallFrame = union(enum) {
         };
     }
 
-    pub fn popSlotsU32(self: *CallFrame, out: []u32) FrameError!void {
+    /// Pop the bits of the last core value, whatever its type is.
+    pub fn popLane(self: *CallFrame) FrameError!u64 {
         return switch (self.*) {
-            .interp => |*f| f.popSlotsU32(out),
-            .aot => |*f| f.popSlotsU32(out),
+            inline else => |*f| f.popLane(),
         };
     }
 
@@ -413,6 +458,26 @@ pub const CallFrame = union(enum) {
         };
     }
 
+    /// Whether guest code ran. If the lifted call fails after that, the guest stopped
+    /// in the middle of something and its memory is in an unknown state, so the
+    /// instance must not be entered again. It does not matter what stopped the guest:
+    /// a trap, a failed import, an exit, the end of its fuel or time, or the host
+    /// that cancelled its task. A task that ends itself after `task.cancel` or
+    /// `subtask.cancel` returns and does not fail. wasmtime has the same rule.
+    pub fn guestEntered(self: *const CallFrame) bool {
+        return switch (self.*) {
+            inline else => |f| f.entered,
+        };
+    }
+
+    /// Whether the last guest call ended because the guest called `wasi:cli/exit`.
+    pub fn exited(self: *const CallFrame) bool {
+        return switch (self.*) {
+            .interp => |f| if (f.env.host_trap) |trap| std.mem.eql(u8, trap.err_name, "WasiExit") else false,
+            .aot => |f| (f.last_error orelse return false) == error.WasmTrap and aot_runtime.lastTrapReason(f.ai) == .guest_exit,
+        };
+    }
+
     pub fn executeCore(
         self: *CallFrame,
         func_idx: CoreFuncIdxLocal,
@@ -432,3 +497,15 @@ pub const CallFrame = union(enum) {
 // paths route through `CallFrame`. No standalone unit tests here yet:
 // the AOT-side ops are stubbed in this commit, and instantiating a
 // real `ExecEnv` requires a full module pipeline.
+
+test "an error stops the guest in the middle of its call unless the call did not begin" {
+    for ([_]struct { aot_runtime.ScalarCallError, bool }{
+        .{ error.UnsupportedSignature, false },
+        .{ error.WasmTrap, true },
+        .{ error.ThreadCancelled, true },
+    }) |case| {
+        var frame: CallFrame = .{ .aot = AotFrame.init(undefined, std.testing.allocator) };
+        frame.aot.guestCallFailed(case[0]);
+        try std.testing.expectEqual(case[1], frame.guestEntered());
+    }
+}

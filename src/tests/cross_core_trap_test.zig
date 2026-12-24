@@ -1,0 +1,832 @@
+//! A trap or a failed import that is reached through another core module or
+//! component must end the call of every guest that waits for it, for the reason
+//! of the innermost trap, and must leave no call state behind.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const wamr = @import("wamr");
+const aot_harness = @import("aot_harness.zig");
+
+const aot_compile = wamr.component_aot_compile;
+const aot_runtime = wamr.aot_runtime;
+const config = wamr.config;
+const executor = wamr.component_executor;
+const ComponentInstance = wamr.component_instance.ComponentInstance;
+const InterfaceValue = wamr.canonical_abi.InterfaceValue;
+const TrapReason = aot_runtime.TrapReason;
+
+const cores_wasm = @embedFile("cross_core_trap_cores");
+const components_wasm = @embedFile("cross_core_trap_components");
+
+const Mode = struct { name: []const u8, options: aot_compile.PrecompileOptions };
+const modes = [_]Mode{
+    .{ .name = "aot", .options = .{} },
+    .{ .name = "jit", .options = .{ .pass_preset = .fast } },
+} ++ (if (builtin.cpu.arch == .x86_64) [_]Mode{
+    .{ .name = "baseline", .options = .{ .jit_tier = .baseline } },
+    .{ .name = "tiered", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1 } },
+    // Every loop moves into optimized code when it starts.
+    .{ .name = "osr", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1, .osr = .force } },
+} else [_]Mode{}) ++
+    // Like `wamr run`, which compiles components lazily on x86_64 only.
+    (if (config.lazy_jit and builtin.cpu.arch == .x86_64) [_]Mode{
+        .{ .name = "lazy", .options = .{ .pass_preset = .fast, .lazy_jit = true } },
+    } else [_]Mode{});
+
+const Fixture = struct {
+    arena: *std.heap.ArenaAllocator,
+    precompiled: ?aot_compile.InMemoryPrecompiled,
+    inst: *ComponentInstance,
+
+    /// Without `options`, every core module runs in the interpreter.
+    fn init(bytes: []const u8, options: ?aot_compile.PrecompileOptions) !Fixture {
+        var self = try load(bytes, options);
+        errdefer self.deinit();
+        try self.inst.linkImports(.empty);
+        return self;
+    }
+
+    fn load(bytes: []const u8, options: ?aot_compile.PrecompileOptions) !Fixture {
+        const gpa = std.testing.allocator;
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        errdefer gpa.destroy(arena);
+        arena.* = .init(gpa);
+        errdefer arena.deinit();
+        var self = Fixture{
+            .arena = arena,
+            .precompiled = if (options) |o| try aot_compile.precompileComponentInMemory(gpa, bytes, o) else null,
+            .inst = undefined,
+        };
+        errdefer if (self.precompiled) |*p| p.deinit();
+        const component = try arena.allocator().create(wamr.component_types.Component);
+        component.* = try wamr.component_loader.load(bytes, arena.allocator());
+        var instantiation: wamr.component_core_backend.Options = .{};
+        if (self.precompiled) |*p| {
+            instantiation = p.instantiationOptions();
+            instantiation.aot_only = true;
+        }
+        self.inst = try wamr.component_instance.instantiateWithOptions(component, gpa, instantiation);
+        return self;
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.inst.deinit();
+        if (self.precompiled) |*p| p.deinit();
+        self.arena.deinit();
+        std.testing.allocator.destroy(self.arena);
+    }
+
+    fn call(self: *Fixture, name: []const u8) !u32 {
+        var buffer: [32]u8 = undefined;
+        const path = if (self.inst.getExport(name) == null)
+            try std.fmt.bufPrint(&buffer, "t:c/c/{s}", .{name})
+        else
+            name;
+        var results: [1]InterfaceValue = undefined;
+        try executor.callComponentFunc(self.inst, path, &.{}, &results, std.testing.allocator);
+        return results[0].u32;
+    }
+};
+
+/// The core instance that sets the global "after" when it continues.
+fn caller(inst: *const ComponentInstance) *aot_runtime.AotInstance {
+    const owner = if (inst.sub_instances.len > 0) inst.sub_instances[1].? else inst;
+    return owner.core_instances[owner.core_instances.len - 1].aot_inst.?;
+}
+
+fn after(ai: *const aot_runtime.AotInstance) i32 {
+    return ai.globals[ai.module.findExport("after", .global).?.index].value.i32;
+}
+
+fn expectNoActiveCall(inst: *const ComponentInstance) !void {
+    for (inst.core_instances) |entry| if (entry.aot_inst) |ai| {
+        try std.testing.expectEqual(0, ai.globals_active_calls);
+        try std.testing.expectEqual(@intFromPtr(&ai.thread_context), ai.vmctx.thread_context);
+        try std.testing.expect(ai.thread_context.backend_context == null);
+    };
+    for (inst.sub_instances) |sub| if (sub) |child| {
+        try std.testing.expect(child.may_leave);
+        try expectNoActiveCall(child);
+    };
+    try std.testing.expect(wamr.execution_context.current() == null);
+}
+
+fn expectTrap(fixture: *Fixture, name: []const u8, reason: TrapReason) !void {
+    try std.testing.expectError(error.TrapInCoreFunction, fixture.call(name));
+    const ai = caller(fixture.inst);
+    try std.testing.expectEqual(reason, aot_runtime.lastTrapReason(ai));
+    try std.testing.expectEqual(0, after(ai));
+    try expectNoActiveCall(fixture.inst);
+    try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+}
+
+const Case = struct { []const u8, TrapReason };
+
+fn expectTraps(bytes: []const u8, cases: []const Case) !void {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    for (modes) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{mode.name});
+        {
+            var fixture = try Fixture.init(bytes, mode.options);
+            defer fixture.deinit();
+            for (0..3) |_| try std.testing.expectEqual(7, try fixture.call("ok"));
+            try std.testing.expectEqual(1, after(caller(fixture.inst)));
+            try expectNoActiveCall(fixture.inst);
+        }
+        for (cases) |case| {
+            errdefer std.debug.print("export {s}\n", .{case[0]});
+            var fixture = try Fixture.init(bytes, mode.options);
+            defer fixture.deinit();
+            try expectTrap(&fixture, case[0], case[1]);
+            if (mode.options.osr == .force and std.mem.eql(u8, case[0], "loop")) {
+                for (fixture.inst.core_instances[1..]) |entry| {
+                    try std.testing.expectEqual(1, entry.aot_inst.?.tiering.osr.transfers.load(.monotonic));
+                }
+            }
+        }
+    }
+}
+
+test "a trap in a sibling core module ends the caller's call" {
+    try expectTraps(cores_wasm, &.{
+        .{ "unreachable", .unreachable_or_invalid_table_use },
+        .{ "void", .unreachable_or_invalid_table_use },
+        .{ "null", .unreachable_or_invalid_table_use },
+        .{ "div", .integer_divide_by_zero },
+        .{ "load", .out_of_bounds_memory },
+        .{ "wide", .integer_divide_by_zero },
+        .{ "nested", .integer_divide_by_zero },
+        .{ "loop", .integer_divide_by_zero },
+        .{ "table", .unreachable_or_invalid_table_use },
+        .{ "ref", .unreachable_or_invalid_table_use },
+        .{ "throw", .uncaught_exception },
+    });
+}
+
+test "a sibling import that cannot be linked traps when it is called" {
+    try expectTraps(cores_wasm, &.{
+        .{ "pair", .host_import_failed },
+        .{ "takes-ref", .host_import_failed },
+    });
+}
+
+test "a trap in another component ends the caller's call" {
+    try expectTraps(components_wasm, &.{
+        .{ "div", .integer_divide_by_zero },
+        .{ "post", .unreachable_or_invalid_table_use },
+        // Raised in the caller's own realloc while the result is lowered.
+        .{ "string", .unreachable_or_invalid_table_use },
+        .{ "bad-string", .host_import_failed },
+    });
+}
+
+test "fuel and cancellation in a sibling core module end the caller's call" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    for (modes) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{mode.name});
+        {
+            var options = mode.options;
+            options.fuel_points = true;
+            var fixture = try Fixture.init(cores_wasm, options);
+            defer fixture.deinit();
+            fixture.inst.prepareSandboxRun(1000);
+            try expectTrap(&fixture, "spin", .fuel_exhausted);
+        }
+        var options = mode.options;
+        options.cancel_points = true;
+        var fixture = try Fixture.init(cores_wasm, options);
+        defer fixture.deinit();
+        fixture.inst.core_instances[1].aot_inst.?.requestCancel();
+        try expectTrap(&fixture, "spin", .timed_out);
+    }
+}
+
+test "a trapped core instance has consistent state" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    var fixture = try Fixture.init(cores_wasm, .{});
+    defer fixture.deinit();
+    try expectTrap(&fixture, "nested", .integer_divide_by_zero);
+    for (fixture.inst.core_instances[1..]) |entry| {
+        const ai = entry.aot_inst.?;
+        var results: [1]aot_runtime.ScalarResult = undefined;
+        const ok = aot_runtime.findExportFunc(ai, "ok").?;
+        _ = try aot_runtime.callFuncScalar(ai, ok, &.{}, &.{.i32}, &.{}, &results);
+        try std.testing.expectEqual(7, results[0].i32);
+        try std.testing.expectEqual(TrapReason.unknown, aot_runtime.lastTrapReason(ai));
+    }
+}
+
+test "the interpreter does not enter a trapped component again either" {
+    if (comptime !config.interp) return error.SkipZigTest;
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ cores_wasm, &.{ "div", "nested", "loop", "table" } },
+        .{ components_wasm, &.{ "div", "post", "string", "bad-string" } },
+    }) |fixture_cases| {
+        for (fixture_cases[1]) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.init(fixture_cases[0], null);
+            defer fixture.deinit();
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            try std.testing.expectError(error.TrapInCoreFunction, fixture.call(name));
+            try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+        }
+    }
+}
+
+/// How often guest code of the first core module ran.
+fn entered(inst: *const ComponentInstance) i32 {
+    const entry = inst.core_instances[0];
+    if (entry.aot_inst) |ai| return ai.globals[ai.module.findExport("entered", .global).?.index].value.i32;
+    const mi = entry.module_inst.?;
+    return mi.globals[mi.module.findExport("entered", .global).?.index].value.i32;
+}
+
+fn expectNotEntered(fixture: *Fixture) !void {
+    const before = entered(fixture.inst);
+    try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+    try std.testing.expectEqual(null, fixture.inst.hostAllocGuest(8, 1));
+    try std.testing.expectEqual(null, fixture.inst.hostAllocAndWrite("text", 1));
+    try std.testing.expectEqual(before, entered(fixture.inst));
+}
+
+test "the host does not run guest code of a trapped component" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Host = struct {
+        /// Allocates in the guest once more after the guest's realloc trapped.
+        fn strings(_: ?*anyopaque, inst: *ComponentInstance, _: []const InterfaceValue, _: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+            for (0..3) |_| _ = inst.hostAllocAndWrite("text", 1);
+            return error.OutOfMemory;
+        }
+    };
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    try host.members.put(gpa, "strings", .{ .func = .{ .call = &Host.strings } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
+
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        const options = if (mode) |m| m.options else null;
+        for ([_][]const u8{ "trap", "strings", "bad-string" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.load(@embedFile("cross_core_trap_reenter"), options);
+            defer fixture.deinit();
+            try fixture.inst.linkImports(providers);
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            try std.testing.expectEqual(64, fixture.inst.hostAllocAndWrite("text", 1).?);
+            try std.testing.expectEqual(2, entered(fixture.inst));
+            try std.testing.expect(std.meta.isError(fixture.call(name)));
+            try std.testing.expectEqual(3, entered(fixture.inst));
+            // The host function failed for another reason than the guest trapped.
+            if (mode != null and std.mem.eql(u8, name, "strings"))
+                try std.testing.expectEqual(.unreachable_or_invalid_table_use, aot_runtime.lastTrapReason(fixture.inst.core_instances[fixture.inst.core_instances.len - 1].aot_inst.?));
+            try expectNotEntered(&fixture);
+        }
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_start"), options);
+        defer fixture.deinit();
+        try std.testing.expectError(error.StartFunctionFailed, fixture.inst.linkImports(.empty));
+        try expectNotEntered(&fixture);
+    }
+}
+
+test "a component whose start function traps cannot be used" {
+    if (comptime !config.interp) return error.SkipZigTest;
+    var fixture = try Fixture.load(@embedFile("cross_core_trap_reenter"), null);
+    defer fixture.deinit();
+    const core = fixture.inst.core_instances[0].module_inst.?.module;
+    const component: *wamr.component_types.Component = @constCast(fixture.inst.component);
+    component.canons = &.{.{ .lift = .{ .core_func_idx = core.findExport("trap", .function).?.index, .type_idx = 0, .opts = &.{} } }};
+    component.start = .{ .func_idx = 0, .args = &.{}, .results = 0 };
+    try std.testing.expectError(error.StartFunctionFailed, fixture.inst.executeStart());
+    try std.testing.expectEqual(1, entered(fixture.inst));
+    try expectNotEntered(&fixture);
+}
+
+test "an async lift that fails between two callbacks counts as a trap" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        for ([_][]const u8{ "returns", "code", "set", "wait", "time", "exit" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.init(@embedFile("cross_core_trap_async"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            if (std.mem.eql(u8, name, "time")) fixture.inst.requestSandboxCancel();
+            const task = executor.callComponentFuncAsync(fixture.inst, if (std.mem.eql(u8, name, "time")) "wait" else name, &.{}, &tasks, null, gpa);
+            if (std.mem.eql(u8, name, "returns")) {
+                try std.testing.expectEqual(.returned, tasks.getState(try task).?);
+                try std.testing.expectEqual(7, try fixture.call("ok"));
+            } else {
+                try std.testing.expect(std.meta.isError(task));
+                try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+            }
+        }
+    }
+}
+
+test "the host can catch the exit of a component but not enter it again" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const adapter_mod = wamr.wasi_cli_adapter;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        const options = if (mode) |m| m.options else null;
+        for ([_][]const u8{ "exit", "async" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+            defer adapter.deinit();
+            var fixture = try Fixture.load(@embedFile("cross_core_trap_exit"), options);
+            defer fixture.deinit();
+            var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+            defer providers.deinit(gpa);
+            try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
+            try fixture.inst.linkImports(providers);
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            try std.testing.expectError(error.WasiExit, if (std.mem.eql(u8, name, "async"))
+                executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa)
+            else
+                fixture.call(name));
+            try std.testing.expectEqual(1, adapter.exit_code);
+            // Guest code runs neither after the exit nor in a second call.
+            try std.testing.expectEqual(2, entered(fixture.inst));
+            try expectNotEntered(&fixture);
+        }
+        for ([_][]const u8{ @embedFile("cross_core_trap_run-exit"), @embedFile("cross_core_trap_start-exit") }, [_]u32{ 7, 1 }) |bytes, code| {
+            var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+            defer adapter.deinit();
+            var fixture = try Fixture.load(bytes, options);
+            defer fixture.deinit();
+            const instantiation: wamr.component_core_backend.Options = if (fixture.precompiled) |*p| p.instantiationOptions() else .{};
+            const outcome = try adapter_mod.runLoadedComponent(fixture.inst.component, gpa, &adapter, instantiation);
+            try std.testing.expectEqual(code, outcome.exit_code);
+        }
+    }
+}
+
+test "a component cannot pass on an invalid value" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Host = struct {
+        fn accept(_: ?*anyopaque, _: *ComponentInstance, _: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+            results[0] = .{ .u32 = 0 };
+        }
+    };
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    for ([_][]const u8{ "char", "string", "chars", "nest", "async-nest", "wide", "sum" }) |name|
+        try host.members.put(gpa, name, .{ .func = .{ .call = &Host.accept } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
+
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        const options = if (mode) |m| m.options else null;
+        // A lazily compiled module can only have one instance, and this one has two.
+        if (options != null and options.?.lazy_jit) continue;
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_values"), options);
+        defer fixture.deinit();
+        try fixture.inst.linkImports(providers);
+        for ([_][]const u8{ "t:c/host", "t:c/component" }) |callee| {
+            var lines = std.mem.tokenizeAny(u8, @embedFile("cross_core_trap_values_table"), "\r\n");
+            while (lines.next()) |line| {
+                if (line[0] == '#') continue;
+                errdefer std.debug.print("{s}: {s}\n", .{ callee, line });
+                var words = std.mem.tokenizeScalar(u8, line, ' ');
+                var path: [32]u8 = undefined;
+                const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ callee, words.next().? });
+                const valid = std.mem.eql(u8, words.next().?, "ok");
+                // Strings are not transcoded between components.
+                if (valid and (std.mem.eql(u8, name, "t:c/component/a-string16") or std.mem.eql(u8, name, "t:c/component/a-latin1"))) continue;
+                var args: [7]InterfaceValue = undefined;
+                var count: usize = 0;
+                while (words.next()) |word| : (count += 1) {
+                    const number = try std.fmt.parseInt(u64, word, 0);
+                    args[count] = if (std.mem.endsWith(u8, name, "/r-long")) .{ .u64 = number } else .{ .u32 = @intCast(number) };
+                }
+                var results: [1]InterfaceValue = undefined;
+                if (std.mem.indexOf(u8, name, "/t-") != null) {
+                    var tasks: wamr.component_async.TaskManager = .{};
+                    defer tasks.deinit(gpa);
+                    const task = executor.callComponentFuncAsync(fixture.inst, name, args[0..count], &tasks, null, gpa);
+                    if (valid) _ = try task else try std.testing.expect(std.meta.isError(task));
+                } else if (executor.callComponentFunc(fixture.inst, name, args[0..count], &results, gpa)) {
+                    defer results[0].deinit(gpa);
+                    try std.testing.expect(valid);
+                    // No bit is lost, and none that is not part of the value gets out.
+                    if (std.mem.endsWith(u8, name, "/r-long")) try std.testing.expectEqual(args[0].u64, results[0].tuple_val[0].u64);
+                    if (std.mem.endsWith(u8, name, "/r-bits")) try std.testing.expectEqual(7, results[0].flags_val[0]);
+                    if (std.mem.eql(u8, name, "t:c/component/a-sum")) try std.testing.expectEqual(18, results[0].u32);
+                    if (std.mem.eql(u8, name, "t:c/component/a-wide")) try std.testing.expectEqual(args[3].u32, results[0].u32);
+                } else |err| if (valid) return err;
+                try std.testing.expectEqual(!valid, fixture.inst.hasTrapped());
+                if (!valid) {
+                    const fresh = try Fixture.load(@embedFile("cross_core_trap_values"), options);
+                    fixture.deinit();
+                    fixture = fresh;
+                    try fixture.inst.linkImports(providers);
+                }
+            }
+        }
+    }
+}
+
+/// Makes and uses the resources of "t:h/r". The number of a resource is a counter.
+const ResourceHost = struct {
+    numbers: std.ArrayListUnmanaged(u32) = .empty,
+
+    fn make(self: *ResourceHost, n: u32) !InterfaceValue {
+        try self.numbers.append(std.testing.allocator, n);
+        return .{ .handle = @intCast(self.numbers.items.len - 1) };
+    }
+
+    /// The sum of the resources in a value.
+    fn sum(self: *ResourceHost, inst: *ComponentInstance, value: InterfaceValue) u32 {
+        var total: u32 = 0;
+        switch (value) {
+            .handle => |number| total = self.numbers.items[number],
+            .record_val => |fields| for (fields) |field| {
+                // The only list of a record has variants.
+                total += if (field == .list) self.items(inst, field.list) else self.sum(inst, field);
+            },
+            .option_val => |option| if (option.payload) |payload| {
+                total = self.sum(inst, payload.*);
+            },
+            .result_val => |result| total = self.sum(inst, result.payload.?.*),
+            .list => |list| for (0..list.len) |i| {
+                total += self.numbers.items[word(inst, @intCast(list.ptr + 4 * i)) - 1];
+            },
+            else => {},
+        }
+        return total;
+    }
+
+    fn items(self: *ResourceHost, inst: *ComponentInstance, list: InterfaceValue.PtrLen) u32 {
+        var total: u32 = 0;
+        for (0..list.len) |i| {
+            const at: u32 = @intCast(list.ptr + 12 * i);
+            switch (word(inst, at) & 0xff) {
+                1 => total += self.numbers.items[word(inst, at + 4) - 1],
+                2 => total += self.sum(inst, .{ .list = .{ .ptr = word(inst, at + 4), .len = word(inst, at + 8) } }),
+                else => {},
+            }
+        }
+        return total;
+    }
+
+    fn word(inst: *ComponentInstance, at: u32) u32 {
+        return std.mem.readInt(u32, inst.readGuestBytes(at, 4).?[0..4], .little);
+    }
+
+    fn Function(comptime name: []const u8) type {
+        return struct {
+            fn call(context: ?*anyopaque, inst: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, gpa: std.mem.Allocator) anyerror!void {
+                const self: *ResourceHost = @ptrCast(@alignCast(context.?));
+                const eql = std.mem.eql;
+                results[0] = if (comptime eql(u8, name, "make") or eql(u8, name, "make-s"))
+                    try self.make(args[0].u32)
+                else if (comptime eql(u8, name, "make-all")) blk: {
+                    var numbers: [8]u32 = undefined;
+                    for (numbers[0..args[0].u32], 1..) |*number, i| number.* = 1 + (try self.make(@intCast(10 * i))).handle;
+                    const bytes = std.mem.sliceAsBytes(numbers[0..args[0].u32]);
+                    const at = inst.hostAllocGuest(@intCast(bytes.len), 4).?;
+                    @memcpy(inst.writableGuestBytes(at, @intCast(bytes.len)).?, bytes);
+                    break :blk .{ .list = .{ .ptr = at, .len = args[0].u32 } };
+                } else if (comptime eql(u8, name, "make-pair")) blk: {
+                    const pair = try gpa.alloc(InterfaceValue, 2);
+                    pair[0] = try self.make(args[0].u32);
+                    pair[1] = try self.make(args[0].u32 + 1);
+                    break :blk .{ .tuple_val = pair };
+                } else if (comptime eql(u8, name, "make-maybe")) blk: {
+                    const payload = try gpa.create(InterfaceValue);
+                    if (args[0].u32 == 2) {
+                        payload.* = try self.make(7);
+                        break :blk .{ .result_val = .{ .is_ok = false, .payload = payload } };
+                    }
+                    payload.* = .{ .option_val = .{ .is_some = args[0].u32 == 0, .payload = null } };
+                    if (args[0].u32 == 0) {
+                        const some = try gpa.create(InterfaceValue);
+                        some.* = try self.make(8);
+                        payload.option_val.payload = some;
+                    }
+                    break :blk .{ .result_val = .{ .is_ok = true, .payload = payload } };
+                } else blk: {
+                    var total: u32 = 0;
+                    for (args) |arg| total += self.sum(inst, arg);
+                    break :blk .{ .u32 = total };
+                };
+            }
+        };
+    }
+};
+
+test "a component can only pass on the handles that it has" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var resources: ResourceHost = .{};
+    defer resources.numbers.deinit(gpa);
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    inline for ([_][]const u8{ "make", "make-s", "get", "take", "both", "sum", "take-all", "nest", "wide", "make-all", "make-pair", "make-maybe" }) |name|
+        try host.members.put(gpa, name, .{ .func = .{ .context = &resources, .call = &ResourceHost.Function(name).call } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/r", .{ .host_instance = &host });
+
+    var wrong: usize = 0;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        const mode_name = if (mode) |m| m.name else "interpreter";
+        const options = if (mode) |m| m.options else null;
+        // A lazily compiled module can only have one instance, and this one has several.
+        if (options != null and options.?.lazy_jit) continue;
+        for ([_][]const u8{ "t:c/host", "t:c/component" }) |provider| {
+            var lines = std.mem.tokenizeAny(u8, @embedFile("cross_core_trap_resources_table"), "\r\n");
+            while (lines.next()) |line| {
+                if (line[0] == '#') continue;
+                var words = std.mem.tokenizeScalar(u8, line, ' ');
+                var path: [32]u8 = undefined;
+                const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ provider, words.next().? });
+                const expected = words.next().?;
+                // The first resource has the number 0, which the guest must see as 1.
+                resources.numbers.clearRetainingCapacity();
+                var fixture = try Fixture.load(@embedFile("cross_core_trap_resources"), options);
+                defer fixture.deinit();
+                try fixture.inst.linkImports(providers);
+                var buffer: [16]u8 = undefined;
+                const actual = if (std.mem.indexOf(u8, name, "/return") != null) blk: {
+                    var tasks: wamr.component_async.TaskManager = .{};
+                    defer tasks.deinit(gpa);
+                    break :blk if (executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa)) |_| "ok" else |_| "bad";
+                } else if (fixture.call(name)) |result| try std.fmt.bufPrint(&buffer, "{d}", .{result}) else |_| "bad";
+                if (std.mem.eql(u8, expected, actual) and fixture.inst.hasTrapped() == std.mem.eql(u8, expected, "bad")) continue;
+                std.debug.print("mode {s}, {s}: {s} instead of {s}\n", .{ mode_name, name, actual, expected });
+                wrong += 1;
+            }
+        }
+
+        // The host gets the representation of the resource and not the number of the guest.
+        errdefer std.debug.print("mode {s}, make-async\n", .{mode_name});
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_resources"), options);
+        defer fixture.deinit();
+        try fixture.inst.linkImports(providers);
+        var tasks: wamr.component_async.TaskManager = .{};
+        defer tasks.deinit(gpa);
+        const task = try executor.callComponentFuncAsync(fixture.inst, "t:c/definer/make-async", &.{.{ .u32 = 70 }}, &tasks, null, gpa);
+        const values = (try tasks.copyReturnValues(task, gpa)).?;
+        defer gpa.free(values);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 71, 0 }, values);
+    }
+    try std.testing.expectEqual(0, wrong);
+}
+
+test "poll waits for the pollables in the list" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const adapter_mod = wamr.wasi_cli_adapter;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+        defer adapter.deinit();
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_poll"), if (mode) |m| m.options else null);
+        defer fixture.deinit();
+        var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+        defer providers.deinit(gpa);
+        try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
+        try fixture.inst.linkImports(providers);
+        try std.testing.expectEqual(11, try fixture.call("poll"));
+        try std.testing.expectError(error.TrapInCoreFunction, fixture.call("poll-nothing"));
+    }
+}
+
+test "cancelling a task leaves the component usable only if the guest returns" {
+    if (comptime !aot_harness.can_exec_aot or !config.lib_wasi_threads) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Host = struct {
+        fn cancel(_: ?*anyopaque, _: *ComponentInstance, _: []const InterfaceValue, _: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+            const tasks = wamr.execution_context.current().?.taskManager(wamr.component_async.TaskManager).?;
+            try std.testing.expect(tasks.tryCancelTask(tasks.currentTask().?));
+        }
+    };
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    try host.members.put(gpa, "cancel", .{ .func = .{ .call = &Host.cancel } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
+
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        for ([_][]const u8{ "loop", "wait", "give-up" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.load(@embedFile("cross_core_trap_cancel"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            try fixture.inst.linkImports(providers);
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
+            const returned = !std.meta.isError(task);
+            if (returned) try std.testing.expectEqual(.cancelled, tasks.getState(try task).?);
+            // Native code does not look for a cancelled task in a loop.
+            const returns = std.mem.eql(u8, name, "give-up") or (mode != null and std.mem.eql(u8, name, "loop"));
+            try std.testing.expectEqual(returns, returned);
+            if (returned) {
+                try std.testing.expectEqual(7, try fixture.call("ok"));
+            } else {
+                try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+            }
+        }
+    }
+}
+
+test "a trap in another thread of the component counts, also after the first one returned" {
+    if (comptime !aot_harness.can_exec_aot or builtin.single_threaded) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        for ([_][]const u8{ "waits", "leaves" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.init(@embedFile("cross_core_trap_thread"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            try std.testing.expectEqual(7, try fixture.call("ok"));
+            var tasks: wamr.component_async.TaskManager = .{};
+            defer tasks.deinit(gpa);
+            const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
+            if (std.mem.eql(u8, name, "waits")) try std.testing.expect(std.meta.isError(task));
+            try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+        }
+    }
+}
+
+test "GOAWAY after a trap tells which HTTP/2 requests the component did not see" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const adapter_mod = wamr.wasi_cli_adapter;
+    const http2 = adapter_mod.http2;
+    // A stream opens without its end. It ends with DATA, or with a trailer block that
+    // is one HEADERS frame or continues in a second one.
+    const Step = union(enum) { open: u31, data: u31, trailers: u31, split_trailers: u31 };
+    // The first request that ends passes, and the second one traps.
+    for ([_]struct { steps: []const Step, last: u31, refused: []const u31 }{
+        .{ .steps = &.{ .{ .open = 1 }, .{ .data = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .data = 3 } }, .last = 3, .refused = &.{} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .data = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .data = 5 } }, .last = 5, .refused = &.{3} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .data = 5 }, .{ .data = 3 } }, .last = 5, .refused = &.{1} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .trailers = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .trailers = 5 } }, .last = 5, .refused = &.{3} },
+        .{ .steps = &.{ .{ .open = 1 }, .{ .split_trailers = 1 }, .{ .open = 3 }, .{ .open = 5 }, .{ .open = 7 }, .{ .split_trailers = 5 } }, .last = 5, .refused = &.{3} },
+    }, 0..) |case, case_index| {
+        errdefer std.debug.print("case {d}\n", .{case_index});
+        var adapter = adapter_mod.WasiCliAdapter.init(gpa);
+        defer adapter.deinit();
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_http"), .{});
+        defer fixture.deinit();
+        var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+        defer providers.deinit(gpa);
+        try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
+        try fixture.inst.linkImports(providers);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var wire: std.ArrayList(u8) = .empty;
+        try wire.appendSlice(arena, http2.client_preface);
+        try wire.appendSlice(arena, try http2.encodeSettings(arena, &.{}));
+        var encoder = http2.Encoder.init(arena);
+        for (case.steps) |step| switch (step) {
+            .open => |id| try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, try encoder.encodeRequestHeaders("POST", "http", "localhost", "/", &.{}), false, true)),
+            .data => |id| try wire.appendSlice(arena, try http2.encodeDataFrame(arena, id, "", true)),
+            .trailers, .split_trailers => |id| {
+                const block = try encoder.encodeTrailerHeaders(&.{.{ .name = "x-end", .value = "1" }});
+                const first = if (step == .trailers) block.len else 1;
+                try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, block[0..first], true, step == .trailers));
+                if (step == .split_trailers) try wire.appendSlice(arena, try http2.encodeContinuationFrame(arena, id, block[first..], true));
+            },
+        };
+        // The connection must end before this one.
+        try wire.appendSlice(arena, try http2.encodeDataFrame(arena, 7, "late", false));
+
+        var input = wamr.wasi_p2_streams.InputStream.fromBuffer(wire.items);
+        var output = wamr.wasi_p2_streams.OutputStream.toBuffer();
+        defer output.deinit(gpa);
+        adapter.serveOneHttpConnectionStream(fixture.inst, "wasi:http/incoming-handler@0.2.6/handle", &input, &output);
+
+        var refused: std.ArrayList(u31) = .empty;
+        var last: ?u31 = null;
+        var rest = output.getBufferContents();
+        while (rest.len > 0) {
+            const header = http2.FrameHeader.decode(rest[0..http2.frame_header_len].*);
+            const payload = rest[http2.frame_header_len..][0..header.length];
+            rest = rest[http2.frame_header_len + payload.len ..];
+            try std.testing.expectEqual(null, last);
+            switch (header.frame_type) {
+                .rst_stream => {
+                    try std.testing.expectEqual(.refused_stream, try http2.decodeRstStream(payload, header.stream_id));
+                    try refused.append(arena, header.stream_id);
+                },
+                .goaway => last = (try http2.decodeGoaway(payload, header.stream_id)).last_stream_id,
+                else => {},
+            }
+        }
+        try std.testing.expectEqual(case.last, last);
+        try std.testing.expectEqualSlices(u31, case.refused, refused.items);
+    }
+}
+
+/// `wamr serve` with the component http.wasm in a thread.
+const Server = struct {
+    address: std.Io.net.IpAddress,
+    precompiled: aot_compile.InMemoryPrecompiled,
+    allocator: std.mem.Allocator,
+    requests: usize,
+    thread: std.Thread = undefined,
+    result: anyerror!void = {},
+
+    const wasm = @embedFile("cross_core_trap_http");
+
+    fn init(allocator: std.mem.Allocator, requests: usize) !Server {
+        const io = std.testing.io;
+        const any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        var probe = try any.listen(io, .{});
+        defer probe.deinit(io);
+        return .{
+            .address = probe.socket.address,
+            .precompiled = try aot_compile.precompileComponentInMemory(std.testing.allocator, wasm, .{}),
+            .allocator = allocator,
+            .requests = requests,
+        };
+    }
+
+    fn start(self: *Server) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *Server) void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(self.allocator);
+        defer adapter.deinit();
+        var options = self.precompiled.instantiationOptions();
+        options.aot_only = true;
+        self.result = wamr.wasi_cli_adapter.serveHttpComponentBytes(wasm, arena.allocator(), &adapter, .{
+            .listen_address = self.address,
+            .max_requests = self.requests,
+        }, options);
+    }
+
+    /// An instance lets its first request through and traps at the second one.
+    fn trap(self: *const Server) !void {
+        for ([_][]const u8{ "did not set response", "trapped" }) |expected| {
+            const response = try request(self.address, std.testing.allocator);
+            defer std.testing.allocator.free(response);
+            try std.testing.expect(std.mem.indexOf(u8, response, expected) != null);
+        }
+    }
+
+    fn deinit(self: *Server) !void {
+        self.thread.join();
+        self.precompiled.deinit();
+        try self.result;
+    }
+};
+
+test "serve continues with a new instance after a trap" {
+    if (comptime !aot_harness.can_exec_aot or builtin.os.tag == .windows) return error.SkipZigTest;
+    var server = try Server.init(std.testing.allocator, 4);
+    try server.start();
+    for (0..2) |_| try server.trap();
+    try server.deinit();
+}
+
+test "serve returns the memory of a replaced instance to the system" {
+    if (comptime !aot_harness.can_exec_aot or builtin.os.tag == .windows) return error.SkipZigTest;
+    // The allocator of `wamr` does not reuse all memory that it gets back. This one
+    // reuses nothing, so its size is all that the server ever took from it.
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const traps = 20;
+    var server = try Server.init(memory.allocator(), 2 * traps);
+    try server.start();
+    for (0..traps) |_| try server.trap();
+    try server.deinit();
+    try std.testing.expect(memory.queryCapacity() < traps * 64 * 1024);
+}
+
+fn request(address: std.Io.net.IpAddress, allocator: std.mem.Allocator) ![]u8 {
+    const io = std.testing.io;
+    const stream = for (0..500) |_| {
+        break address.connect(io, .{ .mode = .stream }) catch {
+            try io.sleep(.fromMilliseconds(10), .awake);
+            continue;
+        };
+    } else return error.ServerNotListening;
+    defer stream.close(io);
+    var writer = stream.writer(io, &.{});
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    var buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &buffer);
+    return reader.interface.allocRemaining(allocator, .limited(4096));
+}
