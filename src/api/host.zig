@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const types = @import("../runtime/common/types.zig");
+const Signature = @import("../runtime/common/host_signatures.zig").Signature;
 
 /// Context passed to host functions — provides access to wasm linear memory.
 /// Constructed automatically by the adapter from either ExecEnv (interpreter)
@@ -77,6 +78,8 @@ fn isWasmType(comptime T: type) bool {
 pub const ImportEntry = struct {
     module_name: []const u8,
     field_name: []const u8,
+    /// An import with another type is not linked to this function.
+    signature: Signature,
     interp_fn: types.HostFn,
     aot_fn: *const anyopaque,
 };
@@ -130,6 +133,7 @@ pub fn HostImports(comptime descriptors: anytype) type {
                 e[i] = .{
                     .module_name = desc[0],
                     .field_name = desc[1],
+                    .signature = .of(@TypeOf(desc[2])),
                     .interp_fn = makeInterpAdapter(desc[2]),
                     .aot_fn = makeAotAdapter(desc[2]),
                 };

@@ -15,6 +15,9 @@ const global_slots = @import("../common/global_slots.zig");
 const GlobalSlot = global_slots.GlobalSlot;
 const host_bridge = @import("host_bridge.zig");
 const host_trampolines = @import("host_trampolines.zig");
+const host_signatures = @import("../common/host_signatures.zig");
+const guestText = @import("../common/guest_text.zig").guestText;
+const unresolved_imports = @import("unresolved_imports.zig");
 const platform = @import("../../platform/platform.zig");
 const sig_registry = @import("../common/sig_registry.zig");
 const type_digest = @import("../common/type_digest.zig");
@@ -148,8 +151,8 @@ fn watchSigusr1(_: linux_watch.SIG, _: *const linux_watch.siginfo_t, ctx: ?*anyo
     const loc = decodeModuleCodeAddress(rip);
     if (loc.name) |name| {
         std.debug.print(
-            "[watch-caught #{d}] val=0x{x} rip=0x{x} code+0x{x} local_func[{d}] \"{s}\"+0x{x}\n",
-            .{ hits, val, rip, loc.code_off, loc.func_idx, name, loc.rel_off },
+            "[watch-caught #{d}] val=0x{x} rip=0x{x} code+0x{x} local_func[{d}] \"{f}\"+0x{x}\n",
+            .{ hits, val, rip, loc.code_off, loc.func_idx, guestText(name), loc.rel_off },
         );
     } else {
         std.debug.print(
@@ -875,6 +878,7 @@ pub const TrapReason = enum(u8) {
     uncaught_exception,
     /// Not a trap in the guest: it called `wasi:cli/exit`.
     guest_exit,
+    unresolved_import,
 };
 
 /// Per-native-call AOT bookkeeping. A stack-local instance is bound to the
@@ -1193,8 +1197,8 @@ pub export fn aotProbeDecodePc(pc: usize) callconv(.c) void {
     const loc = decodeTrapReturnAddress(pc);
     if (loc.name) |name| {
         std.debug.print(
-            "[probe] pc=0x{x} code+0x{x} local_func[{d}] \"{s}\"+0x{x}\n",
-            .{ pc, loc.code_off, loc.func_idx, name, loc.rel_off },
+            "[probe] pc=0x{x} code+0x{x} local_func[{d}] \"{f}\"+0x{x}\n",
+            .{ pc, loc.code_off, loc.func_idx, guestText(name), loc.rel_off },
         );
     } else {
         std.debug.print(
@@ -1215,8 +1219,8 @@ pub fn aotTrapOOB(vmctx: *VmCtx) callconv(.c) noreturn {
     // process so user-visible output isn't lost. Best-effort.
     if (loc.name) |name| {
         std.debug.print(
-            "wasm trap: out of bounds memory access (code+0x{x}, local_func[{d}] \"{s}\"+0x{x}, mem_size=0x{x})\n",
-            .{ loc.code_off, loc.func_idx, name, loc.rel_off, vmctx.memory_size },
+            "wasm trap: out of bounds memory access (code+0x{x}, local_func[{d}] \"{f}\"+0x{x}, mem_size=0x{x})\n",
+            .{ loc.code_off, loc.func_idx, guestText(name), loc.rel_off, vmctx.memory_size },
         );
     } else {
         std.debug.print(
@@ -1381,8 +1385,8 @@ fn printTrapDecodeForensic(ret_addr: usize, why: []const u8) void {
 fn printTrapWithPc(kind: []const u8, loc: TrapPcLocation) void {
     if (loc.name) |name| {
         std.debug.print(
-            "wasm trap: {s} (code+0x{x}, local_func[{d}] \"{s}\"+0x{x})\n",
-            .{ kind, loc.code_off, loc.func_idx, name, loc.rel_off },
+            "wasm trap: {s} (code+0x{x}, local_func[{d}] \"{f}\"+0x{x})\n",
+            .{ kind, loc.code_off, loc.func_idx, guestText(name), loc.rel_off },
         );
     } else {
         std.debug.print(
@@ -1432,6 +1436,17 @@ pub fn aotTrapInvalidConversion(vmctx: *VmCtx) callconv(.c) noreturn {
     if (isTrapCatching()) trapLongjmp();
     printTrapWithPc("invalid conversion to integer", loc);
     std.process.exit(2);
+}
+
+/// Ends the call of a function import that was not linked. A tail call leaves the
+/// return address of an outer frame, so no code location is looked up.
+fn trapUnresolvedImport(import: *const aot_loader.AotImportDesc) callconv(.c) noreturn {
+    std.log.warn("call of import '{f}.{f}' failed: nothing was linked to it", .{
+        guestText(import.module_name),
+        guestText(import.field_name),
+    });
+    enterImportCall();
+    trapFromImport(.unresolved_import);
 }
 
 pub fn aotTrapUnaligned(vmctx: *VmCtx) callconv(.c) noreturn {
@@ -2116,30 +2131,6 @@ pub fn lazyCompileHelper(vmctx: *VmCtx, local_idx: u32) callconv(.c) usize {
     return @intFromPtr(addr);
 }
 
-const SharedCodeMapping = struct {
-    addr: [*]const u8,
-    size: usize,
-    allocator: std.mem.Allocator,
-    references: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
-
-    fn retain(self: *SharedCodeMapping) void {
-        _ = self.references.fetchAdd(1, .acq_rel);
-    }
-
-    fn release(self: *SharedCodeMapping) void {
-        const previous = self.references.fetchSub(1, .acq_rel);
-        std.debug.assert(previous > 0);
-        if (previous != 1) return;
-        platform.munmap(@ptrCast(@constCast(self.addr)), self.size);
-        JitCodeCache.unregister(self.size);
-        self.allocator.destroy(self);
-    }
-
-    fn referenceCount(self: *const SharedCodeMapping) usize {
-        return self.references.load(.acquire);
-    }
-};
-
 // ─── Instance ───────────────────────────────────────────────────────────────
 
 pub const AotInstance = struct {
@@ -2203,10 +2194,12 @@ pub const AotInstance = struct {
     /// Refcounted immutable text mapping shared by thread clones. Every clone
     /// has its own VmCtx and mutable execution state, while native table and
     /// funcref entries can safely keep one stable code address.
-    code_mapping: if (config.lib_wasi_threads) ?*SharedCodeMapping else void =
+    code_mapping: if (config.lib_wasi_threads) ?*tiering_mod.SharedCodeMapping else void =
         if (config.lib_wasi_threads) null else {},
     /// Resolved AOT host function pointers (one per import).
     host_functions: []const ?*const anyopaque = &.{},
+    /// Stand-ins in `host_functions` for imports that were not linked.
+    unresolved_imports: unresolved_imports.Stubs = .{},
     /// Native function pointer table for call_indirect (one per module function).
     func_table: []usize = &.{},
     /// Native function pointer array indexed by module funcidx (imports + locals).
@@ -2566,7 +2559,12 @@ pub fn instantiateWithOverridesAndLimits(
     errdefer freeTags(inst.tags, inst.tags_owned, allocator);
 
     // Resolve AOT host functions for imports
-    inst.host_functions = try resolveHostFunctionsWithOverrides(module, allocator, imported_function_overrides);
+    const host_functions = try resolveHostFunctionsWithOverrides(module, allocator, imported_function_overrides);
+    errdefer allocator.free(host_functions);
+    if (comptime can_execute_native)
+        inst.unresolved_imports = try .link(module.imports, host_functions, &trapUnresolvedImport, allocator);
+    errdefer inst.unresolved_imports.release();
+    inst.host_functions = host_functions;
 
     // Intern each declared module type into the process-global registry and
     // build a module-local sig_table (type_idx → canonical u32 sig_id). Only
@@ -2760,6 +2758,8 @@ pub fn cloneForThread(
     else
         &.{};
     errdefer if (host_functions.len > 0) allocator.free(host_functions);
+    const stubs = parent.unresolved_imports.retain();
+    errdefer stubs.release();
     const funcptrs: []usize = if (parent.funcptrs.len > 0)
         allocator.dupe(usize, parent.funcptrs) catch return error.OutOfMemory
     else
@@ -2837,6 +2837,7 @@ pub fn cloneForThread(
         .code_size = parent.code_size,
         .code_mapping = code_mapping,
         .host_functions = host_functions,
+        .unresolved_imports = stubs,
         .func_table = &.{},
         .funcptrs = funcptrs,
         .tables_info = tables_info,
@@ -2886,6 +2887,7 @@ pub fn destroy(inst: *AotInstance) void {
     if (inst.globals_memory) |memory| memory.release(allocator);
     if (inst.global_offsets.len > 0) allocator.free(inst.global_offsets);
     if (inst.host_functions.len > 0) allocator.free(inst.host_functions);
+    inst.unresolved_imports.release();
     // inst.func_table aliases tables[0].native_backing (freed by TableInstance.release).
     if (inst.funcptrs.len > 0) allocator.free(inst.funcptrs);
     if (inst.elem_segments_dropped.len > 0) allocator.free(inst.elem_segments_dropped);
@@ -4017,24 +4019,13 @@ pub fn mapCode(inst: *AotInstance) RuntimeError!void {
 
     if (has_text) {
         const text = text_opt.?;
-        const mapped = try mapTrackedExecutableCode(text);
+        const mapped = if (comptime config.lib_wasi_threads) shared: {
+            const mapping = try tiering_mod.SharedCodeMapping.create(inst.allocator, text);
+            inst.code_mapping = mapping;
+            break :shared mapping.code;
+        } else try mapTrackedExecutableCode(text);
         inst.code_base = mapped.addr;
         inst.code_size = mapped.size;
-        if (comptime config.lib_wasi_threads) {
-            const mapping = inst.allocator.create(SharedCodeMapping) catch {
-                platform.munmap(@ptrCast(@constCast(mapped.addr)), mapped.size);
-                JitCodeCache.unregister(mapped.size);
-                inst.code_base = null;
-                inst.code_size = 0;
-                return error.OutOfMemory;
-            };
-            mapping.* = .{
-                .addr = mapped.addr,
-                .size = mapped.size,
-                .allocator = inst.allocator,
-            };
-            inst.code_mapping = mapping;
-        }
     }
 
     const import_count = module.import_function_count;
@@ -4808,7 +4799,7 @@ fn resolveHostFunctionsWithOverrides(
     module: *const aot_loader.AotModule,
     allocator: std.mem.Allocator,
     overrides: []const ?*const anyopaque,
-) RuntimeError![]const ?*const anyopaque {
+) RuntimeError![]?*const anyopaque {
     return resolveHostFunctionsImpl(module, allocator, null, overrides);
 }
 
@@ -4832,7 +4823,7 @@ fn resolveHostFunctionsImpl(
     allocator: std.mem.Allocator,
     comptime HostImportsT: ?type,
     overrides: []const ?*const anyopaque,
-) RuntimeError![]const ?*const anyopaque {
+) RuntimeError![]?*const anyopaque {
     if (module.import_function_count == 0) return &.{};
 
     const host_fns = allocator.alloc(?*const anyopaque, module.import_function_count) catch
@@ -4853,27 +4844,53 @@ fn resolveHostFunctionsImpl(
                 if (host_fns[func_idx] == null) {
                     if (HostImportsT) |HI| {
                         if (HI.resolve(imp.module_name, imp.field_name)) |entry| {
-                            host_fns[func_idx] = entry.aot_fn;
+                            if (importedFuncType(module, imp)) |ty| {
+                                if (entry.signature.eql(ty)) host_fns[func_idx] = entry.aot_fn;
+                            }
                         }
                     }
                 }
                 // Layer 2: WASI / spectest (only if not already resolved)
-                if (host_fns[func_idx] == null) {
-                    if (module.hasReferencesInType(imp.func_type_idx) and
-                        (host_bridge.isWasiModule(imp.module_name) or host_bridge.isSpectestModule(imp.module_name)))
-                        return error.IncompatibleImport;
-                    if (host_bridge.isWasiModule(imp.module_name)) {
-                        host_fns[func_idx] = host_bridge.resolveAotHostFunction(imp.field_name);
-                    } else if (host_bridge.isSpectestModule(imp.module_name)) {
-                        host_fns[func_idx] = host_bridge.resolveAotSpectestFunction(imp.field_name);
-                    }
-                }
+                if (host_fns[func_idx] == null)
+                    host_fns[func_idx] = resolveHostImport(module, imp) catch null;
             }
             func_idx += 1;
         }
     }
 
     return host_fns;
+}
+
+fn resolveHostImport(module: *const aot_loader.AotModule, import: aot_loader.AotImportDesc) host_signatures.ImportError!*const anyopaque {
+    const func_type = importedFuncType(module, import) orelse return error.IncompatibleImportType;
+    return host_bridge.resolveImport(import.module_name, import.field_name, func_type);
+}
+
+fn importedFuncType(module: *const aot_loader.AotModule, import: aot_loader.AotImportDesc) ?aot_loader.AotFuncType {
+    return if (import.func_type_idx < module.func_types.len) module.func_types[import.func_type_idx] else null;
+}
+
+/// The first import of `inst` that nothing was linked to. Calling such a function
+/// traps; for a memory, table, global or tag the instance has made one of its own.
+/// A caller that has no more imports to add should refuse to run the module.
+pub fn firstUnresolvedImport(inst: *const AotInstance) ?host_signatures.UnresolvedImport {
+    var next: std.EnumArray(types.ExternalKind, usize) = .initFill(0);
+    for (inst.module.imports) |import| {
+        const slot = next.get(import.kind);
+        next.set(import.kind, slot + 1);
+        const unresolved = switch (import.kind) {
+            .function => slot < inst.host_functions.len and inst.unresolved_imports.contains(inst.host_functions[slot]),
+            .table => inst.tables_owned[slot],
+            // WASI threads import their shared memory, and the host creates it.
+            .memory => inst.memories_owned[slot] and !inst.module.imported_memories[slot].is_shared,
+            .global => inst.globals_owned[slot],
+            .tag => inst.tags_owned[slot],
+        };
+        if (!unresolved) continue;
+        if (import.kind == .function) _ = resolveHostImport(inst.module, import) catch |err| return .of(import, err);
+        return .of(import, error.UnknownImport);
+    }
+    return null;
 }
 
 // ─── Allocation helpers ─────────────────────────────────────────────────────
@@ -5395,8 +5412,7 @@ test "instantiate resolves configured AOT thread-spawn imports" {
     };
     const inst = try instantiate(&module, std.testing.allocator);
     defer destroy(inst);
-    try std.testing.expectEqual(@as(usize, 1), inst.host_functions.len);
-    try std.testing.expect(inst.host_functions[0] != null);
+    try std.testing.expectEqual(null, firstUnresolvedImport(inst));
 }
 
 test "instantiate: empty module" {
@@ -6199,6 +6215,8 @@ test "AOT thread clone rolls back every partial retain and allocation" {
         .init_i64 = 7,
     }};
     const module = aot_loader.AotModule{
+        .imports = &.{.{ .module_name = "env", .field_name = "missing", .kind = .function }},
+        .import_function_count = 1,
         .text_section = text,
         .func_offsets = &offsets,
         .local_func_type_indices = &type_indices,
@@ -6228,6 +6246,7 @@ test "AOT thread clone rolls back every partial retain and allocation" {
     try std.testing.expectEqual(@as(usize, 1), parent.memories[0].referenceCount());
     try std.testing.expectEqual(@as(usize, 1), parent.tables[0].referenceCount());
     try std.testing.expectEqual(@as(usize, 1), parent.code_mapping.?.referenceCount());
+    try std.testing.expectEqual(@as(usize, 1), parent.unresolved_imports.mapping.?.referenceCount());
     try std.testing.expectEqual(@as(usize, 2), tracker.refs);
     root_ref.release();
 }
@@ -6326,11 +6345,14 @@ test "resolveHostFunctions: resolves WASI imports" {
         .{ .module_name = "wasi_snapshot_preview1", .field_name = "clock_time_get", .kind = .function, .func_type_idx = 1 },
         .{ .module_name = "env", .field_name = "some_func", .kind = .function, .func_type_idx = 2 },
     };
-    const numbers: [3]aot_loader.AotFuncType = @splat(.{ .params = &.{.i32}, .results = &.{.i32} });
     const module = aot_loader.AotModule{
         .import_function_count = 3,
         .imports = &imports,
-        .func_types = &numbers,
+        .func_types = &.{
+            .{ .params = &.{ .i32, .i32, .i32, .i32 }, .results = &.{.i32} },
+            .{ .params = &.{ .i32, .i64, .i32 }, .results = &.{.i32} },
+            .{ .params = &.{}, .results = &.{} },
+        },
     };
     const result = try resolveHostFunctions(&module, std.testing.allocator);
     defer std.testing.allocator.free(result);
@@ -6348,18 +6370,14 @@ test "instantiate: module with WASI imports resolves host functions" {
     const module = aot_loader.AotModule{
         .import_function_count = 1,
         .imports = &imports,
-        .func_types = &.{.{ .params = &.{.i32}, .results = &.{.i32} }},
+        .func_types = &.{.{ .params = &.{ .i32, .i32, .i32, .i32 }, .results = &.{.i32} }},
     };
     const inst = try instantiate(&module, std.testing.allocator);
     defer destroy(inst);
 
     try std.testing.expectEqual(@as(usize, 1), inst.host_functions.len);
     try std.testing.expect(inst.host_functions[0] != null);
-
-    // A function of the host takes and returns numbers.
-    var other = module;
-    other.func_types = &.{.{ .params = &.{.funcref}, .results = &.{.i32} }};
-    try std.testing.expectError(error.IncompatibleImport, instantiate(&other, std.testing.allocator));
+    try std.testing.expectEqual(null, firstUnresolvedImport(inst));
 }
 
 // ─── #857: JitCodeCache registry tests ─────────────────────────────────────

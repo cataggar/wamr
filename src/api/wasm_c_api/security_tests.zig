@@ -1616,3 +1616,124 @@ test "wasm-c-api: guest funcref mutations stay live and cross-store refs are rej
         refs.wasm_func_as_ref(foreign_fn),
     ));
 }
+
+/// Load `wasm` as it is, or compiled ahead of time.
+fn loadModule(store: *c_types.WasmStore, wasm: []const u8, precompiled: bool) !*c_types.WasmModule {
+    if (!precompiled) return module.wasm_module_new(store, &.{ .size = wasm.len, .data = @constCast(wasm.ptr) }).?;
+    const aot_compile = @import("../../component/aot_compile.zig");
+    const compiled = try aot_compile.compileCoreWasm(testing.allocator, wasm, .{ .pass_preset = .fast });
+    defer testing.allocator.free(compiled);
+    return ext.wamr_module_new_precompiled(store, &.{ .size = compiled.len, .data = compiled.ptr }).?;
+}
+
+const can_run_precompiled = config.aot and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64);
+
+fn expectTrapMessage(expected: []const u8, trap: ?*c_types.WasmTrap) !void {
+    var message: c_types.WasmByteVec = .{};
+    refs.wasm_trap_message(trap, &message);
+    defer vec.wasm_byte_vec_delete(&message);
+    try testing.expectEqualStrings(expected, std.mem.trimEnd(u8, message.slice(), "\x00"));
+}
+
+test "wasm-c-api: a WASI import is only bound with the type of the WASI function" {
+    const i32_type = 0x7f;
+    const i64_type = 0x7e;
+    const Case = struct { name: *const [8]u8 = "fd_close", param: u8 = i32_type, result: u8 = i32_type, message: ?[]const u8 = null };
+    const cases = [_]Case{
+        .{},
+        .{ .param = i64_type, .message = "incompatible WASI import function signature" },
+        .{ .result = i64_type, .message = "incompatible WASI import function signature" },
+        .{ .name = "fd_other", .message = "unresolved WASI import function" },
+    };
+    for (cases) |case| {
+        // (module (import "wasi_snapshot_preview1" NAME (func (param PARAM) (result RESULT))))
+        const wasm = "\x00asm\x01\x00\x00\x00\x01\x06\x01\x60\x01" ++ [_]u8{case.param} ++ "\x01" ++ [_]u8{case.result} ++
+            "\x02\x23\x01\x16wasi_snapshot_preview1\x08" ++ case.name.* ++ "\x00\x00";
+        const eng = engine.wasm_engine_new().?;
+        defer engine.wasm_engine_delete(eng);
+        const store = engine.wasm_store_new(eng).?;
+        defer engine.wasm_store_delete(store);
+        for ([_]bool{ false, true }) |precompiled| {
+            if (precompiled and comptime !can_run_precompiled) continue;
+            errdefer std.debug.print("{s} precompiled={}\n", .{ case.name, precompiled });
+            const mod = try loadModule(store, wasm, precompiled);
+            defer refs.wasm_module_delete(mod);
+
+            // Bound by the runtime.
+            var trap: ?*c_types.WasmTrap = null;
+            const inst = ext.wamr_instance_new_wasi(store, mod, wasi.wasi_config_new(), null, &trap);
+            defer if (inst) |i| refs.wasm_instance_delete(i);
+            defer if (trap) |t| refs.wasm_trap_delete(t);
+            try testing.expectEqual(case.message == null, inst != null);
+            if (case.message) |expected| try expectTrapMessage(expected, trap);
+
+            // Bound by the caller.
+            var import_types: c_types.WasmImporttypeVec = .{};
+            module.wasm_module_imports(mod, &import_types);
+            defer vec.wasm_importtype_vec_delete(&import_types);
+            const wi = wasi.wasi_instance_new(store, null, wasi.wasi_config_new(), null).?;
+            defer wasi.wasi_instance_delete(wi);
+            const bound = wasi.wasi_instance_bind_import(wi, import_types.data.?[0]);
+            defer if (bound) |b| refs.wasm_extern_delete(b);
+            try testing.expectEqual(case.message == null, bound != null);
+
+            // Not bound: neither a null entry nor a missing one is an import.
+            var entries = [_]?*c_types.WasmExtern{null};
+            for ([_]?*const c_types.WasmExternVec{ null, &.{}, &.{ .size = 1, .data = &entries } }) |imports| {
+                try testing.expect(instance.wasm_instance_new(store, mod, imports, null) == null);
+            }
+        }
+    }
+}
+
+test "wasm-c-api: the imports vector has one entry for each import of the module" {
+    // (module)
+    const no_imports = "\x00asm\x01\x00\x00\x00";
+    // (module (import "wasi_snapshot_preview1" "fd_close" (func (param i32) (result i32)))
+    //         (import "wasi_snapshot_preview1" "sched_yield" (func (result i32))))
+    const two_imports = no_imports ++ "\x01\x0a\x02\x60\x01\x7f\x01\x7f\x60\x00\x01\x7f" ++
+        "\x02\x48\x02\x16wasi_snapshot_preview1\x08fd_close\x00\x00\x16wasi_snapshot_preview1\x0bsched_yield\x00\x01";
+    const missing = "missing function import";
+    const Case = struct {
+        wasm: []const u8,
+        /// Null passes no vector.
+        size: ?usize,
+        message: ?[]const u8 = null,
+        /// The message when WASI provides what the caller does not pass.
+        wasi_message: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        .{ .wasm = no_imports, .size = null },
+        .{ .wasm = no_imports, .size = 0 },
+        .{ .wasm = no_imports, .size = 1, .message = "expected 0 imports, found 1", .wasi_message = "expected 0 imports, found 1" },
+        .{ .wasm = two_imports, .size = null, .message = missing },
+        .{ .wasm = two_imports, .size = 0, .message = missing },
+        .{ .wasm = two_imports, .size = 1, .message = "expected 2 imports, found 1", .wasi_message = "expected 2 imports, found 1" },
+        .{ .wasm = two_imports, .size = 2, .message = missing },
+        .{ .wasm = two_imports, .size = 3, .message = "expected 2 imports, found 3", .wasi_message = "expected 2 imports, found 3" },
+    };
+    const eng = engine.wasm_engine_new().?;
+    defer engine.wasm_engine_delete(eng);
+    const store = engine.wasm_store_new(eng).?;
+    defer engine.wasm_store_delete(store);
+    for (cases) |case| for ([_]bool{ false, true }) |precompiled| {
+        if (precompiled and comptime !can_run_precompiled) continue;
+        errdefer std.debug.print("{d} bytes, vector {?d}, precompiled={}\n", .{ case.wasm.len, case.size, precompiled });
+        const mod = try loadModule(store, case.wasm, precompiled);
+        defer refs.wasm_module_delete(mod);
+        var entries: [3]?*c_types.WasmExtern = @splat(null);
+        const vector: c_types.WasmExternVec = .{ .size = case.size orelse 0, .data = &entries };
+        const imports = if (case.size == null) null else &vector;
+        for ([_]bool{ false, true }, [_]?[]const u8{ case.message, case.wasi_message }) |with_wasi, message| {
+            var trap: ?*c_types.WasmTrap = null;
+            const inst = if (with_wasi)
+                ext.wamr_instance_new_wasi(store, mod, wasi.wasi_config_new(), imports, &trap)
+            else
+                instance.wasm_instance_new(store, mod, imports, &trap);
+            defer if (inst) |i| refs.wasm_instance_delete(i);
+            defer if (trap) |t| refs.wasm_trap_delete(t);
+            try testing.expectEqual(message == null, inst != null);
+            if (message) |expected| try expectTrapMessage(expected, trap);
+        }
+    };
+}

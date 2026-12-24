@@ -48,6 +48,12 @@ pub const type_digest = @import("runtime/common/type_digest.zig");
 /// Process-global canonical FuncType → u32 sig_id registry (for AOT call_indirect).
 pub const sig_registry = @import("runtime/common/sig_registry.zig");
 
+/// Formats names from a module for messages.
+pub const guest_text = @import("runtime/common/guest_text.zig");
+
+/// Types of the WASI and `spectest` functions that the runtime provides.
+pub const host_signatures = @import("runtime/common/host_signatures.zig");
+
 /// Wasm `name` custom section parser (function names; for diagnostics).
 pub const name_section = @import("runtime/common/name_section.zig");
 

@@ -82,7 +82,8 @@ WASM_API_EXTERN wamr_backend_t wamr_module_backend(const wasm_module_t* module);
 /* Attach a WASI Preview 1 configuration to a store (takes ownership of
  * `config`; pass NULL to clear). Subsequent `wasm_instance_new` calls on this
  * store automatically bind `wasi_snapshot_preview1` / `wasi_unstable` imports
- * that are omitted or left NULL in the imports vector. */
+ * that are left NULL in the imports vector, or all of them if the vector is NULL
+ * or empty. */
 WASM_API_EXTERN void wamr_store_set_wasi(
   wasm_store_t* store, own wasi_config_t* config);
 
@@ -92,8 +93,9 @@ WASM_API_EXTERN bool wamr_store_wasi_exit_code(
   const wasm_store_t* store, uint32_t* out);
 
 /* Instantiate a module with WASI Preview 1 configured from `config` (takes
- * ownership of `config`) and optional `extra_imports` (may be NULL; non-NULL
- * entries override WASI or satisfy non-WASI imports in module import order). */
+ * ownership of `config`) and optional `extra_imports` (NULL, empty, or one entry
+ * for each import of the module; non-NULL entries override WASI or satisfy
+ * non-WASI imports in module import order). */
 WASM_API_EXTERN own wasm_instance_t* wamr_instance_new_wasi(
   wasm_store_t* store, const wasm_module_t* module, own wasi_config_t* config,
   const wasm_extern_vec_t* extra_imports, own wasm_trap_t** trap);

@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const platform = @import("../../platform/platform.zig");
 const core_types = @import("../common/types.zig");
 const aot_runtime = @import("runtime.zig");
+const guestText = @import("../common/guest_text.zig").guestText;
 
 const is_windows = builtin.os.tag == .windows;
 const page_size = std.heap.page_size_min;
@@ -237,25 +238,6 @@ extern fn wamrAotDispatchLazyLocalAot(
     a9: u64,
 ) callconv(.c) DispatchResult;
 
-/// Trap-on-call stub for non-WASI function imports that have no AOT-side
-/// wiring yet (e.g. adapter-core canon.lower imports left over after #662
-/// Phase C). Returns a failing `DispatchResult` so the caller traps with
-/// a clean status rather than jumping through a null host slot.
-extern fn wamrAotDispatchTrapStub(
-    ctx_opaque: *anyopaque,
-    lowered_sig: *const LoweredSig,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-    a6: u64,
-    a7: u64,
-    a8: u64,
-    a9: u64,
-) callconv(.c) DispatchResult;
-
 /// Direct callback invoked by `.direct_callback` slots (no extern symbol
 /// coupling; used by the standard `wasm-c-api` layer to bridge AOT/JIT
 /// imports to dynamic C host callbacks).
@@ -304,7 +286,6 @@ pub const DispatchKind = enum(u8) {
     cross_instance_wide,
     canon_builtin_aot,
     lazy_local_aot,
-    trap_stub,
     direct_callback,
     direct_callback_wide,
 };
@@ -335,7 +316,7 @@ fn trapGuest(packed_id: u64, kind: ?DispatchKind, err_name: ?[*:0]const u8) nore
         const cause = if (err_name) |name| std.mem.span(name) else "unknown";
         if (std.mem.eql(u8, cause, "WasiExit")) aot_runtime.trapFromImport(.guest_exit);
         if (aot_runtime.activeImport(stubAddress(packed_id))) |import| {
-            std.log.warn("[aot dispatch] import '{s}.{s}' failed, trapping: kind={s} err={s}", .{ import.module_name, import.field_name, kind_name, cause });
+            std.log.warn("[aot dispatch] import '{f}.{f}' failed, trapping: kind={s} err={s}", .{ guestText(import.module_name), guestText(import.field_name), kind_name, cause });
         } else {
             std.log.warn("[aot dispatch] function behind slot {d} failed, trapping: kind={s} err={s}", .{ @as(SlotId, @bitCast(packed_id)).slot, kind_name, cause });
         }
@@ -355,7 +336,6 @@ pub fn genericDispatcher(packed_id: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4:
         .cross_instance_wide => DispatchResult{ .status = 1, .value = 0, .err_name = "wide dispatcher routed through regular stub".ptr },
         .canon_builtin_aot => wamrAotDispatchCanonBuiltin(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .lazy_local_aot => wamrAotDispatchLazyLocalAot(ctx, &entry.lowered_sig, entry.local_func_idx, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
-        .trap_stub => wamrAotDispatchTrapStub(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .direct_callback => if (entry.direct_fn) |cb|
             cb(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)
         else
@@ -585,8 +565,7 @@ pub const TrampolinePool = struct {
     /// duplicate `OutOfTrampolineSlots` log spam (the failure mode
     /// pre-#756 was 30+ identical warnings followed by a
     /// segfault) and signals to `populate*Imports` that
-    /// instantiation should fail cleanly rather than installing
-    /// trap stubs that themselves OOM the pool.
+    /// instantiation should fail cleanly.
     exhausted: bool = false,
     /// Last import name refused after exhaustion. Borrowed from the
     /// caller; assumed to outlive the pool. Used by the structured
@@ -704,12 +683,12 @@ pub const TrampolinePool = struct {
             self.last_refused_module = self.next_import_module;
             self.last_refused_field = self.next_import_field;
             std.log.err(
-                "[aot trampoline-pool] exhausted at {d}/{d} slots; first refused import: '{s}.{s}'.\n" ++
+                "[aot trampoline-pool] exhausted at {d}/{d} slots; first refused import: '{f}.{f}'.\n" ++
                     "  hint: set WAMR_MAX_TRAMPOLINE_SLOTS=<N> (or compile a build with a larger\n" ++
                     "        host_trampolines.DEFAULT_MAX_SLOTS); or compose this component against\n" ++
                     "        a host adapter so wasi:* imports route through the canon-lower-aot fast\n" ++
                     "        path (which does not consume a trampoline slot).",
-                .{ self.cap, self.cap, self.last_refused_module, self.last_refused_field },
+                .{ self.cap, self.cap, guestText(self.last_refused_module), guestText(self.last_refused_field) },
             );
         }
         return error.OutOfTrampolineSlots;
@@ -859,19 +838,6 @@ pub const TrampolinePool = struct {
             .ctx = ctx,
             .lowered_sig = lowered_sig,
             .dispatch_kind = .lazy_local_aot,
-        });
-    }
-
-    /// Allocate a slot for a "trap on call" stub. The instantiation flow
-    /// installs these for non-WASI fn imports that have no AOT-side wiring
-    /// (canon.lower / canon-builtin) yet — instantiation succeeds, but any
-    /// actual call traps with a clean status (#662 follow-up).
-    pub fn allocTrapSlot(self: *TrampolinePool, ctx: *anyopaque) !StubFn {
-        return self.allocGenericSlot(.{
-            .component_inst = ctx,
-            .canon_lower_idx = 0,
-            .ctx = ctx,
-            .dispatch_kind = .trap_stub,
         });
     }
 

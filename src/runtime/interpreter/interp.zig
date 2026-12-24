@@ -10,6 +10,7 @@ const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
 const CallFrame = @import("../common/exec_env.zig").CallFrame;
 const exec_env_mod = @import("../common/exec_env.zig");
 const HostTrapInfo = @import("../common/exec_env.zig").HostTrapInfo;
+const host_signatures = @import("../common/host_signatures.zig");
 
 // NaN canonicalization per Wasm spec
 inline fn canonF32(val: f32) f32 {
@@ -885,6 +886,13 @@ fn lookupCoreFuncImport(
     return null;
 }
 
+/// A `spectest` function, which the interpreter runs as a no-op.
+pub fn isSpectestPrint(import: types.ImportDesc, func_type: types.FuncType) bool {
+    if (!host_signatures.isSpectestModule(import.module_name)) return false;
+    host_signatures.check(import.module_name, import.field_name, func_type) catch return false;
+    return true;
+}
+
 fn executeFunctionWithFuel(env: *ExecEnv, func_idx: u32, fuel: *FuelBudget) TrapError!void {
     var current_func_idx = func_idx;
 
@@ -921,30 +929,14 @@ fn executeFunctionWithFuel(env: *ExecEnv, func_idx: u32, fuel: *FuelBudget) Trap
                     return;
                 }
             }
-            // Fallback: no-op stub for unresolved imports (pop args, push zero results)
+            // The spec suite only expects that calls of its functions return.
+            const import = lookupCoreFuncImport(module, current_func_idx) orelse return error.UnknownFunction;
             const func_type = module.getFuncType(current_func_idx) orelse return error.UnknownFunction;
-            var i: usize = func_type.params.len;
-            while (i > 0) : (i -= 1) _ = try env.pop();
-            for (func_type.results) |result_type| {
-                try env.push(switch (result_type) {
-                    .i32 => .{ .i32 = 0 },
-                    .i64 => .{ .i64 = 0 },
-                    .f32 => .{ .f32 = 0.0 },
-                    .f64 => .{ .f64 = 0.0 },
-                    .funcref => .{ .funcref = null },
-                    .externref => .{ .externref = null },
-                    .exnref => .{ .exnref = null },
-                    .nonfuncref => .{ .nonfuncref = null },
-                    .nonexternref => .{ .nonexternref = null },
-                    .anyref => .{ .anyref = null },
-                    .eqref => .{ .eqref = null },
-                    .i31ref => .{ .i31ref = null },
-                    .structref => .{ .structref = null },
-                    .arrayref => .{ .arrayref = null },
-                    .nullref => .{ .nullref = null },
-                    .v128 => .{ .v128 = 0 },
-                });
+            if (!isSpectestPrint(import, func_type)) {
+                recordHostTrap(env, current_func_idx, error.UnresolvedImport);
+                return error.Unreachable;
             }
+            for (func_type.params) |_| _ = try env.pop();
             return;
         }
         const local_idx = std.math.sub(u32, current_func_idx, module.import_function_count) catch return error.UnknownFunction;

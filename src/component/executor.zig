@@ -15,6 +15,7 @@ const ctypes = @import("types.zig");
 const abi = @import("canonical_abi.zig");
 const instance_mod = @import("instance.zig");
 const core_types = @import("../runtime/common/types.zig");
+const guestText = @import("../runtime/common/guest_text.zig").guestText;
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const HostTrapInfo = @import("../runtime/common/exec_env.zig").HostTrapInfo;
 const execution_context = @import("../runtime/common/execution_context.zig");
@@ -1688,7 +1689,7 @@ fn endTrappedLift(
             if (ht.component_func_idx != std.math.maxInt(u32))
                 std.debug.print(" component_func_idx={d}", .{ht.component_func_idx});
             if (ht.import_module_name.len > 0 or ht.import_field_name.len > 0)
-                std.debug.print(" import='{s}.{s}'", .{ ht.import_module_name, ht.import_field_name });
+                std.debug.print(" import='{f}.{f}'", .{ guestText(ht.import_module_name), guestText(ht.import_field_name) });
             std.debug.print(" stage={s} error={s}\n", .{ @tagName(ht.stage), ht.err_name });
         },
         .aot => |f| if (f.trapDescription()) |reason| {
@@ -11128,44 +11129,6 @@ fn dispatchAotCanonBuiltin(
     );
     if (ctx.comp_inst.hasTrapped()) return error.CannotEnterInstance;
     return frame.finish(lowered_sig, regs);
-}
-
-/// Trap-on-call stub dispatcher (#662 follow-up). The trampoline pool
-/// installs this dispatcher for non-WASI fn imports the AOT bridge has
-/// no wiring for yet (canon.lower / canon-builtin). Instantiation
-/// succeeds, but any actual call returns a failing `DispatchResult` so
-/// the AOT codegen's host-call site sees a clean trap rather than a
-/// segfault through a null host slot.
-pub export fn wamrAotDispatchTrapStub(
-    ctx_opaque: *anyopaque,
-    lowered_sig: *const host_trampolines.LoweredSig,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-    a5: u64,
-    a6: u64,
-    a7: u64,
-    a8: u64,
-    a9: u64,
-) callconv(.c) host_trampolines.DispatchResult {
-    _ = lowered_sig;
-    _ = a0;
-    _ = a1;
-    _ = a2;
-    _ = a3;
-    _ = a4;
-    _ = a5;
-    _ = a6;
-    _ = a7;
-    _ = a8;
-    _ = a9;
-    if (debugAotEnabled()) {
-        const label_ptr: *const [*:0]const u8 = @ptrCast(@alignCast(ctx_opaque));
-        std.debug.print("[aot-dispatch] trap-stub fired for unbridged import '{s}' (#662 follow-up)\n", .{label_ptr.*});
-    }
-    return .{ .status = 1, .value = 0, .err_name = "the import could not be linked" };
 }
 
 fn traceCanonValue(mem: ?[]const u8, val: InterfaceValue) void {

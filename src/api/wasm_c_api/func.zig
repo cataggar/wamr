@@ -281,6 +281,7 @@ pub fn trapMessageForAotError(reason: aot_runtime.TrapReason, err: anyerror) []c
         .invalid_conversion_to_integer,
         .stack_overflow,
         .host_import_failed,
+        .unresolved_import,
         => |tag| "wasm trap: " ++ comptime aot_runtime.trapReasonText(tag),
         .out_of_bounds_memory => "wasm trap: out of bounds memory access",
         .unaligned_atomic => "wasm trap: unaligned atomic",
