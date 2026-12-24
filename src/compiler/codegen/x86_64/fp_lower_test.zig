@@ -230,7 +230,7 @@ const Compiled = struct {
 /// The constraint table must promise what these tests observe.
 fn expectNoOtherRegister(inst: ir.Inst) !void {
     const gprs = [_]u8{ 2, 6, 7, 8, 9, 10, 11 };
-    const gpr: constraints.Env = .{ .regs = &gprs, .callee_saved = 0, .call_clobbered = 0x7F, .guard_page_bounds_elision = true, .small_bulk_len = 0 };
+    const gpr: constraints.Env = .{ .regs = &gprs, .callee_saved = 0, .call_clobbered = 0x7F, .guard_page_bounds_elision = true, .max_inline_copy = 0 };
     const no_constants = std.AutoHashMap(ir.VReg, i64).init(std.testing.allocator);
     for ([_]constraints.Env{ gpr, regs.allocEnv(true), regs.allocEnv(false) }) |env| {
         const t = constraints.traits(&env, &no_constants, inst);

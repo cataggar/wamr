@@ -160,6 +160,56 @@ test "AOT trap order: effects between accesses with the same base" {
     );
 }
 
+test "AOT trap order: bulk operations check the whole range before they write" {
+    const module =
+        \\(module (memory 1 1)
+        \\  (func (export "fill") (param $p i32) (param $n i32) (memory.fill (local.get $p) (i32.const 0xA5) (local.get $n)))
+        \\  (func (export "copy") (param $p i32) (param $q i32) (param $n i32) (memory.copy (local.get $p) (local.get $q) (local.get $n)))
+        \\  (func (export "peek") (param $p i32) (result i32) (i32.load8_u (local.get $p)))
+        \\
+    ;
+    comptime var functions: []const u8 = "";
+    comptime var calls: []const u8 =
+        \\(assert_return (invoke "fill" (i32.const 65536) (i32.const 0)))
+        \\(assert_return (invoke "copy" (i32.const 65536) (i32.const 65536) (i32.const 0)))
+        \\(assert_trap (invoke "fill" (i32.const 65537) (i32.const 0)) "out of bounds memory access")
+        \\(assert_trap (invoke "copy" (i32.const 65537) (i32.const 0) (i32.const 0)) "out of bounds memory access")
+        \\(assert_trap (invoke "copy" (i32.const 0) (i32.const 65537) (i32.const 0)) "out of bounds memory access")
+        \\(assert_trap (invoke "fill" (i32.const 16) (i32.const -1)) "out of bounds memory access")
+        \\(assert_trap (invoke "copy" (i32.const -16) (i32.const 0) (i32.const 32)) "out of bounds memory access")
+        \\
+    ;
+    inline for (.{ 1, 7, 16, 64, 65, 128, 129, 256, 300, 2048 }) |n| {
+        functions = functions ++ std.fmt.comptimePrint(
+            \\  (func (export "fill{[n]d}") (param $p i32) (memory.fill (local.get $p) (i32.const 0xA5) (i32.const {[n]d})))
+            \\  (func (export "copy{[n]d}") (param $p i32) (param $q i32) (memory.copy (local.get $p) (local.get $q) (i32.const {[n]d})))
+            \\
+        , .{ .n = n });
+        // One byte too far, then exactly up to the end. The last byte is 0 before every fill.
+        calls = calls ++ std.fmt.comptimePrint(
+            \\(assert_trap (invoke "fill" (i32.const {[over]d}) (i32.const {[n]d})) "out of bounds memory access")
+            \\(assert_trap (invoke "fill{[n]d}" (i32.const {[over]d})) "out of bounds memory access")
+            \\(assert_return (invoke "peek" (i32.const {[inside]d})) (i32.const 0))
+            \\(assert_return (invoke "fill" (i32.const {[last]d}) (i32.const {[n]d})))
+            \\(assert_return (invoke "peek" (i32.const 65535)) (i32.const 0xA5))
+            \\(assert_trap (invoke "copy" (i32.const 8) (i32.const {[over]d}) (i32.const {[n]d})) "out of bounds memory access")
+            \\(assert_trap (invoke "copy{[n]d}" (i32.const 8) (i32.const {[over]d})) "out of bounds memory access")
+            \\(assert_return (invoke "peek" (i32.const 8)) (i32.const 0))
+            \\(assert_return (invoke "copy{[n]d}" (i32.const {[last]d}) (i32.const 4096)))
+            \\(assert_return (invoke "peek" (i32.const 65535)) (i32.const 0))
+            \\(assert_return (invoke "fill{[n]d}" (i32.const {[last]d})))
+            \\(assert_return (invoke "peek" (i32.const {[last]d})) (i32.const 0xA5))
+            \\(assert_trap (invoke "copy" (i32.const {[over]d}) (i32.const 4096) (i32.const {[n]d})) "out of bounds memory access")
+            \\(assert_trap (invoke "copy{[n]d}" (i32.const {[over]d}) (i32.const 4096)) "out of bounds memory access")
+            \\(assert_return (invoke "peek" (i32.const 65535)) (i32.const 0xA5))
+            \\(assert_return (invoke "copy" (i32.const {[last]d}) (i32.const 4096) (i32.const {[n]d})))
+            \\(assert_return (invoke "peek" (i32.const {[last]d})) (i32.const 0))
+            \\
+        , .{ .n = n, .last = 65536 - n, .over = 65537 - n, .inside = @min(65537 - n, 65535) });
+    }
+    try expectScriptPasses("bulk", module ++ functions ++ ")\n" ++ calls);
+}
+
 test "AOT trap order: loop bounds checks" {
     try expectScriptPasses("loop-bounds",
         \\;; A loop that runs zero times never reaches its access.

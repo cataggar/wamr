@@ -27,6 +27,7 @@ const ir = @import("../../ir/ir.zig");
 const float_vregs = @import("../float_vregs.zig");
 const regalloc = @import("../../ir/regalloc.zig");
 const emit = @import("emit.zig");
+const bulk_mem = @import("bulk_mem.zig");
 const abi = @import("simd_abi.zig");
 const constraints = @import("gpr_constraints.zig");
 const fe = @import("fp_emit.zig");
@@ -82,9 +83,9 @@ pub fn allocEnv(has_v128: bool) constraints.Env {
         .callee_saved = all & ~call_clobbered,
         .call_clobbered = call_clobbered,
         .split_homes_at_calls = true,
-        // Neither matters to this bank.
+        // Does not matter to this bank.
         .guard_page_bounds_elision = false,
-        .small_bulk_len = 0,
+        .max_inline_copy = bulk_mem.max_inline_copy,
     };
 }
 

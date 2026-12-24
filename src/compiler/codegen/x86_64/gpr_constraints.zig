@@ -15,6 +15,7 @@
 const std = @import("std");
 const ir = @import("../../ir/ir.zig");
 const emit = @import("emit.zig");
+const bulk_mem = @import("bulk_mem.zig");
 const range_split = @import("../../ir/range_split.zig");
 
 /// Set of registers, one bit per index into the allocatable register list.
@@ -47,8 +48,8 @@ pub const Env = struct {
     arg_regs: [max_arg_regs]?u8 = @splat(null),
     /// Loads and stores need no inline bounds check.
     guard_page_bounds_elision: bool,
-    /// Bulk-memory lengths at or below this are expanded inline.
-    small_bulk_len: i64,
+    /// A `memory.copy` of a constant length up to this is expanded inline.
+    max_inline_copy: u32,
 
     pub fn index(self: *const Env, reg: emit.Reg) ?u8 {
         for (self.regs, 0..) |r, i| if (r == @backingInt(reg)) return @intCast(i);
@@ -85,17 +86,17 @@ pub const Traits = struct {
     reuse: enum { none, lhs, any } = .none,
 };
 
-/// True when `len` selects the inline bulk-memory expansion.
-fn smallLen(env: *const Env, consts: anytype, len: ir.VReg) bool {
-    const v = consts.get(len) orelse return false;
-    return v >= 0 and v <= env.small_bulk_len;
+/// The constant length of a `memory.copy` that is expanded inline.
+fn inlineCopyLen(env: *const Env, consts: anytype, len: ir.VReg) ?u32 {
+    const v = consts.get(len) orelse return null;
+    return if (v >= 0 and v <= env.max_inline_copy) @intCast(v) else null;
 }
 
 /// `consts.get(vreg) ?i64` must return the value of a constant vreg.
 pub fn traits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
     return switch (env.bank) {
         .gpr => gprTraits(env, consts, inst),
-        .xmm => xmmTraits(env, inst),
+        .xmm => xmmTraits(env, consts, inst),
     };
 }
 
@@ -332,14 +333,11 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         // Arguments are moved by a parallel copy before anything is
         // clobbered, so they may sit in call-clobbered registers.
         .call, .call_indirect, .call_ref => .{ .scratch = tmp, .clobber = env.call_clobbered },
-        .memory_copy => |mc| if (smallLen(env, consts, mc.len))
+        .memory_copy => |mc| if (inlineCopyLen(env, consts, mc.len) != null)
             opaque_op
         else
             .{ .scratch = tmp, .clobber = env.call_clobbered },
-        .memory_fill => |mf| if (smallLen(env, consts, mf.len))
-            opaque_op
-        else
-            .{ .scratch = tmp | env.mask(&.{.rdi}), .late = .all },
+        .memory_fill => opaque_op,
 
         // Host helpers that marshal operands one at a time: keep operands out
         // of every register the marshalling sequence may overwrite.
@@ -358,15 +356,21 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
     };
 }
 
-fn xmmTraits(env: *const Env, inst: ir.Inst) Traits {
+fn xmmTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
     if (vectorPair(inst.op) != null) return .{ .late = .rhs, .reuse = .lhs };
     // The other vector emitters read every operand before they write the result.
     if (simdKind(inst.op) != .none) return .{ .reuse = .lhs };
     return switch (inst.op) {
         // Arguments are moved out before the call destroys anything.
         .call, .call_indirect, .call_ref => .{ .clobber = env.call_clobbered },
+        .memory_copy => |mc| if (inlineCopyLen(env, consts, mc.len)) |len| blk: {
+            var t: Traits = .{ .late = .all };
+            for (env.regs, 0..) |r, i| if (bulk_mem.copyUsesXmm(len, r)) {
+                t.scratch |= bit(@intCast(i));
+            };
+            break :blk t;
+        } else .{ .clobber = env.call_clobbered },
         // Host helpers without operands in this bank.
-        .memory_copy,
         .memory_grow,
         .memory_init,
         .data_drop,
@@ -558,8 +562,8 @@ pub fn foldsConst(env: *const Env, inst: ir.Inst, v: ir.VReg, val: i64) bool {
         .ge_u,
         => |b| return int and imm32 and b.rhs == v and b.lhs != v,
         .shl, .shr_s, .shr_u, .rotl, .rotr => |b| return b.rhs == v and b.lhs != v,
-        .memory_copy => |mc| return mc.len == v and mc.dst != v and mc.src != v and val >= 0 and val <= env.small_bulk_len,
-        .memory_fill => |mf| return mf.len == v and mf.dst != v and mf.val != v and val >= 0 and val <= env.small_bulk_len,
+        .memory_copy => |mc| return mc.len == v and mc.dst != v and mc.src != v and val >= 0 and val <= env.max_inline_copy,
+        .memory_fill => |mf| return mf.dst != v and (mf.len != v or (val >= 0 and val <= std.math.maxInt(u32))),
         .load => |ld| return (ld.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, ld.offset),
         .store => |st| return st.val != v and (st.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, st.offset),
         .parallel_copy => return movImm(val),
@@ -578,3 +582,31 @@ fn movImm(val: i64) bool {
 
 /// Calls `visit(ctx, vreg)` for each operand whose location `inst` reads.
 pub const forEachUse = range_split.forEachUseInst;
+
+test "copy of a constant length declares every XMM temporary" {
+    const regs = [_]u8{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const env: Env = .{
+        .bank = .xmm,
+        .regs = &regs,
+        .callee_saved = 0,
+        .call_clobbered = 0,
+        .guard_page_bounds_elision = false,
+        .max_inline_copy = bulk_mem.max_inline_copy,
+    };
+    var consts = std.AutoHashMap(ir.VReg, i64).init(std.testing.allocator);
+    defer consts.deinit();
+
+    for (0..bulk_mem.max_inline_copy + 1) |len| {
+        try consts.put(2, @intCast(len));
+        const got = traits(&env, &consts, .{
+            .op = .{ .memory_copy = .{ .dst = 0, .src = 1, .len = 2 } },
+            .type = .void,
+        });
+        var expected: RegMask = 0;
+        for (regs, 0..) |reg, i| {
+            if (bulk_mem.copyUsesXmm(@intCast(len), reg)) expected |= bit(@intCast(i));
+        }
+        try std.testing.expectEqual(expected, got.scratch);
+        try std.testing.expectEqual(Late.all, got.late);
+    }
+}
