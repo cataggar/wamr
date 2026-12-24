@@ -57,8 +57,6 @@ const callee_saved_alloc = if (builtin.os.tag == .windows)
 else
     [_]emit.Reg{ .rbx, .r12, .r13, .r14, .r15 };
 
-const small_bulk_mem_max_len = 64;
-
 /// Fixed frame offset for the VMContext pointer.
 /// Stored at [rbp - 8] by compileFunctionRA at function entry.
 /// Points to a VmCtx struct with memory_base at +0, globals_base at +16.
@@ -1344,7 +1342,7 @@ fn dumpFuncIRAlloc(func: *const ir.IrFunction, fi: u32, import_count: u32, alloc
                 });
             } else switch (ci.op) {
                 .memory_copy => |mc| {
-                    if (smallFixedBulkMemLen(&const_vals, mc.len) == null) {
+                    if (inlineCopyLen(&const_vals, mc.len) == null) {
                         try clobbers.append(allocator, .{ .pos = cp_pos, .regs_clobbered = x86_64_call_clobber_mask });
                     }
                 },
@@ -1985,7 +1983,7 @@ fn gprEnv(reg_set: regalloc.RegSet, options: FunctionCompileOptions) gpr_constra
         .callee_saved = 0,
         .call_clobbered = 0,
         .guard_page_bounds_elision = options.guard_page_bounds_elision,
-        .small_bulk_len = small_bulk_mem_max_len,
+        .max_inline_copy = bulk_mem.max_inline_copy,
     };
     for (reg_set.callee_saved_indices) |i| env.callee_saved |= gpr_constraints.bit(i);
     for (reg_set.caller_saved_indices) |i| env.call_clobbered |= gpr_constraints.bit(i);
@@ -2107,10 +2105,17 @@ pub fn buildConstVals(func: *const ir.IrFunction, allocator: std.mem.Allocator) 
     return const_vals;
 }
 
-fn smallFixedBulkMemLen(const_vals: *const std.AutoHashMap(ir.VReg, i64), len: ir.VReg) ?u8 {
+/// The length of a `memory.copy`, if it is constant and copied without a call.
+fn inlineCopyLen(const_vals: *const std.AutoHashMap(ir.VReg, i64), len: ir.VReg) ?u32 {
     const val = const_vals.get(len) orelse return null;
-    if (val < 0 or val > small_bulk_mem_max_len) return null;
-    return @intCast(val);
+    return if (val >= 0 and val <= bulk_mem.max_inline_copy) @intCast(val) else null;
+}
+
+/// A constant `memory.fill` length whose unsigned value needs no truncation.
+/// Larger memory64 lengths use the dynamic path.
+fn inlineFillLen(const_vals: *const std.AutoHashMap(ir.VReg, i64), len: ir.VReg) ?u32 {
+    const val = const_vals.get(len) orelse return null;
+    return if (val >= 0 and val <= std.math.maxInt(u32)) @intCast(val) else null;
 }
 
 /// Build the per-function suppression set for `iconst_*` mov elision
@@ -2122,7 +2127,7 @@ fn smallFixedBulkMemLen(const_vals: *const std.AutoHashMap(ir.VReg, i64), len: i
 ///   - integer `add/sub/mul/and/or/xor` RHS, value in i32 range.
 ///   - shift count of `shl/shr_s/shr_u/rotl/rotr` RHS (always fits, the
 ///     emitter masks to the wasm-semantic 5/6 bits).
-///   - `len` of `memory_copy`, when `smallFixedBulkMemLen` returns non-null.
+///   - `len` of `memory_copy`, when `inlineCopyLen` returns non-null.
 ///   - `len` and `val` of `memory_fill`.
 ///
 /// Every other read of an iconst vreg (cmp, store address, load base,
@@ -2215,12 +2220,13 @@ fn buildIconstSuppressWithOptions(
                     if (const_vals.contains(b.rhs)) try bumpFold(&folds, b.rhs);
                 },
                 .memory_copy => |mc| {
-                    if (smallFixedBulkMemLen(const_vals, mc.len) != null) {
+                    if (inlineCopyLen(const_vals, mc.len) != null) {
                         try bumpFold(&folds, mc.len);
                     }
                 },
-                .memory_fill => |mf| for ([_]ir.VReg{ mf.val, mf.len }) |v| {
-                    if (const_vals.contains(v)) try bumpFold(&folds, v);
+                .memory_fill => |mf| {
+                    if (const_vals.contains(mf.val)) try bumpFold(&folds, mf.val);
+                    if (inlineFillLen(const_vals, mf.len) != null) try bumpFold(&folds, mf.len);
                 },
                 .parallel_copy => |pairs| {
                     for (pairs) |p| {
@@ -3975,6 +3981,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         if (cs_reg == .r15) used_callee_saved[i] = uses_memory_base or !options.guard_page_bounds_elision;
         if (gpr_plan.used_regs & gpr_env.mask(&.{cs_reg}) != 0) used_callee_saved[i] = true;
     }
+
     var code = emit.CodeBuffer.init(allocator);
     errdefer code.deinit();
     var frame_trace = emit.FrameTrace.init(allocator);
@@ -4474,84 +4481,6 @@ fn loadWasmU32Addr(
 ) !void {
     const src_reg = try useVReg(code, alloc_result, vreg, dst);
     try code.movRegReg32(dst, src_reg);
-}
-
-fn emitStaticBulkMemBoundsCheck(
-    code: *emit.CodeBuffer,
-    alloc_result: *const regalloc.AllocResult,
-    addr: ir.VReg,
-    len: u8,
-) !void {
-    try loadWasmU32Addr(code, alloc_result, addr, .rax);
-    try emitMemBoundsCheck(code, len);
-}
-
-const CopyDirection = enum { forward, backward };
-
-fn copyChunkSize(remaining: u8) u8 {
-    if (remaining >= 8) return 8;
-    if (remaining >= 4) return 4;
-    if (remaining >= 2) return 2;
-    return 1;
-}
-
-fn emitUnrolledCopy(
-    code: *emit.CodeBuffer,
-    dst: emit.Reg,
-    src: emit.Reg,
-    len: u8,
-    direction: CopyDirection,
-) !void {
-    var remaining = len;
-    var forward_offset: u8 = 0;
-    while (remaining > 0) {
-        const chunk = copyChunkSize(remaining);
-        const offset: u8 = switch (direction) {
-            .forward => forward_offset,
-            .backward => remaining - chunk,
-        };
-        const disp: i32 = @intCast(offset);
-        try code.movRegMemSized(.r11, src, disp, chunk);
-        try code.movMemRegSized(dst, disp, .r11, chunk);
-        switch (direction) {
-            .forward => forward_offset += chunk,
-            .backward => {},
-        }
-        remaining -= chunk;
-    }
-}
-
-fn patchRel32ToHere(code: *emit.CodeBuffer, imm_offset: usize) void {
-    const rel: i32 = @intCast(@as(i64, @intCast(code.len())) - @as(i64, @intCast(imm_offset + 4)));
-    code.patchI32(imm_offset, rel);
-}
-
-fn emitSmallMemoryCopy(
-    code: *emit.CodeBuffer,
-    alloc_result: *const regalloc.AllocResult,
-    dst: ir.VReg,
-    src: ir.VReg,
-    len: u8,
-) !void {
-    try emitStaticBulkMemBoundsCheck(code, alloc_result, dst, len);
-    try emitStaticBulkMemBoundsCheck(code, alloc_result, src, len);
-    if (len == 0) return;
-
-    // Address arithmetic uses the pinned memory_base in r15 (issue #466).
-    try loadWasmU32Addr(code, alloc_result, dst, .rax);
-    try code.addRegReg(.rax, .r15);
-    try loadWasmU32Addr(code, alloc_result, src, .rcx);
-    try code.addRegReg(.rcx, .r15);
-
-    try code.cmpRegReg(.rax, .rcx);
-    const forward_jcc = code.len();
-    try code.jbe(0);
-    try emitUnrolledCopy(code, .rax, .rcx, len, .backward);
-    const end_jmp = code.len();
-    try code.jmpRel32(0);
-    patchRel32ToHere(code, forward_jcc + 2);
-    try emitUnrolledCopy(code, .rax, .rcx, len, .forward);
-    patchRel32ToHere(code, end_jmp + 1);
 }
 
 /// Load the address for a callee's extra results into `dst`: our own scratch
@@ -5916,9 +5845,14 @@ fn compileInstRA(
             try code.movMemSIBRegSized(.r15, idx_reg, 0, st_disp, store_src_reg, st.size);
         },
         .memory_copy => |mc| {
-            if (smallFixedBulkMemLen(const_vals, mc.len)) |len| {
-                try emitSmallMemoryCopy(code, alloc_result, mc.dst, mc.src, len);
-                return;
+            if (inlineCopyLen(const_vals, mc.len)) |len| {
+                try loadWasmU32Addr(code, alloc_result, mc.src, .rax);
+                try emitMemBoundsCheck(code, len);
+                try code.leaRegBaseIndex64(bulk_mem.copy_src, .r15, .rax);
+                try loadWasmU32Addr(code, alloc_result, mc.dst, .rax);
+                try emitMemBoundsCheck(code, len);
+                try code.addRegReg(bulk_mem.dst, .r15);
+                return bulk_mem.copyConstant(code, len);
             }
             // Call the host helper via vmctx.mem_copy_fn(vmctx, dst, src, len).
             // The helper handles bounds-check + overlapping memmove semantics.
@@ -5941,7 +5875,7 @@ fn compileInstRA(
             if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
         },
         .memory_fill => |mf| {
-            const len: ?u32 = if (const_vals.get(mf.len)) |n| @truncate(@as(u64, @bitCast(n))) else null;
+            const len = inlineFillLen(const_vals, mf.len);
             const val: ?u8 = if (const_vals.get(mf.val)) |v| @truncate(@as(u64, @bitCast(v))) else null;
             if (len == null) try loadWasmU32Addr(code, alloc_result, mf.len, bulk_mem.fill_len);
             if (val == null) {
@@ -7755,7 +7689,7 @@ test "compileFunctionRA: extend_i32_s emits MOVSXD" {
     try std.testing.expect(containsBytes(code, &.{0x63}));
 }
 
-test "compileFunctionRA: small fixed memory_copy emits inline directional copy" {
+test "compileFunctionRA: short constant memory_copy is inline" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 1, 0);
     defer func.deinit();
@@ -7767,7 +7701,7 @@ test "compileFunctionRA: small fixed memory_copy emits inline directional copy" 
     const len = func.newVReg();
     try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = dst });
     try block.append(.{ .op = .{ .iconst_32 = 100 }, .dest = src });
-    try block.append(.{ .op = .{ .iconst_32 = 16 }, .dest = len });
+    try block.append(.{ .op = .{ .iconst_32 = 88 }, .dest = len });
     try block.append(.{ .op = .{ .memory_copy = .{ .dst = dst, .src = src, .len = len } } });
     try block.append(.{ .op = .{ .ret = null } });
 
@@ -7777,12 +7711,8 @@ test "compileFunctionRA: small fixed memory_copy emits inline directional copy" 
     defer allocator.free(code);
 
     const mem_copy_field: [4]u8 = @bitCast(vmctx_mem_copy_fn_field);
-
-    // Must not use REP MOVSB: overlap-safe inline copy chooses direction first.
-    try std.testing.expect(!containsBytes(code, &.{ 0xF3, 0xA4 }));
     try std.testing.expect(!containsBytes(code, &mem_copy_field));
-    // JBE rel32 selects the forward path when dst <= src.
-    try std.testing.expect(containsBytes(code, &.{ 0x0F, 0x86 }));
+    try std.testing.expectEqual(2, boundsChecks(code));
 }
 
 test "compileFunctionRA: large memory_copy emits call via mem_copy_fn" {
@@ -7796,8 +7726,8 @@ test "compileFunctionRA: large memory_copy emits call via mem_copy_fn" {
     const src = func.newVReg();
     const len = func.newVReg();
     try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = dst });
-    try block.append(.{ .op = .{ .iconst_32 = 100 }, .dest = src });
-    try block.append(.{ .op = .{ .iconst_32 = 100 }, .dest = len });
+    try block.append(.{ .op = .{ .iconst_32 = 200 }, .dest = src });
+    try block.append(.{ .op = .{ .iconst_32 = 200 }, .dest = len });
     try block.append(.{ .op = .{ .memory_copy = .{ .dst = dst, .src = src, .len = len } } });
     try block.append(.{ .op = .{ .ret = null } });
 
@@ -7842,6 +7772,17 @@ test "compileFunctionRA: only a long memory_fill uses REP STOSB" {
         try std.testing.expectEqual(length == 4096, containsBytes(compile_result.code, &.{ 0xF3, 0xAA }));
         try std.testing.expectEqual(1, boundsChecks(compile_result.code));
     }
+}
+
+test "memory_fill does not truncate a constant length to u32" {
+    var consts = std.AutoHashMap(ir.VReg, i64).init(std.testing.allocator);
+    defer consts.deinit();
+    try consts.put(0, std.math.maxInt(u32));
+    try consts.put(1, @as(i64, std.math.maxInt(u32)) + 1);
+    try consts.put(2, -1);
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), inlineFillLen(&consts, 0));
+    try std.testing.expectEqual(@as(?u32, null), inlineFillLen(&consts, 1));
+    try std.testing.expectEqual(@as(?u32, null), inlineFillLen(&consts, 2));
 }
 
 test "x86_64 full call clobbers include passive-data helpers" {

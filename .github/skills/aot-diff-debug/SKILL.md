@@ -116,7 +116,7 @@ Once you have a minimal reproducer (ideally <10 lines of C):
 
 2. **Search the IR dump** for the operation that produces wrong results:
    - `memory_fill` — inline stores, a loop, or REP STOSB (`bulk_mem.zig`)
-   - `memory_copy` — REP MOVSB copy operations
+   - `memory_copy` — inline for short constant lengths (`bulk_mem.zig`), otherwise a helper call
    - `div_u` / `rem_u` — division and remainder
    - `call_indirect` — indirect function calls
    - `br_table` — switch/jump tables

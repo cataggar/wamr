@@ -1,5 +1,6 @@
-//! x86-64 code for `memory.fill`. The caller has checked the bounds and passes
-//! the operands in the registers named below, which hold no other value then.
+//! x86-64 code for `memory.fill`, and for `memory.copy` of a short constant
+//! length. The caller has checked the bounds of every range and passes host
+//! addresses in the registers named below, all of which are never allocated.
 //!
 //! `rep stosb` takes 20 to 100 cycles for the shortest lengths, more than
 //! storing a few hundred bytes takes, so only long fills use it. Short lengths
@@ -14,6 +15,7 @@ const code_layout = @import("code_layout.zig");
 
 const CodeBuffer = emit.CodeBuffer;
 const Reg = emit.Reg;
+const Xmm = se.Xmm;
 
 /// Host address of the first byte to write.
 pub const dst: Reg = .rax;
@@ -21,6 +23,8 @@ pub const dst: Reg = .rax;
 pub const fill_len: Reg = .rcx;
 /// Value of a fill that is not constant; only the low byte counts.
 pub const fill_value: Reg = .r10;
+/// Host address of the first byte to copy.
+pub const copy_src: Reg = .rcx;
 
 /// From this length on `rep stosb` stores more bytes per cycle than a loop of
 /// 16-byte stores saves by starting at once.
@@ -28,6 +32,21 @@ const rep_stosb_min = 2048;
 /// Constant lengths up to this are filled without a loop.
 const max_unrolled_fill = 256;
 const fill_loop_size = 18;
+
+/// XMM registers a constant copy may use: the two that are never allocated and
+/// allocatable ones that calls destroy. `gpr_constraints` reserves those.
+const copy_xmms: []const Xmm = if (builtin.os.tag == .windows)
+    &.{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4, .xmm5 }
+else
+    &.{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4, .xmm5, .xmm6, .xmm7 };
+
+/// Longest constant length `copyConstant` accepts.
+pub const max_inline_copy = 16 * copy_xmms.len;
+
+/// Whether copying `len` bytes inline destroys `xmm<number>`.
+pub fn copyUsesXmm(len: u32, number: u8) bool {
+    return len >= 16 and number < std.math.divCeil(u32, len, 16) catch unreachable;
+}
 
 const Condition = enum(u4) { below = 2, above_equal = 3, equal = 4, below_equal = 6 };
 
@@ -97,18 +116,18 @@ pub fn fill(code: *CodeBuffer, len: ?u32, value: ?u8) !void {
 
 fn fillVariable(code: *CodeBuffer, value: ?u8) !void {
     try splatScalar(code, value);
-    try code.cmpReg32Imm32(fill_len, 16);
+    try code.cmpRegImm32(fill_len, 16);
     const short = try farJumpIf(code, .below);
     try splatVector(code, value);
     try se.movdquStore(code, dst, 0, .xmm0);
     try se.movdquStoreSIB(code, dst, fill_len, -16, .xmm0);
-    try code.cmpReg32Imm32(fill_len, 32);
+    try code.cmpRegImm32(fill_len, 32);
     const to_32 = try farJumpIf(code, .below_equal);
     try se.movdquStore(code, dst, 16, .xmm0);
     try se.movdquStoreSIB(code, dst, fill_len, -32, .xmm0);
-    try code.cmpReg32Imm32(fill_len, 64);
+    try code.cmpRegImm32(fill_len, 64);
     const to_64 = try farJumpIf(code, .below_equal);
-    try code.cmpReg32Imm32(fill_len, rep_stosb_min);
+    try code.cmpRegImm32(fill_len, rep_stosb_min);
     const long = try jumpIf(code, .above_equal);
     try code.leaRegBaseIndexScaleDisp64(.r11, dst, fill_len, 0, -64);
     try fillLoop(code);
@@ -119,7 +138,7 @@ fn fillVariable(code: *CodeBuffer, value: ?u8) !void {
     const repeated = try jump(code);
 
     try land(code, short);
-    try code.cmpReg32Imm32(fill_len, 4);
+    try code.cmpRegImm32(fill_len, 4);
     const tiny = try jumpIf(code, .below);
     // 4 to 15 bytes: the first and last 8, or 4 twice. No branch tells them
     // apart, because lengths in this range tend to vary.
@@ -132,7 +151,7 @@ fn fillVariable(code: *CodeBuffer, value: ?u8) !void {
     const scalar = try jump(code);
 
     try land(code, tiny);
-    try code.testRegReg32(fill_len, fill_len);
+    try code.testRegReg(fill_len, fill_len);
     const empty = try jumpIf(code, .equal);
     // One to three bytes: the first, the last, and the one at half the length.
     try code.movMemRegSized(dst, 0, fill_value, 1);
@@ -193,6 +212,26 @@ fn repStosb(code: *CodeBuffer) !void {
     try code.movRegReg32(.rax, fill_value);
     try code.emitSlice(&.{ 0xF3, 0xAA });
     try code.movRegReg(.rdi, .r11);
+}
+
+/// Copy `len` bytes from `copy_src` to `dst`. The ranges may overlap: all bytes
+/// are loaded before the first is stored. Destroys r10, r11 and the registers
+/// `copyUsesXmm` names.
+pub fn copyConstant(code: *CodeBuffer, len: u32) !void {
+    std.debug.assert(len <= max_inline_copy);
+    if (len == 0) return;
+    if (len < 16) {
+        const width = scalarWidth(len);
+        const last: i32 = @intCast(len - width);
+        try code.movRegMemSized(.r11, copy_src, 0, width);
+        if (last != 0) try code.movRegMemSized(.r10, copy_src, last, width);
+        try code.movMemRegSized(dst, 0, .r11, width);
+        if (last != 0) try code.movMemRegSized(dst, last, .r10, width);
+        return;
+    }
+    const count = std.math.divCeil(u32, len, 16) catch unreachable;
+    for (copy_xmms[0..count], 0..) |x, i| try se.movdquLoad(code, x, copy_src, @intCast(@min(i * 16, len - 16)));
+    for (copy_xmms[0..count], 0..) |x, i| try se.movdquStore(code, dst, @intCast(@min(i * 16, len - 16)), x);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -274,5 +313,37 @@ test "a fill fits its jumps wherever it starts" {
         defer code.deinit();
         for (0..start) |_| try code.nop();
         try fill(&code, null, null);
+    }
+}
+
+test "a variable fill compares all 64 length bits" {
+    var code = CodeBuffer.init(testing.allocator);
+    defer code.deinit();
+    try fill(&code, null, null);
+    for ([_][]const u8{
+        &.{ 0x48, 0x83, 0xF9, 16 },
+        &.{ 0x48, 0x83, 0xF9, 32 },
+        &.{ 0x48, 0x83, 0xF9, 64 },
+        &.{ 0x48, 0x81, 0xF9, 0x00, 0x08, 0x00, 0x00 },
+        &.{ 0x48, 0x83, 0xF9, 4 },
+        &.{ 0x48, 0x85, 0xC9 },
+    }) |instruction| {
+        try testing.expect(std.mem.indexOf(u8, code.getCode(), instruction) != null);
+    }
+}
+
+test "copy of a constant length moves overlapping ranges both ways" {
+    if (!can_execute) return error.SkipZigTest;
+    var buffer: [512]u8 = undefined;
+    for (0..max_inline_copy + 1) |n| {
+        const f = try Function.init(copyConstant, .{@as(u32, @intCast(n))});
+        defer f.deinit();
+        for ([_]usize{ 64, 65, 72, 79, 80, 81, 100, 128, 129, 192, 193, 250 }) |from| for ([_]usize{ 64, 80, 95, 129, 200, 251 }) |to| {
+            for (&buffer, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+            var expected = buffer;
+            for (0..n) |i| expected[to + i] = buffer[from + i];
+            try f.call(@intFromPtr(&buffer) + to, @intFromPtr(&buffer) + from, 0);
+            try testing.expectEqualSlices(u8, &expected, &buffer);
+        };
     }
 }

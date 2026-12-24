@@ -416,7 +416,7 @@ const test_env: constraints.Env = .{
     .call_clobbered = 0b00_0111_1111,
     .arg_regs = .{ 1, 0, null, 3, 4 },
     .guard_page_bounds_elision = true,
-    .small_bulk_len = 64,
+    .max_inline_copy = 64,
 };
 
 /// SysV XMM registers: calls preserve none.
@@ -427,7 +427,7 @@ const test_xmm_env: constraints.Env = .{
     .call_clobbered = 0b11_1111,
     .split_homes_at_calls = true,
     .guard_page_bounds_elision = true,
-    .small_bulk_len = 0,
+    .max_inline_copy = 0,
 };
 
 const TestPlan = struct {
