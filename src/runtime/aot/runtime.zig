@@ -2191,11 +2191,9 @@ pub const AotInstance = struct {
     code_base: ?[*]const u8 = null,
     /// Size of the mapped executable region (for cleanup).
     code_size: usize = 0,
-    /// Refcounted immutable text mapping shared by thread clones. Every clone
-    /// has its own VmCtx and mutable execution state, while native table and
-    /// funcref entries can safely keep one stable code address.
-    code_mapping: if (config.lib_wasi_threads) ?*tiering_mod.SharedCodeMapping else void =
-        if (config.lib_wasi_threads) null else {},
+    /// Refcounted immutable text mapping shared by repeated instances and
+    /// thread clones. Mutable execution state remains per instance.
+    code_mapping: ?*tiering_mod.SharedCodeMapping = null,
     /// Resolved AOT host function pointers (one per import).
     host_functions: []const ?*const anyopaque = &.{},
     /// Stand-ins in `host_functions` for imports that were not linked.
@@ -2869,8 +2867,8 @@ pub fn destroy(inst: *AotInstance) void {
     if (comptime !config.unikraft_jit) {
         inst.tiering.deinit(allocator);
     }
-    if (comptime config.lib_wasi_threads) {
-        if (inst.code_mapping) |mapping| mapping.release();
+    if (inst.code_mapping) |mapping| {
+        mapping.release();
     } else if (inst.code_base) |base| {
         platform.munmap(@ptrCast(@constCast(base)), inst.code_size);
         JitCodeCache.unregister(inst.code_size);
@@ -4008,6 +4006,14 @@ pub fn mapCodeExecutable(inst: *AotInstance) RuntimeError!void {
     try writeActiveSegments(inst);
 }
 
+pub fn attachCodeMapping(inst: *AotInstance, mapping: *tiering_mod.SharedCodeMapping) RuntimeError!void {
+    if (inst.code_base != null or inst.code_mapping != null) return error.CodeMappingFailed;
+    mapping.retain();
+    inst.code_mapping = mapping;
+    inst.code_base = mapping.code.addr;
+    inst.code_size = mapping.code.size;
+}
+
 /// The part of `mapCodeExecutable` before the active segments. The contents of imported memories and
 /// tables stay as they are, so the module can still be instantiated in another way if this fails.
 pub fn mapCode(inst: *AotInstance) RuntimeError!void {
@@ -4017,7 +4023,7 @@ pub fn mapCode(inst: *AotInstance) RuntimeError!void {
     const text_opt = module.text_section;
     const has_text = text_opt != null and text_opt.?.len > 0;
 
-    if (has_text) {
+    if (inst.code_base == null and has_text) {
         const text = text_opt.?;
         const mapped = if (comptime config.lib_wasi_threads) shared: {
             const mapping = try tiering_mod.SharedCodeMapping.create(inst.allocator, text);
@@ -4059,8 +4065,7 @@ pub fn mapCode(inst: *AotInstance) RuntimeError!void {
                 continue;
             }
         }
-        if (has_text) {
-            const code_base = inst.code_base orelse unreachable;
+        if (inst.code_base) |code_base| {
             const offset = module.func_offsets[i];
             func_addrs[import_count + i] = @intFromPtr(code_base) + offset;
         }
