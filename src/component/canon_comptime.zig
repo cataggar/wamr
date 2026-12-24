@@ -2672,10 +2672,10 @@ pub fn CanonLift(comptime FnType: type, comptime opts_or_mem64: anytype) type {
 pub fn instanceMemorySlice(ci: *comp_instance.ComponentInstance) []u8 {
     if (ci.test_mem) |tm| return tm.buffer;
     if (ci.activeCanonLowerCallCtx()) |cctx| {
-        if (cctx.memory) |mem| return mem.data;
+        if (cctx.memory) |mem| return mem.bytes();
     }
-    if (ci.canonicalMemory()) |mem| return mem.data;
-    if (ci.firstBackendMemory()) |mem| return mem.data;
+    if (ci.canonicalMemory()) |mem| return mem.bytes();
+    if (ci.firstBackendMemory()) |mem| return mem.bytes();
     return &.{};
 }
 

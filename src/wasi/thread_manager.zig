@@ -1810,6 +1810,27 @@ test "ModuleInstance: cloneForThread shares memory" {
     allocator.destroy(parent);
 }
 
+test "a WASI function does not write behind the current end of a shared memory" {
+    const allocator = std.testing.allocator;
+    const host_functions = @import("host_functions.zig");
+    const memory = types.MemoryInstance.createShared(.{ .limits = .{ .min = 1, .max = 2 }, .is_shared = true }, allocator) catch
+        return error.SkipZigTest;
+    defer memory.release(allocator);
+    var memories = [_]*types.MemoryInstance{memory};
+    const module = types.WasmModule{};
+    var inst = types.ModuleInstance{ .module = &module, .memories = &memories, .tables = &.{}, .globals = &.{}, .allocator = allocator };
+    const env = try ExecEnv.create(&inst, 16, allocator);
+    defer env.destroy();
+    const end = types.MemoryInstance.page_size;
+    for ([_]i32{ end - 8, end - 7, end }, [_]i32{ 0, 28, 28 }) |address, errno| {
+        try env.pushI32(1); // monotonic clock
+        try env.pushI64(0);
+        try env.pushI32(address);
+        try host_functions.wasiClockTimeGet(@ptrCast(env));
+        try std.testing.expectEqual(errno, try env.popI32());
+    }
+}
+
 test "AuxStackPool: allocate and release" {
     const allocator = std.testing.allocator;
 

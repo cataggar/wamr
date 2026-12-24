@@ -170,8 +170,7 @@ fn waitForWindowsReadiness(
 /// Get linear memory (memory index 0) from an ExecEnv.
 fn getMemory(env: *ExecEnv) ?[]u8 {
     const inst = env.module_inst;
-    if (inst.memories.len == 0) return null;
-    return inst.memories[0].data;
+    return if (inst.memories.len == 0) null else inst.memories[0].bytes();
 }
 
 /// Resolve the process-scoped WASI state retained by this thread.
