@@ -694,6 +694,253 @@ fn runBin(allocator: std.mem.Allocator, io: std.Io, bin: []const u8, args: []con
     return runBinEnv(allocator, io, bin, args, null);
 }
 
+fn runBinWithInput(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    bin: []const u8,
+    args: []const []const u8,
+    input: []const u8,
+) !std.process.Child.Term {
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, bin);
+    try argv.appendSlice(allocator, args);
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    errdefer child.kill(io);
+    if (child.stdin) |stdin| {
+        try stdin.writeStreamingAll(io, input);
+        stdin.close(io);
+        child.stdin = null;
+    }
+    return child.wait(io);
+}
+
+test "cli e2e: run preserves stream inputs and file diagnostics" {
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const wasm_path = "tests/coldstart/noop.wasm";
+    const cwasm_path = ".zig-cache/cli-stream-input.cwasm";
+    defer cwd.deleteFile(io, cwasm_path) catch {};
+    const compiled = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_path });
+    defer compiled.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 0), compiled.exit_code);
+    const wasm = try cwd.readFileAlloc(io, wasm_path, testing.allocator, .unlimited);
+    defer testing.allocator.free(wasm);
+    const cwasm = try cwd.readFileAlloc(io, cwasm_path, testing.allocator, .unlimited);
+    defer testing.allocator.free(cwasm);
+    const can_run_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
+
+    try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = 0 }), try runBinWithInput(
+        testing.allocator,
+        io,
+        wamr_bin,
+        &.{ "run", "/dev/stdin" },
+        cwasm,
+    ));
+    if (can_run_wasm) {
+        const regular_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", wasm_path });
+        defer regular_result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), regular_result.exit_code);
+        try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = 0 }), try runBinWithInput(
+            testing.allocator,
+            io,
+            wamr_bin,
+            &.{ "run", "/dev/stdin" },
+            wasm,
+        ));
+    }
+    if (builtin.os.tag == .linux) {
+        const artifacts: []const []const u8 = if (can_run_wasm) &.{ cwasm_path, wasm_path } else &.{cwasm_path};
+        for (artifacts) |artifact| {
+            const result = try runBin(testing.allocator, io, "/bin/bash", &.{
+                "-c",
+                "\"$1\" run <(cat \"$2\")",
+                "bash",
+                wamr_bin,
+                artifact,
+            });
+            defer result.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 0), result.exit_code);
+        }
+    }
+
+    const missing = ".zig-cache/cli-stream-input-missing.wasm";
+    const missing_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", missing });
+    defer missing_result.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 1), missing_result.exit_code);
+    try testing.expectEqualStrings("Error: '.zig-cache/cli-stream-input-missing.wasm' does not exist\n", missing_result.stderr);
+
+    const directory = ".zig-cache/cli-stream-input-dir";
+    cwd.createDirPath(io, directory) catch {};
+    defer cwd.deleteTree(io, directory) catch {};
+    const directory_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", directory });
+    defer directory_result.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 1), directory_result.exit_code);
+    try testing.expect(std.mem.startsWith(u8, directory_result.stderr, "Error: '.zig-cache/cli-stream-input-dir' is a directory"));
+
+    var old = try testing.allocator.dupe(u8, cwasm);
+    defer testing.allocator.free(old);
+    std.mem.writeInt(u32, old[4..8], 0, .little);
+    const old_path = ".zig-cache/cli-stream-input-old.cwasm";
+    defer cwd.deleteFile(io, old_path) catch {};
+    try cwd.writeFile(io, .{ .sub_path = old_path, .data = old });
+    const old_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", old_path });
+    defer old_result.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 1), old_result.exit_code);
+    const expected_old = try std.fmt.allocPrint(
+        testing.allocator,
+        "Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n",
+        .{wamr.types.aot_version},
+    );
+    defer testing.allocator.free(expected_old);
+    try testing.expectEqualStrings(expected_old, old_result.stderr);
+
+    const large_bad_path = ".zig-cache/cli-stream-input-large-bad.cwasm";
+    defer cwd.deleteFile(io, large_bad_path) catch {};
+    const large_bad = try testing.allocator.alloc(u8, 1024 * 1024);
+    defer testing.allocator.free(large_bad);
+    @memset(large_bad, 0);
+    @memcpy(large_bad[0..cwasm.len], cwasm);
+    std.mem.writeInt(u32, large_bad[60..64], std.math.maxInt(u32), .little);
+    try cwd.writeFile(io, .{ .sub_path = large_bad_path, .data = large_bad });
+    const large_bad_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", large_bad_path });
+    defer large_bad_result.deinit(testing.allocator);
+    try testing.expectEqual(@as(u8, 1), large_bad_result.exit_code);
+    try testing.expectEqualStrings(
+        "Error: failed to load AOT module: error.UnexpectedEnd\n",
+        large_bad_result.stderr,
+    );
+
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        const denied_path = ".zig-cache/cli-stream-input-denied.wasm";
+        const denied = try cwd.createFile(io, denied_path, .{ .read = true });
+        defer cwd.deleteFile(io, denied_path) catch {};
+        defer denied.close(io);
+        try denied.writeStreamingAll(io, wasm);
+        try denied.setPermissions(io, .fromMode(0));
+        defer denied.setPermissions(io, .fromMode(0o600)) catch {};
+        const denied_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", denied_path });
+        defer denied_result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), denied_result.exit_code);
+        try testing.expectEqualStrings("Error: '.zig-cache/cli-stream-input-denied.wasm' could not be read (permission denied)\n", denied_result.stderr);
+    }
+
+    if (comptime wamr.config.aot and can_exec_aot) {
+        const component = "tests/regressions/cross-core-trap/http.wasm";
+        const output = ".zig-cache/cli-stream-manifest";
+        const manifest_path = output ++ "/c.cwasm.json";
+        cwd.createDirPath(io, output) catch {};
+        defer cwd.deleteTree(io, output) catch {};
+        const component_compile = try runBin(testing.allocator, io, wamrc_bin, &.{
+            "compile-component",
+            component,
+            "-o",
+            manifest_path,
+        });
+        defer component_compile.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), component_compile.exit_code);
+
+        const missing_manifest = ".zig-cache/cli-stream-manifest-missing.json";
+        const missing_manifest_result = try runBin(testing.allocator, io, wamr_bin, &.{
+            "serve",
+            "--precompiled-manifest",
+            missing_manifest,
+            component,
+        });
+        defer missing_manifest_result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), missing_manifest_result.exit_code);
+        try testing.expectEqualStrings(
+            "Error: --precompiled-manifest '.zig-cache/cli-stream-manifest-missing.json': manifest sidecar not found at the given path\n",
+            missing_manifest_result.stderr,
+        );
+
+        if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+            const manifest_file = try cwd.openFile(io, manifest_path, .{ .mode = .read_write });
+            defer manifest_file.close(io);
+            try manifest_file.setPermissions(io, .fromMode(0));
+            defer manifest_file.setPermissions(io, .fromMode(0o600)) catch {};
+            const denied_manifest_result = try runBin(testing.allocator, io, wamr_bin, &.{
+                "serve",
+                "--precompiled-manifest",
+                manifest_path,
+                component,
+            });
+            defer denied_manifest_result.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 2), denied_manifest_result.exit_code);
+            try testing.expectEqualStrings(
+                "Error: --precompiled-manifest '.zig-cache/cli-stream-manifest/c.cwasm.json': manifest sidecar not found at the given path\n",
+                denied_manifest_result.stderr,
+            );
+        }
+
+        var manifest_bytes = try cwd.readFileAlloc(io, manifest_path, testing.allocator, .unlimited);
+        defer testing.allocator.free(manifest_bytes);
+        var manifest_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer manifest_arena.deinit();
+        const manifest = try std.json.parseFromSliceLeaky(
+            wamr.component_aot.Manifest,
+            manifest_arena.allocator(),
+            manifest_bytes,
+            .{ .ignore_unknown_fields = true },
+        );
+        const module = manifest.modules[0];
+        const core_path = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ output, module.path });
+        defer testing.allocator.free(core_path);
+        const saved_path = try std.fmt.allocPrint(testing.allocator, "{s}.save", .{core_path});
+        defer testing.allocator.free(saved_path);
+        try cwd.rename(core_path, cwd, saved_path, io);
+        const missing_core_result = try runBin(testing.allocator, io, wamr_bin, &.{
+            "run",
+            "--precompiled-manifest",
+            manifest_path,
+            component,
+        });
+        defer missing_core_result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), missing_core_result.exit_code);
+        try testing.expectEqualStrings(
+            "Error: --precompiled-manifest '.zig-cache/cli-stream-manifest/c.cwasm.json': could not read a .cwasm artifact referenced from the manifest\n",
+            missing_core_result.stderr,
+        );
+        try cwd.rename(saved_path, cwd, core_path, io);
+
+        var old_core = try cwd.readFileAlloc(io, core_path, testing.allocator, .unlimited);
+        defer testing.allocator.free(old_core);
+        std.mem.writeInt(u32, old_core[4..8], 0, .little);
+        try cwd.writeFile(io, .{ .sub_path = core_path, .data = old_core });
+        const old_hash = wamr.component_aot.sha256Hex(old_core);
+        const hash_offset = std.mem.indexOf(u8, manifest_bytes, module.sha256) orelse return error.TestUnexpectedResult;
+        @memcpy(manifest_bytes[hash_offset..][0..old_hash.len], &old_hash);
+        try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = manifest_bytes });
+        const old_core_result = try runBin(testing.allocator, io, wamr_bin, &.{
+            "run",
+            "--precompiled-manifest",
+            manifest_path,
+            component,
+        });
+        defer old_core_result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), old_core_result.exit_code);
+        try testing.expect(std.mem.indexOf(
+            u8,
+            old_core_result.stderr,
+            "warning: [aot reject] core module 0 failed AOT load: InvalidVersion\n",
+        ) != null);
+        try testing.expect(std.mem.endsWith(
+            u8,
+            old_core_result.stderr,
+            "Error: AOT cannot run this component yet. The `wamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). Use the library API directly to run on the interpreter (issue #644).\n",
+        ));
+    }
+}
+
 fn expectEnvironment(actual: []const u8, expected: []const []const u8) !void {
     var found: usize = 0;
     var remaining = actual;
