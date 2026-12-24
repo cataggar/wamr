@@ -17,6 +17,7 @@ const async_canon = @import("async_canon.zig");
 const core_backend = @import("core_backend.zig");
 const aot_loader = @import("../runtime/aot/loader.zig");
 const aot_runtime = @import("../runtime/aot/runtime.zig");
+const shared_code = @import("../runtime/aot/shared_code.zig");
 const host_trampolines = @import("../runtime/aot/host_trampolines.zig");
 const call_frame_mod = @import("call_frame.zig");
 const execution_context = @import("../runtime/common/execution_context.zig");
@@ -2718,11 +2719,28 @@ fn interpreterUsesWasiThreads(module: *const core_types.WasmModule) bool {
     return false;
 }
 
+/// Give `core` the code that all instances of its module share. Another instance of the
+/// module in the same component gets a copy: the two can have a table in common, and the
+/// address of a function has to tell which of them it belongs to. This includes instances
+/// that failed to start, because their functions can already be in a table.
+fn attachSharedCode(inst: *const ComponentInstance, core: *aot_runtime.AotInstance, code: *shared_code.Mapping) aot_runtime.RuntimeError!void {
+    for ([_][]const ComponentInstance.CoreInstanceEntry{ inst.core_instances, inst.failed_core_instances.items }) |entries| {
+        for (entries) |entry| {
+            const other = entry.aot_inst orelse continue;
+            if (other.code_mapping != code) continue;
+            const copy = try shared_code.Mapping.create(core.allocator, code.code.addr[0..code.code.size]);
+            defer copy.release();
+            return aot_runtime.attachCodeMapping(core, copy);
+        }
+    }
+    return aot_runtime.attachCodeMapping(core, code);
+}
+
 /// `instantiate` variant that accepts caller-supplied options (#625).
 ///
-/// Options primarily carry `precompiled_cores` — a slice of
-/// `(module_idx, cwasm_bytes)` pairs that opt individual embedded core
-/// modules into the AOT runtime. For in-memory component precompile
+/// Options primarily carry `precompiled_cores` — entries that opt individual
+/// embedded core modules into the AOT runtime with either in-memory bytes or
+/// an on-disk loaded module. For in-memory component precompile
 /// results they may also carry an internal lazy-JIT attach hook used to
 /// consume per-core sidecars at AOT instantiation time (#889). Cores
 /// not covered by the slice continue to load through
@@ -2828,10 +2846,9 @@ pub fn instantiateWithOptions(
                     else => continue,
                 };
                 if (ie.module_idx >= component.core_modules.len) continue;
-                const cwasm_bytes = inst.options.findPrecompiled(component.core_modules[ie.module_idx].data, ie.module_idx) orelse continue;
+                const entry = inst.options.findPrecompiledEntry(component.core_modules[ie.module_idx].data, ie.module_idx) orelse continue;
                 const mod_alloc = inst.module_arena.allocator();
-                const probe_mod = mod_alloc.create(aot_loader.AotModule) catch break :blk true;
-                probe_mod.* = aot_loader.load(cwasm_bytes, mod_alloc) catch break :blk true;
+                const probe_mod = entry.loadModule(mod_alloc) catch break :blk true;
                 if (firstUnsupportedAotImport(probe_mod)) |bad| {
                     if (core_backend.debugAotEnabled()) {
                         std.debug.print(
@@ -2861,7 +2878,7 @@ pub fn instantiateWithOptions(
                     else => continue,
                 };
                 if (ie.module_idx >= component.core_modules.len) continue;
-                const cwasm_bytes = inst.options.findPrecompiled(component.core_modules[ie.module_idx].data, ie.module_idx) orelse {
+                const entry = inst.options.findPrecompiledEntry(component.core_modules[ie.module_idx].data, ie.module_idx) orelse {
                     std.log.warn(
                         "[aot reject] core module {d} has no precompiled artifact; `wamr` is AOT-only (#644)",
                         .{ie.module_idx},
@@ -2869,8 +2886,7 @@ pub fn instantiateWithOptions(
                     return error.AotImportUnresolvable;
                 };
                 const mod_alloc = inst.module_arena.allocator();
-                const probe_mod = mod_alloc.create(aot_loader.AotModule) catch return error.OutOfMemory;
-                probe_mod.* = aot_loader.load(cwasm_bytes, mod_alloc) catch |err| {
+                const probe_mod = entry.loadModule(mod_alloc) catch |err| {
                     std.log.warn(
                         "[aot reject] core module {d} failed AOT load: {s}",
                         .{ ie.module_idx, @errorName(err) },
@@ -2914,11 +2930,9 @@ pub fn instantiateWithOptions(
                     // already knows how to wire these.
                     if (!force_all_interp) blk_aot_try: {
                         const precompiled_entry = inst.options.findPrecompiledEntry(core_mod.data, ie.module_idx) orelse break :blk_aot_try;
-                        const cwasm_bytes = precompiled_entry.cwasm_bytes;
                         aot_blk: {
                             const mod_alloc = inst.module_arena.allocator();
-                            const aot_module_ptr = mod_alloc.create(aot_loader.AotModule) catch break :aot_blk;
-                            aot_module_ptr.* = aot_loader.load(cwasm_bytes, mod_alloc) catch |err| {
+                            const aot_module_ptr = precompiled_entry.loadModule(mod_alloc) catch |err| {
                                 std.log.warn("aot core load failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
                                 if (aot_only) return error.AotImportUnresolvable;
                                 break :aot_blk;
@@ -3065,6 +3079,13 @@ pub fn instantiateWithOptions(
                             defer if (!is_stored) core.destroy();
                             if (comptime config.lib_wasi_threads)
                                 aot_inst_ptr.setThreadManager(&inst.thread_manager);
+                            if (precompiled_entry.loaded_module) |loaded| {
+                                if (loaded.code) |code| attachSharedCode(inst, aot_inst_ptr, code) catch |err| {
+                                    std.log.warn("aot core shared code attach failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
+                                    if (aot_only) return error.AotImportUnresolvable;
+                                    break :aot_blk;
+                                };
+                            }
                             aot_runtime.mapCode(aot_inst_ptr) catch |err| {
                                 std.log.warn("aot core code-map failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
                                 if (aot_only) return error.AotImportUnresolvable;

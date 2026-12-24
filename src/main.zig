@@ -443,6 +443,14 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 std.debug.print("Error: failed to load AOT module: {}\n", .{err});
                 return 1;
             },
+            error.CodeBudgetExceeded, error.CodeMappingFailed => {
+                std.debug.print("Error: failed to map code as executable: {}\n", .{err});
+                return 1;
+            },
+            error.FileChanged => {
+                std.debug.print("Error: '{s}' changed while it was read\n", .{path});
+                return 1;
+            },
             else => {},
         }
         wamr.utils.read_file.dieReadFileError(path, err);
@@ -2116,6 +2124,7 @@ fn loadManifestErrorMessage(err: wamr.component_aot.LoadError) []const u8 {
         error.ComponentParseFailed => "manifest is valid but the component bytes failed to re-parse for nested-core resolution",
         error.CwasmReadFailed => "could not read a .cwasm artifact referenced from the manifest",
         error.CwasmHashMismatch => "a .cwasm artifact's contents differ from the manifest's recorded hash (tampered or partial write)",
+        error.CwasmHashInvalid => "a .cwasm artifact hash is not exactly 64 hexadecimal digits",
         error.OutOfMemory => "out of memory while loading the manifest",
     };
 }

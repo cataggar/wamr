@@ -37,6 +37,7 @@ const std = @import("std");
 const core_types = @import("../runtime/common/types.zig");
 const aot_loader = @import("../runtime/aot/loader.zig");
 const aot_runtime = @import("../runtime/aot/runtime.zig");
+const aot_file_loader = @import("../runtime/aot/file_loader.zig");
 
 /// The parsed-but-not-yet-runnable form of a core module.
 ///
@@ -126,12 +127,13 @@ pub const CoreInstanceBackend = union(enum) {
 /// A caller-supplied precompiled-core artifact, used to opt a single
 /// `core_modules[module_idx]` into the AOT backend at instantiate time.
 ///
-/// `cwasm_bytes` must outlive the resulting `ComponentInstance` —
-/// `AotModule` parsing is zero-copy on data sections, so the bytes are
-/// borrowed.
+/// In-memory callers provide `cwasm_bytes`; only the parsed text slice borrows
+/// them until code is mapped, while metadata and data segments are copied.
+/// On-disk manifests provide one shared parsed module and code mapping.
 pub const PrecompiledCore = struct {
     module_idx: u32,
-    cwasm_bytes: []const u8,
+    cwasm_bytes: []const u8 = &.{},
+    loaded_module: ?*const aot_file_loader.LoadedModule = null,
     /// Optional raw-bytes identity of the core module that produced
     /// this cwasm. Both `wamr.component_loader.load` invocations
     /// against the same `wasm_data` buffer produce identical slices
@@ -148,6 +150,13 @@ pub const PrecompiledCore = struct {
     /// those sub-components without their inner local `module_idx`
     /// colliding with the root's. (#662 phase D)
     core_wasm: ?[]const u8 = null,
+
+    pub fn loadModule(self: *const PrecompiledCore, allocator: std.mem.Allocator) !*const aot_loader.AotModule {
+        if (self.loaded_module) |loaded| return &loaded.module;
+        const module = try allocator.create(aot_loader.AotModule);
+        module.* = try aot_loader.load(self.cwasm_bytes, allocator);
+        return module;
+    }
 };
 
 /// Type-erased ownership handle for any lazy-JIT driver attached to a
@@ -276,7 +285,7 @@ pub const Options = struct {
         module_idx: u32,
     ) ?[]const u8 {
         const entry = self.findPrecompiledEntry(core_wasm, module_idx) orelse return null;
-        return entry.cwasm_bytes;
+        return if (entry.cwasm_bytes.len > 0) entry.cwasm_bytes else null;
     }
 
     pub fn attachLazyJit(
