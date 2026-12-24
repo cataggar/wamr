@@ -658,12 +658,12 @@ fn monotonicNowNs() u64 {
         std.math.maxInt(u64);
 }
 
+/// Threads share a word once more than `park_word_count` of them have waited.
+/// Waking a single sleeper could then pick one that was not notified.
 fn wakeParkWords(words: []const *std.atomic.Value(u32)) BackendError!void {
     var first_err: ?BackendError = null;
-    const wake_all = next_park_slot.load(.monotonic) > ParkingLot.park_word_count;
     for (words) |pw| {
-        const res = if (wake_all) osWakeAll(&pw.raw) else osWake(&pw.raw);
-        res catch |err| {
+        osWakeAll(&pw.raw) catch |err| {
             if (first_err == null) first_err = err;
         };
     }
@@ -677,19 +677,9 @@ fn osWait(word: *const u32, expected: u32, timeout_ns: ?u64) BackendError!OsWait
     return error.Unsupported;
 }
 
-fn osWake(word: *const u32) BackendError!void {
-    if (comptime is_linux) return linuxWake(word, 1);
-    if (comptime is_macos) return macosWake(word, false);
-    if (comptime is_windows) {
-        std.os.windows.ntdll.RtlWakeAddressSingle(word);
-        return;
-    }
-    return error.Unsupported;
-}
-
 fn osWakeAll(word: *const u32) BackendError!void {
-    if (comptime is_linux) return linuxWake(word, std.math.maxInt(i32));
-    if (comptime is_macos) return macosWake(word, true);
+    if (comptime is_linux) return linuxWakeAll(word);
+    if (comptime is_macos) return macosWakeAll(word);
     if (comptime is_windows) {
         std.os.windows.ntdll.RtlWakeAddressAll(word);
         return;
@@ -725,10 +715,10 @@ fn mapLinuxWaitErrno(err: std.os.linux.E) BackendError!OsWaitResult {
     };
 }
 
-fn linuxWake(word: *const u32, count: u32) BackendError!void {
+fn linuxWakeAll(word: *const u32) BackendError!void {
     if (!is_linux) unreachable;
     const linux = std.os.linux;
-    const rc = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = true }, count);
+    const rc = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
     switch (linux.errno(rc)) {
         .SUCCESS => {},
         .FAULT => return error.InvalidAddress,
@@ -763,12 +753,12 @@ fn mapDarwinWaitErrno(err: std.c.E) BackendError!OsWaitResult {
     };
 }
 
-fn macosWake(word: *const u32, all: bool) BackendError!void {
+fn macosWakeAll(word: *const u32) BackendError!void {
     if (!is_macos) unreachable;
     const flags: std.c.UL = .{
         .op = .COMPARE_AND_WAIT,
         .NO_ERRNO = true,
-        .WAKE_ALL = all,
+        .WAKE_ALL = true,
     };
     while (true) {
         const status = std.c.__ulock_wake(flags, word, 0);
@@ -1243,6 +1233,38 @@ test "ParkingLot: deinit wakes and drains waiters" {
     lot.deinit();
     thread.join();
     try std.testing.expectEqual(WaitResult.closed, result);
+}
+
+test "ParkingLot: notify wakes its waiter behind another sleeper on the same word" {
+    if (comptime !parking_supported) return error.SkipZigTest;
+    var lot = ParkingLot.init();
+    defer lot.deinit();
+    var word: u32 align(4) = 7;
+    // The next thread that waits gets slot 0, as if few threads had waited.
+    const slots = next_park_slot.swap(0, .monotonic);
+    defer _ = next_park_slot.fetchMax(slots, .monotonic);
+    const park_word = &lot.park_words[0].raw;
+
+    const other = try std.Thread.spawn(.{}, struct {
+        fn run(shared: *const u32) void {
+            _ = osWait(shared, 0, null) catch {};
+        }
+    }.run, .{park_word});
+    platform.usleep(50 * std.time.us_per_ms);
+
+    var release = std.atomic.Value(bool).init(true);
+    var ctx = LateWaiterCtx{ .lot = &lot, .word = &word, .release = &release };
+    const thread = try std.Thread.spawn(.{}, LateWaiterCtx.run, .{&ctx});
+    try waitUntilQueued(&lot, &word, 1);
+    platform.usleep(50 * std.time.us_per_ms);
+
+    try std.testing.expectEqual(@as(u32, 1), try lot.notify(&word, 1));
+    const finished = ctx.awaitFinished(2 * std.time.ns_per_s);
+    if (!finished) try osWakeAll(park_word);
+    thread.join();
+    other.join();
+    try std.testing.expect(finished);
+    try std.testing.expectEqual(WaitResult.notified, ctx.result);
 }
 
 fn leaveBeforeSleep(lot: *ParkingLot) void {
