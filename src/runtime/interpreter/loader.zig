@@ -29,6 +29,8 @@ pub const LoadError = error{
     InvalidElemSegment,
     MalformedMutability,
     TooManyLocals,
+    TooManyOperands,
+    TooManyTypes,
     Overflow,
     OutOfMemory,
     InvalidUtf8,
@@ -306,6 +308,7 @@ const TypeSectionResult = struct {
 fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!TypeSectionResult {
     const count = try reader.readCount();
     if (count == 0) return .{ .types = &.{}, .rec_groups = &.{} };
+    if (count > max_module_types) return error.TooManyTypes;
 
     // GC proposal: type entries may be rec groups (0x4E) containing sub types (0x50/0x4F)
     // We flatten them all into a single FuncType array.
@@ -314,6 +317,8 @@ fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
     // The number of supertypes above each type.
     var depths: std.ArrayList(u8) = .empty;
     defer depths.deinit(allocator);
+    try func_types_list.ensureTotalCapacityPrecise(allocator, count);
+    try rec_groups_list.ensureTotalCapacityPrecise(allocator, count);
     var entries_parsed: u32 = 0;
     while (entries_parsed < count) : (entries_parsed += 1) {
         const tag = try reader.readByte();
@@ -321,6 +326,7 @@ fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
             // rec group: count of sub-entries, then sub-entries
             const rec_count = try reader.readCount();
             const group_start: u32 = @intCast(func_types_list.items.len);
+            if (rec_count > max_module_types - group_start) return error.TooManyTypes;
             var ri: u32 = 0;
             while (ri < rec_count) : (ri += 1) {
                 const ft = try parseOneType(reader, allocator, group_start + rec_count);
@@ -331,6 +337,7 @@ fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
         } else {
             // Single type entry (0x60 func, 0x50 sub, 0x4F sub final)
             reader.pos -= 1; // unread the tag
+            if (func_types_list.items.len == max_module_types) return error.TooManyTypes;
             const ft = try parseOneType(reader, allocator, @intCast(func_types_list.items.len + 1));
             try depths.append(allocator, try supertypeDepth(ft.supertype_idx, depths.items));
             func_types_list.append(allocator, ft) catch return error.OutOfMemory;
@@ -343,6 +350,8 @@ fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
     };
 }
 
+/// What other engines allow, too.
+const max_module_types = 1_000_000;
 /// What other engines allow, too. Looking for a common supertype takes this many steps.
 const max_supertype_depth = 63;
 
@@ -1967,7 +1976,7 @@ test "a function has at most 2^20 operands at one time" {
     try loadFunction(&type_section, body.items);
     // One more, on the side where the list has grown by whole blocks.
     try body.insertSlice(testing.allocator, 1, &.{ 0x41, 0x00 });
-    try testing.expectError(error.OutOfMemory, loadFunction(&type_section, body.items));
+    try testing.expectError(error.TooManyOperands, loadFunction(&type_section, body.items));
 }
 
 test "only a table of the module itself has an initializer" {

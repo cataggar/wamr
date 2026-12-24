@@ -29,6 +29,7 @@ pub const Error = immediates.Error || error{
     InvalidInitExpr,
     InvalidTypeIndex,
     OutOfMemory,
+    TooManyOperands,
     TypeMismatch,
     UndeclaredFuncRef,
     UnknownDataSegment,
@@ -329,7 +330,7 @@ pub const Checker = struct {
     /// The capacity never exceeds the limit, so `push` needs no check of its own.
     fn growOperands(self: *Checker, needed: usize) Error!void {
         @branchHint(.cold);
-        if (needed > max_operands) return error.OutOfMemory;
+        if (needed > max_operands) return error.TooManyOperands;
         try self.operands.ensureTotalCapacityPrecise(self.allocator, @min(max_operands, @max(64, needed, self.operands.capacity * 2)));
     }
 
