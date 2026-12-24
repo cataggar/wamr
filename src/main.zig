@@ -2013,10 +2013,8 @@ fn runAotReal(
     defer aot_runtime.destroy(aot_inst);
 
     aot_runtime.mapCodeExecutable(aot_inst) catch |err| {
-        switch (err) {
-            error.ElemSegmentOutOfBounds, error.DataSegmentOutOfBounds => std.debug.print("Error: failed to instantiate AOT module: {}\n", .{err}),
-            else => std.debug.print("Error: failed to map code as executable: {}\n", .{err}),
-        }
+        const out_of_bounds = err == error.ElemSegmentOutOfBounds or err == error.DataSegmentOutOfBounds;
+        std.debug.print("Error: failed to {s}: {}\n", .{ if (out_of_bounds) "instantiate AOT module" else "map code as executable", err });
         return 1;
     };
     if (comptime wamr.config.jit) {
