@@ -10,6 +10,9 @@ const ir = @import("../../ir/ir.zig");
 const emit = @import("emit.zig");
 const schedule = @import("schedule.zig");
 const simd_extra = @import("simd_extra.zig");
+const fp_alloc = @import("fp_alloc.zig");
+const fp_emit = @import("fp_emit.zig");
+const fp_lower = @import("fp_lower.zig");
 const coalesce_post = @import("coalesce_post.zig");
 const range_split = @import("../../ir/range_split.zig");
 const codegen_cache = @import("../../codegen_cache.zig");
@@ -34,6 +37,7 @@ const RangeBuilder = @import("../../ir/live_ranges.zig").RangeBuilder;
 const ScratchArena = @import("../../scratch_arena.zig").ScratchArena;
 const function_jobs = @import("../function_jobs.zig");
 const local_init = @import("../../ir/local_init.zig");
+const FloatVregs = @import("../float_vregs.zig").FloatVregs;
 
 /// Simple VReg → physical register mapping.
 ///
@@ -42,9 +46,11 @@ const local_init = @import("../../ir/local_init.zig");
 /// `spill_base` is set by `compileFunction` to sit immediately above the
 /// locals area so spill slots don't collide with saved FP/LR, VMContext,
 /// or wasm locals.
-const RegMap = struct {
-    const Location = union(enum) {
+pub const RegMap = struct {
+    pub const Location = union(enum) {
         reg: emit.Reg,
+        /// V register of a scalar float.
+        fp: u5,
         /// Byte offset from `spill_base` for the spill slot.
         stack: u32,
     };
@@ -128,7 +134,7 @@ const RegMap = struct {
         self.entries.deinit();
     }
 
-    fn assign(self: *RegMap, vreg: ir.VReg) !Location {
+    pub fn assign(self: *RegMap, vreg: ir.VReg) !Location {
         // Regalloc-driven path: consult the pre-computed AllocResult.
         // The physreg numbers used by regalloc match the indices into
         // `scratch_regs` (see `aarch64RegSet`), so the phys-reg number
@@ -138,6 +144,11 @@ const RegMap = struct {
             if (ar.get(vreg)) |a| {
                 switch (a) {
                     .reg => |r| {
+                        if (fp_alloc.fromPhys(r)) |v| {
+                            const loc: Location = .{ .fp = v };
+                            try self.entries.put(vreg, loc);
+                            return loc;
+                        }
                         // `r` is the aarch64 register NUMBER (0..14 or
                         // 21..28; x19 is excluded — pinned to vmctx —
                         // and x20 is excluded — pinned to memory_base).
@@ -225,18 +236,18 @@ const RegMap = struct {
                 }
                 _ = self.entries.remove(vreg);
             },
-            .stack => {}, // spill slot retained (simple bump allocator)
+            .fp, .stack => {}, // spill slot retained (simple bump allocator)
         }
     }
 
-    fn get(self: *const RegMap, vreg: ir.VReg) ?Location {
+    pub fn get(self: *const RegMap, vreg: ir.VReg) ?Location {
         return self.entries.get(vreg);
     }
 
     /// FP-relative *byte* offset of a spill slot. Used by the frame-access
     /// helpers (#916), which fall back to address materialization when the
     /// offset overflows the 12-bit scaled LDR/STR immediate.
-    fn spillOffsetBytes(self: *const RegMap, slot_byte_off: u32) u32 {
+    pub fn spillOffsetBytes(self: *const RegMap, slot_byte_off: u32) u32 {
         return self.spill_base + slot_byte_off;
     }
 };
@@ -431,8 +442,7 @@ const V128RegCache = struct {
 
         const idx = try self.allocSlot2(code, v128_map, excluded_reg0, excluded_reg1);
         const off = try v128_map.get(vreg);
-        try frameAddr(code, RegMap.tmp0, off);
-        try code.ldrQ(regForSlot(idx), RegMap.tmp0);
+        try fp_emit.loadVector(code, regForSlot(idx), try v128Slot(code, off, RegMap.tmp0));
         self.slots[idx] = .{ .vreg = vreg, .dirty = false };
         return regForSlot(idx);
     }
@@ -682,7 +692,7 @@ pub const CompileOptions = struct {
 
 /// Context threaded through per-function compilation for cross-function
 /// concerns (calls, imports).
-const FuncCompileCtx = struct {
+pub const FuncCompileCtx = struct {
     import_count: u32 = 0,
     has_memory64: bool = false,
     has_shared_memory: bool = false,
@@ -712,6 +722,9 @@ const FuncCompileCtx = struct {
     /// FP-relative byte offset of the callee-save region where x19..x28
     /// are saved in the prologue and restored in each epilogue.
     callee_save_base: u32 = 0,
+    /// The same for those of v8..v15 that the function writes.
+    fp_save_base: u32 = 0,
+    fp_save_mask: u8 = 0,
     /// FP-relative byte offset of the Hidden-Return-Pointer save slot.
     /// Only meaningful when this function's `result_count > 1`. The
     /// caller passes &scratch as the `param_count+1`-th arg; the
@@ -2749,7 +2762,7 @@ pub fn compileFunctionImpl(
                             const prev = insts[j];
                             if (prev.dest) |d| {
                                 if (d == sel.cond) {
-                                    if (prev.type == .i32 or prev.type == .i64) {
+                                    if (prev.type == .i32 or prev.type == .i64 or fp_lower.conditionOf(prev.op) != null) {
                                         if (cmpOpToCond(prev.op)) |cc| {
                                             try fused_cmp_cond.put(sel.cond, cc);
                                         } else if (prev.op == .@"and" and !ubfx_info.contains(d) and !shift_alu_info.contains(d)) {
@@ -2780,7 +2793,7 @@ pub fn compileFunctionImpl(
                             const prev = insts[j];
                             if (prev.dest) |d| {
                                 if (d == br_op.cond) {
-                                    if (prev.type == .i32 or prev.type == .i64) {
+                                    if (prev.type == .i32 or prev.type == .i64 or fp_lower.conditionOf(prev.op) != null) {
                                         const maybe_cbz: ?CbzBrIfInfo = switch (prev.op) {
                                             .eqz => |vreg| if (!const_vals.contains(vreg))
                                                 CbzBrIfInfo{
@@ -2939,6 +2952,16 @@ pub fn compileFunctionImpl(
         }
     }
 
+    var view_arena = std.heap.ArenaAllocator.init(allocator);
+    defer view_arena.deinit();
+    const scheduled_func = try fp_alloc.scheduledView(func, &scheduled, view_arena.allocator());
+    var floats: FloatVregs = if (ctx.options.enable_xreg_alloc and ctx.options.enable_vreg_alloc)
+        try .collect(&scheduled_func, allocator)
+    else
+        .{};
+    defer floats.deinit(allocator);
+    var float_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
+    defer float_live_ranges.deinit(allocator);
     var scalar_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
     defer scalar_live_ranges.deinit(allocator);
     var v128_live_ranges: std.ArrayList(analysis.LiveRange) = .empty;
@@ -2948,6 +2971,8 @@ pub fn compileFunctionImpl(
         if (range.type == .v128) {
             legacy_v128_spill_slots += 1;
             try v128_live_ranges.append(allocator, range);
+        } else if (floats.contains(range.vreg) or floats.isConstant(range.vreg)) {
+            try float_live_ranges.append(allocator, range);
         } else if (!fused_cmp_cond.contains(range.vreg) and !cbz_br_if_info.contains(range.vreg) and !mul_fused.contains(range.vreg) and !shift_fused.contains(range.vreg) and (!ctx.options.enable_xreg_alloc or !suppress_iconst.contains(range.vreg))) {
             try scalar_live_ranges.append(allocator, range);
         }
@@ -3006,7 +3031,58 @@ pub fn compileFunctionImpl(
             );
         }
         if (tmr) |t| t.end(.regalloc);
+    }
 
+    const scalar_spill_capacity_for_vregs: u32 = if (alloc_result_storage) |ar|
+        @as(u32, @intCast(ar.spill_count)) * 8
+    else
+        (func.next_vreg + 16) * 8;
+    const v128_spill_base: u32 = alignForwardU32(spill_base + scalar_spill_capacity_for_vregs, 16);
+
+    var v128_alloc_result_storage: ?regalloc.AllocResult = null;
+    defer if (v128_alloc_result_storage) |*ar| ar.deinit();
+    if (ctx.options.enable_vreg_alloc) {
+        if (tmr) |t| t.begin();
+        var v128_clobbers = try vregClobbersFromScalar(clobbers.items, allocator);
+        defer v128_clobbers.deinit(allocator);
+        v128_alloc_result_storage = try regalloc.allocateFromRanges(
+            allocator,
+            aarch64VRegSetForSpillBase(v128_spill_base),
+            v128_clobbers.items,
+            v128_live_ranges.items,
+        );
+        if (tmr) |t| t.end(.regalloc);
+    }
+
+    // Scalar floats take V registers the vectors leave free. Their slots
+    // follow those of the vectors.
+    const v128_spill_count: u32 = if (v128_alloc_result_storage) |ar| @intCast(ar.spill_count) else 2 * legacy_v128_spill_slots;
+    const float_spill_base: u32 = if (v128_spill_count == 0)
+        spill_base + scalar_spill_capacity_for_vregs
+    else
+        v128_spill_base + v128_spill_count * 8;
+    const float_pool: fp_alloc.Pool = .init(v128_live_ranges.items.len > 0, if (v128_alloc_result_storage) |*ar| ar else null);
+    const float_clobbers = try allocator.dupe(regalloc.ClobberPoint, clobbers.items);
+    defer allocator.free(float_clobbers);
+    for (float_clobbers) |*cp| cp.regs_clobbered = float_pool.callClobbers();
+    var float_alloc: ?regalloc.AllocResult = null;
+    defer if (float_alloc) |*ar| ar.deinit();
+    if (float_live_ranges.items.len > 0) {
+        if (tmr) |t| t.begin();
+        var constants = try fp_alloc.rematCandidates(&scheduled_func, &floats, allocator);
+        defer constants.deinit();
+        float_alloc = try regalloc.allocateFromRangesWithHintsRemat(
+            allocator,
+            float_pool.regSet(float_spill_base),
+            float_clobbers,
+            float_live_ranges.items,
+            &.{},
+            &constants,
+        );
+        if (tmr) |t| t.end(.regalloc);
+    }
+
+    if (ctx.options.enable_xreg_alloc) {
         // Post-allocation move coalescing (issue #386). Retarget the
         // dest vreg of each copy-like IR op (.reinterpret) onto its
         // source vreg's physreg when safe, so the emit-time guard
@@ -3022,7 +3098,7 @@ pub fn compileFunctionImpl(
                 func,
                 block_order,
                 &scheduled,
-                scalar_live_ranges.items,
+                if (float_alloc == null) scalar_live_ranges.items else live_ranges,
                 &fma_info,
                 fctx.mul_fused,
                 fctx.shift_fused,
@@ -3087,29 +3163,17 @@ pub fn compileFunctionImpl(
                 copy_hints.items,
                 .{ .ctx = &ictx, .checkFn = InterfereCtx.check },
             );
+            if (float_alloc) |*ar| _ = try regalloc.coalesceMovesWithInterfere(
+                allocator,
+                ar,
+                float_pool.regSet(float_spill_base),
+                float_clobbers,
+                float_live_ranges.items,
+                copy_hints.items,
+                .{ .ctx = &ictx, .checkFn = InterfereCtx.check },
+            );
             if (tmr) |t| t.end(.coalesce);
         }
-    }
-
-    const scalar_spill_capacity_for_vregs: u32 = if (alloc_result_storage) |ar|
-        @as(u32, @intCast(ar.spill_count)) * 8
-    else
-        (func.next_vreg + 16) * 8;
-    const v128_spill_base: u32 = alignForwardU32(spill_base + scalar_spill_capacity_for_vregs, 16);
-
-    var v128_alloc_result_storage: ?regalloc.AllocResult = null;
-    defer if (v128_alloc_result_storage) |*ar| ar.deinit();
-    if (ctx.options.enable_vreg_alloc) {
-        if (tmr) |t| t.begin();
-        var v128_clobbers = try vregClobbersFromScalar(clobbers.items, allocator);
-        defer v128_clobbers.deinit(allocator);
-        v128_alloc_result_storage = try regalloc.allocateFromRanges(
-            allocator,
-            aarch64VRegSetForSpillBase(v128_spill_base),
-            v128_clobbers.items,
-            v128_live_ranges.items,
-        );
-        if (tmr) |t| t.end(.regalloc);
     }
 
     // Compute the architecture-neutral allocation summary when either the
@@ -3147,8 +3211,20 @@ pub fn compileFunctionImpl(
             ));
             spill_metric_total_slots += ar.spill_count;
         }
+        if (float_alloc) |*ar| {
+            metric = metric.add(try regalloc.computeSpillMetric(
+                allocator,
+                func,
+                float_pool.regSet(float_spill_base),
+                float_live_ranges.items,
+                ar,
+            ));
+            spill_metric_total_slots += ar.spill_count;
+        }
         spill_metric_value = metric;
     }
+    const float_spill_size: u32 = if (float_alloc) |ar| @as(u32, @intCast(ar.spill_count)) * 8 else 0;
+    if (float_alloc) |*ar| fctx.fp_save_mask = try fp_alloc.merge(&alloc_result_storage.?, ar);
 
     // Finalize frame layout now that we know how many spill slots the
     // allocator actually consumed. Previously we pre-sized to
@@ -3168,7 +3244,8 @@ pub fn compileFunctionImpl(
         @as(u32, @intCast(ar.spill_count)) * 8
     else
         legacy_v128_spill_slots * 16;
-    const hrp_save_off: u32 = final_v128_spill_base + v128_spill_capacity;
+    std.debug.assert(float_spill_size == 0 or float_spill_base == final_v128_spill_base + v128_spill_capacity);
+    const hrp_save_off: u32 = final_v128_spill_base + v128_spill_capacity + float_spill_size;
     const scratch_base_unaligned: u32 = hrp_save_off + 8;
     const scratch_base: u32 = if (call_result_layout.needs_16_align)
         alignForwardU32(scratch_base_unaligned, 16)
@@ -3180,10 +3257,13 @@ pub fn compileFunctionImpl(
     const callee_save_base: u32 = call_save_base + call_save_size;
     const callee_save_count: u32 = 10; // x19..x28
     const callee_save_size: u32 = callee_save_count * 8;
-    const raw_frame = callee_save_base + callee_save_size;
+    const fp_save_base: u32 = callee_save_base + callee_save_size;
+    const fp_save_size: u32 = @as(u32, @popCount(fctx.fp_save_mask)) * 8;
+    const raw_frame = fp_save_base + fp_save_size;
     const frame_size: u32 = (raw_frame + 15) & ~@as(u32, 15);
 
-    var reg_map = RegMap.init(allocator, spill_base, spill_capacity);
+    // Vector slots are never reached through the scalar map.
+    var reg_map = RegMap.init(allocator, spill_base, if (float_spill_size == 0) spill_capacity else hrp_save_off - spill_base);
     defer reg_map.deinit();
     if (alloc_result_storage) |*ar| reg_map.alloc_result = ar;
 
@@ -3194,6 +3274,7 @@ pub fn compileFunctionImpl(
 
     fctx.call_save_base = call_save_base;
     fctx.callee_save_base = callee_save_base;
+    fctx.fp_save_base = fp_save_base;
     fctx.hrp_save_off = hrp_save_off;
     fctx.scratch_base = scratch_base;
     fctx.frame_size = frame_size;
@@ -3333,7 +3414,7 @@ pub fn compileFunctionImpl(
                     if (early_inst.op == .local_get and early_inst.op.local_get == p_idx) continue;
                     if (early_inst.dest) |d| {
                         if (alloc_result_storage.?.get(d)) |loc| {
-                            if (loc == .reg) {
+                            if (loc == .reg and fp_alloc.fromPhys(loc.reg) == null) {
                                 const assigned_reg: emit.Reg = @fromBackingInt(@intCast(@as(u5, @intCast(loc.reg))));
                                 if (assigned_reg == param_reg) {
                                     can_bypass = false;
@@ -3358,9 +3439,9 @@ pub fn compileFunctionImpl(
         while (v < func.next_vreg) : (v += 1) {
             if (ar.get(@intCast(v))) |loc| {
                 switch (loc) {
-                    .reg => |r| {
+                    .reg => |r| if (fp_alloc.fromPhys(r) == null) {
                         const reg_num: u32 = @intCast(r);
-                        if (reg_num < 32) used_reg[reg_num] = true;
+                        used_reg[reg_num] = true;
                         const idx: usize = if (reg_num <= 14) reg_num else reg_num - 6;
                         if (idx >= RegMap.caller_saved_count) {
                             mask |= (@as(u16, 1) << @intCast(idx - RegMap.caller_saved_count + 2));
@@ -3372,7 +3453,7 @@ pub fn compileFunctionImpl(
         }
         if (!fctx.uses_vmctx and ctx.options.enable_peephole) {
             var uses_stack_frame = false;
-            if (ar.spill_count > 0) uses_stack_frame = true;
+            if (ar.spill_count > 0 or float_spill_size > 0 or fctx.fp_save_mask != 0) uses_stack_frame = true;
             if (v128_alloc_result_storage != null and v128_alloc_result_storage.?.spill_count > 0) uses_stack_frame = true;
             if (func.result_count > 1 or func.param_count > 8) uses_stack_frame = true;
             if (!uses_stack_frame) {
@@ -4256,7 +4337,7 @@ fn computeLocalFrameLayout(func: *const ir.IrFunction, allocator: std.mem.Alloca
     return .{ .offsets = offsets, .end = next };
 }
 
-fn localFrameOffset(fctx: *const FuncCompileCtx, idx: u32) !u32 {
+pub fn localFrameOffset(fctx: *const FuncCompileCtx, idx: u32) !u32 {
     const i: usize = @intCast(idx);
     if (i >= fctx.local_offsets.len) return error.InvalidLocalIndex;
     return fctx.local_offsets[i];
@@ -4814,7 +4895,7 @@ fn frameAddr(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
 }
 
 /// Materialize a 32-bit unsigned immediate into `dst` via MOVZ/MOVK.
-fn emitMovImm64(code: *emit.CodeBuffer, dst: emit.Reg, imm: u32) !void {
+pub fn emitMovImm64(code: *emit.CodeBuffer, dst: emit.Reg, imm: u32) !void {
     const lo: u16 = @truncate(imm);
     const hi: u16 = @truncate(imm >> 16);
     try code.movz(dst, lo, 0);
@@ -4911,8 +4992,18 @@ fn emitCalleeSaveRestore(code: *emit.CodeBuffer, callee_save_base: u32) ![callee
     return offs;
 }
 
+fn emitFpSaves(code: *emit.CodeBuffer, fctx: *const FuncCompileCtx, transfer: anytype, scratch: emit.Reg) !void {
+    var mask = fctx.fp_save_mask;
+    var offset = fctx.fp_save_base;
+    while (mask != 0) : (mask &= mask - 1) {
+        try transfer(code, .f64, @as(u5, fp_alloc.first_callee_saved) + @ctz(mask), try fp_lower.frameSlot(code, offset, scratch));
+        offset += 8;
+    }
+}
+
 /// Wrap `emitCalleeSaveStore` + site tracking for the prologue.
 fn emitCalleeSaveStoreTracked(code: *emit.CodeBuffer, fctx: *FuncCompileCtx) !void {
+    try emitFpSaves(code, fctx, fp_emit.store, RegMap.tmp0);
     if (fctx.precomputed_callee_mask) |mask| {
         const top_scaled = (fctx.callee_save_base + (callee_saved_regs.len - 1) * 8) / 8;
         if (top_scaled <= 4095) {
@@ -4944,6 +5035,8 @@ fn emitCalleeSaveStoreTracked(code: *emit.CodeBuffer, fctx: *FuncCompileCtx) !vo
 
 /// Wrap `emitCalleeSaveRestore` + site tracking for epilogues.
 fn emitCalleeSaveRestoreTracked(code: *emit.CodeBuffer, fctx: *FuncCompileCtx) !void {
+    // tmp0 may hold the target of a tail call.
+    try emitFpSaves(code, fctx, fp_emit.load, RegMap.tmp1);
     if (fctx.precomputed_callee_mask) |mask| {
         const top_scaled = (fctx.callee_save_base + (callee_saved_regs.len - 1) * 8) / 8;
         if (top_scaled <= 4095) {
@@ -5333,11 +5426,35 @@ fn compileInst(
         .reinterpret,
         .select,
         => {},
+        .f_neg,
+        .f_abs,
+        .f_sqrt,
+        .f_ceil,
+        .f_floor,
+        .f_trunc,
+        .f_nearest,
+        .f_min,
+        .f_max,
+        .f_copysign,
+        .f_eq,
+        .f_ne,
+        .f_lt,
+        .f_gt,
+        .f_le,
+        .f_ge,
+        .convert_i32_s,
+        .convert_i32_u,
+        .convert_i64_s,
+        .convert_i64_u,
+        .demote_f64,
+        .promote_f32,
+        .trunc_sat_f32_s,
+        .trunc_sat_f32_u,
+        .trunc_sat_f64_s,
+        .trunc_sat_f64_u,
+        => {},
         .add, .sub, .mul, .@"and", .@"or", .xor => {
-            if (inst.type == .f32 or inst.type == .f64) {
-                fctx.cached_mem_index_vreg = null;
-                fctx.cached_mem_ea_vreg = null;
-            } else if (fctx.fma_info) |fma_map| {
+            if (fctx.fma_info) |fma_map| {
                 if (inst.dest) |d| {
                     if (fma_map.contains(d)) {
                         fctx.cached_mem_index_vreg = null;
@@ -5360,6 +5477,7 @@ fn compileInst(
         }
     };
 
+    if (try fp_lower.lower(code, inst, reg_map, fctx)) return;
     switch (inst.op) {
         // ── Constants ────────────────────────────────────────────────
         .iconst_32 => |val| {
@@ -5488,26 +5606,14 @@ fn compileInst(
         .simd_relaxed_binary => |op| try emitSimdRelaxedBinaryInst(code, inst, op, v128_map, v128_cache, fctx),
         .simd_relaxed_ternary => |op| try emitSimdRelaxedTernaryInst(code, inst, op, v128_map, v128_cache, fctx),
 
-        .add => |bin| if (inst.type == .f32 or inst.type == .f64)
-            try emitFBinOp(code, inst, bin, reg_map, .add)
-        else
-            try emitBinOp(code, inst, bin, reg_map, .add, fctx),
-        .sub => |bin| if (inst.type == .f32 or inst.type == .f64)
-            try emitFBinOp(code, inst, bin, reg_map, .sub)
-        else
-            try emitBinOp(code, inst, bin, reg_map, .sub, fctx),
-        .mul => |bin| if (inst.type == .f32 or inst.type == .f64)
-            try emitFBinOp(code, inst, bin, reg_map, .mul)
-        else
-            try emitBinOp(code, inst, bin, reg_map, .mul, fctx),
+        .add => |bin| try emitBinOp(code, inst, bin, reg_map, .add, fctx),
+        .sub => |bin| try emitBinOp(code, inst, bin, reg_map, .sub, fctx),
+        .mul => |bin| try emitBinOp(code, inst, bin, reg_map, .mul, fctx),
         .@"and" => |bin| try emitBinOp(code, inst, bin, reg_map, .@"and", fctx),
         .@"or" => |bin| try emitBinOp(code, inst, bin, reg_map, .@"or", fctx),
         .xor => |bin| try emitBinOp(code, inst, bin, reg_map, .xor, fctx),
 
-        .div_s => |bin| if (inst.type == .f32 or inst.type == .f64)
-            try emitFBinOp(code, inst, bin, reg_map, .div)
-        else
-            try emitDivRem(code, inst, bin, reg_map, .div_s),
+        .div_s => |bin| try emitDivRem(code, inst, bin, reg_map, .div_s),
         .div_u => |bin| try emitDivRem(code, inst, bin, reg_map, .div_u),
         .rem_s => |bin| try emitDivRem(code, inst, bin, reg_map, .rem_s),
         .rem_u => |bin| try emitDivRem(code, inst, bin, reg_map, .rem_u),
@@ -5577,8 +5683,7 @@ fn compileInst(
             const offset = try localFrameOffset(fctx, idx);
             if (inst.type == .v128) {
                 const vt = try v128_cache.defineFresh(code, v128_map, dest, null);
-                try frameAddr(code, RegMap.tmp0, offset);
-                try code.ldrQ(vt, RegMap.tmp0);
+                try fp_emit.loadVector(code, vt, try v128Slot(code, offset, RegMap.tmp0));
             } else {
                 const info = try destBegin(reg_map, dest, RegMap.tmp0);
                 // Always 64-bit load: the slot stores the full 8 bytes, and a
@@ -5591,8 +5696,7 @@ fn compileInst(
             const offset = try localFrameOffset(fctx, ls.idx);
             if (localTypeAt(fctx.local_types, ls.idx) == .v128) {
                 const vt = try v128_cache.ensure(code, v128_map, ls.val, null);
-                try frameAddr(code, RegMap.tmp0, offset);
-                try code.strQ(vt, RegMap.tmp0);
+                try fp_emit.storeVector(code, vt, try v128Slot(code, offset, RegMap.tmp0));
             } else {
                 const src = try useInto(code, reg_map, ls.val, RegMap.tmp0);
                 try frameStore(code, src, offset);
@@ -5674,46 +5778,8 @@ fn compileInst(
         .memory_fill => |mf| try emitMemoryFill(code, mf, reg_map, fctx),
         .memory_copy => |mc| try emitMemoryCopy(code, mc, reg_map, fctx),
 
-        // ── Float bit-level unary ────────────────────────────────────
-        // f_neg and f_abs are sign-bit manipulations; they can be done
-        // as pure integer ops on the float's bit pattern without needing
-        // a V-register. reinterpret is a bit-identical move.
-        .f_neg => |vreg| try emitFSignBit(code, inst, vreg, reg_map, .neg),
-        .f_abs => |vreg| try emitFSignBit(code, inst, vreg, reg_map, .abs),
-        .f_sqrt => |vreg| try emitFSqrt(code, inst, vreg, reg_map),
-        .f_ceil => |vreg| try emitFRint(code, inst, vreg, reg_map, .ceil),
-        .f_floor => |vreg| try emitFRint(code, inst, vreg, reg_map, .floor),
-        .f_trunc => |vreg| try emitFRint(code, inst, vreg, reg_map, .trunc),
-        .f_nearest => |vreg| try emitFRint(code, inst, vreg, reg_map, .nearest),
-
-        .f_min => |bin| try emitFMinMax(code, inst, bin, reg_map, .min),
-        .f_max => |bin| try emitFMinMax(code, inst, bin, reg_map, .max),
-        .f_copysign => |bin| try emitFCopysign(code, inst, bin, reg_map),
-
         .popcnt => |vreg| try emitPopcnt(code, inst, vreg, reg_map),
 
-        .f_eq => |bin| try emitFCmp(code, inst, bin, reg_map, .eq),
-        .f_ne => |bin| try emitFCmp(code, inst, bin, reg_map, .ne),
-        .f_lt => |bin| try emitFCmp(code, inst, bin, reg_map, .mi),
-        .f_gt => |bin| try emitFCmp(code, inst, bin, reg_map, .gt),
-        .f_le => |bin| try emitFCmp(code, inst, bin, reg_map, .ls),
-        .f_ge => |bin| try emitFCmp(code, inst, bin, reg_map, .ge),
-
-        // Non-trapping float/int conversions.
-        .convert_i32_s => |vreg| try emitConvertIntToFloat(code, inst, vreg, reg_map, true, false),
-        .convert_i64_s => |vreg| try emitConvertIntToFloat(code, inst, vreg, reg_map, true, true),
-        .convert_i32_u => |vreg| try emitConvertIntToFloat(code, inst, vreg, reg_map, false, false),
-        .convert_i64_u => |vreg| try emitConvertIntToFloat(code, inst, vreg, reg_map, false, true),
-        .demote_f64 => |vreg| try emitDemoteF64(code, inst, vreg, reg_map),
-        .promote_f32 => |vreg| try emitPromoteF32(code, inst, vreg, reg_map),
-
-        // Trapping float→int truncation (wasm trunc_f*_s/u).
-        .trunc_f32_s, .trunc_f64_s => |vreg| try emitTruncTrapping(code, inst, vreg, reg_map, true),
-        .trunc_f32_u, .trunc_f64_u => |vreg| try emitTruncTrapping(code, inst, vreg, reg_map, false),
-
-        // Saturating float→int truncation (wasm trunc_sat_f*_s/u).
-        .trunc_sat_f32_s, .trunc_sat_f64_s => |vreg| try emitTruncSat(code, inst, vreg, reg_map, true),
-        .trunc_sat_f32_u, .trunc_sat_f64_u => |vreg| try emitTruncSat(code, inst, vreg, reg_map, false),
         .reinterpret => |vreg| try emitReinterpret(code, inst, vreg, reg_map),
 
         // ── Atomics (minimal seq-cst subset) ─────────────────────────
@@ -5777,7 +5843,7 @@ fn destReg(code: *emit.CodeBuffer, reg_map: *RegMap, dest: ir.VReg) !?emit.Reg {
     const loc = try reg_map.assign(dest);
     return switch (loc) {
         .reg => |r| r,
-        .stack => null,
+        .fp, .stack => null,
     };
 }
 
@@ -5790,26 +5856,29 @@ fn destReg(code: *emit.CodeBuffer, reg_map: *RegMap, dest: ir.VReg) !?emit.Reg {
 const DestInfo = struct {
     reg: emit.Reg,
     spill_slot: ?u32 = null, // byte offset from spill_base if spilled
+    /// Home of a float that an integer path computes in `reg`.
+    fp: ?u5 = null,
 };
 
-fn destBegin(reg_map: *RegMap, dest: ir.VReg, scratch: emit.Reg) !DestInfo {
+pub fn destBegin(reg_map: *RegMap, dest: ir.VReg, scratch: emit.Reg) !DestInfo {
     const loc = try reg_map.assign(dest);
     return switch (loc) {
         .reg => |r| .{ .reg = r },
+        .fp => |v| .{ .reg = scratch, .fp = v },
         .stack => |off| .{ .reg = scratch, .spill_slot = off },
     };
 }
 
-fn destCommit(code: *emit.CodeBuffer, reg_map: *const RegMap, info: DestInfo) !void {
+pub fn destCommit(code: *emit.CodeBuffer, reg_map: *const RegMap, info: DestInfo) !void {
     if (info.spill_slot) |off| {
         try frameStore(code, info.reg, reg_map.spillOffsetBytes(off));
-    }
+    } else if (info.fp) |v| try code.fmovDFromGp64(v, info.reg);
 }
 
 /// Read `vreg`'s value, loading into `scratch` if spilled. Returns the
 /// register holding the value. If the vreg is unbound the caller's
 /// silent-drop contract is preserved via the `useReg` helper below.
-fn useInto(
+pub fn useInto(
     code: *emit.CodeBuffer,
     reg_map: *const RegMap,
     vreg: ir.VReg,
@@ -5829,20 +5898,19 @@ fn useInto(
         }
     }
     const loc = reg_map.get(vreg) orelse return error.UnboundVReg;
-    return switch (loc) {
-        .reg => |r| r,
-        .stack => |off| blk: {
-            try frameLoadReg(code, scratch, reg_map.spillOffsetBytes(off));
-            break :blk scratch;
-        },
-    };
+    switch (loc) {
+        .reg => |r| return r,
+        .fp => |v| try code.fmovGpFromD64(scratch, v),
+        .stack => |off| try frameLoadReg(code, scratch, reg_map.spillOffsetBytes(off)),
+    }
+    return scratch;
 }
 
 fn useReg(reg_map: *const RegMap, vreg: ir.VReg) ?emit.Reg {
     const loc = reg_map.get(vreg) orelse return null;
     return switch (loc) {
         .reg => |r| r,
-        .stack => null,
+        .fp, .stack => null,
     };
 }
 
@@ -5856,8 +5924,7 @@ fn storeV128SlotAbs(
     slot_off: u32,
     vt: u5,
 ) !void {
-    try frameAddr(code, RegMap.tmp0, slot_off);
-    try code.strQ(vt, RegMap.tmp0);
+    try fp_emit.storeVector(code, vt, try v128Slot(code, slot_off, RegMap.tmp0));
 }
 
 fn vregType(fctx: *const FuncCompileCtx, vreg: ir.VReg) ir.IrType {
@@ -5974,7 +6041,7 @@ fn emitCapturePrimaryCallResult(
         const vt = try v128_cache.defineFresh(code, v128_map, dest, null);
         try code.bitwise16b(.orr, vt, v128_return_reg, v128_return_reg);
     } else {
-        const info = try destBegin(reg_map, dest, RegMap.tmp0);
+        const info = try destBegin(reg_map, dest, .x0);
         if (info.reg != .x0) try code.movRegReg(info.reg, .x0);
         try destCommit(code, reg_map, info);
     }
@@ -6072,17 +6139,41 @@ fn emitV128Load(
     reg_map: *RegMap,
     v128_map: *V128StackMap,
     v128_cache: *V128RegCache,
-    fctx: *const FuncCompileCtx,
+    fctx: *FuncCompileCtx,
 ) !void {
     const dest = inst.dest orelse return;
     const dest_reg = try v128_cache.defineFresh(code, v128_map, dest, null);
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + 16;
-    if (elideBoundsCheck(fctx, ld.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, ld.base, ld.offset);
-    } else {
-        try emitMemAddr(code, reg_map, ld.base, ld.offset, end_offset);
+    try fp_emit.loadVector(code, dest_reg, try v128Address(code, reg_map, ld.base, ld.offset, end_offset, ld.bounds_known, fctx));
+}
+
+/// Operand of a vector access, folded as far as `LDR` and `STR` of a Q
+/// register allow. Compare `emitLoad`.
+fn v128Address(
+    code: *emit.CodeBuffer,
+    reg_map: *RegMap,
+    base: ir.VReg,
+    offset: u32,
+    end_offset: u64,
+    bounds_known: bool,
+    fctx: *FuncCompileCtx,
+) !fp_emit.Address {
+    const unchecked = elideBoundsCheck(fctx, bounds_known);
+    if (offset == 0 and unchecked and fctx.options.enable_mem_reg_offset and !fctx.has_memory64 and !fctx.has_shared_memory) {
+        const index = try useInto(code, reg_map, base, RegMap.tmp2);
+        if (index == RegMap.tmp2) fctx.cached_mem_index_vreg = null;
+        return .{ .index32 = .{ .base = .x20, .index = index } };
     }
-    try code.ldrQ(dest_reg, RegMap.tmp0);
+    const folded = scaledOffset(offset, 16);
+    try emitMemAddrImpl(code, reg_map, base, if (folded == null) offset else 0, end_offset, unchecked, fctx);
+    return .{ .scaled = .{ .base = RegMap.tmp0, .disp = folded orelse 0 } };
+}
+
+/// The frame slot of a vector.
+fn v128Slot(code: *emit.CodeBuffer, offset: u32, scratch: emit.Reg) !fp_emit.Address {
+    if (scaledOffset(offset, 16)) |disp| return .{ .scaled = .{ .base = .fp, .disp = disp } };
+    try frameAddr(code, scratch, offset);
+    return .{ .scaled = .{ .base = scratch, .disp = 0 } };
 }
 
 fn emitV128LoadSplat(
@@ -6213,16 +6304,11 @@ fn emitV128Store(
     reg_map: *RegMap,
     v128_map: *V128StackMap,
     v128_cache: *V128RegCache,
-    fctx: *const FuncCompileCtx,
+    fctx: *FuncCompileCtx,
 ) !void {
     const val_reg = try v128_cache.ensure(code, v128_map, st.val, null);
     const end_offset: u64 = if (st.checked_end > 0) st.checked_end else @as(u64, st.offset) + 16;
-    if (elideBoundsCheck(fctx, st.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, st.base, st.offset);
-    } else {
-        try emitMemAddr(code, reg_map, st.base, st.offset, end_offset);
-    }
-    try code.strQ(val_reg, RegMap.tmp0);
+    try fp_emit.storeVector(code, val_reg, try v128Address(code, reg_map, st.base, st.offset, end_offset, st.bounds_known, fctx));
 }
 
 fn emitV128StoreLane(
@@ -7966,7 +8052,7 @@ fn cmpOpToCond(op: ir.Inst.Op) ?emit.Cond {
         .le_u => .ls,
         .ge_s => .ge,
         .ge_u => .hs,
-        else => null,
+        else => fp_lower.conditionOf(op),
     };
 }
 
@@ -8168,38 +8254,6 @@ fn emitExtendI32U(
     try destCommit(code, reg_map, info);
 }
 
-const FSignOp = enum { neg, abs };
-
-/// Emit f_neg / f_abs as pure integer bit manipulation on the float's
-/// bit pattern. Correct regardless of whether the operand came from a
-/// load, iconst, or prior FPU op because all values flow through the
-/// integer scratch pool. Upper bits of 32-bit floats are treated as
-/// don't-care (matches existing sub-word codegen contract).
-fn emitFSignBit(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-    kind: FSignOp,
-) !void {
-    const dest = inst.dest orelse return;
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-    const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    const is32 = (inst.type == .f32);
-    const mask: u64 = switch (kind) {
-        .neg => if (is32) @as(u64, 0x80000000) else @as(u64, 0x8000000000000000),
-        .abs => if (is32) @as(u64, 0x7FFFFFFF) else @as(u64, 0x7FFFFFFFFFFFFFFF),
-    };
-    // Materialize the mask in tmp2 (x15) so it doesn't collide with the
-    // src or dest scratch slots (tmp0 / tmp1).
-    try code.movImm64(RegMap.tmp2, mask);
-    switch (kind) {
-        .neg => try code.eorRegReg(info.reg, src, RegMap.tmp2),
-        .abs => try code.andRegReg(info.reg, src, RegMap.tmp2),
-    }
-    try destCommit(code, reg_map, info);
-}
-
 /// Bit-identical copy between i32↔f32 and i64↔f64.
 fn emitReinterpret(
     code: *emit.CodeBuffer,
@@ -8255,6 +8309,7 @@ fn emitParallelCopy(
 
 const ParallelCopyLoc = union(enum) {
     reg: emit.Reg,
+    fp: u5,
     stack: u32,
     remat: regalloc.RematDef,
 };
@@ -8264,6 +8319,7 @@ const ParallelCopyLoc = union(enum) {
 fn locEq(a: ParallelCopyLoc, b: ParallelCopyLoc) bool {
     return switch (a) {
         .reg => |ra| b == .reg and b.reg == ra,
+        .fp => |va| b == .fp and b.fp == va,
         .stack => |sa| b == .stack and b.stack == sa,
         .remat => false,
     };
@@ -8284,10 +8340,18 @@ fn emitLocMove(
     switch (src) {
         .reg => |src_reg| switch (dst) {
             .reg => |dst_reg| try code.movRegReg(dst_reg, src_reg),
+            .fp => |v| try code.fmovDFromGp64(v, src_reg),
             .stack => |off| try frameStore(code, src_reg, reg_map.spillOffsetBytes(off)),
             .remat => unreachable,
         },
+        .fp => |v| switch (dst) {
+            .reg => |dst_reg| try code.fmovGpFromD64(dst_reg, v),
+            .fp => |dst_v| try fp_emit.mov(code, dst_v, v),
+            .stack => |off| try fp_emit.store(code, .f64, v, try fp_lower.frameSlot(code, reg_map.spillOffsetBytes(off), RegMap.tmp0)),
+            .remat => unreachable,
+        },
         .stack => |src_off| switch (dst) {
+            .fp => |v| try fp_emit.load(code, .f64, v, try fp_lower.frameSlot(code, reg_map.spillOffsetBytes(src_off), RegMap.tmp0)),
             .reg => |dst_reg| try frameLoadReg(code, dst_reg, reg_map.spillOffsetBytes(src_off)),
             .stack => |dst_off| {
                 try frameLoadReg(code, RegMap.tmp0, reg_map.spillOffsetBytes(src_off));
@@ -8296,6 +8360,10 @@ fn emitLocMove(
             .remat => unreachable,
         },
         .remat => |rd| switch (dst) {
+            .fp => |v| try fp_emit.constant(code, .f64, v, switch (rd) {
+                .iconst_32 => |k| @as(u32, @bitCast(k)),
+                .iconst_64 => |k| @bitCast(k),
+            }, RegMap.tmp0),
             .reg => |dst_reg| switch (rd) {
                 .iconst_32 => |v| try code.movImm32(dst_reg, v),
                 .iconst_64 => |v| try code.movImm64(dst_reg, @bitCast(v)),
@@ -8346,6 +8414,7 @@ fn emitParallelCopyFull(
             if (!is_suppressed) {
                 if (reg_map.get(p.src)) |loc| {
                     if (loc == .reg) break :blk .{ .reg = loc.reg };
+                    if (loc == .fp) break :blk .{ .fp = loc.fp };
                 }
             }
             if (p.ty == .i32 or p.ty == .i64) {
@@ -8365,12 +8434,14 @@ fn emitParallelCopyFull(
             const loc = reg_map.get(p.src) orelse return error.UnboundVReg;
             break :blk switch (loc) {
                 .reg => |r| .{ .reg = r },
+                .fp => |v| .{ .fp = v },
                 .stack => |s| .{ .stack = s },
             };
         };
         resolved[i] = .{
             .dst = switch (dst_loc) {
                 .reg => |r| .{ .reg = r },
+                .fp => |v| .{ .fp = v },
                 .stack => |s| .{ .stack = s },
             },
             .src = src_loc,
@@ -8436,7 +8507,7 @@ fn emitParallelCopyFull(
         if (head == null) return;
 
         const start = head.?;
-        const scratch = Loc{ .reg = RegMap.tmp2 };
+        const scratch: Loc = if (resolved[start].src == .fp) .{ .fp = v128_tmp0 } else .{ .reg = RegMap.tmp2 };
         try emitLocMove(code, reg_map, scratch, resolved[start].src);
 
         // Walk predecessors: the pair whose dst is start's source location
@@ -8579,153 +8650,6 @@ fn emitParallelRegMoves(
     }
 }
 
-const FBinKind = enum { add, sub, mul, div };
-
-/// Emit a scalar float binary op by shuttling operands through the
-/// non-allocatable scratch V-regs V0 / V1.
-///
-/// Sequence:
-///   FMOV v0, src_lhs_gp
-///   FMOV v1, src_rhs_gp
-///   F<op> v0, v0, v1
-///   FMOV dst_gp, v0
-///
-/// This is used by the integer-typed `add`/`sub`/`mul` IR ops when
-/// `inst.type` is a float type (matching the frontend's dispatch: the
-/// frontend emits the integer-named op with a float type for wasm's
-/// f_add/f_sub/f_mul/f_div).
-fn emitFBinOp(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    bin: ir.Inst.BinOp,
-    reg_map: *RegMap,
-    kind: FBinKind,
-) !void {
-    const dest = inst.dest orelse return;
-    const lhs = try useInto(code, reg_map, bin.lhs, RegMap.tmp0);
-    const rhs = try useInto(code, reg_map, bin.rhs, RegMap.tmp1);
-    const info = try destBegin(reg_map, dest, RegMap.tmp2);
-
-    const is64 = (inst.type == .f64);
-    if (is64) {
-        try code.fmovDFromGp64(0, lhs);
-        try code.fmovDFromGp64(1, rhs);
-    } else {
-        try code.fmovSFromGp32(0, lhs);
-        try code.fmovSFromGp32(1, rhs);
-    }
-    switch (kind) {
-        .add => try code.faddScalar(is64, 0, 0, 1),
-        .sub => try code.fsubScalar(is64, 0, 0, 1),
-        .mul => try code.fmulScalar(is64, 0, 0, 1),
-        .div => try code.fdivScalar(is64, 0, 0, 1),
-    }
-    if (is64) {
-        try code.fmovGpFromD64(info.reg, 0);
-    } else {
-        try code.fmovGpFromS32(info.reg, 0);
-    }
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit f_sqrt (unary) via scratch V-reg V0.
-fn emitFSqrt(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-) !void {
-    const dest = inst.dest orelse return;
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-    const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    const is64 = (inst.type == .f64);
-    if (is64) try code.fmovDFromGp64(0, src) else try code.fmovSFromGp32(0, src);
-    try code.fsqrtScalar(is64, 0, 0);
-    if (is64) try code.fmovGpFromD64(info.reg, 0) else try code.fmovGpFromS32(info.reg, 0);
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit f.ceil / f.floor / f.trunc / f.nearest via FRINT{P,M,Z,N} on a
-/// scratch V-reg.
-fn emitFRint(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-    mode: emit.CodeBuffer.FRoundMode,
-) !void {
-    const dest = inst.dest orelse return;
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-    const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    const is64 = (inst.type == .f64);
-    if (is64) try code.fmovDFromGp64(0, src) else try code.fmovSFromGp32(0, src);
-    try code.frintScalar(is64, mode, 0, 0);
-    if (is64) try code.fmovGpFromD64(info.reg, 0) else try code.fmovGpFromS32(info.reg, 0);
-    try destCommit(code, reg_map, info);
-}
-
-const FMinMaxKind = enum { min, max };
-
-/// Emit f.min / f.max via FMIN/FMAX on scratch V-regs V0,V1.
-/// ARM FMIN/FMAX propagate NaNs and handle ±0 per wasm spec.
-fn emitFMinMax(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    bin: ir.Inst.BinOp,
-    reg_map: *RegMap,
-    kind: FMinMaxKind,
-) !void {
-    const dest = inst.dest orelse return;
-    const lhs = try useInto(code, reg_map, bin.lhs, RegMap.tmp0);
-    const rhs = try useInto(code, reg_map, bin.rhs, RegMap.tmp1);
-    const info = try destBegin(reg_map, dest, RegMap.tmp2);
-
-    const is64 = (inst.type == .f64);
-    if (is64) {
-        try code.fmovDFromGp64(0, lhs);
-        try code.fmovDFromGp64(1, rhs);
-    } else {
-        try code.fmovSFromGp32(0, lhs);
-        try code.fmovSFromGp32(1, rhs);
-    }
-    switch (kind) {
-        .min => try code.fminScalar(is64, 0, 0, 1),
-        .max => try code.fmaxScalar(is64, 0, 0, 1),
-    }
-    if (is64) {
-        try code.fmovGpFromD64(info.reg, 0);
-    } else {
-        try code.fmovGpFromS32(info.reg, 0);
-    }
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit f.copysign: dest = (lhs & ~sign) | (rhs & sign).
-/// Implemented as pure integer bit-twiddling on the float bit pattern —
-/// no V-register needed. Mirrors emitFSignBit.
-fn emitFCopysign(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    bin: ir.Inst.BinOp,
-    reg_map: *RegMap,
-) !void {
-    const dest = inst.dest orelse return;
-    const lhs = try useInto(code, reg_map, bin.lhs, RegMap.tmp0);
-    const rhs = try useInto(code, reg_map, bin.rhs, RegMap.tmp1);
-    const info = try destBegin(reg_map, dest, RegMap.tmp0);
-
-    // Extract the sign first: dest may share a register with either operand.
-    if (inst.type == .f32) {
-        try code.andImm32(RegMap.tmp1, rhs, comptime emit.CodeBuffer.encodeLogicalImm32(0x80000000).?);
-        try code.andImm32(info.reg, lhs, comptime emit.CodeBuffer.encodeLogicalImm32(0x7FFFFFFF).?);
-    } else {
-        try code.andImm64(RegMap.tmp1, rhs, comptime emit.CodeBuffer.encodeLogicalImm64(0x8000000000000000).?);
-        try code.andImm64(info.reg, lhs, comptime emit.CodeBuffer.encodeLogicalImm64(0x7FFFFFFFFFFFFFFF).?);
-    }
-    try code.orrRegReg(info.reg, info.reg, RegMap.tmp1);
-    try destCommit(code, reg_map, info);
-}
-
 /// Emit wasm i32/i64.popcnt via NEON CNT + ADDV on scratch V0.
 ///
 /// Sequence:
@@ -8749,274 +8673,6 @@ fn emitPopcnt(
     try code.cnt8b(0, 0);
     try code.addvB8b(0, 0);
     try code.fmovGpFromD64(info.reg, 0);
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit a float comparison (f_eq/f_ne/f_lt/f_gt/f_le/f_ge). Operand
-/// type is carried in `inst.type` (.f32 or .f64); the result is an
-/// i32 boolean placed in `inst.dest`.
-///
-/// NaN semantics: WebAssembly requires every comparison to return 0
-/// when either operand is NaN, except `ne` which must return 1.
-/// FCMP on AArch64 sets NZCV = 0b0011 (N=0, Z=0, C=1, V=1) when
-/// unordered. The chosen conditions satisfy wasm semantics for NaN:
-///   eq → EQ  (Z=1)           : unordered Z=0 → 0 ✓
-///   ne → NE  (Z=0)           : unordered Z=0 → 1 ✓
-///   lt → MI  (N=1)           : unordered N=0 → 0 ✓
-///   le → LS  (C=0 | Z=1)     : unordered C=1,Z=0 → 0 ✓
-///   gt → GT  (Z=0 & N=V)     : unordered N=0,V=1 → 0 ✓
-///   ge → GE  (N=V)           : unordered N=0,V=1 → 0 ✓
-fn emitFCmp(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    bin: ir.Inst.BinOp,
-    reg_map: *RegMap,
-    cond: emit.Cond,
-) !void {
-    const dest = inst.dest orelse return;
-    const lhs = try useInto(code, reg_map, bin.lhs, RegMap.tmp0);
-    const rhs = try useInto(code, reg_map, bin.rhs, RegMap.tmp1);
-    const info = try destBegin(reg_map, dest, RegMap.tmp2);
-
-    const is64 = (inst.type == .f64);
-    if (is64) {
-        try code.fmovDFromGp64(0, lhs);
-        try code.fmovDFromGp64(1, rhs);
-    } else {
-        try code.fmovSFromGp32(0, lhs);
-        try code.fmovSFromGp32(1, rhs);
-    }
-    try code.fcmpScalar(is64, 0, 1);
-    // Result is i32; CSET Wd, cond — upper 32 bits are zeroed by the
-    // CSINC-W alias, matching x86_64 SETcc+MOVZX convention.
-    try code.cset32(info.reg, cond);
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit a non-trapping int→float conversion via scratch V-reg V0.
-///
-/// `src_is_i64` selects whether the source vreg is read as X (64-bit)
-/// or W (32-bit). Destination float width comes from `inst.type`.
-fn emitConvertIntToFloat(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-    signed: bool,
-    src_is_i64: bool,
-) !void {
-    const dest = inst.dest orelse return;
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-    const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    const is_f64 = (inst.type == .f64);
-    if (signed) {
-        try code.scvtfFromGp(is_f64, src_is_i64, 0, src);
-    } else {
-        try code.ucvtfFromGp(is_f64, src_is_i64, 0, src);
-    }
-    if (is_f64) try code.fmovGpFromD64(info.reg, 0) else try code.fmovGpFromS32(info.reg, 0);
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit f32.demote_f64 (f64→f32) via scratch V-reg V0.
-fn emitDemoteF64(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-) !void {
-    const dest = inst.dest orelse return;
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-    const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    try code.fmovDFromGp64(0, src);
-    try code.fcvtDemoteDToS(0, 0);
-    try code.fmovGpFromS32(info.reg, 0);
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit f64.promote_f32 (f32→f64) via scratch V-reg V0.
-fn emitPromoteF32(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-) !void {
-    const dest = inst.dest orelse return;
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-    const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    try code.fmovSFromGp32(0, src);
-    try code.fcvtPromoteSToD(0, 0);
-    try code.fmovGpFromD64(info.reg, 0);
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit trapping float→int truncation (wasm's `trunc_f*_s/u`).
-///
-/// Semantics (wasm spec):
-///   * NaN → trap
-///   * ±inf → trap
-///   * out-of-range (would not fit in the target integer type after
-///     round-toward-zero) → trap
-///   * else → FCVTZS/FCVTZU result
-///
-/// Implementation mirrors the x86_64 reference (`emitTruncRangeCheck`):
-///   1. FMOV src into V0 (S or D lane).
-///   2. FCMP V0, V0 — unordered sets V=1; trap on VS (inline helper call).
-///   3. Materialize the lower bound into tmp1 → FMOV V1; FCMP V0, V1.
-///      Trap on MI (strict `<` bound; f32 cases) or LE (inclusive
-///      `<=` bound; f64→i32 signed where `INT_MIN-1` is representable,
-///      and all unsigned cases where `-1.0` is representable).
-///   4. Materialize the upper bound (always strict `<`); FCMP V0, V1;
-///      trap on MI using the INVERTED operand order FCMP V1, V0 so the
-///      skip condition is uniform. (We instead do FCMP V0, V1 and trap
-///      on PL: src >= max; skip when src < max, i.e. MI.) In practice
-///      we use: FCMP V0, V1; skip on MI.
-///   5. FCVTZS/FCVTZU dst, V0.
-fn emitTruncTrapping(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-    signed: bool,
-) !void {
-    const dest = inst.dest orelse return;
-    const dst_is_i32 = (inst.type == .i32);
-    // The IR op is trunc_f32_* or trunc_f64_*; source type is encoded
-    // in the op tag, not inst.type (which is the destination type).
-    const src_is_f32 = switch (inst.op) {
-        .trunc_f32_s, .trunc_f32_u => true,
-        .trunc_f64_s, .trunc_f64_u => false,
-        else => unreachable,
-    };
-
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-
-    // 1. Move source into V0 (S or D lane).
-    if (src_is_f32) try code.fmovSFromGp32(0, src) else try code.fmovDFromGp64(0, src);
-
-    // 2. NaN check: FCMP V0, V0 sets V=1 on unordered.
-    //    Skip the trap when ordered: B.VC skip; trap; skip:
-    try code.fcmpScalar(!src_is_f32, 0, 0);
-    {
-        const skip = code.len();
-        try code.bCond(.vc, 0);
-        try emitTrapHelperCall(code, vmctx_trap_iovf_fn_slot);
-        patchBCondHere(code, skip);
-    }
-
-    // 3. Lower-bound check. Choose bits + inclusivity based on the
-    //    smallest representable value just below INT_MIN (signed) or
-    //    -1.0 (unsigned).
-    const LowerInfo = struct { bits: u64, inclusive_trap: bool };
-    const lo: LowerInfo = if (signed) blk: {
-        if (dst_is_i32) {
-            if (src_is_f32) {
-                // f32 -2^31 = 0xCF000000; -2^31-1 not representable.
-                break :blk .{ .bits = 0xCF000000, .inclusive_trap = false };
-            } else {
-                // f64 -2^31-1 representable exactly: 0xC1E0000000200000.
-                break :blk .{ .bits = 0xC1E0000000200000, .inclusive_trap = true };
-            }
-        } else {
-            break :blk if (src_is_f32)
-                .{ .bits = 0xDF000000, .inclusive_trap = false }
-            else
-                .{ .bits = 0xC3E0000000000000, .inclusive_trap = false };
-        }
-    } else blk: {
-        break :blk if (src_is_f32)
-            .{ .bits = 0xBF800000, .inclusive_trap = true } // -1.0_f32
-        else
-            .{ .bits = 0xBFF0000000000000, .inclusive_trap = true }; // -1.0_f64
-    };
-    if (src_is_f32) {
-        try code.movImm32(RegMap.tmp1, @bitCast(@as(u32, @truncate(lo.bits))));
-        try code.fmovSFromGp32(1, RegMap.tmp1);
-    } else {
-        try code.movImm64(RegMap.tmp1, lo.bits);
-        try code.fmovDFromGp64(1, RegMap.tmp1);
-    }
-    try code.fcmpScalar(!src_is_f32, 0, 1);
-    {
-        // Strict: trap on MI  (src < bound)           → skip on PL
-        // Inclusive: trap on LE  (src <= bound)       → skip on GT
-        const skip = code.len();
-        try code.bCond(if (lo.inclusive_trap) .gt else .pl, 0);
-        try emitTrapHelperCall(code, vmctx_trap_iovf_fn_slot);
-        patchBCondHere(code, skip);
-    }
-
-    // 4. Upper-bound check (always strict `src >= max` traps).
-    const max_bits: u64 = if (signed) blk: {
-        if (dst_is_i32) {
-            break :blk if (src_is_f32) @as(u64, 0x4F000000) else @as(u64, 0x41E0000000000000);
-        } else {
-            break :blk if (src_is_f32) @as(u64, 0x5F000000) else @as(u64, 0x43E0000000000000);
-        }
-    } else blk: {
-        if (dst_is_i32) {
-            break :blk if (src_is_f32) @as(u64, 0x4F800000) else @as(u64, 0x41F0000000000000);
-        } else {
-            break :blk if (src_is_f32) @as(u64, 0x5F800000) else @as(u64, 0x43F0000000000000);
-        }
-    };
-    if (src_is_f32) {
-        try code.movImm32(RegMap.tmp1, @bitCast(@as(u32, @truncate(max_bits))));
-        try code.fmovSFromGp32(1, RegMap.tmp1);
-    } else {
-        try code.movImm64(RegMap.tmp1, max_bits);
-        try code.fmovDFromGp64(1, RegMap.tmp1);
-    }
-    try code.fcmpScalar(!src_is_f32, 0, 1);
-    {
-        // Trap on src >= max (GE) → skip on src < max (MI).
-        const skip = code.len();
-        try code.bCond(.mi, 0);
-        try emitTrapHelperCall(code, vmctx_trap_iovf_fn_slot);
-        patchBCondHere(code, skip);
-    }
-
-    // 5. Allocate dest, then FCVTZ. info.reg fallback is tmp2 which is
-    //    unused above.
-    const info = try destBegin(reg_map, dest, RegMap.tmp2);
-    const dst_is_x = !dst_is_i32;
-    if (signed) {
-        try code.fcvtzsToGp(dst_is_x, !src_is_f32, info.reg, 0);
-    } else {
-        try code.fcvtzuToGp(dst_is_x, !src_is_f32, info.reg, 0);
-    }
-    try destCommit(code, reg_map, info);
-}
-
-/// Emit saturating float→int truncation (wasm's `trunc_sat_f*_s/u`).
-/// AArch64 FCVTZ[SU] saturates to INT_MIN/MAX (or 0/UINT_MAX) and
-/// returns 0 for NaN, which matches the wasm spec directly — no
-/// range checks needed.
-fn emitTruncSat(
-    code: *emit.CodeBuffer,
-    inst: ir.Inst,
-    vreg: ir.VReg,
-    reg_map: *RegMap,
-    signed: bool,
-) !void {
-    const dest = inst.dest orelse return;
-    const dst_is_i32 = (inst.type == .i32);
-    const src_is_f32 = switch (inst.op) {
-        .trunc_sat_f32_s, .trunc_sat_f32_u => true,
-        .trunc_sat_f64_s, .trunc_sat_f64_u => false,
-        else => unreachable,
-    };
-
-    const src = try useInto(code, reg_map, vreg, RegMap.tmp0);
-    if (src_is_f32) try code.fmovSFromGp32(0, src) else try code.fmovDFromGp64(0, src);
-
-    const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    const dst_is_x = !dst_is_i32;
-    if (signed) {
-        try code.fcvtzsToGp(dst_is_x, !src_is_f32, info.reg, 0);
-    } else {
-        try code.fcvtzuToGp(dst_is_x, !src_is_f32, info.reg, 0);
-    }
     try destCommit(code, reg_map, info);
 }
 
@@ -9790,7 +9446,7 @@ const vmctx_mem_copy_fn_slot: u12 = 29; // byte 232, scale 8
 const vmctx_trap_oob_fn_slot: u12 = 10; // byte 80, scale 8
 const vmctx_trap_unreachable_fn_slot: u12 = 11; // byte 88, scale 8
 const vmctx_trap_idivz_fn_slot: u12 = 12; // byte 96, scale 8
-const vmctx_trap_iovf_fn_slot: u12 = 13; // byte 104, scale 8
+pub const vmctx_trap_iovf_fn_slot: u12 = 13; // byte 104, scale 8
 const vmctx_funcptrs_slot: u12 = 15; // byte 120, scale 8
 const vmctx_table_grow_fn_slot: u12 = 16; // byte 128, scale 8
 const vmctx_tables_info_slot: u12 = 17; // byte 136, scale 8
@@ -10241,7 +9897,7 @@ fn dyingCallerSaveMask(reg_map: *const RegMap, dying: []const ir.VReg) u16 {
                     }
                 }
             },
-            .stack => {},
+            .fp, .stack => {},
         }
     }
     return mask;
@@ -10268,7 +9924,7 @@ fn callerSaveArgMask(reg_map: *const RegMap, args: []const ir.VReg) u16 {
                     }
                 }
             },
-            .stack => {},
+            .fp, .stack => {},
         }
     }
     return mask;
@@ -10329,6 +9985,7 @@ fn stageArgFromSaved(
                 try frameLoadReg(code, target, fctx.call_save_base + reg_num * 8);
             }
         },
+        .fp => |v| try code.fmovGpFromD64(target, v),
         .stack => |off| {
             try frameLoadReg(code, target, reg_map.spillOffsetBytes(off));
         },
@@ -10439,6 +10096,7 @@ fn emitCallIndirect(
                         try frameLoadReg(code, RegMap.tmp2, fctx.call_save_base + reg_idx * 8);
                     }
                 },
+                .fp => |v| try code.fmovGpFromD64(RegMap.tmp2, v),
                 .stack => |off| {
                     try frameLoadReg(code, RegMap.tmp2, reg_map.spillOffsetBytes(off));
                 },
@@ -10760,6 +10418,7 @@ fn emitVmctxHelperCall(
                     try frameLoadReg(code, arg_regs[i], fctx.call_save_base + reg_idx * 8);
                 }
             },
+            .fp => |v| try code.fmovGpFromD64(arg_regs[i], v),
             .stack => |off| {
                 try frameLoadReg(code, arg_regs[i], reg_map.spillOffsetBytes(off));
             },
@@ -10813,6 +10472,7 @@ fn readVregStable(
                 try frameLoadReg(code, dest_reg, fctx.call_save_base + reg_idx * 8);
             }
         },
+        .fp => |v| try code.fmovGpFromD64(dest_reg, v),
         .stack => |off| {
             try frameLoadReg(code, dest_reg, reg_map.spillOffsetBytes(off));
         },
@@ -10948,7 +10608,7 @@ fn emitElemDrop(
 
 /// Patch a B.cond placeholder at `patch_off` to branch to the current PC.
 /// Preserves the original condition bits and updates only imm19.
-fn patchBCondHere(code: *emit.CodeBuffer, patch_off: usize) void {
+pub fn patchBCondHere(code: *emit.CodeBuffer, patch_off: usize) void {
     const target = code.len();
     const delta_words: i19 = @intCast(@divExact(
         @as(i64, @intCast(target)) - @as(i64, @intCast(patch_off)),
@@ -10964,7 +10624,7 @@ fn patchBCondHere(code: *emit.CodeBuffer, patch_off: usize) void {
 /// Sequence: load x0 = vmctx, tmp0 = [x0 + slot*8], BLR tmp0, BRK 0.
 /// Clobbers x0, tmp0, LR — but this path is noreturn, so callers do not
 /// care what survives it.
-fn emitTrapHelperCall(code: *emit.CodeBuffer, slot: u12) !void {
+pub fn emitTrapHelperCall(code: *emit.CodeBuffer, slot: u12) !void {
     try code.movRegReg(.x0, .x19);
     try code.ldrImm(RegMap.tmp0, .x0, slot);
     try code.blr(RegMap.tmp0);
@@ -11251,6 +10911,13 @@ fn emitLoad(
     }
     const disp: u12 = if (folded) |d| d else 0;
 
+    if (inst.type == .f32 or inst.type == .f64) if (try fp_lower.homeOf(reg_map, dest)) |v|
+        return fp_emit.load(code, .of(inst.type), v, if (use_uxtw)
+            .{ .index32 = .{ .base = .x20, .index = uxtw_idx_reg } }
+        else if (use_reg_offset)
+            .{ .index = .{ .base = .x20, .index = RegMap.tmp2 } }
+        else
+            .{ .scaled = .{ .base = RegMap.tmp0, .disp = disp } });
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
     if (use_uxtw and ld.sign_extend) {
         switch (ld.size) {
@@ -11348,6 +11015,13 @@ fn emitStore(
             .iconst_32 => |v| v == 0,
             .iconst_64 => |v| v == 0,
         } else false else false);
+    if (reg_map.get(st.val)) |loc| if (loc == .fp)
+        return fp_emit.store(code, if (st.size == 8) .f64 else .f32, loc.fp, if (use_uxtw)
+            .{ .index32 = .{ .base = .x20, .index = uxtw_idx_reg } }
+        else if (use_reg_offset)
+            .{ .index = .{ .base = .x20, .index = RegMap.tmp2 } }
+        else
+            .{ .scaled = .{ .base = RegMap.tmp0, .disp = disp } });
     const val_reg: emit.Reg = if (is_zero_const) .xzr else try useInto(code, reg_map, st.val, RegMap.tmp1);
     if (use_uxtw) {
         switch (st.size) {
@@ -12836,8 +12510,9 @@ fn collectHintPoints(
 /// sub-word extends (`extend8/16/32_s`) are NOT in scope: their
 /// upper-bit-write semantics are part of the IR contract for the i64
 /// dest and cannot be skipped just because src and dest co-located.
-fn instAllowsDestSrcOverlapAArch64(op: ir.Inst.Op) bool {
-    return switch (op) {
+fn instAllowsDestSrcOverlapAArch64(inst: ir.Inst) bool {
+    const is_float = inst.type == .f32 or inst.type == .f64;
+    return switch (inst.op) {
         .add,
         .sub,
         .mul,
@@ -12874,7 +12549,19 @@ fn instAllowsDestSrcOverlapAArch64(op: ir.Inst.Op) bool {
         .reinterpret,
         .iconst_32,
         .iconst_64,
+        .f_neg,
+        .f_abs,
+        .f_sqrt,
+        .f_ceil,
+        .f_floor,
+        .f_trunc,
+        .f_nearest,
+        .f_min,
+        .f_max,
+        .demote_f64,
+        .promote_f32,
         => true,
+        .div_s => is_float,
         else => false,
     };
 }
@@ -13015,7 +12702,7 @@ fn vregsInterfere(
             }
 
             if (inst.dest) |d| {
-                const allow_self = instAllowsDestSrcOverlapAArch64(inst.op);
+                const allow_self = instAllowsDestSrcOverlapAArch64(inst);
                 if (d == u and (v_live or (!allow_self and rc.reads_v))) return true;
                 if (d == v and (u_live or (!allow_self and rc.reads_u))) return true;
                 if (d == u) u_live = false;
@@ -19131,8 +18818,11 @@ fn countQMemOps(code: []const u8) QMemOpCounts {
     var i: usize = 0;
     while (i + 4 <= code.len) : (i += 4) {
         const w = std.mem.readInt(u32, code[i..][0..4], .little);
-        if ((w & 0xFFFFFC00) == 0x3DC00000) counts.loads += 1;
-        if ((w & 0xFFFFFC00) == 0x3D800000) counts.stores += 1;
+        // Scaled offset, then register offset.
+        const scaled = w & 0xFFC00000;
+        const indexed = w & 0xFFE00C00;
+        if (scaled == 0x3DC00000 or indexed == 0x3CE00800) counts.loads += 1;
+        if (scaled == 0x3D800000 or indexed == 0x3CA00800) counts.stores += 1;
     }
     return counts;
 }
@@ -21388,4 +21078,7 @@ test "emitTableGrow (#1145): staging init into x1 does not clobber delta in para
 
 test {
     _ = simd_extra;
+    _ = fp_emit;
+    _ = fp_lower;
+    _ = @import("../float_vregs.zig");
 }

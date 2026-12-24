@@ -735,13 +735,13 @@ test "native AOT SIMD-128: AArch64 relaxed ternary a==b==c with spilled dest and
         defer allocator.free(compiled.code);
         defer allocator.free(compiled.offsets);
 
-        // Inspect every emitted `LDR Qt, [X16]` (encoding 0x3DC00200 | Rt):
+        // Inspect every emitted `LDR Qt, [X29, #offset]`:
         // every spill reload MUST target q28..q31 (Rt in 28..31), never q3..q7/q16..q27.
         var reload_count: usize = 0;
         var off: usize = 0;
         while (off + 4 <= compiled.code.len) : (off += 4) {
             const word = std.mem.readInt(u32, compiled.code[off..][0..4], .little);
-            if ((word & 0xFFFF_FFE0) == 0x3DC0_0200) {
+            if ((word & 0xFFC0_03E0) == 0x3DC0_03A0) {
                 const rt: u5 = @truncate(word & 0x1F);
                 try testing.expect(rt >= 28);
                 reload_count += 1;

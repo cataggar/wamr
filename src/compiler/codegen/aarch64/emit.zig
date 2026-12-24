@@ -5,6 +5,7 @@
 //! than x86-64's variable-length encoding.
 
 const std = @import("std");
+const fp_emit = @import("fp_emit.zig");
 const peephole = @import("peephole.zig");
 
 /// AArch64 general-purpose registers (64-bit X registers).
@@ -150,7 +151,7 @@ pub const CodeBuffer = struct {
 
     /// Emit a 4-byte AArch64 instruction word (little-endian).
     pub fn emit32(self: *CodeBuffer, word: u32) !void {
-        if ((word & 0x1F) == Reg.x16.encoding() or
+        if (((word & 0x1F) == Reg.x16.encoding() and !fp_emit.onlyWritesVector(word)) or
             (word & 0xFC000000) == 0x94000000 or
             (word & 0xFFFFFC1F) == 0xD63F0000)
         {
@@ -2826,8 +2827,8 @@ fn decodeFrameMemory(word: u32) ?DecodedFrameMemory {
         0x79000000 => .{ FrameAccessKind.store, @as(u8, 2), @as(u8, 2) },
         else => null,
     };
+    const imm12 = (word >> 10) & 0xFFF;
     if (unsigned) |decoded| {
-        const imm12 = (word >> 10) & 0xFFF;
         return .{
             .kind = decoded[0],
             .encoded_base = rn,
@@ -2859,6 +2860,7 @@ fn decodeFrameMemory(word: u32) ?DecodedFrameMemory {
         else => null,
     };
     if (unscaled) |decoded| {
+        const is_vector = word & (1 << 26) != 0;
         return .{
             .kind = decoded[0],
             .encoded_base = rn,
@@ -2866,16 +2868,8 @@ fn decodeFrameMemory(word: u32) ?DecodedFrameMemory {
             .addressing_mode = .signed_unscaled,
             .width = decoded[1],
             .data_rt1 = @backingInt(rt),
-            .data_register_class = if (unscaled_top == 0x3C800000 or
-                unscaled_top == 0x3CC00000 or
-                unscaled_top == 0xBC000000 or
-                unscaled_top == 0xBC400000 or
-                unscaled_top == 0xFC000000 or
-                unscaled_top == 0xFC400000) .simd else .gpr,
-            .load_rt1 = if (decoded[0] == .load and
-                unscaled_top != 0x3CC00000 and
-                unscaled_top != 0xBC400000 and
-                unscaled_top != 0xFC400000) rt else null,
+            .data_register_class = if (is_vector) .simd else .gpr,
+            .load_rt1 = if (decoded[0] == .load and !is_vector) rt else null,
         };
     }
 
@@ -2911,20 +2905,21 @@ fn decodeFrameMemory(word: u32) ?DecodedFrameMemory {
         };
     }
 
-    const simd_top = word & 0xFFFFFC00;
-    const simd = switch (simd_top) {
+    const simd = switch (top) {
         0x3DC00000 => .{ FrameAccessKind.load, @as(u8, 16) },
         0x3D800000 => .{ FrameAccessKind.store, @as(u8, 16) },
         0xBD400000 => .{ FrameAccessKind.load, @as(u8, 4) },
+        0xBD000000 => .{ FrameAccessKind.store, @as(u8, 4) },
         0xFD400000 => .{ FrameAccessKind.load, @as(u8, 8) },
+        0xFD000000 => .{ FrameAccessKind.store, @as(u8, 8) },
         else => null,
     };
     if (simd) |decoded| {
         return .{
             .kind = decoded[0],
             .encoded_base = rn,
-            .encoded_displacement = 0,
-            .addressing_mode = .simd_zero_offset,
+            .encoded_displacement = @intCast(imm12 * decoded[1]),
+            .addressing_mode = if (imm12 == 0) .simd_zero_offset else .unsigned_scaled,
             .width = decoded[1],
             .data_rt1 = @backingInt(rt),
             .data_register_class = .simd,

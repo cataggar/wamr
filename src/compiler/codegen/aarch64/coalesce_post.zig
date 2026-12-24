@@ -434,6 +434,11 @@ fn decode(word: u32) Inst {
     // to Rn writeback conflicting with read-field rewriting.
     if ((word & 0x3B200400) == 0x38000400) return Inst.barrier();
 
+    // Scalar float arithmetic, comparison, select and immediates touch no GPR.
+    if ((word & 0x5F200000) == 0x1E200000 and word & 0xFC00 != 0) {
+        return .{ .reads = 0, .writes = 0, .decoded = true };
+    }
+
     // ── FP/SIMD↔GPR transfers (FMOV between scalar FP and GPR) ──
     // `sf 0011110 type 1 rmode opcode 000000 Rn Rd` — covers FMOV
     // Sd/Dd ← Wn/Xn and the reverse.
