@@ -25,41 +25,60 @@ pub const WASI_CLOCK_THREAD_CPUTIME: i32 = 3;
 
 // ── Memory helpers ────────────────────────────────────────────────────
 
+/// Whether the `len` bytes at `offset` are all in linear memory.
+pub fn inMemory(mem: []const u8, offset: u64, len: u64) bool {
+    return offset <= mem.len and len <= mem.len - offset;
+}
+
+pub const Iovec = struct { ptr: u32, len: u32 };
+
+/// Element `index` of the list of buffers at `list`, or null if the element or
+/// its buffer is not in linear memory. Do not read the element again after this
+/// check: the call itself or another thread may have changed it.
+pub fn readIovec(mem: []const u8, list: u32, index: u32) ?Iovec {
+    const at = list + @as(u64, index) * 8;
+    if (!inMemory(mem, at, 8)) return null;
+    const element = mem[@intCast(at)..][0..8];
+    const ptr = std.mem.readInt(u32, element[0..4], .little);
+    const len = std.mem.readInt(u32, element[4..8], .little);
+    return if (inMemory(mem, ptr, len)) .{ .ptr = ptr, .len = len } else null;
+}
+
 /// Read a little-endian u32 from linear memory at the given offset.
 pub fn memReadU32(mem: []const u8, offset: u32) ?u32 {
-    if (offset + 4 > mem.len) return null;
+    if (!inMemory(mem, offset, 4)) return null;
     return std.mem.readInt(u32, mem[offset..][0..4], .little);
 }
 
 /// Read a little-endian u64 from linear memory at the given offset.
 pub fn memReadU64(mem: []const u8, offset: u32) ?u64 {
-    if (offset + 8 > mem.len) return null;
+    if (!inMemory(mem, offset, 8)) return null;
     return std.mem.readInt(u64, mem[offset..][0..8], .little);
 }
 
 /// Read a little-endian u16 from linear memory at the given offset.
 pub fn memReadU16(mem: []const u8, offset: u32) ?u16 {
-    if (offset + 2 > mem.len) return null;
+    if (!inMemory(mem, offset, 2)) return null;
     return std.mem.readInt(u16, mem[offset..][0..2], .little);
 }
 
 /// Write a little-endian u32 to linear memory at the given offset.
 pub fn memWriteU32(mem: []u8, offset: u32, val: u32) bool {
-    if (offset + 4 > mem.len) return false;
+    if (!inMemory(mem, offset, 4)) return false;
     std.mem.writeInt(u32, mem[offset..][0..4], val, .little);
     return true;
 }
 
 /// Write a little-endian u16 to linear memory at the given offset.
 pub fn memWriteU16(mem: []u8, offset: u32, val: u16) bool {
-    if (offset + 2 > mem.len) return false;
+    if (!inMemory(mem, offset, 2)) return false;
     std.mem.writeInt(u16, mem[offset..][0..2], val, .little);
     return true;
 }
 
 /// Write a little-endian u64 to linear memory at the given offset.
 pub fn memWriteU64(mem: []u8, offset: u32, val: u64) bool {
-    if (offset + 8 > mem.len) return false;
+    if (!inMemory(mem, offset, 8)) return false;
     std.mem.writeInt(u64, mem[offset..][0..8], val, .little);
     return true;
 }
@@ -76,19 +95,16 @@ pub fn fdWriteCore(mem: []u8, fd: i32, iovs_ptr: u32, iovs_len: u32, nwritten_pt
 
     var total_written: u32 = 0;
     for (0..iovs_len) |i| {
-        const iov_offset = iovs_ptr + @as(u32, @intCast(i)) * 8;
-        const buf_ptr = memReadU32(mem, iov_offset) orelse break;
-        const buf_len = memReadU32(mem, iov_offset + 4) orelse break;
-        if (buf_ptr + buf_len > mem.len) break;
-        const data = mem[buf_ptr .. buf_ptr + buf_len];
+        const iov = readIovec(mem, iovs_ptr, @intCast(i)) orelse break;
+        if (iov.len > std.math.maxInt(u32) - total_written) break;
+        const data = mem[iov.ptr..][0..iov.len];
         if (!@import("builtin").is_test) {
             std.debug.print("{s}", .{data});
         }
-        total_written += buf_len;
+        total_written += iov.len;
     }
 
-    _ = memWriteU32(mem, nwritten_ptr, total_written);
-    return WASI_ESUCCESS;
+    return if (memWriteU32(mem, nwritten_ptr, total_written)) WASI_ESUCCESS else WASI_EINVAL;
 }
 
 /// Core logic for `fd_seek` — not supported, returns `ENOSYS`.
@@ -109,13 +125,14 @@ pub fn fdFdstatGetCore(mem: []u8, fd: i32, buf_ptr: u32) i32 {
 
     // fdstat struct: fs_filetype(u8) + fs_flags(u16) + padding +
     //               fs_rights_base(u64) + fs_rights_inheriting(u64) = 24 bytes
-    if (buf_ptr + 24 > mem.len) return WASI_EINVAL;
+    if (!inMemory(mem, buf_ptr, 24)) return WASI_EINVAL;
 
-    @memset(mem[buf_ptr .. buf_ptr + 24], 0);
+    const fdstat = mem[buf_ptr..][0..24];
+    @memset(fdstat, 0);
     // fs_filetype: 2 = character device (for stdin/stdout/stderr)
-    mem[buf_ptr] = 2;
+    fdstat[0] = 2;
     // fs_rights_base: allow fd_write
-    _ = memWriteU64(mem, buf_ptr + 8, 0x1FFFFFFF);
+    std.mem.writeInt(u64, fdstat[8..16], 0x1FFFFFFF, .little);
 
     return WASI_ESUCCESS;
 }
@@ -133,36 +150,33 @@ pub fn fdPrestatDirNameCore() i32 {
 /// Core logic for `clock_time_get`.  Writes the current time in
 /// nanoseconds to `time_ptr` for the supported clock IDs.
 pub fn clockTimeGetCore(mem: []u8, clock_id: i32, time_ptr: u32) i32 {
-    const nanos: u64 = switch (clock_id) {
-        WASI_CLOCK_REALTIME, WASI_CLOCK_MONOTONIC => platform.timeGetBootUs() * std.time.ns_per_us,
-        WASI_CLOCK_PROCESS_CPUTIME, WASI_CLOCK_THREAD_CPUTIME => if (comptime builtin.os.tag == .linux) blk: {
-            const linux = std.os.linux;
-            var ts: linux.timespec = undefined;
-            const id: linux.clockid_t = @fromBackingInt(@intCast(@as(u32, @intCast(clock_id))));
-            const rc = linux.clock_gettime(id, &ts);
-            if (linux.errno(rc) != .SUCCESS or ts.sec < 0 or ts.nsec < 0) {
-                return WASI_EINVAL;
-            }
-            const seconds: u64 = @intCast(ts.sec);
-            const nanoseconds: u64 = @intCast(ts.nsec);
-            if (seconds > (std.math.maxInt(u64) - nanoseconds) / std.time.ns_per_s) {
-                return WASI_EINVAL;
-            }
-            break :blk seconds * std.time.ns_per_s + nanoseconds;
-        } else return WASI_ENOSYS,
-        else => return WASI_EINVAL,
+    if (clock_id < 0 or clock_id > WASI_CLOCK_THREAD_CPUTIME) return WASI_EINVAL;
+    const nanos: u64 = if (comptime builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        var ts: linux.timespec = undefined;
+        const id: linux.clockid_t = @fromBackingInt(@intCast(@as(u32, @intCast(clock_id))));
+        const rc = linux.clock_gettime(id, &ts);
+        if (linux.errno(rc) != .SUCCESS or ts.sec < 0 or ts.nsec < 0) return WASI_EINVAL;
+        const seconds: u64 = @intCast(ts.sec);
+        const nanoseconds: u64 = @intCast(ts.nsec);
+        if (seconds > (std.math.maxInt(u64) - nanoseconds) / std.time.ns_per_s) return WASI_EINVAL;
+        break :blk seconds * std.time.ns_per_s + nanoseconds;
+    } else switch (clock_id) {
+        WASI_CLOCK_REALTIME => blk: {
+            const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
+            break :blk std.math.cast(u64, now.nanoseconds) orelse return WASI_EINVAL;
+        },
+        WASI_CLOCK_MONOTONIC => platform.timeGetBootUs() * std.time.ns_per_us,
+        else => return WASI_ENOSYS,
     };
-
-    _ = memWriteU64(mem, time_ptr, nanos);
-    return WASI_ESUCCESS;
+    return if (memWriteU64(mem, time_ptr, nanos)) WASI_ESUCCESS else WASI_EINVAL;
 }
 
 /// Core logic for `environ_sizes_get`.  Reports zero environment
 /// variables by writing 0 to both pointers.
 pub fn environSizesGetCore(mem: []u8, count_ptr: u32, buf_size_ptr: u32) i32 {
-    _ = memWriteU32(mem, count_ptr, 0);
-    _ = memWriteU32(mem, buf_size_ptr, 0);
-    return WASI_ESUCCESS;
+    const written = memWriteU32(mem, count_ptr, 0) and memWriteU32(mem, buf_size_ptr, 0);
+    return if (written) WASI_ESUCCESS else WASI_EINVAL;
 }
 
 /// Core logic for `environ_get` — no environment variables to populate.
@@ -173,9 +187,8 @@ pub fn environGetCore() i32 {
 /// Core logic for `args_sizes_get`.  Reports zero arguments by writing
 /// 0 to both pointers.
 pub fn argsSizesGetCore(mem: []u8, count_ptr: u32, buf_size_ptr: u32) i32 {
-    _ = memWriteU32(mem, count_ptr, 0);
-    _ = memWriteU32(mem, buf_size_ptr, 0);
-    return WASI_ESUCCESS;
+    const written = memWriteU32(mem, count_ptr, 0) and memWriteU32(mem, buf_size_ptr, 0);
+    return if (written) WASI_ESUCCESS else WASI_EINVAL;
 }
 
 /// Core logic for `args_get` — no arguments to populate.
@@ -236,7 +249,7 @@ pub fn procRaiseCore(sig: i32) i32 {
 /// for each.
 pub fn clockResGetCore(mem: []u8, clock_id: i32, resolution_ptr: u32) i32 {
     if (clock_id < 0 or clock_id > WASI_CLOCK_THREAD_CPUTIME) return WASI_EINVAL;
-    if (resolution_ptr + 8 > mem.len) return WASI_EINVAL;
+    if (!inMemory(mem, resolution_ptr, 8)) return WASI_EINVAL;
 
     if (comptime builtin.os.tag == .linux) {
         const linux = std.os.linux;
@@ -293,6 +306,48 @@ test "memWriteU64: writes little-endian value" {
 test "memWriteU64: out-of-bounds returns false" {
     var buf: [4]u8 = undefined;
     try std.testing.expect(!memWriteU64(&buf, 0, 0));
+}
+
+test "addresses just below 4 GiB are out of bounds" {
+    var mem: [64]u8 = @splat(0);
+    for (0..32) |i| {
+        const ptr: u32 = std.math.maxInt(u32) - @as(u32, @intCast(i));
+        try std.testing.expect(memReadU16(&mem, ptr) == null);
+        try std.testing.expect(memReadU32(&mem, ptr) == null);
+        try std.testing.expect(memReadU64(&mem, ptr) == null);
+        try std.testing.expect(!memWriteU16(&mem, ptr, 1));
+        try std.testing.expect(!memWriteU32(&mem, ptr, 1));
+        try std.testing.expect(!memWriteU64(&mem, ptr, 1));
+        try std.testing.expect(readIovec(&mem, ptr, 0) == null);
+        try std.testing.expect(readIovec(&mem, ptr, 5) == null);
+        try std.testing.expectEqual(WASI_EINVAL, fdFdstatGetCore(&mem, 1, ptr));
+        try std.testing.expectEqual(WASI_EINVAL, clockResGetCore(&mem, WASI_CLOCK_MONOTONIC, ptr));
+        try std.testing.expectEqual(WASI_EINVAL, clockTimeGetCore(&mem, WASI_CLOCK_MONOTONIC, ptr));
+        try std.testing.expectEqual(WASI_EINVAL, argsSizesGetCore(&mem, 0, ptr));
+        try std.testing.expectEqual(WASI_EINVAL, environSizesGetCore(&mem, ptr, 0));
+    }
+    // The end of this buffer wraps around to its start.
+    _ = memWriteU32(&mem, 0, 32);
+    _ = memWriteU32(&mem, 4, std.math.maxInt(u32) - 15);
+    try std.testing.expect(readIovec(&mem, 0, 0) == null);
+    _ = memWriteU32(&mem, 4, 32);
+    try std.testing.expectEqual(Iovec{ .ptr = 32, .len = 32 }, readIovec(&mem, 0, 0).?);
+    _ = memWriteU32(&mem, 4, 33);
+    try std.testing.expect(readIovec(&mem, 0, 0) == null);
+}
+
+test "the last bytes of a memory of 4 GiB can be used" {
+    if (builtin.os.tag != .linux or @sizeOf(usize) != 8) return error.SkipZigTest;
+    const size = 1 << 32;
+    const mem = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+    defer std.posix.munmap(mem);
+    try std.testing.expectEqual(WASI_ESUCCESS, fdFdstatGetCore(mem, 1, size - 24));
+    try std.testing.expect(memWriteU32(mem, size - 8, size - 16));
+    try std.testing.expect(memWriteU32(mem, size - 4, 16));
+    try std.testing.expectEqual(Iovec{ .ptr = size - 16, .len = 16 }, readIovec(mem, size - 8, 0).?);
+    try std.testing.expect(memWriteU32(mem, size - 4, 17));
+    try std.testing.expect(readIovec(mem, size - 8, 0) == null);
+    try std.testing.expect(memReadU32(mem, size - 3) == null);
 }
 
 test "fdWriteCore: invalid fd returns EBADF" {
@@ -370,7 +425,8 @@ test "clockTimeGetCore: realtime succeeds" {
     const result = clockTimeGetCore(&mem, WASI_CLOCK_REALTIME, 0);
     try std.testing.expectEqual(WASI_ESUCCESS, result);
     const nanos = std.mem.readInt(u64, mem[0..8], .little);
-    try std.testing.expect(nanos > 0);
+    const year_2025 = 1_735_689_600 * std.time.ns_per_s;
+    try std.testing.expect(nanos > year_2025);
 }
 
 test "clockTimeGetCore: monotonic succeeds" {

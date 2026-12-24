@@ -170,8 +170,7 @@ fn waitForWindowsReadiness(
 /// Get linear memory (memory index 0) from an ExecEnv.
 fn getMemory(env: *ExecEnv) ?[]u8 {
     const inst = env.module_inst;
-    if (inst.memories.len == 0) return null;
-    return inst.memories[0].data;
+    return if (inst.memories.len == 0) null else inst.memories[0].bytes();
 }
 
 /// Resolve the process-scoped WASI state retained by this thread.
@@ -1226,12 +1225,13 @@ pub fn wasiSockSend(env_opaque: *anyopaque) types.HostFnError!void {
 pub fn writeStringTable(mem: []u8, entries: []const []const u8, argv_ptrs: u32, argv_buf: u32) i32 {
     var buf_offset: u32 = 0;
     for (entries, 0..) |entry, i| {
-        const ptr_slot = argv_ptrs + @as(u32, @intCast(i)) * 4;
-        const buf_pos = argv_buf + buf_offset;
-        if (buf_pos + entry.len + 1 > mem.len) return wasi_core.WASI_EINVAL;
-        if (!wasi_core.memWriteU32(mem, ptr_slot, buf_pos)) return wasi_core.WASI_EINVAL;
-        @memcpy(mem[buf_pos..][0..entry.len], entry);
-        mem[buf_pos + entry.len] = 0;
+        const ptr_slot = std.math.cast(u32, argv_ptrs + @as(u64, i) * 4) orelse return wasi_core.WASI_EINVAL;
+        const buf_ptr = std.math.add(u32, argv_buf, buf_offset) catch return wasi_core.WASI_EINVAL;
+        if (!wasi_core.inMemory(mem, buf_ptr, entry.len + 1)) return wasi_core.WASI_EINVAL;
+        if (!wasi_core.memWriteU32(mem, ptr_slot, buf_ptr)) return wasi_core.WASI_EINVAL;
+        const string = mem[buf_ptr..][0 .. entry.len + 1];
+        @memcpy(string[0..entry.len], entry);
+        string[entry.len] = 0;
         buf_offset += @as(u32, @intCast(entry.len)) + 1;
     }
     return wasi_core.WASI_ESUCCESS;
@@ -1240,7 +1240,7 @@ pub fn writeStringTable(mem: []u8, entries: []const []const u8, argv_ptrs: u32, 
 /// fdstat layout (24 bytes): fs_filetype(u8) + 1 pad + fs_flags(u16) +
 /// 4 pad + fs_rights_base(u64) + fs_rights_inheriting(u64).
 fn writeFdstat(mem: []u8, buf_ptr: u32, entry: wasi.FdEntrySnapshot) i32 {
-    if (buf_ptr + 24 > mem.len) return wasi_core.WASI_EINVAL;
+    if (!wasi_core.inMemory(mem, buf_ptr, 24)) return wasi_core.WASI_EINVAL;
     @memset(mem[buf_ptr..][0..24], 0);
     mem[buf_ptr] = @backingInt(filetypeForEntry(entry));
     _ = wasi_core.memWriteU16(mem, buf_ptr + 2, entry.fdflags);
@@ -1339,7 +1339,7 @@ pub fn ctxFdPrestatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32)
     const u_fd: u32 = @intCast(fd);
     const name_len = ctx.preopenNameLen(u_fd) orelse return wasi_core.WASI_EBADF;
     // prestat: u8 type (0 = dir) + 3 pad + u32 name_len = 8 bytes.
-    if (buf_ptr + 8 > mem.len) return wasi_core.WASI_EINVAL;
+    if (!wasi_core.inMemory(mem, buf_ptr, 8)) return wasi_core.WASI_EINVAL;
     @memset(mem[buf_ptr..][0..8], 0);
     mem[buf_ptr] = 0;
     if (!wasi_core.memWriteU32(mem, buf_ptr + 4, @intCast(name_len))) return wasi_core.WASI_EINVAL;
@@ -1351,7 +1351,7 @@ pub fn ctxFdPrestatDirNameCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, path_ptr:
     const u_fd: u32 = @intCast(fd);
     const name_len = ctx.preopenNameLen(u_fd) orelse return wasi_core.WASI_EBADF;
     if (path_len < name_len) return wasi_core.WASI_EINVAL;
-    if (path_ptr + path_len > mem.len) return wasi_core.WASI_EINVAL;
+    if (!wasi_core.inMemory(mem, path_ptr, path_len)) return wasi_core.WASI_EINVAL;
     _ = ctx.copyPreopenName(u_fd, mem[path_ptr..][0..path_len]) orelse
         return wasi_core.WASI_EBADF;
     return wasi_core.WASI_ESUCCESS;
@@ -1380,13 +1380,9 @@ pub fn ctxFdIoCore(
     var total: u32 = 0;
     var i: u32 = 0;
     while (i < iovs_len) : (i += 1) {
-        const iov_offset = iovs_ptr + i * 8;
-        const buf_ptr = wasi_core.memReadU32(mem, iov_offset) orelse
-            return wasi_core.WASI_EINVAL;
-        const buf_len = wasi_core.memReadU32(mem, iov_offset + 4) orelse
-            return wasi_core.WASI_EINVAL;
-        if (@as(u64, buf_ptr) + buf_len > mem.len) return wasi_core.WASI_EINVAL;
-        const slice = mem[buf_ptr..][0..buf_len];
+        const iov = wasi_core.readIovec(mem, iovs_ptr, i) orelse return wasi_core.WASI_EINVAL;
+        if (iov.len > std.math.maxInt(u32) - total) break;
+        const slice = mem[iov.ptr..][0..iov.len];
 
         switch (op) {
             .write => {
@@ -1613,15 +1609,10 @@ pub fn ctxFdPreadCore(
     var cur_off: i64 = offset;
     var i: u32 = 0;
     while (i < iovs_len) : (i += 1) {
-        const iov_offset = iovs_ptr + i * 8;
-        const buf_ptr = wasi_core.memReadU32(mem, iov_offset) orelse
-            return wasi_core.WASI_EINVAL;
-        const buf_len = wasi_core.memReadU32(mem, iov_offset + 4) orelse
-            return wasi_core.WASI_EINVAL;
-        if (@as(u64, buf_ptr) + buf_len > mem.len) return wasi_core.WASI_EINVAL;
-        if (buf_len == 0) continue;
-
-        const dst = mem[buf_ptr..][0..buf_len];
+        const iov = wasi_core.readIovec(mem, iovs_ptr, i) orelse return wasi_core.WASI_EINVAL;
+        if (iov.len > std.math.maxInt(u32) - total) break;
+        if (iov.len == 0) continue;
+        const dst = mem[iov.ptr..][0..iov.len];
         const rc = linux.pread(host_fd, dst.ptr, dst.len, cur_off);
         if (linux.errno(rc) != .SUCCESS) return mapLinuxErrno(rc);
         const n: u32 = @intCast(rc);
@@ -1663,15 +1654,10 @@ pub fn ctxFdPwriteCore(
     var cur_off: i64 = offset;
     var i: u32 = 0;
     while (i < iovs_len) : (i += 1) {
-        const iov_offset = iovs_ptr + i * 8;
-        const buf_ptr = wasi_core.memReadU32(mem, iov_offset) orelse
-            return wasi_core.WASI_EINVAL;
-        const buf_len = wasi_core.memReadU32(mem, iov_offset + 4) orelse
-            return wasi_core.WASI_EINVAL;
-        if (@as(u64, buf_ptr) + buf_len > mem.len) return wasi_core.WASI_EINVAL;
-        if (buf_len == 0) continue;
-
-        const src = mem[buf_ptr..][0..buf_len];
+        const iov = wasi_core.readIovec(mem, iovs_ptr, i) orelse return wasi_core.WASI_EINVAL;
+        if (iov.len > std.math.maxInt(u32) - total) break;
+        if (iov.len == 0) continue;
+        const src = mem[iov.ptr..][0..iov.len];
         const rc = linux.pwrite(host_fd, src.ptr, src.len, cur_off);
         if (linux.errno(rc) != .SUCCESS) return mapLinuxErrno(rc);
         const n: u32 = @intCast(rc);
@@ -2328,7 +2314,7 @@ pub fn ctxPathReadlinkCore(
 /// `filestat` layout (64 bytes): dev(u64) + ino(u64) + filetype(u8 + 7 pad)
 /// + nlink(u64) + size(u64) + atim(u64) + mtim(u64) + ctim(u64).
 fn writeFilestat(mem: []u8, buf_ptr: u32, stat: anytype, filetype: wasi.Filetype) i32 {
-    if (buf_ptr + 64 > mem.len) return wasi_core.WASI_EINVAL;
+    if (!wasi_core.inMemory(mem, buf_ptr, 64)) return wasi_core.WASI_EINVAL;
     @memset(mem[buf_ptr..][0..64], 0);
     // dev: stable per-mount id; std.Io.File.Stat doesn't expose it, so
     // synthesize zero (wasi guests typically only use ino for tracking).
@@ -2395,7 +2381,7 @@ pub fn ctxFdFilestatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32
 }
 
 fn writeFilestatSynthesised(mem: []u8, buf_ptr: u32, filetype: wasi.Filetype) i32 {
-    if (buf_ptr + 64 > mem.len) return wasi_core.WASI_EINVAL;
+    if (!wasi_core.inMemory(mem, buf_ptr, 64)) return wasi_core.WASI_EINVAL;
     @memset(mem[buf_ptr..][0..64], 0);
     mem[buf_ptr + 16] = @backingInt(filetype);
     return wasi_core.WASI_ESUCCESS;
@@ -3352,14 +3338,8 @@ fn readSendIovecs(
     var n: u32 = 0;
     const limit = @min(iovs_len, @as(u32, @intCast(out.len)));
     while (n < limit) : (n += 1) {
-        const slot = iovs_ptr + n * 8;
-        const buf_ptr = wasi_core.memReadU32(mem, slot) orelse return wasi_core.WASI_EINVAL;
-        const buf_len = wasi_core.memReadU32(mem, slot + 4) orelse return wasi_core.WASI_EINVAL;
-        if (@as(u64, buf_ptr) + buf_len > mem.len) return wasi_core.WASI_EINVAL;
-        out[n] = .{
-            .base = @constCast(mem.ptr) + buf_ptr,
-            .len = buf_len,
-        };
+        const iov = wasi_core.readIovec(mem, iovs_ptr, n) orelse return wasi_core.WASI_EINVAL;
+        out[n] = .{ .base = @constCast(mem.ptr) + iov.ptr, .len = iov.len };
     }
     return @intCast(n);
 }
@@ -3375,14 +3355,8 @@ fn readRecvIovecs(
     var n: u32 = 0;
     const limit = @min(iovs_len, @as(u32, @intCast(out.len)));
     while (n < limit) : (n += 1) {
-        const slot = iovs_ptr + n * 8;
-        const buf_ptr = wasi_core.memReadU32(mem, slot) orelse return wasi_core.WASI_EINVAL;
-        const buf_len = wasi_core.memReadU32(mem, slot + 4) orelse return wasi_core.WASI_EINVAL;
-        if (@as(u64, buf_ptr) + buf_len > mem.len) return wasi_core.WASI_EINVAL;
-        out[n] = .{
-            .base = mem.ptr + buf_ptr,
-            .len = buf_len,
-        };
+        const iov = wasi_core.readIovec(mem, iovs_ptr, n) orelse return wasi_core.WASI_EINVAL;
+        out[n] = .{ .base = mem.ptr + iov.ptr, .len = iov.len };
     }
     return @intCast(n);
 }
@@ -5328,6 +5302,30 @@ test "ctxFdRenumberCore: fdflags and rights transfer from `from` to `to`" {
     try std.testing.expectEqual(wasi.RIGHTS_FD_READ, after.rights_base);
     try std.testing.expectEqual(wasi.RIGHTS_FD_WRITE, after.rights_inheriting);
     try std.testing.expectEqual(@as(u64, 42), after.pos);
+}
+
+test "addresses whose end wraps around 4 GiB are refused" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_rc = std.os.linux.dup(tmp.dir.handle);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(dir_rc));
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
+    defer ctx.deinit();
+    const fd: i32 = @intCast(try ctx.addPreopen("/pre", .{ .handle = @intCast(dir_rc) }));
+
+    var mem: [64]u8 = @splat(0xAA);
+    const last = std.math.maxInt(u32);
+    const invalid = wasi_core.WASI_EINVAL;
+    try std.testing.expectEqual(invalid, ctxFdPrestatGetCore(ctx, &mem, fd, last - 3));
+    try std.testing.expectEqual(invalid, ctxFdPrestatDirNameCore(ctx, &mem, fd, 0x8000_0000, 0x8000_0010));
+    try std.testing.expectEqual(invalid, ctxFdFdstatGetCore(ctx, &mem, fd, last - 15));
+    try std.testing.expectEqual(invalid, writeFilestatSynthesised(&mem, last - 31, .directory));
+    try std.testing.expectEqual(invalid, ctxFdIoCore(ctx, &mem, 1, last - 3, 1, 0, .write));
+    const entries = [_][]const u8{ "a", "b" };
+    try std.testing.expectEqual(invalid, writeStringTable(&mem, &entries, 0, last - 1));
+    try std.testing.expectEqual(invalid, writeStringTable(&mem, &entries, last - 3, 0));
+    try std.testing.expect(std.mem.allEqual(u8, mem[8..], 0xAA));
 }
 
 test "ctxFdRenumberCore: overwriting a preopen preserves its target label" {

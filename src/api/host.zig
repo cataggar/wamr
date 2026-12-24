@@ -34,7 +34,7 @@ pub const HostContext = struct {
     /// Read a value of type T from linear memory at `offset`.
     pub fn read(self: HostContext, comptime T: type, offset: u32) ?T {
         const size = @sizeOf(T);
-        if (offset + size > self.mem_len) return null;
+        if (offset > self.mem_len or size > self.mem_len - offset) return null;
         const base = self.mem_base orelse return null;
         return std.mem.readInt(T, @as(*const [@sizeOf(T)]u8, @ptrCast(base + offset)), .little);
     }
@@ -42,7 +42,7 @@ pub const HostContext = struct {
     /// Write a value of type T to linear memory at `offset`.
     pub fn write(self: HostContext, comptime T: type, offset: u32, value: T) bool {
         const size = @sizeOf(T);
-        if (offset + size > self.mem_len) return false;
+        if (offset > self.mem_len or size > self.mem_len - offset) return false;
         const base = self.mem_base orelse return false;
         std.mem.writeInt(T, @as(*[@sizeOf(T)]u8, @ptrCast(base + offset)), value, .little);
         return true;
@@ -286,6 +286,7 @@ test "HostContext: memory access" {
 
     // Out of bounds
     try testing.expect(ctx.read(i32, 6) == null);
+    try testing.expect(ctx.read(i32, std.math.maxInt(u32) - 1) == null);
 
     // Write
     try testing.expect(ctx.write(i32, 0, 99));
@@ -293,6 +294,7 @@ test "HostContext: memory access" {
 
     // Write OOB
     try testing.expect(!ctx.write(i32, 6, 0));
+    try testing.expect(!ctx.write(i32, std.math.maxInt(u32) - 1, 0));
 }
 
 test "HostContext: null memory" {

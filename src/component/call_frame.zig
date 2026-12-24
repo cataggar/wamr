@@ -118,7 +118,7 @@ pub const InterpFrame = struct {
 
     pub fn memory(self: *InterpFrame, memory_idx: u32) ?[]u8 {
         const mi = self.env.module_inst.getMemory(memory_idx) orelse return null;
-        return mi.data;
+        return mi.bytes();
     }
 
     pub fn realloc(
@@ -288,7 +288,7 @@ pub const AotFrame = struct {
 
     pub fn memory(self: *AotFrame, memory_idx: u32) ?[]u8 {
         if (memory_idx >= self.ai.memories.len) return null;
-        return self.ai.memories[memory_idx].data;
+        return self.ai.memories[memory_idx].bytes();
     }
 
     /// Any other error than a trap or a cancellation comes before guest code runs.
@@ -508,4 +508,17 @@ test "an error stops the guest in the middle of its call unless the call did not
         frame.aot.guestCallFailed(case[0]);
         try std.testing.expectEqual(case[1], frame.guestEntered());
     }
+}
+
+test "a call frame sees the current size of a shared memory" {
+    const allocator = std.testing.allocator;
+    const memory = core_types.MemoryInstance.createShared(.{ .limits = .{ .min = 1, .max = 2 }, .is_shared = true }, allocator) catch return error.SkipZigTest;
+    defer memory.release(allocator);
+    var memories = [_]*core_types.MemoryInstance{memory};
+    const module: core_types.WasmModule = .{};
+    var inst: core_types.ModuleInstance = .{ .module = &module, .memories = &memories, .tables = &.{}, .globals = &.{}, .allocator = allocator };
+    const env = try ExecEnv.create(&inst, 16, allocator);
+    defer env.destroy();
+    var frame: InterpFrame = .{ .env = env };
+    try std.testing.expectEqual(core_types.MemoryInstance.page_size, frame.memory(0).?.len);
 }
