@@ -13,7 +13,7 @@ Benchmark inputs and harnesses for wamr.
     into `zig-out/bench-compute/` and build `zig-out/bin/bench-compute`.
   - `zig build bench-compute` — run compile-latency, cold-start (wall time +
     peak RSS), and steady-state compute comparisons across `wamr` AOT, `wamr`
-    JIT `.fast`, `wamr` JIT `.full` (`WAMR_JIT_FULL_OPT=1`), optional
+    JIT (default), `wamr` JIT `.full` (`WAMR_JIT_FULL_OPT=1`), optional
     `wasmtime` AOT/JIT, and optional `zwasm` AOT/JIT with deterministic
     checksum verification. Forward runner flags after `--`, e.g.
     `zig build bench-compute -- --samples 5 --warmup 1 --filter memmove --include-simd --out report.md --json report.json`.

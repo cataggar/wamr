@@ -265,7 +265,6 @@ test "aot sandbox: deterministic fuel exhaustion, callFunc start fuel, and unmet
     defer testing.allocator.free(wasm);
 
     const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
-        .pass_preset = .fast,
         .fuel_points = true,
     });
     defer testing.allocator.free(cwasm);
@@ -345,7 +344,6 @@ test "aot sandbox: cooperative timeout stops infinite loop and does not delay fa
     defer testing.allocator.free(wasm);
 
     const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
-        .pass_preset = .fast,
         .cancel_points = true,
     });
     defer testing.allocator.free(cwasm);
@@ -417,7 +415,6 @@ test "aot sandbox: combined fuel + timeout stops on timeout before huge fuel exp
     defer testing.allocator.free(wasm);
 
     const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
-        .pass_preset = .fast,
         .fuel_points = true,
         .cancel_points = true,
     });
@@ -456,7 +453,6 @@ test "sandbox: atomic waits end at their own time limit or at the timeout" {
     const wasm = try buildAtomicWaitModule(testing.allocator);
     defer testing.allocator.free(wasm);
     const cwasm = if (comptime can_exec_aot) try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
-        .pass_preset = .fast,
         .cancel_points = true,
     });
     defer if (comptime can_exec_aot) testing.allocator.free(cwasm);
@@ -519,9 +515,7 @@ test "aot sandbox: max-memory and max-table-elements enforce initial and grow ca
     const wasm = try buildTestModule(testing.allocator);
     defer testing.allocator.free(wasm);
 
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
-        .pass_preset = .fast,
-    });
+    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{});
     defer testing.allocator.free(cwasm);
 
     const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
@@ -564,7 +558,6 @@ test "aarch64 codegen: fuel_points and cancel_points emit valid metered cwasm he
 
     const fuel_cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .target_arch = .aarch64,
-        .pass_preset = .fast,
         .fuel_points = true,
     });
     defer testing.allocator.free(fuel_cwasm);
@@ -575,7 +568,6 @@ test "aarch64 codegen: fuel_points and cancel_points emit valid metered cwasm he
 
     const cancel_cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .target_arch = .aarch64,
-        .pass_preset = .fast,
         .cancel_points = true,
     });
     defer testing.allocator.free(cancel_cwasm);

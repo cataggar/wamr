@@ -4251,6 +4251,17 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
     return changed;
 }
 
+/// Whether `inst` is a single cheap instruction with one register operand.
+/// `consts` holds the integer constants, which codegen folds into their uses.
+fn isCheapToRepeat(inst: ir.Inst, consts: *const VRegMap(void)) bool {
+    return switch (inst.op) {
+        .add, .@"and", .@"or", .xor => |b| consts.contains(b.rhs) or consts.contains(b.lhs),
+        .sub, .shl, .shr_s, .shr_u => |b| consts.contains(b.rhs),
+        .wrap_i64, .extend_i32_s, .extend_i32_u => true,
+        else => false,
+    };
+}
+
 /// Hoist loop-invariant pure instructions to the loop preheader.
 ///
 /// An instruction is hoistable when `isPure` and `!hasSideEffect` and
@@ -4273,6 +4284,12 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
 /// the loop can exit or do anything observable, making the hoist
 /// trap-equivalent: the hoisted load traps in the preheader at the same
 /// input the original would have on iteration 1.
+///
+/// Blocks that run less often than the loop is entered keep their code. The
+/// arms of an interpreter's dispatch switch are the extreme case: each entry
+/// would compute the values of every arm and keep them live across the loop.
+/// For the same reason a loop with calls keeps values that are as cheap to
+/// compute again (`isCheapToRepeat`) as to reload after the call.
 ///
 /// When the loop lacks a dedicated `.br`-terminated preheader (either no
 /// preheader at all, or a `br_if` / `br_table` entry, or multiple
@@ -4307,14 +4324,22 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
 
     var def_block = VRegMap(ir.BlockId).initHint(allocator, func.next_vreg);
     defer def_block.deinit();
+    var consts = VRegMap(void).initHint(allocator, func.next_vreg);
+    defer consts.deinit();
     for (func.blocks.items, 0..) |block, idx| {
         for (block.instructions.items) |inst| {
-            if (inst.dest) |d| try def_block.put(d, @intCast(idx));
+            const dest = inst.dest orelse continue;
+            try def_block.put(dest, @intCast(idx));
+            if (inst.op == .iconst_32 or inst.op == .iconst_64) try consts.put(dest, {});
         }
     }
 
+    const freq = try analysis.computeBlockFrequencies(func, allocator);
+    defer allocator.free(freq);
+
     var changed = false;
     for (lf.loops) |*loop| {
+        const entry_freq = freq[loop.header] / analysis.LOOP_TRIP_FACTOR;
         // Defer preheader resolution until we actually hoist something.
         // Synthesizing a preheader for a loop with nothing to hoist
         // needlessly creates an empty `br header` block that
@@ -4370,6 +4395,7 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                 // A dead block that still branches into the loop belongs to
                 // it, but its operands need not dominate the preheader.
                 if (dom.idom[bid] == null) continue;
+                if (freq[bid] < entry_freq) continue;
                 var block = &func.blocks.items[bid];
                 var on_entry_path = std.mem.indexOfScalar(ir.BlockId, entry_path.items, bid) != null;
                 var kept: usize = 0;
@@ -4411,7 +4437,7 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                     };
                     const eligible_by_kind = is_invariant_local_get or is_invariant_global_get or is_speculative_load or
                         (inst.dest != null and isPure(inst) and !hasSideEffect(inst));
-                    if (!eligible_by_kind) continue;
+                    if (!eligible_by_kind or (loop_has_call and isCheapToRepeat(inst, &consts))) continue;
                     const used = getUsedVRegs(inst);
                     var ok = true;
                     for (used.slice()) |v| {
@@ -10158,12 +10184,9 @@ pub fn defaultPassesForTargetWithOptions(target: TargetArch, options: CompileOpt
 }
 
 /// #860: selects which pass pipeline `compileCoreWasm`/`precompileComponent`
-/// runs. `wamrc compile`'s on-disk `.cwasm` is written once and reused
-/// across many runs, so its default (`.full`) optimizes for steady-state
-/// throughput. The in-process JIT path compiles synchronously on every
-/// `wamr run`/`wamr serve` invocation — compile latency is part of the
-/// user-visible cold start — so it defaults to `.fast` instead (see
-/// `jit_fast_passes` / `x86_64_jit_fast_passes` below).
+/// runs. `wamrc`, `wamr run`, `wamr serve` and the C API use `.full`. Callers of
+/// the freestanding JIT (`src/api/jit.zig`), whose compile budgets are tight,
+/// may choose `.fast` (see `jit_fast_passes` / `x86_64_jit_fast_passes` below).
 pub const PassPreset = enum { full, fast };
 
 /// #860 fast/baseline JIT preset: keeps only the cheap, purely-local
@@ -12513,6 +12536,77 @@ test "hoistLoopInvariantCode: cascading hoist" {
         }
     }
     try std.testing.expect(ph_has_add);
+}
+
+test "hoistLoopInvariantCode: a rarely taken switch arm keeps its code" {
+    const allocator = std.testing.allocator;
+    // The arms of the wide switch run less often than the loop is entered,
+    // those of the narrow one more often.
+    for ([_]usize{ 2, 40 }, [_]bool{ true, false }) |arms, hoists_arm| {
+        var func = ir.IrFunction.init(allocator, 0, 1, 0);
+        defer func.deinit();
+        const entry = try func.newBlock();
+        const header = try func.newBlock();
+        const latch = try func.newBlock();
+        const exit = try func.newBlock();
+        const x = func.newVReg();
+        try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 10 }, .dest = x, .type = .i32 });
+        try func.getBlock(entry).append(.{ .op = .{ .br = header } });
+
+        const in_header = func.newVReg();
+        const selector = func.newVReg();
+        const targets = try allocator.alloc(ir.BlockId, arms);
+        try func.owned_br_table_targets.append(allocator, targets);
+        for (targets) |*t| t.* = try func.newBlock();
+        try func.getBlock(header).append(.{ .op = .{ .add = .{ .lhs = x, .rhs = x } }, .dest = in_header, .type = .i32 });
+        try func.getBlock(header).append(.{ .op = .{ .local_get = 0 }, .dest = selector, .type = .i32 });
+        const arm = targets[0];
+        const other = targets[1];
+        try func.getBlock(header).append(.{ .op = .{ .br_table = .{ .index = selector, .targets = targets, .default = other } } });
+        const in_arm = func.newVReg();
+        try func.getBlock(arm).append(.{ .op = .{ .mul = .{ .lhs = x, .rhs = x } }, .dest = in_arm, .type = .i32 });
+        try func.getBlock(arm).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = in_arm } } });
+        try func.getBlock(arm).append(.{ .op = .{ .br = latch } });
+        for (targets[1..]) |t| try func.getBlock(t).append(.{ .op = .{ .br = latch } });
+        try func.getBlock(latch).append(.{ .op = .{ .br_if = .{ .cond = in_header, .then_block = header, .else_block = exit } } });
+        try func.getBlock(exit).append(.{ .op = .{ .ret = in_header } });
+
+        try std.testing.expect(try hoistLoopInvariantCode(&func, allocator));
+        const inEntry = struct {
+            fn find(f: *ir.IrFunction, v: ir.VReg) bool {
+                for (f.getBlock(0).instructions.items) |inst| if (inst.dest == v) return true;
+                return false;
+            }
+        }.find;
+        try std.testing.expect(inEntry(&func, in_header));
+        try std.testing.expectEqual(hoists_arm, inEntry(&func, in_arm));
+    }
+}
+
+test "hoistLoopInvariantCode: a loop with a call keeps values cheaper to repeat than to reload" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |has_call| {
+        var func = ir.IrFunction.init(allocator, 0, 1, 0);
+        defer func.deinit();
+        const entry = try func.newBlock();
+        const loop = try func.newBlock();
+        const exit = try func.newBlock();
+        const x = func.newVReg();
+        const eight = func.newVReg();
+        const cheap = func.newVReg();
+        const product = func.newVReg();
+        try func.getBlock(entry).append(.{ .op = .{ .local_get = 0 }, .dest = x, .type = .i32 });
+        try func.getBlock(entry).append(.{ .op = .{ .iconst_32 = 8 }, .dest = eight, .type = .i32 });
+        try func.getBlock(entry).append(.{ .op = .{ .br = loop } });
+        try func.getBlock(loop).append(.{ .op = .{ .add = .{ .lhs = x, .rhs = eight } }, .dest = cheap, .type = .i32 });
+        try func.getBlock(loop).append(.{ .op = .{ .mul = .{ .lhs = cheap, .rhs = x } }, .dest = product, .type = .i32 });
+        if (has_call) try func.getBlock(loop).append(.{ .op = .{ .call = .{ .func_idx = 0 } } });
+        try func.getBlock(loop).append(.{ .op = .{ .br_if = .{ .cond = product, .then_block = loop, .else_block = exit } } });
+        try func.getBlock(exit).append(.{ .op = .{ .ret = cheap } });
+
+        try std.testing.expectEqual(!has_call, try hoistLoopInvariantCode(&func, allocator));
+        try std.testing.expectEqual(cheap, func.getBlock(if (has_call) loop else entry).instructions.items[if (has_call) 0 else 2].dest);
+    }
 }
 
 test "hoistLoopInvariantCode: trapping op not hoisted" {

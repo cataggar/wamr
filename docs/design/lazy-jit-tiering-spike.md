@@ -1,5 +1,7 @@
 # Lazy JIT tiering spike: `.fast` first-call, background `.full` upgrade
 
+> Design record. `wamr run` no longer compiles with the `.fast` preset described here: the first tier is the baseline compiler, and what that does not support is compiled with `.full`.
+
 Status: **DESIGN SPIKE ONLY**. This note proposes the narrow x86_64/core-wasm follow-up to the existing lazy-JIT prototype in [`docs/design/lazy-jit-spike.md`](./lazy-jit-spike.md). It does **not** add code by itself.
 
 Tracking: [#893](https://github.com/cataggar/wamr/issues/893). Builds on [#862](https://github.com/cataggar/wamr/issues/862), [#861](https://github.com/cataggar/wamr/issues/861), [#860](https://github.com/cataggar/wamr/issues/860), and [#859](https://github.com/cataggar/wamr/issues/859).

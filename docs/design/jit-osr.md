@@ -84,7 +84,7 @@ A funcref can carry code into another instance, where it runs with a foreign `Vm
 
 ## Known limits
 
-- Functions the baseline compiler refuses (SIMD, tail calls, exception operations, typed references, memory64, shared memory) start in SSA code and never poll.
+- Functions the baseline compiler refuses (SIMD, tail calls, exception operations, typed references, memory64, shared memory, frames of 3584 bytes or more) start in fully optimized code and never poll.
 - Variants are per instance, like Tier-1 code.
 - There is one worker, so an OSR request waits for a compile already in progress.
 - There is no deoptimization. OSR is one-way, and so is Tier-1.

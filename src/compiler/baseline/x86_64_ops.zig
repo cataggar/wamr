@@ -980,21 +980,12 @@ pub fn emitCallCommon(
 ) BaselineError!void {
     const n_args: u32 = @intCast(ft.params.len);
     const n_res: u32 = @intCast(ft.results.len);
-    if (n_args > stk.max_baseline_params or n_res > stk.max_multi_results) {
-        return error.BaselineUnsupported;
-    }
+    if (n_res > stk.max_multi_results) return error.BaselineUnsupported;
 
-    var param_kinds: [stk.max_baseline_params]ValKind = undefined;
-    for (ft.params, 0..) |pt, i| param_kinds[i] = try stk.valTypeToKind(pt);
     var res_kinds: [stk.max_multi_results]ValKind = undefined;
     for (ft.results, 0..) |rt, i| res_kinds[i] = try stk.valTypeToKind(rt);
 
-    var arg_buf: [stk.max_baseline_params]StackEntry = undefined;
-    var rev: usize = n_args;
-    while (rev > 0) {
-        rev -= 1;
-        arg_buf[rev] = try stack.popKind(param_kinds[rev]);
-    }
+    const args = try stack.popParams(ft.params);
 
     try stack.spillCallerSavedBelow(code, stack.depth());
 
@@ -1008,16 +999,17 @@ pub fn emitCallCommon(
     const total_stack_args: u32 = extra_stack_args + @as(u32, if (hrp_on_stack) 1 else 0);
     const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
     const stack_need: u32 = shadow + total_stack_args * 8;
+    // Bounded by `max_baseline_frame_bytes`: the frame has a slot per argument.
     const stack_adjust: u32 = (stack_need + 15) & ~@as(u32, 15);
 
     if (stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust), true);
 
     for (0..extra_stack_args) |j| {
-        const ae = arg_buf[max_reg_args + j];
+        const ae = args[max_reg_args + j];
         try stack.storeLocToMem(code, .rsp, @intCast(shadow + j * 8), ae.loc, ae.kind, .r10);
     }
 
-    try emitParallelArgMoves(code, stack, arg_buf[0..n_args], max_reg_args);
+    try emitParallelArgMoves(code, stack, args, max_reg_args);
 
     if (has_hrp) {
         const scratch_off = stack.frame.callHrpScratchOffset();

@@ -87,12 +87,9 @@ pub const table_info_type_backing_off: i32 = 16;
 pub const table_info_stride: i32 = 24;
 
 pub const max_multi_results: u32 = 16;
-pub const max_baseline_params: u32 = 16;
 /// Matches `loader.zig`'s validated local-type buffer limit so Tier-0 never
 /// compiles functions that bypassed loader validation.
 pub const max_baseline_locals: u32 = 1024;
-/// Matches `loader.zig`'s validated control-frame nesting limit.
-pub const max_baseline_ctrl_depth: u32 = 256;
 /// Strict stack-clash ceiling: never emit a single `sub rsp, >= 4096` that
 /// could jump past an OS 4 KiB thread stack guard page without probing.
 pub const max_baseline_frame_bytes: u32 = 3584;
@@ -290,6 +287,21 @@ pub const ValueStack = struct {
         const top = self.entries.items[self.entries.items.len - 1];
         if (!top.kind.isRef()) return error.InvalidBytecode;
         return self.pop();
+    }
+
+    /// Pop the arguments of a call. They stay readable until the next push.
+    pub fn popParams(self: *ValueStack, params: []const types.ValType) BaselineError![]const StackEntry {
+        if (self.avail() < params.len) return error.InvalidBytecode;
+        const base = self.entries.items.len - params.len;
+        const args = self.entries.items[base..];
+        for (params, args) |param, arg| {
+            if (arg.kind != try valTypeToKind(param)) return error.InvalidBytecode;
+        }
+        for (args) |arg| {
+            if (arg.loc == .reg) self.reg_owner[@backingInt(arg.loc.reg)] = null;
+        }
+        self.entries.items.len = base;
+        return args;
     }
 
     /// Discard entries down to `new_len` (used when entering unreachable code or exiting frames).

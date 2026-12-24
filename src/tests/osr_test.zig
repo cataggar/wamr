@@ -22,9 +22,13 @@ const supported = builtin.cpu.arch == .x86_64;
 const gpa = std.testing.allocator;
 
 fn assemble(wat: []const u8) ![]u8 {
-    var module = try wabt.text.Parser.parseModule(gpa, wat);
+    return assembleIn(gpa, wat);
+}
+
+fn assembleIn(allocator: std.mem.Allocator, wat: []const u8) ![]u8 {
+    var module = try wabt.text.Parser.parseModule(allocator, wat);
     defer module.deinit();
-    return wabt.binary.writer.writeModule(gpa, &module);
+    return wabt.binary.writer.writeModule(allocator, &module);
 }
 
 const Run = struct {
@@ -346,6 +350,130 @@ test "OSR rebases br, br_if and br_table out of peeled loops" {
             \\    (i32.sub (i32.const 0) (local.get $h)))))
         , "run", &.{.{ .i32 = @intCast(selector) }});
     }
+}
+
+/// The baseline compiler takes every function of `wasm`.
+fn expectNoFallback(wasm: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const module = try wamr.loader.load(wasm, arena.allocator());
+    const result = try jit_tiering.compileModuleBaseline(arena.allocator(), &module, .{ .jit_tier = .tiered, .osr = true });
+    try std.testing.expectEqual(0, result.ssa_fallback_count);
+}
+
+test "baseline code and OSR handle a switch with more than 256 nested blocks" {
+    if (comptime !supported) return error.SkipZigTest;
+    const cases = 300;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var wat: std.ArrayList(u8) = .empty;
+    try wat.appendSlice(a,
+        \\(module (func (export "run") (param $n i32) (result i32) (local $h i32)
+        \\  loop $next
+        \\    block $out
+        \\
+    );
+    for (0..cases) |_| try wat.appendSlice(a, "block ");
+    try wat.appendSlice(a, "local.get $h i32.const 300 i32.rem_u br_table");
+    for (0..cases) |i| try wat.print(a, " {d}", .{i});
+    try wat.appendSlice(a, " 0\n");
+    for (0..cases) |i| try wat.print(a, "end local.get $h i32.const 31 i32.mul i32.const {d} i32.add local.set $h br {d}\n", .{ 7 * i + 1, cases - 1 - i });
+    try wat.appendSlice(a,
+        \\    end
+        \\    local.get $n i32.const 1 i32.sub local.tee $n br_if $next
+        \\  end
+        \\  local.get $h))
+    );
+    try expectNoFallback(try assembleIn(a, wat.items));
+    try expectOsrMatches(wat.items, "run", &.{.{ .i32 = 500 }});
+}
+
+test "baseline code and OSR pass more than 16 arguments of every type" {
+    if (comptime !supported) return error.SkipZigTest;
+    const count = 27;
+    const kinds = [_][]const u8{ "i32", "i64", "f32", "f64" };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var params: std.ArrayList(u8) = .empty;
+    var args: std.ArrayList(u8) = .empty;
+    var sum: std.ArrayList(u8) = .empty;
+    for (0..count) |i| {
+        const kind = kinds[i % kinds.len];
+        try params.print(a, " {s}", .{kind});
+        // Distinct values, summed with distinct weights: no two can be swapped.
+        const convert = ([_][]const u8{ "", "i64.extend_i32_s ", "f32.convert_i32_s ", "f64.convert_i32_s " })[i % kinds.len];
+        if (convert.len != 0) try args.print(a, "({s}", .{convert});
+        try args.print(a, "(i32.add (local.get $n) (i32.const {d}))", .{5 * i});
+        if (convert.len != 0) try args.append(a, ')');
+        const as_i64 = ([_][]const u8{ "i64.extend_i32_s", "", "i64.trunc_f32_s", "i64.trunc_f64_s" })[i % kinds.len];
+        try sum.print(a, "(local.set $h (i64.add (i64.mul (local.get $h) (i64.const 1000003)) ", .{});
+        if (as_i64.len == 0) try sum.print(a, "(local.get {d})))\n", .{i}) else try sum.print(a, "({s} (local.get {d}))))\n", .{ as_i64, i });
+    }
+    // Several results send the hidden pointer behind the arguments on the stack.
+    const wat = try std.fmt.allocPrint(a,
+        \\(module
+        \\  (type $t (func (param{s}) (result i64 i32 f64)))
+        \\  (table 1 funcref) (elem (i32.const 0) $f)
+        \\  (func $f (type $t) (local $h i64) (local $k i32)
+        \\    (loop $l
+        \\      {s}
+        \\      (br_if $l (i32.lt_u (local.tee $k (i32.add (local.get $k) (i32.const 1))) (i32.const 3))))
+        \\    (local.get $h) (local.get $k) (f64.const -0.5))
+        \\  (func (export "run") (param $n i32) (result i64 i32 f64)
+        \\    (local $s i64) (local $i i32) (local $d f64)
+        \\    (loop $l
+        \\      (call $f {s}) (local.set $d) (local.set $i) (local.set $s (i64.xor (local.get $s)))
+        \\      (call_indirect (type $t) {s} (i32.const 0)) (local.set $d) (local.set $i) (local.set $s (i64.add (local.get $s)))
+        \\      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        \\    (local.get $s) (local.get $i) (local.get $d)))
+    , .{ params.items, sum.items, args.items, args.items });
+    try expectNoFallback(try assembleIn(a, wat));
+    try expectOsrMatches(wat, "run", &.{.{ .i32 = 30 }});
+}
+
+test "functions the baseline refuses keep their place at any number of compile threads" {
+    if (comptime !supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var wat: std.ArrayList(u8) = .empty;
+    try wat.appendSlice(a, "(module (func $f0 (param $x i32) (result i32) (local.get $x))\n");
+    const last = 60;
+    for (1..last + 1) |i| {
+        const has_vectors = i % 3 == 0;
+        try wat.print(a, "(func $f{d} (param $x i32) (result i32) {s}\n", .{ i, if (has_vectors) "(local $v v128)" else "" });
+        // Relative calls to the function before this one and to a far one.
+        try wat.print(a, "(local.set $x (i32.add (call $f{d} (local.get $x)) (call $f{d} (i32.const {d}))))\n", .{ i - 1, if (i > 3) i % 3 else 0, i });
+        if (has_vectors) {
+            for (0..60) |k| try wat.print(a, "(local.set $v (i32x4.add (i32x4.mul (local.get $v) (i32x4.splat (i32.const {d}))) (i32x4.splat (local.get $x))))\n", .{i * k + 3});
+            try wat.appendSlice(a, "(local.set $x (i32x4.extract_lane 2 (local.get $v)))\n");
+        }
+        try wat.appendSlice(a, "(local.get $x))\n");
+    }
+    try wat.print(a, "(export \"run\" (func $f{d})))", .{last});
+    const wasm = try assembleIn(a, wat.items);
+    const module = try wamr.loader.load(wasm, a);
+
+    var one = try jit_tiering.compileModuleBaseline(gpa, &module, .{ .jit_tier = .baseline });
+    defer one.deinit(gpa);
+    var many = try jit_tiering.compileModuleBaseline(gpa, &module, .{ .jit_tier = .baseline, .jobs = 8 });
+    defer many.deinit(gpa);
+    try std.testing.expectEqual(last / 3, one.ssa_fallback_count);
+    try std.testing.expectEqualSlices(u32, one.offsets, many.offsets);
+    try std.testing.expectEqualSlices(bool, one.fell_back_to_ssa, many.fell_back_to_ssa);
+    try std.testing.expectEqualSlices(u8, one.code, many.code);
+
+    const cwasm = try aot_compile.compileCoreWasm(gpa, wasm, .{ .jit_tier = .baseline, .jobs = 8 });
+    defer gpa.free(cwasm);
+    const aot_module = try aot_loader.load(cwasm, gpa);
+    defer aot_loader.unload(&aot_module, gpa);
+    const inst = try aot_runtime.instantiate(&aot_module, gpa);
+    defer aot_runtime.destroy(inst);
+    try aot_runtime.mapCodeExecutable(inst);
+    const args = [_]types.Value{.{ .i32 = 77 }};
+    try std.testing.expectEqual(try interpret(wasm, "run", &args), try execute(inst, wasm, "run", &args));
 }
 
 test "OSR forwards the hidden return pointer in a register and on the stack" {

@@ -1,7 +1,7 @@
 //! Deterministic fan-out of independent per-function compiler work.
 //!
 //! Nothing here starts a thread unless a caller asks for more than one job;
-//! only the `wamrc` command line does. Results are indexed by function, so
+//! the command line tools and the C API do. Results are indexed by function, so
 //! scheduling never shows in the output, and a failure is always the one a
 //! sequential run would have reported.
 

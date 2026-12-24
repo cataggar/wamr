@@ -2008,7 +2008,7 @@ const MAX_LOOP_DEPTH_EXP: u8 = 6;
 
 /// Per-loop trip count assumed by the heuristic. Mirrors what LLVM's
 /// BlockFrequencyInfo uses as a default when no profile data is available.
-const LOOP_TRIP_FACTOR: f32 = 10.0;
+pub const LOOP_TRIP_FACTOR: f32 = 10.0;
 
 /// Estimate static execution frequency for every block of `func`,
 /// relative to the entry block (which has frequency `1.0`).

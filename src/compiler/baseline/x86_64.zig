@@ -364,9 +364,7 @@ pub fn compileFunction(
 
     const param_count: u32 = @intCast(ft.params.len);
     const result_count: u32 = @intCast(ft.results.len);
-    if (param_count > stk.max_baseline_params or result_count > stk.max_multi_results) {
-        return error.BaselineUnsupported;
-    }
+    if (result_count > stk.max_multi_results) return error.BaselineUnsupported;
 
     var total_locals: u32 = param_count;
     for (func.locals) |decl| total_locals +|= decl.count;
@@ -533,7 +531,6 @@ pub fn compileFunction(
         if (cur.is_unreachable) {
             switch (op) {
                 .block, .loop, .@"if" => {
-                    if (ctrl.items.len >= stk.max_baseline_ctrl_depth) return error.BaselineUnsupported;
                     const sig = try readBlockSig(bytes, &ip, module, fa);
                     try ctrl.append(allocator, .{
                         .kind = switch (op) {
@@ -631,7 +628,6 @@ pub fn compileFunction(
             .nop => {},
 
             .block => {
-                if (ctrl.items.len >= stk.max_baseline_ctrl_depth) return error.BaselineUnsupported;
                 const sig = try readBlockSig(bytes, &ip, module, fa);
                 try stack.expectTopKinds(sig.params);
                 const base_h = stack.depth() - sig.params.len;
@@ -648,7 +644,6 @@ pub fn compileFunction(
                 });
             },
             .loop => {
-                if (ctrl.items.len >= stk.max_baseline_ctrl_depth) return error.BaselineUnsupported;
                 const sig = try readBlockSig(bytes, &ip, module, fa);
                 try stack.expectTopKinds(sig.params);
                 const base_h = stack.depth() - sig.params.len;
@@ -677,7 +672,6 @@ pub fn compileFunction(
                 });
             },
             .@"if" => {
-                if (ctrl.items.len >= stk.max_baseline_ctrl_depth) return error.BaselineUnsupported;
                 const sig = try readBlockSig(bytes, &ip, module, fa);
                 var else_patch: usize = undefined;
                 var base_h: usize = undefined;

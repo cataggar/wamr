@@ -16,6 +16,7 @@ const baseline_osr = @import("../compiler/baseline/osr_entry.zig");
 const baseline_stack = @import("../compiler/baseline/x86_64_stack.zig");
 const control = @import("../compiler/control.zig");
 const frontend = @import("../compiler/frontend.zig");
+const parallel = @import("../compiler/parallel.zig");
 const def_dominance = @import("../compiler/ir/def_dominance.zig");
 const ir = @import("../compiler/ir/ir.zig");
 const passes = @import("../compiler/ir/passes.zig");
@@ -128,7 +129,6 @@ pub fn hostGuardPageBoundsElision(module: *const core_types.WasmModule) bool {
 
 pub const BaselineCompileOptions = struct {
     jit_tier: JitTier = .baseline,
-    fallback_preset: passes.PassPreset = .fast,
     verify_mode: verifier.VerifyMode = if (std.debug.runtime_safety) .after_each_pass else .off,
     guard_page_bounds_elision: bool = false,
     cancel_points: bool = false,
@@ -138,6 +138,9 @@ pub const BaselineCompileOptions = struct {
     /// stubs (every deferred function receives its own stub so offsets never alias).
     lazy_skip: []const bool = &.{},
     lazy_entry_stubs: []const bool = &.{},
+    /// Threads that may optimize the functions the baseline compiler refuses.
+    /// More than one requires a thread-safe allocator. Never changes the output.
+    jobs: u32 = 1,
 };
 
 pub const BaselineModuleResult = struct {
@@ -155,8 +158,44 @@ pub const BaselineModuleResult = struct {
 };
 
 const GlobalCallPatch = struct {
+    func_idx: u32,
+    /// From the start of `func_idx`.
     patch_offset: usize,
     target_func_idx: u32,
+};
+
+/// Optimizes the functions the baseline compiler refused; see `parallel.forEach`.
+const RefusedWorker = struct {
+    pub const Shared = struct {
+        module: *const core_types.WasmModule,
+        global_offsets: []const GlobalSlot,
+        opts: *const BaselineCompileOptions,
+        call_lowering: x86_64_compile.LocalCallLowering,
+        functions: []const u32,
+        results: []?x86_64_compile.FuncCompileResult,
+        allocator: std.mem.Allocator,
+    };
+    shared: *Shared,
+
+    pub fn init(shared: *Shared, _: usize) RefusedWorker {
+        return .{ .shared = shared };
+    }
+    pub fn deinit(_: *RefusedWorker) void {}
+    pub fn keepFailure(_: *RefusedWorker) void {}
+    pub fn run(self: *RefusedWorker, index: usize) !void {
+        const shared = self.shared;
+        shared.results[index] = try compileSingleFunctionSsa(
+            shared.module,
+            shared.functions[index],
+            shared.global_offsets,
+            shared.opts.verify_mode,
+            shared.call_lowering,
+            shared.opts.cancel_points,
+            shared.opts.guard_page_bounds_elision,
+            null,
+            shared.allocator,
+        );
+    }
 };
 
 const SsaCompileMetadata = struct {
@@ -243,7 +282,6 @@ fn compileSingleFunctionSsa(
     module: *const core_types.WasmModule,
     local_idx: u32,
     global_offsets: []const GlobalSlot,
-    preset: passes.PassPreset,
     verify_mode: verifier.VerifyMode,
     local_call_lowering: x86_64_compile.LocalCallLowering,
     cancel_points: bool,
@@ -256,7 +294,6 @@ fn compileSingleFunctionSsa(
         &module.functions[local_idx],
         local_idx,
         global_offsets,
-        preset,
         verify_mode,
         local_call_lowering,
         cancel_points,
@@ -274,7 +311,6 @@ fn compileFunctionSsa(
     func: *const core_types.WasmFunction,
     local_idx: u32,
     global_offsets: []const GlobalSlot,
-    preset: passes.PassPreset,
     verify_mode: verifier.VerifyMode,
     local_call_lowering: x86_64_compile.LocalCallLowering,
     cancel_points: bool,
@@ -293,7 +329,7 @@ fn compileFunctionSsa(
         &ir_func,
         local_idx,
         module.import_function_count,
-        passes.passesForPreset(.x86_64, preset),
+        passes.defaultPassesForTarget(.x86_64),
         allocator,
         .{
             .verify_mode = verify_mode,
@@ -351,11 +387,11 @@ pub fn compileModuleBaseline(
     const ssa_call_lowering: x86_64_compile.LocalCallLowering = if (is_tiered) .via_funcptrs else .direct;
 
     var baseline_count: u32 = 0;
-    var fallback_count: u32 = 0;
+    var refused: std.ArrayList(u32) = .empty;
+    defer refused.deinit(allocator);
 
     for (0..func_count) |fi| {
-        const func_start: u32 = @intCast(all_code.items.len);
-        offsets[fi] = func_start;
+        offsets[fi] = @intCast(all_code.items.len);
 
         // Every deferred function always receives its own entry stub so
         // `code_base + offsets[fi]` is unique and never aliases the next function.
@@ -382,7 +418,8 @@ pub fn compileModuleBaseline(
             defer allocator.free(res.call_patches);
             for (res.call_patches) |p| {
                 try global_patches.append(allocator, .{
-                    .patch_offset = func_start + p.patch_offset,
+                    .func_idx = @intCast(fi),
+                    .patch_offset = p.patch_offset,
                     .target_func_idx = p.target_func_idx,
                 });
             }
@@ -390,39 +427,69 @@ pub fn compileModuleBaseline(
             baseline_count += 1;
         } else |err| switch (err) {
             error.BaselineUnsupported => {
-                const ssa_res = try compileSingleFunctionSsa(
-                    module,
-                    @intCast(fi),
-                    global_offsets,
-                    opts.fallback_preset,
-                    opts.verify_mode,
-                    ssa_call_lowering,
-                    opts.cancel_points,
-                    opts.guard_page_bounds_elision,
-                    null,
-                    allocator,
-                );
-                defer allocator.free(ssa_res.code);
-                defer allocator.free(ssa_res.call_patches);
-                for (ssa_res.call_patches) |p| {
-                    try global_patches.append(allocator, .{
-                        .patch_offset = func_start + p.patch_offset,
-                        .target_func_idx = p.target_func_idx,
-                    });
-                }
-                try all_code.appendSlice(allocator, ssa_res.code);
                 fell_back[fi] = true;
-                fallback_count += 1;
+                try refused.append(allocator, @intCast(fi));
             },
             else => return err,
         }
     }
 
+    if (refused.items.len > 0) {
+        const results = try allocator.alloc(?x86_64_compile.FuncCompileResult, refused.items.len);
+        defer allocator.free(results);
+        @memset(results, null);
+        defer for (results) |result| if (result) |res| {
+            allocator.free(res.code);
+            allocator.free(res.call_patches);
+        };
+        const weights = try allocator.alloc(u32, refused.items.len);
+        defer allocator.free(weights);
+        // Roughly one instruction for two bytes.
+        for (weights, refused.items) |*weight, fi| weight.* = @intCast(module.functions[fi].code.len / 2 + 1);
+        var shared: RefusedWorker.Shared = .{
+            .module = module,
+            .global_offsets = global_offsets,
+            .opts = &opts,
+            .call_lowering = ssa_call_lowering,
+            .functions = refused.items,
+            .results = results,
+            .allocator = allocator,
+        };
+        if (try parallel.forEach(RefusedWorker, &shared, weights, opts.jobs, allocator)) |failure| return failure.err;
+
+        // Put each in its place between the baseline functions.
+        var merged: std.ArrayList(u8) = .empty;
+        errdefer merged.deinit(allocator);
+        var copied: usize = 0;
+        var next: usize = 0;
+        for (offsets, 0..) |*offset, fi| {
+            if (next == refused.items.len or refused.items[next] != fi) {
+                offset.* = @intCast(merged.items.len + (offset.* - copied));
+                continue;
+            }
+            const res = results[next].?;
+            next += 1;
+            try merged.appendSlice(allocator, all_code.items[copied..offset.*]);
+            copied = offset.*;
+            offset.* = @intCast(merged.items.len);
+            try merged.appendSlice(allocator, res.code);
+            for (res.call_patches) |p| try global_patches.append(allocator, .{
+                .func_idx = @intCast(fi),
+                .patch_offset = p.patch_offset,
+                .target_func_idx = p.target_func_idx,
+            });
+        }
+        try merged.appendSlice(allocator, all_code.items[copied..]);
+        all_code.deinit(allocator);
+        all_code = merged;
+    }
+
     for (global_patches.items) |p| {
         if (p.target_func_idx < offsets.len) {
             const target_off = offsets[p.target_func_idx];
-            const rel: i32 = @intCast(@as(i64, @intCast(target_off)) - @as(i64, @intCast(p.patch_offset + 4)));
-            std.mem.writeInt(i32, all_code.items[p.patch_offset..][0..4], rel, .little);
+            const patch_offset = offsets[p.func_idx] + p.patch_offset;
+            const rel: i32 = @intCast(@as(i64, @intCast(target_off)) - @as(i64, @intCast(patch_offset + 4)));
+            std.mem.writeInt(i32, all_code.items[patch_offset..][0..4], rel, .little);
         }
     }
 
@@ -431,7 +498,7 @@ pub fn compileModuleBaseline(
         .offsets = offsets,
         .fell_back_to_ssa = fell_back,
         .baseline_compiled = baseline_count,
-        .ssa_fallback_count = fallback_count,
+        .ssa_fallback_count = @intCast(refused.items.len),
     };
 }
 
@@ -547,7 +614,6 @@ pub const TieringDriver = struct {
                         mod,
                         local_idx,
                         self.tier0_global_offsets,
-                        .fast,
                         self.verify_mode,
                         .via_funcptrs,
                         self.tier0_cancel_points,
@@ -622,7 +688,6 @@ pub const TieringDriver = struct {
             if (osr_plan) |*p| &p.func else &mod.functions[local_idx],
             local_idx,
             self.worker_global_offsets,
-            .full,
             self.verify_mode,
             .via_funcptrs,
             self.worker_cancel_points,

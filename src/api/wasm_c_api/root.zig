@@ -595,7 +595,7 @@ test "wasm-c-api: .cwasm rejected by wasm_module_new/validate, accepted by wamr_
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
 
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_import_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_import_wasm, .{});
     defer testing.allocator.free(cwasm);
 
     var aot_vec: c_types.WasmByteVec = .{};
@@ -703,7 +703,7 @@ test "wasm-c-api: AOT host table_grow + memory_grow refresh vmctx without UAF" {
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
 
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_table_mem_grow_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_table_mem_grow_wasm, .{});
     defer testing.allocator.free(cwasm);
 
     const eng = engine.wasm_engine_new().?;
@@ -789,7 +789,7 @@ test "wasm-c-api: failed AOT table_grow leaves table unchanged" {
     host_trampolines.current_max_slots = 1;
     defer host_trampolines.current_max_slots = old_max_slots;
 
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_b_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_b_wasm, .{});
     defer testing.allocator.free(cwasm);
 
     const eng = engine.wasm_engine_new().?;
@@ -856,9 +856,9 @@ test "wasm-c-api: cross-instance AOT funcref preserves owning VmCtx" {
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
 
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm_a = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_a_wasm, .{ .pass_preset = .fast });
+    const cwasm_a = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_a_wasm, .{});
     defer testing.allocator.free(cwasm_a);
-    const cwasm_b = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_b_wasm, .{ .pass_preset = .fast });
+    const cwasm_b = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_b_wasm, .{});
     defer testing.allocator.free(cwasm_b);
 
     const eng = engine.wasm_engine_new().?;
@@ -911,7 +911,7 @@ test "wasm-c-api: nested two-store AOT callbacks & slot recycling" {
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
 
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_import_wasm, .{ .pass_preset = .fast });
+    const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_import_wasm, .{});
     defer testing.allocator.free(cwasm);
 
     const eng = engine.wasm_engine_new().?;
@@ -1006,7 +1006,7 @@ test "wasm-c-api: externref roundtrip through guest and host callback (interp & 
 
             const mod: *c_types.WasmModule = if (use_aot) blk: {
                 const aot_compile = @import("../../component/aot_compile.zig");
-                const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_externref_wasm, .{ .pass_preset = .fast });
+                const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_externref_wasm, .{});
                 defer testing.allocator.free(cwasm);
                 var av: c_types.WasmByteVec = .{};
                 vec.wasm_byte_vec_new(&av, cwasm.len, cwasm.ptr);
@@ -1083,7 +1083,7 @@ test "wasm-c-api: AOT live wasm_global_set preserves sibling globals, shared-tab
 
     // 2. Live single-slot wasm_global_set during AOT host callback does NOT clobber sibling global g1.
     {
-        const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_two_globals_wasm, .{ .pass_preset = .fast });
+        const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_two_globals_wasm, .{});
         defer testing.allocator.free(cwasm);
 
         const eng = engine.wasm_engine_new().?;
@@ -1183,7 +1183,7 @@ test "wasm-c-api: AOT live wasm_global_set preserves sibling globals, shared-tab
 
     // 4. Reject >15-arg host imports cleanly at wasm_instance_new time in AOT.
     {
-        const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_wide_16_params_wasm, .{ .pass_preset = .fast });
+        const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &test_wide_16_params_wasm, .{});
         defer testing.allocator.free(cwasm);
 
         const eng = engine.wasm_engine_new().?;
@@ -1235,9 +1235,9 @@ test "wasm-c-api: store-scoped trampolines survive transient export table handle
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
 
     const aot_compile = @import("../../component/aot_compile.zig");
-    const cwasm_b = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_b_wasm, .{ .pass_preset = .fast });
+    const cwasm_b = try aot_compile.compileCoreWasm(testing.allocator, &test_inst_b_wasm, .{});
     defer testing.allocator.free(cwasm_b);
-    const cwasm_m = try aot_compile.compileCoreWasm(testing.allocator, &test_multi_res_import_wasm, .{ .pass_preset = .fast });
+    const cwasm_m = try aot_compile.compileCoreWasm(testing.allocator, &test_multi_res_import_wasm, .{});
     defer testing.allocator.free(cwasm_m);
 
     const eng = engine.wasm_engine_new().?;
@@ -1432,11 +1432,11 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
 
     // 2. Reject multi-instance shared AOT funcref table & foreign funcref wasm_global_set on AOT-bound global.
     {
-        const cwasm_exp = try aot_compile.compileCoreWasm(testing.allocator, &test_shared_tbl_exporter_wasm, .{ .pass_preset = .fast });
+        const cwasm_exp = try aot_compile.compileCoreWasm(testing.allocator, &test_shared_tbl_exporter_wasm, .{});
         defer testing.allocator.free(cwasm_exp);
-        const cwasm_cal = try aot_compile.compileCoreWasm(testing.allocator, &test_shared_tbl_caller_wasm, .{ .pass_preset = .fast });
+        const cwasm_cal = try aot_compile.compileCoreWasm(testing.allocator, &test_shared_tbl_caller_wasm, .{});
         defer testing.allocator.free(cwasm_cal);
-        const cwasm_gf = try aot_compile.compileCoreWasm(testing.allocator, &test_mut_funcref_global_wasm, .{ .pass_preset = .fast });
+        const cwasm_gf = try aot_compile.compileCoreWasm(testing.allocator, &test_mut_funcref_global_wasm, .{});
         defer testing.allocator.free(cwasm_gf);
 
         const eng = engine.wasm_engine_new().?;
@@ -1704,9 +1704,9 @@ test "wasm-c-api: trapping (start) retains elem owner, (start) table_grow refres
 
     // 2. AOT: active elem + trapping (start) keeps table bound so a second AOT instance cannot share it.
     {
-        const cwasm_trap = try aot_compile.compileCoreWasm(testing.allocator, &test_elem_start_trap_wasm, .{ .pass_preset = .fast });
+        const cwasm_trap = try aot_compile.compileCoreWasm(testing.allocator, &test_elem_start_trap_wasm, .{});
         defer testing.allocator.free(cwasm_trap);
-        const cwasm_cal = try aot_compile.compileCoreWasm(testing.allocator, &test_shared_tbl_caller_wasm, .{ .pass_preset = .fast });
+        const cwasm_cal = try aot_compile.compileCoreWasm(testing.allocator, &test_shared_tbl_caller_wasm, .{});
         defer testing.allocator.free(cwasm_cal);
 
         var vt: c_types.WasmByteVec = .{};
@@ -1742,7 +1742,7 @@ test "wasm-c-api: trapping (start) retains elem owner, (start) table_grow refres
 
     // 3. AOT: host wasm_table_grow called during `(start)` refreshes AOT vmctx live.
     {
-        const cwasm_sg = try aot_compile.compileCoreWasm(testing.allocator, &test_start_table_grow_wasm, .{ .pass_preset = .fast });
+        const cwasm_sg = try aot_compile.compileCoreWasm(testing.allocator, &test_start_table_grow_wasm, .{});
         defer testing.allocator.free(cwasm_sg);
         var vsg: c_types.WasmByteVec = .{};
         vec.wasm_byte_vec_new(&vsg, cwasm_sg.len, cwasm_sg.ptr);
@@ -1802,7 +1802,7 @@ test "wasm-c-api: trapping (start) retains elem owner, (start) table_grow refres
 
     // 4. AOT: non-null funcref arg fails closed (null funcref arg succeeds).
     {
-        const cwasm_fa = try aot_compile.compileCoreWasm(testing.allocator, &test_funcref_arg_wasm, .{ .pass_preset = .fast });
+        const cwasm_fa = try aot_compile.compileCoreWasm(testing.allocator, &test_funcref_arg_wasm, .{});
         defer testing.allocator.free(cwasm_fa);
         var vfa: c_types.WasmByteVec = .{};
         vec.wasm_byte_vec_new(&vfa, cwasm_fa.len, cwasm_fa.ptr);
@@ -1836,7 +1836,7 @@ test "wasm-c-api: trapping (start) retains elem owner, (start) table_grow refres
     {
         const cache_store = engine.wasm_store_new(eng).?;
         defer engine.wasm_store_delete(cache_store);
-        const cwasm_6k = try aot_compile.compileCoreWasm(testing.allocator, &test_table_6000_wasm, .{ .pass_preset = .fast });
+        const cwasm_6k = try aot_compile.compileCoreWasm(testing.allocator, &test_table_6000_wasm, .{});
         defer testing.allocator.free(cwasm_6k);
         var v6k: c_types.WasmByteVec = .{};
         vec.wasm_byte_vec_new(&v6k, cwasm_6k.len, cwasm_6k.ptr);

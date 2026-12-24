@@ -765,7 +765,6 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
     };
 
     const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, &spin_core, .{
-        .pass_preset = .fast,
         .fuel_points = true,
         .cancel_points = true,
     });
