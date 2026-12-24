@@ -10,7 +10,6 @@ const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const execution_context = @import("../runtime/common/execution_context.zig");
 const termination = @import("../runtime/common/termination.zig");
 const task_cancellation = @import("../runtime/common/task_cancellation.zig");
-const shared_memory = @import("../runtime/common/shared_memory.zig");
 const platform = @import("../platform/platform.zig");
 const parking_lot = @import("../platform/parking_lot.zig");
 const windows_poll = @import("../platform/windows_poll.zig");
@@ -543,139 +542,6 @@ const JoinClaim = struct {
     record: *ThreadRecord,
 };
 
-const ParentAffinityAction = union(enum) {
-    none,
-    pin_single: u16,
-    restore_initial: if (builtin.os.tag == .linux) std.os.linux.cpu_set_t else void,
-};
-
-const LinuxCpuAffinity = struct {
-    initialized: bool = false,
-    parent_pinned_single: bool = false,
-    saw_full_worker_set: bool = false,
-    sequential_lifecycle: bool = false,
-    count: u8 = 0,
-    cpus: [64]u16 = @splat(0),
-    initial_set: if (builtin.os.tag == .linux) std.os.linux.cpu_set_t else void =
-        if (builtin.os.tag == .linux) std.mem.zeroes(std.os.linux.cpu_set_t) else {},
-
-    fn ensureInitializedLocked(self: *LinuxCpuAffinity) void {
-        if (comptime builtin.os.tag != .linux) return;
-        if (self.initialized) return;
-        self.initialized = true;
-        if (shared_memory.getSavedInitialAffinity()) |saved| {
-            self.initial_set = saved.set;
-            self.cpus = saved.cpus;
-            self.count = saved.count;
-            return;
-        }
-        var set = std.mem.zeroes(std.os.linux.cpu_set_t);
-        if (std.os.linux.sched_getaffinity(0, @sizeOf(std.os.linux.cpu_set_t), &set) != 0) return;
-        self.initial_set = set;
-        var n: u8 = 0;
-        const bits_per_word = @bitSizeOf(usize);
-        for (set, 0..) |word_val, word_idx| {
-            var w = word_val;
-            while (w != 0 and n < self.cpus.len) {
-                const bit: usize = @ctz(w);
-                self.cpus[n] = @intCast(word_idx * bits_per_word + bit);
-                n += 1;
-                w &= w - 1;
-            }
-        }
-        self.count = n;
-    }
-
-    fn singleCpuSet(cpu: u16) if (builtin.os.tag == .linux) std.os.linux.cpu_set_t else void {
-        if (comptime builtin.os.tag != .linux) return {};
-        var set = std.mem.zeroes(std.os.linux.cpu_set_t);
-        const bits_per_word = @bitSizeOf(usize);
-        const word_idx = @as(usize, cpu) / bits_per_word;
-        const bit_idx: std.math.Log2Int(usize) = @intCast(@as(usize, cpu) % bits_per_word);
-        if (word_idx < set.len) {
-            set[word_idx] = @as(usize, 1) << bit_idx;
-        }
-        return set;
-    }
-
-    fn planParentSpawnLocked(
-        self: *LinuxCpuAffinity,
-        slot_index: usize,
-        generation: u16,
-        slot_zero_active: bool,
-    ) ParentAffinityAction {
-        if (comptime builtin.os.tag != .linux) return .none;
-        self.ensureInitializedLocked();
-        if (self.count < 2) return .none;
-        const is_sequential = generation > 0 or
-            (slot_index > 0 and !slot_zero_active) or
-            slot_index >= 8;
-        if (self.saw_full_worker_set) {
-            if (!self.sequential_lifecycle and is_sequential) {
-                self.sequential_lifecycle = true;
-                if (self.parent_pinned_single) {
-                    self.parent_pinned_single = false;
-                    return .{ .restore_initial = self.initial_set };
-                }
-            }
-            return .none;
-        }
-        if (is_sequential or slot_index >= self.count - 1) {
-            self.saw_full_worker_set = true;
-            if (is_sequential) {
-                self.sequential_lifecycle = true;
-            }
-            if (self.parent_pinned_single) {
-                self.parent_pinned_single = false;
-                return .{ .restore_initial = self.initial_set };
-            }
-            return .none;
-        }
-        if (slot_index == 0 and !self.parent_pinned_single) {
-            self.parent_pinned_single = true;
-            return .{ .pin_single = self.cpus[self.count - 1] };
-        }
-        return .none;
-    }
-
-    fn restoreParentShutdownLocked(self: *LinuxCpuAffinity) ParentAffinityAction {
-        if (comptime builtin.os.tag != .linux) return .none;
-        if (self.parent_pinned_single) {
-            self.parent_pinned_single = false;
-            return .{ .restore_initial = self.initial_set };
-        }
-        return .none;
-    }
-
-    fn applyParentAction(action: ParentAffinityAction) void {
-        if (comptime builtin.os.tag != .linux) return;
-        switch (action) {
-            .none => {},
-            .pin_single => |cpu| {
-                const set = singleCpuSet(cpu);
-                std.os.linux.sched_setaffinity(0, &set) catch {};
-            },
-            .restore_initial => |set| {
-                std.os.linux.sched_setaffinity(0, &set) catch {};
-            },
-        }
-    }
-
-    fn workerCpuLocked(self: *LinuxCpuAffinity, slot_index: usize, generation: u16) ?u16 {
-        if (comptime builtin.os.tag != .linux) return null;
-        if (generation > 0 or self.sequential_lifecycle or slot_index >= 8) return null;
-        self.ensureInitializedLocked();
-        if (self.count < 2) return null;
-        return self.cpus[slot_index % self.count];
-    }
-
-    fn pinCurrentThread(cpu: u16) void {
-        if (comptime builtin.os.tag != .linux) return;
-        const set = singleCpuSet(cpu);
-        std.os.linux.sched_setaffinity(0, &set) catch {};
-    }
-};
-
 /// Thread manager for coordinating WASI threads.
 ///
 /// After first use the manager is address-stable. The host owner must keep it
@@ -692,7 +558,6 @@ pub const ThreadManager = struct {
     sandbox_cancel_flag: ?*const std.atomic.Value(u32) = null,
     allocator: std.mem.Allocator,
     aux_stack_pool: AuxStackPool = .{},
-    cpu_affinity: LinuxCpuAffinity = .{},
     shutting_down: bool = false,
     spawning_count: usize = 0,
     joining_count: usize = 0,
@@ -1338,9 +1203,7 @@ pub const ThreadManager = struct {
     pub fn shutdownWithSummary(self: *ThreadManager) JoinSummary {
         self.mutex.lock();
         self.shutting_down = true;
-        const parent_affinity_action = self.cpu_affinity.restoreParentShutdownLocked();
         self.mutex.unlock();
-        LinuxCpuAffinity.applyParentAction(parent_affinity_action);
         self.waitForSpawnsToDrain();
         return self.joinAllWithSummary();
     }
@@ -1360,9 +1223,7 @@ pub const ThreadManager = struct {
     ) TerminationSummary {
         self.mutex.lock();
         self.shutting_down = true;
-        const parent_affinity_action = self.cpu_affinity.restoreParentShutdownLocked();
         self.mutex.unlock();
-        LinuxCpuAffinity.applyParentAction(parent_affinity_action);
 
         var summary = TerminationSummary{};
         const deadline = monotonicNowNs() +| timeout_ns;
@@ -1642,22 +1503,8 @@ pub const ThreadManager = struct {
             return error.StartGateFailed;
         }
 
-        const slot_zero_active = self.slots.items.len > 0 and
-            if (self.slots.items[0].record) |slot0_rec|
-                executionState(slot0_rec) == .pending
-            else
-                false;
-        const parent_affinity_action = if (parseTid(tid)) |parsed|
-            self.cpu_affinity.planParentSpawnLocked(
-                parsed.slot_index,
-                parsed.generation,
-                slot_zero_active,
-            )
-        else
-            ParentAffinityAction.none;
         record.start_gate.open();
         self.mutex.unlock();
-        LinuxCpuAffinity.applyParentAction(parent_affinity_action);
         record_owned_locally = false;
         return tid;
     }
@@ -1879,12 +1726,7 @@ fn threadEntry(record: *ThreadRecord) void {
     // The gate opens while publication still holds the manager lock. Taking
     // that lock once guarantees guest code cannot begin until publication ends.
     manager.mutex.lock();
-    const worker_cpu = if (parseTid(record.tid)) |parsed|
-        manager.cpu_affinity.workerCpuLocked(parsed.slot_index, parsed.generation)
-    else
-        null;
     manager.mutex.unlock();
-    if (worker_cpu) |cpu| LinuxCpuAffinity.pinCurrentThread(cpu);
 
     const outcome = record.backend_ops.run(record.backend_context);
     if (outcome == .trapped) {
@@ -3727,121 +3569,6 @@ test "group termination: an interpreter child that parks after termination traps
     try std.testing.expectEqual(@as(?u32, 3), state.exitCode());
 }
 
-test "LinuxCpuAffinity: workerCpuLocked maps generation-0 pool slots and restores on sequential spawn" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    var affinity: LinuxCpuAffinity = .{
-        .initialized = true,
-        .count = 4,
-    };
-    affinity.cpus[0] = 2;
-    affinity.cpus[1] = 4;
-    affinity.cpus[2] = 6;
-    affinity.cpus[3] = 8;
-
-    try std.testing.expectEqual(@as(?u16, 2), affinity.workerCpuLocked(0, 0));
-    try std.testing.expectEqual(@as(?u16, 4), affinity.workerCpuLocked(1, 0));
-    try std.testing.expectEqual(@as(?u16, 6), affinity.workerCpuLocked(2, 0));
-    try std.testing.expectEqual(@as(?u16, 8), affinity.workerCpuLocked(3, 0));
-    try std.testing.expectEqual(@as(?u16, 2), affinity.workerCpuLocked(4, 0));
-    try std.testing.expectEqual(@as(?u16, null), affinity.workerCpuLocked(0, 1));
-
-    switch (affinity.planParentSpawnLocked(0, 0, true)) {
-        .pin_single => |cpu| try std.testing.expectEqual(@as(u16, 8), cpu),
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expect(affinity.parent_pinned_single);
-    try std.testing.expectEqual(ParentAffinityAction.none, affinity.planParentSpawnLocked(1, 0, true));
-    switch (affinity.restoreParentShutdownLocked()) {
-        .restore_initial => {},
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expect(!affinity.parent_pinned_single);
-
-    // Sequential spawn-and-join: if slot 0 has already completed when slot 1 spawns,
-    // restore the parent's initial affinity mask and stop pinning further spawns.
-    switch (affinity.planParentSpawnLocked(0, 0, true)) {
-        .pin_single => |cpu| try std.testing.expectEqual(@as(u16, 8), cpu),
-        else => return error.TestUnexpectedResult,
-    }
-    switch (affinity.planParentSpawnLocked(1, 0, false)) {
-        .restore_initial => {},
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expect(!affinity.parent_pinned_single);
-    try std.testing.expect(affinity.sequential_lifecycle);
-    try std.testing.expectEqual(@as(?u16, null), affinity.workerCpuLocked(1, 0));
-}
-
-test "ThreadManager: LinuxCpuAffinity latches sequential_lifecycle after Round-0 full worker set" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    var affinity: LinuxCpuAffinity = .{
-        .initialized = true,
-        .count = 4,
-    };
-    affinity.cpus[0] = 2;
-    affinity.cpus[1] = 4;
-    affinity.cpus[2] = 6;
-    affinity.cpus[3] = 8;
-
-    // Round 0 spawns slots 0..7 while slot 0 is still active (`slot_zero_active == true`).
-    switch (affinity.planParentSpawnLocked(0, 0, true)) {
-        .pin_single => |cpu| try std.testing.expectEqual(@as(u16, 8), cpu),
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expectEqual(ParentAffinityAction.none, affinity.planParentSpawnLocked(1, 0, true));
-    try std.testing.expectEqual(ParentAffinityAction.none, affinity.planParentSpawnLocked(2, 0, true));
-    switch (affinity.planParentSpawnLocked(3, 0, true)) {
-        .restore_initial => {},
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expect(affinity.saw_full_worker_set);
-    try std.testing.expect(!affinity.sequential_lifecycle);
-    try std.testing.expect(!affinity.parent_pinned_single);
-
-    for (4..8) |slot_idx| {
-        try std.testing.expectEqual(
-            ParentAffinityAction.none,
-            affinity.planParentSpawnLocked(slot_idx, 0, true),
-        );
-        try std.testing.expect(!affinity.sequential_lifecycle);
-        try std.testing.expect(affinity.workerCpuLocked(slot_idx, 0) != null);
-    }
-
-    // Even before sequential_lifecycle latches, workerCpuLocked never pins slot >= 8.
-    try std.testing.expectEqual(@as(?u16, null), affinity.workerCpuLocked(8, 0));
-
-    // Round 1 spawns slot 8 (or any slot with !slot_zero_active): sequential_lifecycle latches true.
-    try std.testing.expectEqual(
-        ParentAffinityAction.none,
-        affinity.planParentSpawnLocked(8, 0, true),
-    );
-    try std.testing.expect(affinity.sequential_lifecycle);
-    try std.testing.expectEqual(@as(?u16, null), affinity.workerCpuLocked(0, 0));
-    try std.testing.expectEqual(@as(?u16, null), affinity.workerCpuLocked(8, 0));
-
-    // Also verify latching when slot 4 spawns with !slot_zero_active after saw_full_worker_set.
-    var affinity4: LinuxCpuAffinity = .{
-        .initialized = true,
-        .count = 4,
-    };
-    affinity4.cpus[0] = 2;
-    affinity4.cpus[1] = 4;
-    affinity4.cpus[2] = 6;
-    affinity4.cpus[3] = 8;
-    _ = affinity4.planParentSpawnLocked(0, 0, true);
-    _ = affinity4.planParentSpawnLocked(1, 0, true);
-    _ = affinity4.planParentSpawnLocked(2, 0, true);
-    _ = affinity4.planParentSpawnLocked(3, 0, true);
-    try std.testing.expect(affinity4.saw_full_worker_set);
-    try std.testing.expect(!affinity4.sequential_lifecycle);
-    try std.testing.expectEqual(
-        ParentAffinityAction.none,
-        affinity4.planParentSpawnLocked(4, 0, false),
-    );
-    try std.testing.expect(affinity4.sequential_lifecycle);
-    try std.testing.expectEqual(@as(?u16, null), affinity4.workerCpuLocked(4, 0));
-}
-
 test "ThreadManager: retainedSlotCountLocked and first_free_slot_hint stay exact across transitions" {
     const allocator = std.testing.allocator;
     var manager = ThreadManager.init(allocator);
@@ -3929,4 +3656,3 @@ test "ThreadManager: retainedSlotCountLocked and first_free_slot_hint stay exact
         try std.testing.expectEqual(@as(usize, 0), join_manager.first_free_slot_hint);
     }
 }
-

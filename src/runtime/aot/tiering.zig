@@ -8,7 +8,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("../../platform/platform.zig");
-const shared_memory = @import("../common/shared_memory.zig");
 const types = @import("../common/types.zig");
 const host_trampolines = @import("host_trampolines.zig");
 const config = @import("../../config.zig");
@@ -496,7 +495,7 @@ pub const TieringState = struct {
     /// Wake the worker, spawning it for the first job. `queue_mutex` is held.
     pub fn wakeWorkerLocked(self: *TieringState) bool {
         if (self.worker_thread == null) {
-            self.worker_thread = shared_memory.spawnUnpinned(workerMain, .{self}) catch return false;
+            self.worker_thread = std.Thread.spawn(.{}, workerMain, .{self}) catch return false;
         }
         self.queue_cond.wakeOne();
         return true;
@@ -562,10 +561,6 @@ pub const TieringState = struct {
     }
 
     fn workerMain(self: *TieringState) void {
-        // Background compilation must not contend on the primary CPU pinned
-        // for single-threaded Wasm runs.
-        shared_memory.leavePrimaryCpuForCurrentThread();
-
         while (true) {
             self.queue_mutex.lock();
             while (!self.hasQueuedWorkLocked() and !self.shutting_down.load(.acquire)) {

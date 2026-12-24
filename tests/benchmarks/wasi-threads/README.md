@@ -155,6 +155,10 @@ inlined and shrunk (`hot`), and `ThreadManager` pins generation-1 Linux worker
 slots deterministically across the process's allowed CPU set (`atomic`,
 `wait-notify`, and `hot`).
 
+The runtime no longer chooses CPUs. Fixed CPUs put the workers of every process
+on the same few CPUs, and with SMT the workers of one process on shared cores.
+Only the placement of this harness (`taskset`, see below) remains.
+
 ## Workloads
 
 `threaded.wasm` is a real wasi-libc pthread program. It is built with the
