@@ -3715,6 +3715,7 @@ pub fn compileFunctionImpl(
     for (block_order, 0..) |bi, order_idx| {
         block_offsets[bi] = code.len();
         code.peepholeBarrier();
+        code.frame_reuse.startBlock();
         // Poll before the block's own instructions so function entry and
         // every back-edge cross it.
         if (cancel_polls) |polls| {
@@ -4848,6 +4849,7 @@ fn emitEntrySpill(
 fn frameStore(code: *emit.CodeBuffer, src: emit.Reg, offset: u32) !void {
     if (offset % 8 == 0 and offset / 8 <= 4095) {
         try code.strImm(src, .fp, @intCast(offset / 8));
+        code.frame_reuse.record(src, offset);
     } else {
         const scratch = if (src == RegMap.tmp0) RegMap.tmp1 else RegMap.tmp0;
         try emitMovImm64(code, scratch, offset);
@@ -4856,10 +4858,20 @@ fn frameStore(code: *emit.CodeBuffer, src: emit.Reg, offset: u32) !void {
     }
 }
 
+/// A slot that is written and read again at once costs five cycles for the
+/// round trip, and more than that on Neoverse N2 where many follow each other.
+fn loadSlot(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
+    if (code.frame_reuse.holderOf(offset, dst)) |src| {
+        return if (src != dst) code.movRegReg(dst, src);
+    }
+    try code.ldrImm(dst, .fp, @intCast(offset / 8));
+    code.frame_reuse.record(dst, offset);
+}
+
 /// Load `[fp + offset]` into `dst`, mirroring `frameStore`.
 fn frameLoad(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
     if (offset % 8 == 0 and offset / 8 <= 4095) {
-        try code.ldrImm(dst, .fp, @intCast(offset / 8));
+        try loadSlot(code, dst, offset);
     } else {
         try emitMovImm64(code, RegMap.tmp0, offset);
         try code.addRegReg(RegMap.tmp0, RegMap.tmp0, .fp);
@@ -4873,7 +4885,7 @@ fn frameLoad(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
 /// (e.g. spill reloads), and avoids clobbering the shared `tmp0`. #916.
 fn frameLoadReg(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
     if (offset % 8 == 0 and offset / 8 <= 4095) {
-        try code.ldrImm(dst, .fp, @intCast(offset / 8));
+        try loadSlot(code, dst, offset);
     } else {
         try emitMovImm64(code, dst, offset);
         try code.addRegReg(dst, dst, .fp);
@@ -21076,9 +21088,30 @@ test "emitTableGrow (#1145): staging init into x1 does not clobber delta in para
     try std.testing.expect(!testCodeContainsWord(code, 0xAA01_03E2));
 }
 
+test "a frame slot is read from the registers that hold it" {
+    var code = emit.CodeBuffer.init(std.testing.allocator);
+    defer code.deinit();
+    try frameStore(&code, .x5, 72);
+    try frameLoad(&code, .x5, 72); // nothing
+    try frameLoadReg(&code, .x6, 72); // mov x6, x5
+    try code.movz(.x5, 1, 0);
+    try frameLoad(&code, .x7, 72); // ldr x7, [x29, #72]
+    try frameLoad(&code, .x8, 72); // mov x8, x7
+    try frameStore(&code, .x5, 72);
+    try frameLoad(&code, .x6, 72); // mov x6, x5
+    const expected = [_]u32{
+        0xF90027A5, 0xAA0503E6, 0xD2800025, 0xF94027A7, 0xAA0703E8, 0xF90027A5, 0xAA0503E6,
+    };
+    try std.testing.expectEqual(expected.len * 4, code.len());
+    for (expected, 0..) |word, i| {
+        try std.testing.expectEqual(word, std.mem.readInt(u32, code.getCode()[i * 4 ..][0..4], .little));
+    }
+}
+
 test {
     _ = simd_extra;
     _ = fp_emit;
     _ = fp_lower;
+    _ = @import("frame_reuse.zig");
     _ = @import("../float_vregs.zig");
 }

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const fp_emit = @import("fp_emit.zig");
+const FrameReuse = @import("frame_reuse.zig").FrameReuse;
 const peephole = @import("peephole.zig");
 
 /// AArch64 general-purpose registers (64-bit X registers).
@@ -123,6 +124,7 @@ pub const CodeBuffer = struct {
     peephole_options: peephole.Options = .{ .enabled = false },
     peephole_barrier: usize = 0,
     tmp0_write_epoch: u32 = 0,
+    frame_reuse: FrameReuse = .{},
 
     pub fn init(allocator: std.mem.Allocator) CodeBuffer {
         return .{ .allocator = allocator };
@@ -151,6 +153,7 @@ pub const CodeBuffer = struct {
 
     /// Emit a 4-byte AArch64 instruction word (little-endian).
     pub fn emit32(self: *CodeBuffer, word: u32) !void {
+        self.frame_reuse.observe(word);
         if (((word & 0x1F) == Reg.x16.encoding() and !fp_emit.onlyWritesVector(word)) or
             (word & 0xFC000000) == 0x94000000 or
             (word & 0xFFFFFC1F) == 0xD63F0000)
@@ -2781,6 +2784,7 @@ pub const CodeBuffer = struct {
 
     /// Patch a 32-bit value at a given offset (for branch fixups).
     pub fn patch32(self: *CodeBuffer, offset: usize, val: u32) void {
+        self.frame_reuse.join();
         const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, val));
         @memcpy(self.bytes.items[offset..][0..4], &bytes);
     }
