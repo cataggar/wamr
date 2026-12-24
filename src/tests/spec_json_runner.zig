@@ -507,7 +507,10 @@ fn buildImportContext(
         module.import_tag_count == 0) return null;
 
     var globals: std.ArrayList(*types.GlobalInstance) = .empty;
-    defer globals.deinit(allocator);
+    defer {
+        for (globals.items) |g| g.release(allocator);
+        globals.deinit(allocator);
+    }
     var memories: std.ArrayList(*types.MemoryInstance) = .empty;
     defer {
         for (memories.items) |m| m.release(allocator);
@@ -701,18 +704,18 @@ fn freeImportContext(ctx: instance_mod.ImportContext, allocator: std.mem.Allocat
     if (ctx.memories.len > 0) allocator.free(ctx.memories);
     for (ctx.tables) |t| @constCast(t).release(allocator);
     if (ctx.tables.len > 0) allocator.free(ctx.tables);
-    for (ctx.globals) |g| {
-        if (g.owned) allocator.destroy(g);
-    }
+    for (ctx.globals) |g| g.release(allocator);
     if (ctx.globals.len > 0) allocator.free(ctx.globals);
     if (ctx.functions.len > 0) allocator.free(ctx.functions);
     if (ctx.tags.len > 0) allocator.free(ctx.tags);
 }
 
-/// Success-path cleanup: the instance took ownership via retain().
+/// Success-path cleanup: the instance took ownership of memories and tables, and
+/// has references to the globals of its own.
 fn freeImportContextSlices(ctx: instance_mod.ImportContext, allocator: std.mem.Allocator) void {
     if (ctx.memories.len > 0) allocator.free(ctx.memories);
     if (ctx.tables.len > 0) allocator.free(ctx.tables);
+    for (ctx.globals) |g| g.release(allocator);
     if (ctx.globals.len > 0) allocator.free(ctx.globals);
     if (ctx.functions.len > 0) allocator.free(ctx.functions);
     if (ctx.tags.len > 0) allocator.free(ctx.tags);

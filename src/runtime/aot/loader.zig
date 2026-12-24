@@ -170,7 +170,8 @@ pub const AotFuncType = struct {
 };
 
 /// What the elements of a table or the value of a global refer to, where the
-/// `ValType` does not say all of it.
+/// `ValType` does not say all of it. For an immutable global the types follow that
+/// this one is declared below, in entries of the same index.
 pub const AotReference = struct {
     kind: types.ExternalKind,
     /// The index of the table or global, imports first.
@@ -231,9 +232,23 @@ pub const AotModule = struct {
 
     /// The digest of the reference in a table or global, `none` if it has none.
     pub fn referenceDigest(self: *const AotModule, kind: types.ExternalKind, index: usize) type_digest.Digest {
+        const found = self.referencesOf(kind, index);
+        return if (found.len > 0) found[0].digest else type_digest.none;
+    }
+
+    fn referencesOf(self: *const AotModule, kind: types.ExternalKind, index: usize) []const AotReference {
         const wanted: AotReference = .{ .kind = kind, .index = @intCast(index), .digest = undefined };
-        const found = std.sort.binarySearch(AotReference, self.references, wanted, AotReference.order) orelse return type_digest.none;
-        return self.references[found].digest;
+        const start, const end = std.sort.equalRange(AotReference, self.references, wanted, AotReference.order);
+        return self.references[start..end];
+    }
+
+    /// For `GlobalInstance.supertypes`. The caller owns the list.
+    pub fn supertypes(self: *const AotModule, allocator: std.mem.Allocator, global: usize) error{OutOfMemory}![]const type_digest.Digest {
+        const found = self.referencesOf(.global, global);
+        if (found.len < 2) return &.{};
+        const digests = try allocator.alloc(type_digest.Digest, found.len - 1);
+        for (digests, found[1..]) |*digest, reference| digest.* = reference.digest;
+        return digests;
     }
 
     /// Functions of the host take and return numbers.
@@ -476,7 +491,11 @@ fn parseTypeDigestSection(reader: *BinaryReader, module: *AotModule, allocator: 
             else => return error.InvalidSection,
         };
         if (reference.index >= count) return error.InvalidSection;
-        if (i > 0 and references[i - 1].order(reference.*) != .lt) return error.InvalidSection;
+        if (i > 0) switch (references[i - 1].order(reference.*)) {
+            .lt => {},
+            .eq => if (kind != .global) return error.InvalidSection,
+            .gt => return error.InvalidSection,
+        };
     }
     module.references = references;
 }

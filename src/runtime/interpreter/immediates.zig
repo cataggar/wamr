@@ -8,20 +8,17 @@
 const std = @import("std");
 const leb128 = @import("../../shared/utils/leb128.zig");
 const opcode = @import("opcode.zig");
+const type_digest = @import("../common/type_digest.zig");
 const ValType = @import("../common/types.zig").ValType;
 
 pub const Error = leb128.Error || error{ IllegalOpcode, InvalidValType };
 
-/// `Type.tidx` of a type that is not given by its index.
-pub const no_index: u32 = 0xFFFF_FFFF;
-/// `Type.tidx` of `nofunc` and `none`.
-pub const bottom_func: u32 = 0xFFFF_FFFE;
-/// `Type.tidx` of `noextern` and `noexn`.
-pub const bottom_extern: u32 = 0xFFFF_FFFD;
-/// `Type.tidx` of a reference that cannot be null, where `Type.vt` does not say so.
-pub const non_null: u32 = 0xFFFF_FFFC;
-/// The same for `noexn`.
-pub const non_null_bottom: u32 = 0xFFFF_FFFB;
+// `Type.tidx` of a type that is not given by its index.
+pub const no_index = type_digest.no_index;
+pub const bottom_func = type_digest.bottom_func;
+pub const bottom_extern = type_digest.bottom_extern;
+pub const non_null = type_digest.non_null;
+pub const non_null_bottom = type_digest.non_null_bottom;
 pub const first_reserved_index: u32 = 0xFFFF_FFF0;
 
 /// A value type. A reference to a type of the module has the `vt` of a function

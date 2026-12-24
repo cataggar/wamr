@@ -469,7 +469,18 @@ pub fn withTypeDigests(allocator: std.mem.Allocator, image: []u8, module: *const
     const Writer = struct {
         fn reference(list: *std.ArrayList(u8), gpa: std.mem.Allocator, owner: *const types.WasmModule, kind: types.ExternalKind, index: u32, type_index: u32) !void {
             const digest = type_digest.ofReference(owner, type_index);
-            if (type_digest.eql(digest, type_digest.none)) return;
+            if (!type_digest.eql(digest, type_digest.none)) try entry(list, gpa, kind, index, digest);
+        }
+
+        fn global(list: *std.ArrayList(u8), gpa: std.mem.Allocator, owner: *const types.WasmModule, index: u32, global_type: types.GlobalType) !void {
+            try reference(list, gpa, owner, .global, index, global_type.type_idx);
+            if (global_type.mutability == .mutable) return;
+            const supertypes = try type_digest.ofSupertypes(gpa, owner, global_type.type_idx);
+            defer gpa.free(supertypes);
+            for (supertypes) |digest| try entry(list, gpa, .global, index, digest);
+        }
+
+        fn entry(list: *std.ArrayList(u8), gpa: std.mem.Allocator, kind: types.ExternalKind, index: u32, digest: type_digest.Digest) !void {
             try list.append(gpa, @backingInt(kind));
             try appendU32Le(list, gpa, index);
             try list.appendSlice(gpa, &digest);
@@ -488,7 +499,7 @@ pub fn withTypeDigests(allocator: std.mem.Allocator, image: []u8, module: *const
         try Writer.reference(&payload, allocator, module, .global, globals, global.type_idx);
         globals += 1;
     }
-    for (module.globals, globals..) |global, i| try Writer.reference(&payload, allocator, module, .global, @intCast(i), global.global_type.type_idx);
+    for (module.globals, globals..) |global, i| try Writer.global(&payload, allocator, module, @intCast(i), global.global_type);
     try emitSection(allocator, &result, 16, payload.items);
     return result.toOwnedSlice(allocator);
 }

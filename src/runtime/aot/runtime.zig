@@ -5183,6 +5183,8 @@ fn allocateGlobals(
             .nonexternref => .{ .nonexternref = if (ginit.init_i64 == 0) null else @as(u32, @truncate(@as(u64, @bitCast(ginit.init_i64)) - 1)) },
             else => .{ .i64 = ginit.init_i64 },
         };
+        const supertypes = try module.supertypes(allocator, slot);
+        errdefer allocator.free(supertypes);
         const g = try globals_mod.create(slots[slot], storage, allocator);
         g.* = .{
             .global_type = .{
@@ -5190,6 +5192,7 @@ fn allocateGlobals(
                 .mutability = if (ginit.mutability != 0) .mutable else .immutable,
             },
             .reference = module.referenceDigest(.global, slot),
+            .supertypes = supertypes,
             .value = val,
             .storage = if (slots[slot].kind == .exported) storage else null,
         };

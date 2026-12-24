@@ -23,20 +23,21 @@ const Instance = struct {
 
     /// `imported` is the value of the only imported global, if there is one.
     fn init(self: *Instance, wat: []const u8, imported: ?types.Value) !void {
+        const value = imported orelse return self.link(wat, &.{});
+        const global = try allocator.create(types.GlobalInstance);
+        global.* = .{ .global_type = .{ .val_type = if (value == .i64) .i64 else .i32, .mutability = .immutable }, .value = value };
+        defer global.release(allocator);
+        return self.link(wat, &.{global});
+    }
+
+    fn link(self: *Instance, wat: []const u8, globals: []const ?*types.GlobalInstance) !void {
         const wasm = try assemble(wat);
         defer allocator.free(wasm);
         const cwasm = try compile.compileCoreWasm(allocator, wasm, .{});
         defer allocator.free(cwasm);
         self.module = try wamr.aot_loader.load(cwasm, allocator);
         errdefer wamr.aot_loader.unload(&self.module, allocator);
-        var overrides: [1]?*types.GlobalInstance = .{null};
-        if (imported) |value| {
-            const global = try allocator.create(types.GlobalInstance);
-            global.* = .{ .global_type = .{ .val_type = if (value == .i64) .i64 else .i32, .mutability = .immutable }, .value = value };
-            overrides[0] = global;
-        }
-        defer if (overrides[0]) |global| global.release(allocator);
-        self.inst = try wamr.aot_runtime.instantiateWithOverrides(&self.module, allocator, &.{}, &.{}, if (imported == null) &.{} else &overrides, &.{}, &.{});
+        self.inst = try wamr.aot_runtime.instantiateWithOverrides(&self.module, allocator, &.{}, &.{}, globals, &.{}, &.{});
         errdefer wamr.aot_runtime.destroy(self.inst);
         try wamr.aot_runtime.mapCodeExecutable(self.inst);
     }
@@ -91,6 +92,29 @@ test "elements from globals" {
         \\(global $a funcref (ref.func $seven)) (global $b funcref (global.get $a))
         \\(table $t 6 funcref) (elem (table $t) (i32.const 3) funcref (global.get $b) (ref.func $eight))
     , null);
+}
+
+test "an immutable global is imported as a supertype of its type" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    var exporter: Instance = undefined;
+    try exporter.init(
+        \\(module
+        \\  (type $super (sub (func (result i32)))) (type $middle (sub $super (func (result i32)))) (type $sub (sub $middle (func (result i32))))
+        \\  (func $f (type $sub) (i32.const 5)) (global (export "g") (ref $sub) (ref.func $f)))
+    , null);
+    defer exporter.deinit();
+    var importer: Instance = undefined;
+    try importer.link(
+        \\(module
+        \\  (type $super (sub (func (result i32)))) (import "a" "g" (global $g (ref $super)))
+        \\  (func (export "run") (param i32) (result i32) (call_ref $super (global.get $g))))
+    , exporter.inst.globals);
+    defer importer.deinit();
+    try std.testing.expectEqual(5, try importer.call(0));
+    var refused: Instance = undefined;
+    try std.testing.expectError(error.IncompatibleImport, refused.link(
+        \\(module (type $other (sub (func (result i64)))) (import "a" "g" (global (ref $other))))
+    , exporter.inst.globals));
 }
 
 test "declarative segments keep the numbers of later ones" {

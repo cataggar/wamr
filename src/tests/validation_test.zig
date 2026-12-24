@@ -4,6 +4,7 @@
 //! Part of the `trap_order_test.zig` binary.
 
 const std = @import("std");
+const wamr = @import("wamr");
 
 const expectModesPass = @import("trap_order_test.zig").expectModesPass;
 
@@ -371,6 +372,23 @@ test "an indirect call tells references to different types apart" {
     );
 }
 
+test "a module has at most 1,000,000 types" {
+    const starts = [_][]const u8{
+        &.{ 0xC1, 0x84, 0x3D },
+        &.{ 0x01, 0x4E, 0xC1, 0x84, 0x3D }, // in a group
+        &.{ 0x02, 0x4E, 0x01, 0x60, 0x00, 0x00, 0x4E, 0xC0, 0x84, 0x3D }, // in two groups
+    };
+    for (starts) |start| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const module = try arena.allocator().alloc(u8, 12 + (1 << 20));
+        @memset(module, 0);
+        @memcpy(module[0..12], "\x00asm\x01\x00\x00\x00\x01\x80\x80\x40"); // a type section of 2^20 bytes
+        @memcpy(module[12..][0..start.len], start);
+        try std.testing.expectError(error.TooManyTypes, wamr.loader.load(module, arena.allocator()));
+    }
+}
+
 test "imported functions are linked by their place among the imports" {
     try @import("trap_order_test.zig").expectScriptPasses("import-places",
         \\(module (func (export "one") (result i32) (i32.const 1)) (func (export "two") (param i64) (result i32) (i32.const 2)))
@@ -383,5 +401,45 @@ test "imported functions are linked by their place among the imports" {
         \\  (func (export "f") (result i32)
         \\    (call $print) (call $print_i32 (i32.const 7)) (i32.add (i32.mul (call $two (i64.const 5)) (i32.const 10)) (call $one))))
         \\(assert_return (invoke "f") (i32.const 21))
+    );
+}
+
+test "an immutable global is linked where a supertype of its type is declared" {
+    // For compiled code see initializers_test.zig.
+    try expectModesPass(&.{.interp}, std.testing.allocator, "global-subtypes",
+        \\(module
+        \\  (type $super (sub (func (result i32))))
+        \\  (type $middle (sub $super (func (result i32))))
+        \\  (type $sub (sub $middle (func (result i32))))
+        \\  (func $f (type $sub) (i32.const 5))
+        \\  (global (export "sub") (ref $sub) (ref.func $f))
+        \\  (global (export "variable") (mut (ref $sub)) (ref.func $f))
+        \\  (global (export "func") funcref (ref.func $f))
+        \\  (global (export "nofunc") nullfuncref (ref.null nofunc))
+        \\  (global (export "noextern") nullexternref (ref.null noextern))
+        \\  (global (export "i31") (ref i31) (ref.i31 (i32.const 7)))
+        \\  (global (export "none") nullref (ref.null none)))
+        \\(register "a")
+        \\(module
+        \\  (type $super (sub (func (result i32))))
+        \\  (import "a" "sub" (global $f (ref null $super)))
+        \\  (import "a" "sub" (global $any funcref))
+        \\  (import "a" "nofunc" (global $nofunc (ref null $super)))
+        \\  (import "a" "noextern" (global $noextern externref))
+        \\  (import "a" "i31" (global $i31 i31ref))
+        \\  (import "a" "none" (global $none i31ref))
+        \\  (func (export "number") (result i32) (i31.get_s (global.get $i31)))
+        \\  (func (export "no-number") (result i32) (i31.get_s (global.get $none)))
+        \\  (func (export "functions") (result i32) (i32.or (ref.is_null (global.get $f)) (ref.is_null (global.get $any))))
+        \\  (func (export "nulls") (result i32) (i32.and (ref.is_null (global.get $nofunc)) (ref.is_null (global.get $noextern)))))
+        \\(assert_return (invoke "functions") (i32.const 0))
+        \\(assert_return (invoke "nulls") (i32.const 1))
+        \\(assert_return (invoke "number") (i32.const 7))
+        \\(assert_trap (invoke "no-number") "null i31 reference")
+        \\(assert_unlinkable (module (import "a" "func" (global (ref func)))) "incompatible import type")
+        \\(assert_unlinkable (module (import "a" "nofunc" (global externref))) "incompatible import type")
+        \\(assert_unlinkable (module (type $super (sub (func (result i32)))) (import "a" "variable" (global (mut (ref $super))))) "incompatible import type")
+        \\(assert_unlinkable (module (type $other (sub (func (result i64)))) (import "a" "sub" (global (ref $other)))) "incompatible import type")
+        \\(assert_unlinkable (module (import "a" "i31" (global structref))) "incompatible import type")
     );
 }

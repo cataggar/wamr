@@ -697,9 +697,11 @@ fn initializeGlobals(module: *const types.WasmModule, allocator: std.mem.Allocat
     for (module.globals, 0..) |global, i| {
         const value = try evalInitExpr(global.init_expr, globals[0 .. import_count + i], inst);
         const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
+        errdefer allocator.destroy(g);
         g.* = .{
             .global_type = global.global_type,
             .reference = type_digest.ofReference(module, global.global_type.type_idx),
+            .supertypes = if (global.global_type.mutability == .mutable) &.{} else try type_digest.ofSupertypes(allocator, module, global.global_type.type_idx),
             .value = value,
         };
         // For ref_func globals, source_module will be set after inst is fully created

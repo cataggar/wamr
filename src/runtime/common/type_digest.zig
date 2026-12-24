@@ -19,7 +19,16 @@ pub const none: Digest = @splat(0);
 /// A member of a group: the kind of reference, then an index or a digest.
 const Reference = enum(u8) { abstract, own_group, other_group };
 
-const no_index: u32 = 0xFFFF_FFFF;
+/// Indices that do not name a type of the module but say more about a `ValType`.
+pub const no_index: u32 = 0xFFFF_FFFF;
+/// The type without a value but null: `nofunc` for functions, `none` for the others.
+pub const bottom_func: u32 = 0xFFFF_FFFE;
+/// `noextern` for `externref`, `noexn` for `exnref`.
+pub const bottom_extern: u32 = 0xFFFF_FFFD;
+/// A reference that is not null, for a `ValType` that does not say it.
+pub const non_null: u32 = 0xFFFF_FFFC;
+/// Both.
+pub const non_null_bottom: u32 = 0xFFFF_FFFB;
 
 /// Whether the parameters and results say all about a function type: it is
 /// final, in no group with others, and names no other type.
@@ -107,13 +116,28 @@ pub fn ofSignature(module: *const types.WasmModule, index: u32) Digest {
 
 /// The digest of what a reference refers to, `none` if its `ValType` is enough.
 pub fn ofReference(module: *const types.WasmModule, index: u32) Digest {
+    return if (index < module.type_digests.len) module.type_digests[index] else ofSpecial(index);
+}
+
+fn ofSpecial(index: u32) Digest {
     if (index == no_index) return none;
-    if (index < module.type_digests.len) return module.type_digests[index];
     var hash: Hash = .init(.{});
     updateReference(&hash, index, 0, 0, &.{});
     var digest = hash.finalResult();
     digest[0] = 0xFF;
     return digest;
+}
+
+/// The digests of the types that a type is declared below, the nearest first.
+pub fn ofSupertypes(allocator: std.mem.Allocator, module: *const types.WasmModule, index: u32) error{OutOfMemory}![]const Digest {
+    var supertypes: std.ArrayList(Digest) = .empty;
+    errdefer supertypes.deinit(allocator);
+    var next = index;
+    while (next < module.type_digests.len and module.types[next].supertype_idx < next) {
+        next = module.types[next].supertype_idx;
+        try supertypes.append(allocator, module.type_digests[next]);
+    }
+    return supertypes.toOwnedSlice(allocator);
 }
 
 /// The digest of the parameters of an exception, for the tag of its type.
@@ -149,15 +173,69 @@ fn limitsMatch(size: u64, max: ?u64, required: types.Limits) bool {
     return (max orelse return false) <= required_max;
 }
 
-/// Subtypes are accepted for immutable globals, as far as their digest tells.
+/// An immutable global can also have a subtype of the required type.
 pub fn globalMatches(global: *const types.GlobalInstance, required: types.GlobalType, reference: Digest) bool {
     const given = global.global_type;
     if (given.mutability != required.mutability) return false;
-    const same_reference = eql(global.reference, reference);
-    if (given.val_type == required.val_type and same_reference) return true;
-    if (given.mutability == .mutable or !given.val_type.isSubtypeOf(required.val_type)) return false;
-    return same_reference or (eql(reference, none) and global.reference[0] == 1 + @backingInt(FuncType.Kind.func));
+    if (given.val_type == required.val_type and eql(global.reference, reference)) return true;
+    if (given.mutability == .mutable or !given.val_type.isRef() or !required.val_type.isRef()) return false;
+    const wanted: Referent = .of(required.val_type, reference);
+    var actual: Referent = .of(given.val_type, global.reference);
+    if (wanted.accepts(actual)) return true;
+    for (global.supertypes) |supertype| {
+        actual.declared = supertype;
+        if (wanted.accepts(actual)) return true;
+    }
+    return false;
 }
+
+/// What a reference type of any module refers to.
+const Referent = struct {
+    /// The abstract type of it. For a declared type it is the one above.
+    heap: types.ValType,
+    /// The digest of a declared type, else `none`.
+    declared: Digest,
+    is_bottom: bool,
+    is_nullable: bool,
+
+    fn of(value_type: types.ValType, reference: Digest) Referent {
+        const nullable_type = value_type.toNullable();
+        if (reference[0] > 0 and reference[0] < 0xFF) return .{
+            .heap = switch (@as(FuncType.Kind, @fromBackingInt(@intCast(reference[0] - 1)))) {
+                .func => .funcref,
+                .struct_ => .structref,
+                .array => .arrayref,
+            },
+            .declared = reference,
+            .is_bottom = false,
+            .is_nullable = value_type == nullable_type,
+        };
+        const special = for ([_]u32{ bottom_func, bottom_extern, non_null, non_null_bottom }) |index| {
+            if (eql(reference, ofSpecial(index))) break index;
+        } else no_index;
+        return .{
+            .heap = nullable_type,
+            .declared = none,
+            .is_bottom = value_type == .nullref or special != no_index and special != non_null,
+            .is_nullable = value_type == nullable_type and special != non_null and special != non_null_bottom,
+        };
+    }
+
+    fn accepts(self: Referent, actual: Referent) bool {
+        if (actual.is_nullable and !self.is_nullable) return false;
+        if (actual.is_bottom) return hierarchy(actual.heap) == hierarchy(self.heap);
+        if (!eql(self.declared, none)) return eql(self.declared, actual.declared);
+        return !self.is_bottom and actual.heap.isSubtypeOf(self.heap);
+    }
+
+    /// Types of different hierarchies have no value in common.
+    fn hierarchy(heap: types.ValType) types.ValType {
+        return switch (heap) {
+            .funcref, .externref, .exnref => heap,
+            else => .anyref,
+        };
+    }
+};
 
 /// Whether a function of type `actual` of one module can be used as one of type
 /// `expected` of another: the types are the same, or one is declared below.
@@ -210,4 +288,73 @@ test "equivalent types of different modules have the same digest" {
     c.type_digests = try ofTypes(arena.allocator(), &c);
     try testing.expect(!functionMatches(&c, 0, &a, 0));
     try testing.expect(!std.mem.eql(u8, &c.type_digests[0], &c.type_digests[1]));
+}
+
+test "an immutable global can be imported as a supertype of its type" {
+    const testing = std.testing;
+    const Type = struct { types.ValType, Digest };
+    var func = none;
+    func[0] = 1 + @as(u8, @backingInt(FuncType.Kind.func));
+    var other_func = func;
+    other_func[1] = 1;
+    var structure = none;
+    structure[0] = 1 + @as(u8, @backingInt(FuncType.Kind.struct_));
+
+    const funcref: Type = .{ .funcref, none };
+    const some_func: Type = .{ .nonfuncref, none };
+    const nofunc: Type = .{ .funcref, ofSpecial(bottom_func) };
+    const externref: Type = .{ .externref, none };
+    const noextern: Type = .{ .externref, ofSpecial(bottom_extern) };
+    const exnref: Type = .{ .exnref, none };
+    const noexn: Type = .{ .exnref, ofSpecial(bottom_extern) };
+    const anyref: Type = .{ .anyref, none };
+    const eqref: Type = .{ .eqref, none };
+    const i31ref: Type = .{ .i31ref, none };
+    const some_i31: Type = .{ .i31ref, ofSpecial(non_null) };
+    const structref: Type = .{ .structref, none };
+    const nullref: Type = .{ .nullref, ofSpecial(bottom_func) };
+
+    const matching = [_][2]Type{
+        .{ some_func, funcref },                                                .{ nofunc, funcref },
+        .{ .{ .funcref, func }, funcref },                                      .{ .{ .nonfuncref, func }, some_func },
+        .{ nofunc, .{ .funcref, func } },                                       .{ .{ .nonfuncref, func }, .{ .funcref, func } },
+        .{ noextern, externref },                                               .{ .{ .nonexternref, none }, externref },
+        .{ noexn, exnref },                                                     .{ some_i31, i31ref },
+        .{ some_i31, eqref },                                                   .{ i31ref, anyref },
+        .{ nullref, i31ref },                                                   .{ nullref, anyref },
+        .{ nullref, .{ .funcref, structure } },                                 .{ .{ .funcref, structure }, structref },
+        .{ .{ .nonfuncref, structure }, .{ .structref, ofSpecial(non_null) } }, .{ .{ .funcref, structure }, eqref },
+    };
+    const different = [_][2]Type{
+        .{ funcref, some_func },               .{ funcref, nofunc },
+        .{ funcref, .{ .funcref, func } },     .{ .{ .funcref, func }, .{ .funcref, other_func } },
+        .{ .{ .funcref, func }, some_func },   .{ .{ .funcref, structure }, funcref },
+        .{ nofunc, externref },                .{ nofunc, anyref },
+        .{ nofunc, some_func },                .{ nofunc, .{ .funcref, structure } },
+        .{ noextern, exnref },                 .{ externref, noextern },
+        .{ noexn, externref },                 .{ i31ref, some_i31 },
+        .{ i31ref, structref },                .{ anyref, eqref },
+        .{ nullref, some_i31 },                .{ nullref, funcref },
+        .{ nullref, .{ .funcref, func } },     .{ .{ .funcref, structure }, i31ref },
+        .{ .{ .i32, none }, .{ .i64, none } }, .{ .{ .i32, none }, funcref },
+    };
+    // One type is declared below another.
+    var below: types.GlobalInstance = .{ .global_type = .{ .val_type = .nonfuncref, .mutability = .immutable }, .value = .{ .i32 = 0 }, .reference = other_func, .supertypes = &.{ structure, func } };
+    try testing.expect(globalMatches(&below, .{ .val_type = .funcref, .mutability = .immutable }, func));
+    below.global_type.val_type = .funcref;
+    try testing.expect(!globalMatches(&below, .{ .val_type = .nonfuncref, .mutability = .immutable }, func));
+    below.global_type.mutability = .mutable;
+    try testing.expect(!globalMatches(&below, .{ .val_type = .funcref, .mutability = .mutable }, func));
+
+    for ([_][]const [2]Type{ &matching, &different }, [_]bool{ true, false }) |pairs, expected| {
+        for (pairs, 0..) |pair, i| {
+            errdefer std.debug.print("pair {d} of {}\n", .{ i, expected });
+            const given, const required = pair;
+            var global: types.GlobalInstance = .{ .global_type = .{ .val_type = given[0], .mutability = .immutable }, .value = .{ .i32 = 0 }, .reference = given[1] };
+            try testing.expectEqual(expected, globalMatches(&global, .{ .val_type = required[0], .mutability = .immutable }, required[1]));
+            global.global_type.mutability = .mutable;
+            try testing.expect(!globalMatches(&global, .{ .val_type = required[0], .mutability = .mutable }, required[1]));
+            try testing.expect(globalMatches(&global, global.global_type, given[1]));
+        }
+    }
 }
