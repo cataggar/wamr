@@ -1,4 +1,5 @@
 ;; "poll" waits for three timers, of which only the second one is due.
+;; "poll-nothing" passes an empty list, which has to trap.
 (component
   (import "wasi:io/poll@0.2.6" (instance $poll
     (export "pollable" (type $P (sub resource)))
@@ -25,7 +26,11 @@
       (i32.store (i32.const 4) (call $sub (i64.const 0)))
       (i32.store (i32.const 8) (call $sub (i64.const 60000000000)))
       (call $poll (i32.const 0) (i32.const 3) (i32.const 64))
-      (i32.add (i32.mul (i32.const 10) (i32.load (i32.const 68))) (i32.load (i32.load (i32.const 64))))))
+      (i32.add (i32.mul (i32.const 10) (i32.load (i32.const 68))) (i32.load (i32.load (i32.const 64)))))
+    (func (export "poll-nothing") (result i32)
+      (call $poll (i32.const 0) (i32.const 0) (i32.const 64))
+      (i32.load (i32.const 68))))
   (core instance $i (instantiate $M (with "l" (instance $l)) (with "" (instance
     (export "poll" (func $list)) (export "sub" (func $sub))))))
-  (func (export "poll") (result u32) (canon lift (core func $i "poll"))))
+  (func (export "poll") (result u32) (canon lift (core func $i "poll")))
+  (func (export "poll-nothing") (result u32) (canon lift (core func $i "poll-nothing"))))

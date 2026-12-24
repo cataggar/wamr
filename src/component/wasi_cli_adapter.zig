@@ -10972,9 +10972,8 @@ pub const WasiCliAdapter = struct {
         const handles = try self.readPollableHandlesFromArg(ci, args[0], allocator);
         defer allocator.free(handles);
 
-        if (handles.len > 0) {
-            try self.blockUntilAnyReady(handles);
-        }
+        if (handles.len == 0) return error.EmptyPollList;
+        try self.blockUntilAnyReady(handles);
         const ready = try self.readyPollableIndices(handles, allocator);
         defer allocator.free(ready);
         results[0] = try lowerReadyIndexList(ci, ready, allocator);

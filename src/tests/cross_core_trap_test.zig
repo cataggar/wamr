@@ -600,6 +600,7 @@ test "poll waits for the pollables in the list" {
         try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
         try fixture.inst.linkImports(providers);
         try std.testing.expectEqual(11, try fixture.call("poll"));
+        try std.testing.expectError(error.TrapInCoreFunction, fixture.call("poll-nothing"));
     }
 }
 
