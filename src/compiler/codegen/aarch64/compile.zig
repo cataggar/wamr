@@ -706,7 +706,7 @@ pub const FuncCompileCtx = struct {
     /// `null` retains the legacy hand-built IR fallback; a present slice,
     /// including an empty one, is authoritative and bounds-checked.
     global_types: ?[]const ir.IrType = null,
-    global_offsets: ?[]const u32 = null,
+    global_offsets: ?[]const ir.GlobalSlot = null,
     /// Wasm function type table and module funcidx → typeidx map. Missing
     /// entries are tolerated for hand-built IR tests; call lowering then falls
     /// back to per-vreg definition types.
@@ -927,7 +927,7 @@ pub fn compileFunctionWithGlobalOffsetsPublic(
     func: *const ir.IrFunction,
     import_count: u32,
     global_types: ?[]const ir.IrType,
-    global_offsets: ?[]const u32,
+    global_offsets: ?[]const ir.GlobalSlot,
     result_types: []const ir.IrType,
     has_memory64: bool,
     has_shared_memory: bool,
@@ -952,7 +952,7 @@ pub fn compileFunctionWithSandboxOptionsPublic(
     func: *const ir.IrFunction,
     import_count: u32,
     global_types: ?[]const ir.IrType,
-    global_offsets: ?[]const u32,
+    global_offsets: ?[]const ir.GlobalSlot,
     result_types: []const ir.IrType,
     has_memory64: bool,
     has_shared_memory: bool,
@@ -9574,17 +9574,30 @@ fn globalTypeAt(fctx: *const FuncCompileCtx, idx: u32, fallback: ir.IrType) !ir.
     return fallback;
 }
 
-fn globalByteOffset(fctx: *const FuncCompileCtx, idx: u32) !u32 {
+fn globalSlot(fctx: *const FuncCompileCtx, idx: u32) !ir.GlobalSlot {
     const i: usize = @intCast(idx);
     if ((fctx.global_types == null) != (fctx.global_offsets == null))
         return error.InvalidGlobalMetadata;
-    if (fctx.global_offsets) |offsets| {
-        if (offsets.len != fctx.global_types.?.len) return error.InvalidGlobalMetadata;
-        if (i >= offsets.len) return error.GlobalIndexOutOfRange;
-        return offsets[i];
+    if (fctx.global_offsets) |slots| {
+        if (slots.len != fctx.global_types.?.len) return error.InvalidGlobalMetadata;
+        if (i >= slots.len) return error.GlobalIndexOutOfRange;
+        return slots[i];
     }
-    if (idx > std.math.maxInt(u32) / 8) return error.GlobalIndexOutOfRange;
-    return idx * 8;
+    return .{ .words = std.math.cast(u29, idx) orelse return error.GlobalIndexOutOfRange };
+}
+
+/// Load the address of a global into tmp0, and return the offset that is left.
+fn emitGlobalAddress(code: *emit.CodeBuffer, fctx: *const FuncCompileCtx, idx: u32, scratch: emit.Reg) !u32 {
+    const slot = try globalSlot(fctx, idx);
+    try code.ldrImm(RegMap.tmp0, .x19, vmctx_globals_slot);
+    if (slot.kind != .address) return slot.offset();
+    if (slot.words <= 0xFFF) {
+        try code.ldrImm(RegMap.tmp0, RegMap.tmp0, @intCast(slot.words));
+    } else {
+        try addGlobalByteOffset(code, RegMap.tmp0, slot.offset(), scratch);
+        try code.ldrImm(RegMap.tmp0, RegMap.tmp0, 0);
+    }
+    return 0;
 }
 
 fn addGlobalByteOffset(code: *emit.CodeBuffer, base: emit.Reg, offset: u32, scratch: emit.Reg) !void {
@@ -9612,17 +9625,15 @@ fn emitGlobalGet(
 ) !void {
     const dest = inst.dest orelse return;
     const ty = try globalTypeAt(fctx, idx, inst.type);
-    const byte_offset = try globalByteOffset(fctx, idx);
     if (ty == .v128) {
         const vt = try v128_cache.defineFresh(code, v128_map, dest, null);
-        try code.ldrImm(RegMap.tmp0, .x19, vmctx_globals_slot);
+        const byte_offset = try emitGlobalAddress(code, fctx, idx, RegMap.tmp1);
         try addGlobalByteOffset(code, RegMap.tmp0, byte_offset, RegMap.tmp1);
         try code.ldrQ(vt, RegMap.tmp0);
         return;
     }
 
-    // tmp0 = globals_base
-    try code.ldrImm(RegMap.tmp0, .x19, vmctx_globals_slot);
+    const byte_offset = try emitGlobalAddress(code, fctx, idx, RegMap.tmp1);
 
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
     const is32 = (ty == .i32 or ty == .f32);
@@ -9649,24 +9660,22 @@ fn emitGlobalSet(
 ) !void {
     const val_ty = vregTypeKnown(fctx, gs.val) orelse inst.type;
     const ty = try globalTypeAt(fctx, gs.idx, val_ty);
-    const byte_offset = try globalByteOffset(fctx, gs.idx);
     if (ty == .v128) {
         const vt = try v128_cache.ensure(code, v128_map, gs.val, null);
-        try code.ldrImm(RegMap.tmp0, .x19, vmctx_globals_slot);
+        const byte_offset = try emitGlobalAddress(code, fctx, gs.idx, RegMap.tmp1);
         try addGlobalByteOffset(code, RegMap.tmp0, byte_offset, RegMap.tmp1);
         try code.strQ(vt, RegMap.tmp0);
         return;
     }
 
     const val_r = try useInto(code, reg_map, gs.val, RegMap.tmp1);
-    // tmp0 = globals_base
-    try code.ldrImm(RegMap.tmp0, .x19, vmctx_globals_slot);
+    const scratch = if (val_r == RegMap.tmp1) RegMap.tmp2 else RegMap.tmp1;
+    const byte_offset = try emitGlobalAddress(code, fctx, gs.idx, scratch);
     // Scalar/reference globals use 8-byte slots. i32/f32 consumers read the
     // low 32 bits, matching the pre-v128 layout and preserving old behaviour.
     if (byte_offset % 8 == 0 and byte_offset / 8 <= 0xFFF) {
         try code.strImm(val_r, RegMap.tmp0, @intCast(byte_offset / 8));
     } else {
-        const scratch = if (val_r == RegMap.tmp1) RegMap.tmp2 else RegMap.tmp1;
         try addGlobalByteOffset(code, RegMap.tmp0, byte_offset, scratch);
         try code.strImm(val_r, RegMap.tmp0, 0);
     }
@@ -14071,7 +14080,7 @@ test "compileFunction: v128 global_get/global_set emit Q loads and stores" {
     try block.append(.{ .op = .{ .ret = null } });
 
     const global_types = [_]ir.IrType{ .i32, .v128, .i64, .v128 };
-    const global_offsets = [_]u32{ 0, 16, 32, 48 };
+    const global_offsets = [_]ir.GlobalSlot{ .private(0), .private(16), .private(32), .private(48) };
     const code = try compileFunctionImpl(&func, .{
         .allocator = allocator,
         .global_types = &global_types,
@@ -14127,7 +14136,7 @@ test "compileFunction: present global metadata rejects out-of-range set" {
         compileFunctionImpl(&func, .{
             .allocator = allocator,
             .global_types = &.{.i32},
-            .global_offsets = &.{0},
+            .global_offsets = &.{.private(0)},
         }, allocator),
     );
 }
@@ -14147,7 +14156,7 @@ test "compileFunction: global_get rejects declared type mismatch" {
         compileFunctionImpl(&func, .{
             .allocator = allocator,
             .global_types = &.{.v128},
-            .global_offsets = &.{0},
+            .global_offsets = &.{.private(0)},
         }, allocator),
     );
 }
@@ -14168,7 +14177,7 @@ test "compileFunction: global_set rejects source type mismatch" {
         compileFunctionImpl(&func, .{
             .allocator = allocator,
             .global_types = &.{.i64},
-            .global_offsets = &.{0},
+            .global_offsets = &.{.private(0)},
         }, allocator),
     );
 }

@@ -242,7 +242,7 @@ pub const component_version: u32 = 0x0001_000d;
 pub const aot_magic: u32 = 0x746f6100; // "\0aot"
 
 /// AOT format version
-pub const aot_version: u32 = 12;
+pub const aot_version: u32 = 13;
 
 test "ValType: numeric classification" {
     try std.testing.expect(ValType.i32.isNumeric());
@@ -1251,28 +1251,9 @@ pub const TableInstance = struct {
     }
 };
 
-/// Runtime global instance
-pub const GlobalInstance = struct {
-    global_type: GlobalType,
-    value: Value,
-    owned: bool = true,
-    ref_count: stable_resource.ConditionalLifetimeRefCount =
-        stable_resource.ConditionalLifetimeRefCount.init(1),
-    /// For funcref globals: the module instance that owns the referenced function
-    source_module: ?*ModuleInstance = null,
-
-    pub fn retain(self: *GlobalInstance) void {
-        self.ref_count.retain();
-    }
-
-    pub fn release(self: *GlobalInstance, allocator: std.mem.Allocator) void {
-        if (self.ref_count.release()) allocator.destroy(self);
-    }
-
-    pub fn referenceCount(self: *const GlobalInstance) usize {
-        return self.ref_count.count();
-    }
-};
+pub const GlobalInstance = @import("global_instance.zig").GlobalInstance;
+pub const GlobalStorage = @import("global_instance.zig").GlobalStorage;
+pub const earlierImport = @import("global_instance.zig").earlierImport;
 
 /// Tag instance (identity via pointer equality).
 pub const TagInstance = struct {
@@ -1456,7 +1437,7 @@ pub const ModuleInstance = struct {
             if (inst.memories.len > 0) allocator.free(inst.memories);
             for (inst.tables) |table| table.release(allocator);
             if (inst.tables.len > 0) allocator.free(inst.tables);
-            for (inst.globals[0..globals_initialized]) |global| allocator.destroy(global);
+            for (inst.globals[0..globals_initialized]) |global| global.release(allocator);
             if (inst.globals.len > 0) allocator.free(inst.globals);
             if (inst.dropped_elems.len > 0) allocator.free(inst.dropped_elems);
             if (inst.dropped_data.len > 0) allocator.free(inst.dropped_data);
@@ -1490,6 +1471,12 @@ pub const ModuleInstance = struct {
         if (self.globals.len > 0) {
             inst.globals = try allocator.alloc(*GlobalInstance, self.globals.len);
             for (self.globals, 0..) |g, i| {
+                if (earlierImport(self.globals, self.module.import_global_count, i)) |first| {
+                    inst.globals[first].retain();
+                    inst.globals[i] = inst.globals[first];
+                    globals_initialized += 1;
+                    continue;
+                }
                 const clone = try allocator.create(GlobalInstance);
                 clone.* = .{
                     .global_type = g.global_type,
@@ -1541,7 +1528,7 @@ pub const ModuleInstance = struct {
         if (self.memories.len > 0) allocator.free(self.memories);
         for (self.tables) |table| table.release(allocator);
         if (self.tables.len > 0) allocator.free(self.tables);
-        for (self.globals) |global| allocator.destroy(global);
+        for (self.globals) |global| global.release(allocator);
         if (self.globals.len > 0) allocator.free(self.globals);
         if (self.dropped_elems.len > 0) allocator.free(self.dropped_elems);
         if (self.dropped_data.len > 0) allocator.free(self.dropped_data);
@@ -1771,6 +1758,21 @@ test "cloneForThread rolls back shared resource retains on allocation failure" {
     try std.testing.expectEqual(@as(usize, 1), memory.referenceCount());
     try std.testing.expectEqual(@as(usize, 1), table.referenceCount());
     try std.testing.expectEqual(@as(usize, 2), process_tracker.refs);
+}
+
+test "cloneForThread keeps two imports of one global together" {
+    const allocator = std.testing.allocator;
+    const module = WasmModule{ .import_global_count = 3 };
+    var once = GlobalInstance{ .global_type = .{ .val_type = .i32, .mutability = .mutable }, .value = .{ .i32 = 7 } };
+    var twice = once;
+    var globals = [_]*GlobalInstance{ &twice, &once, &twice };
+    const parent = ModuleInstance{ .module = &module, .memories = &.{}, .tables = &.{}, .globals = &globals, .allocator = allocator };
+    const clone = try parent.cloneForThread(allocator);
+    defer clone.destroyThreadClone();
+    clone.globals[0].value.i32 = 42;
+    try std.testing.expectEqual(42, clone.globals[2].value.i32);
+    try std.testing.expectEqual(7, clone.globals[1].value.i32);
+    try std.testing.expectEqual(7, twice.value.i32);
 }
 
 test "cloneForThread copies mutable segment state" {

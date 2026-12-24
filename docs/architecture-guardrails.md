@@ -24,7 +24,7 @@ flowchart BT
   runtime-common --> platform & shared
   runtime-interpreter & runtime-aot --> runtime-common
   wasi --> runtime-interpreter
-  compiler-ir --> compiler-support & config
+  compiler-ir --> compiler-support & shared
   compiler-codegen --> compiler-ir
   compiler-aarch64 --> compiler-codegen
   compiler-x86_64 --> compiler-codegen & runtime-aot

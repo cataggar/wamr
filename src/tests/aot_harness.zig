@@ -238,7 +238,6 @@ pub const Harness = struct {
     /// VmCtx that other instances' calls into this one run with, see
     /// `publicFuncPtr`. Built once after full initialization.
     persistent_vmctx: ?*aot_runtime.VmCtx = null,
-    persistent_globals: ?[]u128 = null,
     /// Executable trampoline stubs (mmap'd). Each stub loads
     /// persistent_vmctx into param_regs[0] and jumps to the real func.
     trampoline_pages: ?[*]u8 = null,
@@ -553,7 +552,6 @@ pub const Harness = struct {
         if (self.trampoline_pages) |pages| {
             platform.munmap(pages, self.trampoline_size);
         }
-        if (self.persistent_globals) |g| allocator.free(g);
         if (self.persistent_vmctx) |v| allocator.destroy(v);
         g_osr_transfers += self.inst.tiering.osr.transfers.load(.acquire);
         g_osr_failed += self.inst.tiering.osr.failed.load(.acquire);
@@ -580,13 +578,7 @@ pub const Harness = struct {
             vmctx.memory_max_size = if (inst.memories[0].shared_control) |control| control.reserved_bytes else inst.memories[0].data.len;
             vmctx.memory_pages = inst.memories[0].pageCount();
         }
-        const globals_buf = allocator.alloc(u128, aot_runtime.globalStorageWordCount(inst)) catch {
-            allocator.destroy(vmctx);
-            return;
-        };
-        const globals_bytes = std.mem.sliceAsBytes(globals_buf);
-        aot_runtime.writeGlobalsToStorage(inst, globals_bytes);
-        vmctx.globals_ptr = @intFromPtr(globals_bytes.ptr);
+        vmctx.globals_ptr = @intFromPtr(inst.globals_storage.ptr);
         vmctx.globals_count = @intCast(inst.globals.len);
         if (inst.host_functions.len > 0) {
             vmctx.host_functions_ptr = @intFromPtr(inst.host_functions.ptr);
@@ -626,7 +618,6 @@ pub const Harness = struct {
             vmctx.ptr_to_sig_len = @intCast(inst.ptr_to_sig.len);
         }
         self.persistent_vmctx = vmctx;
-        self.persistent_globals = globals_buf;
     }
 
     /// Address at which other instances call function `func_idx`, or null if it
@@ -708,7 +699,7 @@ pub const Harness = struct {
         for (self.wasm_module.exports) |exp| {
             if (exp.kind == .global and std.mem.eql(u8, exp.name, name)) {
                 if (exp.index >= self.inst.globals.len) return null;
-                return self.inst.globals[exp.index].value;
+                return aot_runtime.globals_mod.get(self.inst, exp.index);
             }
         }
         return null;

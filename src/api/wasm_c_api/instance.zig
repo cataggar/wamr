@@ -988,7 +988,7 @@ pub export fn wasm_instance_exports(
                 const ext_opt: ?*c.WasmExtern = switch (exp.kind) {
                     .function => if (inst.createExportedFunc(exp.index)) |f| @ptrCast(f) else null,
                     .global => if (exp.index < ii.globals.len)
-                        if (externs.GlobalObj.wrapCore(inst.store, ii.globals[exp.index], inst, null)) |g| @ptrCast(g) else null
+                        if (externs.GlobalObj.wrapCore(inst.store, ii.globals[exp.index], inst)) |g| @ptrCast(g) else null
                     else
                         null,
                     .table => if (exp.index < ii.tables.len)
@@ -1019,7 +1019,7 @@ pub export fn wasm_instance_exports(
                 const ext_opt: ?*c.WasmExtern = switch (exp.kind) {
                     .function => if (inst.createExportedFunc(exp.index)) |f| @ptrCast(f) else null,
                     .global => if (exp.index < ai.globals.len)
-                        if (externs.GlobalObj.wrapCore(inst.store, ai.globals[exp.index], inst, exp.index)) |g| @ptrCast(g) else null
+                        if (externs.GlobalObj.wrapCore(inst.store, ai.globals[exp.index], inst)) |g| @ptrCast(g) else null
                     else
                         null,
                     .table => if (exp.index < ai.tables.len)

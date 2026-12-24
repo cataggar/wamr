@@ -191,46 +191,11 @@ pub fn rawU64ToWasmVal(
 // GlobalObj
 // ---------------------------------------------------------------------------
 
-fn lockAotGlobals(inst: *aot_runtime.AotInstance) void {
-    while (inst.globals_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
-}
-
-fn unlockAotGlobals(inst: *aot_runtime.AotInstance) void {
-    inst.globals_lock.store(0, .release);
-}
-
-fn aotGlobalOffset(inst: *const aot_runtime.AotInstance, idx: usize) ?usize {
-    if (idx < inst.global_offsets.len) return inst.global_offsets[idx];
-    const off = idx * 8;
-    if (off + 8 <= inst.global_storage_size) return off;
-    return null;
-}
-
-/// Mirror `runtime.zig:globalValueFromI64`: decode AOT `funcref`/`nonfuncref`
-/// native code pointers via `inst.funcptrs` lookup (NOT `raw - 1`).
-fn decodeAotGlobalSlot(aot_inst: *const aot_runtime.AotInstance, vt: core_types.ValType, raw_i64: i64) core_types.Value {
-    const raw_u64: u64 = @bitCast(raw_i64);
-    return switch (vt) {
-        .i32 => .{ .i32 = @bitCast(@as(u32, @truncate(raw_u64))) },
-        .i64 => .{ .i64 = raw_i64 },
-        .f32 => .{ .f32 = @bitCast(@as(u32, @truncate(raw_u64))) },
-        .f64 => .{ .f64 = @bitCast(raw_u64) },
-        .externref => .{ .externref = if (raw_u64 <= 1) null else @truncate(raw_u64 - 1) },
-        .nonexternref => .{ .nonexternref = if (raw_u64 <= 1) null else @truncate(raw_u64 - 1) },
-        .funcref => .{ .funcref = aot_runtime.findFuncIndex(aot_inst, raw_u64) },
-        .nonfuncref => .{ .nonfuncref = aot_runtime.findFuncIndex(aot_inst, raw_u64) },
-        else => .{ .i64 = raw_i64 },
-    };
-}
-
 pub const GlobalObj = struct {
     header: c.RefHeader,
     store: *engine.StoreObj,
     core_global: *core_types.GlobalInstance,
     owner_instance: ?*instance_mod.InstanceObj = null,
-    aot_global_idx: ?usize = null,
     /// Retains a C `wasm_ref_t*` directly when holding a reference value so
     /// standalone funcref/externref globals preserve exact C ref identity.
     ref_value: ?*c.WasmRef = null,
@@ -253,7 +218,6 @@ pub const GlobalObj = struct {
         store: *engine.StoreObj,
         core_global: *core_types.GlobalInstance,
         owner_instance: ?*instance_mod.InstanceObj,
-        aot_global_idx: ?usize,
     ) ?*GlobalObj {
         const obj = alloc().create(GlobalObj) catch return null;
         core_global.retain();
@@ -263,7 +227,6 @@ pub const GlobalObj = struct {
             .store = store,
             .core_global = core_global,
             .owner_instance = owner_instance,
-            .aot_global_idx = aot_global_idx,
         };
         return obj;
     }
@@ -282,121 +245,26 @@ pub const GlobalObj = struct {
         return @fieldParentPtr("header", hdr);
     }
 
-    /// Read ONLY this global's live slot from `AotInstance.globals_storage`
-    /// while an AOT call is active, leaving all other globals untouched.
-    fn syncFromAotIfActive(self: *const GlobalObj) void {
+    /// Numbers have one place for all instances and the host. Compiled code has its own
+    /// form of a reference, which `update` converts.
+    fn convertReference(self: *const GlobalObj, comptime update: fn (*const aot_runtime.AotInstance, *core_types.GlobalInstance) void) void {
         if (comptime !config.aot) return;
-        if (aot_runtime.currentActiveInstance()) |active_inst| {
-            if (self.syncFromAotInstanceIfActiveByCore(active_inst)) return;
-        }
-        if (self.owner_instance) |inst| {
-            if (self.syncFromAotInstanceIfActive(inst, self.aot_global_idx)) return;
-        }
-        var ordinal: usize = 0;
-        while (self.store.aotGlobalBindingAt(self.core_global, ordinal)) |inst| : (ordinal += 1) {
-            if (self.owner_instance == inst) continue;
-            if (self.syncFromAotInstanceIfActive(inst, null)) return;
-        }
+        if (!self.core_global.global_type.val_type.isRef()) return;
+        const inst = self.compiledUser() orelse return;
+        update(inst, self.core_global);
     }
 
-    fn syncFromAotInstanceIfActiveByCore(
-        self: *const GlobalObj,
-        aot_inst: *aot_runtime.AotInstance,
-    ) bool {
-        for (aot_inst.globals, 0..) |global, i| {
-            if (global == self.core_global) {
-                return self.syncFromAotStorageIfActive(aot_inst, i);
-            }
+    /// An instance with compiled code that uses the global. The one that runs, or else
+    /// the one that defines the global, knows best which function it refers to.
+    fn compiledUser(self: *const GlobalObj) ?*const aot_runtime.AotInstance {
+        if (aot_runtime.currentActiveInstance()) |active| {
+            if (std.mem.indexOfScalar(*core_types.GlobalInstance, active.globals, self.core_global) != null) return active;
         }
-        return false;
-    }
-
-    fn syncFromAotInstanceIfActive(
-        self: *const GlobalObj,
-        inst: *instance_mod.InstanceObj,
-        known_global_idx: ?usize,
-    ) bool {
-        const aot_inst = inst.aot_inst orelse return false;
-        const gidx = known_global_idx orelse blk: {
-            for (aot_inst.globals, 0..) |global, i| {
-                if (global == self.core_global) break :blk i;
-            }
-            return false;
-        };
-        return self.syncFromAotStorageIfActive(aot_inst, gidx);
-    }
-
-    fn syncFromAotStorageIfActive(
-        self: *const GlobalObj,
-        aot_inst: *aot_runtime.AotInstance,
-        gidx: usize,
-    ) bool {
-        lockAotGlobals(aot_inst);
-        defer unlockAotGlobals(aot_inst);
-
-        if (aot_inst.globals_active_calls == 0 or aot_inst.globals_storage.len == 0) return false;
-        const wc = aot_runtime.globalStorageWordCount(aot_inst);
-        if (wc == 0 or wc > aot_inst.globals_storage.len) return false;
-        const storage = std.mem.sliceAsBytes(aot_inst.globals_storage[0..wc]);
-        const off = aotGlobalOffset(aot_inst, gidx) orelse return false;
-        const vt = self.core_global.global_type.val_type;
-        if (vt == .v128) {
-            if (off + 16 <= storage.len) {
-                self.core_global.value = .{ .v128 = std.mem.readInt(u128, storage[off..][0..16], .little) };
-                return true;
-            }
-        } else if (off + 8 <= storage.len) {
-            const raw = std.mem.readInt(i64, storage[off..][0..8], .little);
-            self.core_global.value = decodeAotGlobalSlot(aot_inst, vt, raw);
-            return true;
-        }
-        return false;
-    }
-
-    /// Write ONLY this global's slot into `AotInstance.globals_storage` while
-    /// an AOT call is active (never clobbering sibling in-flight globals).
-    fn syncToAotIfActive(self: *GlobalObj) void {
-        if (comptime !config.aot) return;
-        if (self.owner_instance) |inst| {
-            if (inst.aot_inst) |aot_inst| {
-                if (self.aot_global_idx) |gidx| {
-                    writeSingleGlobalSlot(aot_inst, gidx, self.core_global.value);
-                }
-            }
-        }
-        self.store.state_mutex.lock();
-        defer self.store.state_mutex.unlock();
-        for (self.store.live_aot_instances.items) |inst| {
-            if (self.owner_instance != null and inst == self.owner_instance.?) continue;
-            const aot_inst = inst.aot_inst orelse continue;
-            for (aot_inst.globals, 0..) |candidate, gidx| {
-                if (candidate == self.core_global) {
-                    writeSingleGlobalSlot(aot_inst, gidx, self.core_global.value);
-                }
-            }
-        }
+        if (self.owner_instance) |inst| if (inst.aot_inst) |owner| return owner;
+        const inst = self.store.aotGlobalBindingAt(self.core_global, 0) orelse return null;
+        return inst.aot_inst;
     }
 };
-
-fn writeSingleGlobalSlot(aot_inst: *aot_runtime.AotInstance, gidx: usize, val: core_types.Value) void {
-    lockAotGlobals(aot_inst);
-    defer unlockAotGlobals(aot_inst);
-    if (aot_inst.globals_active_calls == 0 or aot_inst.globals_storage.len == 0) return;
-    const wc = aot_runtime.globalStorageWordCount(aot_inst);
-    if (wc == 0 or wc > aot_inst.globals_storage.len) return;
-    const storage = std.mem.sliceAsBytes(aot_inst.globals_storage[0..wc]);
-    const off = aotGlobalOffset(aot_inst, gidx) orelse return;
-    switch (val) {
-        .v128 => |x| {
-            if (off + 16 <= storage.len) std.mem.writeInt(u128, storage[off..][0..16], x, .little);
-        },
-        else => {
-            if (off + 8 <= storage.len) {
-                std.mem.writeInt(i64, storage[off..][0..8], aot_runtime.globalValueToI64(aot_inst, val), .little);
-            }
-        },
-    }
-}
 
 // ---------------------------------------------------------------------------
 // TableObj & AOT table vmctx refresh helpers
@@ -824,7 +692,7 @@ pub export fn wasm_global_new(
         .owned = true,
         .source_module = source_mod,
     };
-    const obj = GlobalObj.wrapCore(store, cg, null, null) orelse {
+    const obj = GlobalObj.wrapCore(store, cg, null) orelse {
         cg.release(alloc());
         return null;
     };
@@ -845,7 +713,7 @@ pub export fn wasm_global_get(g_ptr: ?*const c.WasmGlobal, out: ?*c.WasmVal) cal
     const dst = out orelse return;
     dst.* = .{};
     const obj = GlobalObj.fromCConst(g_ptr) orelse return;
-    obj.syncFromAotIfActive();
+    obj.convertReference(aot_runtime.globals_mod.fromNative);
     const vt = obj.core_global.global_type.val_type;
     if (vt.isFuncRef() and obj.owner_instance == null) {
         if (obj.ref_value) |r| {
@@ -925,7 +793,7 @@ pub export fn wasm_global_set(g_ptr: ?*c.WasmGlobal, val_ptr: ?*const c.WasmVal)
         if (obj.ref_value) |old| refs.refDelete(old);
         obj.ref_value = if (val.of.ref) |r| @ptrCast(refs.refCopy(r)) else null;
     }
-    obj.syncToAotIfActive();
+    obj.convertReference(aot_runtime.globals_mod.toNative);
 }
 
 // ---------------------------------------------------------------------------

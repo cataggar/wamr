@@ -10,6 +10,7 @@ const threads_feature = @import("../threads_feature.zig");
 const core_types = @import("../runtime/common/types.zig");
 const core_loader = @import("../runtime/interpreter/loader.zig");
 const aot_runtime = @import("../runtime/aot/runtime.zig");
+const GlobalSlot = @import("../runtime/common/global_slots.zig").GlobalSlot;
 const baseline_x86_64 = @import("../compiler/baseline/x86_64.zig");
 const baseline_osr = @import("../compiler/baseline/osr_entry.zig");
 const baseline_stack = @import("../compiler/baseline/x86_64_stack.zig");
@@ -241,7 +242,7 @@ const SsaCompileMetadata = struct {
 fn compileSingleFunctionSsa(
     module: *const core_types.WasmModule,
     local_idx: u32,
-    global_offsets: []const u32,
+    global_offsets: []const GlobalSlot,
     preset: passes.PassPreset,
     verify_mode: verifier.VerifyMode,
     local_call_lowering: x86_64_compile.LocalCallLowering,
@@ -272,7 +273,7 @@ fn compileFunctionSsa(
     module: *const core_types.WasmModule,
     func: *const core_types.WasmFunction,
     local_idx: u32,
-    global_offsets: []const u32,
+    global_offsets: []const GlobalSlot,
     preset: passes.PassPreset,
     verify_mode: verifier.VerifyMode,
     local_call_lowering: x86_64_compile.LocalCallLowering,
@@ -469,13 +470,13 @@ pub const TieringDriver = struct {
     tier0_mutex: platform.Mutex = .init,
     tier0_arena: ?std.heap.ArenaAllocator = null,
     tier0_module: ?core_types.WasmModule = null,
-    tier0_global_offsets: []u32 = &.{},
+    tier0_global_offsets: []GlobalSlot = &.{},
     tier0_guard_page: bool = false,
     tier0_cancel_points: bool = false,
 
     worker_arena: ?std.heap.ArenaAllocator = null,
     worker_module: ?core_types.WasmModule = null,
-    worker_global_offsets: []u32 = &.{},
+    worker_global_offsets: []GlobalSlot = &.{},
     worker_guard_page: bool = false,
     worker_cancel_points: bool = false,
 

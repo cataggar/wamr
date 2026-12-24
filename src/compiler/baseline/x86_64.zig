@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../../runtime/common/types.zig");
+const global_slots = @import("../../runtime/common/global_slots.zig");
 const opcode_mod = @import("../../runtime/interpreter/opcode.zig");
 const leb128 = @import("../../shared/utils/leb128.zig");
 const emit = @import("x86_64_emit.zig");
@@ -88,34 +89,8 @@ pub const FuncResult = struct {
     call_patches: []CallPatch,
 };
 
-pub fn computeGlobalOffsets(module: *const types.WasmModule, allocator: std.mem.Allocator) ![]u32 {
-    var count: usize = 0;
-    for (module.imports) |imp| {
-        if (imp.kind == .global and imp.global_type != null) count += 1;
-    }
-    count += module.globals.len;
-    if (count == 0) return &.{};
-
-    const offsets = try allocator.alloc(u32, count);
-    var next: u32 = 0;
-    var i: usize = 0;
-    for (module.imports) |imp| {
-        if (imp.kind != .global) continue;
-        const gt = imp.global_type orelse continue;
-        const align_b: u32 = if (gt.val_type == .v128) 16 else 8;
-        next = (next + align_b - 1) & ~(align_b - 1);
-        offsets[i] = next;
-        next += align_b;
-        i += 1;
-    }
-    for (module.globals) |g| {
-        const align_b: u32 = if (g.global_type.val_type == .v128) 16 else 8;
-        next = (next + align_b - 1) & ~(align_b - 1);
-        offsets[i] = next;
-        next += align_b;
-        i += 1;
-    }
-    return offsets;
+pub fn computeGlobalOffsets(module: *const types.WasmModule, allocator: std.mem.Allocator) ![]global_slots.GlobalSlot {
+    return (try global_slots.ofModule(module, allocator)).slots;
 }
 
 /// Emit a lazy-JIT entry stub matching `x86_64/compile.zig`'s exact ABI.
@@ -351,7 +326,7 @@ fn decodeIntCmpOpcode(op: Opcode) ?struct { cmp: ops.IntCmpOp, is64: bool } {
 pub fn compileFunction(
     module: *const types.WasmModule,
     local_idx: u32,
-    global_offsets: []const u32,
+    global_offsets: []const global_slots.GlobalSlot,
     allocator: std.mem.Allocator,
     opts: FunctionOptions,
 ) BaselineError!FuncResult {

@@ -4332,13 +4332,17 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
         defer set_locals.deinit();
         var set_globals = std.AutoHashMap(u32, void).init(allocator);
         defer set_globals.deinit();
+        var sets_imported_global = false;
         var loop_has_call = false;
         var loop_has_memory_write = false;
         for (loop.blocks) |bid| {
             for (func.blocks.items[bid].instructions.items) |inst| {
                 switch (inst.op) {
                     .local_set => |ls| try set_locals.put(ls.idx, {}),
-                    .global_set => |gs| try set_globals.put(gs.idx, {}),
+                    .global_set => |gs| {
+                        try set_globals.put(gs.idx, {});
+                        if (gs.idx < func.imported_globals) sets_imported_global = true;
+                    },
                     .call, .call_indirect, .call_ref => loop_has_call = true,
                     .store, .v128_store, .v128_store_lane => loop_has_memory_write = true,
                     // Atomics count even when they only read: a plain load
@@ -4380,7 +4384,8 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                         else => false,
                     };
                     const is_invariant_global_get = switch (inst.op) {
-                        .global_get => |idx| !loop_has_call and !set_globals.contains(idx),
+                        .global_get => |idx| !loop_has_call and !set_globals.contains(idx) and
+                            !(sets_imported_global and idx < func.imported_globals),
                         else => false,
                     };
                     // Speculative load hoisting (Stage C, #446, extended

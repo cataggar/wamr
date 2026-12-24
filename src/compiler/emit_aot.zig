@@ -17,7 +17,7 @@ pub const native_abi = @import("../runtime/aot/native_abi.zig");
 pub const aot_magic: u32 = 0x746f6100;
 
 /// AOT format version.
-pub const aot_version: u32 = 12;
+pub const aot_version: u32 = 13;
 
 /// Export kinds (matches WebAssembly spec §2.5 and runtime ExternalKind).
 pub const ExternalKind = enum(u8) {
@@ -511,6 +511,8 @@ test "emit: minimal (no functions, no exports) has correct magic and version" {
     const version = std.mem.readInt(u32, data[4..8], .little);
     try std.testing.expectEqual(aot_magic, magic);
     try std.testing.expectEqual(aot_version, version);
+    try std.testing.expectEqual(types.aot_version, version);
+    try std.testing.expectEqual(@import("../config.zig").aot_current_version, version);
 }
 
 test "emit: target-info binds format machine and architecture" {

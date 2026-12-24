@@ -5,6 +5,7 @@
 //! IR instructions that can be directly mapped to machine code.
 
 const std = @import("std");
+pub const GlobalSlot = @import("../../shared/global_slot.zig").GlobalSlot;
 
 /// Virtual register index.
 pub const VReg = u32;
@@ -1103,6 +1104,9 @@ pub const IrFunction = struct {
     /// not model them (operands, handler edges, throw as a terminator), so such
     /// a function is compiled as at `-O0` and takes no part in inlining.
     has_exception_ops: bool = false,
+    /// The number of imported globals. They have the first indices, and two of them can
+    /// be the same global.
+    imported_globals: u32 = 0,
     param_count: u32,
     result_count: u32,
     local_count: u32,
@@ -1285,8 +1289,8 @@ pub const IrModule = struct {
     /// Populated by the frontend so codegen can use the same byte offsets as
     /// the AOT runtime when globals include 16-byte v128 slots.
     global_types: ?[]const IrType = null,
-    /// Byte offset for each wasm-flat global in the AOT globals storage.
-    global_offsets: ?[]const u32 = null,
+    /// The place of each wasm-flat global in the AOT globals storage.
+    global_offsets: ?[]const GlobalSlot = null,
     /// Total byte size of the AOT globals storage.
     global_storage_size: u32 = 0,
     /// Wasm function type table. Codegen uses this to marshal direct and

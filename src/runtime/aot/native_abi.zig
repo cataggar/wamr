@@ -1,7 +1,7 @@
 //! Compiler/runtime contract for the compiler-free native embedding profile.
 //! Keep this leaf independent of both compiler and hosted runtime modules.
 pub const magic: u32 = 0x746f6100;
-pub const format_version: u32 = 12;
+pub const format_version: u32 = 13;
 pub const contract_version: u32 = 1;
 pub const profile_flag: u32 = 0x554b0001;
 /// Same ABI, with mandatory single-threaded fuel at entry/back-edge targets.

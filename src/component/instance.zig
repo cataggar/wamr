@@ -4079,9 +4079,9 @@ fn isWasiCliRunName(name: []const u8) bool {
 /// is satisfied by `resolveAotImportedFunctionOverrides` which
 /// installs either a cross-instance core-to-core thunk (when the
 /// import resolves to a sibling core's exported func) or a trap-on-
-/// call stub (#662 Phase C). Mutable globals borrow the exporter's
-/// retained `GlobalInstance` and AOT call exit now writes mutable
-/// imported slab slots back to that canonical value (#660 item 2).
+/// call stub (#662 Phase C). Globals borrow the exporter's retained
+/// `GlobalInstance`, which has the value of a mutable global for all
+/// instances (#660 item 2).
 /// Tag imports remain out of scope and still surface here as
 /// unsupported.
 /// Returns the first unsupported import, or null when the core is
@@ -4105,10 +4105,7 @@ fn firstUnsupportedAotImport(module: *const aot_loader.AotModule) ?aot_loader.Ao
             // satisfied, so we don't need to re-check feasibility here.
             .table, .memory => continue,
             // Global imports flow through `imported_global_overrides`: the
-            // runtime borrows the exporter's retained `GlobalInstance` and
-            // seeds each AOT call's globals slab from it. Mutable imports are
-            // accepted because call exit flushes the slab slot back to that
-            // canonical value (#660 item 2).
+            // runtime borrows the exporter's retained `GlobalInstance`.
             .global => continue,
             // Tag imports are wired the same way as globals/tables/memories:
             // a sibling core's exported `TagInstance` is passed in via
