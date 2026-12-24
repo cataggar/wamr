@@ -1024,6 +1024,7 @@ fn decodeHttpTrailerFuture(
 }
 
 const streams = @import("../wasi/preview2/streams.zig");
+const stream_error = @import("stream_error.zig");
 const wasi_p2_core = @import("../wasi/preview2/core.zig");
 
 /// Captured stdout adapter. Owns its `OutputStream` and the `HostInstance`
@@ -8657,7 +8658,7 @@ pub const WasiCliAdapter = struct {
     /// Captured stdin buffer. Defaults to empty; callers populate via
     /// `setStdinBytes` before running the component. The slice is
     /// borrowed — keep it alive for as long as the component runs.
-    stdin: streams.InputStream = .{ .source = .closed },
+    stdin: streams.InputStream = .{ .source = .{ .buffer = .{ .data = "" } }, .is_stdin = true },
     stdout_operation_claim: stable_resource.ConditionalOperationClaim = .init,
     stderr_operation_claim: stable_resource.ConditionalOperationClaim = .init,
     stdin_operation_claim: stable_resource.ConditionalOperationClaim = .init,
@@ -9179,7 +9180,7 @@ pub const WasiCliAdapter = struct {
             .http_worker_io = .init(allocator, .{}),
             .stdout = streams.OutputStream.toFd(stdout_fd),
             .stderr = streams.OutputStream.toFd(stderr_fd),
-            .stdin = streams.InputStream.fromFd(stdin_fd),
+            .stdin = .{ .source = .{ .fd = stdin_fd }, .is_stdin = true },
             .stream_table = OutputStreamTable.init(allocator, allocator),
             .input_stream_table = InputStreamTable.init(allocator, allocator),
             .fs_descriptor_table = FsDescriptorTable.init(allocator, allocator),
@@ -9512,7 +9513,7 @@ pub const WasiCliAdapter = struct {
     pub fn setStdinBytes(self: *WasiCliAdapter, bytes: []const u8) void {
         self.stdin_operation_claim.acquire();
         defer self.stdin_operation_claim.release();
-        self.stdin = streams.InputStream.fromBuffer(bytes);
+        self.stdin = .{ .source = .{ .buffer = .{ .data = bytes } }, .is_stdin = true };
     }
 
     /// Forward argv to `wasi:cli/environment.get-arguments`. The slices
@@ -9789,7 +9790,7 @@ pub const WasiCliAdapter = struct {
         try self.io_streams_iface.members.put(
             self.allocator,
             "[method]input-stream.read",
-            .{ .func = .{ .context = self, .call = &blockingRead } },
+            .{ .func = .{ .context = self, .call = &inputStreamRead } },
         );
         // ── #583 audit arms (PR #604): skip / write-zeroes / splice ────
         try self.io_streams_iface.members.put(
@@ -9800,7 +9801,7 @@ pub const WasiCliAdapter = struct {
         try self.io_streams_iface.members.put(
             self.allocator,
             "[method]input-stream.blocking-skip",
-            .{ .func = .{ .context = self, .call = &inputStreamSkip } },
+            .{ .func = .{ .context = self, .call = &inputStreamBlockingSkip } },
         );
         try self.io_streams_iface.members.put(
             self.allocator,
@@ -14781,10 +14782,18 @@ pub const WasiCliAdapter = struct {
     /// Reads up to `len` bytes from the captured stdin into a freshly
     /// guest-allocated buffer (via `cabi_realloc`) and returns the list
     /// in the ok arm. End-of-stream surfaces as the closed variant in
-    /// the err arm with payload omitted (caller's `result_val.payload`
-    /// is `null` — the canonical-ABI store path zero-fills the payload
-    /// slots that aren't populated).
-    fn blockingRead(
+    /// the err arm.
+    fn blockingRead(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return readInputStream(.blocking, ctx, ci, args, results, allocator);
+    }
+
+    /// `[method]input-stream.read`: like `blockingRead`, but length 0 does not wait.
+    fn inputStreamRead(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return readInputStream(.nonblocking, ctx, ci, args, results, allocator);
+    }
+
+    fn readInputStream(
+        mode: streams.SpliceMode,
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -14809,17 +14818,13 @@ pub const WasiCliAdapter = struct {
         defer claim.release();
         const stream = resource.stream;
 
-        const want: usize = @min(want_u64, std.math.maxInt(usize));
-        // Cap at a sane upper bound so an unbounded request from the guest
-        // (Rust's read_line passes 0xFFFF_FFFF_FFFF_FFFF) doesn't allocate
-        // a multi-exabyte host buffer. 64 KiB matches the canonical-ABI
-        // chunk used by wit-bindgen.
-        const capped: usize = @min(want, 64 * 1024);
+        const capped: usize = @intCast(@min(want_u64, STREAM_SCRATCH_CAP));
 
         const buf = try allocator.alloc(u8, capped);
         defer allocator.free(buf);
 
         const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
+        if (mode == .blocking and capped == 0) stream.waitReadable(cancel_flag);
         const read_res = stream.readCancellable(buf, cancel_flag);
         if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
         switch (read_res) {
@@ -14829,10 +14834,7 @@ pub const WasiCliAdapter = struct {
                 list_val.* = .{ .list = .{ .ptr = guest_ptr, .len = @intCast(n) } };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = list_val } };
             },
-            .closed => {
-                // err arm; payload (stream-error variant) zero-fills.
-                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-            },
+            .closed => results[0] = try stream_error.closed(allocator),
             .err => return error.IoError,
         }
     }
@@ -14856,25 +14858,26 @@ pub const WasiCliAdapter = struct {
 
     // ── #583 audit arms (PR #604): wasi:io/streams@0.2 missing methods ──
 
-    /// Largest single-call read used by the skip / splice host paths.
-    /// Matches the cap that `blockingRead` uses. Guests can issue another
-    /// call if `len` exceeds the cap — every WIT method here returns the
-    /// actual bytes consumed in the ok arm.
+    /// Largest single-call read, so that an unbounded request (Rust's
+    /// read_line passes 0xFFFF_FFFF_FFFF_FFFF) doesn't allocate a huge host
+    /// buffer. Guests can issue another call if `len` exceeds the cap — every
+    /// WIT method here returns the actual bytes consumed in the ok arm.
     const STREAM_SCRATCH_CAP: usize = 64 * 1024;
 
-    /// `wasi:io/streams.[method]input-stream.skip:
-    ///   (borrow<input-stream>, u64) -> result<u64, stream-error>` and
-    /// `[method]input-stream.blocking-skip:
-    ///   (borrow<input-stream>, u64) -> result<u64, stream-error>`.
-    ///
-    /// Read up to `len` bytes from the stream and discard them.
-    /// Backed by the same `InputStream.read` path as `blockingRead`,
-    /// since wamr's captured-buffer / fd / host-file / tcp sources are
-    /// all already blocking-on-data — the WIT distinction between
-    /// `skip` and `blocking-skip` therefore collapses to a single
-    /// host helper (see `populateWasiCliRun`, which wires both names
-    /// to this fn).
-    fn inputStreamSkip(
+    /// `wasi:io/streams.[method]input-stream.skip` and `blocking-skip`:
+    ///   `(borrow<input-stream>, u64) -> result<u64, stream-error>`.
+    /// Discard up to `len` bytes. Both wait for data, because every source
+    /// does; only length 0 makes a difference.
+    fn inputStreamSkip(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return skipInputStream(.nonblocking, ctx, ci, args, results, allocator);
+    }
+
+    fn inputStreamBlockingSkip(ctx: ?*anyopaque, ci: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        return skipInputStream(.blocking, ctx, ci, args, results, allocator);
+    }
+
+    fn skipInputStream(
+        mode: streams.SpliceMode,
         ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
         args: []const InterfaceValue,
@@ -14899,13 +14902,13 @@ pub const WasiCliAdapter = struct {
         defer claim.release();
         const stream = resource.stream;
 
-        const want: usize = @min(want_u64, std.math.maxInt(usize));
-        const capped: usize = @min(want, STREAM_SCRATCH_CAP);
+        const capped: usize = @intCast(@min(want_u64, STREAM_SCRATCH_CAP));
 
         const buf = try allocator.alloc(u8, capped);
         defer allocator.free(buf);
 
         const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
+        if (mode == .blocking and capped == 0) stream.waitReadable(cancel_flag);
         const read_res = stream.readCancellable(buf, cancel_flag);
         if (self.isSandboxCancelled() or (read_res == .err and read_res.err == .cancelled)) return error.ExecutionTimedOut;
         switch (read_res) {
@@ -14914,11 +14917,7 @@ pub const WasiCliAdapter = struct {
                 payload.* = .{ .u64 = @intCast(n) };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = payload } };
             },
-            .closed => {
-                // err arm; payload (stream-error variant) zero-fills —
-                // same convention as `blockingRead`.
-                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-            },
+            .closed => results[0] = try stream_error.closed(allocator),
             .err => return error.IoError,
         }
     }
@@ -15108,18 +15107,17 @@ pub const WasiCliAdapter = struct {
             const src = src_resource.stream;
             const dst = dst_resource.stream;
 
-            const want: usize = @min(want_u64, std.math.maxInt(usize));
-            const capped: usize = @min(want, STREAM_SCRATCH_CAP);
+            const capped: usize = @intCast(@min(want_u64, STREAM_SCRATCH_CAP));
             const cancel_flag: ?*const std.atomic.Value(bool) = if (self.sandbox_timeout_active.load(.acquire)) &self.sandbox_cancelled else null;
 
-            const splice_res: streams.SpliceResult = if (cancel_flag == null)
+            const splice_res: streams.SpliceResult = if (cancel_flag == null or capped == 0)
                 streams.splice(src, dst, capped, mode)
             else
                 .unsupported;
             break :blk switch (splice_res) {
                 .ok => |n| n,
                 .closed => {
-                    results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                    results[0] = try stream_error.closed(allocator);
                     return;
                 },
                 .err => return error.IoError,
@@ -15132,7 +15130,7 @@ pub const WasiCliAdapter = struct {
                     const n = switch (read_res) {
                         .ok => |read_n| read_n,
                         .closed => {
-                            results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
+                            results[0] = try stream_error.closed(allocator);
                             return;
                         },
                         .err => return error.IoError,
@@ -62976,6 +62974,7 @@ test "wasi:io/streams input-stream.blocking-skip: drains buffer source and surfa
         try WasiCliAdapter.inputStreamSkip(&adapter, &ci, &args, &results, testing.allocator);
         defer results[0].deinit(testing.allocator);
         try testing.expect(!results[0].result_val.is_ok);
+        try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     }
 }
 
@@ -63144,7 +63143,7 @@ test "wasi:io/streams output-stream.splice: closed pipe peer survives SIGPIPE an
         defer results[0].deinit(testing.allocator);
 
         try testing.expect(!results[0].result_val.is_ok);
-        try testing.expect(results[0].result_val.payload == null);
+        try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
         var current_action: linux.Sigaction = undefined;
         std.posix.sigaction(linux.SIG.PIPE, null, &current_action);
         try testing.expect(current_action.handler.handler == linux.SIG.DFL);
@@ -63200,7 +63199,7 @@ test "wasi:io/streams output-stream.blocking-splice: closed pipe peer survives S
         defer results[0].deinit(testing.allocator);
 
         try testing.expect(!results[0].result_val.is_ok);
-        try testing.expect(results[0].result_val.payload == null);
+        try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
         var current_action: linux.Sigaction = undefined;
         std.posix.sigaction(linux.SIG.PIPE, null, &current_action);
         try testing.expect(current_action.handler.handler == linux.SIG.DFL);
@@ -63262,7 +63261,7 @@ test "wasi:io/streams output-stream.splice: zero length with closed source retur
     defer results[0].deinit(testing.allocator);
 
     try testing.expect(!results[0].result_val.is_ok);
-    try testing.expect(results[0].result_val.payload == null);
+    try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     try testing.expectEqual(@as(usize, 0), dst.getBufferContents().len);
 }
 
@@ -63287,7 +63286,7 @@ test "wasi:io/streams output-stream.splice: zero length with closed destination 
     defer results[0].deinit(testing.allocator);
 
     try testing.expect(!results[0].result_val.is_ok);
-    try testing.expect(results[0].result_val.payload == null);
+    try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     try testing.expectEqual(@as(usize, 0), src.source.buffer.pos);
 }
 
@@ -63439,6 +63438,7 @@ test "wasi:io/streams output-stream.splice: closed src surfaces in err arm (#583
     defer results[0].deinit(testing.allocator);
 
     try testing.expect(!results[0].result_val.is_ok);
+    try testing.expectEqual(@as(u32, 1), results[0].result_val.payload.?.variant_val.discriminant);
     try testing.expectEqual(@as(usize, 0), sink.getBufferContents().len);
 }
 

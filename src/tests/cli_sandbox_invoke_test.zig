@@ -887,3 +887,35 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
         }
     }
 }
+
+test "cli e2e: a component reads stdin to its end" {
+    if (comptime !(wamr.config.aot and can_exec_aot)) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const component = "tests/regressions/stream-end/stdin.wasm";
+    const output = ".zig-cache/cli-stream-end";
+    cwd.createDirPath(io, output) catch return error.SkipZigTest;
+    defer cwd.deleteTree(io, output) catch {};
+
+    const commands = [_][]const []const u8{
+        &.{ wamrc_bin, "run", "-o", output ++ "/stdin.cwasm", component },
+        &.{ wamr_bin, "run", component },
+    };
+    for ([_][]const u8{ "", "abcdefgh" }) |input| {
+        try cwd.writeFile(io, .{ .sub_path = output ++ "/input", .data = input });
+        for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+            errdefer std.debug.print("{d} bytes: {s} {s}\n", .{ input.len, argv[0], argv[1] });
+            const file = try cwd.openFile(io, output ++ "/input", .{});
+            defer file.close(io);
+            var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .{ .file = file }, .stdout = .ignore });
+            errdefer child.kill(io);
+            // The exit code is the number of bytes, or the step that went wrong.
+            try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = @intCast(input.len) }), try child.wait(io));
+        }
+    }
+}
