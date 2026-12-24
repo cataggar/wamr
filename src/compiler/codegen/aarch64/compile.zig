@@ -2472,7 +2472,7 @@ pub fn compileFunctionImpl(
                     .xor => |b| b,
                     else => continue,
                 };
-                if (const_vals.contains(bin.lhs) or const_vals.contains(bin.rhs)) continue;
+                if (foldsImmediate(inst, bin.rhs, &const_vals) or (inst.op != .sub and foldsImmediate(inst, bin.lhs, &const_vals))) continue;
                 const candidates: [2]?ir.VReg = if (inst.op == .sub)
                     .{ bin.rhs, null }
                 else
@@ -3715,6 +3715,7 @@ pub fn compileFunctionImpl(
     for (block_order, 0..) |bi, order_idx| {
         block_offsets[bi] = code.len();
         code.peepholeBarrier();
+        code.frame_reuse.startBlock();
         // Poll before the block's own instructions so function entry and
         // every back-edge cross it.
         if (cancel_polls) |polls| {
@@ -4848,6 +4849,7 @@ fn emitEntrySpill(
 fn frameStore(code: *emit.CodeBuffer, src: emit.Reg, offset: u32) !void {
     if (offset % 8 == 0 and offset / 8 <= 4095) {
         try code.strImm(src, .fp, @intCast(offset / 8));
+        code.frame_reuse.record(src, offset);
     } else {
         const scratch = if (src == RegMap.tmp0) RegMap.tmp1 else RegMap.tmp0;
         try emitMovImm64(code, scratch, offset);
@@ -4856,10 +4858,20 @@ fn frameStore(code: *emit.CodeBuffer, src: emit.Reg, offset: u32) !void {
     }
 }
 
+/// A slot that is written and read again at once costs five cycles for the
+/// round trip, and more than that on Neoverse N2 where many follow each other.
+fn loadSlot(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
+    if (code.frame_reuse.holderOf(offset, dst)) |src| {
+        return if (src != dst) code.movRegReg(dst, src);
+    }
+    try code.ldrImm(dst, .fp, @intCast(offset / 8));
+    code.frame_reuse.record(dst, offset);
+}
+
 /// Load `[fp + offset]` into `dst`, mirroring `frameStore`.
 fn frameLoad(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
     if (offset % 8 == 0 and offset / 8 <= 4095) {
-        try code.ldrImm(dst, .fp, @intCast(offset / 8));
+        try loadSlot(code, dst, offset);
     } else {
         try emitMovImm64(code, RegMap.tmp0, offset);
         try code.addRegReg(RegMap.tmp0, RegMap.tmp0, .fp);
@@ -4873,7 +4885,7 @@ fn frameLoad(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
 /// (e.g. spill reloads), and avoids clobbering the shared `tmp0`. #916.
 fn frameLoadReg(code: *emit.CodeBuffer, dst: emit.Reg, offset: u32) !void {
     if (offset % 8 == 0 and offset / 8 <= 4095) {
-        try code.ldrImm(dst, .fp, @intCast(offset / 8));
+        try loadSlot(code, dst, offset);
     } else {
         try emitMovImm64(code, dst, offset);
         try code.addRegReg(dst, dst, .fp);
@@ -11445,6 +11457,16 @@ fn encodeLogicalImmForType(value: i64, ty: ir.IrType) ?emit.CodeBuffer.LogicalIm
     };
 }
 
+/// Whether `emitBinOp` encodes the operand `v` of an add, sub or logical
+/// operation as an immediate.
+fn foldsImmediate(inst: ir.Inst, v: ir.VReg, const_vals: *const std.AutoHashMap(ir.VReg, i64)) bool {
+    const value = const_vals.get(v) orelse return false;
+    return switch (inst.op) {
+        .add, .sub => encodeAddSubImm(value) != null,
+        else => encodeLogicalImmForType(value, inst.type) != null,
+    };
+}
+
 fn encodeAddSubImm(value: i64) ?AddSubImmEnc {
     const flip = value < 0;
     const abs_val: u64 = @abs(value);
@@ -11542,8 +11564,9 @@ fn emitBinOp(
         if (fctx.shift_alu_info.?.get(dest)) |sai| {
             const dst_info = try destBegin(reg_map, dest, RegMap.tmp0);
             const lhs_scratch: emit.Reg = if (dst_info.spill_slot == null) RegMap.tmp0 else dst_info.reg;
-            const unshifted_reg = try useInto(code, reg_map, sai.unshifted, lhs_scratch);
-            const shifted_reg = try useInto(code, reg_map, sai.shifted_src, RegMap.tmp1);
+            // A constant goes to tmp1, which leaves an address cached in tmp0.
+            const unshifted_reg = try useInto(code, reg_map, sai.unshifted, RegMap.tmp1);
+            const shifted_reg = try useInto(code, reg_map, sai.shifted_src, lhs_scratch);
             if (inst.type == .i32) {
                 switch (kind) {
                     .add => try code.addRegShifted32(dst_info.reg, unshifted_reg, shifted_reg, sai.shift_op, sai.shift_amt),
@@ -13943,11 +13966,11 @@ test "iconst suppress (#523): out-of-imm12 constant keeps its MOVZ" {
     const param = func.newVReg();
     const k = func.newVReg();
     const sum = func.newVReg();
-    // 0x1_0001 doesn't fit imm12 nor imm12<<12 — encodeAddSubImm returns
-    // null, the consumer falls through to reg/reg ADD which reads `k`
-    // as a real register, so the iconst must materialize.
+    // 0x1_2345 fits neither imm12 nor imm12<<12, so ADD reads `k` from a
+    // register. It takes MOVZ and MOVK: neither MOVN nor a logical immediate
+    // yields it.
     try block.append(.{ .op = .{ .local_get = 0 }, .dest = param, .type = .i32 });
-    try block.append(.{ .op = .{ .iconst_32 = 0x1_0001 }, .dest = k, .type = .i32 });
+    try block.append(.{ .op = .{ .iconst_32 = 0x1_2345 }, .dest = k, .type = .i32 });
     try block.append(.{ .op = .{ .add = .{ .lhs = param, .rhs = k } }, .dest = sum, .type = .i32 });
     try block.append(.{ .op = .{ .ret = sum } });
 
@@ -21076,9 +21099,62 @@ test "emitTableGrow (#1145): staging init into x1 does not clobber delta in para
     try std.testing.expect(!testCodeContainsWord(code, 0xAA01_03E2));
 }
 
+test "a frame slot is read from the registers that hold it" {
+    var code = emit.CodeBuffer.init(std.testing.allocator);
+    defer code.deinit();
+    try frameStore(&code, .x5, 72);
+    try frameLoad(&code, .x5, 72); // nothing
+    try frameLoadReg(&code, .x6, 72); // mov x6, x5
+    try code.movz(.x5, 1, 0);
+    try frameLoad(&code, .x7, 72); // ldr x7, [x29, #72]
+    try frameLoad(&code, .x8, 72); // mov x8, x7
+    try frameStore(&code, .x5, 72);
+    try frameLoad(&code, .x6, 72); // mov x6, x5
+    const expected = [_]u32{
+        0xF90027A5, 0xAA0503E6, 0xD2800025, 0xF94027A7, 0xAA0703E8, 0xF90027A5, 0xAA0503E6,
+    };
+    try std.testing.expectEqual(expected.len * 4, code.len());
+    for (expected, 0..) |word, i| {
+        try std.testing.expectEqual(word, std.mem.readInt(u32, code.getCode()[i * 4 ..][0..4], .little));
+    }
+}
+
 test {
     _ = simd_extra;
     _ = fp_emit;
     _ = fp_lower;
+    _ = @import("frame_reuse.zig");
+    _ = @import("int_const.zig");
     _ = @import("../float_vregs.zig");
+}
+
+test "a shift folds into ADD next to a constant that fits no immediate, and not next to one that does" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { constant: i32, folds: bool }{
+        .{ .constant = 0x100_0028, .folds = true },
+        .{ .constant = 40, .folds = false },
+        .{ .constant = 0x5000, .folds = false },
+    }) |case| {
+        var func = ir.IrFunction.init(allocator, 1, 1, 1);
+        defer func.deinit();
+        func.local_types = try allocator.dupe(ir.IrType, &.{.i32});
+        const block = func.getBlock(try func.newBlock());
+        const x = func.newVReg();
+        const two = func.newVReg();
+        const base = func.newVReg();
+        const scaled = func.newVReg();
+        const address = func.newVReg();
+        try block.append(.{ .op = .{ .local_get = 0 }, .dest = x, .type = .i32 });
+        try block.append(.{ .op = .{ .iconst_32 = 2 }, .dest = two, .type = .i32 });
+        try block.append(.{ .op = .{ .iconst_32 = case.constant }, .dest = base, .type = .i32 });
+        try block.append(.{ .op = .{ .shl = .{ .lhs = x, .rhs = two } }, .dest = scaled, .type = .i32 });
+        try block.append(.{ .op = .{ .add = .{ .lhs = scaled, .rhs = base } }, .dest = address, .type = .i32 });
+        try block.append(.{ .op = .{ .ret = address } });
+
+        const code = try compileFunction(&func, allocator);
+        defer allocator.free(code);
+        // ADD Wd, Wn, Wm, LSL #2, and LSL Wd, Wn, #2.
+        try std.testing.expectEqual(case.folds, testCodeContainsMasked(code, 0xFFE0FC00, 0x0B000800));
+        try std.testing.expectEqual(!case.folds, testCodeContainsMasked(code, 0xFFFFFC00, 0x531E7400));
+    }
 }

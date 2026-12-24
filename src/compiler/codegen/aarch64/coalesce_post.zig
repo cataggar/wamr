@@ -104,7 +104,7 @@ fn decodeMov32(word: u32) ?struct { rd: u5, rm: u5 } {
 ///   * In *addressing* (LDR/STR Rn) and *add/sub immediate*, reg 31
 ///     means SP. We over-approximate by NEVER coalescing reg 31; the
 ///     decoder then just records reads/writes of bit 31 with no harm.
-fn decode(word: u32) Inst {
+pub fn decode(word: u32) Inst {
     // NOP / HINT.
     if (word == NOP) return .{ .reads = 0, .writes = 0, .decoded = true };
     if ((word & 0xFFFFF01F) == 0xD503201F) {

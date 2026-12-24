@@ -5,7 +5,9 @@
 //! than x86-64's variable-length encoding.
 
 const std = @import("std");
+const int_const = @import("int_const.zig");
 const fp_emit = @import("fp_emit.zig");
+const FrameReuse = @import("frame_reuse.zig").FrameReuse;
 const peephole = @import("peephole.zig");
 
 /// AArch64 general-purpose registers (64-bit X registers).
@@ -123,6 +125,7 @@ pub const CodeBuffer = struct {
     peephole_options: peephole.Options = .{ .enabled = false },
     peephole_barrier: usize = 0,
     tmp0_write_epoch: u32 = 0,
+    frame_reuse: FrameReuse = .{},
 
     pub fn init(allocator: std.mem.Allocator) CodeBuffer {
         return .{ .allocator = allocator };
@@ -151,6 +154,7 @@ pub const CodeBuffer = struct {
 
     /// Emit a 4-byte AArch64 instruction word (little-endian).
     pub fn emit32(self: *CodeBuffer, word: u32) !void {
+        self.frame_reuse.observe(word);
         if (((word & 0x1F) == Reg.x16.encoding() and !fp_emit.onlyWritesVector(word)) or
             (word & 0xFC000000) == 0x94000000 or
             (word & 0xFFFFFC1F) == 0xD63F0000)
@@ -595,21 +599,13 @@ pub const CodeBuffer = struct {
             (@as(u32, imm16) << 5) | rd.encoding());
     }
 
-    /// Load a 32-bit immediate into Xd (MOVZ, possibly + MOVK).
+    /// Set Xd to the zero-extended 32-bit value.
     pub fn movImm32(self: *CodeBuffer, rd: Reg, val: i32) !void {
-        const uval: u32 = @bitCast(val);
-        const lo: u16 = @truncate(uval);
-        const hi: u16 = @truncate(uval >> 16);
-        try self.movz(rd, lo, 0);
-        if (hi != 0) try self.movk(rd, hi, 1);
+        try int_const.materialize(self, rd, @as(u32, @bitCast(val)));
     }
 
-    /// Load a 64-bit immediate into Xd (MOVZ + up to 3 MOVK).
     pub fn movImm64(self: *CodeBuffer, rd: Reg, val: u64) !void {
-        try self.movz(rd, @truncate(val), 0);
-        if (val >> 16 != 0) try self.movk(rd, @truncate(val >> 16), 1);
-        if (val >> 32 != 0) try self.movk(rd, @truncate(val >> 32), 2);
-        if (val >> 48 != 0) try self.movk(rd, @truncate(val >> 48), 3);
+        try int_const.materialize(self, rd, val);
     }
 
     // ── Control Flow ────────────────────────────────────────────────
@@ -2781,6 +2777,7 @@ pub const CodeBuffer = struct {
 
     /// Patch a 32-bit value at a given offset (for branch fixups).
     pub fn patch32(self: *CodeBuffer, offset: usize, val: u32) void {
+        self.frame_reuse.join();
         const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, val));
         @memcpy(self.bytes.items[offset..][0..4], &bytes);
     }
