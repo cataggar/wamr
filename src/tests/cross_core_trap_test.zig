@@ -100,7 +100,7 @@ fn after(ai: *const aot_runtime.AotInstance) i32 {
 
 fn expectNoActiveCall(inst: *const ComponentInstance) !void {
     for (inst.core_instances) |entry| if (entry.aot_inst) |ai| {
-        try std.testing.expectEqual(0, ai.globals_active_calls);
+        try std.testing.expectEqual(0, ai.active_calls);
         try std.testing.expectEqual(@intFromPtr(&ai.thread_context), ai.vmctx.thread_context);
         try std.testing.expect(ai.thread_context.backend_context == null);
     };

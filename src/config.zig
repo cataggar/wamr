@@ -397,7 +397,7 @@ pub const extended_const_expr = opt("extended_const_expr", false);
 pub const aot_magic_number: u32 = 0x746f6100;
 
 /// Current AOT binary format version.
-pub const aot_current_version: u32 = 6;
+pub const aot_current_version: u32 = 13;
 
 /// Number of LLVM ORC JIT backend threads.
 pub const orc_jit_backend_thread_num: u32 = optInt(u32, "orc_jit_backend_thread_num", 4);

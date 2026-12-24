@@ -2403,14 +2403,14 @@ fn buildFusedCmpBrIf(
     return fused;
 }
 
-fn globalByteOffset(global_offsets: []const u32, idx: u32) !i32 {
-    const i: usize = @intCast(idx);
-    if (i < global_offsets.len) {
-        if (global_offsets[i] > @as(u32, @intCast(std.math.maxInt(i32)))) return error.GlobalIndexOutOfRange;
-        return @intCast(global_offsets[i]);
-    }
-    if (idx > @as(u32, @intCast(std.math.maxInt(i32) / 8))) return error.GlobalIndexOutOfRange;
-    return @intCast(idx * 8);
+/// Load the address of a global into r10, and return the offset that is left.
+fn emitGlobalAddress(code: *emit.CodeBuffer, global_offsets: []const ir.GlobalSlot, idx: u32) !i32 {
+    const slot: ir.GlobalSlot = if (idx < global_offsets.len) global_offsets[idx] else .{ .words = std.math.cast(u29, idx) orelse return error.GlobalIndexOutOfRange };
+    const offset = std.math.cast(i32, slot.offset()) orelse return error.GlobalIndexOutOfRange;
+    try code.movRegMem(.r10, .rbx, vmctx_globals_field);
+    if (slot.kind != .address) return offset;
+    try code.movRegMem(.r10, .r10, offset);
+    return 0;
 }
 
 /// Compile an IR function using the linear scan register allocator.
@@ -2701,7 +2701,7 @@ fn markLoopHeaders(
 pub fn compileFunctionRAWithGlobalOffsetsPublic(
     func: *const ir.IrFunction,
     import_count: u32,
-    global_offsets: []const u32,
+    global_offsets: []const ir.GlobalSlot,
     allocator: std.mem.Allocator,
     options: FunctionCompileOptions,
 ) !FuncCompileResult {
@@ -2711,7 +2711,7 @@ pub fn compileFunctionRAWithGlobalOffsetsPublic(
 fn compileFunctionRAWithGlobalOffsets(
     func: *const ir.IrFunction,
     import_count: u32,
-    global_offsets: []const u32,
+    global_offsets: []const ir.GlobalSlot,
     allocator: std.mem.Allocator,
 ) !FuncCompileResult {
     return compileFunctionRAWithGlobalOffsetsEx(func, import_count, global_offsets, allocator, .{});
@@ -2720,7 +2720,7 @@ fn compileFunctionRAWithGlobalOffsets(
 fn compileFunctionRAWithGlobalOffsetsEx(
     func: *const ir.IrFunction,
     import_count: u32,
-    global_offsets: []const u32,
+    global_offsets: []const ir.GlobalSlot,
     allocator: std.mem.Allocator,
     options: FunctionCompileOptions,
 ) !FuncCompileResult {
@@ -3776,7 +3776,7 @@ fn withoutDeadTails(func: *const ir.IrFunction, allocator: std.mem.Allocator) !?
 fn compileFunctionRAWithGlobalOffsetsTimed(
     func_given: *const ir.IrFunction,
     import_count: u32,
-    global_offsets: []const u32,
+    global_offsets: []const ir.GlobalSlot,
     allocator: std.mem.Allocator,
     timer: ?*codegen_timing.FuncTimer,
     spill_ctx: ?SpillMetricCtx,
@@ -4912,7 +4912,7 @@ fn compileInstRA(
     import_count: u32,
     used_callee_saved: *const [callee_saved_alloc.len]bool,
     local_count: u32,
-    global_offsets: []const u32,
+    global_offsets: []const ir.GlobalSlot,
     options: FunctionCompileOptions,
     uses_memory_base: bool,
     frameless: bool,
@@ -6563,8 +6563,7 @@ fn compileInstRA(
                 if (idx >= global_types.len) return error.GlobalIndexOutOfRange;
                 if ((global_types[idx] == .v128) != (inst.type == .v128)) return error.GlobalTypeMismatch;
             }
-            try code.movRegMem(.r10, .rbx, vmctx_globals_field);
-            const goff = try globalByteOffset(global_offsets, idx);
+            const goff = try emitGlobalAddress(code, global_offsets, idx);
             if (inst.type == .v128) {
                 const sc = simd_ctx.?;
                 const dr = simd_abi.destV128(sc.v128_alloc, dest, simd_abi.v128_tmp0);
@@ -6585,8 +6584,7 @@ fn compileInstRA(
                 if (decl_is_v128 != val_is_v128) return error.GlobalTypeMismatch;
                 break :blk decl_is_v128;
             } else val_is_v128;
-            try code.movRegMem(.r10, .rbx, vmctx_globals_field);
-            const goff = try globalByteOffset(global_offsets, gs.idx);
+            const goff = try emitGlobalAddress(code, global_offsets, gs.idx);
             if (is_v128) {
                 const sc = simd_ctx orelse return error.GlobalTypeMismatch;
                 const vx = try simd_abi.useV128(code, sc.v128_alloc, gs.val, simd_abi.v128_tmp0);

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const types = @import("../runtime/common/types.zig");
+const global_slots = @import("../runtime/common/global_slots.zig");
 const ir = @import("ir/ir.zig");
 const Opcode = @import("../runtime/interpreter/opcode.zig").Opcode;
 const SimdOpcode = @import("../runtime/interpreter/opcode.zig").SimdOpcode;
@@ -157,27 +158,6 @@ fn tagParamArity(wm: *const types.WasmModule, tag_idx: u32) ?u32 {
     return @intCast(wm.types[type_idx].params.len);
 }
 
-fn globalSlotAlignment(ty: ir.IrType) u32 {
-    return switch (ty) {
-        .v128 => 16,
-        .void => 8,
-        else => 8,
-    };
-}
-
-fn globalSlotSize(ty: ir.IrType) u32 {
-    return switch (ty) {
-        .v128 => 16,
-        .void => 0,
-        else => 8,
-    };
-}
-
-fn alignForwardU32(value: u32, alignment: u32) u32 {
-    std.debug.assert(alignment != 0 and (alignment & (alignment - 1)) == 0);
-    return (value + alignment - 1) & ~(alignment - 1);
-}
-
 /// Lower an entire Wasm module into IR.
 pub fn lowerModule(wasm_module: *const types.WasmModule, allocator: std.mem.Allocator) LowerError!ir.IrModule {
     return lowerModuleControlled(wasm_module, allocator, null, 1);
@@ -248,16 +228,9 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     // The module owns each slice from here on, also when lowering a function fails.
     const owned_types = try global_types.toOwnedSlice(allocator);
     ir_module.global_types = owned_types;
-    const offsets = try allocator.alloc(u32, owned_types.len);
-    ir_module.global_offsets = offsets;
-
-    var next: u32 = 0;
-    for (owned_types, 0..) |ty, i| {
-        next = alignForwardU32(next, globalSlotAlignment(ty));
-        offsets[i] = next;
-        next += globalSlotSize(ty);
-    }
-    ir_module.global_storage_size = next;
+    const layout = try global_slots.ofModule(wasm_module, allocator);
+    ir_module.global_offsets = layout.slots;
+    ir_module.global_storage_size = layout.size;
 
     if (budget == null and try frontend_jobs.lowerFunctions(wasm_module, &ir_module, jobs)) return ir_module;
     for (wasm_module.functions) |func| {
@@ -300,6 +273,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
     }
 
     var ir_func = ir.IrFunction.init(allocator, param_count, result_count, total_locals);
+    ir_func.imported_globals = wasm_module.import_global_count;
     errdefer ir_func.deinit();
 
     // Per-function arena for block-frame slices (param/result type tables and
@@ -2966,7 +2940,7 @@ test "lower v128 globals preserve types and aligned wasm-flat layout" {
     defer ir_module.deinit();
 
     try std.testing.expectEqualSlices(ir.IrType, &.{ .i32, .v128, .i64 }, ir_module.global_types.?);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 16, 32 }, ir_module.global_offsets.?);
+    for (ir_module.global_offsets.?, [_]u32{ 0, 16, 32 }) |slot, offset| try std.testing.expectEqual(global_slots.GlobalSlot.private(offset), slot);
     try std.testing.expectEqual(@as(u32, 40), ir_module.global_storage_size);
 
     const insts = ir_module.functions.items[0].blocks.items[0].instructions.items;

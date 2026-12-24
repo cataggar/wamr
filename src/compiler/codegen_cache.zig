@@ -140,7 +140,7 @@ pub const ModuleEpochInputs = struct {
     /// Optional; treated as empty slice when null.
     global_types: ?[]const ir.IrType = null,
     /// Optional; treated as empty slice when null.
-    global_offsets: ?[]const u32 = null,
+    global_offsets: ?[]const ir.GlobalSlot = null,
     global_storage_size: u32 = 0,
     /// `IrFuncType` carries `params: []const IrType, results: []const IrType`.
     func_types: []const ir.IrFuncType = &.{},
@@ -232,7 +232,7 @@ pub fn hashModuleEpoch(inputs: ModuleEpochInputs) [32]u8 {
     w.writeInt(u8, @intFromBool(inputs.has_shared_memory));
     w.writeInt(u8, @intFromBool(inputs.spawns_threads));
     w.writeOptSliceEnum(ir.IrType, inputs.global_types);
-    w.writeOptSliceInt(u32, inputs.global_offsets);
+    w.writeOptSliceInt(u32, @ptrCast(inputs.global_offsets));
     w.writeInt(u32, inputs.global_storage_size);
     w.writeInt(u32, @intCast(inputs.func_types.len));
     for (inputs.func_types) |ft| {
@@ -716,7 +716,7 @@ test "hashModuleEpoch: deterministic for identical inputs" {
     const ft = [_]ir.IrFuncType{.{ .params = &.{ .i32, .i32 }, .results = &.{.i32} }};
     const tidxs = [_]u32{0};
     const gtypes = [_]ir.IrType{ .i32, .i64 };
-    const goffs = [_]u32{ 0, 8 };
+    const goffs = [_]ir.GlobalSlot{ .private(0), .private(8) };
     const e = ModuleEpochInputs{
         .wamr_build_id = "test-build-1",
         .target_arch = .x86_64,
@@ -771,8 +771,8 @@ test "hashModuleEpoch: sensitive to target_abi (sysv vs win64)" {
 }
 
 test "hashModuleEpoch: sensitive to global_offsets contents" {
-    const g1 = [_]u32{ 0, 8 };
-    const g2 = [_]u32{ 0, 16 };
+    const g1 = [_]ir.GlobalSlot{ .private(0), .private(8) };
+    const g2 = [_]ir.GlobalSlot{ .private(0), .private(16) };
     const e1 = ModuleEpochInputs{
         .wamr_build_id = "test-build-1",
         .target_arch = .x86_64,

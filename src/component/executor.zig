@@ -4987,31 +4987,14 @@ fn copyGuestMemoryBytes(dst: []u8, src: []const u8) void {
 }
 
 fn resolveAotSpBinding(ai: *const aot_runtime.AotInstance) ?async_mod.coro.StackPointerBinding {
-    if (ai.module.findExport("__stack_pointer", .global)) |exp| {
-        if (exp.index < ai.globals.len) {
-            if (ai.globals_storage.len > 0 and exp.index < ai.global_offsets.len) {
-                const raw = std.mem.sliceAsBytes(ai.globals_storage);
-                const off = ai.global_offsets[exp.index];
-                switch (ai.globals[exp.index].value) {
-                    .i32 => if (off + 4 <= raw.len) {
-                        const slot: *i32 = @ptrCast(@alignCast(raw[off .. off + 4].ptr));
-                        return .{ .wasm_global_i32 = slot };
-                    },
-                    .i64 => if (off + 8 <= raw.len) {
-                        const slot: *i64 = @ptrCast(@alignCast(raw[off .. off + 8].ptr));
-                        return .{ .wasm_global_i64 = slot };
-                    },
-                    else => {},
-                }
-            }
-            switch (ai.globals[exp.index].value) {
-                .i32 => |*slot| return .{ .wasm_global_i32 = slot },
-                .i64 => |*slot| return .{ .wasm_global_i64 = slot },
-                else => {},
-            }
-        }
-    }
-    return null;
+    const exp = ai.module.findExport("__stack_pointer", .global) orelse return null;
+    if (exp.index >= ai.globals.len) return null;
+    const at = aot_runtime.globals_mod.address(ai, exp.index);
+    return switch (ai.globals[exp.index].value) {
+        .i32 => .{ .wasm_global_i32 = @ptrCast(at) },
+        .i64 => .{ .wasm_global_i64 = @ptrCast(at) },
+        else => null,
+    };
 }
 
 fn republishAotThreadContexts(

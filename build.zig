@@ -1898,6 +1898,10 @@ pub fn build(b: *std.Build) void {
         "Run lazy-JIT unit, smoke, and regression tests",
     );
     test_lazy_jit_step.dependOn(&run_exe_unit_tests.step);
+    const shared_globals_step = b.step(
+        "test-shared-globals",
+        "Run core modules that share mutable globals",
+    );
     const cross_core_trap_step = b.step(
         "test-cross-core-trap",
         "Test traps behind imports of other core modules",
@@ -2724,6 +2728,24 @@ pub fn build(b: *std.Build) void {
     });
     const run_component_aot_canonlift_tests = b.addRunArtifact(component_aot_canonlift_tests);
     test_step.dependOn(&run_component_aot_canonlift_tests.step);
+
+    // A mutable global that several core modules use.
+    const shared_globals_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/shared_globals_test.zig"),
+        .target = target,
+        // The self-hosted x86_64 backend cannot assemble v128_call.zig, so
+        // Debug builds need LLVM too.
+        .optimize = .safe,
+    });
+    shared_globals_module.addImport("wamr", lib_module);
+    shared_globals_module.addAnonymousImport("shared_globals_cores", .{
+        .root_source_file = b.path("tests/regressions/shared-globals/cores.wasm"),
+    });
+    const run_shared_globals_tests = b.addRunArtifact(b.addTest(.{ .root_module = shared_globals_module }));
+    test_step.dependOn(&run_shared_globals_tests.step);
+    test_jit_step.dependOn(&run_shared_globals_tests.step);
+    test_lazy_jit_step.dependOn(&run_shared_globals_tests.step);
+    shared_globals_step.dependOn(&run_shared_globals_tests.step);
 
     // A trap behind an import of another core module or component.
     const cross_core_trap_module = b.createModule(.{

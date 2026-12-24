@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const types = @import("../../runtime/common/types.zig");
+const GlobalSlot = @import("../../runtime/common/global_slots.zig").GlobalSlot;
 const opcode_mod = @import("../../runtime/interpreter/opcode.zig");
 const leb128 = @import("../../shared/utils/leb128.zig");
 const baseline = @import("x86_64.zig");
@@ -80,7 +81,7 @@ pub fn plan(
     module: *const types.WasmModule,
     local_idx: u32,
     loop_offset: u32,
-    global_offsets: []const u32,
+    global_offsets: []const GlobalSlot,
     arena: Allocator,
     opts: baseline.FunctionOptions,
 ) Error!Plan {

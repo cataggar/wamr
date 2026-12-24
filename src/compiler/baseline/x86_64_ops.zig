@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../../runtime/common/types.zig");
+const GlobalSlot = @import("../../runtime/common/global_slots.zig").GlobalSlot;
 const emit = @import("x86_64_emit.zig");
 const stk = @import("x86_64_stack.zig");
 
@@ -759,20 +760,27 @@ pub fn emitDropSeg(code: *CodeBuffer, stack: *ValueStack, seg_idx: u32, helper_f
 
 // ── Globals, Tables, References, Select ─────────────────────────────────────
 
-pub fn emitGlobalGet(code: *CodeBuffer, stack: *ValueStack, global_offsets: []const u32, idx: u32, kind: ValKind) BaselineError!void {
+/// Load the address of a global into r10, and return the offset that is left.
+fn emitGlobalAddress(code: *CodeBuffer, global_offsets: []const GlobalSlot, idx: u32) BaselineError!i32 {
     if (idx >= global_offsets.len) return error.BaselineUnsupported;
-    const off: i32 = @intCast(global_offsets[idx]);
+    const slot = global_offsets[idx];
+    const off: i32 = @intCast(slot.offset());
     try code.movRegMem64(.r10, .rbx, stk.vmctx_globals_field);
+    if (slot.kind != .address) return off;
+    try code.movRegMem64(.r10, .r10, off);
+    return 0;
+}
+
+pub fn emitGlobalGet(code: *CodeBuffer, stack: *ValueStack, global_offsets: []const GlobalSlot, idx: u32, kind: ValKind) BaselineError!void {
+    const off = try emitGlobalAddress(code, global_offsets, idx);
     const dst = try stack.allocReg(code);
     if (kind.is64()) try code.movRegMem64(dst, .r10, off) else try code.movRegMem32(dst, .r10, off);
     try stack.pushReg(dst, kind);
 }
 
-pub fn emitGlobalSet(code: *CodeBuffer, stack: *ValueStack, global_offsets: []const u32, idx: u32, kind: ValKind) BaselineError!void {
-    if (idx >= global_offsets.len) return error.BaselineUnsupported;
+pub fn emitGlobalSet(code: *CodeBuffer, stack: *ValueStack, global_offsets: []const GlobalSlot, idx: u32, kind: ValKind) BaselineError!void {
     const val = try stack.popKind(kind);
-    const off: i32 = @intCast(global_offsets[idx]);
-    try code.movRegMem64(.r10, .rbx, stk.vmctx_globals_field);
+    const off = try emitGlobalAddress(code, global_offsets, idx);
     try stack.storeLocToMem(code, .r10, off, val.loc, kind, .rax);
 }
 

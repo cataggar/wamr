@@ -498,7 +498,7 @@ test "native AOT SIMD-128: x86_64 global.set rejects v128 store into scalar glob
     const global_types = [_]ir.IrType{.i64};
     try testing.expectError(
         error.GlobalTypeMismatch,
-        wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{0}, allocator, .{
+        wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{.private(0)}, allocator, .{
             .global_types = &global_types,
         }),
     );

@@ -294,6 +294,10 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             std.debug.print("Error: the module uses something that --profile=unikraft-x86_64 does not support, such as an import that is not a function\n", .{});
             std.process.exit(1);
         };
+        // This profile links no globals, so no other instance can change them.
+        if (ir_module.global_offsets) |slots| for (@constCast(slots), 0..) |*slot, index| {
+            slot.* = .private(@intCast(index * 8));
+        };
     }
 
     // Build a func-index → exported-name lookup. Wasm name custom

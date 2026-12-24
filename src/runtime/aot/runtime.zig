@@ -10,6 +10,9 @@ const types = @import("../common/types.zig");
 const aot_loader = @import("loader.zig");
 pub const active_segments = @import("active_segments.zig");
 const table_refs = @import("table_refs.zig");
+pub const globals_mod = @import("globals.zig");
+const global_slots = @import("../common/global_slots.zig");
+const GlobalSlot = global_slots.GlobalSlot;
 const host_bridge = @import("host_bridge.zig");
 const host_trampolines = @import("host_trampolines.zig");
 const platform = @import("../../platform/platform.zig");
@@ -955,7 +958,7 @@ const FuelCallScope = struct {
     active: bool,
 
     fn enter(inst: *AotInstance, vmctx: *VmCtx) RuntimeError!FuelCallScope {
-        const active = inst.fuel_metered and inst.globals_active_calls == 1;
+        const active = inst.fuel_metered and @atomicLoad(usize, &inst.active_calls, .acquire) == 1;
         if (active) {
             if (inst.cancel_requested.load(.acquire)) return refuseCall(inst, .timed_out);
             if (inst.sandbox_fuel) |fuel| {
@@ -2158,19 +2161,17 @@ pub const AotInstance = struct {
     /// cleanup purposes (borrowed entries are NOT freed on destroy).
     tags: []*types.TagInstance = &.{},
     tags_owned: []bool = &.{},
-    /// Byte offset for each wasm-flat global in `VmCtx.globals_ptr`.
-    global_offsets: []u32 = &.{},
-    /// Total byte size of the globals storage described by `global_offsets`.
-    global_storage_size: u32 = 0,
-    /// Instance-owned flat globals buffer backing `vmctx.globals_ptr`.
-    /// Persists for the lifetime of the `AotInstance` so non-LIFO cooperative
-    /// thread switches never observe a zeroed or freed `globals_ptr`.
+    /// The slot of each wasm-flat global in `globals_storage`.
+    global_offsets: []GlobalSlot = &.{},
+    /// What `vmctx.globals_ptr` points to. See `globals.zig`.
     globals_storage: []u128 = &.{},
+    /// What `globals_storage` is a part of.
+    globals_memory: ?*types.GlobalStorage = null,
+    /// Whether a mutable global with a reference is imported or exported.
+    shares_references: bool = false,
+    references_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     /// Count of active (including cooperatively parked) AOT invocations on this instance.
-    globals_active_calls: usize = 0,
-    /// Always-active spinlock guarding `globals_storage` init, copy-in, and copy-out
-    /// across concurrent lazy-JIT calls and cooperative threads (even when `!lib_wasi_threads`).
-    globals_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    active_calls: usize = 0,
     allocator: std.mem.Allocator,
     /// Stable vmctx storage used by AOT calls and MemoryInstance subscriber lists.
     /// Page-aligned (4096 B) so hot-loop VmCtx loads (`[rbx + 8]`, `[rbx + 432]`)
@@ -2287,7 +2288,7 @@ pub const AotInstance = struct {
         process_state: execution_context.ProcessStateRef,
     ) void {
         self.thread_context.replaceProcessState(process_state);
-        refreshVmCtxForInstance(self, null);
+        refreshVmCtxForInstance(self);
         installDefaultVmCtxExecutionContext(self);
     }
 
@@ -2298,7 +2299,7 @@ pub const AotInstance = struct {
         parent: *const AotInstance,
     ) void {
         self.thread_context.replaceProcessState(parent.thread_context.process_state);
-        refreshVmCtxForInstance(self, null);
+        refreshVmCtxForInstance(self);
         installDefaultVmCtxExecutionContext(self);
     }
 
@@ -2310,7 +2311,7 @@ pub const AotInstance = struct {
             @ptrCast(value)
         else
             null);
-        refreshVmCtxForInstance(self, null);
+        refreshVmCtxForInstance(self);
         installDefaultVmCtxExecutionContext(self);
     }
 };
@@ -2480,7 +2481,14 @@ pub fn instantiateWithOverridesAndLimits(
     errdefer if (inst.data_segments_dropped.len > 0)
         allocator.free(inst.data_segments_dropped);
 
-    const global_alloc = try allocateGlobals(module, imported_global_overrides, allocator);
+    const global_layout = try computeGlobalLayout(module, allocator);
+    inst.global_offsets = global_layout.slots;
+    errdefer if (inst.global_offsets.len > 0) allocator.free(inst.global_offsets);
+    const globals_memory = try types.GlobalStorage.create(allocator, global_layout.size);
+    errdefer globals_memory.release(allocator);
+    inst.globals_memory = globals_memory;
+    inst.globals_storage = globals_memory.words;
+    const global_alloc = try allocateGlobals(module, imported_global_overrides, inst.global_offsets, globals_memory, allocator);
     inst.globals = global_alloc.globals;
     inst.globals_owned = global_alloc.owned;
     errdefer freeGlobals(inst.globals, inst.globals_owned, allocator);
@@ -2533,17 +2541,7 @@ pub fn instantiateWithOverridesAndLimits(
         }
     }
 
-    const global_layout = try computeGlobalLayout(module.importedGlobals(), module.global_inits, allocator);
-    inst.global_offsets = global_layout.offsets;
-    inst.global_storage_size = global_layout.size;
-    errdefer if (inst.global_offsets.len > 0) allocator.free(inst.global_offsets);
-    const init_global_words = globalStorageWordCount(inst);
-    if (init_global_words > 0) {
-        inst.globals_storage = allocator.alloc(u128, init_global_words) catch return error.OutOfMemory;
-        @memset(inst.globals_storage, 0);
-        writeGlobalsToStorage(inst, std.mem.sliceAsBytes(inst.globals_storage));
-    }
-    errdefer if (inst.globals_storage.len > 0) allocator.free(inst.globals_storage);
+    globals_mod.publish(inst);
 
     // #672 commit 1: allocate tag instances. Imported entries borrow when
     // an override is supplied (cross-instance tag identity, future #670);
@@ -2610,46 +2608,10 @@ pub fn instantiateWithOverridesAndLimits(
         inst.func_sig_ids = fsi;
     }
 
-    refreshVmCtxForInstance(inst, null);
+    refreshVmCtxForInstance(inst);
     installDefaultVmCtxExecutionContext(inst);
     subscribeVmCtxToMemories(inst) catch return error.OutOfMemory;
     return inst;
-}
-
-/// Clone an executing AOT instance for the Preview-1 instance-per-thread
-/// model.
-///
-/// Shared, retained state: linear memories, tables, immutable native code,
-/// host-function bindings, and process state. Per-thread state: VmCtx,
-/// globals, segment-drop flags, trap/cancel/task bindings, TLS/start_arg, and
-/// transient call bookkeeping.
-/// The parent owns immutable module/link/tag metadata and must outlive the
-/// clone; `ThreadManager` shutdown enforces that for production callers.
-fn snapshotGlobalForThread(
-    parent: *const AotInstance,
-    global: *const types.GlobalInstance,
-    index: usize,
-) types.Value {
-    if (parent.vmctx.globals_ptr == 0) return global.value;
-    const offset = globalOffsetAt(parent, index) orelse return global.value;
-    const storage = @as(
-        [*]const u8,
-        @ptrFromInt(parent.vmctx.globals_ptr),
-    )[0 .. globalStorageWordCount(parent) * @sizeOf(u128)];
-    return switch (global.value) {
-        .v128 => if (offset + 16 <= storage.len)
-            .{ .v128 = std.mem.readInt(u128, storage[offset..][0..16], .little) }
-        else
-            global.value,
-        else => if (offset + 8 <= storage.len)
-            globalValueFromI64(
-                parent,
-                global.value,
-                std.mem.readInt(i64, storage[offset..][0..8], .little),
-            )
-        else
-            global.value,
-    };
 }
 
 pub fn cloneForThread(
@@ -2727,6 +2689,10 @@ pub fn cloneForThread(
     errdefer if (tables_owned.len > 0) allocator.free(tables_owned);
     @memset(tables_owned, false);
 
+    const global_offsets = allocator.dupe(GlobalSlot, parent.global_offsets) catch return error.OutOfMemory;
+    errdefer if (global_offsets.len > 0) allocator.free(global_offsets);
+    const globals_memory = try types.GlobalStorage.create(allocator, parent.globals_storage.len * 16);
+    errdefer globals_memory.release(allocator);
     const globals: []*types.GlobalInstance = if (parent.globals.len > 0)
         allocator.alloc(*types.GlobalInstance, parent.globals.len) catch
             return error.OutOfMemory
@@ -2738,13 +2704,19 @@ pub fn cloneForThread(
         if (globals.len > 0) allocator.free(globals);
     }
     for (parent.globals, 0..) |global, i| {
-        const clone = allocator.create(types.GlobalInstance) catch
-            return error.OutOfMemory;
+        if (types.earlierImport(parent.globals, parent.module.importedGlobals().len, i)) |first| {
+            globals[first].retain();
+            globals[i] = globals[first];
+            globals_created += 1;
+            continue;
+        }
+        const clone = try globals_mod.create(global_offsets[i], globals_memory, allocator);
         clone.* = .{
             .global_type = global.global_type,
-            .value = snapshotGlobalForThread(parent, global, i),
+            .value = global.value,
             .owned = global.owned,
             .source_module = global.source_module,
+            .storage = if (global_offsets[i].kind == .exported) globals_memory else null,
         };
         globals[i] = clone;
         globals_created += 1;
@@ -2770,18 +2742,6 @@ pub fn cloneForThread(
     errdefer if (tags_owned.len > 0) allocator.free(tags_owned);
     @memset(tags_owned, false);
 
-    const global_offsets: []u32 = if (parent.global_offsets.len > 0)
-        allocator.dupe(u32, parent.global_offsets) catch return error.OutOfMemory
-    else
-        &.{};
-    errdefer if (global_offsets.len > 0) allocator.free(global_offsets);
-    const clone_global_words = globalStorageWordCount(parent);
-    const clone_globals_storage: []u128 = if (clone_global_words > 0) blk_gs: {
-        const gs = allocator.alloc(u128, clone_global_words) catch return error.OutOfMemory;
-        @memset(gs, 0);
-        break :blk_gs gs;
-    } else &.{};
-    errdefer if (clone_globals_storage.len > 0) allocator.free(clone_globals_storage);
     const host_functions: []const ?*const anyopaque = if (parent.host_functions.len > 0)
         allocator.dupe(?*const anyopaque, parent.host_functions) catch
             return error.OutOfMemory
@@ -2858,8 +2818,8 @@ pub fn cloneForThread(
         .tags = tags,
         .tags_owned = tags_owned,
         .global_offsets = global_offsets,
-        .global_storage_size = parent.global_storage_size,
-        .globals_storage = clone_globals_storage,
+        .globals_storage = globals_memory.words,
+        .globals_memory = globals_memory,
         .allocator = allocator,
         .code_base = parent.code_base,
         .code_size = parent.code_size,
@@ -2880,7 +2840,8 @@ pub fn cloneForThread(
         .sandbox_fuel = parent.sandbox_fuel,
         .cancel_requested = std.atomic.Value(bool).init(parent.cancel_requested.load(.acquire)),
     };
-    refreshVmCtxForInstance(child, null);
+    globals_mod.cloneInto(parent, child);
+    refreshVmCtxForInstance(child);
     installDefaultVmCtxExecutionContext(child);
     subscribeVmCtxToMemories(child) catch return error.OutOfMemory;
     errdefer unsubscribeVmCtxFromMemories(child);
@@ -2910,7 +2871,7 @@ pub fn destroy(inst: *AotInstance) void {
     freeTables(inst.tables, inst.tables_owned, allocator);
     freeGlobals(inst.globals, inst.globals_owned, allocator);
     freeTags(inst.tags, inst.tags_owned, allocator);
-    if (inst.globals_storage.len > 0) allocator.free(inst.globals_storage);
+    if (inst.globals_memory) |memory| memory.release(allocator);
     if (inst.global_offsets.len > 0) allocator.free(inst.global_offsets);
     if (inst.host_functions.len > 0) allocator.free(inst.host_functions);
     // inst.func_table aliases tables[0].native_backing (freed by TableInstance.release).
@@ -2945,7 +2906,7 @@ fn refreshVmCtxMemory(vmctx: *VmCtx, mem: *types.MemoryInstance) void {
     watchAddrNoteMemory(vmctx.memory_base, vmctx.memory_size);
 }
 
-fn refreshVmCtxForInstance(inst: *AotInstance, globals_buf: ?[]u8) void {
+fn refreshVmCtxForInstance(inst: *AotInstance) void {
     const vmctx = &inst.vmctx;
     if (inst.memories.len > 0) {
         refreshVmCtxMemory(vmctx, inst.memories[0]);
@@ -2956,7 +2917,7 @@ fn refreshVmCtxForInstance(inst: *AotInstance, globals_buf: ?[]u8) void {
         vmctx.memory_pages = 0;
     }
 
-    vmctx.globals_ptr = if (globals_buf) |buf| @intFromPtr(buf.ptr) else 0;
+    vmctx.globals_ptr = @intFromPtr(inst.globals_storage.ptr);
     vmctx.globals_count = @intCast(inst.globals.len);
     if (inst.host_functions.len > 0) {
         vmctx.host_functions_ptr = @intFromPtr(inst.host_functions.ptr);
@@ -3302,7 +3263,7 @@ test "AOT thread cancellation scope restores outer identity and recomputes state
     // Both callFunc and callFuncScalar refresh static VmCtx fields before
     // installing their nested execution scope. That refresh must not erase
     // the active outer identity/flag.
-    refreshVmCtxForInstance(inst, null);
+    refreshVmCtxForInstance(inst);
     try std.testing.expectEqual(
         cancelled_outer.context.cancellationGroupToken(),
         @atomicLoad(u32, &inst.vmctx.cancel_group_token, .acquire),
@@ -3855,7 +3816,7 @@ fn configureAotThreadContext(
         start_arg,
         auxiliary_stack,
     );
-    refreshVmCtxForInstance(child.instance, null);
+    refreshVmCtxForInstance(child.instance);
     installDefaultVmCtxExecutionContext(child.instance);
 }
 
@@ -3919,6 +3880,7 @@ pub fn prepareWasiThreads(
             break :blk inst.globals[exp.index];
         } else null;
     try manager.prepareSharedMemory(inst.memories[0], heap_global);
+    if (inst.module.findExport("__heap_base", .global)) |exp| globals_mod.set(inst, exp.index, inst.globals[exp.index].value);
     manager.bindCancelBroadcast(.{
         .ctx = @ptrCast(inst.memories[0]),
         .broadcast = broadcastCancelToSharedMemory,
@@ -4209,6 +4171,8 @@ pub fn writeActiveSegments(inst: *AotInstance) RuntimeError!void {
 
 /// The first part of `writeActiveSegments`.
 pub fn writeActiveElements(inst: *AotInstance) RuntimeError!void {
+    // Globals can have the address of a function. Attaching a JIT can still change it before this.
+    globals_mod.publish(inst);
     for (inst.module.elem_segments) |seg| {
         if (seg.offset == .passive) continue;
         if (seg.table_idx >= inst.tables.len) return error.ElemSegmentOutOfBounds;
@@ -4266,12 +4230,10 @@ pub fn callFunc(inst: *AotInstance, func_idx: u32, comptime Result: type) Runtim
     });
 
     const vmctx_storage_addr = @intFromPtr(&inst.vmctx);
-    const globals_buf = enterGlobalsStorage(inst) catch return error.OutOfMemory;
-    defer leaveGlobalsStorage(inst, globals_buf);
+    globals_mod.beginCall(inst);
+    defer globals_mod.endCall(inst);
 
-    // Always provide a valid persistent globals pointer — compiled code may
-    // access globals across non-LIFO cooperative thread switches.
-    refreshVmCtxForInstance(inst, globals_buf);
+    refreshVmCtxForInstance(inst);
     const vmctx: *VmCtx = @ptrFromInt(vmctx_storage_addr);
     const fuel_scope = try FuelCallScope.enter(inst, vmctx);
     defer fuel_scope.deinit();
@@ -4519,18 +4481,6 @@ pub export fn wamrAotDispatchLazyLocalAot(
     return .{ .status = 0, .value = result };
 }
 
-pub fn globalStorageWordCount(inst: *const AotInstance) usize {
-    const bytes = if (inst.global_storage_size == 0) @as(u32, 16) else inst.global_storage_size;
-    return (@as(usize, bytes) + 15) / 16;
-}
-
-fn globalOffsetAt(inst: *const AotInstance, idx: usize) ?usize {
-    if (idx < inst.global_offsets.len) return inst.global_offsets[idx];
-    const off = idx * 8;
-    if (off + 8 <= inst.global_storage_size) return off;
-    return null;
-}
-
 pub fn republishThreadContext(
     inst: *AotInstance,
     context: *execution_context.ThreadExecutionContext,
@@ -4550,96 +4500,6 @@ pub fn republishThreadContext(
         wasi_ctx,
         context.cancellationGroupToken(),
     );
-}
-
-fn lockGlobals(inst: *AotInstance) void {
-    while (inst.globals_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
-}
-
-fn unlockGlobals(inst: *AotInstance) void {
-    inst.globals_lock.store(0, .release);
-}
-
-fn enterGlobalsStorage(inst: *AotInstance) ![]u8 {
-    lockGlobals(inst);
-    defer unlockGlobals(inst);
-    const word_count = globalStorageWordCount(inst);
-    const buf: []u8 = if (word_count == 0) &.{} else blk: {
-        if (inst.globals_storage.len < word_count) {
-            if (inst.globals_storage.len > 0) inst.allocator.free(inst.globals_storage);
-            inst.globals_storage = try inst.allocator.alloc(u128, word_count);
-            @memset(inst.globals_storage, 0);
-        }
-        break :blk std.mem.sliceAsBytes(inst.globals_storage[0..word_count]);
-    };
-    if (inst.globals_active_calls == 0 and buf.len > 0) {
-        writeGlobalsToStorage(inst, buf);
-    }
-    inst.globals_active_calls += 1;
-    return buf;
-}
-
-fn leaveGlobalsStorage(inst: *AotInstance, globals_buf: []const u8) void {
-    lockGlobals(inst);
-    defer unlockGlobals(inst);
-    if (globals_buf.len > 0) {
-        readGlobalsFromStorage(inst, globals_buf);
-    }
-    if (inst.globals_active_calls > 0) inst.globals_active_calls -= 1;
-}
-
-pub fn writeGlobalsToStorage(inst: *const AotInstance, storage: []u8) void {
-    @memset(storage, 0);
-    for (inst.globals, 0..) |g, i| {
-        const off = globalOffsetAt(inst, i) orelse continue;
-        switch (g.value) {
-            .v128 => |x| {
-                if (off + 16 <= storage.len) std.mem.writeInt(u128, storage[off..][0..16], x, .little);
-            },
-            else => {
-                if (off + 8 <= storage.len) std.mem.writeInt(i64, storage[off..][0..8], globalValueToI64(inst, g.value), .little);
-            },
-        }
-    }
-}
-
-pub fn readGlobalsFromStorage(inst: *AotInstance, storage: []const u8) void {
-    const imported_count = inst.module.importedGlobals().len;
-    for (inst.globals, 0..) |g, i| {
-        if (i < imported_count and i < inst.globals_owned.len and !inst.globals_owned[i]) continue;
-        readGlobalSlotFromStorage(inst, g, i, storage);
-    }
-    flushImportedGlobalsToStorage(inst, storage);
-}
-
-fn readGlobalSlotFromStorage(inst: *const AotInstance, g: *types.GlobalInstance, i: usize, storage: []const u8) void {
-    const off = globalOffsetAt(inst, i) orelse return;
-    g.value = switch (g.value) {
-        .v128 => if (off + 16 <= storage.len)
-            .{ .v128 = std.mem.readInt(u128, storage[off..][0..16], .little) }
-        else
-            g.value,
-        else => if (off + 8 <= storage.len)
-            globalValueFromI64(inst, g.value, std.mem.readInt(i64, storage[off..][0..8], .little))
-        else
-            g.value,
-    };
-}
-
-pub fn flushImportedGlobalsToStorage(inst: *AotInstance, storage: []const u8) void {
-    const imported = inst.module.importedGlobals();
-    for (imported, 0..) |desc, i| {
-        if (!desc.mutable) continue;
-        if (i >= inst.globals.len) continue;
-        // Imported globals are per-call snapshots in AOT code. Mutable borrowed
-        // imports must be written back on call exit so sibling importers see the
-        // canonical GlobalInstance update. Concurrent host re-entry is
-        // last-writer-wins at the call boundary (#660); true interleaving would
-        // require per-access indirection instead of the slab fast path.
-        readGlobalSlotFromStorage(inst, inst.globals[i], i, storage);
-    }
 }
 
 /// Pack a global's typed value into a raw 64-bit scalar/reference slot for the
@@ -4671,7 +4531,7 @@ pub fn globalValueToI64(inst: *const AotInstance, v: types.Value) i64 {
 
 /// Unpack a raw 64-bit slot from globals_buf back into a typed Value,
 /// preserving the active tag.
-fn globalValueFromI64(inst: *const AotInstance, old: types.Value, raw: i64) types.Value {
+pub fn globalValueFromI64(inst: *const AotInstance, old: types.Value, raw: i64) types.Value {
     return switch (old) {
         .i32 => .{ .i32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(raw))))) },
         .i64 => .{ .i64 = raw },
@@ -4849,10 +4709,10 @@ pub fn runGuardedAotCall(
     });
 
     const vmctx_storage_addr = @intFromPtr(&inst.vmctx);
-    const globals_buf = enterGlobalsStorage(inst) catch return error.OutOfMemory;
-    defer leaveGlobalsStorage(inst, globals_buf);
+    globals_mod.beginCall(inst);
+    defer globals_mod.endCall(inst);
 
-    refreshVmCtxForInstance(inst, globals_buf);
+    refreshVmCtxForInstance(inst);
     const vmctx: *VmCtx = @ptrFromInt(vmctx_storage_addr);
     const fuel_scope = try FuelCallScope.enter(inst, vmctx);
     defer fuel_scope.deinit();
@@ -5196,59 +5056,19 @@ fn allocateTables(
     return .{ .tables = tables, .owned = owned };
 }
 
-const GlobalLayout = struct {
-    offsets: []u32,
-    size: u32,
-};
+fn computeGlobalLayout(module: *const aot_loader.AotModule, allocator: std.mem.Allocator) error{OutOfMemory}!global_slots.Layout {
+    const Globals = struct {
+        imported: []const aot_loader.ImportedGlobalDesc,
+        defined: []const aot_loader.AotGlobalInit,
 
-fn alignForwardU32(value: u32, alignment: u32) u32 {
-    std.debug.assert(alignment != 0 and (alignment & (alignment - 1)) == 0);
-    return (value + alignment - 1) & ~(alignment - 1);
-}
-
-fn globalSlotAlignment(vt: types.ValType) u32 {
-    return switch (vt) {
-        .v128 => 16,
-        else => 8,
+        pub fn at(self: @This(), i: usize) global_slots.Global {
+            if (i < self.imported.len) return .{ .type = self.imported[i].val_type, .mutable = self.imported[i].mutable, .imported = true };
+            const init = self.defined[i - self.imported.len];
+            return .{ .type = @fromBackingInt(@intCast(init.val_type)), .mutable = init.mutability != 0, .imported = false };
+        }
     };
-}
-
-fn globalSlotSize(vt: types.ValType) u32 {
-    return switch (vt) {
-        .v128 => 16,
-        else => 8,
-    };
-}
-
-fn computeGlobalLayout(
-    imports: []const aot_loader.ImportedGlobalDesc,
-    inits: []const aot_loader.AotGlobalInit,
-    allocator: std.mem.Allocator,
-) RuntimeError!GlobalLayout {
-    const total = imports.len + inits.len;
-    if (total == 0) return .{ .offsets = &.{}, .size = 0 };
-
-    const offsets = allocator.alloc(u32, total) catch return error.OutOfMemory;
-    errdefer allocator.free(offsets);
-
-    var next: u32 = 0;
-    // Imported globals come first in the wasm-flat global index space, so
-    // their slab offsets must match what the codegen baked into
-    // `global.get`/`global.set` instructions (frontend.zig also lays them
-    // out imports-first when computing `ir_module.global_offsets`).
-    for (imports, 0..) |g, i| {
-        next = alignForwardU32(next, globalSlotAlignment(g.val_type));
-        offsets[i] = next;
-        next += globalSlotSize(g.val_type);
-    }
-    for (inits, 0..) |ginit, i| {
-        const vt: types.ValType = @fromBackingInt(@intCast(ginit.val_type));
-        next = alignForwardU32(next, globalSlotAlignment(vt));
-        offsets[imports.len + i] = next;
-        next += globalSlotSize(vt);
-    }
-
-    return .{ .offsets = offsets, .size = next };
+    const globals = Globals{ .imported = module.importedGlobals(), .defined = module.global_inits };
+    return global_slots.layout(globals, globals.imported.len + globals.defined.len, module.exports, allocator);
 }
 
 /// Allocate the wasm-flat `[]*GlobalInstance` slice for an AOT instance.
@@ -5271,6 +5091,8 @@ const GlobalsAllocation = struct {
 fn allocateGlobals(
     module: *const aot_loader.AotModule,
     imported_global_overrides: []const ?*types.GlobalInstance,
+    slots: []const GlobalSlot,
+    storage: *types.GlobalStorage,
     allocator: std.mem.Allocator,
 ) RuntimeError!GlobalsAllocation {
     const imports = module.importedGlobals();
@@ -5291,8 +5113,7 @@ fn allocateGlobals(
         if (imported_global_overrides.len > i and imported_global_overrides[i] != null) {
             const shared = imported_global_overrides[i].?;
             shared.retain();
-            // Exact exporter GlobalInstance; call-exit flush updates the
-            // canonical value observed by sibling importers (#660).
+            // The exporter's own GlobalInstance, which has the value for all. (#660)
             globals[i] = shared;
             owned[i] = false;
         } else {
@@ -5333,13 +5154,14 @@ fn allocateGlobals(
             .nonexternref => .{ .nonexternref = if (ginit.init_i64 == 0) null else @as(u32, @truncate(@as(u64, @bitCast(ginit.init_i64)) - 1)) },
             else => .{ .i64 = ginit.init_i64 },
         };
-        const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
+        const g = try globals_mod.create(slots[slot], storage, allocator);
         g.* = .{
             .global_type = .{
                 .val_type = vt,
                 .mutability = if (ginit.mutability != 0) .mutable else .immutable,
             },
             .value = val,
+            .storage = if (slots[slot].kind == .exported) storage else null,
         };
         globals[slot] = g;
         owned[slot] = true;
@@ -5510,10 +5332,12 @@ test "core resource AOT global rollback releases borrowed override" {
     };
     const overrides = [_]?*types.GlobalInstance{shared};
     var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 2 });
+    const storage = try types.GlobalStorage.create(allocator, 16);
+    defer storage.release(allocator);
 
     try std.testing.expectError(
         error.OutOfMemory,
-        allocateGlobals(&module, &overrides, failing.allocator()),
+        allocateGlobals(&module, &overrides, &.{ .private(0), .private(8) }, storage, failing.allocator()),
     );
     try std.testing.expectEqual(@as(usize, 1), shared.referenceCount());
 }
@@ -5557,14 +5381,9 @@ test "globals storage packs v128 globals on 16-byte aligned offsets" {
     const inst = try instantiate(&module, std.testing.allocator);
     defer destroy(inst);
 
-    try std.testing.expectEqualSlices(u32, &.{ 0, 16, 32 }, inst.global_offsets);
-    try std.testing.expectEqual(@as(u32, 40), inst.global_storage_size);
-    try std.testing.expectEqual(@as(usize, 3), globalStorageWordCount(inst));
-
-    const storage_words = try std.testing.allocator.alloc(u128, globalStorageWordCount(inst));
-    defer std.testing.allocator.free(storage_words);
-    const storage = std.mem.sliceAsBytes(storage_words);
-    writeGlobalsToStorage(inst, storage);
+    for (inst.global_offsets, [_]u32{ 0, 16, 32 }) |slot, offset| try std.testing.expectEqual(GlobalSlot.private(offset), slot);
+    try std.testing.expectEqual(@as(usize, 3), inst.globals_storage.len);
+    const storage = std.mem.sliceAsBytes(inst.globals_storage);
 
     try std.testing.expectEqual(@as(i64, 5), std.mem.readInt(i64, storage[0..8], .little));
     try std.testing.expectEqual(inits[1].init_v128, std.mem.readInt(u128, storage[16..][0..16], .little));
@@ -5572,8 +5391,7 @@ test "globals storage packs v128 globals on 16-byte aligned offsets" {
 
     const updated: u128 = 0xFFEEDDCC_BBAA9988_77665544_33221100;
     std.mem.writeInt(u128, storage[16..][0..16], updated, .little);
-    readGlobalsFromStorage(inst, storage);
-    try std.testing.expectEqual(updated, inst.globals[1].value.v128);
+    try std.testing.expectEqual(updated, globals_mod.get(inst, 1).v128);
 }
 
 test "findExportFunc: returns null for missing export" {
@@ -6227,17 +6045,9 @@ test "AOT thread clone bounds maxless table reservation while sharing resources"
     parent.thread_context.configureWasiThread(1, 0x1111, null);
     parent.thread_context.requestCancellation();
 
-    var active_globals = [_]u128{0};
-    writeGlobalsToStorage(parent, std.mem.sliceAsBytes(&active_globals));
-    std.mem.writeInt(
-        i32,
-        std.mem.sliceAsBytes(&active_globals)[0..4],
-        99,
-        .little,
-    );
-    parent.vmctx.globals_ptr = @intFromPtr(&active_globals);
+    // Compiled code changed the global in its slot.
+    std.mem.writeInt(i32, std.mem.sliceAsBytes(parent.globals_storage)[0..4], 99, .little);
     const child = try cloneForThread(parent, std.testing.allocator);
-    parent.vmctx.globals_ptr = 0;
     child.thread_context.configureWasiThread(2, 0x2222, null);
     try std.testing.expect(parent.tables[0].hasThreadStableAotBacking());
     try std.testing.expect(parent.tables[0].aotBackingReservedBytes() > 0);
