@@ -55,7 +55,10 @@ const State = extern struct {
     };
 };
 
-const frame_size = 96;
+/// What the tests write to and the caller of the generated code wants back.
+const callee_saved = [_]emit.Reg{ .rbx, .r12, .r13, .r14, .r15 };
+const slots_size = 96;
+const frame_size = slots_size + 8 * callee_saved.len + 8;
 
 fn slotOffset(i: usize) i32 {
     return -@as(i32, @intCast((i + 2) * 8));
@@ -127,10 +130,24 @@ fn emitStateTransfer(code: *emit.CodeBuffer, comptime direction: enum { load, sa
     }
 }
 
+fn savedOffset(i: usize) i32 {
+    return -@as(i32, @intCast(slots_size + 8 * (i + 1)));
+}
+
+fn emitEntry(code: *emit.CodeBuffer) !void {
+    try code.emitPrologue(frame_size);
+    for (callee_saved, 0..) |r, i| try code.movMemReg(.rbp, savedOffset(i), r);
+}
+
+fn emitReturn(code: *emit.CodeBuffer) !void {
+    for (callee_saved, 0..) |r, i| try code.movRegMem(r, .rbp, savedOffset(i));
+    try code.emitEpilogue();
+}
+
 fn emitTestTrap(code: *emit.CodeBuffer) !void {
     try code.movRegImm32(.rax, 1);
     try code.movMemReg(.rdi, @offsetOf(State, "trapped"), .rax);
-    try code.emitEpilogue();
+    try emitReturn(code);
 }
 
 fn unusedBoundsCheck(_: *emit.CodeBuffer, _: u64) anyerror!void {
@@ -188,7 +205,7 @@ const Compiled = struct {
 
         var code = emit.CodeBuffer.init(allocator);
         defer code.deinit();
-        try code.emitPrologue(frame_size);
+        try emitEntry(&code);
         try emitStateTransfer(&code, .load);
         if (insts.len == 2) {
             const fusion = lower.fuseSelect(insts[0..1], inst).?;
@@ -203,7 +220,7 @@ const Compiled = struct {
             try lower.lower(&code, inst, &ctx);
         }
         try emitStateTransfer(&code, .save);
-        try code.emitEpilogue();
+        try emitReturn(&code);
         _ = try literals.emit(&code);
         return map(&code);
     }
@@ -708,7 +725,7 @@ test "parallel copy: random permutations across float, v128 and frame homes" {
         defer literals.deinit(allocator);
         var code = emit.CodeBuffer.init(allocator);
         defer code.deinit();
-        try code.emitPrologue(frame_size);
+        try emitEntry(&code);
         try emitStateTransfer(&code, .load);
         // A comparison may be fused across the copy: the flags must survive it.
         try code.emitByte(0xF9); // stc
@@ -717,7 +734,7 @@ test "parallel copy: random permutations across float, v128 and frame homes" {
         try code.movzxByte(.rax, .rax);
         try code.movMemReg(.rdi, @offsetOf(State, "trapped"), .rax);
         try emitStateTransfer(&code, .save);
-        try code.emitEpilogue();
+        try emitReturn(&code);
         _ = try literals.emit(&code);
         const compiled = try Compiled.map(&code);
         defer compiled.deinit();
@@ -898,15 +915,13 @@ fn compileVectorOp(inst: ir.Inst, scalar: *const regalloc.AllocResult, vector: *
     };
     var code = emit.CodeBuffer.init(allocator);
     defer code.deinit();
-    try code.emitPrologue(frame_size);
-    try code.pushReg(.r15);
+    try emitEntry(&code);
     try emitStateTransfer(&code, .load);
     try code.movRegReg(.r15, .rdi);
     try code.addRegImm32(.r15, @offsetOf(State, "memory"));
     try std.testing.expect(try simd.dispatchSimdInst(&code, inst, &ctx));
     try emitStateTransfer(&code, .save);
-    try code.popReg(.r15);
-    try code.emitEpilogue();
+    try emitReturn(&code);
     _ = try literals.emit(&code);
     return Compiled.map(&code);
 }

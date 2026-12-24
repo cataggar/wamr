@@ -51865,12 +51865,12 @@ test "insecureSeed memoises pair across calls (#520)" {
 // ───────────────────────────────────────────────────────────────────
 
 /// Minimal `ComponentInstance` shim for testing P3 http callbacks
-/// without standing up a full module. We only need the four fields
+/// without standing up a full module. We only need the fields
 /// the http callbacks touch (`allocator`, `streams`, `futures`,
-/// `next_async_handle`); everything else stays `undefined`.
+/// `next_async_handle`, `sandbox_cancelled`); everything else stays `undefined`.
 fn p3HttpTestCi(allocator: std.mem.Allocator) ComponentInstance {
     var ci: ComponentInstance = undefined;
-    ci.allocator = allocator;
+    ci.sandbox_cancelled = .init(false);
     ci.initAsyncTablesForTest(allocator) catch
         @panic("failed to initialize HTTP test tables");
     return ci;

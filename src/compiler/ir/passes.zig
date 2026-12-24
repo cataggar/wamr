@@ -23,6 +23,7 @@ const OpSet = @import("pass_gate.zig").OpSet;
 const ScratchArena = @import("../scratch_arena.zig").ScratchArena;
 const verifier = @import("verifier.zig");
 const pass_jobs = @import("pass_jobs.zig");
+const switch_copies = @import("switch_copies.zig");
 
 pub const LoadFrameStack = @import("load_frames.zig").LoadFrameStack;
 
@@ -4371,9 +4372,11 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                 if (dom.idom[bid] == null) continue;
                 var block = &func.blocks.items[bid];
                 var on_entry_path = std.mem.indexOfScalar(ir.BlockId, entry_path.items, bid) != null;
-                var i: usize = 0;
-                while (i < block.instructions.items.len) {
+                var kept: usize = 0;
+                for (0..block.instructions.items.len) |i| {
                     const inst = block.instructions.items[i];
+                    block.instructions.items[kept] = inst;
+                    kept += 1;
                     on_entry_path = on_entry_path and trap_order.isTransparent(inst);
 
                     // local_get / global_get are not in `isPure` because
@@ -4408,10 +4411,7 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                     };
                     const eligible_by_kind = is_invariant_local_get or is_invariant_global_get or is_speculative_load or
                         (inst.dest != null and isPure(inst) and !hasSideEffect(inst));
-                    if (!eligible_by_kind) {
-                        i += 1;
-                        continue;
-                    }
+                    if (!eligible_by_kind) continue;
                     const used = getUsedVRegs(inst);
                     var ok = true;
                     for (used.slice()) |v| {
@@ -4422,10 +4422,7 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                             }
                         }
                     }
-                    if (!ok) {
-                        i += 1;
-                        continue;
-                    }
+                    if (!ok) continue;
 
                     // First hoist for this loop: resolve (and, if needed,
                     // synthesize) the preheader now. A null result means the
@@ -4443,7 +4440,7 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
 
                     const ph_block = &func.blocks.items[ph];
                     try ph_block.instructions.insert(ph_block.allocator, ph_block.instructions.items.len - 1, inst);
-                    _ = block.instructions.orderedRemove(i);
+                    kept -= 1;
                     // A synthesized preheader is in no loop's block list, not
                     // even an enclosing one's. Record the header's immediate
                     // dominator: it is in every loop the preheader is in.
@@ -4451,6 +4448,7 @@ pub fn hoistLoopInvariantCode(func: *ir.IrFunction, allocator: std.mem.Allocator
                     any = true;
                     changed = true;
                 }
+                block.instructions.shrinkRetainingCapacity(kept);
             }
         }
     }
@@ -7216,6 +7214,8 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
     // (which was the dominant O(phis * locals) cost on large functions).
     var phi_local = std.AutoHashMap(ir.VReg, usize).init(allocator);
     defer phi_local.deinit();
+    var new_phis: std.ArrayList(NewPhi) = .empty;
+    defer new_phis.deinit(allocator);
 
     // Worklist and generation stamps for per-local LiveIn and IDF.
     var worklist: std.ArrayList(ir.BlockId) = .empty;
@@ -7270,23 +7270,12 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
             for (df[b]) |y| {
                 if (live_in_stamp[y] != stamp) continue;
                 if (!has_phi[local_idx].contains(y)) {
-                    // Insert phi at top of block y.
                     const phi_dest = func.newVReg();
-                    const pred_list = preds.get(y) orelse &[_]ir.BlockId{};
-                    const edges = try func.allocator.alloc(ir.Inst.PhiEdge, pred_list.len);
-                    // Initialize with sentinel VRegs; rename pass fills them.
-                    for (edges, 0..) |*e, ei| {
-                        e.* = .{ .block = pred_list[ei], .val = phi_dest };
-                    }
                     const local_type = if (func.local_types) |lt|
                         (if (local_idx < lt.len) lt[local_idx] else ir.IrType.i32)
                     else
                         ir.IrType.i32;
-                    try func.getBlock(y).instructions.insert(func.allocator, 0, .{
-                        .op = .{ .phi = edges },
-                        .dest = phi_dest,
-                        .type = local_type,
-                    });
+                    try new_phis.append(allocator, .{ .block = y, .dest = phi_dest, .ty = local_type });
                     try has_phi[local_idx].put(y, phi_dest);
                     // Phi dests are freshly allocated and globally unique, so
                     // each maps to exactly one local; assert it to catch any
@@ -7300,6 +7289,21 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
                     }
                 }
             }
+        }
+    }
+    // The phi placed last comes first in its block.
+    std.mem.reverse(NewPhi, new_phis.items);
+    try insertByBlock(func, new_phis.items, .start, allocator);
+    for (func.blocks.items, 0..) |block, y| {
+        const pred_list = preds.get(@intCast(y)) orelse continue;
+        for (block.instructions.items) |*inst| {
+            if (inst.op != .phi) break;
+            const dest = inst.dest orelse continue;
+            if (inst.op.phi.len > 0) continue;
+            const edges = try func.allocator.alloc(ir.Inst.PhiEdge, pred_list.len);
+            // Initialize with sentinel VRegs; rename pass fills them.
+            for (edges, pred_list) |*e, pred| e.* = .{ .block = pred, .val = dest };
+            inst.op = .{ .phi = edges };
         }
     }
 
@@ -7557,6 +7561,57 @@ pub fn promoteLocalsToSSA(func: *ir.IrFunction, allocator: std.mem.Allocator) !b
     return changed;
 }
 
+/// A phi that has no edges yet.
+const NewPhi = struct {
+    block: ir.BlockId,
+    dest: ir.VReg,
+    ty: ir.IrType,
+
+    fn inst(self: NewPhi) ir.Inst {
+        return .{ .op = .{ .phi = &.{} }, .dest = self.dest, .type = self.ty };
+    }
+};
+
+/// The value of a phi on the way out of `block`.
+const PhiSet = struct {
+    block: ir.BlockId,
+    local: u32,
+    val: ir.VReg,
+
+    fn inst(self: PhiSet) ir.Inst {
+        return .{ .op = .{ .local_set = .{ .idx = self.local, .val = self.val } } };
+    }
+};
+
+/// Gives each of `items` a place in its block, in order: in front of the
+/// terminator, or at the start.
+fn insertByBlock(func: *ir.IrFunction, items: anytype, where: enum { start, terminator }, allocator: std.mem.Allocator) !void {
+    const nblocks = func.blocks.items.len;
+    // By block: where the next item goes in `by_block`, and so in the end where
+    // the items of the block end.
+    const ends = try allocator.alloc(usize, nblocks + 1);
+    defer allocator.free(ends);
+    @memset(ends, 0);
+    for (items) |item| ends[item.block + 1] += 1;
+    for (ends[1..], ends[0..nblocks]) |*end, before| end.* += before;
+    const by_block = try allocator.alloc(u32, items.len);
+    defer allocator.free(by_block);
+    for (items, 0..) |item, i| {
+        by_block[ends[item.block]] = @intCast(i);
+        ends[item.block] += 1;
+    }
+    var start: usize = 0;
+    for (func.blocks.items, ends[0..nblocks]) |*block, end| {
+        defer start = end;
+        if (start == end) continue;
+        const at = if (where == .start) 0 else findTerminatorIndex(block);
+        // Most blocks do not grow after this.
+        try block.instructions.ensureTotalCapacityPrecise(func.allocator, block.instructions.items.len + end - start);
+        const room = block.instructions.addManyAtAssumeCapacity(at, end - start);
+        for (room, by_block[start..end]) |*inst, i| inst.* = items[i].inst();
+    }
+}
+
 /// Lower phi nodes to parallel copies through synthetic locals.
 ///
 /// For each phi `dest = phi [(B0, v0), (B1, v1), ...]`:
@@ -7576,50 +7631,23 @@ pub fn lowerPhisToLocals(func: *ir.IrFunction, allocator: std.mem.Allocator) !bo
     var next_synth_local = func.local_count;
     var synth_types: std.ArrayList(ir.IrType) = .empty;
     defer synth_types.deinit(allocator);
+    var sets: std.ArrayList(PhiSet) = .empty;
+    defer sets.deinit(allocator);
 
     for (func.blocks.items) |*block| {
-        var i: usize = 0;
-        while (i < block.instructions.items.len) {
-            if (block.instructions.items[i].op != .phi) {
-                i += 1;
-                continue;
-            }
-
-            const dest = block.instructions.items[i].dest orelse {
-                i += 1;
-                continue;
-            };
-            const edges = block.instructions.items[i].op.phi;
-            const phi_type = block.instructions.items[i].type;
-            const synth_idx = next_synth_local;
-            next_synth_local += 1;
-            try synth_types.append(allocator, phi_type);
-
-            // Insert local_set in each predecessor before its terminator.
-            // NOTE: when a predecessor is this block (self-loop), the insert
-            // may reallocate block.instructions.items — do NOT hold a pointer
-            // into the instruction list across this loop.
-            for (edges) |edge| {
-                const pred_block = &func.blocks.items[edge.block];
-                const term_idx = findTerminatorIndex(pred_block);
-                try pred_block.instructions.insert(func.allocator, term_idx, .{
-                    .op = .{ .local_set = .{ .idx = synth_idx, .val = edge.val } },
-                });
-            }
-
+        for (block.instructions.items) |*inst| {
+            if (inst.op != .phi) continue;
+            const dest = inst.dest orelse continue;
+            const edges = inst.op.phi;
+            for (edges) |edge| try sets.append(allocator, .{ .block = edge.block, .local = next_synth_local, .val = edge.val });
             func.allocator.free(edges);
-
-            // Replace phi with local_get.  Re-index into the instruction list
-            // because inserts above may have reallocated the backing array.
-            block.instructions.items[i] = .{
-                .op = .{ .local_get = synth_idx },
-                .dest = dest,
-                .type = phi_type,
-            };
+            try synth_types.append(allocator, inst.type);
+            inst.* = .{ .op = .{ .local_get = next_synth_local }, .dest = dest, .type = inst.type };
+            next_synth_local += 1;
             changed = true;
-            i += 1;
         }
     }
+    try insertByBlock(func, sets.items, .terminator, allocator);
 
     if (next_synth_local > func.local_count) {
         if (func.local_types) |old_lt| {
@@ -7671,104 +7699,94 @@ fn findTerminatorIndex(block: *const ir.BasicBlock) usize {
 /// immediately before `P`'s terminator, and control can leave `P` along a
 /// non-`join_block` successor and reach a use of `dest` without passing through
 /// `join_block`.
-fn synthCoalesceLostCopyUnsafe(
+///
+/// Phis of one block share the walk from it, so ask for them one after another.
+const LostCopies = struct {
     func: *const ir.IrFunction,
     dom: *const analysis.DomTree,
     preds: *const analysis.BlockLists,
-    join_block: ir.BlockId,
-    dest: ir.VReg,
+    /// The last block asked for, and how many walks there have been.
+    join_block: ?ir.BlockId = null,
+    walk: u32 = 0,
+    /// By block: the last walk that came through.
+    visited: []u32,
+    /// By vreg: the last walk that found it read.
+    read: []u32,
+    worklist: std.ArrayListUnmanaged(ir.BlockId) = .empty,
     allocator: std.mem.Allocator,
-) !bool {
-    const nblocks = func.blocks.items.len;
-    const join_preds = preds.get(join_block) orelse return false;
 
-    const visited = try allocator.alloc(bool, nblocks);
-    defer allocator.free(visited);
-    @memset(visited, false);
+    fn init(
+        func: *const ir.IrFunction,
+        dom: *const analysis.DomTree,
+        preds: *const analysis.BlockLists,
+        allocator: std.mem.Allocator,
+    ) !LostCopies {
+        const visited = try allocator.alloc(u32, func.blocks.items.len);
+        errdefer allocator.free(visited);
+        const read = try allocator.alloc(u32, func.next_vreg);
+        @memset(visited, 0);
+        @memset(read, 0);
+        return .{ .func = func, .dom = dom, .preds = preds, .visited = visited, .read = read, .allocator = allocator };
+    }
 
-    var worklist: std.ArrayListUnmanaged(ir.BlockId) = .empty;
-    defer worklist.deinit(allocator);
+    fn deinit(self: *LostCopies) void {
+        self.worklist.deinit(self.allocator);
+        self.allocator.free(self.read);
+        self.allocator.free(self.visited);
+    }
 
-    const enqueueIfNotJoin = struct {
-        fn call(
-            target: ir.BlockId,
-            join: ir.BlockId,
-            dom_tree: *const analysis.DomTree,
-            vis: []bool,
-            wl: *std.ArrayListUnmanaged(ir.BlockId),
-            alloc: std.mem.Allocator,
-        ) !void {
-            if (target == join or target >= vis.len or !dom_tree.dominates(join, target)) return;
-            if (!vis[target]) {
-                vis[target] = true;
-                try wl.append(alloc, target);
-            }
+    fn unsafe(self: *LostCopies, join_block: ir.BlockId, dest: ir.VReg) !bool {
+        if (self.join_block != join_block) try self.findReads(join_block);
+        return self.read[dest] == self.walk;
+    }
+
+    /// Follows control from the loop latches of `join_block` to everywhere
+    /// but `join_block`.
+    fn findReads(self: *LostCopies, join_block: ir.BlockId) !void {
+        self.join_block = join_block;
+        self.walk += 1;
+        self.worklist.clearRetainingCapacity();
+        for (self.preds.get(join_block) orelse return) |p| {
+            if (self.dom.dominates(join_block, p)) try self.enqueueSuccessors(p);
         }
-    }.call;
+        var next: usize = 0;
+        while (next < self.worklist.items.len) : (next += 1) {
+            const b = self.worklist.items[next];
+            for (self.func.blocks.items[b].instructions.items) |inst| verifier.forEachOperand(inst, self, noteRead);
+            try self.enqueueSuccessors(b);
+        }
+    }
 
-    // 1. Seed forward reachability from every non-`join_block` successor of
-    //    every back-edge predecessor `p` (`dom.dominates(join_block, p)`).
-    for (join_preds) |p| {
-        if (!dom.dominates(join_block, p)) continue;
-        const term_idx = findTerminatorIndex(&func.blocks.items[p]);
-        if (term_idx >= func.blocks.items[p].instructions.items.len) continue;
-        const term = func.blocks.items[p].instructions.items[term_idx];
-        switch (term.op) {
-            .br => |target| try enqueueIfNotJoin(target, join_block, dom, visited, &worklist, allocator),
+    fn noteRead(self: *LostCopies, v: ir.VReg) void {
+        self.read[v] = self.walk;
+    }
+
+    fn enqueueSuccessors(self: *LostCopies, b: ir.BlockId) !void {
+        const block = &self.func.blocks.items[b];
+        const term_idx = findTerminatorIndex(block);
+        if (term_idx >= block.instructions.items.len) return;
+        switch (block.instructions.items[term_idx].op) {
+            .br => |target| try self.enqueue(target),
             .br_if => |bi| {
-                try enqueueIfNotJoin(bi.then_block, join_block, dom, visited, &worklist, allocator);
-                try enqueueIfNotJoin(bi.else_block, join_block, dom, visited, &worklist, allocator);
+                try self.enqueue(bi.then_block);
+                try self.enqueue(bi.else_block);
             },
             .br_table => |bt| {
-                for (bt.targets) |t| try enqueueIfNotJoin(t, join_block, dom, visited, &worklist, allocator);
-                try enqueueIfNotJoin(bt.default, join_block, dom, visited, &worklist, allocator);
+                for (bt.targets) |t| try self.enqueue(t);
+                try self.enqueue(bt.default);
             },
             else => {},
         }
     }
 
-    if (worklist.items.len == 0) return false;
-
-    // 2. Collect all blocks reachable forward in the CFG without passing
-    //    through `join_block`.
-    while (worklist.pop()) |b| {
-        const term_idx = findTerminatorIndex(&func.blocks.items[b]);
-        if (term_idx >= func.blocks.items[b].instructions.items.len) continue;
-        const term = func.blocks.items[b].instructions.items[term_idx];
-        switch (term.op) {
-            .br => |target| try enqueueIfNotJoin(target, join_block, dom, visited, &worklist, allocator),
-            .br_if => |bi| {
-                try enqueueIfNotJoin(bi.then_block, join_block, dom, visited, &worklist, allocator);
-                try enqueueIfNotJoin(bi.else_block, join_block, dom, visited, &worklist, allocator);
-            },
-            .br_table => |bt| {
-                for (bt.targets) |t| try enqueueIfNotJoin(t, join_block, dom, visited, &worklist, allocator);
-                try enqueueIfNotJoin(bt.default, join_block, dom, visited, &worklist, allocator);
-            },
-            else => {},
-        }
+    fn enqueue(self: *LostCopies, target: ir.BlockId) !void {
+        const join_block = self.join_block.?;
+        if (target == join_block or target >= self.visited.len or !self.dom.dominates(join_block, target)) return;
+        if (self.visited[target] == self.walk) return;
+        self.visited[target] = self.walk;
+        try self.worklist.append(self.allocator, target);
     }
-
-    // 3. Any use of `dest` in a block reachable from a back-edge predecessor's
-    //    exit without passing through `join_block` would observe the clobbered
-    //    latch value.
-    const Probe = struct {
-        target: ir.VReg,
-        found: *bool,
-        fn check(self: @This(), v: ir.VReg) void {
-            if (v == self.target) self.found.* = true;
-        }
-    };
-    for (func.blocks.items, 0..) |*block, bid| {
-        if (!visited[bid]) continue;
-        for (block.instructions.items) |inst| {
-            var used = false;
-            verifier.forEachOperand(inst, Probe{ .target = dest, .found = &used }, Probe.check);
-            if (used) return true;
-        }
-    }
-    return false;
-}
+};
 
 /// #540/#1144: Apply post-optimization codegen lowering to a single function.
 /// Routes scalar phi-resolution through register MOVs instead of frame
@@ -7783,6 +7801,7 @@ pub fn applyFunctionPostOptCodegenLowering(
 ) !void {
     if (target != .aarch64 and target != .x86_64) return;
     _ = try coalescePhiLocalsToParallelCopy(func, target, allocator);
+    try @import("unused_locals.zig").dropUnusedLocals(func, allocator);
     if (target == .x86_64) _ = try @import("loop_exit_values.zig").readLoopVariablesAtExits(func, allocator);
 }
 
@@ -8039,6 +8058,47 @@ fn tryRescueLostCopyViaSibling(
     return false;
 }
 
+/// By block: whether each predecessor sets all of its eligible phi locals.
+fn blocksWithAllPhisSet(
+    func: *const ir.IrFunction,
+    preds: *const analysis.BlockLists,
+    info: []const SynthPhiSlotInfo,
+    synth_start: u32,
+    allocator: std.mem.Allocator,
+) ![]bool {
+    var successors = try analysis.buildSuccessors(func, allocator);
+    defer successors.deinit();
+    const nblocks = func.blocks.items.len;
+    // Blocks count from one here. By block: the last one found to lead to it.
+    const reached_from = try allocator.alloc(usize, nblocks);
+    defer allocator.free(reached_from);
+    @memset(reached_from, 0);
+    // By phi local: how many predecessors set it, and the last of them.
+    const Setters = struct { count: usize = 0, last: usize = 0 };
+    const setters = try allocator.alloc(Setters, info.len);
+    defer allocator.free(setters);
+    @memset(setters, .{});
+    for (func.blocks.items, 1..) |block, b| {
+        for (successors.get(@intCast(b - 1)) orelse &.{}) |s| {
+            if (s < nblocks) reached_from[s] = b;
+        }
+        for (block.instructions.items) |inst| {
+            if (inst.op != .local_set or inst.op.local_set.idx < synth_start) continue;
+            const k = inst.op.local_set.idx - synth_start;
+            if (k >= info.len or setters[k].last == b or reached_from[info[k].join_block] != b) continue;
+            setters[k] = .{ .count = setters[k].count + 1, .last = b };
+        }
+    }
+    const result = try allocator.alloc(bool, nblocks);
+    for (result, 0..) |*r, b| r.* = if (preds.get(@intCast(b))) |p| p.len > 0 else false;
+    for (info, setters) |slot, s| {
+        if (!slot.eligible) continue;
+        const block_preds = preds.get(slot.join_block) orelse continue;
+        if (s.count != block_preds.len) result[slot.join_block] = false;
+    }
+    return result;
+}
+
 /// `pairs` are copied right before `term`. When `term` reads a phi that they
 /// overwrite, as in `while (i--)`, it needs the value from before the copy:
 /// save that in the same simultaneous copy and read it from there.
@@ -8115,6 +8175,13 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
         }
     }
 
+    // Before anything looks at the control flow: what the copies of a switch
+    // can overwrite depends on whether they are on its edges.
+    const joins = try allocator.alloc(?ir.BlockId, synth_count);
+    defer allocator.free(joins);
+    for (joins, info) |*join, it| join.* = if (it.eligible) it.join_block else null;
+    var changed = try switch_copies.splitEdges(func, synth_start, joins, allocator);
+
     // #820 lost-copy guard: drop any synth whose phi-destination is read
     // outside the loop whose latch would receive a back-edge parallel_copy.
     // Coalescing such a synth makes the latch copy clobber a value the
@@ -8126,7 +8193,6 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
             break;
         }
     }
-    var changed = false;
 
     if (have_eligible) {
         var dom = try analysis.computeDominators(func, allocator);
@@ -8137,9 +8203,11 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
         defer allocator.free(lost_copy_failed);
         @memset(lost_copy_failed, false);
 
+        var lost_copies = try LostCopies.init(func, &dom, &preds, allocator);
+        defer lost_copies.deinit();
         for (info, 0..) |*it, k| {
             if (!it.eligible) continue;
-            if (try synthCoalesceLostCopyUnsafe(func, &dom, &preds, it.join_block, it.dest, allocator)) {
+            if (try lost_copies.unsafe(it.join_block, it.dest)) {
                 it.eligible = false;
                 lost_copy_failed[k] = true;
             }
@@ -8163,39 +8231,8 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
             const loop_depths = try analysis.loopDepthByBlockForFunc(func, allocator);
             defer allocator.free(loop_depths);
             const orig_nblocks = func.blocks.items.len;
-            const valid_split_target = try allocator.alloc(bool, orig_nblocks);
+            const valid_split_target = try blocksWithAllPhisSet(func, &preds, info, synth_start, allocator);
             defer allocator.free(valid_split_target);
-            for (0..orig_nblocks) |t_us| {
-                const t_bid: ir.BlockId = @intCast(t_us);
-                const t_preds = preds.get(t_bid) orelse {
-                    valid_split_target[t_us] = false;
-                    continue;
-                };
-                if (t_preds.len == 0) {
-                    valid_split_target[t_us] = false;
-                    continue;
-                }
-                var ok = true;
-                for (info, 0..) |slot_t, kt| {
-                    if (!slot_t.eligible or slot_t.join_block != t_bid) continue;
-                    const synth_t: u32 = synth_start + @as(u32, @intCast(kt));
-                    for (t_preds) |tp| {
-                        var found_set = false;
-                        for (func.blocks.items[tp].instructions.items) |tinst| {
-                            if (tinst.op == .local_set and tinst.op.local_set.idx == synth_t) {
-                                found_set = true;
-                                break;
-                            }
-                        }
-                        if (!found_set) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (!ok) break;
-                }
-                valid_split_target[t_us] = ok;
-            }
             for (0..orig_nblocks) |pred_bid_us| {
                 const pred_bid: ir.BlockId = @intCast(pred_bid_us);
                 const term_idx = findTerminatorIndex(&func.blocks.items[pred_bid]);
@@ -8239,19 +8276,20 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
                     loop_depths[other_bid] >= loop_depths[pred_bid])
                 {
                     const tramp_bid = try func.newBlock();
-                    var k: usize = 0;
-                    while (k < func.blocks.items[pred_bid].instructions.items.len) {
-                        const inst = func.blocks.items[pred_bid].instructions.items[k];
+                    const insts = &func.blocks.items[pred_bid].instructions;
+                    var kept: usize = 0;
+                    for (insts.items) |inst| {
                         if (inst.op == .local_set) {
                             const ls = inst.op.local_set;
                             if (ls.idx >= synth_start and ls.idx < synth_end and info[ls.idx - synth_start].eligible) {
                                 try func.blocks.items[tramp_bid].append(inst);
-                                _ = func.blocks.items[pred_bid].instructions.orderedRemove(k);
                                 continue;
                             }
                         }
-                        k += 1;
+                        insts.items[kept] = inst;
+                        kept += 1;
                     }
+                    insts.shrinkRetainingCapacity(kept);
                     try func.blocks.items[tramp_bid].append(.{ .op = .{ .br = target_bid } });
                     const new_term_idx = findTerminatorIndex(&func.blocks.items[pred_bid]);
                     switch (func.blocks.items[pred_bid].instructions.items[new_term_idx].op) {
@@ -8273,7 +8311,7 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
     // Walk every block; for each, gather (dst, src, ty) tuples from
     // `local_set <synth>, val` instructions whose synth is eligible.
     // Remove those local_sets and insert one `parallel_copy` before the
-    // terminator. Also clear the join-side local_get for eligible synths.
+    // terminator. Also remove the join-side local_get for eligible synths.
 
     var pair_buf: std.ArrayListUnmanaged(ir.Inst.ParallelCopy) = .empty;
     defer pair_buf.deinit(allocator);
@@ -8281,28 +8319,27 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
     for (func.blocks.items) |*block| {
         pair_buf.clearRetainingCapacity();
 
-        // First pass: collect pairs from this block's local_set's of
-        // eligible synth locals.
-        var k: usize = 0;
-        while (k < block.instructions.items.len) {
-            const inst = block.instructions.items[k];
-            if (inst.op == .local_set) {
-                const ls = inst.op.local_set;
-                if (ls.idx >= synth_start and ls.idx < synth_end) {
-                    const slot = &info[ls.idx - synth_start];
-                    if (slot.eligible) {
-                        try pair_buf.append(allocator, .{
-                            .dst = slot.dest,
-                            .src = ls.val,
-                            .ty = slot.ty,
-                        });
-                        _ = block.instructions.orderedRemove(k);
-                        continue;
-                    }
-                }
+        var kept: usize = 0;
+        for (block.instructions.items) |inst| {
+            const idx = switch (inst.op) {
+                .local_set => |ls| ls.idx,
+                .local_get => |idx| idx,
+                else => synth_end,
+            };
+            if (idx >= synth_start and idx < synth_end and info[idx - synth_start].eligible) {
+                const slot = &info[idx - synth_start];
+                if (inst.op == .local_set) try pair_buf.append(allocator, .{
+                    .dst = slot.dest,
+                    .src = inst.op.local_set.val,
+                    .ty = slot.ty,
+                });
+                changed = true;
+                continue;
             }
-            k += 1;
+            block.instructions.items[kept] = inst;
+            kept += 1;
         }
+        block.instructions.shrinkRetainingCapacity(kept);
 
         if (pair_buf.items.len > 0) {
             const term_idx = findTerminatorIndex(block);
@@ -8312,28 +8349,6 @@ pub fn coalescePhiLocalsToParallelCopy(func: *ir.IrFunction, target: TargetArch,
             try block.instructions.insert(func.allocator, term_idx, .{
                 .op = .{ .parallel_copy = owned },
             });
-            changed = true;
-        }
-    }
-
-    // Second sweep: remove join-side local_get's for eligible synths.
-    // Done after pair collection so we don't accidentally edit indices
-    // before knowing all per-block insertions.
-    for (info) |it| {
-        if (!it.eligible) continue;
-        const block = &func.blocks.items[it.join_block];
-        var found: ?usize = null;
-        for (block.instructions.items, 0..) |inst, ii| {
-            if (inst.op != .local_get) continue;
-            const dest = inst.dest orelse continue;
-            if (dest == it.dest) {
-                found = ii;
-                break;
-            }
-        }
-        if (found) |gi| {
-            _ = block.instructions.orderedRemove(gi);
-            changed = true;
         }
     }
 
@@ -10294,68 +10309,39 @@ pub fn reorderBlocks(func: *const ir.IrFunction, allocator: std.mem.Allocator) !
         for (visit_succs) |s| allocator.free(s);
         allocator.free(visit_succs);
     }
+    // By block: one more than the block whose list it was last added to.
+    const listed = try allocator.alloc(u32, n);
+    defer allocator.free(listed);
+    @memset(listed, 0);
     for (visit_succs, 0..) |*slot, idx| {
         const bid: ir.BlockId = @intCast(idx);
-        var exit_list: std.ArrayList(ir.BlockId) = .empty;
-        defer exit_list.deinit(allocator);
+        var list: std.ArrayList(ir.BlockId) = .empty;
+        errdefer list.deinit(allocator);
+        const addNew = struct {
+            fn f(gpa: std.mem.Allocator, to: *std.ArrayList(ir.BlockId), marks: []u32, owner: ir.BlockId, v: ir.BlockId) !void {
+                if (v >= marks.len or marks[v] == owner + 1) return;
+                marks[v] = owner + 1;
+                try to.append(gpa, v);
+            }
+        }.f;
+        const colder = struct {
+            fn f(freqs: []const f32, a: ir.BlockId, b: ir.BlockId) bool {
+                return freqs[a] < freqs[b];
+            }
+        }.f;
         if (forest.header_loop.get(bid)) |loop_idx| {
             const loop = &forest.loops[loop_idx];
             for (loop.blocks) |ub| {
-                const usuccs = successors.get(ub) orelse &[_]ir.BlockId{};
-                for (usuccs) |v| {
-                    if (!loop.containsBlock(v)) {
-                        if (std.mem.indexOfScalar(ir.BlockId, exit_list.items, v) == null) {
-                            try exit_list.append(allocator, v);
-                        }
-                    }
+                for (successors.get(ub) orelse &.{}) |v| {
+                    if (!loop.containsBlock(v)) try addNew(allocator, &list, listed, bid, v);
                 }
             }
         }
-        if (exit_list.items.len >= 2) {
-            const ex = exit_list.items;
-            var i: usize = 1;
-            while (i < ex.len) : (i += 1) {
-                var j: usize = i;
-                while (j > 0) : (j -= 1) {
-                    const a = ex[j - 1];
-                    const b = ex[j];
-                    const fa: f32 = if (a < n) freq[a] else 0.0;
-                    const fb: f32 = if (b < n) freq[b] else 0.0;
-                    if (fa <= fb) break;
-                    ex[j - 1] = b;
-                    ex[j] = a;
-                }
-            }
-        }
-
-        const src = successors.get(bid) orelse &[_]ir.BlockId{};
-        const sorted_src = try allocator.dupe(ir.BlockId, src);
-        defer allocator.free(sorted_src);
-        if (sorted_src.len >= 2) {
-            var i: usize = 1;
-            while (i < sorted_src.len) : (i += 1) {
-                var j: usize = i;
-                while (j > 0) : (j -= 1) {
-                    const a = sorted_src[j - 1];
-                    const b = sorted_src[j];
-                    const fa: f32 = if (a < n) freq[a] else 0.0;
-                    const fb: f32 = if (b < n) freq[b] else 0.0;
-                    if (fa <= fb) break; // already ascending; stable for equals
-                    sorted_src[j - 1] = b;
-                    sorted_src[j] = a;
-                }
-            }
-        }
-
-        var combined: std.ArrayList(ir.BlockId) = .empty;
-        errdefer combined.deinit(allocator);
-        try combined.appendSlice(allocator, exit_list.items);
-        for (sorted_src) |v| {
-            if (std.mem.indexOfScalar(ir.BlockId, combined.items, v) == null) {
-                try combined.append(allocator, v);
-            }
-        }
-        slot.* = try combined.toOwnedSlice(allocator);
+        const exits = list.items.len;
+        std.mem.sort(ir.BlockId, list.items, @as([]const f32, freq), colder);
+        for (successors.get(bid) orelse &.{}) |v| try addNew(allocator, &list, listed, bid, v);
+        std.mem.sort(ir.BlockId, list.items[exits..], @as([]const f32, freq), colder);
+        slot.* = try list.toOwnedSlice(allocator);
     }
 
     // Iterative DFS → post-order
@@ -17796,6 +17782,13 @@ test "promoteLocalsToSSA + lowerPhis: two-local sum loop" {
             try std.testing.expect(inst.op != .phi);
         }
     }
+    // Both predecessors of the loop set the two phis right before they branch,
+    // the one of the last local first.
+    for ([_]ir.BlockId{ b0, b3 }, [_][2]ir.VReg{ .{ v_three_init, v_zero_init }, .{ v_dec, v_new_sum } }) |b, vals| {
+        const insts = func.getBlock(b).instructions.items;
+        for (insts[insts.len - 3 ..][0..2], vals) |inst, val| try std.testing.expectEqual(val, inst.op.local_set.val);
+        try std.testing.expect(insts[insts.len - 1].op == .br);
+    }
 }
 
 test "tailDuplicateSmallJoins: 4-block diamond — join inlined into both arms" {
@@ -18921,6 +18914,36 @@ test "coalescePhiLocalsToParallelCopy: rescues lost-copy hazard via sibling phi 
             try std.testing.expect(inst.op != .local_set);
         }
     }
+}
+
+test "blocksWithAllPhisSet: every predecessor sets every eligible phi" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 2);
+    defer func.deinit();
+    for (0..4) |_| _ = try func.newBlock();
+    try func.getBlock(0).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = 0 } } });
+    try func.getBlock(0).append(.{ .op = .{ .local_set = .{ .idx = 0, .val = 0 } } });
+    try func.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = 0, .then_block = 1, .else_block = 2 } } });
+    try func.getBlock(1).append(.{ .op = .{ .local_set = .{ .idx = 1, .val = 0 } } });
+    try func.getBlock(1).append(.{ .op = .{ .br = 2 } });
+    try func.getBlock(2).append(.{ .op = .{ .ret = null } });
+    // A block that does not lead to 2.
+    try func.getBlock(3).append(.{ .op = .{ .local_set = .{ .idx = 1, .val = 0 } } });
+    try func.getBlock(3).append(.{ .op = .{ .ret = null } });
+    var preds = try analysis.buildPredecessors(&func, allocator);
+    defer preds.deinit();
+    const phi: SynthPhiSlotInfo = .{ .join_block = 2, .get_inst_idx = 0, .dest = 0, .ty = .i32, .seen_count = 1, .eligible = true };
+    var info: [2]SynthPhiSlotInfo = @splat(phi);
+
+    const some_missing = try blocksWithAllPhisSet(&func, &preds, &info, 0, allocator);
+    defer allocator.free(some_missing);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, some_missing);
+
+    try func.getBlock(1).instructions.insert(allocator, 0, .{ .op = .{ .local_set = .{ .idx = 0, .val = 0 } } });
+    info[1].eligible = false;
+    const all_set = try blocksWithAllPhisSet(&func, &preds, &info, 0, allocator);
+    defer allocator.free(all_set);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, all_set);
 }
 
 test "coalescePhiLocalsToParallelCopy: splits loop-exit critical edge for exit parallel_copy" {

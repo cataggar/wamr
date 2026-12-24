@@ -386,11 +386,9 @@ const Checker = struct {
         const dest: ?ir.VReg = if (inst.dest) |d| (if (self.in.candidates[d]) d else null) else null;
         if (dest) |d| {
             const loc = self.view[d];
-            if (loc == .reg) {
-                if (t.scratch & bit(loc.reg) != 0) return error.ResultInScratchRegister;
-                for (uses) |v| {
-                    if (v != d and constraints.isLate(t, inst, v) and self.view[v].eql(loc)) return error.ResultOverlapsLateOperand;
-                }
+            if (loc == .reg and t.scratch & bit(loc.reg) != 0) return error.ResultInScratchRegister;
+            for (uses) |v| {
+                if (v != d and constraints.isLate(t, inst, v) and self.view[v].eql(loc)) return error.ResultOverlapsLateOperand;
             }
         }
         var m = t.scratch | t.clobber;
@@ -415,6 +413,15 @@ const test_env: constraints.Env = .{
     .callee_saved = 0b11_1000_0000,
     .call_clobbered = 0b00_0111_1111,
     .arg_regs = .{ 1, 0, null, 3, 4 },
+    .guard_page_bounds_elision = true,
+    .max_inline_copy = 64,
+};
+
+/// Everything lives in the frame.
+const test_env_without_regs: constraints.Env = .{
+    .regs = &.{},
+    .callee_saved = 0,
+    .call_clobbered = 0,
     .guard_page_bounds_elision = true,
     .max_inline_copy = 64,
 };
@@ -738,6 +745,85 @@ test "a loop variable's next value is computed in the variable's location" {
     for (t.plan.edits) |e| {
         if (e.seq == 2 * latch) try testing.expect(e.op != .copies);
     }
+}
+
+fn testCopies(func: *ir.IrFunction, b: ir.BlockId, pairs: []const [2]ir.VReg) !void {
+    const copies = try func.allocator.alloc(ir.Inst.ParallelCopy, pairs.len);
+    for (copies, pairs) |*c, p| c.* = .{ .dst = p[0], .src = p[1], .ty = .i64 };
+    try func.getBlock(b).append(.{ .op = .{ .parallel_copy = copies }, .type = .void });
+}
+
+test "values copied into each other share a slot unless both are needed" {
+    for ([_]bool{ false, true }) |needed| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var func = ir.IrFunction.init(arena.allocator(), 0, 1, 16);
+        for (0..3) |_| _ = try func.newBlock();
+        // Two locals trade places on the way.
+        var x: [2]ir.VReg = undefined;
+        try testLoads(&func, 0, &x);
+        try func.getBlock(0).append(.{ .op = .{ .br = 1 }, .type = .void });
+        const y = [_]ir.VReg{ func.newVReg(), func.newVReg() };
+        try testCopies(&func, 1, &.{ .{ y[0], x[1] }, .{ y[1], x[0] } });
+        try func.getBlock(1).append(.{ .op = .{ .br = 2 }, .type = .void });
+        var sum = try testBinary(&func, 2, "sub", y[0], y[1]);
+        if (needed) sum = try testBinary(&func, 2, "add", sum, x[0]);
+        try func.getBlock(2).append(.{ .op = .{ .ret = sum }, .type = .i64 });
+
+        const t = try TestPlan.init(arena.allocator(), &func, &test_env_without_regs, &.{ 0, 0, 0 });
+        const slots = t.plan.slots;
+        try testing.expect(slots[x[0]] != slots[x[1]] and slots[y[0]] != slots[y[1]]);
+        try testing.expectEqual(slots[x[1]], slots[y[0]]);
+        try testing.expectEqual(!needed, slots[x[0]] == slots[y[1]]);
+        try testing.expectEqual(@as(usize, if (needed) 1 else 0), t.count(.copies));
+    }
+}
+
+test "a result does not share the slot of an operand" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var func = ir.IrFunction.init(arena.allocator(), 0, 1, 16);
+    for (0..4) |_| _ = try func.newBlock();
+    // `y` is a copy of `x` on one path and computed from it on the other.
+    var x: [1]ir.VReg = undefined;
+    try testLoads(&func, 0, &x);
+    try func.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = x[0], .then_block = 1, .else_block = 2 } }, .type = .void });
+    const y = try testBinary(&func, 2, "add", x[0], x[0]);
+    try func.getBlock(2).append(.{ .op = .{ .br = 3 }, .type = .void });
+    try testCopies(&func, 1, &.{.{ y, x[0] }});
+    try func.getBlock(1).append(.{ .op = .{ .br = 3 }, .type = .void });
+    try func.getBlock(3).append(.{ .op = .{ .ret = y }, .type = .i64 });
+
+    const t = try TestPlan.init(arena.allocator(), &func, &test_env_without_regs, &.{ 0, 0, 0, 0 });
+    try testing.expect(t.plan.slots[x[0]] != t.plan.slots[y]);
+}
+
+test "a value does not wait in a slot that is still in use" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var func = ir.IrFunction.init(arena.allocator(), 0, 1, 16);
+    for (0..5) |_| _ = try func.newBlock();
+    var x: [1]ir.VReg = undefined;
+    try testLoads(&func, 0, &x);
+    try func.getBlock(0).append(.{ .op = .{ .br_if = .{ .cond = x[0], .then_block = 1, .else_block = 2 } }, .type = .void });
+    // `y` gets the slot of `x` here.
+    const y = func.newVReg();
+    try testCopies(&func, 1, &.{.{ y, x[0] }});
+    try func.getBlock(1).append(.{ .op = .{ .br = 3 }, .type = .void });
+    try func.getBlock(3).append(.{ .op = .{ .ret = y }, .type = .i64 });
+    // Here `x` is in it until `next` is copied to `y`.
+    const one = func.newVReg();
+    try func.getBlock(2).append(.{ .op = .{ .local_get = 1 }, .dest = one, .type = .i64 });
+    const next = try testBinary(&func, 2, "mul", one, one);
+    const z = func.newVReg();
+    try testCopies(&func, 2, &.{ .{ y, next }, .{ z, x[0] } });
+    try func.getBlock(2).append(.{ .op = .{ .br = 4 }, .type = .void });
+    const sum = try testBinary(&func, 4, "add", y, z);
+    try func.getBlock(4).append(.{ .op = .{ .ret = sum }, .type = .i64 });
+
+    const t = try TestPlan.init(arena.allocator(), &func, &test_env_without_regs, &.{ 0, 0, 0, 0, 0 });
+    try testing.expectEqual(t.plan.slots[x[0]], t.plan.slots[y]);
+    try testing.expect(t.plan.slots[next] != t.plan.slots[y]);
 }
 
 test "parameters do not take each other's registers" {
