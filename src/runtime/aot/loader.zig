@@ -490,7 +490,7 @@ fn parseTypeDigestSection(reader: *BinaryReader, module: *AotModule, allocator: 
             .global => module.imported_globals.len + module.global_inits.len,
             else => return error.InvalidSection,
         };
-        if (reference.index >= count) return error.InvalidSection;
+        if (reference.index >= count or !type_digest.isReference(reference.digest)) return error.InvalidSection;
         if (i > 0) switch (references[i - 1].order(reference.*)) {
             .lt => {},
             .eq => if (kind != .global) return error.InvalidSection,

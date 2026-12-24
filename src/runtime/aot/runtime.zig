@@ -5140,6 +5140,11 @@ fn allocateGlobals(
             const shared = imported_global_overrides[i].?;
             const declared: types.GlobalType = .{ .val_type = imp.val_type, .mutability = if (imp.mutable) .mutable else .immutable };
             if (!type_digest.globalMatches(shared, declared, module.referenceDigest(.global, i))) return error.IncompatibleImport;
+            // `call_ref` would run the function with the memory and globals of this instance.
+            if (!imp.mutable) switch (shared.value) {
+                .funcref, .nonfuncref => |function| if (function != null) return error.IncompatibleImport,
+                else => {},
+            };
             shared.retain();
             // The exporter's own GlobalInstance, which has the value for all. (#660)
             globals[i] = shared;

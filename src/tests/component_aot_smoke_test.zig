@@ -814,8 +814,8 @@ test "an import between core instances has the type that is supplied" {
         .{ .exported = "(func (export \"x\") (result i64) (i64.const 1))", .same = "(func (result i64))", .other = "(func (result f64))" },
         .{ .exported = "(global (export \"x\") i64 (i64.const 1))", .same = "(global i64)", .other = "(global f64)" },
         .{ .exported = "(global (export \"x\") i64 (i64.const 1))", .same = "(global i64)", .other = "(global (mut i64))" },
-        .{ .exported = "(global (export \"x\") (ref null $a) (ref.func $f))", .same = "(global (ref null $a))", .other = "(global (ref null $b))" },
-        .{ .exported = "(global (export \"x\") (ref $a) (ref.func $f))", .same = "(global funcref)", .other = "(global externref)" },
+        .{ .exported = "(global (export \"x\") (ref null $a) (ref.null $a))", .same = "(global (ref null $a))", .other = "(global (ref null $b))" },
+        .{ .exported = "(global (export \"x\") (ref null $a) (ref.null $a))", .same = "(global funcref)", .other = "(global externref)" },
         .{ .exported = "(table (export \"x\") 1 (ref null $a))", .same = "(table 1 (ref null $a))", .other = "(table 1 (ref null $b))" },
         .{ .exported = "(table (export \"x\") 1 (ref null $a))", .same = "(table 1 (ref null $a))", .other = "(table 1 funcref)" },
         .{ .exported = "(table (export \"x\") 1 2 funcref)", .same = "(table 1 funcref)", .other = "(table 2 funcref)" },
@@ -831,6 +831,10 @@ test "an import between core instances has the type that is supplied" {
             try std.testing.expect(!try canLink(definitions, case.exported, case.other, aot_only));
         }
     }
+    // Compiled code would call the function with the memory and globals of the importing module.
+    const function = "(global (export \"x\") (ref $a) (ref.func $f))";
+    try std.testing.expect(try canLink(definitions, function, "(global funcref)", false));
+    try std.testing.expect(!try canLink(definitions, function, "(global funcref)", true));
 }
 
 /// Instantiates a component of a core module that exports `x` and one that imports it.

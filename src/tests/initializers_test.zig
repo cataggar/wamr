@@ -96,25 +96,33 @@ test "elements from globals" {
 
 test "an immutable global is imported as a supertype of its type" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
-    var exporter: Instance = undefined;
-    try exporter.init(
+    const types_of_exporter =
         \\(module
         \\  (type $super (sub (func (result i32)))) (type $middle (sub $super (func (result i32)))) (type $sub (sub $middle (func (result i32))))
-        \\  (func $f (type $sub) (i32.const 5)) (global (export "g") (ref $sub) (ref.func $f)))
-    , null);
+        \\  (func $f (type $sub) (i32.const 5)) (elem declare func $f)
+    ;
+    const importing =
+        \\(module
+        \\  (type $super (sub (func (result i32)))) (import "a" "g" (global $g (ref null $super)))
+        \\  (func (export "run") (param i32) (result i32) (ref.is_null (global.get $g))))
+    ;
+    var exporter: Instance = undefined;
+    try exporter.init(types_of_exporter ++ "(global (export \"g\") (ref null $sub) (ref.null $sub)))", null);
     defer exporter.deinit();
     var importer: Instance = undefined;
-    try importer.link(
-        \\(module
-        \\  (type $super (sub (func (result i32)))) (import "a" "g" (global $g (ref $super)))
-        \\  (func (export "run") (param i32) (result i32) (call_ref $super (global.get $g))))
-    , exporter.inst.globals);
+    try importer.link(importing, exporter.inst.globals);
     defer importer.deinit();
-    try std.testing.expectEqual(5, try importer.call(0));
+    try std.testing.expectEqual(1, try importer.call(0));
     var refused: Instance = undefined;
     try std.testing.expectError(error.IncompatibleImport, refused.link(
-        \\(module (type $other (sub (func (result i64)))) (import "a" "g" (global (ref $other))))
+        \\(module (type $other (sub (func (result i64)))) (import "a" "g" (global (ref null $other))))
     , exporter.inst.globals));
+
+    // A function runs only with the memory and globals of its own instance.
+    var exporter_of_function: Instance = undefined;
+    try exporter_of_function.init(types_of_exporter ++ "(global (export \"g\") (ref null $sub) (ref.func $f)))", null);
+    defer exporter_of_function.deinit();
+    try std.testing.expectError(error.IncompatibleImport, refused.link(importing, exporter_of_function.inst.globals));
 }
 
 test "declarative segments keep the numbers of later ones" {

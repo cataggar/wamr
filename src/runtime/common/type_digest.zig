@@ -119,6 +119,11 @@ pub fn ofReference(module: *const types.WasmModule, index: u32) Digest {
     return if (index < module.type_digests.len) module.type_digests[index] else ofSpecial(index);
 }
 
+/// Whether `ofReference` can have returned the digest.
+pub fn isReference(digest: Digest) bool {
+    return Referent.kindOf(digest) != null or Referent.specialOf(digest) != null;
+}
+
 fn ofSpecial(index: u32) Digest {
     if (index == no_index) return none;
     var hash: Hash = .init(.{});
@@ -200,8 +205,8 @@ const Referent = struct {
 
     fn of(value_type: types.ValType, reference: Digest) Referent {
         const nullable_type = value_type.toNullable();
-        if (reference[0] > 0 and reference[0] < 0xFF) return .{
-            .heap = switch (@as(FuncType.Kind, @fromBackingInt(@intCast(reference[0] - 1)))) {
+        if (kindOf(reference)) |kind| return .{
+            .heap = switch (kind) {
                 .func => .funcref,
                 .struct_ => .structref,
                 .array => .arrayref,
@@ -210,15 +215,23 @@ const Referent = struct {
             .is_bottom = false,
             .is_nullable = value_type == nullable_type,
         };
-        const special = for ([_]u32{ bottom_func, bottom_extern, non_null, non_null_bottom }) |index| {
-            if (eql(reference, ofSpecial(index))) break index;
-        } else no_index;
+        const special = specialOf(reference) orelse no_index;
         return .{
             .heap = nullable_type,
             .declared = none,
             .is_bottom = value_type == .nullref or special != no_index and special != non_null,
             .is_nullable = value_type == nullable_type and special != non_null and special != non_null_bottom,
         };
+    }
+
+    fn kindOf(reference: Digest) ?FuncType.Kind {
+        for ([_]FuncType.Kind{ .func, .struct_, .array }) |kind| if (reference[0] == 1 + @as(u8, @backingInt(kind))) return kind;
+        return null;
+    }
+
+    fn specialOf(reference: Digest) ?u32 {
+        for ([_]u32{ no_index, bottom_func, bottom_extern, non_null, non_null_bottom }) |index| if (eql(reference, ofSpecial(index))) return index;
+        return null;
     }
 
     fn accepts(self: Referent, actual: Referent) bool {
