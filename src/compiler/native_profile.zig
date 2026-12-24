@@ -29,7 +29,7 @@ test "native profile: rejects shared memory memory64 threads and non-scalar sign
     try std.testing.expectError(error.UnsupportedNativeFeature, validate(&module, &lowered));
 }
 
-test "native profile: rejects ref.as_non_null erased by lowering including dead code" {
+test "native profile: rejects ref.as_non_null including dead code" {
     const signature: wamr.types.FuncType = .{ .params = &.{}, .results = &.{.i32} };
     for ([_][]const u8{
         &.{ 0xd0, 0x70, 0xd4, 0x1a, 0x41, 0x01, 0x0b },

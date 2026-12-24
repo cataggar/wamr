@@ -367,6 +367,29 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
         /// One synthetic local per result (for propagating values to the
         /// continuation on `end`, `br`, `br_if`, `br_table`).
         result_locals: []const u32,
+
+        /// Ends the empty block `from` with a branch to the label at `depth`,
+        /// which takes its values from the top of `stack`.
+        fn branch(
+            frames: []const @This(),
+            depth: u32,
+            function: *ir.IrFunction,
+            from: ir.BlockId,
+            stack: *std.ArrayList(ir.VReg),
+            signature: *const types.FuncType,
+            gpa: std.mem.Allocator,
+        ) !void {
+            if (depth == frames.len) return emitFunctionReturn(function, from, stack, @intCast(signature.results.len), signature, gpa);
+            if (depth > frames.len) return error.InvalidBytecode;
+            const target = frames[frames.len - 1 - depth];
+            const locals = if (target.kind == .loop) target.param_locals else target.result_locals;
+            if (stack.items.len >= locals.len) {
+                for (locals, stack.items[stack.items.len - locals.len ..]) |local, value| {
+                    try function.getBlock(from).append(.{ .op = .{ .local_set = .{ .idx = local, .val = value } } });
+                }
+            }
+            try function.getBlock(from).append(.{ .op = .{ .br = target.target_block } });
+        }
     };
     var block_stack: std.ArrayList(BlockFrame) = .empty;
     defer block_stack.deinit(allocator);
@@ -2238,75 +2261,40 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 try vreg_stack.append(allocator, dest);
             },
             .ref_as_non_null => {
-                // Trap if null, else push back unchanged. We don't yet have
-                // trap-as-error plumbing so this is lowered as a pass-through
-                // nop. Tests that exercise the null-trap path live under
-                // assert_trap and are already skipped.
+                // Traps if null, otherwise leaves the reference in place.
+                if (vreg_stack.items.len == 0) continue;
+                const ref = vreg_stack.items[vreg_stack.items.len - 1];
+                const is_null = ir_func.newVReg();
+                const trap = try ir_func.newBlock();
+                const fallthrough = try ir_func.newBlock();
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .eqz = ref }, .dest = is_null, .type = .i64 });
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .br_if = .{
+                    .cond = is_null,
+                    .then_block = trap,
+                    .else_block = fallthrough,
+                } } });
+                try ir_func.getBlock(trap).append(.{ .op = .{ .@"unreachable" = {} } });
+                current_block = fallthrough;
             },
-            .br_on_null => {
-                // Pops a reference. If null, branches to `depth` like `br`
-                // (the reference is consumed). If non-null, pushes the ref
-                // back and falls through.
+            .br_on_null, .br_on_non_null => {
+                // `br_on_null` branches without the reference and goes on with
+                // it, `br_on_non_null` the other way round.
                 const depth = readU32(code, &ip);
                 const ref = safePop(&vreg_stack);
-                const cond = ir_func.newVReg();
-                try ir_func.getBlock(current_block).append(.{ .op = .{ .eqz = ref }, .dest = cond, .type = .i64 });
-                if (depth < block_stack.items.len) {
-                    const target_frame = block_stack.items[block_stack.items.len - 1 - depth];
-                    const fallthrough = try ir_func.newBlock();
-                    const taken = try ir_func.newBlock();
-                    try ir_func.getBlock(current_block).append(.{ .op = .{ .br_if = .{
-                        .cond = cond,
-                        .then_block = taken,
-                        .else_block = fallthrough,
-                    } } });
-                    const locals: []const u32 = if (target_frame.kind == .loop) target_frame.param_locals else target_frame.result_locals;
-                    const n: usize = locals.len;
-                    if (n > 0 and vreg_stack.items.len >= n) {
-                        const base = vreg_stack.items.len - n;
-                        var i: usize = 0;
-                        while (i < n) : (i += 1) {
-                            try ir_func.getBlock(taken).append(.{ .op = .{ .local_set = .{ .idx = locals[i], .val = vreg_stack.items[base + i] } } });
-                        }
-                    }
-                    try ir_func.getBlock(taken).append(.{ .op = .{ .br = target_frame.target_block } });
-                    current_block = fallthrough;
-                    try vreg_stack.append(allocator, ref);
-                }
-            },
-            .br_on_non_null => {
-                // Pops a reference. If non-null, pushes ref back and branches
-                // to `depth` (the target's label type includes the ref). If
-                // null, drops the ref and falls through.
-                const depth = readU32(code, &ip);
-                const ref = safePop(&vreg_stack);
-                const cond = ir_func.newVReg();
-                try ir_func.getBlock(current_block).append(.{ .op = .{ .eqz = ref }, .dest = cond, .type = .i64 });
-                if (depth < block_stack.items.len) {
-                    const target_frame = block_stack.items[block_stack.items.len - 1 - depth];
-                    const fallthrough = try ir_func.newBlock();
-                    const taken = try ir_func.newBlock();
-                    // Invert: eqz true (null) → fallthrough; eqz false (non-null) → taken.
-                    try ir_func.getBlock(current_block).append(.{ .op = .{ .br_if = .{
-                        .cond = cond,
-                        .then_block = fallthrough,
-                        .else_block = taken,
-                    } } });
-                    // Taken: ref is on the target's stack (last result).
-                    try vreg_stack.append(allocator, ref);
-                    const locals: []const u32 = if (target_frame.kind == .loop) target_frame.param_locals else target_frame.result_locals;
-                    const n: usize = locals.len;
-                    if (n > 0 and vreg_stack.items.len >= n) {
-                        const base = vreg_stack.items.len - n;
-                        var i: usize = 0;
-                        while (i < n) : (i += 1) {
-                            try ir_func.getBlock(taken).append(.{ .op = .{ .local_set = .{ .idx = locals[i], .val = vreg_stack.items[base + i] } } });
-                        }
-                    }
-                    try ir_func.getBlock(taken).append(.{ .op = .{ .br = target_frame.target_block } });
-                    _ = safePop(&vreg_stack); // fallthrough doesn't carry the ref
-                    current_block = fallthrough;
-                }
+                const is_null = ir_func.newVReg();
+                const taken = try ir_func.newBlock();
+                const fallthrough = try ir_func.newBlock();
+                const on_null = op == .br_on_null;
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .eqz = ref }, .dest = is_null, .type = .i64 });
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .br_if = .{
+                    .cond = is_null,
+                    .then_block = if (on_null) taken else fallthrough,
+                    .else_block = if (on_null) fallthrough else taken,
+                } } });
+                if (!on_null) try vreg_stack.append(allocator, ref);
+                try BlockFrame.branch(block_stack.items, depth, &ir_func, taken, &vreg_stack, func_type, allocator);
+                if (on_null) try vreg_stack.append(allocator, ref) else _ = safePop(&vreg_stack);
+                current_block = fallthrough;
             },
 
             .return_call_ref => {
