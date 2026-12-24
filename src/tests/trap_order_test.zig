@@ -19,6 +19,7 @@ test {
     // Shares this binary, which links the whole runtime.
     _ = @import("integer_width_test.zig");
     _ = @import("call_ref_test.zig");
+    _ = @import("reference_branches_test.zig");
     _ = @import("codegen_values_test.zig");
     _ = @import("exception_ops_test.zig");
     _ = @import("lowering_test.zig");
