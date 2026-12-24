@@ -7,15 +7,10 @@
 //!     AOT module — skipping the heavier global-analysis passes must
 //!     never change observable behavior, only compile latency /
 //!     steady-state codegen quality.
-//!  2. The measured effect: compiling a real, non-trivial module
-//!     (CoreMark) with `.fast` is faster than the `.full` default and
-//!     the resulting `.cwasm` still loads successfully. This is a
-//!     coarse regression guard (`fast` must not regress to `>= full`
-//!     time) rather than a strict perf gate — see the PR description
-//!     for the actual measured numbers on this repo's benchmark
-//!     hardware, gathered via `WAMR_AOT_PASS_TIMING=1 wamrc compile`
-//!     (aggregated per-pass elapsed time) plus direct `.full` vs
-//!     `.fast` timing of `compileCoreWasm` itself.
+//!  2. The `.fast` pipeline contains fewer passes than `.full`, both can
+//!     compile a real, non-trivial module (CoreMark), and both results load.
+//!     Their compile times are printed as diagnostics, not asserted: scheduling
+//!     noise made a one-sample timing comparison fail intermittently.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,6 +19,7 @@ const wamr = @import("wamr");
 const aot_loader_mod = wamr.aot_loader;
 const aot_runtime_mod = wamr.aot_runtime;
 const component_aot_compile = wamr.component_aot_compile;
+const passes = wamr.passes;
 
 const can_exec_aot = switch (@import("builtin").cpu.arch) {
     .x86_64, .aarch64 => true,
@@ -109,10 +105,19 @@ test "#860: .fast preset produces a correctly-executing module" {
     try std.testing.expectEqual(@as(i32, 142), results[0].i32);
 }
 
-test "#860: .fast preset compiles CoreMark faster than .full and still loads" {
+test "#860: .fast preset has fewer passes than .full and both outputs load" {
     if (comptime !can_exec_aot) return error.SkipZigTest;
 
     const gpa = std.testing.allocator;
+    const target: passes.TargetArch = switch (builtin.cpu.arch) {
+        .x86_64 => .x86_64,
+        .aarch64 => .aarch64,
+        else => unreachable,
+    };
+    try std.testing.expect(
+        passes.passesForPreset(target, .fast).len <
+            passes.passesForPreset(target, .full).len,
+    );
 
     const full_start = nowNs();
     const full_cwasm = try component_aot_compile.compileCoreWasm(gpa, coremark_wasm, .{
@@ -133,17 +138,13 @@ test "#860: .fast preset compiles CoreMark faster than .full and still loads" {
         .{ full_ns / 1000, full_cwasm.len, fast_ns / 1000, fast_cwasm.len },
     );
 
-    // Both presets must produce a module that still loads (correctness);
-    // the JIT default (`.fast`) must not be slower than `.full` — this
-    // is a loose regression guard, not a strict perf gate, since CI
-    // hardware timing has noise, but `.fast` doing strictly less work
-    // than `.full` should never lose on any host.
+    // Both presets must produce a module that still loads. Compile latency is
+    // benchmark evidence rather than a unit-test assertion: even a multi-second
+    // debug compile varied enough for one sample to reverse their order.
     var full_module = try aot_loader_mod.load(full_cwasm, gpa);
     defer aot_loader_mod.unload(&full_module, gpa);
     var fast_module = try aot_loader_mod.load(fast_cwasm, gpa);
     defer aot_loader_mod.unload(&fast_module, gpa);
-
-    try std.testing.expect(fast_ns <= full_ns);
 }
 
 // Non-trivial leaf loop + diamond-phi fixture:
