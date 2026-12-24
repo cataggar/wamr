@@ -21,6 +21,10 @@ pub const InputStream = struct {
     is_stdin: bool = false,
     /// The end was reported. Only requests of length 0 depend on it.
     ended: bool = false,
+    /// The source failed, which closes the stream for good.
+    broken: bool = false,
+    /// Why the last operation failed with `io_error`.
+    cause: anyerror = error.InputOutput,
 
     pub const Source = union(enum) {
         /// Backed by a fixed buffer (e.g., stdin capture).
@@ -83,10 +87,11 @@ pub const InputStream = struct {
     /// so blocking `.fd` / `.tcp_stream` reads abort promptly on timeout.
     ///
     /// A request of length 0 does not touch the source, whose answer would look
-    /// like the end. As in Wasmtime, it fails only after the end was reported,
-    /// and never on standard input.
+    /// like the end. As in Wasmtime, it fails only after the end or a failure was
+    /// reported, and never on standard input.
     pub fn readCancellable(self: *InputStream, buf: []u8, cancel_flag: ?*const std.atomic.Value(bool)) StreamResult {
         if (buf.len == 0) return if (self.ended or self.source == .closed) .closed else .{ .ok = 0 };
+        if (self.broken) return .closed;
         const result = self.readSource(buf, cancel_flag);
         if (result == .closed) self.reportEnd();
         return result;
@@ -94,6 +99,21 @@ pub const InputStream = struct {
 
     fn reportEnd(self: *InputStream) void {
         self.ended = !self.is_stdin;
+    }
+
+    fn failed(self: *@This(), cause: anyerror) StreamResult {
+        self.cause = cause;
+        self.broken = true;
+        self.reportEnd();
+        return .{ .err = .io_error };
+    }
+
+    pub fn errorOrigin(self: *const InputStream) ErrorOrigin {
+        return switch (self.source) {
+            .host_file => .filesystem,
+            .tcp_stream, .tls => .network,
+            else => causeOrigin(self.cause),
+        };
     }
 
     fn readSource(self: *InputStream, buf: []u8, cancel_flag: ?*const std.atomic.Value(bool)) StreamResult {
@@ -117,16 +137,16 @@ pub const InputStream = struct {
                 const n = file.readStreaming(io, &bufs) catch |err| return switch (err) {
                     error.EndOfStream => .{ .closed = {} },
                     error.WouldBlock => .{ .err = .would_block },
-                    error.NotOpenForReading, error.SocketUnconnected, error.ConnectionResetByPeer => .{ .closed = {} },
-                    else => .{ .err = .io_error },
+                    error.NotOpenForReading => .{ .closed = {} },
+                    else => self.failed(err),
                 };
                 if (n == 0) return .{ .closed = {} };
                 return .{ .ok = n };
             },
             .host_file => |*hf| {
                 const io = std.Io.Threaded.global_single_threaded.io();
-                const n = hf.file.readPositionalAll(io, buf, hf.offset) catch
-                    return .{ .err = .io_error };
+                const n = hf.file.readPositionalAll(io, buf, hf.offset) catch |err|
+                    return self.failed(err);
                 if (n == 0) return .{ .closed = {} };
                 hf.offset += n;
                 return .{ .ok = n };
@@ -137,8 +157,8 @@ pub const InputStream = struct {
                 }
                 const io = std.Io.Threaded.global_single_threaded.io();
                 var iovecs = [_][]u8{buf};
-                const n = net_io.read(io, fd, &iovecs) catch
-                    return .{ .err = .io_error };
+                const n = net_io.read(io, fd, &iovecs) catch |err|
+                    return self.failed(err);
                 if (n == 0) return .{ .closed = {} };
                 return .{ .ok = n };
             },
@@ -147,7 +167,7 @@ pub const InputStream = struct {
                 // (`close_notify`) or peer EOF; TLS / record errors surface
                 // as `.io_error` (the library has already emitted an alert
                 // on the wire for protocol-level failures).
-                const n = conn.read(buf) catch return .{ .err = .io_error };
+                const n = conn.read(buf) catch |err| return self.failed(err);
                 if (n == 0) return .{ .closed = {} };
                 return .{ .ok = n };
             },
@@ -215,11 +235,52 @@ pub fn isPeerDisconnectError(err: anyerror) bool {
     };
 }
 
+pub const ErrorOrigin = enum { io, filesystem, network };
+
+fn causeOrigin(cause: anyerror) ErrorOrigin {
+    return switch (cause) {
+        error.ConnectionRefused,
+        error.ConnectionResetByPeer,
+        error.NetworkUnreachable,
+        error.NetworkDown,
+        error.HostUnreachable,
+        error.SocketUnconnected,
+        error.Timeout,
+        => .network,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.FileNotFound,
+        error.NotDir,
+        error.PathAlreadyExists,
+        error.IsDir,
+        error.NameTooLong,
+        error.SymLinkLoop,
+        error.FileTooBig,
+        error.NoSpaceLeft,
+        error.DeviceBusy,
+        error.FileBusy,
+        error.WouldBlock,
+        error.BrokenPipe,
+        error.ReadOnlyFileSystem,
+        error.InvalidUtf8,
+        error.CrossDevice,
+        error.DirNotEmpty,
+        error.OperationUnsupported,
+        error.LinkQuotaExceeded,
+        error.DiskQuota,
+        error.NotLink,
+        => .filesystem,
+        else => .io,
+    };
+}
+
 pub const OutputStream = struct {
     sink: Sink,
     /// An operation failed or the other side is gone, which closes a stream
     /// for good.
     ended: bool = false,
+    /// Why the last operation failed with `io_error`.
+    cause: anyerror = error.InputOutput,
 
     pub const Sink = union(enum) {
         /// Backed by a growable buffer (e.g., stdout capture).
@@ -304,6 +365,19 @@ pub const OutputStream = struct {
         return result;
     }
 
+    fn failed(self: *@This(), cause: anyerror) StreamResult {
+        self.cause = cause;
+        return .{ .err = .io_error };
+    }
+
+    pub fn errorOrigin(self: *const OutputStream) ErrorOrigin {
+        return switch (self.sink) {
+            .host_file => .filesystem,
+            .tcp_stream, .tls => .network,
+            else => causeOrigin(self.cause),
+        };
+    }
+
     fn writeSink(
         self: *OutputStream,
         data: []const u8,
@@ -343,15 +417,16 @@ pub const OutputStream = struct {
                                 const ready = std.posix.poll(
                                     &pfd,
                                     if (cancel_flag == null) -1 else 10,
-                                ) catch return .{ .err = .io_error };
+                                ) catch return self.failed(error.InputOutput);
                                 if (ready > 0) break;
                             }
                             continue;
                         },
                         error.BrokenPipe => return .{ .closed = {} },
-                        else => return .{ .err = .io_error },
+                        error.IoError => return self.failed(error.InputOutput),
+                        else => return self.failed(err),
                     };
-                    if (n == 0) return .{ .err = .io_error };
+                    if (n == 0) return self.failed(error.InputOutput);
                     written += n;
                 }
                 return .{ .ok = written };
@@ -359,11 +434,11 @@ pub const OutputStream = struct {
             .host_file => |*hf| {
                 const io = std.Io.Threaded.global_single_threaded.io();
                 if (hf.append) {
-                    hf.offset = hf.file.length(io) catch
-                        return .{ .err = .io_error };
+                    hf.offset = hf.file.length(io) catch |err|
+                        return self.failed(err);
                 }
-                hf.file.writePositionalAll(io, data, hf.offset) catch
-                    return .{ .err = .io_error };
+                hf.file.writePositionalAll(io, data, hf.offset) catch |err|
+                    return self.failed(err);
                 hf.offset += data.len;
                 return .{ .ok = data.len };
             },
@@ -384,20 +459,14 @@ pub const OutputStream = struct {
                 while (sent < data.len) {
                     const slices = [_][]const u8{data[sent..]};
                     const n = net_io.write(io, fd, &.{}, &slices, 1) catch |err| return switch (err) {
-                        // The peer went away. This is not an I/O fault: it
-                        // is the ordinary way a client abandons a request,
-                        // and callers must be able to tell the two apart so
-                        // they can stop writing and drop keep-alive rather
-                        // than reporting a server error (#616 A8).
-                        //
-                        // `netWrite` maps ECONNRESET to `ConnectionResetByPeer`
-                        // and both EPIPE and ENOTCONN to `SocketUnconnected`.
-                        error.ConnectionResetByPeer,
-                        error.SocketUnconnected,
-                        => .{ .closed = {} },
-                        else => .{ .err = .io_error },
+                        // The peer has closed the connection. `netWrite` maps
+                        // both EPIPE and ENOTCONN to `SocketUnconnected`. A
+                        // reset is a failure, because it can lose data that the
+                        // peer had not read yet.
+                        error.SocketUnconnected => .{ .closed = {} },
+                        else => self.failed(err),
                     };
-                    if (n == 0) return .{ .err = .io_error };
+                    if (n == 0) return self.failed(error.InputOutput);
                     sent += n;
                 }
                 return .{ .ok = data.len };
@@ -412,7 +481,7 @@ pub const OutputStream = struct {
                 conn.writeAll(data) catch |err| return if (isPeerDisconnectError(err))
                     .{ .closed = {} }
                 else
-                    .{ .err = .io_error };
+                    self.failed(err);
                 return .{ .ok = data.len };
             },
             .callback => |callback| {
@@ -490,7 +559,7 @@ pub const OutputStream = struct {
             .host_file => |*hf| {
                 if (!hf.sync_on_flush) return .{ .ok = 0 };
                 const io = std.Io.Threaded.global_single_threaded.io();
-                hf.file.sync(io) catch return .{ .err = .io_error };
+                hf.file.sync(io) catch |err| return self.failed(err);
                 return .{ .ok = 0 };
             },
             .closed => return .{ .closed = {} },
@@ -628,8 +697,10 @@ pub fn splice(src: *InputStream, dst: *OutputStream, len: usize, mode: SpliceMod
 
     if (dst.sink == .host_file and dst.sink.host_file.append) {
         const io = std.Io.Threaded.global_single_threaded.io();
-        dst.sink.host_file.offset = dst.sink.host_file.file.length(io) catch
+        dst.sink.host_file.offset = dst.sink.host_file.file.length(io) catch |err| {
+            _ = dst.noteFailure(dst.failed(err));
             return .{ .err = .io_error };
+        };
     }
 
     if (in.offset != null and in.offset.?.* > std.math.maxInt(i64)) return .unsupported;
@@ -672,7 +743,7 @@ pub fn splice(src: *InputStream, dst: *OutputStream, len: usize, mode: SpliceMod
                 .blocking => switch (linuxSpliceReady(in.fd, out.fd, -1)) {
                     .ready => continue,
                     .not_ready => unreachable,
-                    .err => return .{ .err = .io_error },
+                    .err => return .unsupported,
                 },
             },
             // Either splice(2) cannot handle this pair of endpoints, or one of
@@ -924,6 +995,44 @@ test "InputStream: read from fd returns closed at EOF (#474)" {
         const r = stream.read(&buf);
         try std.testing.expect(r == .closed);
     }
+}
+
+test "a connection that is reset fails, and one that is closed ends" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const net = std.Io.net;
+    var any: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = try net.IpAddress.listen(&any, io, .{ .mode = .stream, .protocol = .tcp });
+    defer server.deinit(io);
+    const Kind = enum { fd, tcp };
+    for ([_]bool{ true, false }) |reset| for (std.enums.values(Kind)) |kind| for ([_]bool{ true, false }) |reads| {
+        errdefer std.debug.print("reset: {}, {t}, reads: {}\n", .{ reset, kind, reads });
+        const connection = try net.IpAddress.connect(&server.socket.address, io, .{ .mode = .stream, .protocol = .tcp });
+        const fd = connection.socket.handle;
+        defer connection.close(io);
+        const peer = try server.accept(io);
+        if (reset) {
+            const linger = extern struct { on: c_int, seconds: c_int }{ .on = 1, .seconds = 0 };
+            try std.posix.setsockopt(peer.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&linger));
+        }
+        peer.close(io);
+
+        var in: InputStream = if (kind == .fd) .fromFd(fd) else .fromTcpStream(fd);
+        var out: OutputStream = if (kind == .fd) .toFd(fd) else .toTcpStream(fd);
+        defer out.deinit(std.testing.allocator);
+        // The peer answers the first write after its close with a reset.
+        if (!reset and !reads) _ = out.write("x", std.testing.allocator);
+        in.waitReadable(null);
+        var buffer: [4]u8 = undefined;
+        const expected: StreamResult = if (reset) .{ .err = .io_error } else .closed;
+        for ([_]StreamResult{ expected, .closed }) |result| {
+            if (reads)
+                try std.testing.expectEqual(result, in.read(&buffer))
+            else
+                try std.testing.expectEqual(result, out.write("x", std.testing.allocator));
+        }
+        if (reset) try std.testing.expectEqual(error.ConnectionResetByPeer, if (reads) in.cause else out.cause);
+    };
 }
 
 test "splice: Linux pipe fast path honors requested length (#616 A2)" {

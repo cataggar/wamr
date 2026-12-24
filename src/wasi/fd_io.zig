@@ -12,6 +12,9 @@ pub const IoError = error{
     AccessDenied,
     BadFd,
     BrokenPipe,
+    ConnectionResetByPeer,
+    DiskQuota,
+    FileTooBig,
     IoError,
     NoSpaceLeft,
     Terminated,
@@ -224,6 +227,9 @@ fn mapPosixError(err: std.posix.E) IoError {
         .PIPE => error.BrokenPipe,
         .ACCES, .PERM => error.AccessDenied,
         .NOSPC => error.NoSpaceLeft,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .DQUOT => error.DiskQuota,
+        .FBIG => error.FileTooBig,
         else => error.IoError,
     };
 }
@@ -473,6 +479,9 @@ fn errnoValue(err: IoError) i32 {
         error.BadFd => wasi_core.WASI_EBADF,
         error.AccessDenied => @intCast(@backingInt(wasi.Errno.acces)),
         error.NoSpaceLeft => @intCast(@backingInt(wasi.Errno.nospc)),
+        error.ConnectionResetByPeer => @intCast(@backingInt(wasi.Errno.connreset)),
+        error.DiskQuota => @intCast(@backingInt(wasi.Errno.dquot)),
+        error.FileTooBig => @intCast(@backingInt(wasi.Errno.fbig)),
         error.Terminated => -1,
         error.IoError => @intCast(@backingInt(wasi.Errno.io)),
     };

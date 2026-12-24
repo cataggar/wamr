@@ -2935,6 +2935,20 @@ fn mapSocketSendError(err: anyerror) SocketErrorCode {
     };
 }
 
+fn mapStreamNetworkError(err: anyerror) ?SocketErrorCode {
+    return switch (err) {
+        error.ConnectionRefused => .connection_refused,
+        error.ConnectionResetByPeer => .connection_reset,
+        error.NetworkUnreachable,
+        error.NetworkDown,
+        error.HostUnreachable,
+        => .remote_unreachable,
+        error.Timeout => .timeout,
+        error.SocketUnconnected => .connection_aborted,
+        else => null,
+    };
+}
+
 /// Send one UDP datagram while respecting whether the kernel socket has
 /// already been connected by `udpConnectP3`.
 ///
@@ -8833,6 +8847,7 @@ pub const WasiCliAdapter = struct {
     /// `wasi:sockets/network` resource table. Slot index = guest handle.
     /// Slots are nulled on `[resource-drop]network`.
     network_table: NetworkTable,
+    io_error_table: stream_error.Table,
     /// Adapter-level template for the per-`network` CIDR allow-list (#180).
     /// Each 0.2 `instance-network` snapshots this slice into the new
     /// `Network.allow_list`; the 0.3 sockets path consults this template
@@ -9017,20 +9032,6 @@ pub const WasiCliAdapter = struct {
     timer_future_ready: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     async_state_claim: stable_resource.ConditionalOperationClaim = .init,
 
-    /// `wasi:io/error.error` handles that originated from a wasi:http
-    /// operation, with the specific `wasi:http/types.error-code` variant
-    /// they should downcast to. Populated whenever HTTP code synthesises
-    /// an io-error handle (e.g. a stream backed by an HTTP body that
-    /// faulted partway through). Consulted by `httpErrorCodeFreeFn`
-    /// (`wasi:http/types.http-error-code`) to decide between
-    /// `some(error-code)` and `none`. Today wamr's HTTP pipeline
-    /// surfaces failures directly through `error-code`-typed result
-    /// returns rather than the io-error stream channel, so the map is
-    /// typically empty — the registration exists for guest binding
-    /// completeness and for direct host injection from tests / future
-    /// stream plumbing.
-    http_io_errors: std.AutoHashMapUnmanaged(u32, HttpErrorCode) = .empty,
-
     /// State for the insecure PRNG. When `null`, init-time auto-seed runs
     /// on first use. Tests can overwrite this before invoking the component
     /// to get deterministic output.
@@ -9081,6 +9082,7 @@ pub const WasiCliAdapter = struct {
             .fs_descriptor_table = FsDescriptorTable.init(allocator, allocator),
             .dir_entry_stream_table = DirEntryStreamTable.init(allocator, allocator),
             .network_table = NetworkTable.init(allocator, allocator),
+            .io_error_table = stream_error.Table.init(allocator, allocator),
             .socket_table = SocketTable.init(allocator, allocator),
             .udp_incoming_streams = UdpIncomingStreamTable.init(allocator, allocator),
             .udp_outgoing_streams = UdpOutgoingStreamTable.init(allocator, allocator),
@@ -9158,6 +9160,7 @@ pub const WasiCliAdapter = struct {
             .fs_descriptor_table = FsDescriptorTable.init(allocator, allocator),
             .dir_entry_stream_table = DirEntryStreamTable.init(allocator, allocator),
             .network_table = NetworkTable.init(allocator, allocator),
+            .io_error_table = stream_error.Table.init(allocator, allocator),
             .socket_table = SocketTable.init(allocator, allocator),
             .udp_incoming_streams = UdpIncomingStreamTable.init(allocator, allocator),
             .udp_outgoing_streams = UdpOutgoingStreamTable.init(allocator, allocator),
@@ -9277,7 +9280,6 @@ pub const WasiCliAdapter = struct {
         self.timer_futures.deinit() catch
             @panic("WasiCliAdapter destroyed with outstanding timer leases");
         self.timer_future_ready.deinit(self.allocator);
-        self.http_io_errors.deinit(self.allocator);
         self.pending_udp_receives.deinit() catch
             @panic("WasiCliAdapter destroyed with outstanding UDP operation leases");
         self.pending_http_fetches.deinit() catch
@@ -9319,6 +9321,8 @@ pub const WasiCliAdapter = struct {
 
         self.network_table.deinit() catch
             @panic("WasiCliAdapter destroyed with outstanding network leases");
+        self.io_error_table.deinit() catch
+            @panic("WasiCliAdapter destroyed with outstanding error leases");
         self.configuration_claim.acquire();
         const sockets_allow_list_template = self.sockets_allow_list_template;
         self.sockets_allow_list_template = &.{};
@@ -9433,6 +9437,7 @@ pub const WasiCliAdapter = struct {
         self.fs_descriptor_table.shutdown();
         self.socket_table.shutdown();
         self.network_table.shutdown();
+        self.io_error_table.shutdown();
     }
 
     fn assertResourceTablesQuiescent(self: *WasiCliAdapter) void {
@@ -9470,7 +9475,8 @@ pub const WasiCliAdapter = struct {
             self.cas_table.isQuiescent() and
             self.fs_descriptor_table.isQuiescent() and
             self.socket_table.isQuiescent() and
-            self.network_table.isQuiescent();
+            self.network_table.isQuiescent() and
+            self.io_error_table.isQuiescent();
         if (!quiescent) @panic("WasiCliAdapter shutdown with outstanding resource leases");
     }
 
@@ -10924,12 +10930,8 @@ pub const WasiCliAdapter = struct {
         });
 
         try self.io_error_iface.members.put(self.allocator, "[resource-drop]error", .{
-            .func = .{ .context = self, .call = &noopResourceDrop },
+            .func = .{ .context = self, .call = &ioErrorDrop },
         });
-        // `[method]error.to-debug-string: (borrow<error>) -> string` (#583
-        // audit arm). wamr does not maintain an io-error table (see
-        // `stream_error.zig`), so this is a best-effort opaque debug
-        // string. (Audit PR #604.)
         try self.io_error_iface.members.put(self.allocator, "[method]error.to-debug-string", .{
             .func = .{ .context = self, .call = &ioErrorToDebugString },
         });
@@ -14241,7 +14243,7 @@ pub const WasiCliAdapter = struct {
                 defer owner.release();
                 const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                     return error.OutOfBoundsMemory;
-                if (try stream_error.report(allocator, results, try self.writeOwnedHttpBodyStream(owner, bytes, true))) return;
+                if (try self.reportFailure(allocator, results, owner.stream, try self.writeOwnedHttpBodyStream(owner, bytes, true))) return;
                 results[0] = .{ .result_val = .{
                     .is_ok = true,
                     .payload = null,
@@ -14255,10 +14257,10 @@ pub const WasiCliAdapter = struct {
             const stream = resource.stream;
             const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                 return error.OutOfBoundsMemory;
-            if (try stream_error.report(allocator, results, try self.writeStream(stream, bytes))) return;
+            if (try self.reportFailure(allocator, results, stream, try self.writeStream(stream, bytes))) return;
             // `blocking-write-and-flush` semantically includes a flush.
             // Honor `descriptor-flags` sync bits for host-file sinks (#181).
-            if (try stream_error.report(allocator, results, stream.flush())) return;
+            if (try self.reportFailure(allocator, results, stream, stream.flush())) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14298,7 +14300,7 @@ pub const WasiCliAdapter = struct {
                 defer owner.release();
                 const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                     return error.OutOfBoundsMemory;
-                if (try stream_error.report(allocator, results, try self.writeOwnedHttpBodyStream(owner, bytes, false))) return;
+                if (try self.reportFailure(allocator, results, owner.stream, try self.writeOwnedHttpBodyStream(owner, bytes, false))) return;
                 results[0] = .{ .result_val = .{
                     .is_ok = true,
                     .payload = null,
@@ -14312,7 +14314,7 @@ pub const WasiCliAdapter = struct {
             const stream = resource.stream;
             const bytes = ci.readGuestBytes(list.ptr, list.len) orelse
                 return error.OutOfBoundsMemory;
-            if (try stream_error.report(allocator, results, try self.writeStream(stream, bytes))) return;
+            if (try self.reportFailure(allocator, results, stream, try self.writeStream(stream, bytes))) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14353,7 +14355,7 @@ pub const WasiCliAdapter = struct {
                     claim.acquire();
                     defer claim.release();
                     if (resource.stream.isClosed()) {
-                        _ = try stream_error.report(allocator, results, @as(streams.StreamResult, .closed));
+                        _ = try self.reportFailure(allocator, results, resource.stream, @as(streams.StreamResult, .closed));
                         return;
                     }
                     break :blk resource.http_outgoing_body_handle;
@@ -14407,7 +14409,7 @@ pub const WasiCliAdapter = struct {
         claim.acquire();
         defer claim.release();
         const stream = resource.stream;
-        if (try stream_error.report(allocator, results, stream.flush())) return;
+        if (try self.reportFailure(allocator, results, stream, stream.flush())) return;
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
     }
 
@@ -14654,7 +14656,7 @@ pub const WasiCliAdapter = struct {
                 list_val.* = .{ .list = .{ .ptr = guest_ptr, .len = @intCast(n) } };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = list_val } };
             },
-            else => _ = try stream_error.report(allocator, results, read_res),
+            else => _ = try self.reportFailure(allocator, results, stream, read_res),
         }
     }
 
@@ -14736,7 +14738,7 @@ pub const WasiCliAdapter = struct {
                 payload.* = .{ .u64 = @intCast(n) };
                 results[0] = .{ .result_val = .{ .is_ok = true, .payload = payload } };
             },
-            else => _ = try stream_error.report(allocator, results, read_res),
+            else => _ = try self.reportFailure(allocator, results, stream, read_res),
         }
     }
 
@@ -14784,7 +14786,7 @@ pub const WasiCliAdapter = struct {
             defer allocator.free(buf);
             @memset(buf, 0);
 
-            if (try stream_error.report(allocator, results, try self.writeStream(stream, buf))) return;
+            if (try self.reportFailure(allocator, results, stream, try self.writeStream(stream, buf))) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14835,11 +14837,11 @@ pub const WasiCliAdapter = struct {
                 @memset(buf, 0);
                 while (remaining > 0) {
                     const n = @min(remaining, chunk_sz);
-                    if (try stream_error.report(allocator, results, try self.writeStream(stream, buf[0..n]))) return;
+                    if (try self.reportFailure(allocator, results, stream, try self.writeStream(stream, buf[0..n]))) return;
                     remaining -= n;
                 }
             }
-            if (try stream_error.report(allocator, results, stream.flush())) return;
+            if (try self.reportFailure(allocator, results, stream, stream.flush())) return;
         }
         if (blobstore_ov_handle) |ov_handle| {
             try self.syncBlobstoreOutgoingValue(ov_handle);
@@ -14926,7 +14928,7 @@ pub const WasiCliAdapter = struct {
             break :blk switch (splice_res) {
                 .ok => |n| n,
                 .closed, .err => {
-                    _ = try stream_error.report(allocator, results, splice_res);
+                    _ = try self.reportFailure(allocator, results, dst, splice_res);
                     return;
                 },
                 .unsupported => buffered: {
@@ -14938,12 +14940,12 @@ pub const WasiCliAdapter = struct {
                     const n = switch (read_res) {
                         .ok => |read_n| read_n,
                         else => {
-                            _ = try stream_error.report(allocator, results, read_res);
+                            _ = try self.reportFailure(allocator, results, src, read_res);
                             return;
                         },
                     };
 
-                    if (try stream_error.report(allocator, results, try self.writeStream(dst, buf[0..n]))) return;
+                    if (try self.reportFailure(allocator, results, dst, try self.writeStream(dst, buf[0..n]))) return;
                     break :buffered n;
                 },
             };
@@ -14957,60 +14959,90 @@ pub const WasiCliAdapter = struct {
         results[0] = .{ .result_val = .{ .is_ok = true, .payload = payload } };
     }
 
+    /// `stream_error.report` with the cause that `stream` remembers.
+    fn reportFailure(self: *WasiCliAdapter, allocator: Allocator, results: []InterfaceValue, stream: anytype, outcome: anytype) !bool {
+        return stream_error.report(
+            &self.io_error_table,
+            allocator,
+            results,
+            outcome,
+            stream.cause,
+            stream.errorOrigin(),
+        );
+    }
+
+    /// The `wasi:io/error.error` that a guest names, unless it has dropped it.
+    fn lookupIoError(self: *WasiCliAdapter, args: []const InterfaceValue) !stream_error.Failure {
+        if (args.len == 0) return error.InvalidArgs;
+        const handle = switch (args[0]) {
+            .handle, .u32 => |h| h,
+            else => return error.InvalidArgs,
+        };
+        var lease = self.io_error_table.acquire(handle) orelse return error.InvalidHandle;
+        defer lease.release();
+        return lease.value().*;
+    }
+
+    /// `wasi:io/error.[resource-drop]error`.
+    fn ioErrorDrop(
+        ctx_opaque: ?*anyopaque,
+        _: *ComponentInstance,
+        args: []const InterfaceValue,
+        _: []InterfaceValue,
+        _: Allocator,
+    ) anyerror!void {
+        const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
+        if (args.len == 0 or args[0] != .handle) return error.InvalidArgs;
+        if (!self.io_error_table.remove(args[0].handle)) return error.InvalidHandle;
+    }
+
     /// `wasi:io/error.[method]error.to-debug-string:
     ///   (borrow<error>) -> string` (#583 audit arm; PR #604).
-    ///
-    /// wamr does not maintain an io-error table: a failed stream operation
-    /// gives the guest a handle without details (`stream_error.zig`). The
-    /// body returns an opaque host-side description that includes the raw
-    /// handle bits as a best-effort debug aid.
     fn ioErrorToDebugString(
-        _: ?*anyopaque,
+        ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        allocator: Allocator,
+        _: Allocator,
     ) anyerror!void {
-        if (args.len < 1 or results.len == 0) return error.InvalidArgs;
-        const handle = switch (args[0]) {
-            .handle => |h| h,
-            else => return error.InvalidArgs,
-        };
-        const msg = try std.fmt.allocPrint(
-            allocator,
-            "wasi:io error (opaque host handle #{d})",
-            .{handle},
-        );
-        defer allocator.free(msg);
-        const guest_ptr = ci.hostAllocAndWrite(msg, 1) orelse return error.IoError;
-        results[0] = .{ .string = .{ .ptr = guest_ptr, .len = @intCast(msg.len) } };
+        const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
+        if (results.len == 0) return error.InvalidArgs;
+        const cause = @errorName((try self.lookupIoError(args)).cause);
+        const guest_ptr = ci.hostAllocAndWrite(cause, 1) orelse return error.IoError;
+        results[0] = .{ .string = .{ .ptr = guest_ptr, .len = @intCast(cause.len) } };
     }
 
     /// `wasi:sockets/network.network-error-code:
     ///   (borrow<error>) -> option<error-code>` (#583 audit arm; PR #604).
     ///
-    /// Free function (not a method) that attempts to downcast a
-    /// `wasi:io/error` borrow into a sockets-specific `error-code`.
-    /// wamr does not track io-error provenance (see
-    /// `ioErrorToDebugString`), so this always returns `none`. A guest
-    /// using `network-error-code` purely to discriminate sockets-vs-
-    /// other errors will treat any wamr-emitted io-error as non-sockets
-    /// — which is correct for the *opaque* error wamr currently
-    /// surfaces, since sockets paths return typed `error-code` payloads
-    /// directly rather than going through the io-error indirection.
     fn socketsNetworkErrorCode(
-        _: ?*anyopaque,
+        ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
-        if (args.len < 1 or results.len == 0) return error.InvalidArgs;
-        _ = switch (args[0]) {
-            .handle => |h| h,
-            else => return error.InvalidArgs,
+        const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
+        if (results.len == 0) return error.InvalidArgs;
+        const failure = try self.lookupIoError(args);
+        if (failure.origin != .network) {
+            results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+            return;
+        }
+        const code = mapStreamNetworkError(failure.cause) orelse {
+            results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+            return;
         };
-        results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+        const payload = try allocator.create(InterfaceValue);
+        payload.* = .{
+            .variant_val = .{
+                .discriminant = @backingInt(code),
+                .payload = null,
+            },
+        };
+        results[0] = .{
+            .option_val = .{ .is_some = true, .payload = payload },
+        };
     }
 
     // ── wasi:filesystem (#145) ─────────────────────────────────────────────
@@ -17137,19 +17169,24 @@ pub const WasiCliAdapter = struct {
     }
 
     /// `filesystem-error-code: (borrow<error>) -> option<error-code>` (#476).
-    ///
-    /// Free function (not a descriptor method). The `io.error` resources of
-    /// this host carry no details (`stream_error.zig`), so the only thing
-    /// this can legitimately answer is `option::none`.
     fn fsFilesystemErrorCode(
-        _: ?*anyopaque,
+        ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
-        _: []const InterfaceValue,
+        args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
+        const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
         if (results.len == 0) return error.InvalidArgs;
-        results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+        const failure = try self.lookupIoError(args);
+        if (failure.origin != .filesystem) {
+            results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
+            return;
+        }
+        const code = mapFsError(failure.cause);
+        const payload = try allocator.create(InterfaceValue);
+        payload.* = .{ .variant_val = .{ .discriminant = @backingInt(code), .payload = null } };
+        results[0] = .{ .option_val = .{ .is_some = true, .payload = payload } };
     }
 
     // ── wasi:filesystem@0.3.0-* P3 surface (#484, #522) ──────────────────
@@ -25582,20 +25619,13 @@ pub const WasiCliAdapter = struct {
     /// `wasi:http/types.http-error-code(err: borrow<io-error>)
     ///   -> option<error-code>` (#583 A5).
     ///
-    /// Downcasts a borrowed `wasi:io/error.error` handle to the HTTP
-    /// `error-code` variant it originated from, if any. The host
-    /// keeps a separate `http_io_errors` map (handle → `HttpErrorCode`)
-    /// that HTTP code can register into when it surfaces a failure as
-    /// an io-error rather than as a typed `result<_, error-code>`.
-    ///
-    /// Returns `some(code)` if the handle is registered in the map,
-    /// `none` otherwise — the spec is explicit that "not all
-    /// io-errors are http-related errors", so an unknown handle
-    /// (including the synthetic null handle 0) is a successful `none`,
-    /// not a fault. The variant payload is `null`: payload-bearing
-    /// arms (DNS-error, internal-error, etc.) zero-fill in the
-    /// canonical-ABI lower (see the comment on
-    /// `http_p3_error_code_cases`), giving a valid all-`none` payload.
+    /// Downcasts a borrowed `wasi:io/error.error` to the HTTP `error-code` it
+    /// originated from. `none` if it is not an HTTP error. Today wamr's HTTP
+    /// pipeline reports failures as `error-code` and records none here. The
+    /// variant payload is `null`: payload-bearing arms (DNS-error,
+    /// internal-error, etc.) zero-fill in the canonical-ABI lower (see the
+    /// comment on `http_p3_error_code_cases`), giving a valid all-`none`
+    /// payload.
     fn httpErrorCodeFreeFn(
         ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
@@ -25604,16 +25634,8 @@ pub const WasiCliAdapter = struct {
         allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
-        if (args.len < 1 or results.len == 0) return error.InvalidArgs;
-        const handle = switch (args[0]) {
-            .handle => |h| h,
-            .u32 => |h| h,
-            else => return error.InvalidArgs,
-        };
-        self.async_state_claim.acquire();
-        const maybe_code = self.http_io_errors.get(handle);
-        self.async_state_claim.release();
-        const code = maybe_code orelse {
+        if (results.len == 0) return error.InvalidArgs;
+        const code = (try self.lookupIoError(args)).http orelse {
             results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
             return;
         };
@@ -26584,7 +26606,7 @@ pub const WasiCliAdapter = struct {
             // must distinguish it so they can abandon the response and
             // drop keep-alive instead of reporting an error (#616 A8).
             .closed => return error.HttpClientDisconnected,
-            .err => return error.IoError,
+            .err => return if (streams.isPeerDisconnectError(out.cause)) error.HttpClientDisconnected else error.IoError,
         }
     }
 
@@ -40420,20 +40442,6 @@ test "filesystem #476: read-directory enumerates entries then yields option::non
     try testing.expect(!adapter.dir_entry_stream_table.contains(stream_handle));
 }
 
-test "filesystem #476: filesystem-error-code returns option::none" {
-    const testing = std.testing;
-    var adapter = WasiCliAdapter.init(testing.allocator);
-    defer adapter.deinit();
-
-    var ci: ComponentInstance = undefined;
-    var args = [_]InterfaceValue{.{ .handle = 0 }};
-    var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
-    try WasiCliAdapter.fsFilesystemErrorCode(&adapter, &ci, &args, &results, testing.allocator);
-    defer results[0].deinit(testing.allocator);
-    try testing.expect(results[0] == .option_val);
-    try testing.expect(!results[0].option_val.is_some);
-}
-
 test "filesystem #476: sandbox rejection on each path-taking method" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
@@ -44406,16 +44414,15 @@ test "wasi:http #616 A1: timeout maps to canonical P2 and P3 connection-timeout"
     );
 }
 
-test "wasi:http/types@0.2 http-error-code: unknown io-error handle returns none (#583 A5)" {
+test "wasi:http/types@0.2 http-error-code: another io-error returns none (#583 A5)" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
 
     var ci: ComponentInstance = undefined;
-    // 42 was never registered with `http_io_errors` — the spec says
-    // "not all io-errors are http-related errors", so the host-bound
-    // adapter must return option::none rather than fault.
-    const args = [_]InterfaceValue{.{ .handle = 42 }};
+    // The spec says "not all io-errors are http-related errors", so the
+    // host-bound adapter must return option::none rather than fault.
+    const args = [_]InterfaceValue{.{ .handle = try adapter.io_error_table.publish(.{ .cause = error.InputOutput }) }};
     var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
     try WasiCliAdapter.httpErrorCodeFreeFn(&adapter, &ci, &args, &results, testing.allocator);
     defer results[0].deinit(testing.allocator);
@@ -44428,13 +44435,13 @@ test "wasi:http/types@0.2 http-error-code: HTTP-origin io-error downcasts to typ
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
 
-    // Host-side: register io-error handle 7 as an HTTP-origin error
-    // with the `connection-refused` code. This is how future stream
-    // plumbing will mark io-errors emerging from a faulted HTTP body.
-    try adapter.http_io_errors.put(testing.allocator, 7, .connection_refused);
+    // Host-side: an HTTP-origin error with the `connection-refused` code.
+    // This is how future stream plumbing will mark io-errors emerging from a
+    // faulted HTTP body.
+    const handle = try adapter.io_error_table.publish(.{ .cause = error.InputOutput, .http = .connection_refused });
 
     var ci: ComponentInstance = undefined;
-    const args = [_]InterfaceValue{.{ .handle = 7 }};
+    const args = [_]InterfaceValue{.{ .handle = handle }};
     var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
     try WasiCliAdapter.httpErrorCodeFreeFn(&adapter, &ci, &args, &results, testing.allocator);
     defer results[0].deinit(testing.allocator);
@@ -44459,24 +44466,18 @@ test "wasi:http/types@0.2 http-error-code: distinct HTTP-origin codes round-trip
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
 
-    // Register a sampling of variants that hit both no-payload and
-    // payload-bearing arms in the WIT (the host emits no payload for
-    // either — payload-bearing variants zero-fill at lower time).
-    try adapter.http_io_errors.put(testing.allocator, 1, .DNS_timeout); // disc 0, no payload
-    try adapter.http_io_errors.put(testing.allocator, 2, .HTTP_request_denied); // disc 15, no payload
-    try adapter.http_io_errors.put(testing.allocator, 3, .HTTP_response_timeout); // disc 33, no payload
-    try adapter.http_io_errors.put(testing.allocator, 4, .internal_error); // disc 38, payload-bearing
-    try adapter.http_io_errors.put(testing.allocator, 5, .DNS_error); // disc 1, payload-bearing
-
+    // A sampling of variants that hit both no-payload and payload-bearing
+    // arms in the WIT (the host emits no payload for either —
+    // payload-bearing variants zero-fill at lower time).
     var ci: ComponentInstance = undefined;
     inline for (.{
-        .{ @as(u32, 1), @as(u32, 0) },
-        .{ @as(u32, 2), @as(u32, 15) },
-        .{ @as(u32, 3), @as(u32, 33) },
-        .{ @as(u32, 4), @as(u32, 38) },
-        .{ @as(u32, 5), @as(u32, 1) },
+        .{ HttpErrorCode.DNS_timeout, @as(u32, 0) },
+        .{ HttpErrorCode.HTTP_request_denied, @as(u32, 15) },
+        .{ HttpErrorCode.HTTP_response_timeout, @as(u32, 33) },
+        .{ HttpErrorCode.internal_error, @as(u32, 38) },
+        .{ HttpErrorCode.DNS_error, @as(u32, 1) },
     }) |pair| {
-        const args = [_]InterfaceValue{.{ .handle = pair[0] }};
+        const args = [_]InterfaceValue{.{ .handle = try adapter.io_error_table.publish(.{ .cause = error.InputOutput, .http = pair[0] }) }};
         var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
         try WasiCliAdapter.httpErrorCodeFreeFn(&adapter, &ci, &args, &results, testing.allocator);
         defer results[0].deinit(testing.allocator);
@@ -59344,7 +59345,7 @@ test "wasi:http #616 A8: chunking a large body does not change the bytes on the 
     );
 }
 
-test "wasi:http #616 A8: peer-teardown errors classify as disconnect, faults do not" {
+test "wasi:http #616 A8 live: peer-teardown errors classify as disconnect, faults do not" {
     const testing = std.testing;
     // The socket sinks route writes through this predicate, so a
     // misclassification here would either mask real I/O faults as
@@ -59360,6 +59361,24 @@ test "wasi:http #616 A8: peer-teardown errors classify as disconnect, faults do 
     try testing.expect(!streams.isPeerDisconnectError(error.NetworkDown));
     try testing.expect(!streams.isPeerDisconnectError(error.AccessDenied));
     try testing.expect(!streams.isPeerDisconnectError(error.OutOfMemory));
+
+    const fail = struct {
+        fn write(_: ?*anyopaque, _: []const u8) streams.StreamResult {
+            return .{ .err = .io_error };
+        }
+    }.write;
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    var reset: streams.OutputStream = .{
+        .sink = .{ .callback = .{ .context = null, .write = fail } },
+        .cause = error.ConnectionResetByPeer,
+    };
+    try testing.expectError(error.HttpClientDisconnected, adapter.writeAllOutputStream(&reset, "x"));
+    var fault: streams.OutputStream = .{
+        .sink = .{ .callback = .{ .context = null, .write = fail } },
+        .cause = error.SystemResources,
+    };
+    try testing.expectError(error.IoError, adapter.writeAllOutputStream(&fault, "x"));
 }
 
 test "wasi:http@0.3 (#570): writeHttpResponseP3FromHandle handles 404 + empty body" {
@@ -63002,41 +63021,56 @@ test "wasi:io/streams output-stream.splice: closed src surfaces in err arm (#583
     try testing.expectEqual(@as(usize, 0), sink.getBufferContents().len);
 }
 
-test "wasi:io/error.to-debug-string: returns non-empty opaque description (#583, #604)" {
+test "network and filesystem error codes honor the stream error origin" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
 
-    var ci: ComponentInstance = undefined;
-    try ci.enableTestMem(testing.allocator, 4096);
-    defer ci.disableTestMem();
-
-    var args = [_]InterfaceValue{.{ .handle = 7 }};
-    var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
-    try WasiCliAdapter.ioErrorToDebugString(&adapter, &ci, &args, &results, testing.allocator);
-
-    try testing.expect(results[0] == .string);
-    try testing.expect(results[0].string.len > 0);
-    const debug = ci.readGuestBytes(results[0].string.ptr, results[0].string.len).?;
-    try testing.expect(std.mem.startsWith(u8, debug, "wasi:io error"));
-    // Handle digit must be surfaced so the same opaque error from
-    // different host code paths can still be told apart in a debug log.
-    try testing.expect(std.mem.indexOfScalar(u8, debug, '7') != null);
-}
-
-test "wasi:sockets/network.network-error-code: returns option::none for opaque io-error (#583, #604)" {
-    const testing = std.testing;
-    var adapter = WasiCliAdapter.init(testing.allocator);
-    defer adapter.deinit();
-
-    var args = [_]InterfaceValue{.{ .handle = 0 }};
+    var args = [_]InterfaceValue{.{ .handle = try adapter.io_error_table.publish(.{
+        .cause = error.ConnectionResetByPeer,
+        .origin = .network,
+    }) }};
     var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
     var ci: ComponentInstance = undefined;
     try WasiCliAdapter.socketsNetworkErrorCode(&adapter, &ci, &args, &results, testing.allocator);
     defer results[0].deinit(testing.allocator);
 
-    try testing.expect(results[0] == .option_val);
+    try testing.expect(results[0].option_val.is_some);
+    try testing.expectEqual(
+        @as(u32, @backingInt(SocketErrorCode.connection_reset)),
+        results[0].option_val.payload.?.variant_val.discriminant,
+    );
+    results[0].deinit(testing.allocator);
+    results[0] = .{ .u32 = 0 };
+    try WasiCliAdapter.fsFilesystemErrorCode(
+        &adapter,
+        &ci,
+        &args,
+        &results,
+        testing.allocator,
+    );
     try testing.expect(!results[0].option_val.is_some);
+
+    args[0] = .{ .handle = try adapter.io_error_table.publish(.{
+        .cause = error.NoSpaceLeft,
+        .origin = .filesystem,
+    }) };
+    results[0] = .{ .u32 = 0 };
+    try WasiCliAdapter.socketsNetworkErrorCode(
+        &adapter,
+        &ci,
+        &args,
+        &results,
+        testing.allocator,
+    );
+    try testing.expect(!results[0].option_val.is_some);
+    results[0] = .{ .u32 = 0 };
+    try WasiCliAdapter.fsFilesystemErrorCode(&adapter, &ci, &args, &results, testing.allocator);
+    try testing.expect(results[0].option_val.is_some);
+    try testing.expectEqual(
+        @as(u32, @backingInt(FsErrorCode.insufficient_space)),
+        results[0].option_val.payload.?.variant_val.discriminant,
+    );
 }
 
 test "adapter resource safety: outgoing body owns bytes after stream handle drop" {

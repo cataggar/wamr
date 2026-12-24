@@ -1382,3 +1382,37 @@ test "cli e2e: an unresolved import in a component traps" {
         }
     }
 }
+
+test "cli e2e: a component owns the error of a failed write" {
+    if (comptime !(wamr.config.aot and can_exec_aot) or builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const component = "tests/regressions/stream-end/failure.wasm";
+    const output = ".zig-cache/cli-stream-failure";
+    cwd.createDirPath(io, output) catch return error.SkipZigTest;
+    defer cwd.deleteTree(io, output) catch {};
+
+    const commands = [_][]const []const u8{
+        &.{ wamrc_bin, "run", "-o", output ++ "/failure.cwasm", component },
+        &.{ wamr_bin, "run", component },
+    };
+    const full = try cwd.openFile(io, "/dev/full", .{ .mode = .write_only });
+    defer full.close(io);
+    // Normal use, use after the drop, and a second drop. The last two trap.
+    for ([_][]const u8{ "n", "u", "d" }, [_]u8{ 0, 1, 1 }) |mode, code| {
+        try cwd.writeFile(io, .{ .sub_path = output ++ "/input", .data = mode });
+        for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+            errdefer std.debug.print("{s}: {s} {s}\n", .{ mode, argv[0], argv[1] });
+            const file = try cwd.openFile(io, output ++ "/input", .{});
+            defer file.close(io);
+            var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .{ .file = file }, .stdout = .{ .file = full }, .stderr = .{ .file = full } });
+            errdefer child.kill(io);
+            try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = code }), try child.wait(io));
+        }
+    }
+}
