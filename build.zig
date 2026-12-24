@@ -2542,6 +2542,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     cli_sandbox_module.addImport("wamr", lib_module);
+    cli_sandbox_module.addImport("wabt", wabt_module);
     const cli_sandbox_tests = b.addTest(.{
         .root_module = cli_sandbox_module,
     });

@@ -6,6 +6,7 @@ const cli_invoke = @import("cli/invoke.zig");
 const cli_cache = @import("cli/cache.zig");
 const cli_bind_addr = @import("cli/bind_addr.zig");
 const cli_guest_env = @import("cli/guest_env.zig");
+const cli_imports = @import("cli/imports.zig");
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
 // CLI threshold at info prevents in-process JIT optimization messages from
@@ -1617,17 +1618,13 @@ fn runInterpreterCore(
     const module_inst = wamr.instance.instantiateWithOptions(&module, allocator, .{
         .import_ctx = import_ctx,
         .defer_start = true,
+        .defer_segments = true,
         .max_memory_pages = sandbox.maxMemoryPages(),
         .max_table_elements = sandbox.max_table_elements,
-    }) catch |err| {
-        switch (err) {
-            error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
-            error.TableLimitExceeded => std.debug.print("error: table element limit exceeded\n", .{}),
-            else => std.debug.print("Error: failed to instantiate core module: {s}\n", .{@errorName(err)}),
-        }
-        return 1;
-    };
+    }) catch |err| return cli_imports.reportFailure(err, wamr.instance.firstNotLinked(&module, memory_imports.memories.len > 0));
     defer wamr.instance.destroy(module_inst);
+    if (wamr.instance.firstUnresolvedImport(module_inst)) |unresolved| return cli_imports.reportUnresolved(unresolved);
+    wamr.instance.applyActiveSegments(module_inst) catch |err| return cli_imports.reportFailure(err, null);
     module_inst.attachProcessState(wasi_ctx.processStateRef());
 
     var manager = wamr.thread_manager.ThreadManager.init(allocator);
@@ -1917,6 +1914,7 @@ fn runAotReal(
     };
     aot_inst.setFuel(aot_fuel);
     defer aot_runtime.destroy(aot_inst);
+    if (aot_runtime.firstUnresolvedImport(aot_inst)) |unresolved| return cli_imports.reportUnresolved(unresolved);
 
     aot_runtime.mapCodeExecutable(aot_inst) catch |err| {
         const out_of_bounds = err == error.ElemSegmentOutOfBounds or err == error.DataSegmentOutOfBounds;

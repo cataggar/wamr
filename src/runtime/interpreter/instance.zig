@@ -138,6 +138,12 @@ pub fn firstNotLinked(module: *const types.WasmModule, memories_linked: bool) ?h
     return null;
 }
 
+/// For callers that instantiated with `defer_segments = true`, before the start function.
+pub fn applyActiveSegments(inst: *types.ModuleInstance) InstantiationError!void {
+    try applyActiveElemSegments(inst.module, inst.tables, inst, inst.globals);
+    try applyActiveDataSegments(inst.module, inst.memories, inst.globals);
+}
+
 /// Run the module's `start` function if one is defined. Used by callers
 /// that instantiated with `defer_start = true`. Safe to call when no start
 /// function is present (no-op).
@@ -326,10 +332,7 @@ fn instantiateImpl(
 
     try applyTableInitExprs(module, inst.tables, inst, inst.globals);
     // Ordinary Wasm linking retains writes from segments preceding a trap.
-    if (!defer_segments) {
-        try applyActiveElemSegments(module, inst.tables, inst, inst.globals);
-        try applyActiveDataSegments(module, inst.memories, inst.globals);
-    }
+    if (!defer_segments) try applyActiveSegments(inst);
 
     // Execute start function if present (§4.5.4 step 15) unless deferred.
     // The component-model instantiation path defers start so canon-lower
