@@ -6,6 +6,7 @@ const instance = @import("runtime/interpreter/instance.zig");
 const interp = @import("runtime/interpreter/interp.zig");
 const ExecEnv = @import("runtime/common/exec_env.zig").ExecEnv;
 const WasiCtx = @import("wasi/wasi.zig").WasiCtx;
+const cli_guest_env = @import("cli/guest_env.zig");
 
 const default_stack_size: u32 = 64 * 1024;
 
@@ -63,7 +64,7 @@ fn runCore(
     var wasm_path: ?[]const u8 = null;
     var wasm_args: std.ArrayListUnmanaged([]const u8) = .empty;
     defer wasm_args.deinit(allocator);
-    var env_flags: std.ArrayListUnmanaged([]const u8) = .empty;
+    var env_flags: cli_guest_env.Flags = .{};
     defer env_flags.deinit(allocator);
     var map_dirs: std.ArrayListUnmanaged(MapDir) = .empty;
     defer map_dirs.deinit(allocator);
@@ -85,40 +86,33 @@ fn runCore(
                     std.debug.print("error: --stack-size must be greater than zero\n", .{});
                     return 2;
                 }
-            } else if (std.mem.eql(u8, arg, "--env") or std.mem.startsWith(u8, arg, "--env=")) {
-                const spec = if (std.mem.eql(u8, arg, "--env")) blk: {
-                    i += 1;
-                    if (i >= run_args.len) {
-                        std.debug.print("error: --env requires KEY=VALUE\n", .{});
+            } else {
+                switch (try env_flags.tryParseArg(allocator, run_args, &i)) {
+                    .matched => continue,
+                    .err => |rc| return rc,
+                    .not_matched => {},
+                }
+                if (std.mem.eql(u8, arg, "--map-dir") or std.mem.startsWith(u8, arg, "--map-dir=")) {
+                    const spec = if (std.mem.eql(u8, arg, "--map-dir")) blk: {
+                        i += 1;
+                        if (i >= run_args.len) {
+                            std.debug.print("error: --map-dir requires HOST::GUEST\n", .{});
+                            return 2;
+                        }
+                        break :blk run_args[i];
+                    } else arg["--map-dir=".len..];
+                    const mapping = parseMapDir(spec) catch {
+                        std.debug.print(
+                            "error: --map-dir value '{s}' must be HOST::GUEST\n",
+                            .{spec},
+                        );
                         return 2;
-                    }
-                    break :blk run_args[i];
-                } else arg["--env=".len..];
-                if (std.mem.indexOfScalar(u8, spec, '=') == null) {
-                    std.debug.print("error: --env value '{s}' is missing '='\n", .{spec});
+                    };
+                    try map_dirs.append(allocator, mapping);
+                } else {
+                    std.debug.print("error: unknown option '{s}' - try `wamr run help`\n", .{arg});
                     return 2;
                 }
-                try env_flags.append(allocator, spec);
-            } else if (std.mem.eql(u8, arg, "--map-dir") or std.mem.startsWith(u8, arg, "--map-dir=")) {
-                const spec = if (std.mem.eql(u8, arg, "--map-dir")) blk: {
-                    i += 1;
-                    if (i >= run_args.len) {
-                        std.debug.print("error: --map-dir requires HOST::GUEST\n", .{});
-                        return 2;
-                    }
-                    break :blk run_args[i];
-                } else arg["--map-dir=".len..];
-                const mapping = parseMapDir(spec) catch {
-                    std.debug.print(
-                        "error: --map-dir value '{s}' must be HOST::GUEST\n",
-                        .{spec},
-                    );
-                    return 2;
-                };
-                try map_dirs.append(allocator, mapping);
-            } else {
-                std.debug.print("error: unknown option '{s}' - try `wamr run help`\n", .{arg});
-                return 2;
             }
         } else if (wasm_path == null) {
             wasm_path = arg;
@@ -132,6 +126,8 @@ fn runCore(
         std.debug.print("error: missing core wasm file\n", .{});
         return 2;
     };
+    var guest_environment = try cli_guest_env.build(allocator, init.environ_map, env_flags);
+    defer guest_environment.deinit();
 
     const cwd = std.Io.Dir.cwd();
     const wasm_data = cwd.readFileAlloc(
@@ -165,7 +161,7 @@ fn runCore(
         wasm_data,
         path,
         wasm_args.items,
-        env_flags.items,
+        guest_environment.encoded.items,
         map_dirs.items,
         stack_size,
     );
@@ -177,7 +173,7 @@ fn executeCore(
     wasm_data: []const u8,
     wasm_path: []const u8,
     wasm_args: []const []const u8,
-    env_flags: []const []const u8,
+    guest_env: []const []const u8,
     map_dirs: []const MapDir,
     stack_size: u32,
 ) u8 {
@@ -233,7 +229,7 @@ fn executeCore(
     };
     defer wasi_ctx.deinit();
     wasi_ctx.setArgs(argv.items) catch return 1;
-    wasi_ctx.setEnv(env_flags) catch return 1;
+    wasi_ctx.setEnv(guest_env) catch return 1;
 
     for (map_dirs) |mapping| {
         _ = wasi_ctx.openMappedDir(mapping.host_path, mapping.guest_name) catch |err| {
@@ -293,9 +289,15 @@ const top_usage =
 const run_usage =
     \\Usage: wamr run [options] <file.wasm> [args...]
     \\
+    \\Guests receive no environment variables by default.
+    \\
     \\Options:
     \\  --stack-size=<bytes>     Interpreter stack size (default: 65536)
-    \\  --env KEY=VALUE          Set a WASI environment variable (repeatable)
+    \\  --env NAME[=VALUE]       Pass a guest environment variable. Without
+    \\                           `=VALUE`, copy NAME from the host if set.
+    \\                           Repeatable; the last value wins.
+    \\  --inherit-env            Pass the host environment to the guest.
+    \\                           Explicit --env values override inherited ones.
     \\  --map-dir HOST::GUEST    Pre-open HOST as GUEST (repeatable)
     \\
 ;

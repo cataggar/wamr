@@ -174,6 +174,30 @@ resolves #905 in both wamr modes. The refresh also exposed a trailing-slash
 symlink case in `filesystem-mkdir-rmdir`; the adapter now rejects that
 traversal as `not-permitted`.
 
+## Guest environment re-audit: 2026-12-24
+
+The `tests/wasi-testsuite` submodule is now at
+`de056c60895ff589996da758c91200cda41feebe`. `wamr run` no longer exposes the
+host environment by default, so the AssemblyScript
+`environ_sizes_get-no-variables` fixture is enabled again.
+
+| Suite | Fixtures | Passed | Failed | Skipped |
+| ----- | -------: | -----: | -----: | ------: |
+| WASI C tests [wasm32-wasip1] | 14 | 13 | 0 | 1 |
+| WASI Rust tests [wasm32-wasip1] | 46 | 46 | 0 | 0 |
+| WASI AssemblyScript tests [wasm32-wasip1] | 12 | 12 | 0 | 0 |
+| **Total** | **72** | **71** | **0** | **1** |
+
+Runner output:
+
+```
+===== Test results =====
+wamr-zig dev: PASS: 71 tests passed (1 skipped)
+```
+
+The only remaining skip is `clock_gettime-monotonic`, whose upstream
+nanosecond-only comparison remains flaky across a second boundary.
+
 ## Method
 
 ```bash

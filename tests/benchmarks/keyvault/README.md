@@ -75,9 +75,8 @@ excluded from measured execution. Measured runs alternate WAMR-first and
 Wasmtime-first ordering. The host subprocess environment is reduced to
 `PATH`, `HOME`, `LANG=C`, `LC_ALL=C`, and `TZ=UTC`, preventing ambient WAMR or
 Wasmtime tuning variables from changing the cohort. Both guests receive only
-the manifest environment plus a fixed harness marker, which also prevents the
-WAMR component CLI from inheriting the caller's environment. The report
-includes:
+the manifest environment plus a fixed harness marker through explicit
+`--env` flags. The report includes:
 
 - host/kernel/CPU details;
 - exact tool versions, binary/input hashes, and source revisions;
