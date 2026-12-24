@@ -41,17 +41,20 @@ pub const Handles = struct {
     const Mutex = stable_resource.ConditionalMutex(stable_resource.LockRank.resource_registry);
     const Key = struct { resource: Id, number: u32 };
     const Count = struct { owned: u32 = 0, borrowed: u32 = 0, lent: u32 = 0 };
-    const Map = std.HashMapUnmanaged(Key, Count, struct {
+    const Map = std.HashMapUnmanaged(Key, Count, Context, std.hash_map.default_max_load_percentage);
+    const Context = struct {
         pub fn hash(_: @This(), key: Key) u64 {
             return std.hash.int(key.resource ^ (@as(u64, key.number) << 32));
         }
         pub fn eql(_: @This(), a: Key, b: Key) bool {
             return a.resource == b.resource and a.number == b.number;
         }
-    }, std.hash_map.default_max_load_percentage);
+    };
 
     mutex: Mutex = .init,
     entries: Map = .empty,
+    /// Entries that were removed since the last rehash.
+    removed: u32 = 0,
     /// Resource types whose handles also reach the component where nobody records them.
     unrecorded: std.AutoHashMapUnmanaged(Id, void) = .empty,
     /// The same for handles of an unknown type.
@@ -104,7 +107,13 @@ pub const Handles = struct {
     }
 
     fn removeIfUnused(self: *Handles, entry: Map.Entry) void {
-        if (entry.value_ptr.owned == 0 and entry.value_ptr.borrowed == 0) self.entries.removeByPtr(entry.key_ptr);
+        if (entry.value_ptr.owned != 0 or entry.value_ptr.borrowed != 0) return;
+        self.entries.removeByPtr(entry.key_ptr);
+        // A removed entry stays in the way of later searches until a rehash.
+        self.removed += 1;
+        if (self.removed < self.entries.capacity() / 2) return;
+        self.removed = 0;
+        self.entries.rehash(Context{});
     }
 
     /// The component gets handles of `resource`, or of an unknown type if null, where
