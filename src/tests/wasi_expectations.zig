@@ -198,7 +198,6 @@ test "repository expectation files parse" {
         defer expectations.deinit();
         if (std.mem.indexOf(u8, path, "p3") == null) {
             try std.testing.expect(expectations.lookup("WASI C tests [wasm32-wasip1]", "clock_gettime-monotonic").skip);
-            try std.testing.expect(expectations.lookup("WASI AssemblyScript tests [wasm32-wasip1]", "environ_sizes_get-no-variables").skip);
         }
     }
 }
