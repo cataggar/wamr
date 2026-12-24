@@ -199,6 +199,11 @@ test "initializers of the wrong type are refused" {
         "(func $f) (table 1 externref) (elem (i32.const 0) externref (ref.func $f))",
         "(global $g i32 (i32.const 1)) (table 1 funcref (global.get $g))",
         "(global $g i32 (i32.const 1)) (table 1 funcref) (elem (i32.const 0) funcref (global.get $g))",
+        // A null has a type too.
+        "(global $n funcref (ref.null func)) (global externref (global.get $n))",
+        "(global $n funcref (ref.null func)) (table 1 externref) (elem (i32.const 0) externref (global.get $n))",
+        "(global $n externref (ref.null extern)) (table 1 funcref (global.get $n))",
+        "(global $n externref (ref.null extern)) (table 1 funcref) (elem funcref (global.get $n))",
     }) |fields| {
         const wasm = try assemble("(module " ++ fields ++ ")");
         defer allocator.free(wasm);

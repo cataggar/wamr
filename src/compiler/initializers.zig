@@ -49,14 +49,75 @@ const Term = struct {
     }
 };
 
+/// A type of references like the loader gives it: types with an index look like functions there,
+/// even if they are structures or arrays.
+const RefType = struct {
+    val_type: types.ValType,
+    /// Past the end of the types of the module if there is none.
+    index: u32 = no_index,
+
+    const no_index = std.math.maxInt(u32);
+    /// The loader has numbers like this for the types below all others, such as `nofunc`.
+    const lowest = no_index - 1;
+
+    fn isSubtypeOf(self: RefType, super: RefType, module: *const types.WasmModule) bool {
+        const count = module.types.len;
+        if (self.val_type == .funcref and super.val_type == .nonfuncref) return false;
+        if (self.index < count and super.index < count) {
+            var index = self.index;
+            return for (0..count) |_| {
+                if (index >= count) break false;
+                if (canonicalIndex(module, index) == canonicalIndex(module, super.index)) break true;
+                index = module.types[index].supertype_idx;
+            } else false;
+        }
+        const sub = self.withoutIndex(module);
+        const other = super.withoutIndex(module);
+        if (self.index < count or self.index == no_index) {
+            // Only the lowest types are below a type with an index or another lowest one.
+            if (super.index != no_index) return false;
+        } else {
+            // The loader does not tell `none` from `nofunc` and `noexn` from `noextern`.
+            if (sub.isFuncRef()) return !other.isExternRef() and other != .exnref;
+            if (sub.isExternRef()) return other.isExternRef() or other == .exnref;
+        }
+        // `ValType` puts `none` below functions, because of the types with an index.
+        return if (sub == .nullref and other.isFuncRef()) false else sub.isSubtypeOf(other);
+    }
+
+    /// Equal types have the same one.
+    fn canonicalIndex(module: *const types.WasmModule, index: u32) u32 {
+        return if (index < module.canonical_type_map.len) module.canonical_type_map[index] else index;
+    }
+
+    fn withoutIndex(self: RefType, module: *const types.WasmModule) types.ValType {
+        if (self.index >= module.types.len) return self.val_type;
+        return switch (module.types[self.index].kind) {
+            .func => self.val_type,
+            .struct_ => .structref,
+            .array => .arrayref,
+        };
+    }
+};
+
+/// A function of the module or null.
+const Reference = struct {
+    ref_type: RefType,
+    function: ?u32 = null,
+
+    fn hasType(self: Reference, expected: RefType, module: *const types.WasmModule) bool {
+        const is_nullable = expected.val_type != .nonfuncref and expected.val_type != .nonexternref;
+        return (is_nullable or self.function != null) and self.ref_type.isSubtypeOf(expected, module);
+    }
+};
+
 /// An initial value, as far as it is known at compile time.
 const Value = union(enum) {
     /// An integer, or a copy of an imported global of any type.
     term: Term,
     float: struct { val_type: types.ValType, bits: u64 },
     vector: u128,
-    /// Null is the null reference.
-    function: ?u32,
+    reference: Reference,
     unknown,
 };
 
@@ -97,8 +158,22 @@ pub const Values = struct {
             .i64_const => |value| .{ .term = .{ .val_type = .i64, .addend = @bitCast(value) } },
             .f32_const => |value| .{ .float = .{ .val_type = .f32, .bits = @as(u32, @bitCast(value)) } },
             .f64_const => |value| .{ .float = .{ .val_type = .f64, .bits = @bitCast(value) } },
-            .ref_func => |index| .{ .function = index },
-            .ref_null => .{ .function = null },
+            .ref_func => |index| .{ .reference = .{
+                .ref_type = .{ .val_type = .nonfuncref, .index = self.module.getFuncTypeIdx(index) orelse return .unknown },
+                .function = index,
+            } },
+            .ref_null => |val_type| .{
+                .reference = .{
+                    .ref_type = .{
+                        .val_type = val_type,
+                        .index = switch (val_type) {
+                            .anyref, .eqref, .i31ref, .structref, .arrayref => RefType.no_index,
+                            // These stand for the lowest types too.
+                            else => RefType.lowest,
+                        },
+                    },
+                },
+            },
             .global_get => |index| self.globalValue(index),
             .bytecode => |code| if (vectorConstant(code)) |value|
                 .{ .vector = value }
@@ -113,8 +188,16 @@ pub const Values = struct {
     fn globalValue(self: Values, index: u32) Value {
         if (index >= self.globals.len) return .unknown;
         const imported = self.module.import_global_count;
-        if (index >= imported and self.module.globals[index - imported].global_type.mutability == .mutable) return .unknown;
-        return self.globals[index];
+        if (index < imported) return self.globals[index];
+        const global_type = self.module.globals[index - imported].global_type;
+        if (global_type.mutability == .mutable) return .unknown;
+        return switch (self.globals[index]) {
+            .reference => |reference| .{ .reference = .{
+                .ref_type = .{ .val_type = global_type.val_type, .index = global_type.type_idx },
+                .function = reference.function,
+            } },
+            else => |value| value,
+        };
     }
 
     fn evaluateArithmetic(self: Values, code: []const u8) error{OutOfMemory}!?Term {
@@ -170,20 +253,31 @@ pub const Values = struct {
     /// segment, because instructions refer to segments by number.
     pub fn elemEntry(self: Values, segment: types.ElemSegment) error{ OutOfMemory, UnsupportedElementSegment }!emit_aot.ElemEntry {
         if (segment.is_declarative) return .{ .table_idx = 0, .offset = .passive, .func_indices = &.{} };
-        const offset: SegmentOffset = if (segment.is_passive) .passive else active: {
+        var offset: SegmentOffset = .passive;
+        var expected: RefType = .{ .val_type = switch (segment.kind) {
+            .func_ref => if (segment.nullable_elements) .funcref else .nonfuncref,
+            .extern_ref => .externref,
+            .gc_ref => .anyref,
+        }, .index = segment.type_idx };
+        if (!segment.is_passive) {
             const table = definition(self.module, .table, segment.table_idx) orelse return error.UnsupportedElementSegment;
             const expr = segment.offset orelse return error.UnsupportedElementSegment;
-            break :active try self.offsetEntry(expr, table.is_table64) orelse return error.UnsupportedElementSegment;
-        };
+            offset = try self.offsetEntry(expr, table.is_table64) orelse return error.UnsupportedElementSegment;
+            // The loader does not know the type of every segment, but compares those it knows.
+            expected = .{ .val_type = table.elem_type, .index = table.elem_tidx };
+        }
         const indices = try self.allocator.alloc(u32, segment.func_indices.len);
         errdefer self.allocator.free(indices);
         for (indices, segment.func_indices, 0..) |*index, func_index, i| {
             const expr = if (i < segment.elem_exprs.len) segment.elem_exprs[i] else null;
-            index.* = func_index orelse if (expr) |e| switch (try self.evaluate(e)) {
-                .function => |function| function orelse null_function,
-                else => return error.UnsupportedElementSegment,
-            } else null_function;
-            if (index.* != null_function and segment.kind == .extern_ref) return error.UnsupportedElementSegment;
+            index.* = null_function;
+            const value = if (func_index) |function|
+                try self.evaluate(.{ .ref_func = function })
+            else
+                // The loader has compared the type of a null.
+                try self.evaluate(expr orelse continue);
+            if (value != .reference or !value.reference.hasType(expected, self.module)) return error.UnsupportedElementSegment;
+            if (value.reference.function) |function| index.* = function;
         }
         return .{ .table_idx = segment.table_idx, .offset = offset, .func_indices = indices };
     }
@@ -199,16 +293,16 @@ pub const Values = struct {
             const has_type = switch (initial) {
                 .float => |float| float.val_type == vt,
                 .vector => vt == .v128,
-                .function => |function| if (function == null) vt.isRef() else vt.isFuncRef(),
+                .reference => |reference| reference.hasType(.{ .val_type = vt, .index = global.global_type.type_idx }, self.module),
                 // An imported function reference has a meaning only in the module it comes from.
-                .term => |term| if (vt.isRef()) vt.isExternRef() and term.val_type.isExternRef() else term.val_type == vt,
+                .term => |term| term.val_type.isSubtypeOf(vt) and (!vt.isRef() or vt.isExternRef()),
                 .unknown => false,
             };
             if (!has_type) return error.UnsupportedGlobalInitializer;
             switch (initial) {
                 .float => |float| entry.init_i64 = @bitCast(float.bits),
                 .vector => |bits| entry.init_v128 = bits,
-                .function => |function| if (function) |index| {
+                .reference => |reference| if (reference.function) |index| {
                     entry.init_i64 = @as(i64, index) + 1;
                 },
                 .term => |term| if (term.global) |index| {
@@ -224,10 +318,10 @@ pub const Values = struct {
 
     /// The function that every element of a table refers to at first, or null if they are null.
     pub fn tableFunction(self: Values, table: types.TableType) error{ OutOfMemory, UnsupportedTableInitializer }!?u32 {
-        return switch (try self.evaluate(table.init_expr orelse return null)) {
-            .function => |function| if (function == null or table.elem_type.isFuncRef()) function else error.UnsupportedTableInitializer,
-            else => error.UnsupportedTableInitializer,
-        };
+        const value = try self.evaluate(table.init_expr orelse return null);
+        const expected: RefType = .{ .val_type = table.elem_type, .index = table.elem_tidx };
+        if (value != .reference or !value.reference.hasType(expected, self.module)) return error.UnsupportedTableInitializer;
+        return value.reference.function;
     }
 };
 
@@ -309,5 +403,131 @@ test "offsets reduce to one global, a factor and a constant" {
         .{ &.{ 0x41, 0x80 }, null },
     }) |case| {
         try std.testing.expectEqual(case[1], try values.offsetEntry(.{ .bytecode = case[0] }, false));
+    }
+}
+
+test "references have the type that a global, table or segment expects" {
+    const functions = [_]types.WasmFunction{.{ .type_idx = 0, .func_type = .{ .params = &.{}, .results = &.{} }, .local_count = 0, .locals = &.{}, .code = &.{} }};
+    // The first type is below the fourth one, which is equal to the last one.
+    var module: types.WasmModule = .{ .functions = &functions, .canonical_type_map = &.{ 0, 1, 2, 3, 3 }, .types = &.{
+        .{ .params = &.{}, .results = &.{}, .supertype_idx = 3 },
+        .{ .params = &.{.i32}, .results = &.{} },
+        .{ .params = &.{}, .results = &.{}, .kind = .struct_ },
+        .{ .params = &.{}, .results = &.{} },
+        .{ .params = &.{}, .results = &.{} },
+    } };
+    const function: RefType = .{ .val_type = .funcref, .index = 0 };
+    const other_function: RefType = .{ .val_type = .funcref, .index = 1 };
+    const structure: RefType = .{ .val_type = .funcref, .index = 2 };
+    const Case = struct { types.InitExpr, RefType, bool };
+    for ([_]Case{
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .funcref }, true },
+        .{ .{ .ref_null = .funcref }, function, true },
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .nonfuncref }, false },
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .externref }, false },
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .exnref }, false },
+        .{ .{ .ref_null = .externref }, .{ .val_type = .externref }, true },
+        .{ .{ .ref_null = .externref }, .{ .val_type = .nonexternref }, false },
+        .{ .{ .ref_null = .externref }, .{ .val_type = .funcref }, false },
+        .{ .{ .ref_null = .externref }, function, false },
+        .{ .{ .ref_null = .exnref }, .{ .val_type = .exnref }, true },
+        .{ .{ .ref_null = .exnref }, .{ .val_type = .externref }, false },
+        .{ .{ .ref_null = .i31ref }, .{ .val_type = .eqref }, true },
+        .{ .{ .ref_null = .i31ref }, .{ .val_type = .structref }, false },
+        .{ .{ .ref_null = .anyref }, structure, false },
+        .{ .{ .ref_null = .structref }, structure, false },
+        .{ .{ .ref_null = .nullref }, .{ .val_type = .arrayref }, true },
+        .{ .{ .ref_null = .nullref }, structure, true },
+        .{ .{ .ref_null = .nullref }, .{ .val_type = .funcref }, false },
+        .{ .{ .ref_null = .nullref }, function, false },
+        // The loader reads these as `ref.null none`, `ref.null noexn` and `ref.null` with an index too.
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .anyref }, true },
+        .{ .{ .ref_null = .externref }, .{ .val_type = .exnref }, true },
+        .{ .{ .ref_null = .nonfuncref }, function, true },
+        .{ .{ .ref_null = .nonfuncref }, structure, true },
+        .{ .{ .ref_null = .nonfuncref }, .{ .val_type = .anyref }, true },
+        .{ .{ .ref_null = .nonfuncref }, .{ .val_type = .externref }, false },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .funcref }, true },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .nonfuncref }, true },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .nonfuncref, .index = 0 }, true },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .nonfuncref, .index = 4 }, true },
+        .{ .{ .ref_func = 0 }, other_function, false },
+        .{ .{ .ref_func = 0 }, structure, false },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .funcref, .index = RefType.lowest }, false },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .externref }, false },
+        .{ .{ .i32_const = 0 }, .{ .val_type = .funcref }, false },
+    }) |case| try expectReference(&module, &.{}, case[0], case[1], case[2]);
+
+    const Copy = struct { types.InitExpr, RefType, RefType, bool };
+    for ([_]Copy{
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .funcref }, .{ .val_type = .funcref }, true },
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .funcref }, .{ .val_type = .externref }, false },
+        .{ .{ .ref_null = .externref }, .{ .val_type = .externref }, .{ .val_type = .externref }, true },
+        .{ .{ .ref_null = .externref }, .{ .val_type = .externref }, .{ .val_type = .funcref }, false },
+        // The type of the global counts, not the one of the value in it.
+        .{ .{ .ref_null = .structref }, .{ .val_type = .anyref }, .{ .val_type = .structref }, false },
+        .{ .{ .ref_null = .nullref }, .{ .val_type = .structref }, .{ .val_type = .eqref }, true },
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .funcref }, .{ .val_type = .anyref }, false },
+        .{ .{ .ref_null = .funcref }, .{ .val_type = .funcref, .index = RefType.lowest }, .{ .val_type = .anyref }, true },
+        .{ .{ .ref_null = .nonfuncref }, structure, .{ .val_type = .structref }, true },
+        .{ .{ .ref_null = .nonfuncref }, structure, .{ .val_type = .funcref }, false },
+        .{ .{ .ref_null = .nonfuncref }, structure, function, false },
+        .{ .{ .ref_func = 0 }, function, .{ .val_type = .funcref }, true },
+        .{ .{ .ref_func = 0 }, function, other_function, false },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .funcref }, function, false },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .funcref }, .{ .val_type = .nonfuncref }, false },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .nonfuncref, .index = 0 }, function, true },
+        .{ .{ .ref_func = 0 }, .{ .val_type = .nonfuncref, .index = 3 }, function, false },
+    }) |case| {
+        const source: types.WasmGlobal = .{
+            .global_type = .{ .val_type = case[1].val_type, .type_idx = case[1].index, .mutability = .immutable },
+            .init_expr = case[0],
+        };
+        try expectReference(&module, &.{source}, .{ .global_get = 0 }, case[2], case[3]);
+    }
+}
+
+/// `expr` is the value of a global behind `earlier`, of a table and of an element.
+fn expectReference(module: *types.WasmModule, earlier: []const types.WasmGlobal, expr: types.InitExpr, expected: RefType, is_valid: bool) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("{any} for {any}\n", .{ expr, expected });
+    const global: types.WasmGlobal = .{
+        .global_type = .{ .val_type = expected.val_type, .type_idx = expected.index, .mutability = .immutable },
+        .init_expr = expr,
+    };
+    const table: types.TableType = .{ .elem_type = expected.val_type, .elem_tidx = expected.index, .limits = .{ .min = 1 }, .init_expr = expr };
+    const tables = [_]types.TableType{table};
+    module.tables = &tables;
+    defer module.tables = &.{};
+    const globals = try std.mem.concat(allocator, types.WasmGlobal, &.{ earlier, &.{global} });
+    defer allocator.free(globals);
+    module.globals = globals;
+    defer module.globals = &.{};
+    const values: Values = try .init(allocator, module);
+    defer values.deinit();
+    if (values.globalEntries()) |entries| {
+        allocator.free(entries);
+        try std.testing.expect(is_valid);
+    } else |err| {
+        try std.testing.expectEqual(error.UnsupportedGlobalInitializer, err);
+        try std.testing.expect(!is_valid);
+    }
+    if (values.tableFunction(table)) |_| try std.testing.expect(is_valid) else |err| {
+        try std.testing.expectEqual(error.UnsupportedTableInitializer, err);
+        try std.testing.expect(!is_valid);
+    }
+    const segment: types.ElemSegment = .{
+        .table_idx = 0,
+        .offset = .{ .i32_const = 0 },
+        .kind = .gc_ref,
+        .func_indices = &.{null},
+        .elem_exprs = &.{expr},
+    };
+    if (values.elemEntry(segment)) |entry| {
+        allocator.free(entry.func_indices);
+        try std.testing.expect(is_valid);
+    } else |err| {
+        try std.testing.expectEqual(error.UnsupportedElementSegment, err);
+        try std.testing.expect(!is_valid);
     }
 }
