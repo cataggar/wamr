@@ -9,6 +9,8 @@
 //!
 //!   * `assignHomes` colors the values that cross block boundaries, most
 //!     profitable first, against their exact per-block live segments.
+//!   * `assignSlots` gives those left in memory their slots, the same one to
+//!     values that are copied into each other where that is possible.
 //!   * `walkBlock` then runs each block front to back, handing free registers
 //!     to block-local values and to values living in memory, evicting the
 //!     value whose next use is furthest away, and recording every store,
@@ -25,6 +27,8 @@
 const std = @import("std");
 const ir = @import("../../ir/ir.zig");
 const constraints = @import("gpr_constraints.zig");
+const Interval = @import("../slot_use.zig").Interval;
+const SlotUse = @import("../slot_use.zig").SlotUse;
 
 const Env = constraints.Env;
 const RegMask = constraints.RegMask;
@@ -94,7 +98,8 @@ pub const Plan = struct {
     moves: []const Move,
     /// By vreg: the view before the first edit naming it.
     initial: []const View,
-    /// By vreg: the one slot it ever occupies, or `none`.
+    /// By vreg: the one slot it ever occupies, or `none`. Other values can have
+    /// the same one.
     slots: []const u32,
     slot_count: u32,
     used_regs: RegMask,
@@ -225,6 +230,8 @@ const Planner = struct {
     order: u32 = 0,
     block_end: u32 = 0,
     free_slots: std.ArrayList(u32) = .empty,
+    /// By slot, for those from `assignSlots`.
+    slot_use: std.ArrayList(SlotUse) = .empty,
     displaced: std.ArrayList(ir.VReg) = .empty,
     late: std.ArrayList(ir.VReg) = .empty,
     pending: std.ArrayList(PendingCopy) = .empty,
@@ -671,14 +678,15 @@ const Planner = struct {
                 if (self.is_const[g.vreg]) {
                     self.home[g.vreg] = .remat;
                 } else {
-                    self.slot_of[g.vreg] = self.newSlot();
-                    self.home[g.vreg] = .{ .slot = self.slot_of[g.vreg] };
+                    // Which one is up to `assignSlots`.
+                    self.home[g.vreg] = .{ .slot = none };
                     self.clean[g.vreg] = true;
                 }
             }
             self.view[g.vreg] = self.home[g.vreg];
             self.initial[g.vreg] = self.home[g.vreg];
         }
+        try self.assignSlots(affinity);
         for (self.is_const, self.is_global, 0..) |c, g, v| {
             if (!c or g) continue;
             self.home[v] = .remat;
@@ -690,6 +698,84 @@ const Planner = struct {
     fn newSlot(self: *Planner) u32 {
         self.slot_count += 1;
         return self.slot_count - 1;
+    }
+
+    /// Gives the values that live in memory their slots. Values that are copied
+    /// into each other get the same one if they are never needed at the same
+    /// time: then nothing is left of the copy. After phi lowering that joins
+    /// most of what used to be one local.
+    fn assignSlots(self: *Planner, affinity: Affinity) !void {
+        const Item = struct {
+            global: u32,
+            from: u32,
+
+            fn before(_: void, x: @This(), y: @This()) bool {
+                return if (x.from != y.from) x.from < y.from else x.global < y.global;
+            }
+        };
+        var items: std.ArrayList(Item) = .empty;
+        for (self.globals.items, 0..) |g, i| {
+            if (self.home[g.vreg] != .slot) continue;
+            var from: u32 = none;
+            for (self.segments.items[g.segments.start..g.segments.end]) |s| from = @min(from, s.from);
+            try items.append(self.a, .{ .global = @intCast(i), .from = from });
+        }
+        // In program order, a value meets the ones it is copied from.
+        std.mem.sort(Item, items.items, {}, Item.before);
+
+        var lifetime: std.ArrayList(Interval) = .empty;
+        for (items.items) |item| {
+            const g = self.globals.items[item.global];
+            try self.collectLifetime(g, &lifetime);
+            const slot = self.relatedSlot(affinity.of(g.vreg), lifetime.items) orelse blk: {
+                try self.slot_use.append(self.a, .{});
+                break :blk self.newSlot();
+            };
+            try self.slot_use.items[slot].add(self.a, lifetime.items);
+            self.slot_of[g.vreg] = slot;
+            self.home[g.vreg] = .{ .slot = slot };
+            self.view[g.vreg] = self.home[g.vreg];
+            self.initial[g.vreg] = self.home[g.vreg];
+        }
+    }
+
+    /// When `g` needs a slot of its own, in order.
+    fn collectLifetime(self: *Planner, g: Global, out: *std.ArrayList(Interval)) !void {
+        out.clearRetainingCapacity();
+        for (self.segments.items[g.segments.start..g.segments.end]) |s| {
+            // A slot is written while other operands may still be read.
+            const read = s.to % 4 == 1 and !constraints.readsBeforeWriting(self.env, self.instAt(s.order, s.to / 4));
+            try out.append(self.a, .{ .from = s.from, .to = if (read) s.to + 2 else s.to });
+        }
+        for (self.runs.items[g.runs.start..g.runs.end]) |r| {
+            const i: Interval = .{ .from = 4 * self.inst_start[r.first], .to = 4 * self.inst_start[r.last + 1] };
+            if (i.from != i.to) try out.append(self.a, i);
+        }
+        std.mem.sort(Interval, out.items, {}, Interval.before);
+    }
+
+    /// The slot of the related value with the most frequent copy that is free
+    /// during `lifetime`.
+    fn relatedSlot(self: *const Planner, related: []const Affinity.Edge, lifetime: []const Interval) ?u32 {
+        var best: ?u32 = null;
+        var best_weight: f32 = 0;
+        // Bounds the work for a value with many different partners.
+        var refused: [4]u32 = @splat(none);
+        var n_refused: usize = 0;
+        for (related) |e| {
+            const slot = self.slot_of[e.other];
+            if (slot == none or e.weight <= best_weight) continue;
+            if (std.mem.indexOfScalar(u32, refused[0..n_refused], slot) != null) continue;
+            if (self.slot_use.items[slot].fits(lifetime)) {
+                best = slot;
+                best_weight = e.weight;
+            } else {
+                if (n_refused == refused.len) break;
+                refused[n_refused] = slot;
+                n_refused += 1;
+            }
+        }
+        return best;
     }
 
     fn pickHome(self: *Planner, g: Global, runs: []const Run, segs: []const Segment, related: []const Affinity.Edge) ?u8 {
@@ -982,13 +1068,17 @@ const Planner = struct {
             return;
         }
         // A value about to be copied into a slot-homed value can wait in that
-        // slot, provided the slot's own value is dead until the copy.
+        // slot, provided nothing needs the slot until the copy.
         const target = self.copy_target[v];
-        if (target != none and self.home[target] == .slot and self.next_use[target] == dead and
-            (written == .after or self.pinned[target] != self.pos + 1) and self.recs.items[self.rec_of[target]].defs == 1)
-        {
-            self.slot_of[v] = self.slot_of[target];
-            return;
+        if (target != none and self.home[target] == .slot) {
+            const wait: Interval = .{
+                .from = 4 * self.pos + @as(u32, if (written == .after) 3 else 0),
+                .to = 4 * (self.block_end - 2) + 2,
+            };
+            if (self.slot_use.items[self.slot_of[target]].fits(&.{wait})) {
+                self.slot_of[v] = self.slot_of[target];
+                return;
+            }
         }
         self.slot_of[v] = self.free_slots.pop() orelse self.newSlot();
         self.slot_live[v] = true;

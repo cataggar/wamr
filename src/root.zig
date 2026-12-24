@@ -268,6 +268,7 @@ comptime {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("compiler/codegen/slot_use.zig");
     _ = @import("compiler/ir/loop_exit_values.zig");
     _ = @import("compiler/ir/switch_copies.zig");
     _ = @import("compiler/ir/unused_locals.zig");

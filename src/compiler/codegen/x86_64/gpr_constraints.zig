@@ -488,6 +488,12 @@ pub fn isLate(t: Traits, inst: ir.Inst, v: ir.VReg) bool {
     };
 }
 
+/// Whether all operands are read before the first result is written, also when
+/// both are in the frame. Emitters promise that only for registers.
+pub fn readsBeforeWriting(_: *const Env, inst: ir.Inst) bool {
+    return inst.op == .parallel_copy;
+}
+
 /// The operand whose register a two-address result may take over.
 pub fn reuseCandidates(t: Traits, inst: ir.Inst) [2]?ir.VReg {
     if (t.reuse == .none) return .{ null, null };
