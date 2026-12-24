@@ -47,7 +47,7 @@ pub const Env = struct {
     arg_regs: [max_arg_regs]?u8 = @splat(null),
     /// Loads and stores need no inline bounds check.
     guard_page_bounds_elision: bool,
-    /// Bulk-memory lengths at or below this are expanded inline.
+    /// A `memory.copy` of a constant length up to this is expanded inline.
     small_bulk_len: i64,
 
     pub fn index(self: *const Env, reg: emit.Reg) ?u8 {
@@ -336,10 +336,7 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
             opaque_op
         else
             .{ .scratch = tmp, .clobber = env.call_clobbered },
-        .memory_fill => |mf| if (smallLen(env, consts, mf.len))
-            opaque_op
-        else
-            .{ .scratch = tmp | env.mask(&.{.rdi}), .late = .all },
+        .memory_fill => opaque_op,
 
         // Host helpers that marshal operands one at a time: keep operands out
         // of every register the marshalling sequence may overwrite.
@@ -559,7 +556,7 @@ pub fn foldsConst(env: *const Env, inst: ir.Inst, v: ir.VReg, val: i64) bool {
         => |b| return int and imm32 and b.rhs == v and b.lhs != v,
         .shl, .shr_s, .shr_u, .rotl, .rotr => |b| return b.rhs == v and b.lhs != v,
         .memory_copy => |mc| return mc.len == v and mc.dst != v and mc.src != v and val >= 0 and val <= env.small_bulk_len,
-        .memory_fill => |mf| return mf.len == v and mf.dst != v and mf.val != v and val >= 0 and val <= env.small_bulk_len,
+        .memory_fill => |mf| return mf.dst != v,
         .load => |ld| return (ld.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, ld.offset),
         .store => |st| return st.val != v and (st.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, st.offset),
         .parallel_copy => return movImm(val),

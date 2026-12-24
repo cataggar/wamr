@@ -17,6 +17,7 @@ const fp_edits = @import("fp_edits.zig");
 const fp_emit = @import("fp_emit.zig");
 const fp_lower = @import("fp_lower.zig");
 const fp_regs = @import("fp_regs.zig");
+const bulk_mem = @import("bulk_mem.zig");
 const codegen_cache = @import("../../codegen_cache.zig");
 const codegen_timing = @import("../timing.zig");
 const frame_attribution = @import("../frame_attribution.zig");
@@ -315,8 +316,8 @@ fn emitInvalidConversionTrap(code: *emit.CodeBuffer) !void {
 ///   - Compares `end` with `VmCtx.memory_size` (read via `rbx`) and, if
 ///     strictly greater, calls `vmctx.trap_oob_fn(vmctx)` which does not return.
 ///   - Preserves `rax` (the wasm_addr) so the caller can continue to add
-///     `mem_base` to it. Never touches `r10`, so a caller that staged vmctx
-///     there (e.g. memory.fill) can still read `[r10 + membase]` afterward.
+///     `mem_base` to it. Never touches `r10`, where memory.fill keeps
+///     its value.
 ///   - Clobbers `r11` (declared in `gpr_constraints.traits`) and `param_regs[0]`
 ///     (Win64: rcx, reserved scratch / SysV: rdi, caller-saved).
 fn emitMemBoundsCheck(code: *emit.CodeBuffer, end_offset: u64) !void {
@@ -1347,14 +1348,6 @@ fn dumpFuncIRAlloc(func: *const ir.IrFunction, fi: u32, import_count: u32, alloc
                         try clobbers.append(allocator, .{ .pos = cp_pos, .regs_clobbered = x86_64_call_clobber_mask });
                     }
                 },
-                .memory_fill => |mf| {
-                    if (smallFixedBulkMemLen(&const_vals, mf.len) == null) {
-                        try clobbers.append(allocator, .{
-                            .pos = cp_pos,
-                            .regs_clobbered = x86_64_reg_clobber_mask(.rdi),
-                        });
-                    }
-                },
                 .atomic_rmw => |rmw| {
                     if (rmw.op == .@"and" or rmw.op == .@"or" or
                         rmw.op == .xor)
@@ -2129,8 +2122,8 @@ fn smallFixedBulkMemLen(const_vals: *const std.AutoHashMap(ir.VReg, i64), len: i
 ///   - integer `add/sub/mul/and/or/xor` RHS, value in i32 range.
 ///   - shift count of `shl/shr_s/shr_u/rotl/rotr` RHS (always fits, the
 ///     emitter masks to the wasm-semantic 5/6 bits).
-///   - `len` of `memory_copy` / `memory_fill`, when
-///     `smallFixedBulkMemLen` returns non-null.
+///   - `len` of `memory_copy`, when `smallFixedBulkMemLen` returns non-null.
+///   - `len` and `val` of `memory_fill`.
 ///
 /// Every other read of an iconst vreg (cmp, store address, load base,
 /// call arg, local_set, ret, phi, float arithmetic, etc.) is
@@ -2226,10 +2219,8 @@ fn buildIconstSuppressWithOptions(
                         try bumpFold(&folds, mc.len);
                     }
                 },
-                .memory_fill => |mf| {
-                    if (smallFixedBulkMemLen(const_vals, mf.len) != null) {
-                        try bumpFold(&folds, mf.len);
-                    }
+                .memory_fill => |mf| for ([_]ir.VReg{ mf.val, mf.len }) |v| {
+                    if (const_vals.contains(v)) try bumpFold(&folds, v);
                 },
                 .parallel_copy => |pairs| {
                     for (pairs) |p| {
@@ -3464,7 +3455,7 @@ fn localizeCallFreeLoopInvariants(
         var loop_has_clobber = false;
         for (loop.blocks) |bid| {
             for (func_in.blocks.items[bid].instructions.items) |inst| {
-                if (isFullCallClobber(inst.op) or inst.op == .memory_copy or inst.op == .memory_fill) {
+                if (isFullCallClobber(inst.op) or inst.op == .memory_copy) {
                     loop_has_clobber = true;
                     break;
                 }
@@ -3556,7 +3547,7 @@ fn localizeCallFreeLoopInvariants(
         var loop_has_clobber = false;
         for (loop.blocks) |bid| {
             for (func_in.blocks.items[bid].instructions.items) |inst| {
-                if (isFullCallClobber(inst.op) or inst.op == .memory_copy or inst.op == .memory_fill) {
+                if (isFullCallClobber(inst.op) or inst.op == .memory_copy) {
                     loop_has_clobber = true;
                     break;
                 }
@@ -3984,25 +3975,6 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
         if (cs_reg == .r15) used_callee_saved[i] = uses_memory_base or !options.guard_page_bounds_elision;
         if (gpr_plan.used_regs & gpr_env.mask(&.{cs_reg}) != 0) used_callee_saved[i] = true;
     }
-    // Mark callee-saved regs clobbered by fixed-register instructions:
-    // memory_copy (REP MOVSB) hard-uses rsi+rdi, memory_fill (REP STOSB) uses rdi.
-    if (comptime builtin.os.tag == .windows) {
-        for (func.blocks.items) |block| {
-            for (block.instructions.items) |blk_inst| {
-                switch (blk_inst.op) {
-                    .memory_fill => |mf| {
-                        if (smallFixedBulkMemLen(&const_vals, mf.len) == null) {
-                            for (callee_saved_alloc, 0..) |cs_reg, i| {
-                                if (cs_reg == .rdi) used_callee_saved[i] = true;
-                            }
-                        }
-                    },
-                    else => {},
-                }
-            }
-        }
-    }
-
     var code = emit.CodeBuffer.init(allocator);
     errdefer code.deinit();
     var frame_trace = emit.FrameTrace.init(allocator);
@@ -4549,17 +4521,6 @@ fn emitUnrolledCopy(
     }
 }
 
-fn emitUnrolledFill(code: *emit.CodeBuffer, dst: emit.Reg, len: u8) !void {
-    var remaining = len;
-    var offset: u8 = 0;
-    while (remaining > 0) {
-        const chunk = copyChunkSize(remaining);
-        try code.movMemRegSized(dst, @intCast(offset), .r11, chunk);
-        offset += chunk;
-        remaining -= chunk;
-    }
-}
-
 fn patchRel32ToHere(code: *emit.CodeBuffer, imm_offset: usize) void {
     const rel: i32 = @intCast(@as(i64, @intCast(code.len())) - @as(i64, @intCast(imm_offset + 4)));
     code.patchI32(imm_offset, rel);
@@ -4591,30 +4552,6 @@ fn emitSmallMemoryCopy(
     patchRel32ToHere(code, forward_jcc + 2);
     try emitUnrolledCopy(code, .rax, .rcx, len, .forward);
     patchRel32ToHere(code, end_jmp + 1);
-}
-
-fn emitSmallMemoryFill(
-    code: *emit.CodeBuffer,
-    alloc_result: *const regalloc.AllocResult,
-    dst: ir.VReg,
-    val: ir.VReg,
-    len: u8,
-) !void {
-    try emitStaticBulkMemBoundsCheck(code, alloc_result, dst, len);
-    if (len == 0) return;
-
-    // Address arithmetic uses the pinned memory_base in r15 (issue #466).
-    try loadWasmU32Addr(code, alloc_result, dst, .rax);
-    try code.addRegReg(.rax, .r15);
-
-    const val_reg = try useVReg(code, alloc_result, val, .r11);
-    if (val_reg != .r11) try code.movRegReg(.r11, val_reg);
-    try code.andRegImm32(.r11, 0xFF);
-    if (len > 1) {
-        try code.movRegImm64(.rcx, 0x0101010101010101);
-        try code.imulRegReg(.r11, .rcx);
-    }
-    try emitUnrolledFill(code, .rax, len);
 }
 
 /// Load the address for a callee's extra results into `dst`: our own scratch
@@ -6004,27 +5941,18 @@ fn compileInstRA(
             if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
         },
         .memory_fill => |mf| {
-            if (smallFixedBulkMemLen(const_vals, mf.len)) |len| {
-                try emitSmallMemoryFill(code, alloc_result, mf.dst, mf.val, len);
-                return;
+            const len: ?u32 = if (const_vals.get(mf.len)) |n| @truncate(@as(u64, @bitCast(n))) else null;
+            const val: ?u8 = if (const_vals.get(mf.val)) |v| @truncate(@as(u64, @bitCast(v))) else null;
+            if (len == null) try loadWasmU32Addr(code, alloc_result, mf.len, bulk_mem.fill_len);
+            if (val == null) {
+                const val_reg = try useVReg(code, alloc_result, mf.val, bulk_mem.fill_value);
+                try code.movRegReg(bulk_mem.fill_value, val_reg);
             }
-            // REP STOSB: rdi=dst, al=val, rcx=len
-            //
-            // Bounds check semantics (wasm spec): trap if dst + len > mem_size.
-            // Stage all three operands into this op's scratch registers
-            // (rcx=len, rax=dst, r10=val) before writing rdi so a fill value
-            // whose live range ends at this op in rdi cannot be clobbered by dst.
-            const len_reg = try useVReg(code, alloc_result, mf.len, .rcx);
-            try code.movRegReg32(.rcx, len_reg); // wasm lengths are u32
-            const dst_reg = try useVReg(code, alloc_result, mf.dst, .rax);
-            try code.movRegReg32(.rax, dst_reg); // wasm addresses are u32
-            const val_reg = try useVReg(code, alloc_result, mf.val, .r10);
-            if (val_reg != .r10) try code.movRegReg32(.r10, val_reg);
-            // Bounds-check dst+len: uses rax + rcx, preserves rax/rcx/r10, clobbers r11.
-            try emitMemBoundsCheckDynamic(code);
-            try code.leaRegBaseIndex64(.rdi, .r15, .rax); // rdi = mem_base + dst
-            try code.movRegReg32(.rax, .r10);
-            try code.emitSlice(&.{ 0xF3, 0xAA }); // REP STOSB
+            // The whole range has to be in bounds before the first byte is written.
+            try loadWasmU32Addr(code, alloc_result, mf.dst, .rax);
+            if (len) |n| try emitMemBoundsCheck(code, n) else try emitMemBoundsCheckDynamic(code);
+            try code.addRegReg(bulk_mem.dst, .r15);
+            try bulk_mem.fill(code, len, val);
         },
 
         // ── Memory management ─────────────────────────────────────────
@@ -7885,62 +7813,35 @@ test "compileFunctionRA: large memory_copy emits call via mem_copy_fn" {
     try std.testing.expect(containsBytes(code, &.{ 0xFF, 0xD0 }));
 }
 
-test "compileFunctionRA: large memory_fill emits REP STOSB" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-
-    const block_id = try func.newBlock();
-    const block = func.getBlock(block_id);
-    const dst = func.newVReg();
-    const val = func.newVReg();
-    const len = func.newVReg();
-    try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = dst });
-    try block.append(.{ .op = .{ .iconst_32 = 0xFF }, .dest = val });
-    try block.append(.{ .op = .{ .iconst_32 = 100 }, .dest = len });
-    try block.append(.{ .op = .{ .memory_fill = .{ .dst = dst, .val = val, .len = len } } });
-    try block.append(.{ .op = .{ .ret = null } });
-
-    const compile_result = try compileFunctionRA(&func, 0, allocator);
-    const code = compile_result.code;
-    defer allocator.free(compile_result.call_patches);
-    defer allocator.free(code);
-
-    // Should contain REP STOSB (F3 AA)
-    try std.testing.expect(containsBytes(code, &.{ 0xF3, 0xAA }));
+/// How often `code` compares the end of a range with the size of memory.
+fn boundsChecks(code: []const u8) usize {
+    return std.mem.count(u8, code, &.{ 0x4C, 0x3B, 0x5B, vmctx_memsize_field });
 }
 
-test "compileFunctionRA: dynamic memory_fill stages val before writing rdi" {
+test "compileFunctionRA: only a long memory_fill uses REP STOSB" {
     const allocator = std.testing.allocator;
-    // Params: dst (v0), val (v1), len (v2); return dst so dst stays live past
-    // memory_fill while val ends at memory_fill (and may live in rdi).
-    var func = ir.IrFunction.init(allocator, 3, 1, 3);
-    defer func.deinit();
+    for ([_]i32{ 100, 4096 }) |length| {
+        var func = ir.IrFunction.init(allocator, 0, 1, 0);
+        defer func.deinit();
 
-    const block_id = try func.newBlock();
-    const block = func.getBlock(block_id);
-    const dst = func.newVReg();
-    const val = func.newVReg();
-    const len = func.newVReg();
-    try block.append(.{ .op = .{ .local_get = 0 }, .dest = dst });
-    try block.append(.{ .op = .{ .local_get = 1 }, .dest = val });
-    try block.append(.{ .op = .{ .local_get = 2 }, .dest = len });
-    try block.append(.{ .op = .{ .memory_fill = .{ .dst = dst, .val = val, .len = len } } });
-    try block.append(.{ .op = .{ .ret = dst } });
+        const block_id = try func.newBlock();
+        const block = func.getBlock(block_id);
+        const dst = func.newVReg();
+        const val = func.newVReg();
+        const len = func.newVReg();
+        try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = dst });
+        try block.append(.{ .op = .{ .iconst_32 = 0xFF }, .dest = val });
+        try block.append(.{ .op = .{ .iconst_32 = length }, .dest = len });
+        try block.append(.{ .op = .{ .memory_fill = .{ .dst = dst, .val = val, .len = len } } });
+        try block.append(.{ .op = .{ .ret = null } });
 
-    const compile_result = try compileFunctionRA(&func, 0, allocator);
-    const code = compile_result.code;
-    defer allocator.free(compile_result.call_patches);
-    defer allocator.free(code);
+        const compile_result = try compileFunctionRA(&func, 0, allocator);
+        defer allocator.free(compile_result.call_patches);
+        defer allocator.free(compile_result.code);
 
-    // Must emit LEA rdi, [r15 + rax] (49 8D 3C 07) followed by MOV eax, r10d (44 89 D0) and REP STOSB (F3 AA).
-    try std.testing.expect(containsBytes(code, &.{ 0x49, 0x8D, 0x3C, 0x07, 0x44, 0x89, 0xD0, 0xF3, 0xAA }));
-}
-
-test "x86_64 clobber mask for REP STOSB tracks rdi alloc index" {
-    const rdi_idx = x86_64_alloc_idx(.rdi) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(regalloc.PhysReg, @backingInt(emit.Reg.rdi)), x86_64_alloc_regs[rdi_idx]);
-    try std.testing.expectEqual(@as(u64, 1) << @as(u6, @intCast(rdi_idx)), x86_64_reg_clobber_mask(.rdi));
+        try std.testing.expectEqual(length == 4096, containsBytes(compile_result.code, &.{ 0xF3, 0xAA }));
+        try std.testing.expectEqual(1, boundsChecks(compile_result.code));
+    }
 }
 
 test "x86_64 full call clobbers include passive-data helpers" {
@@ -7952,32 +7853,6 @@ test "x86_64 full call clobbers include passive-data helpers" {
     } }));
     try std.testing.expect(isFullCallClobber(.{ .data_drop = 0 }));
     try std.testing.expect(!isFullCallClobber(.{ .atomic_fence = {} }));
-}
-
-test "compileFunctionRA: small fixed memory_fill emits unrolled stores" {
-    const allocator = std.testing.allocator;
-    var func = ir.IrFunction.init(allocator, 0, 1, 0);
-    defer func.deinit();
-
-    const block_id = try func.newBlock();
-    const block = func.getBlock(block_id);
-    const dst = func.newVReg();
-    const val = func.newVReg();
-    const len = func.newVReg();
-    try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = dst });
-    try block.append(.{ .op = .{ .iconst_32 = 0xFF }, .dest = val });
-    try block.append(.{ .op = .{ .iconst_32 = 16 }, .dest = len });
-    try block.append(.{ .op = .{ .memory_fill = .{ .dst = dst, .val = val, .len = len } } });
-    try block.append(.{ .op = .{ .ret = null } });
-
-    const compile_result = try compileFunctionRA(&func, 0, allocator);
-    const code = compile_result.code;
-    defer allocator.free(compile_result.call_patches);
-    defer allocator.free(code);
-
-    try std.testing.expect(!containsBytes(code, &.{ 0xF3, 0xAA }));
-    // MOV rcx, 0x0101010101010101 builds the repeated fill byte pattern.
-    try std.testing.expect(containsBytes(code, &.{ 0x48, 0xB9, 0x01, 0x01, 0x01, 0x01 }));
 }
 
 test "compileFunctionRA: division uses rax/rdx" {
@@ -10397,6 +10272,7 @@ test {
     _ = fp_emit;
     _ = @import("fp_lower_test.zig");
     _ = fp_regs;
+    _ = bulk_mem;
 }
 
 test {

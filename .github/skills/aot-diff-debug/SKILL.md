@@ -115,7 +115,7 @@ Once you have a minimal reproducer (ideally <10 lines of C):
    Rebuild `wamrc` and compile the test wasm. The IR dump shows every function's instructions and register allocations.
 
 2. **Search the IR dump** for the operation that produces wrong results:
-   - `memory_fill` — REP STOSB fill operations
+   - `memory_fill` — inline stores, a loop, or REP STOSB (`bulk_mem.zig`)
    - `memory_copy` — REP MOVSB copy operations
    - `div_u` / `rem_u` — division and remainder
    - `call_indirect` — indirect function calls

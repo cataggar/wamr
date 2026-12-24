@@ -242,3 +242,49 @@ test "SSA codegen: fourteen live words survive calls, division, memory.fill and 
     ;
     try expectRun(wat, &.{5}, &.{-6634225210362763094});
 }
+
+test "SSA codegen: values stay in registers across memory.fill and memory.copy" {
+    // As many values as there are registers, across every length class of both
+    // instructions, whose inline code uses integer and vector temporaries.
+    const count = 13;
+    // Longer and variable copies call out, and then nothing stays in a vector register.
+    const without_calls = comptime blk: {
+        var text: []const u8 = "";
+        for ([_]u32{ 3, 9, 16, 31, 64, 96 }) |n| text = text ++ std.fmt.comptimePrint("(memory.copy (i32.const 64) (i32.const 70) (i32.const {d}))\n", .{n});
+        for ([_]u32{ 3, 9, 16, 31, 64, 100, 128, 200, 300, 2100 }) |n| {
+            text = text ++ std.fmt.comptimePrint(
+                \\(memory.fill (i32.const 64) (local.get $n) (i32.const {[n]d}))
+                \\(memory.fill (i32.const 64) (i32.const 7) (i32.add (local.get $n) (i32.const {[n]d})))
+                \\
+            , .{ .n = n });
+        }
+        break :blk text;
+    };
+    const with_calls = without_calls ++
+        \\(memory.copy (i32.const 64) (i32.const 70) (i32.const 128))
+        \\(memory.copy (local.get $n) (i32.const 100) (i32.add (local.get $n) (i32.const 20)))
+        \\
+    ;
+    inline for (.{ without_calls, with_calls }) |ops| inline for (.{
+        .{ "i64", "(i64.add (local.get $x) (i64.const {d}))", "i64.add", "(local.get $s)" },
+        .{ "f64", "(f64.convert_i64_s (i64.add (local.get $x) (i64.const {d})))", "f64.add", "(i64.trunc_f64_s (local.get $s))" },
+        .{ "v128", "(i64x2.splat (i64.add (local.get $x) (i64.const {d})))", "i64x2.add", "(i64x2.extract_lane 1 (local.get $s))" },
+    }) |class| {
+        const wat = comptime blk: {
+            @setEvalBranchQuota(20_000);
+            var locals: []const u8 = "";
+            var before: []const u8 = "";
+            var after: []const u8 = "";
+            for (0..count) |i| {
+                locals = locals ++ std.fmt.comptimePrint("(local $v{d} {s}) ", .{ i, class[0] });
+                // The store keeps the value from being computed behind the operations.
+                before = before ++ std.fmt.comptimePrint("(local.set $v{d} " ++ class[1] ++ ")\n({s}.store (i32.const {d}) (local.get $v{d}))\n", .{ i, 1 << i, class[0], 8192 + 16 * i, i });
+                after = after ++ std.fmt.comptimePrint("(local.set $s ({s} (local.get $s) (local.get $v{d})))\n", .{ class[2], i });
+            }
+            break :blk "(module (memory 1) (func (export \"run\") (param $x i64) (result i64)\n" ++
+                locals ++ "(local $s " ++ class[0] ++ ") (local $n i32)\n(local.set $n (i32.wrap_i64 (local.get $x)))\n" ++
+                before ++ ops ++ after ++ class[3] ++ "))";
+        };
+        try expectRun(wat, &.{5}, &.{5 * count + (1 << count) - 1});
+    };
+}
