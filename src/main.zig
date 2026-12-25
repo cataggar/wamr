@@ -2485,10 +2485,7 @@ test "loadComponentConfigStore: file-only loads flat JSON object (#583 B6)" {
     // `zig build test` step runs in — typically the repo root.
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const tmp_dir = cwd.openDir(io, ".zig-cache", .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const tmp_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const file_name = "wasi-config-test-store.json";
     var file = try tmp_dir.createFile(io, file_name, .{ .truncate = true });
     defer {
@@ -2516,10 +2513,7 @@ test "loadComponentConfigStore: file overrides env on duplicate key (#583 B6)" {
 
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const tmp_dir = cwd.openDir(io, ".zig-cache", .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const tmp_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const file_name = "wasi-config-test-override.json";
     var file = try tmp_dir.createFile(io, file_name, .{ .truncate = true });
     defer {
@@ -2548,10 +2542,7 @@ test "loadComponentConfigStore: rejects non-string values and non-object roots (
 
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const tmp_dir = cwd.openDir(io, ".zig-cache", .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const tmp_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
 
     // Non-string value (int).
     {

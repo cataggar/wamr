@@ -728,6 +728,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
     const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
     const wasm_path = "tests/coldstart/noop.wasm";
+    try cwd.createDirPath(io, ".zig-cache");
     const cwasm_path = ".zig-cache/cli-stream-input.cwasm";
     defer cwd.deleteFile(io, cwasm_path) catch {};
     const compiled = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_path });
@@ -973,7 +974,7 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
         f.close(io);
     }
 
-    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_name = "cli-guest-env.wasm";
     const cwasm_name = "cli-guest-env.cwasm";
     const wamrc_cwasm_name = "cli-guest-env-wamrc.cwasm";
@@ -1159,7 +1160,7 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
         f.close(io);
     }
 
-    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_bytes = try buildTestModule(testing.allocator);
     defer testing.allocator.free(wasm_bytes);
     const simd_bytes = try buildV128ParamModule(testing.allocator);
@@ -1476,7 +1477,7 @@ test "cli e2e: a module with an import that is not defined does not run" {
     }
     const has_aot = wamr.config.aot and can_exec_aot;
     const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_name = "cli-unresolved-import.wasm";
     const cwasm_name = "cli-unresolved-import.cwasm";
     defer cache_dir.deleteFile(io, wasm_name) catch {};
