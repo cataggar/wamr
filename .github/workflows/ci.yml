@@ -540,6 +540,75 @@ jobs:
       - name: Lazy-JIT unit and regression tests
         run: zig build test-lazy-jit -Djit=true -Dlazy_jit=true
 
+  macos-arm64:
+    name: Build & Test (macos-arm64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    # WASI on macOS: the file functions, the command line in its sandbox,
+    # traps and the lazy JIT on arm64, and the WASI 0.1 suite compiled
+    # ahead of time and through the JIT. The summary does not wait for it:
+    # GitHub cancels a macOS arm64 job that no runner takes within about 15
+    # minutes, and that must not block a merge.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: true
+
+      - name: Install Zig
+        uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          ghr-version: v0.10.5
+          tools: >-
+            cataggar/zig@v0.17.1
+            RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+
+      - name: Configure Zig caches
+        uses: ./.github/actions/zig-cache
+
+      - name: WASI path and file tests, command line, trap order
+        run: zig build test-wasi-paths test-cli-sandbox test-trap-order -Djit=true --summary all
+
+      - name: Lazy-JIT unit and regression tests
+        run: zig build test-lazy-jit -Djit=true -Dlazy_jit=true --summary all
+
+      - name: Run wasi-testsuite conformance suite
+        run: zig build wasi-testsuite -Doptimize=safe --summary all
+
+      - name: Run wasi-testsuite conformance suite through the JIT path
+        run: zig build wasi-testsuite-jit -Doptimize=safe -Djit=true --summary all
+
+  wasi-testsuite-windows:
+    name: Build & Test (wasi-testsuite-windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    # The WASI 0.1 suite on Windows, compiled ahead of time and through the
+    # JIT.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: true
+
+      - name: Install Zig
+        uses: cataggar/ghr/actions/install@09abc135c2eb7891647368a6a4e3816b72a9bcff # v0.10.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          ghr-version: v0.10.5
+          tools: >-
+            cataggar/zig@v0.17.1
+            RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+
+      - name: Configure Zig caches
+        uses: ./.github/actions/zig-cache
+
+      - name: Run wasi-testsuite conformance suite
+        run: zig build wasi-testsuite -Doptimize=safe --summary all
+
+      - name: Run wasi-testsuite conformance suite through the JIT path
+        run: zig build wasi-testsuite-jit -Doptimize=safe -Djit=true --summary all
+
   component-examples-wasmtime:
     name: Build & Test (component-examples-wasmtime)
     runs-on: ubuntu-26.04
@@ -577,12 +646,12 @@ jobs:
   ci-summary:
     name: Build & Test
     runs-on: ${{ vars.USE_SELF_HOSTED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","ubuntu2604"]') || 'ubuntu-26.04' }}
-    needs: [build-and-test, wasi-test, wasi-testsuite, component-examples, component-examples-wasmtime, wasi-p2-testsuite, wasi-p3-testsuite, wasi-p3-testsuite-arm64, lazy-jit, jit-parity]
+    needs: [build-and-test, wasi-test, wasi-testsuite, wasi-testsuite-windows, component-examples, component-examples-wasmtime, wasi-p2-testsuite, wasi-p3-testsuite, wasi-p3-testsuite-arm64, lazy-jit, jit-parity]
     if: always() && !cancelled()
     steps:
       - name: Check results
         run: |
-          if [ "${{ needs.build-and-test.result }}" != "success" ] || [ "${{ needs.wasi-test.result }}" != "success" ] || [ "${{ needs.wasi-testsuite.result }}" != "success" ] || [ "${{ needs.component-examples.result }}" != "success" ] || [ "${{ needs.component-examples-wasmtime.result }}" != "success" ] || [ "${{ needs.wasi-p2-testsuite.result }}" != "success" ] || [ "${{ needs.wasi-p3-testsuite.result }}" != "success" ] || [ "${{ needs.wasi-p3-testsuite-arm64.result }}" != "success" ] || [ "${{ needs.lazy-jit.result }}" != "success" ] || [ "${{ needs.jit-parity.result }}" != "success" ]; then
+          if [ "${{ needs.build-and-test.result }}" != "success" ] || [ "${{ needs.wasi-test.result }}" != "success" ] || [ "${{ needs.wasi-testsuite.result }}" != "success" ] || [ "${{ needs.wasi-testsuite-windows.result }}" != "success" ] || [ "${{ needs.component-examples.result }}" != "success" ] || [ "${{ needs.component-examples-wasmtime.result }}" != "success" ] || [ "${{ needs.wasi-p2-testsuite.result }}" != "success" ] || [ "${{ needs.wasi-p3-testsuite.result }}" != "success" ] || [ "${{ needs.wasi-p3-testsuite-arm64.result }}" != "success" ] || [ "${{ needs.lazy-jit.result }}" != "success" ] || [ "${{ needs.jit-parity.result }}" != "success" ]; then
             echo "::error::One or more CI jobs failed"
             exit 1
           fi
