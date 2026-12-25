@@ -301,6 +301,7 @@ fn formatPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
         .table_get => |t| try w.print(" table[{d}], idx=v{d}", .{ t.table_idx, t.idx }),
         .table_set => |t| try w.print(" table[{d}], idx=v{d}, val=v{d}", .{ t.table_idx, t.idx, t.val }),
         .table_grow => |t| try w.print(" table[{d}], init=v{d}, delta=v{d}", .{ t.table_idx, t.init, t.delta }),
+        .table_fill => |t| try w.print(" table[{d}], offset=v{d}, val=v{d}, len=v{d}", .{ t.table_idx, t.offset, t.val, t.len }),
         .table_init => |t| try w.print(" seg={d}, table[{d}], dst=v{d}, src=v{d}, len=v{d}", .{ t.seg_idx, t.table_idx, t.dst, t.src, t.len }),
         .elem_drop => |idx| try w.print(" #{d}", .{idx}),
         .ref_func => |idx| try w.print(" #{d}", .{idx}),

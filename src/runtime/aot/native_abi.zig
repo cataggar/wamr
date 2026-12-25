@@ -1,8 +1,8 @@
 //! Compiler/runtime contract for the compiler-free native embedding profile.
 //! Keep this leaf independent of both compiler and hosted runtime modules.
 pub const magic: u32 = 0x746f6100;
-pub const format_version: u32 = 13;
-pub const contract_version: u32 = 1;
+pub const format_version: u32 = 14;
+pub const contract_version: u32 = 2;
 pub const profile_flag: u32 = 0x554b0001;
 /// Same ABI, with mandatory single-threaded fuel at entry/back-edge targets.
 pub const fuel_profile_flag: u32 = 0x554b0002;
@@ -73,6 +73,8 @@ pub const VmCtx = extern struct {
     tier_counters_len: u32 = 0,
     osr_countdown: i32 = 0,
     osr_poll_fn: usize = 0,
+    funcref_ptrs_ptr: usize = 0,
+    table_fill_fn: usize = 0,
 };
 
 pub const vmctx_func_table_type_backing_ptr_offset: u32 = @offsetOf(VmCtx, "func_table_type_backing_ptr");
@@ -82,4 +84,5 @@ pub const Table = extern struct {
     len: u32 = 0,
     padding: u32 = 0,
     type_backing_ptr: usize = 0,
+    reference_backing_ptr: usize = 0,
 };

@@ -185,6 +185,9 @@ pub const LazyJitAttachHook = struct {
         inst: *aot_runtime.AotInstance,
         allocator: std.mem.Allocator,
     ) LazyJitAttachError!?LazyJitHandle,
+    /// Attach before mapping when the hook creates stable addresses for
+    /// deferred functions that tables and references can reach.
+    before_mapping: bool = false,
 };
 
 /// Process-global toggle for AOT debug diagnostics. Off by default;
@@ -296,6 +299,25 @@ pub const Options = struct {
     ) LazyJitAttachError!?LazyJitHandle {
         const hook = self.lazy_jit_attach orelse return null;
         return hook.attach_fn(hook.ctx, precompiled, inst, allocator);
+    }
+
+    pub fn mapCode(
+        self: Options,
+        precompiled: *const PrecompiledCore,
+        inst: *aot_runtime.AotInstance,
+        allocator: std.mem.Allocator,
+    ) (aot_runtime.RuntimeError || LazyJitAttachError)!?LazyJitHandle {
+        const early = if (self.lazy_jit_attach) |hook| hook.before_mapping else false;
+        const early_handle = if (early)
+            try self.attachLazyJit(precompiled, inst, allocator)
+        else
+            null;
+        errdefer if (early_handle) |handle| handle.deinit();
+        try aot_runtime.mapCode(inst);
+        return if (early)
+            early_handle
+        else
+            self.attachLazyJit(precompiled, inst, allocator);
     }
 };
 

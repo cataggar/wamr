@@ -109,6 +109,22 @@ pub const CallFrame = struct {
     prev_sp: u32,
 };
 
+pub const StackValue = struct {
+    value: types.Value,
+    function_owner: ?*types.ModuleInstance = null,
+};
+
+fn isFunctionValue(value: types.Value) bool {
+    return value == .funcref or value == .nonfuncref;
+}
+
+fn isNonNullFunction(value: types.Value) bool {
+    return switch (value) {
+        .funcref, .nonfuncref => |index| index != null,
+        else => false,
+    };
+}
+
 /// The execution environment — per-thread interpreter state.
 pub const ExecEnv = struct {
     /// The module instance this environment is bound to.
@@ -116,6 +132,9 @@ pub const ExecEnv = struct {
 
     /// Operand stack (fixed-size, allocated at creation).
     operand_stack: []types.Value,
+    /// Allocated only after a function reference from another instance reaches
+    /// this stack. Entries are null for ordinary values and same-family refs.
+    function_owners: []?*types.ModuleInstance = &.{},
     /// Current operand stack pointer (index into operand_stack).
     sp: u32 = 0,
 
@@ -211,6 +230,7 @@ pub const ExecEnv = struct {
     /// Destroy the execution environment and free all memory.
     pub fn destroy(self: *ExecEnv) void {
         self.thread_context.deinit();
+        if (self.function_owners.len > 0) self.allocator.free(self.function_owners);
         self.allocator.free(self.operand_stack);
         self.allocator.free(self.call_stack);
         self.allocator.free(self.label_stack);
@@ -267,6 +287,20 @@ pub const ExecEnv = struct {
         self.sp += 1;
     }
 
+    pub inline fn pushStack(self: *ExecEnv, value: StackValue) !void {
+        if (self.sp >= self.operand_stack.len) return error.StackOverflow;
+        try self.setStackValue(self.sp, value);
+        self.sp += 1;
+    }
+
+    pub inline fn pushFunction(
+        self: *ExecEnv,
+        val: types.Value,
+        owner: ?*types.ModuleInstance,
+    ) !void {
+        try self.pushStack(.{ .value = val, .function_owner = owner });
+    }
+
     /// Pop a value from the operand stack.
     pub inline fn pop(self: *ExecEnv) !types.Value {
         if (self.sp == 0) return error.StackUnderflow;
@@ -274,10 +308,80 @@ pub const ExecEnv = struct {
         return self.operand_stack[self.sp];
     }
 
+    pub inline fn popStack(self: *ExecEnv) !StackValue {
+        if (self.sp == 0) return error.StackUnderflow;
+        self.sp -= 1;
+        return self.stackValueAt(self.sp);
+    }
+
     /// Peek at the top value without popping.
     pub inline fn peek(self: *const ExecEnv) !types.Value {
         if (self.sp == 0) return error.StackUnderflow;
         return self.operand_stack[self.sp - 1];
+    }
+
+    pub inline fn peekStack(self: *const ExecEnv) !StackValue {
+        if (self.sp == 0) return error.StackUnderflow;
+        return self.stackValueAt(self.sp - 1);
+    }
+
+    pub inline fn stackValueAt(self: *const ExecEnv, index: u32) StackValue {
+        const value = self.operand_stack[index];
+        return .{
+            .value = value,
+            .function_owner = if (isNonNullFunction(value) and self.function_owners.len > 0)
+                self.function_owners[index]
+            else
+                null,
+        };
+    }
+
+    pub fn setStackValue(self: *ExecEnv, index: u32, value: StackValue) error{StackOverflow}!void {
+        self.operand_stack[index] = value.value;
+        if (!isFunctionValue(value.value)) return;
+        const owner = if (isNonNullFunction(value.value)) value.function_owner else null;
+        if (owner == null and self.function_owners.len == 0) return;
+        try self.ensureFunctionOwners();
+        self.function_owners[index] = owner;
+    }
+
+    pub inline fn copyStackValue(self: *ExecEnv, dst: u32, src: u32) error{StackOverflow}!void {
+        if (self.function_owners.len == 0) {
+            self.operand_stack[dst] = self.operand_stack[src];
+            return;
+        }
+        try self.setStackValue(dst, self.stackValueAt(src));
+    }
+
+    pub inline fn copyStackRange(self: *ExecEnv, dst: u32, src: u32, len: u32) error{StackOverflow}!void {
+        if (self.function_owners.len == 0) {
+            std.mem.copyForwards(
+                types.Value,
+                self.operand_stack[dst .. dst + len],
+                self.operand_stack[src .. src + len],
+            );
+            return;
+        }
+        if (len == 0 or dst == src) return;
+        std.mem.copyForwards(
+            types.Value,
+            self.operand_stack[dst .. dst + len],
+            self.operand_stack[src .. src + len],
+        );
+        std.mem.copyForwards(
+            ?*types.ModuleInstance,
+            self.function_owners[dst .. dst + len],
+            self.function_owners[src .. src + len],
+        );
+    }
+
+    fn ensureFunctionOwners(self: *ExecEnv) error{StackOverflow}!void {
+        if (self.function_owners.len > 0) return;
+        self.function_owners = self.allocator.alloc(
+            ?*types.ModuleInstance,
+            self.operand_stack.len,
+        ) catch return error.StackOverflow;
+        @memset(self.function_owners, null);
     }
 
     /// Push typed values
@@ -403,6 +507,8 @@ pub const ExecEnv = struct {
         const abs = frame.stack_base + idx;
         if (abs >= self.operand_stack.len) return error.StackOverflow;
         self.operand_stack[abs] = val;
+        if (self.function_owners.len > 0 and isFunctionValue(val))
+            self.function_owners[abs] = null;
     }
 
     // -- Trap handling --

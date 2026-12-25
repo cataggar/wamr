@@ -243,6 +243,7 @@ pub fn validate(module: anytype, lowered: *const ir.IrModule) error{UnsupportedN
                     .table_get,
                     .table_set,
                     .table_grow,
+                    .table_fill,
                     .table_init,
                     .elem_drop,
                     .ref_func,

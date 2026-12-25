@@ -280,6 +280,10 @@ fn refreshSingleAotInstanceTable(
         @intFromPtr(table.type_backing.ptr)
     else
         0;
+    const reference_backing_ptr: u64 = if (table.reference_backing.len > 0)
+        @intFromPtr(table.reference_backing.ptr)
+    else
+        0;
     if (table_idx == 0) {
         aot_inst.func_table = backing;
         aot_inst.vmctx.func_table_ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0;
@@ -291,6 +295,7 @@ fn refreshSingleAotInstanceTable(
         const info = &aot_inst.tables_info[table_idx];
         info.ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0;
         info.type_backing_ptr = type_backing_ptr;
+        info.reference_backing_ptr = reference_backing_ptr;
         @atomicStore(u32, &info.len, @intCast(backing.len), .release);
     }
     if (table_idx == 0) {
@@ -520,6 +525,9 @@ pub const TableObj = struct {
                         if (index < self.core_table.native_backing.len) {
                             self.core_table.native_backing[index] = ae.addr;
                         }
+                        if (index < self.core_table.reference_backing.len) {
+                            self.core_table.reference_backing[index] = ae.addr;
+                        }
                         if (index < self.core_table.type_backing.len) {
                             self.core_table.type_backing[index] = ae.sig_id;
                         }
@@ -529,6 +537,7 @@ pub const TableObj = struct {
                 self.core_table.elements[index] = core_types.TableElement.nullForType(elem_vt);
                 if (comptime config.aot) {
                     if (index < self.core_table.native_backing.len) self.core_table.native_backing[index] = 0;
+                    if (index < self.core_table.reference_backing.len) self.core_table.reference_backing[index] = 0;
                     if (index < self.core_table.type_backing.len) self.core_table.type_backing[index] = 0;
                 }
             }
@@ -537,6 +546,7 @@ pub const TableObj = struct {
             if (comptime config.aot) {
                 const encoded: usize = if (extern_handle) |h| @as(usize, h) + 1 else 0;
                 if (index < self.core_table.native_backing.len) self.core_table.native_backing[index] = encoded;
+                if (index < self.core_table.reference_backing.len) self.core_table.reference_backing[index] = encoded;
                 if (index < self.core_table.type_backing.len) self.core_table.type_backing[index] = 0;
             }
         }
@@ -573,6 +583,7 @@ pub const TableObj = struct {
                 if (next < resolved.items.len and resolved.items[next].index == i) {
                     const ae = resolved.items[next].entry;
                     self.core_table.native_backing[i] = ae.addr;
+                    self.core_table.reference_backing[i] = ae.addr;
                     self.core_table.type_backing[i] = ae.sig_id;
                     next += 1;
                 } else {
@@ -583,6 +594,7 @@ pub const TableObj = struct {
                         continue;
                     }
                     self.core_table.native_backing[i] = 0;
+                    self.core_table.reference_backing[i] = 0;
                     self.core_table.type_backing[i] = 0;
                 }
             } else {
@@ -591,6 +603,7 @@ pub const TableObj = struct {
                     else => null,
                 };
                 self.core_table.native_backing[i] = if (handle) |h| @as(usize, h) + 1 else 0;
+                self.core_table.reference_backing[i] = self.core_table.native_backing[i];
                 self.core_table.type_backing[i] = 0;
             }
         }
@@ -1017,12 +1030,15 @@ pub export fn wasm_table_grow(
             if (has_aot) {
                 if (aot_entry) |ae| {
                     obj.core_table.native_backing[i] = ae.addr;
+                    obj.core_table.reference_backing[i] = ae.addr;
                     obj.core_table.type_backing[i] = ae.sig_id;
                 } else if (extern_handle) |h| {
                     obj.core_table.native_backing[i] = @as(usize, h) + 1;
+                    obj.core_table.reference_backing[i] = @as(usize, h) + 1;
                     obj.core_table.type_backing[i] = 0;
                 } else {
                     obj.core_table.native_backing[i] = 0;
+                    obj.core_table.reference_backing[i] = 0;
                     obj.core_table.type_backing[i] = 0;
                 }
             }

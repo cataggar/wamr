@@ -9,6 +9,8 @@ const types = @import("../common/types.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
 const CallFrame = @import("../common/exec_env.zig").CallFrame;
 const exec_env_mod = @import("../common/exec_env.zig");
+const StackValue = exec_env_mod.StackValue;
+const function_refs = @import("function_refs.zig");
 const HostTrapInfo = @import("../common/exec_env.zig").HostTrapInfo;
 const host_signatures = @import("../common/host_signatures.zig");
 
@@ -228,11 +230,7 @@ fn unwindBranchStackSlow(env: *ExecEnv, label: Label) TrapError!void {
     if (label.stack_height + label.arity > env.operand_stack.len) return error.StackOverflow;
     const src_start = env.sp - label.arity;
     if (label.stack_height != src_start) {
-        std.mem.copyForwards(
-            types.Value,
-            env.operand_stack[label.stack_height .. label.stack_height + label.arity],
-            env.operand_stack[src_start..env.sp],
-        );
+        try env.copyStackRange(label.stack_height, src_start, label.arity);
     }
     env.sp = label.stack_height + label.arity;
 }
@@ -811,8 +809,10 @@ fn prepareTailCall(env: *ExecEnv, func_idx: u32) TrapError!void {
     // to the current frame's stack_base, then reset sp.
     const src_start = env.sp - new_param_count;
     for (0..new_param_count) |i| {
-        env.operand_stack[old_stack_base + @as(u32, @intCast(i))] =
-            env.operand_stack[src_start + @as(u32, @intCast(i))];
+        try env.copyStackValue(
+            old_stack_base + @as(u32, @intCast(i)),
+            src_start + @as(u32, @intCast(i)),
+        );
     }
     env.sp = old_stack_base + new_param_count;
 
@@ -894,6 +894,8 @@ pub fn isSpectestPrint(import: types.ImportDesc, func_type: types.FuncType) bool
 }
 
 fn executeFunctionWithFuel(env: *ExecEnv, func_idx: u32, fuel: *FuelBudget) TrapError!void {
+    const entry_module_inst = env.module_inst;
+    var restore_module_inst: ?*types.ModuleInstance = null;
     var current_func_idx = func_idx;
 
     while (true) {
@@ -993,6 +995,7 @@ fn executeFunctionWithFuel(env: *ExecEnv, func_idx: u32, fuel: *FuelBudget) Trap
                 const frame = env.popFrame() catch return err;
                 env.sp = frame.stack_base;
             }
+            if (restore_module_inst) |saved| env.module_inst = saved;
             return err;
         };
 
@@ -1002,13 +1005,15 @@ fn executeFunctionWithFuel(env: *ExecEnv, func_idx: u32, fuel: *FuelBudget) Trap
                 const return_count: u32 = @intCast(func_type.results.len);
                 const frame = try env.popFrame();
                 if (env.sp < frame.stack_base + return_count) return error.StackUnderflow;
-                const results = env.operand_stack[env.sp - return_count .. env.sp];
-                std.mem.copyForwards(types.Value, env.operand_stack[frame.stack_base..][0..return_count], results);
+                try env.copyStackRange(frame.stack_base, env.sp - return_count, return_count);
                 env.sp = frame.stack_base + return_count;
+                if (restore_module_inst) |saved| env.module_inst = saved;
                 return;
             },
             .tail_call => {
                 // prepareTailCall already moved args and popped the frame.
+                if (restore_module_inst == null and env.module_inst != entry_module_inst)
+                    restore_module_inst = entry_module_inst;
                 current_func_idx = tail_call_target;
                 continue;
             },
@@ -1596,7 +1601,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 if (!has_frame) return error.CallStackUnderflow;
                 if (idx >= frame_local_count) return error.StackUnderflow;
                 if (env.sp >= env.operand_stack.len) return error.StackOverflow;
-                env.operand_stack[env.sp] = env.operand_stack[frame_stack_base + idx];
+                try env.copyStackValue(env.sp, frame_stack_base + idx);
                 env.sp += 1;
             },
             .local_set => {
@@ -1605,28 +1610,42 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 if (idx >= frame_local_count) return error.StackUnderflow;
                 if (env.sp == 0) return error.StackUnderflow;
                 env.sp -= 1;
-                env.operand_stack[frame_stack_base + idx] = env.operand_stack[env.sp];
+                try env.copyStackValue(frame_stack_base + idx, env.sp);
             },
             .local_tee => {
                 const idx = readU32(code, &ip);
                 if (!has_frame) return error.CallStackUnderflow;
                 if (idx >= frame_local_count) return error.StackUnderflow;
                 if (env.sp == 0) return error.StackUnderflow;
-                env.operand_stack[frame_stack_base + idx] = env.operand_stack[env.sp - 1];
+                try env.copyStackValue(frame_stack_base + idx, env.sp - 1);
             },
 
             // ── Globals ──
             .global_get => {
                 const idx = readU32(code, &ip);
                 if (idx >= env.module_inst.globals.len) return error.OutOfBoundsMemoryAccess;
-                try env.push(env.module_inst.globals[idx].value);
+                const global = env.module_inst.globals[idx];
+                if (global.global_type.val_type.isFuncRef())
+                    try env.pushFunction(global.value, global.source_module)
+                else
+                    try env.push(global.value);
             },
             .global_set => {
                 const idx = readU32(code, &ip);
                 if (idx >= env.module_inst.globals.len) return error.OutOfBoundsMemoryAccess;
-                if (env.sp == 0) return error.StackUnderflow;
-                env.sp -= 1;
-                env.module_inst.globals[idx].value = env.operand_stack[env.sp];
+                const global = env.module_inst.globals[idx];
+                const stacked: StackValue = if (global.global_type.val_type.isFuncRef())
+                    try env.popStack()
+                else
+                    .{ .value = try env.pop() };
+                global.value = stacked.value;
+                global.source_module = switch (stacked.value) {
+                    .funcref, .nonfuncref => |value| if (value != null)
+                        stacked.function_owner orelse env.module_inst
+                    else
+                        null,
+                    else => null,
+                };
             },
 
             // ── Parametric ──
@@ -1638,7 +1657,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 const c = try env.popI32();
                 if (env.sp < 2) return error.StackUnderflow;
                 if (c == 0) {
-                    env.operand_stack[env.sp - 2] = env.operand_stack[env.sp - 1];
+                    try env.copyStackValue(env.sp - 2, env.sp - 1);
                 }
                 env.sp -= 1;
             },
@@ -1647,7 +1666,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 const c = try env.popI32();
                 if (env.sp < 2) return error.StackUnderflow;
                 if (c == 0) {
-                    env.operand_stack[env.sp - 2] = env.operand_stack[env.sp - 1];
+                    try env.copyStackValue(env.sp - 2, env.sp - 1);
                 }
                 env.sp -= 1;
             },
@@ -2417,7 +2436,7 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
             },
             .ref_func => {
                 const func_idx = readU32(code, &ip);
-                try env.push(.{ .nonfuncref = func_idx });
+                try env.pushFunction(.{ .nonfuncref = func_idx }, env.module_inst);
             },
 
             // ── Typed function reference ops ──
@@ -2502,26 +2521,25 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
             },
             .call_ref => {
                 const type_idx = readU32(code, &ip);
-                const ref_val = try env.pop();
-                const func_idx = switch (ref_val) {
-                    .funcref, .nonfuncref => |r| r orelse return error.Unreachable,
-                    else => return error.Unreachable,
-                };
-                try checkCallee(env.module_inst.module, func_idx, env.module_inst.module, type_idx);
-                // Call the function by index (same as call)
+                const target = try function_refs.resolve(env.module_inst, try env.popStack());
+                try checkCallee(target.owner.module, target.func_idx, env.module_inst.module, type_idx);
                 env.label_top = label_base + label_sp;
-                try executeFunctionWithFuel(env, func_idx, fuel);
+                if (target.source != env.module_inst) {
+                    const saved = env.module_inst;
+                    env.module_inst = target.source;
+                    defer env.module_inst = saved;
+                    try executeFunctionWithFuel(env, target.func_idx, fuel);
+                } else {
+                    try executeFunctionWithFuel(env, target.func_idx, fuel);
+                }
             },
             .return_call_ref => {
                 const type_idx = readU32(code, &ip);
-                const ref_val = try env.pop();
-                const func_idx = switch (ref_val) {
-                    .funcref, .nonfuncref => |r| r orelse return error.Unreachable,
-                    else => return error.Unreachable,
-                };
-                try checkCallee(env.module_inst.module, func_idx, env.module_inst.module, type_idx);
-                try prepareTailCall(env, func_idx);
-                tail_call_target.* = func_idx;
+                const target = try function_refs.resolve(env.module_inst, try env.popStack());
+                try checkCallee(target.owner.module, target.func_idx, env.module_inst.module, type_idx);
+                env.module_inst = target.source;
+                try prepareTailCall(env, target.func_idx);
+                tail_call_target.* = target.func_idx;
                 return .tail_call;
             },
 
@@ -2531,14 +2549,14 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 const table = if (table_idx < env.module_inst.tables.len) env.module_inst.tables[table_idx] else return error.OutOfBoundsTableAccess;
                 const elem_idx: u32 = try popTableIdx(env, table);
                 const elem = table.getElement(elem_idx) orelse return error.OutOfBoundsTableAccess;
-                try env.push(elem.value);
+                try env.pushFunction(elem.value, elem.module_inst);
             },
             .table_set => {
                 const table_idx = readU32(code, &ip);
                 const table = if (table_idx < env.module_inst.tables.len) env.module_inst.tables[table_idx] else return error.OutOfBoundsTableAccess;
-                const ref = try env.pop();
+                const ref = try env.popStack();
                 const elem_idx: u32 = try popTableIdx(env, table);
-                if (!table.setElement(elem_idx, types.TableElement.fromValue(ref, env.module_inst)))
+                if (!table.setElement(elem_idx, types.TableElement.fromValue(ref.value, ref.function_owner orelse env.module_inst)))
                     return error.OutOfBoundsTableAccess;
             },
 
@@ -2917,7 +2935,7 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
                 return ip;
             };
             const delta: u64 = if (table.table_type.is_table64) @bitCast(try env.popI64()) else @as(u32, @bitCast(try env.popI32()));
-            const init_ref = try env.pop();
+            const init_ref = try env.popStack();
             table.lock();
             defer table.unlock();
             const old_size: u32 = @intCast(table.elements.len);
@@ -2934,7 +2952,7 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
                 if (table.table_type.is_table64) try env.pushI64(-1) else try env.pushI32(-1);
                 return ip;
             };
-            const init_elem = types.TableElement.fromValue(init_ref, env.module_inst);
+            const init_elem = types.TableElement.fromValue(init_ref.value, init_ref.function_owner orelse env.module_inst);
             for (new_elems[old_size..]) |*e| e.* = init_elem;
             table.elements = new_elems;
             if (table.table_type.is_table64) try env.pushI64(@as(i64, @intCast(old_size))) else try env.pushI32(@bitCast(old_size));
@@ -2949,12 +2967,12 @@ fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op
             const table_idx = readU32(code, &ip);
             const table = if (table_idx < env.module_inst.tables.len) env.module_inst.tables[table_idx] else return error.OutOfBoundsTableAccess;
             const n: u32 = try popTableIdx(env, table);
-            const val = try env.pop();
+            const val = try env.popStack();
             const offset: u32 = try popTableIdx(env, table);
             table.lock();
             defer table.unlock();
             if (@as(u64, offset) + n > table.elements.len) return error.OutOfBoundsTableAccess;
-            const fill_elem = types.TableElement.fromValue(val, env.module_inst);
+            const fill_elem = types.TableElement.fromValue(val.value, val.function_owner orelse env.module_inst);
             for (table.elements[offset..][0..n]) |*e| e.* = fill_elem;
         },
         else => return error.UnknownOpcode,

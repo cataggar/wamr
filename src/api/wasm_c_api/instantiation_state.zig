@@ -7,6 +7,7 @@ const alloc = c.allocator;
 const Entry = struct {
     element: core.TableElement,
     native: ?usize,
+    reference: ?usize,
     signature: ?u32,
 };
 
@@ -77,6 +78,7 @@ pub const TableSnapshots = struct {
         try snapshot.entries.put(alloc(), index, .{
             .element = table.elements[index],
             .native = if (index < table.native_backing.len) table.native_backing[index] else null,
+            .reference = if (index < table.reference_backing.len) table.reference_backing[index] else null,
             .signature = if (index < table.type_backing.len) table.type_backing[index] else null,
         });
     }
@@ -92,6 +94,7 @@ pub const TableSnapshots = struct {
                 if (table.elements[i].initialization_token != self.tokenPtr()) continue;
                 table.elements[i] = entry.value_ptr.element;
                 if (i < table.native_backing.len) table.native_backing[i] = entry.value_ptr.native orelse 0;
+                if (i < table.reference_backing.len) table.reference_backing[i] = entry.value_ptr.reference orelse 0;
                 if (i < table.type_backing.len) table.type_backing[i] = entry.value_ptr.signature orelse 0;
             }
         }

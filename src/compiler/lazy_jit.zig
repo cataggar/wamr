@@ -112,6 +112,10 @@ pub fn findLazyEligibleFunctions(
             }
         }
     }
+    for (module.globals) |global| if (global.init_expr == .ref_func)
+        markLocalIfPresent(needs_trampoline, ir_module.import_count, global.init_expr.ref_func);
+    for (module.tables) |table| if (table.init_expr) |init_expr| if (init_expr == .ref_func)
+        markLocalIfPresent(needs_trampoline, ir_module.import_count, init_expr.ref_func);
 
     // `ref.func` also hands out a raw function pointer that can escape into
     // tables/funcref consumers, so its target needs the same stable pointer.

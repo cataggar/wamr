@@ -495,19 +495,22 @@ pub fn forEachOperand(
             cb(ctx, tg.init);
             cb(ctx, tg.delta);
         },
+        .table_fill => |tf| {
+            cb(ctx, tf.offset);
+            cb(ctx, tf.val);
+            cb(ctx, tf.len);
+        },
         .table_init => |ti| {
             cb(ctx, ti.dst);
             cb(ctx, ti.src);
             cb(ctx, ti.len);
         },
-
         .phi => |edges| {
             for (edges) |e| cb(ctx, e.val);
         },
         .parallel_copy => |pairs| {
             for (pairs) |p| cb(ctx, p.src);
         },
-
         // #672 EH ops.
         .try_table_begin, .try_table_end => {},
         .throw => |th| for (th.args) |a| cb(ctx, a),
@@ -1210,19 +1213,18 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
             try ctx.expect(mi.len, .i32, "len");
         },
         .memory_grow => |v| try ctx.expect(v, .i32, "delta"),
-
-        // Tables. Index always i32; element-type-dependent operands skipped.
         .table_get => |tg| try ctx.expect(tg.idx, .i32, "idx"),
         .table_set => |ts| try ctx.expect(ts.idx, .i32, "idx"),
         .table_grow => |tg| try ctx.expect(tg.delta, .i32, "delta"),
+        .table_fill => |tf| {
+            try ctx.expect(tf.offset, .i32, "offset");
+            try ctx.expect(tf.len, .i32, "len");
+        },
         .table_init => |ti| {
             try ctx.expect(ti.dst, .i32, "dst");
             try ctx.expect(ti.src, .i32, "src");
             try ctx.expect(ti.len, .i32, "len");
         },
-
-        // SIMD — vector operands are v128; scalar shift counts / splat
-        // values use the documented scalar width per opcode.
         .v128_not => |v| try ctx.expect(v, .v128, "operand"),
         .v128_any_true => |v| try ctx.expect(v, .v128, "operand"),
         .v128_bitwise => |bin| try ctx.expectBin(bin.lhs, bin.rhs, .v128),

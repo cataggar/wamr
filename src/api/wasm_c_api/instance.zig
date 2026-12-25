@@ -193,15 +193,6 @@ fn clampTableSandbox(tbl: *core_types.TableInstance, max_elems_cap: u32) void {
     );
 }
 
-fn globalHasNonNullFuncRef(g: *const externs.GlobalObj) bool {
-    if (g.ref_value != null) return true;
-    return switch (g.core_global.value) {
-        .funcref => |v| v != null,
-        .nonfuncref => |v| v != null,
-        else => false,
-    };
-}
-
 // ---------------------------------------------------------------------------
 // Instantiation core (Interpreter & AOT/JIT)
 // ---------------------------------------------------------------------------
@@ -816,11 +807,10 @@ fn instantiateAotImpl(
                     return failWithTrap(trap_out, "incompatible global import type");
                 }
                 if (req.val_type.isFuncRef()) {
-                    if (globalHasNonNullFuncRef(glb_obj)) {
-                        return failWithTrap(trap_out, "non-null cross-instance funcref global import is unsupported in AOT");
-                    }
-                    if (req.mutable and store.hasAnyAotGlobalBinding(glb_obj.core_global)) {
-                        return failWithTrap(trap_out, "sharing a mutable funcref global across multiple AOT instances is unsupported");
+                    if (glb_obj.core_global.source_aot) |owner_opaque| {
+                        const owner: *aot_runtime.AotInstance = @ptrCast(@alignCast(owner_opaque));
+                        aot_runtime.ensureContextThunks(owner) catch
+                            return failWithTrap(trap_out, "cannot create a cross-instance funcref global");
                     }
                 }
                 try retainImport(&retained, ext);

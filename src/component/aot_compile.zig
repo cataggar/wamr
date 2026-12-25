@@ -1244,6 +1244,7 @@ pub const InMemoryPrecompiled = struct {
                 opts.lazy_jit_attach = .{
                     .ctx = self,
                     .attach_fn = &attachLazyJitOpaque,
+                    .before_mapping = true,
                 };
             }
         }
@@ -1695,5 +1696,5 @@ pub fn emitModuleToCwasm(
         if (table_entries.items.len > 0) table_entries.items else null,
         fn_name_entries,
     ) catch return error.CoreCompileFailed;
-    return emit_aot.withTypeDigests(allocator, image, module);
+    return emit_aot.withTypeDigests(allocator, image, module, true);
 }

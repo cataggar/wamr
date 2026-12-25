@@ -609,6 +609,11 @@ pub fn addInstUses(live: anytype, inst: ir.Inst) !void {
             try live.put(tg.init, {});
             try live.put(tg.delta, {});
         },
+        .table_fill => |tf| {
+            try live.put(tf.offset, {});
+            try live.put(tf.val, {});
+            try live.put(tf.len, {});
+        },
         .ref_func => {},
         .memory_init => |mi| {
             try live.put(mi.dst, {});
@@ -1253,6 +1258,11 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) !void {
         .table_grow => |tg| {
             try last_use.put(tg.init, pos);
             try last_use.put(tg.delta, pos);
+        },
+        .table_fill => |tf| {
+            try last_use.put(tf.offset, pos);
+            try last_use.put(tf.val, pos);
+            try last_use.put(tf.len, pos);
         },
         .ref_func => {},
         .memory_init => |mi| {

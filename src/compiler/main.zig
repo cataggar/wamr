@@ -781,7 +781,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         if (tag_entries.items.len > 0) tag_entries.items else null,
         if (table_entries.items.len > 0) table_entries.items else null,
         fn_name_entries,
-    ), &module);
+    ), &module, !native_profile);
     defer allocator.free(aot_binary);
 
     // 7. Write output

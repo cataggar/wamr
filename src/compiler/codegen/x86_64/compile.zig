@@ -79,6 +79,8 @@ const vmctx_trap_idivz_fn_field: i32 = 96;
 const vmctx_trap_iovf_fn_field: i32 = 104;
 const vmctx_trap_ivc_fn_field: i32 = 112;
 const vmctx_funcptrs_field: i32 = 120; // VmCtx.funcptrs_ptr offset (usize)
+const vmctx_funcref_ptrs_field: i32 = 512; // VmCtx.funcref_ptrs_ptr offset (usize)
+const vmctx_table_fill_fn_field: i32 = 520; // VmCtx.table_fill_fn offset (usize)
 const vmctx_table_grow_fn_field: i32 = 128; // VmCtx.table_grow_fn offset (usize)
 const vmctx_tables_info_field: i32 = 136; // VmCtx.tables_info_ptr offset (usize)
 const vmctx_table_init_fn_field: i32 = 144; // VmCtx.table_init_fn offset (usize)
@@ -98,12 +100,14 @@ const vmctx_exception_param_count_field: i32 = 392; // VmCtx.exception_param_cou
 const vmctx_lazy_compile_fn_field: i32 = 408; // VmCtx.lazy_compile_fn offset (usize)
 const vmctx_trap_unaligned_fn_field: i32 = 424; // VmCtx.trap_unaligned_fn offset
 const vmctx_func_table_type_backing_field: i32 = 472; // VmCtx.func_table_type_backing_ptr offset (usize)
-// Per-table descriptor layout (TableInfo, 24 bytes):
-//   { ptr: u64, len: u32, _pad: u32, type_backing_ptr: u64 }
+// Per-table descriptor layout (TableInfo, 32 bytes):
+//   { ptr: u64, len: u32, _pad: u32, type_backing_ptr: u64,
+//     reference_backing_ptr: u64 }
 const table_info_ptr_off: i32 = 0;
 const table_info_len_off: i32 = 8;
 const table_info_type_backing_off: i32 = 16;
-const table_info_stride: i32 = 24;
+const table_info_reference_backing_off: i32 = 24;
+const table_info_stride: i32 = 32;
 
 /// Emit the compare-and-trap tail of a bounds check.
 ///
@@ -1287,8 +1291,13 @@ fn compileInst(
             try code.movRegImm32(.rax, 0);
             try stack.push(code, .rax);
         },
+        .table_fill => {
+            try stack.pop(code, .rax); // len
+            try stack.pop(code, .rax); // value
+            try stack.pop(code, .rax); // offset
+        },
         .ref_func => |fidx| {
-            try code.movRegMem(.r10, .rbx, vmctx_funcptrs_field);
+            try code.movRegMem(.r10, .rbx, vmctx_funcref_ptrs_field);
             try code.movRegMem(.rax, .r10, @as(i32, @intCast(fidx * 8)));
             try stack.push(code, .rax);
         },
@@ -1949,6 +1958,7 @@ fn isFullCallClobber(op: ir.Inst.Op) bool {
         .call_ref,
         .memory_grow,
         .table_grow,
+        .table_fill,
         .table_set,
         .table_init,
         .elem_drop,
@@ -6059,8 +6069,8 @@ fn compileInstRA(
             code.bytes.items[jb_disp] = @intCast(code.len() - trap_start);
             // over_trap: rax still holds idx on the fall-through.
 
-            // r10 = table_info[table_idx].ptr.
-            const ptr_off: i32 = @as(i32, @intCast(tg.table_idx)) * table_info_stride + table_info_ptr_off;
+            // r10 = table_info[table_idx].reference_backing_ptr.
+            const ptr_off: i32 = @as(i32, @intCast(tg.table_idx)) * table_info_stride + table_info_reference_backing_off;
             try code.movRegMem(.r10, .r10, ptr_off);
             try code.emitSlice(&.{ 0x48, 0xC1, 0xE0, 0x03 }); // shl rax, 3
             try code.addRegReg(.r10, .rax);
@@ -6100,10 +6110,25 @@ fn compileInstRA(
             try code.callReg(.rax);
             if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
         },
+        .table_fill => |tf| {
+            try emitCallRegArgMoves(code, alloc_result, &.{ tf.offset, tf.val, tf.len }, 3);
+            try code.zeroExtend32(param_regs[1]);
+            try code.zeroExtend32(param_regs[3]);
+            try code.movRegImm32(.r10, @bitCast(tf.table_idx));
+            try code.shiftRegImm8(.r10, 4, 32, true);
+            try code.orRegReg(param_regs[1], .r10);
+            try code.movRegReg(param_regs[0], .rbx);
+            try code.movRegMem(.rax, param_regs[0], vmctx_table_fill_fn_field);
+            const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
+            const stack_adjust: u32 = (shadow + 15) & ~@as(u32, 15);
+            if (stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
+            try code.callReg(.rax);
+            if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
+        },
         .ref_func => |fidx| {
             const dest = inst.dest orelse return;
-            // Load funcptrs array, then [funcptrs + fidx*8].
-            try code.movRegMem(.r10, .rbx, vmctx_funcptrs_field);
+            // Load context-safe funcrefs, then [funcrefs + fidx*8].
+            try code.movRegMem(.r10, .rbx, vmctx_funcref_ptrs_field);
             const dr = destReg(alloc_result, dest);
             try code.movRegMem(dr, .r10, @as(i32, @intCast(fidx * 8)));
             try writeDefTyped(code, alloc_result, dest, dr, inst.type);

@@ -984,6 +984,11 @@ pub fn forEachUseInst(
             try visit(context, tg.init);
             try visit(context, tg.delta);
         },
+        .table_fill => |tf| {
+            try visit(context, tf.offset);
+            try visit(context, tf.val);
+            try visit(context, tf.len);
+        },
         .phi => |edges| for (edges) |edge| try visit(context, edge.val),
         .parallel_copy => |pairs| for (pairs) |p| try visit(context, p.src),
         .v128_not => |v| try visit(context, v),
