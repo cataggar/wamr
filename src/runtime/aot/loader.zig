@@ -166,6 +166,7 @@ pub const AotFuncType = struct {
 
     fn sameKinds(given: []const types.ValType, declared: []const types.ValType) bool {
         if (given.len != declared.len) return false;
+        if (std.mem.eql(types.ValType, given, declared)) return true;
         for (given, declared) |a, b| if (a.isRef() != b.isRef() or a.isExternRef() != b.isExternRef()) return false;
         return true;
     }
