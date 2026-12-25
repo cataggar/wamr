@@ -12,7 +12,7 @@ const platform = @import("../../platform/platform.zig");
 const shared_code = @import("shared_code.zig");
 const types = @import("../common/types.zig");
 
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha256 = @import("../../shared/sha256.zig").Sha256;
 const max_file_bytes = 256 * 1024 * 1024;
 
 pub const Error = aot_loader.LoadError || shared_code.Error || error{

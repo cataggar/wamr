@@ -35,6 +35,7 @@ const aot_file_loader = @import("../runtime/aot/file_loader.zig");
 const name_section_mod = @import("../runtime/common/name_section.zig");
 const core_types = @import("../runtime/common/types.zig");
 const config = @import("../config.zig");
+const Sha256 = @import("../shared/sha256.zig").Sha256;
 
 pub const LoadError = error{
     ManifestNotFound,
@@ -153,9 +154,9 @@ pub const LoadedManifest = struct {
     }
 };
 
-fn parseSha256(hex: []const u8) ?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    if (hex.len != std.crypto.hash.sha2.Sha256.digest_length * 2) return null;
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+fn parseSha256(hex: []const u8) ?[Sha256.digest_length]u8 {
+    if (hex.len != Sha256.digest_length * 2) return null;
+    var digest: [Sha256.digest_length]u8 = undefined;
     _ = std.fmt.hexToBytes(&digest, hex) catch return null;
     return digest;
 }
@@ -193,8 +194,8 @@ pub const EmbeddedManifest = struct {
 
 /// Compute the lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256Hex(bytes: []const u8) [64]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
     var hex_buf: [64]u8 = undefined;
     const hex_chars = "0123456789abcdef";
     for (digest, 0..) |b, i| {
@@ -293,7 +294,6 @@ fn resolveEmbeddedCoresForComponentMode(
                 .core_wasm = cm.data,
             };
         }
-
     }
 
     return .{
@@ -452,8 +452,8 @@ pub fn loadManifest(
     // Verify the manifest was produced from the component the caller
     // is about to instantiate.
     var expected_hex_buf: [64]u8 = undefined;
-    var expected_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(expected_component_bytes, &expected_digest, .{});
+    var expected_digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(expected_component_bytes, &expected_digest, .{});
     const hex_chars = "0123456789abcdef";
     for (expected_digest, 0..) |b, i| {
         expected_hex_buf[i * 2] = hex_chars[b >> 4];
@@ -488,8 +488,8 @@ pub fn loadManifest(
             else => fallback: {
                 const bytes = dir.readFileAlloc(io, mod.path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch
                     return error.CwasmReadFailed;
-                var actual: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+                var actual: [Sha256.digest_length]u8 = undefined;
+                Sha256.hash(bytes, &actual, .{});
                 if (!std.mem.eql(u8, &actual, &digest)) {
                     allocator.free(bytes);
                     return error.CwasmHashMismatch;
@@ -571,8 +571,8 @@ pub fn loadManifest(
                 alloc: std.mem.Allocator,
             ) error{OutOfMemory}!void {
                 for (comp.core_modules, 0..) |cm, mi| {
-                    var d: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(cm.data, &d, .{});
+                    var d: [Sha256.digest_length]u8 = undefined;
+                    Sha256.hash(cm.data, &d, .{});
                     var h: [64]u8 = undefined;
                     const hc = "0123456789abcdef";
                     for (d, 0..) |b, j| {
