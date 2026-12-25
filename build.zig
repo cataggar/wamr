@@ -1916,6 +1916,10 @@ pub fn build(b: *std.Build) void {
         "test-shared-globals",
         "Run core modules that share mutable globals",
     );
+    const shared_tables_step = b.step(
+        "test-shared-tables",
+        "Run core modules that share function tables",
+    );
     const cross_core_trap_step = b.step(
         "test-cross-core-trap",
         "Test traps behind imports of other core modules",
@@ -2796,6 +2800,37 @@ pub fn build(b: *std.Build) void {
     test_jit_step.dependOn(&run_shared_globals_tests.step);
     test_lazy_jit_step.dependOn(&run_shared_globals_tests.step);
     shared_globals_step.dependOn(&run_shared_globals_tests.step);
+
+    // Function references in tables and globals retain their owning core instance.
+    const shared_tables_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/shared_tables_test.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    shared_tables_module.addImport("wamr", lib_module);
+    shared_tables_module.addAnonymousImport("shared_tables_cores", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/cores.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_failed_start", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/failed-start.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_failed_segments", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/failed-segments.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_immutable_global", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/immutable-global.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_immutable_global_aot", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/immutable-global-aot.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_repeated_core", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/repeated-core.wasm"),
+    });
+    const run_shared_tables_tests = b.addRunArtifact(b.addTest(.{ .root_module = shared_tables_module }));
+    test_step.dependOn(&run_shared_tables_tests.step);
+    test_jit_step.dependOn(&run_shared_tables_tests.step);
+    test_lazy_jit_step.dependOn(&run_shared_tables_tests.step);
+    shared_tables_step.dependOn(&run_shared_tables_tests.step);
 
     // A trap behind an import of another core module or component.
     const cross_core_trap_module = b.createModule(.{

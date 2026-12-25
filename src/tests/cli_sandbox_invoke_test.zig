@@ -1604,6 +1604,7 @@ test "cli e2e: an unresolved import in a component traps" {
         .{ .component = "tests/regressions/unresolved-import/component.wasm", .import = "wasi_snapshot_preview1.no_such_call" },
         .{ .component = "tests/regressions/unresolved-import/ignored-result.wasm", .import = "env.missing\\x1b[1m" },
         .{ .component = "tests/regressions/unresolved-import/sibling.wasm", .import = "env.missing" },
+        .{ .component = "tests/regressions/unresolved-import/shared-table.wasm", .import = "env.missing" },
     };
     for (cases) |case| {
         const runs = [_]struct { bin: []const u8, args: []const []const u8, enabled: bool = true }{

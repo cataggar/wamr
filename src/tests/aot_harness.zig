@@ -537,6 +537,7 @@ pub const Harness = struct {
             vmctx.func_table_len = @intCast(inst.func_table.len);
         }
         if (inst.funcptrs.len > 0) vmctx.funcptrs_ptr = @intFromPtr(inst.funcptrs.ptr);
+        if (inst.funcref_ptrs.len > 0) vmctx.funcref_ptrs_ptr = @intFromPtr(inst.funcref_ptrs.ptr);
         vmctx.instance_ptr = @intFromPtr(inst);
         vmctx.mem_grow_fn = @intFromPtr(&aot_runtime.memGrowHelper);
         vmctx.mem_fill_fn = @intFromPtr(&aot_runtime.memFillHelper);
@@ -559,6 +560,7 @@ pub const Harness = struct {
         vmctx.table_init_fn = @intFromPtr(&aot_runtime.tableInitHelper);
         vmctx.elem_drop_fn = @intFromPtr(&aot_runtime.elemDropHelper);
         vmctx.table_set_fn = @intFromPtr(&aot_runtime.tableSetHelper);
+        vmctx.table_fill_fn = @intFromPtr(&aot_runtime.tableFillHelper);
         if (inst.sig_table.len > 0) vmctx.sig_table_ptr = @intFromPtr(inst.sig_table.ptr);
         if (inst.func_sig_ids.len > 0) vmctx.func_sig_ids_ptr = @intFromPtr(inst.func_sig_ids.ptr);
         if (inst.ptr_to_sig.len > 0) {
@@ -879,6 +881,10 @@ fn patchImportedFuncrefElems(
                     const tb: [*]u32 = @ptrFromInt(@as(usize, @intCast(ti.type_backing_ptr)));
                     tb[dst_idx] = entry.sig_id;
                 }
+                if (ti.reference_backing_ptr != 0 and dst_idx < ti.len) {
+                    const refs: [*]usize = @ptrFromInt(@as(usize, @intCast(ti.reference_backing_ptr)));
+                    refs[dst_idx] = entry.ptr;
+                }
             }
         }
     }
@@ -1120,7 +1126,7 @@ fn compileToAot(
         if (tag_entries.items.len > 0) tag_entries.items else null,
         if (table_entries.items.len > 0) table_entries.items else null,
         null,
-    ), module);
+    ), module, true);
 }
 
 // ─── Imported globals ──────────────────────────────────────────────────────

@@ -750,6 +750,13 @@ test "wasm-c-api: AOT host table_grow + memory_grow refresh vmctx without UAF" {
     try testing.expectEqual(@as(u32, 3), externs.wasm_table_size(tbl));
     try testing.expect(externs.wasm_table_set(tbl, 1, refs.wasm_func_as_ref(triple_fn)));
     try testing.expect(externs.wasm_table_set(tbl, 2, refs.wasm_func_as_ref(double_fn)));
+    const aot_runtime = @import("../../runtime/aot/runtime.zig");
+    const aot_inst = instance.InstanceObj.fromC(inst).?.aot_inst.?;
+    const core_table = externs.TableObj.fromC(tbl).?.core_table;
+    const double_idx = aot_runtime.findExportFunc(aot_inst, "double").?;
+    try testing.expect(core_table.referenceCount() > 1);
+    try testing.expect(!core_table.hasOtherVmCtx(&aot_inst.vmctx));
+    try testing.expectEqual(aot_inst.funcptrs[double_idx], core_table.native_backing[2]);
 
     // Invoke newly grown slots via AOT call_indirect.
     var a1 = [_]c_types.WasmVal{
@@ -1517,6 +1524,16 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
         const set = externs.wasm_extern_as_func(gf_exports.data.?[1]).?;
         var no_args: c_types.WasmValVec = .{};
         try testing.expect(func.wasm_func_call(set, &no_args, &no_args) == null);
+        const inst_gf2 = instance.wasm_instance_new(store, mod_gf, &giv, &trap).?;
+        defer refs.wasm_instance_delete(inst_gf2);
+        var gf_exports2: c_types.WasmExternVec = .{};
+        instance.wasm_instance_exports(inst_gf2, &gf_exports2);
+        defer vec.wasm_extern_vec_delete(&gf_exports2);
+        const is_null2 = externs.wasm_extern_as_func(gf_exports2.data.?[0]).?;
+        var null_result = [_]c_types.WasmVal{.{}};
+        var null_results = c_types.WasmValVec{ .size = 1, .data = &null_result };
+        try testing.expect(func.wasm_func_call(is_null2, &no_args, &null_results) == null);
+        try testing.expectEqual(@as(i32, 0), null_result[0].of.i32);
         externs.wasm_global_get(gf, &out_fr);
         try testing.expectEqual(@backingInt(c_types.WasmValKind.funcref), out_fr.kind);
         const stored = refs.wasm_ref_as_func(out_fr.of.ref) orelse return error.TestUnexpectedResult;
@@ -1527,6 +1544,8 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
         externs.wasm_global_set(gf, &null_fr);
         try testing.expect(func.wasm_func_call(stored, &no_args, &gf_results) == null);
         try testing.expectEqual(@as(i32, 1), result[0].of.i32);
+        try testing.expect(func.wasm_func_call(is_null2, &no_args, &null_results) == null);
+        try testing.expectEqual(@as(i32, 1), null_result[0].of.i32);
 
         // 3. Cross-store engine policy enforced in wasm_module_obtain AND wasm_instance_new.
         const shared_aot = module.wasm_module_share(mod1).?;
