@@ -231,8 +231,9 @@ pub fn main(init: std.process.Init) !void {
     try cwd.writeFile(io, .{ .sub_path = keep, .data = "user data" });
     {
         const r = try ctx.run(&.{}, &.{ cache_flag, "--cache-clear" });
+        const removed = try std.fmt.allocPrint(allocator, "removed {d} cached .cwasm file(s)", .{entries});
         const ok = r.term == .exited and r.term.exited == 0 and r.stdout.len == 0 and
-            std.mem.indexOf(u8, r.stderr, "removed 3 cached .cwasm file(s)") != null;
+            std.mem.indexOf(u8, r.stderr, removed) != null;
         if (!ok) {
             std.debug.print("driver: FAIL [clear-only]: term={any}\n  stdout: {s}\n  stderr: {s}\n", .{ r.term, r.stdout, r.stderr });
             return error.TestFailed;
