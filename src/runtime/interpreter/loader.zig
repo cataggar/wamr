@@ -310,15 +310,14 @@ fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
     if (count == 0) return .{ .types = &.{}, .rec_groups = &.{} };
     if (count > max_module_types) return error.TooManyTypes;
 
-    // GC proposal: type entries may be rec groups (0x4E) containing sub types (0x50/0x4F)
-    // We flatten them all into a single FuncType array.
+    // Recursion groups (0x4E) are flattened into one list of types.
     var func_types_list: std.ArrayList(types.FuncType) = .empty;
     var rec_groups_list: std.ArrayList(types.RecGroupInfo) = .empty;
     // The number of supertypes above each type.
     var depths: std.ArrayList(u8) = .empty;
     defer depths.deinit(allocator);
-    try func_types_list.ensureTotalCapacityPrecise(allocator, count);
-    try rec_groups_list.ensureTotalCapacityPrecise(allocator, count);
+    // Growing by one type at a time would leave each smaller copy in the arena of the module.
+    inline for (.{ &func_types_list, &rec_groups_list, &depths }) |list| try list.ensureTotalCapacityPrecise(allocator, count);
     var entries_parsed: u32 = 0;
     while (entries_parsed < count) : (entries_parsed += 1) {
         const tag = try reader.readByte();
@@ -327,6 +326,7 @@ fn parseTypeSection(reader: *BinaryReader, allocator: std.mem.Allocator) LoadErr
             const rec_count = try reader.readCount();
             const group_start: u32 = @intCast(func_types_list.items.len);
             if (rec_count > max_module_types - group_start) return error.TooManyTypes;
+            inline for (.{ &func_types_list, &rec_groups_list, &depths }) |list| try list.ensureUnusedCapacity(allocator, rec_count);
             var ri: u32 = 0;
             while (ri < rec_count) : (ri += 1) {
                 const ft = try parseOneType(reader, allocator, group_start + rec_count);
