@@ -10,10 +10,8 @@ pub fn needsPoll(io: std.Io, file: std.Io.File) bool {
         .file => false,
         .character_device => if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi)
             true
-        else blk: {
-            _ = std.posix.tcgetattr(file.handle) catch break :blk false;
-            break :blk true;
-        },
+        else
+            file.isTty(io) catch true,
         else => true,
     };
 }
