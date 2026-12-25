@@ -162,6 +162,10 @@ fn readExact(io: std.Io, file: std.Io.File, dest: []u8, offset: u64) Error!void 
 
 fn readCodeExact(io: std.Io, file: std.Io.File, dest: []u8, offset: u64) Error!void {
     if (comptime !platform.macos_jit) return readExact(io, file, dest, offset);
+    // MAP_JIT write protection is thread-local, so every worker opens its own
+    // window. piece_workers joins them before Writer.seal ends the one of the
+    // calling thread, flushes the whole code and makes it executable.
+    platform.jitWriteProtect(false);
     // Darwin's kernel rejects pread copyout directly into MAP_JIT pages even
     // while this thread has JIT writes enabled. Keep only one bounded chunk
     // outside the final mapping, then copy it while the MAP_JIT write window is
@@ -183,34 +187,45 @@ fn readRange(
     offset: u64,
     worker_limit: usize,
 ) Error!void {
-    const Context = struct {
-        io: std.Io,
-        file: std.Io.File,
-        dest: []u8,
-        offset: u64,
+    if (comptime platform.macos_jit) {
+        const Context = struct {
+            io: std.Io,
+            file: std.Io.File,
+            dest: []u8,
+            offset: u64,
 
-        fn read(self: *@This(), index: usize) Error!void {
-            const start = index * piece_digest.piece_size;
-            const len = @min(piece_digest.piece_size, self.dest.len - start);
-            try readCodeExact(
-                self.io,
-                self.file,
-                self.dest[start..][0..len],
-                self.offset + @as(u64, @intCast(start)),
-            );
-        }
-    };
-    var context: Context = .{ .io = io, .file = file, .dest = dest, .offset = offset };
-    const count = piece_digest.pieceCount(dest.len) catch return error.OutOfMemory;
-    piece_workers.run(
-        &context,
-        count,
-        if (comptime platform.macos_jit) 1 else worker_limit,
-        Context.read,
+            fn read(self: *@This(), index: usize) Error!void {
+                const start = index * piece_digest.piece_size;
+                const len = @min(piece_digest.piece_size, self.dest.len - start);
+                try readCodeExact(
+                    self.io,
+                    self.file,
+                    self.dest[start..][0..len],
+                    self.offset + @as(u64, @intCast(start)),
+                );
+            }
+        };
+        var context: Context = .{ .io = io, .file = file, .dest = dest, .offset = offset };
+        const count = piece_digest.pieceCount(dest.len) catch return error.OutOfMemory;
+        piece_workers.run(&context, count, worker_limit, Context.read) catch |err| return switch (err) {
+            error.FileChanged => error.FileChanged,
+            error.ReadFailed => error.ReadFailed,
+            else => error.ReadFailed,
+        };
+        return;
+    }
+    _ = piece_digest.readFileInto(
+        std.heap.page_allocator,
+        io,
+        file,
+        dest,
+        offset,
+        worker_limit,
+        false,
     ) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
         error.FileChanged => error.FileChanged,
         error.ReadFailed => error.ReadFailed,
-        else => error.ReadFailed,
     };
 }
 
@@ -362,7 +377,7 @@ fn loadOpenFile(
                 piece_workers.run(
                     &read_context,
                     count,
-                    if (comptime platform.macos_jit) 1 else options.worker_limit,
+                    options.worker_limit,
                     CanonicalRead.read,
                 ) catch |err| return switch (err) {
                     error.FileChanged => error.FileChanged,
@@ -692,4 +707,22 @@ test "on-disk digest cannot authenticate bytes changed between pieces" {
         }),
     );
     try std.testing.expect(mutation.fired);
+}
+
+test "large authenticated and unauthenticated mappings execute" {
+    const allocator = std.testing.allocator;
+    const bytes = try testAotWithTextLen(allocator, 42, piece_digest.piece_size * 4);
+    defer allocator.free(bytes);
+    const digest = try piece_digest.hashBytes(allocator, bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "large.cwasm", .data = bytes });
+
+    for ([_]?[Sha256.digest_length]u8{ digest, null }) |expected_digest| {
+        var loaded = try loadFromDir(std.testing.io, tmp.dir, "large.cwasm", allocator, .{
+            .expected_digest = expected_digest,
+        });
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(i32, 42), callTestCode(loaded.code.?));
+    }
 }

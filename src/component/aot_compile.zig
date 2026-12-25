@@ -990,6 +990,11 @@ fn hexPieceDigest(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     return hex;
 }
 
+fn hexSha256(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const hex = aot.sha256Hex(bytes);
+    return allocator.dupe(u8, &hex);
+}
+
 /// Result of `precompileComponent`. The returned `Manifest`'s strings
 /// are arena-allocated and freed by `deinit` together with the arena.
 pub const PrecompileResult = struct {
@@ -1150,21 +1155,27 @@ pub fn precompileComponent(
             }
         };
 
-        const hex = hexPieceDigest(ra, cwasm) catch return error.OutOfMemory;
+        const digest = hexPieceDigest(ra, cwasm) catch return error.OutOfMemory;
+        const cwasm_sha256 = hexSha256(ra, cwasm) catch return error.OutOfMemory;
+        const core_sha256 = hexSha256(ra, core_ref.data) catch return error.OutOfMemory;
         entries.append(ra, .{
             .idx = @intCast(idx),
             .path = rel_path,
-            .sha256 = hex,
+            .digest = digest,
+            .sha256 = cwasm_sha256,
+            .core_sha256 = core_sha256,
         }) catch return error.OutOfMemory;
     }
 
-    const component_hex = hexPieceDigest(ra, component_bytes) catch return error.OutOfMemory;
+    const component_digest = hexPieceDigest(ra, component_bytes) catch return error.OutOfMemory;
+    const component_sha256 = hexSha256(ra, component_bytes) catch return error.OutOfMemory;
     const build_id = ra.dupe(u8, config.version) catch return error.OutOfMemory;
 
     const manifest = Manifest{
         .version = manifest_format_version,
         .wamr_build_id = build_id,
-        .component_sha256 = component_hex,
+        .component_digest = component_digest,
+        .component_sha256 = component_sha256,
         .modules = entries.items,
     };
 

@@ -252,6 +252,8 @@ pub const component_async_canon = @import("component/async_canon.zig");
 // Phase 1: Foundation layer
 /// Platform abstraction (mmap, threads, time, cache flush).
 pub const platform = @import("platform/platform.zig");
+pub const anonymous_memory = @import("platform/anonymous_memory.zig");
+pub const piece_digest = @import("shared/piece_digest.zig");
 
 /// Backend-neutral keyed wait/notify parking lot.
 pub const parking_lot = @import("platform/parking_lot.zig");

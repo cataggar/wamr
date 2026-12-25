@@ -428,7 +428,9 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
-    var input = cli_run_input.open(io, cwd, path, allocator) catch |err| {
+    var input = cli_run_input.open(io, cwd, path, allocator, .{
+        .hash_regular = shouldHashComponentInput(io, allocator, path, precompiled_manifest),
+    }) catch |err| {
         if (err == error.InvalidVersion) {
             std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version});
             return 1;
@@ -456,6 +458,10 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         wamr.utils.read_file.dieReadFileError(path, err);
     };
     defer input.deinit(allocator);
+    const component_digest: ?[32]u8 = switch (input) {
+        .loaded => null,
+        .bytes => |bytes| bytes.digest,
+    };
     const wasm_data: []const u8 = switch (input) {
         .loaded => |loaded| return runAot(
             init.io,
@@ -470,7 +476,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             invoke_spec,
             null,
         ),
-        .bytes => |bytes| bytes,
+        .bytes => |bytes| bytes.data,
     };
 
     if (wasm_data.len >= 4 and std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.aot_magic) {
@@ -547,7 +553,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             // by the `PrecompiledCore` slice handed to the instance loader.
             var loaded_manifest: ?ComponentCoresSource = null;
             defer if (loaded_manifest) |*lm| lm.deinit();
-            const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
+            const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, component_digest, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
             if (manifest_rc != 0) return manifest_rc;
             var component_core_opts = loaded_manifest.?.instantiationOptions();
             component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
@@ -864,10 +870,23 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
-    const wasm_data = cwd.readFileAlloc(io, path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch |err| {
+    var input = cli_run_input.open(io, cwd, path, allocator, .{
+        .hash_regular = shouldHashComponentInput(io, allocator, path, precompiled_manifest),
+    }) catch |err| {
         wamr.utils.read_file.dieReadFileError(path, err);
     };
-    defer allocator.free(wasm_data);
+    defer input.deinit(allocator);
+    const component_digest: ?[32]u8 = switch (input) {
+        .loaded => null,
+        .bytes => |bytes| bytes.digest,
+    };
+    const wasm_data: []const u8 = switch (input) {
+        .loaded => {
+            std.debug.print("Error: `wamr serve` requires a wasi:http/incoming-handler component, not an AOT core module (use `wamr run`).\n", .{});
+            return 2;
+        },
+        .bytes => |bytes| bytes.data,
+    };
 
     // `serve` is component-only. Reject AOT core images and plain core
     // wasm with a pointer at `run` (matches the proxy-vs-command split).
@@ -914,7 +933,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     };
     var loaded_manifest: ?ComponentCoresSource = null;
     defer if (loaded_manifest) |*lm| lm.deinit();
-    const manifest_rc = loadComponentManifestOrPrint(init, allocator, "serve", path, wasm_data, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
+    const manifest_rc = loadComponentManifestOrPrint(init, allocator, "serve", path, wasm_data, component_digest, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
     if (manifest_rc != 0) return manifest_rc;
     var component_core_opts = loaded_manifest.?.instantiationOptions();
     component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
@@ -1017,19 +1036,35 @@ const ComponentCoresSource = union(enum) {
 /// be set (the caller's `defer …deinit()` handles cleanup either way).
 /// `verb` is the invoking subcommand ("run" / "serve") and only flavours
 /// the error text.
+fn shouldHashComponentInput(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    precompiled_manifest: ?[]const u8,
+) bool {
+    if (precompiled_manifest != null) return true;
+    const sibling = wamr.component_aot.defaultManifestPathFor(allocator, path) catch return false;
+    defer allocator.free(sibling);
+    const cwd = std.Io.Dir.cwd();
+    var file = cwd.openFile(io, sibling, .{}) catch return false;
+    file.close(io);
+    return true;
+}
+
 fn loadComponentManifestOrPrint(
     init: std.process.Init,
     allocator: std.mem.Allocator,
     verb: []const u8,
     path: []const u8,
     wasm_data: []const u8,
+    component_digest: ?[32]u8,
     precompiled_manifest: ?[]const u8,
     sandbox: cli_sandbox.SandboxFlags,
     cache_session: *const cli_cache.Session,
     out_source: *?ComponentCoresSource,
 ) u8 {
     if (precompiled_manifest) |mp| {
-        const loaded = wamr.component_aot.loadManifest(allocator, mp, wasm_data) catch |err| {
+        const loaded = wamr.component_aot.loadManifestWithDigest(allocator, mp, wasm_data, component_digest) catch |err| {
             std.debug.print("Error: --precompiled-manifest '{s}': {s}\n", .{ mp, loadManifestErrorMessage(err) });
             return 2;
         };
@@ -1082,7 +1117,7 @@ fn loadComponentManifestOrPrint(
                 return 2;
             }
         } else {
-            const loaded = wamr.component_aot.loadManifest(allocator, sibling, wasm_data) catch |err| {
+            const loaded = wamr.component_aot.loadManifestWithDigest(allocator, sibling, wasm_data, component_digest) catch |err| {
                 std.debug.print(
                     "Error: AOT manifest at '{s}' is stale or invalid: {s}.\n" ++
                         "  Rebuild it with `wamrc compile-component {s}` or run `wamrc {s} {s}`.\n",

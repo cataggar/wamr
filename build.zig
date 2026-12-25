@@ -1716,6 +1716,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    _ = sha_baseline_debug.getEmittedBin();
     check_architecture_step.dependOn(&sha_baseline_debug.step);
     inline for (.{
         .{ "layer-check", "scripts/layer_check.zig", "check-layers", "Verify src/ module layer import policy" },

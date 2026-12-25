@@ -72,6 +72,86 @@ pub fn hashBytes(
     return hashBytesWithWorkers(allocator, bytes, default_workers);
 }
 
+pub const FileError = error{ ReadFailed, FileChanged };
+
+pub fn readFileInto(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    dest: []u8,
+    file_offset: u64,
+    worker_limit: usize,
+    hash: bool,
+) (FileError || error{OutOfMemory})!?[digest_length]u8 {
+    const Context = struct {
+        io: std.Io,
+        file: std.Io.File,
+        dest: []u8,
+        file_offset: u64,
+
+        fn readPiece(
+            self: *@This(),
+            _: usize,
+            offset: u64,
+            len: usize,
+            digest: ?*[digest_length]u8,
+        ) FileError!void {
+            const start: usize = @intCast(offset);
+            const bytes = self.dest[start..][0..len];
+            const got = self.file.readPositionalAll(
+                self.io,
+                bytes,
+                self.file_offset + offset,
+            ) catch return error.ReadFailed;
+            if (got != len) return error.FileChanged;
+            if (digest) |out| Sha256.hash(bytes, out, .{});
+        }
+
+        fn read(self: *@This(), index: usize) FileError!void {
+            const offset = @as(u64, @intCast(index)) * piece_size;
+            const len: usize = @intCast(@min(piece_size, self.dest.len - offset));
+            try self.readPiece(index, offset, len, null);
+        }
+
+        fn readAndHash(
+            self: *@This(),
+            index: usize,
+            offset: u64,
+            len: usize,
+            digest: *[digest_length]u8,
+        ) FileError!void {
+            try self.readPiece(index, offset, len, digest);
+        }
+    };
+    var context: Context = .{
+        .io = io,
+        .file = file,
+        .dest = dest,
+        .file_offset = file_offset,
+    };
+    if (hash) {
+        return hashWith(
+            allocator,
+            dest.len,
+            worker_limit,
+            &context,
+            Context.readAndHash,
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed => error.ReadFailed,
+            error.FileChanged => error.FileChanged,
+            else => error.ReadFailed,
+        };
+    }
+    const count = pieceCount(dest.len) catch return error.OutOfMemory;
+    piece_workers.run(&context, count, worker_limit, Context.read) catch |err| return switch (err) {
+        error.ReadFailed => error.ReadFailed,
+        error.FileChanged => error.FileChanged,
+        else => error.ReadFailed,
+    };
+    return null;
+}
+
 test "piece digest matches a serial reference around boundaries" {
     const allocator = std.testing.allocator;
     var bytes = try allocator.alloc(u8, piece_size * 2 + 17);

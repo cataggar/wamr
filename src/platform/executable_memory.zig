@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const anonymous_memory = @import("anonymous_memory.zig");
 const platform = @import("platform.zig");
 
 pub const Error = error{ OutOfMemory, ProtectionFailed };
@@ -37,30 +38,12 @@ pub const Writer = struct {
                 .macos_write_enabled = true,
             };
         }
-        const huge_size = 2 * 1024 * 1024;
-        if (comptime builtin.os.tag == .linux) {
-            if (len >= huge_size) {
-                const page_len = std.mem.alignForward(usize, len, std.heap.pageSize());
-                const total = std.math.add(usize, page_len, huge_size) catch
-                    return error.OutOfMemory;
-                const mapped = std.posix.mmap(
-                    null,
-                    total,
-                    .{ .READ = true, .WRITE = true },
-                    .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-                    -1,
-                    0,
-                ) catch return error.OutOfMemory;
-                const base = @intFromPtr(mapped.ptr);
-                const aligned = std.mem.alignForward(usize, base, huge_size);
-                const prefix = aligned - base;
-                if (prefix > 0) platform.munmap(mapped.ptr, prefix);
-                const suffix = total - prefix - page_len;
-                if (suffix > 0) platform.munmap(mapped.ptr + prefix + page_len, suffix);
-                const memory: [*]u8 = @ptrFromInt(aligned);
-                std.posix.madvise(@alignCast(memory), page_len, std.posix.MADV.HUGEPAGE) catch {};
-                return .{ .memory = memory, .len = len, .mapping_len = page_len };
-            }
+        if (try anonymous_memory.mapHugeWritable(len)) |mapped| {
+            return .{
+                .memory = mapped.memory,
+                .len = mapped.len,
+                .mapping_len = mapped.mapping_len,
+            };
         }
         return .{
             .memory = platform.mmap(null, len, .{ .read = true, .write = true }, .{}) orelse

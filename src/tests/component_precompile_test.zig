@@ -103,7 +103,7 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     try std.testing.expectEqual(@as(u32, 0), pcs[0].module_idx);
     const shared_code = pcs[0].loaded_module.?.code.?;
     try std.testing.expectEqual(@as(usize, 1), shared_code.referenceCount());
-    // v2 manifests stamp `core_wasm` for slice-identity matching
+    // v4 manifests stamp `core_wasm` for slice-identity matching
     // across the runtime's separate parse of `component_bytes`.
     try std.testing.expect(pcs[0].core_wasm != null);
 
@@ -116,6 +116,19 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
     const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component_sha256 = component_aot.sha256Hex(component_bytes);
+    try std.testing.expectEqualStrings(&component_sha256, precomp.manifest.component_sha256);
+    const core_sha256 = component_aot.sha256Hex(component.core_modules[0].data);
+    try std.testing.expectEqualStrings(&core_sha256, precomp.manifest.modules[0].core_sha256);
+    const cwasm_bytes = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        precomp.manifest.modules[0].path,
+        allocator,
+        .unlimited,
+    );
+    defer allocator.free(cwasm_bytes);
+    const cwasm_sha256 = component_aot.sha256Hex(cwasm_bytes);
+    try std.testing.expectEqualStrings(&cwasm_sha256, precomp.manifest.modules[0].sha256);
 
     const inst = try instance.instantiateWithOptions(&component, allocator, .{
         .precompiled_cores = pcs,
@@ -160,13 +173,16 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     const manifest_module = precomp.manifest.modules[0];
     const bad_manifest = try std.fmt.allocPrint(
         allocator,
-        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"sha256\":\"00\"}}]}}",
+        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"digest\":\"00\",\"sha256\":\"{s}\",\"core_sha256\":\"{s}\"}}]}}",
         .{
             precomp.manifest.version,
             precomp.manifest.wamr_build_id,
+            precomp.manifest.component_digest,
             precomp.manifest.component_sha256,
             manifest_module.idx,
             manifest_module.path,
+            manifest_module.sha256,
+            manifest_module.core_sha256,
         },
     );
     defer allocator.free(bad_manifest);

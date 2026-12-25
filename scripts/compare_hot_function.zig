@@ -1781,8 +1781,8 @@ pub fn validateWamrIdentity(
     wasm_index: usize,
 ) !struct { cwasm_sha256: []const u8, manifest_sha256: []const u8 } {
     const manifest = try loadJsonObject(allocator, io, config.wamr_manifest_path, "wamr.manifest");
-    if ((try requireInteger(manifest.get("version"), "wamr.manifest.version", 1)) != 2) {
-        return fail("wamr.manifest.version must be 2", .{});
+    if ((try requireInteger(manifest.get("version"), "wamr.manifest.version", 1)) != 4) {
+        return fail("wamr.manifest.version must be 4", .{});
     }
     const manifest_component = try requireSha256(allocator, manifest.get("component_sha256"), "wamr.manifest.component_sha256");
     if (!std.mem.eql(u8, manifest_component, component_sha)) {
@@ -1795,7 +1795,7 @@ pub fn validateWamrIdentity(
     var matched_entries: std.ArrayList(ObjectMap) = .empty;
     for (modules_val.array.items) |entry_val| {
         const entry = try requireObject(entry_val, "wamr.manifest.modules[]");
-        const cwasm_entry = try resolvePath(allocator, io, std.fs.path.dirname(config.wamr_manifest_path) orelse ".", entry.get("cwasm"), "wamr.manifest.modules[].cwasm");
+        const cwasm_entry = try resolvePath(allocator, io, std.fs.path.dirname(config.wamr_manifest_path) orelse ".", entry.get("path"), "wamr.manifest.modules[].path");
         if (std.mem.eql(u8, cwasm_entry, config.wamr_cwasm_path)) {
             try matched_entries.append(allocator, entry);
         }
@@ -3171,19 +3171,21 @@ fn buildFixture(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, opts:
     const manifest_j = try std.mem.replaceOwned(u8, allocator, manifest, "\\", "\\\\");
     const manifest_json = try std.fmt.allocPrint(allocator,
         \\{{
-        \\  "version": 2,
+        \\  "version": 4,
+        \\  "wamr_build_id": "test",
+        \\  "component_digest": "{s}",
         \\  "component_sha256": "{s}",
         \\  "modules": [
         \\    {{
-        \\      "index": 3,
-        \\      "cwasm": "{s}",
+        \\      "idx": 3,
+        \\      "path": "{s}",
+        \\      "digest": "{s}",
         \\      "sha256": "{s}",
-        \\      "core_sha256": "{s}",
-        \\      "size_bytes": {d}
+        \\      "core_sha256": "{s}"
         \\    }}
         \\  ]
         \\}}
-    , .{ comp_sha, cwasm_j, cwasm_sha, core_sha, cwasm_bytes.len });
+    , .{ comp_sha, comp_sha, cwasm_j, cwasm_sha, cwasm_sha, core_sha });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest, .data = manifest_json });
     const manifest_sha = try sha256File(allocator, io, manifest);
 

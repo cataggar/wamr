@@ -73,7 +73,7 @@ pub fn defaultManifestPathFor(allocator: std.mem.Allocator, in_path: []const u8)
 /// serialization changes in a way that older loaders cannot read.
 ///
 /// v4 uses the authenticated component's recursive core-walk order and
-/// piece-list digests. Older build-id-bound unreleased manifests are rejected.
+/// piece-list digests. Manifests of other versions are refused; make them again.
 pub const manifest_format_version: u32 = 4;
 
 /// Per-core entry in the manifest.
@@ -83,9 +83,13 @@ pub const ManifestModuleEntry = struct {
     idx: u32,
     /// Relative path under the manifest's directory (e.g. `module3.cwasm`).
     path: []const u8,
-    /// Hex SHA-256 over the ordered list of 1 MiB piece digests for the
-    /// `.cwasm`, used to detect tampering or partial writes on load.
-    sha256: []const u8,
+    /// Hex digest over the ordered list of 1 MiB piece digests. This is the
+    /// integrity value checked by the runtime.
+    digest: []const u8 = "",
+    /// Plain SHA-256 of the complete `.cwasm`, for tools and people.
+    sha256: []const u8 = "",
+    /// Plain SHA-256 of the core Wasm module compiled into this `.cwasm`.
+    core_sha256: []const u8 = "",
 };
 
 /// Top-level manifest. Serialized to / parsed from `<stem>.cwasm.json`.
@@ -97,9 +101,11 @@ pub const Manifest = struct {
     /// on load when the runtime's build id is different — AOT codegen
     /// is not stable across wamr versions.
     wamr_build_id: []const u8,
-    /// Hex SHA-256 over the ordered list of 1 MiB piece digests for the
-    /// original component binary.
-    component_sha256: []const u8,
+    /// Hex digest over the ordered list of 1 MiB piece digests. This is the
+    /// integrity value checked by the runtime.
+    component_digest: []const u8 = "",
+    /// Plain SHA-256 of the original component binary, for tools and people.
+    component_sha256: []const u8 = "",
     modules: []const ManifestModuleEntry,
 };
 
@@ -156,6 +162,7 @@ fn parseSha256(hex: []const u8) ?[Sha256.digest_length]u8 {
 pub const EmbeddedCoreInput = struct {
     idx: u32 = 0,
     cwasm_bytes: []const u8,
+    digest: ?[]const u8 = null,
     sha256: ?[]const u8 = null,
     core_sha256: ?[]const u8 = null,
 };
@@ -199,6 +206,10 @@ pub fn manifestDigestHex(allocator: std.mem.Allocator, bytes: []const u8) error{
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+fn digestHex(digest: [piece_digest.digest_length]u8) [64]u8 {
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 /// Resolve an in-memory list of embedded `.cwasm` cores against an
 /// embedded component binary without any filesystem I/O.
 ///
@@ -207,7 +218,7 @@ pub fn manifestDigestHex(allocator: std.mem.Allocator, bytes: []const u8) error{
 /// `ctypes.Component` without performing any filesystem I/O.
 ///
 /// Walks all `core_modules` across the root component and any nested
-/// sub-components, verifies optional `sha256` digests on each `.cwasm`,
+/// sub-components, verifies optional integrity digests on each `.cwasm`,
 /// and binds each entry's `core_wasm` slice directly into `live`'s
 /// `core_modules` so `Options.findPrecompiledEntry` matches by slice
 /// identity during `instance.instantiateWithOptions`.
@@ -248,7 +259,10 @@ fn resolveEmbeddedCoresForComponentMode(
 
     if (ordered and visits.items.len != cores.len) return error.ManifestCoreMismatch;
     for (cores, 0..) |mod, i| {
-        if (mod.sha256) |expected_sha| {
+        if (mod.digest) |expected_digest| {
+            const actual_digest = try manifestDigestHex(allocator, mod.cwasm_bytes);
+            if (!std.mem.eql(u8, &actual_digest, expected_digest)) return error.CwasmHashMismatch;
+        } else if (mod.sha256) |expected_sha| {
             const actual_sha = sha256Hex(mod.cwasm_bytes);
             if (!std.mem.eql(u8, &actual_sha, expected_sha)) return error.CwasmHashMismatch;
         }
@@ -310,7 +324,7 @@ pub fn resolveEmbeddedCoresForComponent(
 /// Mirror of the resolution step in `loadManifest`: parses
 /// `expected_component_bytes` into a temporary `ctypes.Component`,
 /// walks all `core_modules` across the root component and any nested
-/// sub-components, verifies optional `sha256` digests on each `.cwasm`,
+/// sub-components, verifies optional integrity digests on each `.cwasm`,
 /// and binds each entry's `core_wasm` slice directly into
 /// `expected_component_bytes` so `Options.findPrecompiledEntry` matches
 /// by slice identity during `instance.instantiateWithOptions`.
@@ -349,8 +363,8 @@ pub fn loadEmbeddedManifest(
     if (!std.mem.eql(u8, parsed.wamr_build_id, config.version))
         return error.ManifestBuildIdMismatch;
 
-    const expected_comp_sha = try manifestDigestHex(allocator, expected_component_bytes);
-    if (!std.mem.eql(u8, &expected_comp_sha, parsed.component_sha256))
+    const expected_comp_digest = try manifestDigestHex(allocator, expected_component_bytes);
+    if (!std.mem.eql(u8, &expected_comp_digest, parsed.component_digest))
         return error.ManifestComponentMismatch;
 
     if (cwasm_blobs.len != parsed.modules.len)
@@ -359,11 +373,12 @@ pub fn loadEmbeddedManifest(
     const inputs = arena.allocator().alloc(EmbeddedCoreInput, parsed.modules.len) catch
         return error.OutOfMemory;
     for (parsed.modules, 0..) |mod, i| {
-        const blob_sha = try manifestDigestHex(allocator, cwasm_blobs[i]);
-        if (!std.mem.eql(u8, &blob_sha, mod.sha256)) return error.CwasmHashMismatch;
+        const blob_digest = try manifestDigestHex(allocator, cwasm_blobs[i]);
+        if (!std.mem.eql(u8, &blob_digest, mod.digest)) return error.CwasmHashMismatch;
         inputs[i] = .{
             .idx = mod.idx,
             .cwasm_bytes = cwasm_blobs[i],
+            .digest = null,
             .sha256 = null,
             .core_sha256 = null,
         };
@@ -400,7 +415,7 @@ pub fn isComponent(data: []const u8) error{InvalidMagic}!bool {
 /// Read + validate a `<stem>.cwasm.json` manifest sidecar and its
 /// referenced `.cwasm` artifacts (resolved relative to the manifest
 /// file's parent directory), cross-checking the recorded
-/// `component_sha256` against `expected_component_bytes`.
+/// `component_digest` against `expected_component_bytes`.
 ///
 /// The returned `LoadedManifest.precompiledCores()` slice can be
 /// handed straight to `instance.instantiateWithOptions`.
@@ -408,6 +423,15 @@ pub fn loadManifest(
     allocator: std.mem.Allocator,
     manifest_path: []const u8,
     expected_component_bytes: []const u8,
+) LoadError!LoadedManifest {
+    return loadManifestWithDigest(allocator, manifest_path, expected_component_bytes, null);
+}
+
+pub fn loadManifestWithDigest(
+    allocator: std.mem.Allocator,
+    manifest_path: []const u8,
+    expected_component_bytes: []const u8,
+    expected_component_digest: ?[piece_digest.digest_length]u8,
 ) LoadError!LoadedManifest {
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -436,9 +460,11 @@ pub fn loadManifest(
         return error.ManifestVersionMismatch;
     if (!std.mem.eql(u8, parsed.wamr_build_id, config.version)) return error.ManifestBuildIdMismatch;
 
-    const component_hash = manifestDigestHex(allocator, expected_component_bytes) catch
-        return error.OutOfMemory;
-    if (!std.mem.eql(u8, &component_hash, parsed.component_sha256))
+    const component_hash = if (expected_component_digest) |digest|
+        digestHex(digest)
+    else
+        manifestDigestHex(allocator, expected_component_bytes) catch return error.OutOfMemory;
+    if (!std.mem.eql(u8, &component_hash, parsed.component_digest))
         return error.ManifestComponentMismatch;
 
     const loaded_modules = allocator.alloc(?aot_file_loader.LoadedModule, parsed.modules.len) catch
@@ -458,7 +484,7 @@ pub fn loadManifest(
     }
 
     for (parsed.modules, 0..) |mod, i| {
-        const digest = parseSha256(mod.sha256) orelse return error.CwasmHashInvalid;
+        const digest = parseSha256(mod.digest) orelse return error.CwasmHashInvalid;
         loaded_modules[i] = aot_file_loader.loadFromDir(io, dir, mod.path, allocator, .{
             .expected_digest = digest,
         }) catch |err| switch (err) {
@@ -702,8 +728,9 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
     const fake_cwasm = "WAMR_CWASM_NESTED_0";
     const cwasm_sha = sha256Hex(fake_cwasm);
     const core_sha = sha256Hex(&test_core_wasm);
-    const manifest_cwasm_sha = try manifestDigestHex(alloc, fake_cwasm);
-    const comp_sha = try manifestDigestHex(alloc, comp_bytes);
+    const manifest_cwasm_digest = try manifestDigestHex(alloc, fake_cwasm);
+    const comp_digest = try manifestDigestHex(alloc, comp_bytes);
+    const comp_sha = sha256Hex(comp_bytes);
     const bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
 
     // Bad cwasm sha256 in resolveEmbeddedCores.
@@ -728,17 +755,28 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
         \\{{
         \\  "version": {d},
         \\  "wamr_build_id": "{s}",
+        \\  "component_digest": "{s}",
         \\  "component_sha256": "{s}",
         \\  "modules": [
         \\    {{
         \\      "idx": 0,
         \\      "path": "nested.0.cwasm",
-        \\      "sha256": "{s}"
+        \\      "digest": "{s}",
+        \\      "sha256": "{s}",
+        \\      "core_sha256": "{s}"
         \\    }}
         \\  ]
         \\}}
     ,
-        .{ manifest_format_version, config.version, &comp_sha, &manifest_cwasm_sha },
+        .{
+            manifest_format_version,
+            config.version,
+            &comp_digest,
+            &comp_sha,
+            &manifest_cwasm_digest,
+            &cwasm_sha,
+            &core_sha,
+        },
     );
     defer alloc.free(manifest_json);
 
@@ -787,8 +825,8 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
     // Unsupported version triggers ManifestVersionMismatch.
     const bad_ver_json = try std.fmt.allocPrint(
         alloc,
-        "{{\"version\":99,\"wamr_build_id\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
-        .{ config.version, &comp_sha },
+        "{{\"version\":99,\"wamr_build_id\":\"{s}\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
+        .{ config.version, &comp_digest, &comp_sha },
     );
     defer alloc.free(bad_ver_json);
     try std.testing.expectError(
@@ -799,8 +837,8 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
     // Mismatched build id triggers ManifestBuildIdMismatch.
     const bad_build_json = try std.fmt.allocPrint(
         alloc,
-        "{{\"version\":{d},\"wamr_build_id\":\"stale-build\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
-        .{ manifest_format_version, &comp_sha },
+        "{{\"version\":{d},\"wamr_build_id\":\"stale-build\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
+        .{ manifest_format_version, &comp_digest, &comp_sha },
     );
     defer alloc.free(bad_build_json);
     try std.testing.expectError(
