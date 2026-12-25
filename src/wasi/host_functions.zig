@@ -1993,29 +1993,21 @@ fn ctxPollOneoffCoreWithHooks(
                     }) catch return wasi_core.WASI_EINVAL;
                     continue;
                 }
-                if (comptime builtin.os.tag == .windows) {
-                    if (clock_id > wasi.CLOCKID_MONOTONIC) {
-                        clocks.append(ctx.allocator, .{
-                            .userdata = userdata,
-                            .clock_id = clock_id,
-                            .timeout_ns = timeout_ns,
-                            .relative_start_ns = 0,
-                            .absolute = abstime,
-                            .valid = false,
-                            .errno = @backingInt(wasi.Errno.notsup),
-                        }) catch return wasi_core.WASI_EINVAL;
-                        continue;
-                    }
-                }
+                // Like Wasmtime, a CPU-time clock is refused unless it is
+                // the only subscription and relative: Wasmtime then just
+                // sleeps for the timeout, whatever the clock.
+                const cpu_clock = clock_id >= wasi.CLOCKID_PROCESS_CPUTIME_ID;
+                if (cpu_clock and (n != 1 or abstime)) return wasi_core.WASI_EINVAL;
+                const wait_clock = if (cpu_clock) wasi.CLOCKID_MONOTONIC else clock_id;
 
                 clocks.append(ctx.allocator, .{
                     .userdata = userdata,
-                    .clock_id = clock_id,
+                    .clock_id = wait_clock,
                     .timeout_ns = timeout_ns,
                     .relative_start_ns = if (abstime)
                         0
                     else
-                        pollClockNow(ctx, hooks, clock_id),
+                        pollClockNow(ctx, hooks, wait_clock),
                     .absolute = abstime,
                     .valid = true,
                     .errno = 0,
@@ -4923,6 +4915,24 @@ test "ctxPollOneoffCore: clock_id > 3 → einval event" {
         pollTestEventErrno(&mem, 64, 0),
     );
     try std.testing.expectEqual(wasi.EVENTTYPE_CLOCK, pollTestEventType(&mem, 64, 0));
+}
+
+test "ctxPollOneoffCore: CPU-time clocks are refused unless they are a lone relative sleep" {
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
+    defer ctx.deinit();
+    var mem: [256]u8 = @splat(0);
+    pollTestWriteClockSub(&mem, 0, 1, wasi.CLOCKID_PROCESS_CPUTIME_ID, 1_000, 0);
+    pollTestWriteClockSub(&mem, 1, 2, wasi.CLOCKID_MONOTONIC, 1_000, 0);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248));
+
+    pollTestWriteClockSub(&mem, 0, 3, wasi.CLOCKID_THREAD_CPUTIME_ID, 1, wasi.SUBSCRIPTION_CLOCK_ABSTIME);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+
+    pollTestWriteClockSub(&mem, 0, 4, wasi.CLOCKID_THREAD_CPUTIME_ID, 1_000, 0);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
+    try std.testing.expectEqual(@as(u64, 4), pollTestEventUserdata(&mem, 128, 0));
+    try std.testing.expectEqual(@as(u16, 0), pollTestEventErrno(&mem, 128, 0));
 }
 
 test "ctxPollOneoffCore: subscription tag > 2 → einval event" {
