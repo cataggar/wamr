@@ -296,11 +296,7 @@ test "beneath: changes through links that leave are refused" {
             _ = try pre.statFile(io, "nothere", .{});
             try r.init(io, pre, "okf");
             try r2.init(io, pre, "sub/hard");
-            if (builtin.os.tag == .windows) {
-                // The standard library makes no hard links there.
-                try testing.expectError(error.OperationUnsupported, beneath.hardLink(&r, &r2, true));
-                try pre.writeFile(io, .{ .sub_path = "sub/hard", .data = "SUBX" });
-            } else try beneath.hardLink(&r, &r2, true);
+            try beneath.hardLink(&r, &r2, true);
             r.deinit();
             r2.deinit();
             try r.init(io, pre, "sub/hard");

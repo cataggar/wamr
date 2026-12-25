@@ -1020,18 +1020,32 @@ test "a connection that is reset fails, and one that is closed ends" {
         var in: InputStream = if (kind == .fd) .fromFd(fd) else .fromTcpStream(fd);
         var out: OutputStream = if (kind == .fd) .toFd(fd) else .toTcpStream(fd);
         defer out.deinit(std.testing.allocator);
-        // The peer answers the first write after its close with a reset.
-        if (!reset and !reads) _ = out.write("x", std.testing.allocator);
+        // The peer answers the first write after its close with a reset, which
+        // can come back after later writes have been accepted (macOS).
+        var first: ?StreamResult = null;
+        if (!reset and !reads) for (0..1000) |_| {
+            const result = out.write("x", std.testing.allocator);
+            if (result != .ok) {
+                first = result;
+                break;
+            }
+            try io.sleep(.fromMilliseconds(1), .awake);
+        };
         in.waitReadable(null);
         var buffer: [4]u8 = undefined;
-        const expected: StreamResult = if (reset) .{ .err = .io_error } else .closed;
-        for ([_]StreamResult{ expected, .closed }) |result| {
+        // After a reset, write(2) fails with EPIPE on macOS and the BSDs, so
+        // there the stream ends; reading reports the reset everywhere.
+        const write_ends = comptime builtin.os.tag.isBSD();
+        const expected: StreamResult = if (reset and (reads or !write_ends)) .{ .err = .io_error } else .closed;
+        const results = [_]StreamResult{ expected, .closed };
+        if (first) |result| try std.testing.expectEqual(expected, result);
+        for (results[@intFromBool(first != null)..]) |result| {
             if (reads)
                 try std.testing.expectEqual(result, in.read(&buffer))
             else
                 try std.testing.expectEqual(result, out.write("x", std.testing.allocator));
         }
-        if (reset) try std.testing.expectEqual(error.ConnectionResetByPeer, if (reads) in.cause else out.cause);
+        if (expected == .err) try std.testing.expectEqual(error.ConnectionResetByPeer, if (reads) in.cause else out.cause);
     };
 }
 

@@ -227,8 +227,9 @@ test "timing records AOT cache decisions and fixture waits" {
     const discovered: suite.Suite = .{ .manifest = .{ .name = "suite", .version = .wasip1 }, .cases = &cases };
     var options: Options = .{
         .adapter = .wamr,
-        .executable = &.{"/bin/true"},
-        .compiler = &.{"/bin/true"},
+        // macOS has no /bin/true.
+        .executable = &.{ "/bin/sh", "-c", ":", "sh" },
+        .compiler = &.{ "/bin/sh", "-c", ":", "sh" },
         .operation_timeout_ms = 5000,
         .wait_timeout_ms = 5000,
         .temp_path = ".zig-cache/tmp",

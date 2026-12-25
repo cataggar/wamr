@@ -161,7 +161,7 @@ test "preview1 paths: every function refuses paths that leave the directory" {
                 try expectErrno(perm, g.symlink(fd, "x", p), p);
                 try expectErrno(perm, g.mkdir(fd, p), p);
                 try expectErrno(perm, g.readlink(fd, p), p);
-                if (builtin.os.tag == .linux) try expectErrno(perm, g.utimes(fd, p, false), p);
+                try expectErrno(perm, g.utimes(fd, p, false), p);
             }
             try expectErrno(perm, g.rmdir(fd, "../other"), "rmdir ../other");
             try expectErrno(perm, g.readlinkInto(fd, "../secret.txt", 0), "readlink into an empty buffer");
@@ -173,7 +173,7 @@ test "preview1 paths: every function refuses paths that leave the directory" {
                 try expectErrno(perm, g.open(fd, p, true, 0), p);
                 try expectErrno(perm, g.stat(fd, p, true), p);
                 try expectErrno(perm, g.link(fd, p, "hl", true), p);
-                if (builtin.os.tag == .linux) try expectErrno(perm, g.utimes(fd, p, true), p);
+                try expectErrno(perm, g.utimes(fd, p, true), p);
             }
             for ([_][]const u8{ "up/other", "../other", "sib/../other" }) |p| {
                 try expectErrno(perm, g.rmdir(fd, p), p);
@@ -218,10 +218,10 @@ test "preview1 paths: links that stay inside, loops and the link limit" {
             try expectErrno(ok, g.open(fd, "dangle", true, 1), "create through dangle");
             try expectErrno(ok, g.mkdir(fd, "ok/new/"), "mkdir through ok");
             try expectErrno(ok, g.rename(fd, "ok/new", "a/../moved"), "rename");
-            try expectErrno(if (windows) errno(.notsup) else ok, g.link(fd, "okf", "hard", true), "link following okf");
-            try expectErrno(ok, g.unlink(fd, if (windows) "sub/par/ok/x.txt" else "sub/par/hard"), "unlink through par");
+            try expectErrno(ok, g.link(fd, "okf", "hard", true), "link following okf");
+            try expectErrno(ok, g.unlink(fd, "sub/par/hard"), "unlink through par");
             try expectErrno(ok, g.rmdir(fd, "sub/par/moved"), "rmdir through par");
-            if (builtin.os.tag == .linux) try expectErrno(ok, g.utimes(fd, "sub/back", true), "utimes");
+            try expectErrno(ok, g.utimes(fd, "sub/back", true), "utimes");
             try t.outsideIntact();
         }
     }.run);

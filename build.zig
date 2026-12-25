@@ -1413,11 +1413,11 @@ pub fn build(b: *std.Build) void {
 
     const wasi_path_unit_tests = b.addTest(.{
         .root_module = test_module,
-        .filters = &.{ "beneath:", "preview1 paths:", "component paths:" },
+        .filters = &.{ "beneath:", "preview1 paths:", "component paths:", "preview1 files:" },
     });
     const wasi_path_test_step = b.step(
         "test-wasi-paths",
-        "Run the tests of WASI path resolution below a directory",
+        "Run the tests of WASI path resolution below a directory and of Preview 1 file functions",
     );
     wasi_path_test_step.dependOn(&b.addRunArtifact(wasi_path_unit_tests).step);
 

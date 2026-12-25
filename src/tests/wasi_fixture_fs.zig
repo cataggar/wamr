@@ -26,9 +26,11 @@ pub const Snapshot = struct {
 };
 
 fn removeSnapshot(io: std.Io, parent: Dir, name: []const u8) !void {
-    if (builtin.os.tag == .windows) return error.UnsupportedWindowsFixtureSnapshots;
     const stat = try parent.statFile(io, name, .{ .follow_symlinks = false });
     if (stat.kind != .directory) return error.InvalidSnapshotDirectory;
+    // Windows deletes read-only files with the rest; its standard library
+    // cannot change permissions of directories.
+    if (builtin.os.tag == .windows) return parent.deleteTree(io, name);
     const permissions = writable(stat.permissions);
     try parent.setFilePermissions(io, name, permissions, .{ .follow_symlinks = false });
     {
@@ -112,7 +114,6 @@ pub fn cleanupProducts(io: std.Io, dir: Dir) anyerror!void {
 
 /// Create a private snapshot under an explicit temporary directory.
 pub fn snapshot(allocator: Allocator, io: std.Io, source_path: []const u8, temp_path: []const u8) !Snapshot {
-    if (builtin.os.tag == .windows) return error.UnsupportedWindowsFixtureSnapshots;
     const cwd = Dir.cwd();
     const source = try cwd.openDir(io, source_path, .{ .iterate = true });
     defer source.close(io);
@@ -153,7 +154,6 @@ pub fn snapshot(allocator: Allocator, io: std.Io, source_path: []const u8, temp_
 
 /// Both directories must be open for iteration; the destination must be empty.
 pub fn copyTree(allocator: Allocator, io: std.Io, source: Dir, destination: Dir) !void {
-    if (builtin.os.tag == .windows) return error.UnsupportedWindowsFixtureSnapshots;
     var iter = source.iterate();
     while (try iter.next(io)) |entry| {
         const kind = if (entry.kind == .unknown)
@@ -172,9 +172,18 @@ pub fn copyTree(allocator: Allocator, io: std.Io, source: Dir, destination: Dir)
             .file => {
                 const stat = try source.statFile(io, entry.name, .{});
                 try source.copyFile(entry.name, destination, entry.name, io, .{ .replace = false });
-                try destination.setTimestamps(io, entry.name, .{
+                const times: std.Io.File.SetTimestampsOptions = .{
                     .access_timestamp = .init(stat.atime),
                     .modify_timestamp = .init(stat.mtime),
+                };
+                // The standard library sets times by name only elsewhere.
+                if (builtin.os.tag == .windows) {
+                    const copy = try destination.openFile(io, entry.name, .{ .mode = .write_only });
+                    defer copy.close(io);
+                    try copy.setTimestamps(io, times);
+                } else try destination.setTimestamps(io, entry.name, .{
+                    .access_timestamp = times.access_timestamp,
+                    .modify_timestamp = times.modify_timestamp,
                 });
             },
             .sym_link => {
@@ -203,6 +212,8 @@ pub fn copyTree(allocator: Allocator, io: std.Io, source: Dir, destination: Dir)
             else => return error.UnsupportedFixtureFileType,
         }
     }
+    // The standard library sets neither for a directory on Windows.
+    if (builtin.os.tag == .windows) return;
     const stat = try source.stat(io);
     try destination.setPermissions(io, stat.permissions);
     try destination.setTimestamps(io, ".", .{
@@ -212,7 +223,6 @@ pub fn copyTree(allocator: Allocator, io: std.Io, source: Dir, destination: Dir)
 }
 
 test "snapshot copies files, nested directories, and links without sharing writes" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -259,7 +269,6 @@ test "snapshot copies files, nested directories, and links without sharing write
 }
 
 test "snapshot creates and removes a private copy without changing the source" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -308,10 +317,4 @@ test "snapshot creates and removes a private copy without changing the source" {
         const stat = try source.statFile(io, "nested/input", .{});
         try std.testing.expectEqual(@as(u32, 0o400), stat.permissions.toMode() & 0o777);
     }
-}
-
-test "Windows snapshots report unsupported instead of entering incomplete I/O operations" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-    try std.testing.expectError(error.UnsupportedWindowsFixtureSnapshots, snapshot(std.testing.allocator, std.testing.io, ".", "."));
-    try std.testing.expectError(error.UnsupportedWindowsFixtureSnapshots, copyTree(std.testing.allocator, std.testing.io, Dir.cwd(), Dir.cwd()));
 }

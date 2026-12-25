@@ -20,9 +20,12 @@ pub const Expectations = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
         const allocator = arena.allocator();
+        // Git checks text files out with CRLF on Windows; the TOML parser
+        // takes only LF.
+        const text = try std.mem.replaceOwned(u8, allocator, source, "\r\n", "\n");
         const parser = try toml.Parser.init(allocator);
         defer parser.deinit();
-        const document = try parser.parseData(source);
+        const document = try parser.parseData(text);
         const root = document.getTable();
         if (root.get("version")) |version| {
             const supported = switch (version) {
@@ -129,6 +132,12 @@ test "expectations honor skip, xfail, pass and duplicate suite and test names" {
     try std.testing.expectEqualDeep(Expectation{ .expected_fail = true }, expectations.lookup("old", "duplicate"));
     try std.testing.expectEqualDeep(Expectation{ .skip = true }, expectations.lookup("old", "both"));
     try std.testing.expectEqualDeep(Expectation{}, expectations.lookup("missing", "both"));
+}
+
+test "expectations with CRLF line ends parse" {
+    var expectations = try Expectations.parse(std.testing.allocator, "version = 1\r\n[[suite]]\r\nname = \"s\"\r\n[[suite.test]]\r\nname = \"t\"\r\naction = \"skip\"\r\n");
+    defer expectations.deinit();
+    try std.testing.expectEqualDeep(Expectation{ .skip = true }, expectations.lookup("s", "t"));
 }
 
 test "multiple expectation files combine skips and expected failures" {

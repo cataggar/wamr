@@ -18,19 +18,8 @@ pub const Process = struct {
         spawn_options.stdout = .pipe;
         spawn_options.stderr = .pipe;
         self.io = io;
-        if (builtin.os.tag == .windows) {
-            const pipe = try windowsStdinPipe();
-            var parent_end: ?std.Io.File = pipe.writer;
-            defer if (parent_end) |file| file.close(io);
-            defer pipe.reader.close(io);
-            spawn_options.stdin = .{ .file = pipe.reader };
-            self.child = try std.process.spawn(io, spawn_options);
-            self.child.stdin = parent_end;
-            parent_end = null;
-        } else {
-            spawn_options.stdin = .pipe;
-            self.child = try std.process.spawn(io, spawn_options);
-        }
+        spawn_options.stdin = .pipe;
+        self.child = try std.process.spawn(io, spawn_options);
         errdefer self.child.kill(io);
         if (builtin.os.tag != .windows) try setNonblocking(self.child.stdin.?);
         self.reader.init(allocator, io, self.buffer.toStreams(), &.{ self.child.stdout.?, self.child.stderr.? });
@@ -137,6 +126,7 @@ pub const Process = struct {
     }
 
     pub fn write(self: *Process, bytes: []const u8, milliseconds: u32) !void {
+        if (builtin.os.tag == .windows) return self.writeWindows(bytes, milliseconds);
         const stdin = self.child.stdin orelse return error.StdinClosed;
         const until = self.deadline(milliseconds);
         var storage: [1]std.Io.Operation.Storage = undefined;
@@ -177,6 +167,48 @@ pub const Process = struct {
             if (count == 0) return error.WriteDidNotProgress;
             written += count;
         }
+    }
+
+    /// The standard library gives a child on Windows a blocking pipe as
+    /// standard input, and it cannot hand over a pipe made here. A thread
+    /// writes; a child that does not read in time is ended, which ends the
+    /// write.
+    fn writeWindows(self: *Process, bytes: []const u8, milliseconds: u32) !void {
+        const stdin = self.child.stdin orelse return error.StdinClosed;
+        const Job = struct {
+            io: std.Io,
+            file: std.Io.File,
+            bytes: []const u8,
+            done: std.atomic.Value(bool) = .init(false),
+            result: std.Io.File.Writer.Error!void = {},
+
+            fn run(job: *@This()) void {
+                job.result = job.file.writeStreamingAll(job.io, job.bytes);
+                job.done.store(true, .release);
+            }
+        };
+        var job: Job = .{ .io = self.io, .file = stdin, .bytes = bytes };
+        const thread = try std.Thread.spawn(.{}, Job.run, .{&job});
+        const until = self.deadline(milliseconds);
+        var failure: ?anyerror = null;
+        while (!job.done.load(.acquire)) {
+            if (until.deadline.durationFromNow(self.io).raw.nanoseconds <= 0) {
+                failure = error.Timeout;
+                break;
+            }
+            // Keep reading output so that a child blocked on writing can go on.
+            self.reader.fill(1, self.deadline(1)) catch |err| switch (err) {
+                error.Timeout, error.EndOfStream => {},
+                else => {
+                    failure = err;
+                    break;
+                },
+            };
+        }
+        if (failure != null) process_control.forceKill(&self.child) catch {};
+        thread.join();
+        if (failure) |err| return err;
+        return job.result;
     }
 
     pub fn signal(self: *Process, name: []const u8) !void {
@@ -236,20 +268,6 @@ pub const Process = struct {
         return allocator.realloc(input, dst);
     }
 };
-
-fn windowsStdinPipe() !struct { reader: std.Io.File, writer: std.Io.File } {
-    var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
-    defer threaded.deinit();
-    const handles = try threaded.windowsCreatePipe(.{
-        .server = .{ .mode = .{ .IO = .ASYNCHRONOUS } },
-        .client = .{ .mode = .{ .IO = .SYNCHRONOUS_NONALERT } },
-        .outbound = true,
-    });
-    return .{
-        .writer = .{ .handle = handles[0], .flags = .{ .nonblocking = true } },
-        .reader = .{ .handle = handles[1], .flags = .{ .nonblocking = false } },
-    };
-}
 
 fn setNonblocking(file: std.Io.File) !void {
     const posix = std.posix;

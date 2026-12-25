@@ -5,6 +5,7 @@ const wasi = @import("wasi.zig");
 const wasi_core = @import("wasi_core.zig");
 const io_wait = @import("io_wait.zig");
 const windows_poll = @import("../platform/windows_poll.zig");
+const file_ops = @import("file_ops.zig");
 
 pub const FdIoOp = enum { read, write };
 
@@ -266,6 +267,23 @@ pub fn writeHost(
     }
 }
 
+/// Windows has no append mode on a handle: a descriptor in append mode
+/// writes at the end of the file each time.
+fn writeWindowsFile(io: std.Io, fd: std.posix.fd_t, data: []const u8, append: bool) IoError!usize {
+    if (!append) return writeHost(io, fd, data, false);
+    if (data.len == 0) return 0;
+    return switch (file_ops.appendWindows(fd, data)) {
+        .n => |n| n,
+        .err => |e| switch (@as(wasi.Errno, @fromBackingInt(@intCast(e)))) {
+            .badf => error.BadFd,
+            .nospc => error.NoSpaceLeft,
+            .acces => error.AccessDenied,
+            .pipe => error.BrokenPipe,
+            else => error.IoError,
+        },
+    };
+}
+
 fn rawRead(io: std.Io, fd: std.posix.fd_t, data: []u8) IoError!usize {
     if (data.len == 0) return 0;
     const offered = data[0..@min(data.len, max_host_io)];
@@ -439,7 +457,10 @@ pub fn doWrite(
         .regular_file => blk: {
             if ((entry.rights_base & wasi.RIGHTS_FD_WRITE) == 0) return error.BadFd;
             const fd = entry.host_fd orelse return error.BadFd;
-            const n = try writeHost(ctx.io, fd, data, false);
+            const n = if (comptime builtin.os.tag == .windows)
+                try writeWindowsFile(ctx.io, fd, data, (entry.fdflags & wasi.FDFLAGS_APPEND) != 0)
+            else
+                try writeHost(ctx.io, fd, data, false);
             if (wasi.hostFilePosition(fd)) |position|
                 lease.setPosition(position)
             else

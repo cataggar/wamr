@@ -11,6 +11,7 @@ const wasi_core = @import("wasi_core.zig");
 const wasi = @import("wasi.zig");
 const beneath = @import("beneath.zig");
 const host = @import("host_functions.zig");
+const file_ops = @import("file_ops.zig");
 
 const Resolver = beneath.Resolver;
 
@@ -223,21 +224,9 @@ pub fn ctxPathOpenCore(
     // host writes actually append and reads return EAGAIN as advertised.
     // wasi-libc round-trips fdflags through fd_fdstat_get which re-reads
     // O_APPEND/O_NONBLOCK from the host fd, so we need them to stick at
-    // the kernel level too.
-    if (builtin.os.tag == .linux) {
-        const want_append = (fdflags & wasi.FDFLAGS_APPEND) != 0;
-        const want_nonblock = (fdflags & wasi.FDFLAGS_NONBLOCK) != 0;
-        if (want_append or want_nonblock) {
-            const linux = std.os.linux;
-            const cur = linux.fcntl(file.handle, linux.F.GETFL, 0);
-            if (linux.errno(cur) == .SUCCESS) {
-                var new_flags = @as(u32, @intCast(cur));
-                if (want_append) new_flags |= 0o2000; // O_APPEND
-                if (want_nonblock) new_flags |= 0o4000; // O_NONBLOCK
-                _ = linux.fcntl(file.handle, linux.F.SETFL, new_flags);
-            }
-        }
-    }
+    // the kernel level too. Windows keeps them in the FdEntry alone.
+    const host_flags: u16 = @intCast(fdflags & (wasi.FDFLAGS_APPEND | wasi.FDFLAGS_NONBLOCK));
+    if (host_flags != 0) _ = file_ops.setHostFdflags(file.handle, host_flags);
 
     const new_fd = ctx.fd_table.create(.{
         .kind = .regular_file,
@@ -302,23 +291,23 @@ pub fn ctxPathFilestatSetTimesCore(
     if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
     defer r.deinit();
 
-    if (builtin.os.tag != .linux) return errno(.notsup);
-    const linux = std.os.linux;
+    if (builtin.os.tag == .wasi) return errno(.notsup);
 
     const p = r.followedParent((lookup_flags & 0x1) != 0) catch |err| return pathErr(err);
+    const times: file_ops.Times = .{ .atim = atim, .mtim = mtim, .flags = fst_flags };
+    // The resolver followed any link that should be; never follow here.
+    if (builtin.os.tag == .windows) {
+        file_ops.setTimesAtWindows(p.dir.handle, p.name, times.basicInformation()) catch |err| return pathErr(err);
+        return wasi_core.WASI_ESUCCESS;
+    }
     // utimensat takes a NUL-terminated C string; a component is short.
     var c_name: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
     if (p.name.len >= c_name.len) return errno(.nametoolong);
     @memcpy(c_name[0..p.name.len], p.name);
     c_name[p.name.len] = 0;
-
-    var times: [2]linux.timespec = undefined;
-    times[0] = host.nsToFutimens(atim, fst_flags, wasi.FSTFLAGS_ATIM, wasi.FSTFLAGS_ATIM_NOW);
-    times[1] = host.nsToFutimens(mtim, fst_flags, wasi.FSTFLAGS_MTIM, wasi.FSTFLAGS_MTIM_NOW);
-
-    // The resolver followed any link that should be; never follow here.
-    const rc = linux.utimensat(@intCast(p.dir.handle), @ptrCast(&c_name), &times, linux.AT.SYMLINK_NOFOLLOW);
-    return host.mapLinuxErrno(rc);
+    const ts = times.posixTimes();
+    const rc = std.posix.system.utimensat(p.dir.handle, @ptrCast(&c_name), &ts, std.posix.AT.SYMLINK_NOFOLLOW);
+    return file_ops.fromPosix(std.posix.errno(rc));
 }
 
 pub fn ctxPathCreateDirectoryCore(
@@ -374,7 +363,12 @@ pub fn ctxPathUnlinkFileCore(
     var r: Resolver = undefined;
     if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
     defer r.deinit();
-    beneath.deleteFile(&r) catch |err| return pathErr(err);
+    beneath.deleteFile(&r) catch |err| {
+        // macOS refuses to unlink a directory with EPERM, which Wasmtime
+        // reports there; Linux says EISDIR.
+        if (builtin.os.tag.isDarwin() and err == error.IsDir) return errno(.perm);
+        return pathErr(err);
+    };
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -492,9 +486,8 @@ pub fn ctxPathReadlinkCore(
     if (@as(u64, buf_ptr) + buf_len > mem.len) return wasi_core.WASI_EINVAL;
     if (@as(u64, bufused_ptr) + 4 > mem.len) return wasi_core.WASI_EINVAL;
     // An empty buffer still resolves the path and reads the link, as in
-    // Wasmtime, so that a path that leaves fails here too. Windows refuses a
-    // buffer that is too small for the target.
-    var scratch: [1024]u8 = undefined;
+    // Wasmtime, so that a path that leaves fails here too.
+    var scratch: [1]u8 = undefined;
     const dest = if (buf_len == 0) scratch[0..] else mem[buf_ptr..][0..buf_len];
     const n = beneath.readLink(&r, dest) catch |err| return pathErr(err);
     const used: u32 = if (buf_len == 0) 0 else @intCast(n);

@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const file_ops = @import("file_ops.zig");
 
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -619,6 +620,8 @@ pub fn hardLink(old: *Resolver, new: *Resolver, follow: bool) !void {
     const po = try old.followedParent(follow);
     const pn = try new.parent();
     if (pn.must_be_dir) return createSeparatorError(new.io, pn);
+    // The standard library has no hard links on Windows.
+    if (is_windows) return file_ops.hardLinkWindows(po.dir.handle, po.name, pn.dir.handle, pn.name);
     try Dir.hardLink(po.dir, po.name, pn.dir, pn.name, old.io, .{ .follow_symlinks = false });
 }
 
@@ -636,16 +639,44 @@ pub fn readLink(r: *Resolver, buffer: []u8) !usize {
         _ = try r.followedParent(true);
         return error.NotLink;
     }
+    if (is_windows and buffer.len < std.fs.max_path_bytes) {
+        // Windows refuses a buffer shorter than the target; POSIX cuts the
+        // target off.
+        const full = try std.heap.page_allocator.alloc(u8, std.fs.max_path_bytes);
+        defer std.heap.page_allocator.free(full);
+        const n = try p.dir.readLink(r.io, p.name, full);
+        const m = @min(n, buffer.len);
+        @memcpy(buffer[0..m], full[0..m]);
+        return m;
+    }
     return p.dir.readLink(r.io, p.name, buffer);
 }
 
 pub fn setTimestamps(r: *Resolver, options: Dir.SetTimestampsOptions) !void {
     const p = try r.followedParent(options.follow_symlinks);
-    // The standard library panics there.
-    if (is_windows or (native_os == .wasi and !builtin.link_libc)) return error.OperationUnsupported;
+    // The standard library panics on these two.
+    if (is_windows) return file_ops.setTimesAtWindows(p.dir.handle, p.name, .{
+        .CreationTime = 0,
+        .LastAccessTime = windowsTime(options.access_timestamp),
+        .LastWriteTime = windowsTime(options.modify_timestamp),
+        .ChangeTime = 0,
+        .FileAttributes = .{},
+    });
+    if (native_os == .wasi and !builtin.link_libc) return error.OperationUnsupported;
     var opts = options;
     opts.follow_symlinks = false;
     try p.dir.setTimestamps(r.io, p.name, opts);
+}
+
+/// A Windows file time for `FILE_BASIC_INFORMATION`, where 0 leaves the
+/// time unchanged.
+fn windowsTime(t: File.SetTimestamp) i64 {
+    const windows = std.os.windows;
+    return switch (t) {
+        .unchanged => 0,
+        .now => windows.ntdll.RtlGetSystemTimePrecise(),
+        .new => |ts| windows.toSysTime(ts),
+    };
 }
 
 test {
