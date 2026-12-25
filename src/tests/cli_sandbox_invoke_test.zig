@@ -740,24 +740,18 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     defer testing.allocator.free(cwasm);
     const can_run_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
 
-    try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = 0 }), try runBinWithInput(
-        testing.allocator,
-        io,
-        wamr_bin,
-        &.{ "run", "/dev/stdin" },
-        cwasm,
-    ));
+    // Windows has no path for the standard input.
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        const inputs: []const []const u8 = if (can_run_wasm) &.{ cwasm, wasm } else &.{cwasm};
+        for (inputs) |input| try testing.expectEqual(
+            @as(std.process.Child.Term, .{ .exited = 0 }),
+            try runBinWithInput(testing.allocator, io, wamr_bin, &.{ "run", "/dev/stdin" }, input),
+        );
+    }
     if (can_run_wasm) {
         const regular_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", wasm_path });
         defer regular_result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), regular_result.exit_code);
-        try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = 0 }), try runBinWithInput(
-            testing.allocator,
-            io,
-            wamr_bin,
-            &.{ "run", "/dev/stdin" },
-            wasm,
-        ));
     }
     if (builtin.os.tag == .linux) {
         const artifacts: []const []const u8 = if (can_run_wasm) &.{ cwasm_path, wasm_path } else &.{cwasm_path};
