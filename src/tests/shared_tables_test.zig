@@ -188,3 +188,29 @@ test "two instances of one precompiled core retain distinct function owners" {
         try std.testing.expectEqual(@as(u32, 0), try fixture.call("check"));
     }
 }
+
+const Late = struct { wasm: []const u8, exports: []const []const u8, expected: u32 = 10 };
+
+/// An owner that stores its functions after another instance made its table or global shared.
+const late = [_]Late{
+    .{ .wasm = @embedFile("shared_tables_late_table"), .exports = &.{"after-set"} },
+    .{ .wasm = @embedFile("shared_tables_late_table_ops"), .exports = &.{ "after-set", "after-fill", "after-init", "after-grow", "after-get" } },
+    .{ .wasm = @embedFile("shared_tables_reexported_table"), .exports = &.{"after-set"} },
+    .{ .wasm = @embedFile("shared_tables_late_global"), .exports = &.{ "from-start", "from-private-global", "from-private-table" } },
+    // With the caller's context, the callee would write past the caller's globals.
+    .{ .wasm = @embedFile("shared_tables_globals_overrun"), .exports = &.{"after-set"}, .expected = 7 },
+};
+
+test "functions stored after a table or global became shared enter their owner" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    for (modes) |mode| {
+        for (late) |case| {
+            var fixture = try component_fixture.Fixture.init(case.wasm, mode);
+            defer fixture.deinit();
+            for (case.exports) |name| {
+                errdefer std.debug.print("mode {s}, export {s}\n", .{ mode.name, name });
+                try std.testing.expectEqual(case.expected, try fixture.call(name));
+            }
+        }
+    }
+}

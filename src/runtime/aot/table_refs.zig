@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("../common/types.zig");
 const runtime = @import("runtime.zig");
 const context_thunks = @import("context_thunks.zig");
+const function_refs = @import("function_refs.zig");
 
 pub const Ref = struct {
     element: types.TableElement,
@@ -55,14 +56,15 @@ pub fn resolve(inst: *runtime.AotInstance, destination: *types.TableInstance, ad
     if (owned) |function| {
         if (function.idx >= function.owner.func_sig_ids.len or
             function.owner.func_sig_ids[function.idx] == 0 or
-            function.idx >= function.owner.funcref_ptrs.len)
+            function.idx >= function.owner.funcref_ptrs.len or
+            function.idx >= function.owner.funcptrs.len)
             return null;
+        const shared = function_refs.sharedTable(destination, inst);
+        // Subscribing to a shared table gave every user its thunks; never fall back to a raw address.
+        if (shared and !function_refs.contextSafe(function.owner, function.idx)) return null;
         const reference_address = function.owner.funcref_ptrs[function.idx];
-        const use_raw = function.owner == inst and
-            function.idx < function.owner.funcptrs.len and
-            (!destination.hasOtherVmCtx(&inst.vmctx) or destination.hasThreadStableAotBacking());
-        const stored_reference = if (use_raw)
-            function.owner.funcptrs[function.idx]
+        const call_address = if (function.owner == inst and !shared)
+            @atomicLoad(usize, &function.owner.funcptrs[function.idx], .acquire)
         else
             reference_address;
         return .{
@@ -71,8 +73,8 @@ pub fn resolve(inst: *runtime.AotInstance, destination: *types.TableInstance, ad
                 .aot_inst = @ptrCast(function.owner),
             },
             .signature = function.owner.func_sig_ids[function.idx],
-            .call_address = if (use_raw) function.owner.funcptrs[function.idx] else reference_address,
-            .reference_address = stored_reference,
+            .call_address = call_address,
+            .reference_address = reference_address,
         };
     }
 
@@ -94,11 +96,22 @@ pub fn resolve(inst: *runtime.AotInstance, destination: *types.TableInstance, ad
             if (index == null and element.c_api_funcref == null) continue;
             element.value = if (elem_type == .nonfuncref) .{ .nonfuncref = index } else .{ .funcref = index };
             element.initialization_token = null;
+            var call_address = table.native_backing[i];
+            var reference_address = reference;
+            if (element.aot_inst) |owner_opaque| if (index) |func_idx| {
+                // A private table can hold its owner's raw call address.
+                const owner: *runtime.AotInstance = @ptrCast(@alignCast(owner_opaque));
+                if (function_refs.sharedTable(destination, inst)) {
+                    if (func_idx >= owner.funcref_ptrs.len or !function_refs.contextSafe(owner, func_idx)) return null;
+                    call_address = owner.funcref_ptrs[func_idx];
+                    reference_address = call_address;
+                }
+            };
             return .{
                 .element = element,
                 .signature = signature,
-                .call_address = table.native_backing[i],
-                .reference_address = reference,
+                .call_address = call_address,
+                .reference_address = reference_address,
             };
         }
     }

@@ -32,6 +32,7 @@ const parking_lot = @import("../../platform/parking_lot.zig");
 const termination = @import("../common/termination.zig");
 const task_cancellation = @import("../common/task_cancellation.zig");
 const tiering_mod = @import("tiering.zig");
+const table_subscribers = @import("table_subscribers.zig");
 
 // ─── Windows crash handler (debug only) ─────────────────────────────────────
 const windows = std.os.windows;
@@ -1907,47 +1908,29 @@ pub fn tableInitHelper(
     const backing: [*]usize = @ptrFromInt(@as(usize, @intCast(ti.ptr)));
     const shared_opt: ?*types.TableInstance =
         if (table_idx < inst.tables.len) inst.tables[table_idx] else null;
+    const indices = seg.func_indices[src..][0..len];
+    // A trap must not leave the table locked or half written.
+    if (!function_refs.segmentHasAddresses(inst, shared_opt, indices)) aotTrapUnreachable(vmctx);
     if (shared_opt) |shared| shared.lock();
-    defer if (shared_opt) |shared| shared.unlock();
-    var i: u32 = 0;
-    while (i < len) : (i += 1) {
-        const fi = seg.func_indices[src + i];
-        const addresses = functionReferenceAddresses(inst, shared_opt, fi);
-        backing[dst + i] = addresses.call;
-        if (shared_opt) |shared| {
-            if (dst + i < shared.reference_backing.len)
-                shared.reference_backing[dst + i] = addresses.reference;
-        }
+    for (indices, dst..) |fi, slot| {
+        const addresses = function_refs.addresses(inst, shared_opt, fi) orelse {
+            if (shared_opt) |shared| shared.unlock();
+            aotTrapUnreachable(vmctx);
+        };
+        backing[slot] = addresses.call;
+        const shared = shared_opt orelse continue;
+        if (slot < shared.reference_backing.len) shared.reference_backing[slot] = addresses.reference;
         // Mirror canonical sig_id into type_backing so a subsequent
         // call_indirect on this slot sees the correct sig (or 0 for null).
-        if (shared_opt) |shared| {
-            if (dst + i < shared.type_backing.len) {
-                if (fi == std.math.maxInt(u32) or fi >= inst.func_sig_ids.len) {
-                    shared.type_backing[dst + i] = 0;
-                } else {
-                    shared.type_backing[dst + i] = inst.func_sig_ids[fi];
-                }
-            }
-        }
+        if (slot < shared.type_backing.len)
+            shared.type_backing[slot] = if (fi >= inst.func_sig_ids.len) 0 else inst.func_sig_ids[fi];
+        // Mirror into `elements` for importers and the host.
+        if (slot < shared.elements.len) shared.elements[slot] = if (fi == std.math.maxInt(u32))
+            types.TableElement.nullForType(shared.table_type.elem_type)
+        else
+            .{ .value = .{ .funcref = fi }, .aot_inst = @ptrCast(inst) };
     }
-
-    // Mirror into the shared `TableInstance.elements` for importer consistency
-    // (matches tableGrowHelper's pattern). Funcref elements are
-    // `{ .value = .{ .funcref = ?u32 }, .module_inst = ... }`.
-    if (table_idx < inst.tables.len) {
-        const shared = inst.tables[table_idx];
-        if (shared.elements.len >= @as(usize, dst) + @as(usize, len)) {
-            i = 0;
-            while (i < len) : (i += 1) {
-                const fi = seg.func_indices[src + i];
-                if (fi == std.math.maxInt(u32)) {
-                    shared.elements[dst + i] = types.TableElement.nullForType(shared.table_type.elem_type);
-                } else {
-                    shared.elements[dst + i] = .{ .value = .{ .funcref = fi }, .aot_inst = @ptrCast(inst) };
-                }
-            }
-        }
-    }
+    if (shared_opt) |shared| shared.unlock();
 }
 
 /// Host helper invoked from AOT-compiled `elem.drop` sites. Marks the
@@ -2040,12 +2023,11 @@ pub fn tableFillHelper(
     const table_idx: u32 = @truncate(packed_offset_table >> 32);
     if (table_idx >= inst.tables.len) aotTrapUnreachable(vmctx);
     const table = inst.tables[table_idx];
+    if (@as(u64, offset) + len > table.elementCount()) aotTrapUnreachable(vmctx);
     const resolved = table_refs.resolve(inst, table, value) orelse
         aotTrapUnreachable(vmctx);
     table.lock();
     defer table.unlock();
-    if (@as(u64, offset) + len > table.elements.len)
-        aotTrapUnreachable(vmctx);
     for (offset..offset + len) |i| {
         table.elements[i] = resolved.element;
         table.native_backing[i] = resolved.call_address;
@@ -2205,6 +2187,7 @@ pub const AotInstance = struct {
     references_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     /// Count of active (including cooperatively parked) AOT invocations on this instance.
     active_calls: usize = 0,
+    thread_family_root: ?*const AotInstance = null,
     allocator: std.mem.Allocator,
     /// Stable vmctx storage used by AOT calls and MemoryInstance subscriber lists.
     /// Page-aligned (4096 B) so hot-loop VmCtx loads (`[rbx + 8]`, `[rbx + 432]`)
@@ -2680,6 +2663,7 @@ pub fn cloneForThread(
     // table release, so a concurrent cross-module caller cannot dereference
     // freed storage during this one-time migration.
     for (parent.tables) |table| {
+        if (table_subscribers.hasUnrelated(table, parent)) return error.WasiThreadsAotNotImplemented;
         table.lock();
         const was_stable = table.hasThreadStableAotBacking();
         table.ensureThreadStableAotBacking(parent.allocator) catch {
@@ -2867,6 +2851,7 @@ pub fn cloneForThread(
         .global_offsets = global_offsets,
         .globals_storage = globals_memory.words,
         .globals_memory = globals_memory,
+        .thread_family_root = parent.thread_family_root orelse parent,
         .allocator = allocator,
         .code_base = parent.code_base,
         .code_size = parent.code_size,
@@ -2897,12 +2882,16 @@ pub fn cloneForThread(
     if (parent.context_thunk_pool == null) try buildPtrToSig(child);
     errdefer if (child.ptr_to_sig.len > 0) allocator.free(child.ptr_to_sig);
     globals_mod.cloneInto(parent, child);
-    if (parent.context_thunk_pool != null) try ensureContextThunks(child);
+    if (parent.context_thunk_pool != null) {
+        try ensureContextThunks(child);
+        // The private slots hold the thunks of the parent.
+        globals_mod.publish(child);
+    }
     refreshVmCtxForInstance(child);
     installDefaultVmCtxExecutionContext(child);
     subscribeVmCtxToMemories(child) catch return error.OutOfMemory;
     errdefer unsubscribeVmCtxFromMemories(child);
-    subscribeVmCtxToTables(child) catch return error.OutOfMemory;
+    table_subscribers.subscribe(child, ensureContextThunks) catch return error.OutOfMemory;
     refreshVmCtxTablesForInstance(child);
     return child;
 }
@@ -2922,7 +2911,7 @@ pub fn destroy(inst: *AotInstance) void {
     if (comptime config.lazy_jit) {
         inst.lazy_jit.free(allocator);
     }
-    unsubscribeVmCtxFromTables(inst);
+    table_subscribers.unsubscribe(inst);
     unsubscribeVmCtxFromMemories(inst);
     freeMemories(inst.memories, inst.memories_owned, allocator);
     freeTables(inst.tables, inst.tables_owned, allocator);
@@ -3684,24 +3673,6 @@ fn unsubscribeVmCtxFromMemories(inst: *AotInstance) void {
     for (inst.memories) |mem| mem.unsubscribeVmCtx(vmctx_opaque);
 }
 
-fn subscribeVmCtxToTables(inst: *AotInstance) !void {
-    const vmctx_opaque: *anyopaque = @ptrCast(&inst.vmctx);
-    var subscribed: usize = 0;
-    errdefer {
-        for (inst.tables[0..subscribed]) |table|
-            table.unsubscribeVmCtx(vmctx_opaque);
-    }
-    for (inst.tables) |table| {
-        try table.subscribeVmCtx(vmctx_opaque, inst.allocator);
-        subscribed += 1;
-    }
-}
-
-fn unsubscribeVmCtxFromTables(inst: *AotInstance) void {
-    const vmctx_opaque: *anyopaque = @ptrCast(&inst.vmctx);
-    for (inst.tables) |table| table.unsubscribeVmCtx(vmctx_opaque);
-}
-
 fn refreshVmCtxTable(
     inst: *AotInstance,
     table_idx: usize,
@@ -4035,7 +4006,6 @@ pub fn ensureContextThunks(inst: *AotInstance) RuntimeError!void {
     function_refs.ensureContextThunks(
         inst,
         buildPtrToSig,
-        globals_mod.publish,
         refreshVmCtxForInstance,
     ) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -4056,7 +4026,7 @@ pub fn overrideImportedFuncrefs(
         inst,
         overrides,
         buildPtrToSig,
-        normalizeTableReferences,
+        function_refs.normalizeTable,
         refreshVmCtxForInstance,
     );
 }
@@ -4159,7 +4129,7 @@ pub fn mapCode(inst: *AotInstance) RuntimeError!void {
     // search. Zero-valued funcptrs (e.g. unresolved host imports, padding)
     // are intentionally skipped — a stored zero already means "null".
     if (n_addrs > 0) try buildPtrToSig(inst);
-    try subscribeVmCtxToTables(inst);
+    try table_subscribers.subscribe(inst, ensureContextThunks);
     if (function_refs.needsContextThunks(inst)) try ensureContextThunks(inst);
 
     // Build shared native table backings for call_indirect and active segments.
@@ -4173,7 +4143,7 @@ pub fn mapCode(inst: *AotInstance) RuntimeError!void {
         const native_table = tbl.native_backing;
 
         try writeInitialValue(inst, 0);
-        try normalizeTableReferences(inst, tbl);
+        try function_refs.normalizeTable(inst, tbl);
         inst.func_table = native_table;
     }
 
@@ -4214,7 +4184,7 @@ pub fn mapCode(inst: *AotInstance) RuntimeError!void {
                     return error.OutOfMemory;
                 const backing = tbl_i.native_backing;
                 try writeInitialValue(inst, idx);
-                try normalizeTableReferences(inst, tbl_i);
+                try function_refs.normalizeTable(inst, tbl_i);
                 extra[idx - 1] = backing;
                 info[idx] = .{
                     .ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0,
@@ -4263,57 +4233,6 @@ fn writeInitialValue(inst: *AotInstance, index: usize) RuntimeError!void {
     for (0..table.elements.len) |i| try initializeElement(inst, table, i, initial.ref_func);
 }
 
-const FunctionReferenceAddresses = struct {
-    call: usize = 0,
-    reference: usize = 0,
-};
-
-fn functionReferenceAddresses(
-    inst: *const AotInstance,
-    table: ?*const types.TableInstance,
-    func_idx: u32,
-) FunctionReferenceAddresses {
-    if (func_idx == std.math.maxInt(u32) or
-        func_idx >= inst.funcptrs.len or
-        func_idx >= inst.funcref_ptrs.len)
-        return .{};
-    const reference = inst.funcref_ptrs[func_idx];
-    const shared = if (table) |value|
-        value.hasOtherVmCtx(&inst.vmctx) and !value.hasThreadStableAotBacking()
-    else
-        false;
-    return .{
-        .call = if (shared) reference else inst.funcptrs[func_idx],
-        .reference = reference,
-    };
-}
-
-fn normalizeTableReferences(inst: *AotInstance, table: *types.TableInstance) RuntimeError!void {
-    const shared = table.hasOtherVmCtx(&inst.vmctx);
-    const n = @min(
-        table.elements.len,
-        @min(table.native_backing.len, table.reference_backing.len),
-    );
-    for (table.elements[0..n], 0..) |element, i| {
-        const idx = switch (element.value) {
-            .funcref, .nonfuncref => |value| value orelse {
-                table.native_backing[i] = 0;
-                table.reference_backing[i] = 0;
-                continue;
-            },
-            else => continue,
-        };
-        const owner_opaque = element.aot_inst orelse continue;
-        const owner: *AotInstance = @ptrCast(@alignCast(owner_opaque));
-        if (shared and !table.hasThreadStableAotBacking())
-            try ensureContextThunks(owner);
-        if (idx >= owner.funcref_ptrs.len or idx >= owner.funcptrs.len) continue;
-        const reference = owner.funcref_ptrs[idx];
-        table.reference_backing[i] = reference;
-        if (shared) table.native_backing[i] = reference;
-    }
-}
-
 fn makeThreadFamilyReferences(inst: *const AotInstance, table: *types.TableInstance) void {
     const n = @min(
         table.elements.len,
@@ -4339,9 +4258,9 @@ fn initializeElement(inst: *AotInstance, table: *types.TableInstance, i: usize, 
     else
         .{ .value = .{ .funcref = func_idx }, .aot_inst = @ptrCast(inst) });
     const addresses = if (is_null)
-        FunctionReferenceAddresses{}
+        function_refs.Addresses{}
     else
-        functionReferenceAddresses(inst, table, func_idx);
+        function_refs.addresses(inst, table, func_idx) orelse return error.IncompatibleImport;
     table.native_backing[i] = addresses.call;
     table.reference_backing[i] = addresses.reference;
     if (i >= table.type_backing.len) return;
@@ -6237,6 +6156,16 @@ test "AOT thread clone bounds maxless table reservation while sharing resources"
     parent.attachProcessState(root_ref);
     parent.thread_context.configureWasiThread(1, 0x1111, null);
     parent.thread_context.requestCancellation();
+
+    const unrelated = try instantiate(&module, std.testing.allocator);
+    defer destroy(unrelated);
+    try parent.tables[0].subscribeVmCtx(@ptrCast(&unrelated.vmctx), std.testing.allocator);
+    try std.testing.expectError(
+        error.WasiThreadsAotNotImplemented,
+        cloneForThread(parent, std.testing.allocator),
+    );
+    parent.tables[0].unsubscribeVmCtx(@ptrCast(&unrelated.vmctx));
+    try std.testing.expect(!parent.tables[0].hasThreadStableAotBacking());
 
     // Compiled code changed the global in its slot.
     std.mem.writeInt(i32, std.mem.sliceAsBytes(parent.globals_storage)[0..4], 99, .little);

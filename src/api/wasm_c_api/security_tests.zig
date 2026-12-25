@@ -76,7 +76,7 @@ test "wasm-c-api: concurrent externref interning and lookup is store-safe" {
     }
 }
 
-test "wasm-c-api: concurrent AOT table imports admit one owner" {
+test "wasm-c-api: concurrent AOT table imports retain every owner" {
     if (comptime !config.aot) return error.SkipZigTest;
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
@@ -145,7 +145,97 @@ test "wasm-c-api: concurrent AOT table imports admit one owner" {
         }
         if (worker.trap) |trap| refs.wasm_trap_delete(trap);
     }
-    try testing.expectEqual(@as(usize, 1), success_count);
+    try testing.expectEqual(@as(usize, workers.len), success_count);
+    try testing.expectEqual(
+        workers.len,
+        engine.StoreObj.fromC(store).?.aotTableBindingInfo(
+            externs.TableObj.fromC(shared_table).?.core_table,
+        ).count,
+    );
+}
+
+test "wasm-c-api: trapping AOT table.fill leaves a shared table usable" {
+    if (comptime !config.aot) return error.SkipZigTest;
+    if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
+
+    const aot_compile = @import("../../component/aot_compile.zig");
+    const owner_cwasm = try aot_compile.compileCoreWasm(
+        testing.allocator,
+        @embedFile("table_fill_reuse"),
+        .{},
+    );
+    defer testing.allocator.free(owner_cwasm);
+    const importer_cwasm = try aot_compile.compileCoreWasm(
+        testing.allocator,
+        @embedFile("table_fill_reuse_importer"),
+        .{},
+    );
+    defer testing.allocator.free(importer_cwasm);
+
+    const eng = engine.wasm_engine_new().?;
+    defer engine.wasm_engine_delete(eng);
+    const store = engine.wasm_store_new(eng).?;
+    defer engine.wasm_store_delete(store);
+
+    var owner_bytes: c_types.WasmByteVec = .{};
+    vec.wasm_byte_vec_new(&owner_bytes, owner_cwasm.len, owner_cwasm.ptr);
+    defer vec.wasm_byte_vec_delete(&owner_bytes);
+    const owner_mod = ext.wamr_module_new_precompiled(store, &owner_bytes).?;
+    defer refs.wasm_module_delete(owner_mod);
+    var no_imports: c_types.WasmExternVec = .{};
+    var trap: ?*c_types.WasmTrap = null;
+    const owner = instance.wasm_instance_new(store, owner_mod, &no_imports, &trap).?;
+    defer refs.wasm_instance_delete(owner);
+    try testing.expect(trap == null);
+
+    var owner_exports: c_types.WasmExternVec = .{};
+    instance.wasm_instance_exports(owner, &owner_exports);
+    defer vec.wasm_extern_vec_delete(&owner_exports);
+    const table = externs.wasm_extern_as_table(owner_exports.data.?[0]).?;
+    const owner_fn = externs.wasm_extern_as_func(owner_exports.data.?[1]).?;
+    const fill_oob = externs.wasm_extern_as_func(owner_exports.data.?[2]).?;
+    const fill_good = externs.wasm_extern_as_func(owner_exports.data.?[3]).?;
+    const call = externs.wasm_extern_as_func(owner_exports.data.?[4]).?;
+
+    var empty_args: c_types.WasmValVec = .{};
+    var empty_results: c_types.WasmValVec = .{};
+    const fill_trap = func.wasm_func_call(fill_oob, &empty_args, &empty_results).?;
+    refs.wasm_trap_delete(fill_trap);
+    try testing.expect(externs.wasm_table_set(table, 0, refs.wasm_func_as_ref(owner_fn)));
+    try testing.expect(externs.wasm_table_grow(table, 1, refs.wasm_func_as_ref(owner_fn)));
+    try testing.expect(func.wasm_func_call(fill_good, &empty_args, &empty_results) == null);
+
+    var importer_bytes: c_types.WasmByteVec = .{};
+    vec.wasm_byte_vec_new(&importer_bytes, importer_cwasm.len, importer_cwasm.ptr);
+    defer vec.wasm_byte_vec_delete(&importer_bytes);
+    const importer_mod = ext.wamr_module_new_precompiled(store, &importer_bytes).?;
+    defer refs.wasm_module_delete(importer_mod);
+    var import_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(table)};
+    var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
+    const importer = instance.wasm_instance_new(store, importer_mod, &imports, &trap) orelse {
+        if (trap) |value| refs.wasm_trap_delete(value);
+        return error.TestUnexpectedResult;
+    };
+    defer refs.wasm_instance_delete(importer);
+    try testing.expect(trap == null);
+    var importer_exports: c_types.WasmExternVec = .{};
+    instance.wasm_instance_exports(importer, &importer_exports);
+    defer vec.wasm_extern_vec_delete(&importer_exports);
+    const set = externs.wasm_extern_as_func(importer_exports.data.?[0]).?;
+    const grow = externs.wasm_extern_as_func(importer_exports.data.?[1]).?;
+    const fill = externs.wasm_extern_as_func(importer_exports.data.?[2]).?;
+    try testing.expect(func.wasm_func_call(set, &empty_args, &empty_results) == null);
+    var grow_result = [_]c_types.WasmVal{.{}};
+    var grow_results = c_types.WasmValVec{ .size = 1, .data = &grow_result };
+    try testing.expect(func.wasm_func_call(grow, &empty_args, &grow_results) == null);
+    try testing.expect(func.wasm_func_call(fill, &empty_args, &empty_results) == null);
+
+    var call_arg = [_]c_types.WasmVal{.{ .kind = @backingInt(c_types.WasmValKind.i32), .of = .{ .i32 = 0 } }};
+    var call_result = [_]c_types.WasmVal{.{}};
+    var call_args = c_types.WasmValVec{ .size = 1, .data = &call_arg };
+    var call_results = c_types.WasmValVec{ .size = 1, .data = &call_result };
+    try testing.expect(func.wasm_func_call(call, &call_args, &call_results) == null);
+    try testing.expectEqual(@as(i32, 9), call_result[0].of.i32);
 }
 
 const test_aot_ref_regression_wasm = [_]u8{
@@ -1534,10 +1624,13 @@ test "wasm-c-api: guest funcref mutations stay live and cross-store refs are rej
     defer refs.wasm_module_delete(caller_mod);
     var caller_imports_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(shared_table)};
     var caller_imports = c_types.WasmExternVec{ .size = 1, .data = &caller_imports_arr };
-    trap = null;
-    try testing.expect(instance.wasm_instance_new(interp_store, caller_mod, &caller_imports, &trap) == null);
-    try testing.expect(trap != null);
-    refs.wasm_trap_delete(trap);
+    // With the JIT, this store compiles the mutator too, and compiled instances may share a table.
+    if (comptime !config.jit) {
+        trap = null;
+        try testing.expect(instance.wasm_instance_new(interp_store, caller_mod, &caller_imports, &trap) == null);
+        try testing.expect(trap != null);
+        refs.wasm_trap_delete(trap);
+    }
 
     const aot_eng = engine.wasm_engine_new().?;
     defer engine.wasm_engine_delete(aot_eng);

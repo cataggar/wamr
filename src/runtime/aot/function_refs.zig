@@ -116,7 +116,6 @@ pub fn buildPtrToSig(inst: anytype) error{OutOfMemory}!void {
 pub fn ensureContextThunks(
     inst: anytype,
     comptime build_ptr_to_sig: anytype,
-    comptime publish_globals: anytype,
     comptime refresh_vmctx: anytype,
 ) !void {
     inst.context_thunk_mutex.lock();
@@ -154,20 +153,106 @@ pub fn ensureContextThunks(
     };
     if (old_owns_refs) inst.allocator.free(old_refs);
     if (old_ptr_to_sig.len > 0) inst.allocator.free(old_ptr_to_sig);
-    publish_globals(inst);
+    // An instance that gets its thunks only now shares no function table or global with
+    // another instance (needsContextThunks), so the raw addresses that its code already
+    // stored stay where only it calls them.
     refresh_vmctx(inst);
 }
 
+/// Whether a reference to `func_idx` may enter a table or global that other
+/// instances use: an import is already context-independent, and a local
+/// function needs a thunk of this instance.
+pub fn contextSafe(inst: anytype, func_idx: u32) bool {
+    if (func_idx < inst.module.import_function_count) return true;
+    if (func_idx >= inst.funcref_ptrs.len) return false;
+    const pool = inst.context_thunk_pool orelse return false;
+    return pool.code.contains(inst.funcref_ptrs[func_idx]);
+}
+
+/// A table whose entries other instances call, so that every local function in it needs a thunk.
+pub fn sharedTable(table: *const types.TableInstance, inst: anytype) bool {
+    return table.hasOtherVmCtx(&inst.vmctx) and !table.hasThreadStableAotBacking();
+}
+
+/// Whether the instance gets its thunks before its code runs. A function table or global
+/// that is imported or exported can become shared at any time, also while the code holds a
+/// function in a local, and neither `global.set` nor an argument of a call through the table
+/// changes a raw address.
 pub fn needsContextThunks(inst: anytype) bool {
-    for (inst.tables) |table| {
+    const module = inst.module;
+    for (inst.tables, 0..) |table, i| {
+        if (!table.table_type.elem_type.isFuncRef()) continue;
+        if (i < module.importedTables().len or exported(module, .table, i)) return true;
         if (table.hasOtherVmCtx(&inst.vmctx) and !table.hasThreadStableAotBacking())
             return true;
     }
-    for (inst.globals) |global| {
-        if (global.global_type.val_type.isFuncRef() and global.referenceCount() > 1)
+    for (inst.globals, 0..) |global, i| {
+        if (!global.global_type.val_type.isFuncRef()) continue;
+        if (i < module.importedGlobals().len or exported(module, .global, i) or global.referenceCount() > 1)
             return true;
     }
     return false;
+}
+
+fn exported(module: *const loader.AotModule, kind: types.ExternalKind, index: usize) bool {
+    for (module.exports) |exp| {
+        if (exp.kind == kind and exp.index == index) return true;
+    }
+    return false;
+}
+
+pub const Addresses = struct {
+    call: usize = 0,
+    reference: usize = 0,
+};
+
+/// The call and reference addresses that `inst` stores for its function
+/// `func_idx` in `table`. Null if a shared table would get a raw address.
+pub fn addresses(inst: anytype, table: ?*const types.TableInstance, func_idx: u32) ?Addresses {
+    if (func_idx == std.math.maxInt(u32) or
+        func_idx >= inst.funcptrs.len or
+        func_idx >= inst.funcref_ptrs.len)
+        return .{};
+    const shared = if (table) |value| sharedTable(value, inst) else false;
+    if (shared and !contextSafe(inst, func_idx)) return null;
+    const reference = inst.funcref_ptrs[func_idx];
+    return .{
+        .call = if (shared) reference else @atomicLoad(usize, &inst.funcptrs[func_idx], .acquire),
+        .reference = reference,
+    };
+}
+
+/// Every function that `table.init` would copy from `indices` into `table` has an address.
+pub fn segmentHasAddresses(inst: anytype, table: ?*const types.TableInstance, indices: []const u32) bool {
+    for (indices) |func_idx| {
+        if (addresses(inst, table, func_idx) == null) return false;
+    }
+    return true;
+}
+
+/// Rewrite the entries of `table` for the instance that has just subscribed to it.
+pub fn normalizeTable(inst: anytype, table: *types.TableInstance) error{IncompatibleImport}!void {
+    const shared = table.hasOtherVmCtx(&inst.vmctx);
+    const needs_context = sharedTable(table, inst);
+    const n = @min(table.elements.len, @min(table.native_backing.len, table.reference_backing.len));
+    for (table.elements[0..n], 0..) |element, i| {
+        const idx = switch (element.value) {
+            .funcref, .nonfuncref => |value| value orelse {
+                table.native_backing[i] = 0;
+                table.reference_backing[i] = 0;
+                continue;
+            },
+            else => continue,
+        };
+        const owner_opaque = element.aot_inst orelse continue;
+        const owner: @TypeOf(inst) = @ptrCast(@alignCast(owner_opaque));
+        if (idx >= owner.funcref_ptrs.len or idx >= owner.funcptrs.len) continue;
+        // Every subscriber of a shared table has its thunks (table_subscribers.subscribe).
+        if (needs_context and !contextSafe(owner, idx)) return error.IncompatibleImport;
+        const reference = owner.funcref_ptrs[idx];
+        table.reference_backing[i] = reference;
+        if (shared) table.native_backing[i] = reference;
+    }
 }
 
 pub const Resolved = struct {

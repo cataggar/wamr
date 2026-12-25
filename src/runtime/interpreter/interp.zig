@@ -380,12 +380,99 @@ fn getGcObject(inst: *types.ModuleInstance, idx: u32) ?*types.GcObject {
 }
 
 pub fn allocGcObject(inst: *types.ModuleInstance, type_idx: u32, fields: []const types.Value) TrapError!u32 {
+    return allocGcObjectOwned(inst, type_idx, fields, &.{});
+}
+
+fn allocGcObjectEmpty(inst: *types.ModuleInstance, type_idx: u32, field_count: usize) TrapError!u32 {
+    if (field_count > max_array_elements) return error.StackOverflow;
+    const fields = inst.allocator.alloc(types.Value, field_count) catch return error.StackOverflow;
+    errdefer inst.allocator.free(fields);
+    const idx: u32 = @intCast(inst.gc_objects.items.len);
+    inst.gc_objects.append(inst.allocator, .{
+        .type_idx = type_idx,
+        .fields = fields,
+    }) catch return error.StackOverflow;
+    return idx;
+}
+
+fn allocGcObjectOwned(
+    inst: *types.ModuleInstance,
+    type_idx: u32,
+    fields: []const types.Value,
+    owners: []const ?*types.ModuleInstance,
+) TrapError!u32 {
     if (fields.len > max_array_elements) return error.StackOverflow;
     const idx: u32 = @intCast(inst.gc_objects.items.len);
     const fields_copy = inst.allocator.alloc(types.Value, fields.len) catch return error.StackOverflow;
+    errdefer inst.allocator.free(fields_copy);
     @memcpy(fields_copy, fields);
-    inst.gc_objects.append(inst.allocator, .{ .type_idx = type_idx, .fields = fields_copy }) catch return error.StackOverflow;
+    var has_owner = false;
+    for (owners) |owner| {
+        if (owner != null) {
+            has_owner = true;
+            break;
+        }
+    }
+    const owner_copy: []?*types.ModuleInstance = if (owners.len == fields.len and has_owner)
+        inst.allocator.dupe(?*types.ModuleInstance, owners) catch return error.StackOverflow
+    else
+        &.{};
+    errdefer if (owner_copy.len > 0) inst.allocator.free(owner_copy);
+    inst.gc_objects.append(inst.allocator, .{
+        .type_idx = type_idx,
+        .fields = fields_copy,
+        .function_owners = owner_copy,
+    }) catch return error.StackOverflow;
     return idx;
+}
+
+fn storedFunctionOwner(
+    object: *const types.GcObject,
+    index: usize,
+    value: types.Value,
+    fallback: *types.ModuleInstance,
+) ?*types.ModuleInstance {
+    return switch (value) {
+        .funcref, .nonfuncref => |function| if (function != null)
+            (if (object.function_owners.len > index) object.function_owners[index] orelse fallback else fallback)
+        else
+            null,
+        else => null,
+    };
+}
+
+inline fn setGcField(env: *ExecEnv, object: *types.GcObject, index: usize, stacked: StackValue) TrapError!void {
+    object.fields[index] = stacked.value;
+    if (object.function_owners.len == 0 and stacked.function_owner == null) return;
+    try setGcFieldOwner(env, object, index, stacked.function_owner);
+}
+
+noinline fn setGcFieldOwner(env: *ExecEnv, object: *types.GcObject, index: usize, owner: ?*types.ModuleInstance) TrapError!void {
+    if (object.function_owners.len == 0) {
+        object.function_owners = env.module_inst.allocator.alloc(
+            ?*types.ModuleInstance,
+            object.fields.len,
+        ) catch return error.StackOverflow;
+        @memset(object.function_owners, null);
+    }
+    object.function_owners[index] = owner;
+}
+
+/// Move the top `fields.len` stack values into `fields` when no stacked value has an owner.
+fn popPlainFields(env: *ExecEnv, fields: []types.Value) TrapError!bool {
+    if (env.function_owners.len != 0) return false;
+    if (env.sp < fields.len) return error.StackUnderflow;
+    env.sp -= @intCast(fields.len);
+    @memcpy(fields, env.operand_stack[env.sp..][0..fields.len]);
+    return true;
+}
+
+fn pushGcField(env: *ExecEnv, object: *const types.GcObject, index: usize) TrapError!void {
+    const value = object.fields[index];
+    if (storedFunctionOwner(object, index, value, env.module_inst)) |owner|
+        try env.pushFunction(value, owner)
+    else
+        try env.push(value);
 }
 
 pub fn defaultValue(vt: types.ValType) types.Value {
@@ -470,24 +557,24 @@ const DataElement = struct {
     }
 };
 
-fn gcStructNew(env: *ExecEnv, type_idx: u32, is_default: bool) TrapError!void {
+noinline fn gcStructNew(env: *ExecEnv, type_idx: u32, is_default: bool) TrapError!void {
     const module = env.module_inst.module;
     if (type_idx >= module.types.len) return error.Unreachable;
     const ft = module.types[type_idx];
     const field_count = ft.field_types.len;
-    var fields_buf: [256]types.Value = undefined;
-    if (field_count > fields_buf.len) return error.StackOverflow;
+    if (field_count > 256) return error.StackOverflow;
+    const obj_idx = try allocGcObjectEmpty(env.module_inst, type_idx, field_count);
+    const object = getGcObject(env.module_inst, obj_idx).?;
     if (is_default) {
-        for (ft.field_types, 0..) |fvt, i| fields_buf[i] = defaultValue(fvt);
-    } else {
+        for (ft.field_types, 0..) |fvt, i| object.fields[i] = defaultValue(fvt);
+    } else if (!try popPlainFields(env, object.fields)) {
         // Pop fields in reverse (last field is TOS)
         var i = field_count;
         while (i > 0) {
             i -= 1;
-            fields_buf[i] = try env.pop();
+            try setGcField(env, object, i, try env.popStack());
         }
     }
-    const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..field_count]);
     try env.push(.{ .structref = obj_idx });
 }
 
@@ -530,11 +617,12 @@ fn gcStructGet(env: *ExecEnv, type_idx: u32, field_idx: u32, sub_op: u32) TrapEr
         }
     }
 
-    try env.push(val);
+    try pushGcField(env, obj, field_idx);
 }
 
 fn gcStructSet(env: *ExecEnv, type_idx: u32, field_idx: u32) TrapError!void {
-    const val = try env.pop();
+    const stacked = try env.popStack();
+    const val = stacked.value;
     const ref = try env.pop();
     const obj_idx = switch (ref) {
         .structref, .anyref, .eqref => |r| r orelse return error.Unreachable,
@@ -557,40 +645,43 @@ fn gcStructSet(env: *ExecEnv, type_idx: u32, field_idx: u32) TrapError!void {
             }
         }
     }
-    obj.fields[field_idx] = val;
+    try setGcField(env, obj, field_idx, stacked);
 }
 
-fn gcArrayNew(env: *ExecEnv, type_idx: u32) TrapError!void {
+noinline fn gcArrayNew(env: *ExecEnv, type_idx: u32) TrapError!void {
     const len = @as(u32, @bitCast(try env.popI32()));
-    const init = try env.pop();
-    var fields_buf: [max_array_elements]types.Value = undefined;
-    if (len > fields_buf.len) return error.StackOverflow;
-    for (0..len) |i| fields_buf[i] = init;
-    const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..len]);
+    const init = try env.popStack();
+    const obj_idx = try allocGcObjectEmpty(env.module_inst, type_idx, len);
+    const object = getGcObject(env.module_inst, obj_idx).?;
+    @memset(object.fields, init.value);
+    if (init.function_owner) |owner| {
+        object.function_owners = env.module_inst.allocator.alloc(
+            ?*types.ModuleInstance,
+            len,
+        ) catch return error.StackOverflow;
+        @memset(object.function_owners, owner);
+    }
     try env.push(.{ .arrayref = obj_idx });
 }
 
-fn gcArrayNewDefault(env: *ExecEnv, type_idx: u32) TrapError!void {
+noinline fn gcArrayNewDefault(env: *ExecEnv, type_idx: u32) TrapError!void {
     const len = @as(u32, @bitCast(try env.popI32()));
     const module = env.module_inst.module;
     const elem_type = if (type_idx < module.types.len and module.types[type_idx].field_types.len > 0) module.types[type_idx].field_types[0] else types.ValType.i32;
     const def = defaultValue(elem_type);
-    var fields_buf: [max_array_elements]types.Value = undefined;
-    if (len > fields_buf.len) return error.StackOverflow;
-    for (0..len) |i| fields_buf[i] = def;
-    const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..len]);
+    const obj_idx = try allocGcObjectEmpty(env.module_inst, type_idx, len);
+    @memset(getGcObject(env.module_inst, obj_idx).?.fields, def);
     try env.push(.{ .arrayref = obj_idx });
 }
 
-fn gcArrayNewFixed(env: *ExecEnv, type_idx: u32, count: u32) TrapError!void {
-    var fields_buf: [max_array_elements]types.Value = undefined;
-    if (count > fields_buf.len) return error.StackOverflow;
-    var i = count;
+noinline fn gcArrayNewFixed(env: *ExecEnv, type_idx: u32, count: u32) TrapError!void {
+    const obj_idx = try allocGcObjectEmpty(env.module_inst, type_idx, count);
+    const object = getGcObject(env.module_inst, obj_idx).?;
+    var i: u32 = if (try popPlainFields(env, object.fields)) 0 else count;
     while (i > 0) {
         i -= 1;
-        fields_buf[i] = try env.pop();
+        try setGcField(env, object, i, try env.popStack());
     }
-    const obj_idx = try allocGcObject(env.module_inst, type_idx, fields_buf[0..count]);
     try env.push(.{ .arrayref = obj_idx });
 }
 
@@ -667,12 +758,12 @@ fn gcArrayGet(env: *ExecEnv, type_idx: u32, sub_op: u32) TrapError!void {
         }
         return;
     }
-    try env.push(val);
+    try pushGcField(env, obj, idx);
 }
 
 fn gcArraySet(env: *ExecEnv, type_idx: u32) TrapError!void {
     _ = type_idx;
-    const val = try env.pop();
+    const stacked = try env.popStack();
     const idx = @as(u32, @bitCast(try env.popI32()));
     const ref = try env.pop();
     const obj_idx = switch (ref) {
@@ -681,12 +772,12 @@ fn gcArraySet(env: *ExecEnv, type_idx: u32) TrapError!void {
     };
     const obj = getGcObject(env.module_inst, obj_idx) orelse return error.Unreachable;
     if (idx >= obj.fields.len) return error.OutOfBoundsMemoryAccess;
-    obj.fields[idx] = val;
+    try setGcField(env, obj, idx, stacked);
 }
 
 fn gcArrayFill(env: *ExecEnv) TrapError!void {
     const len = @as(u32, @bitCast(try env.popI32()));
-    const val = try env.pop();
+    const stacked = try env.popStack();
     const offset = @as(u32, @bitCast(try env.popI32()));
     const ref = try env.pop();
     const obj_idx = switch (ref) {
@@ -695,7 +786,7 @@ fn gcArrayFill(env: *ExecEnv) TrapError!void {
     };
     const obj = getGcObject(env.module_inst, obj_idx) orelse return error.Unreachable;
     if (@as(u64, offset) + len > obj.fields.len) return error.OutOfBoundsMemoryAccess;
-    for (0..len) |i| obj.fields[offset + i] = val;
+    for (0..len) |i| try setGcField(env, obj, offset + i, stacked);
 }
 
 fn gcArrayCopy(env: *ExecEnv) TrapError!void {
@@ -717,12 +808,18 @@ fn gcArrayCopy(env: *ExecEnv) TrapError!void {
     if (@as(u64, src_off) + len > src_obj.fields.len or @as(u64, dst_off) + len > dst_obj.fields.len) return error.OutOfBoundsMemoryAccess;
     // Use memmove semantics for overlapping copies
     if (dst_off <= src_off) {
-        for (0..len) |i| dst_obj.fields[dst_off + i] = src_obj.fields[src_off + i];
+        for (0..len) |i| try setGcField(env, dst_obj, dst_off + i, .{
+            .value = src_obj.fields[src_off + i],
+            .function_owner = storedFunctionOwner(src_obj, src_off + i, src_obj.fields[src_off + i], env.module_inst),
+        });
     } else {
         var i = len;
         while (i > 0) {
             i -= 1;
-            dst_obj.fields[dst_off + i] = src_obj.fields[src_off + i];
+            try setGcField(env, dst_obj, dst_off + i, .{
+                .value = src_obj.fields[src_off + i],
+                .function_owner = storedFunctionOwner(src_obj, src_off + i, src_obj.fields[src_off + i], env.module_inst),
+            });
         }
     }
 }
@@ -1101,7 +1198,7 @@ fn handleUncaughtException(
         // Push exception params onto the stack
         var pi: u32 = 0;
         while (pi < param_count) : (pi += 1) {
-            try env.push(env.pending_exception_params[pi]);
+            try env.pushPendingExceptionParam(pi);
         }
         // For catch_ref / catch_all_ref, also push exnref
         if (cr.is_ref) {
@@ -1114,6 +1211,8 @@ fn handleUncaughtException(
                 var qi: u32 = 0;
                 while (qi < param_count) : (qi += 1) {
                     env.exception_refs[ref_idx].params[qi] = env.pending_exception_params[qi];
+                    env.exception_refs[ref_idx].function_owners[qi] =
+                        env.pending_exception_function_owners[qi];
                 }
                 env.exception_ref_count = ref_idx + 1;
             }
@@ -2524,14 +2623,16 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                 const target = try function_refs.resolve(env.module_inst, try env.popStack());
                 try checkCallee(target.owner.module, target.func_idx, env.module_inst.module, type_idx);
                 env.label_top = label_base + label_sp;
-                if (target.source != env.module_inst) {
-                    const saved = env.module_inst;
-                    env.module_inst = target.source;
-                    defer env.module_inst = saved;
-                    try executeFunctionWithFuel(env, target.func_idx, fuel);
-                } else {
-                    try executeFunctionWithFuel(env, target.func_idx, fuel);
-                }
+                const saved = env.module_inst;
+                env.module_inst = target.source;
+                executeFunctionWithFuel(env, target.func_idx, fuel) catch |err| {
+                    env.module_inst = saved;
+                    if (err == error.UncaughtException) {
+                        if (try handleUncaughtException(env, labels[0..label_sp], code, &label_sp, &ip)) continue;
+                    }
+                    return err;
+                };
+                env.module_inst = saved;
             },
             .return_call_ref => {
                 const type_idx = readU32(code, &ip);
@@ -2735,47 +2836,71 @@ fn executeThrow(env: *ExecEnv, code: []const u8, active_labels: []const Label, t
     if (tag_idx >= tags.len) return error.Unreachable;
     const thrown_tag = tags[tag_idx];
     const param_count = thrown_tag.param_arity;
-
     var exc_params: [types.max_exception_params]types.Value = undefined;
-    {
-        var pi: u32 = param_count;
+    var exc_owners: [types.max_exception_params]?*types.ModuleInstance = undefined;
+    const track_owners = env.function_owners.len > 0;
+    if (track_owners) {
+        var pi = param_count;
+        while (pi > 0) {
+            pi -= 1;
+            const stacked = try env.popStack();
+            exc_params[pi] = stacked.value;
+            exc_owners[pi] = stacked.function_owner;
+        }
+    } else {
+        var pi = param_count;
         while (pi > 0) {
             pi -= 1;
             exc_params[pi] = try env.pop();
         }
     }
 
-    const catch_result_throw = searchCatchHandler(env, active_labels, code, thrown_tag, tags);
-    if (catch_result_throw) |cr| {
+    if (searchCatchHandler(env, active_labels, code, thrown_tag, tags)) |cr| {
         env.sp = cr.stack_height;
-        {
-            var pi: u32 = 0;
+        var pi: u32 = 0;
+        if (track_owners) {
             while (pi < param_count) : (pi += 1) {
-                try env.push(exc_params[pi]);
+                if (exc_owners[pi]) |owner|
+                    try env.pushFunction(exc_params[pi], owner)
+                else
+                    try env.push(exc_params[pi]);
             }
+        } else {
+            while (pi < param_count) : (pi += 1)
+                try env.push(exc_params[pi]);
         }
         if (cr.is_ref) {
             const ref_idx = env.exception_ref_count;
             if (ref_idx < env.exception_refs.len) {
-                env.exception_refs[ref_idx] = .{
-                    .tag = thrown_tag,
-                    .params = exc_params,
-                    .param_count = param_count,
-                };
+                env.exception_refs[ref_idx].tag = thrown_tag;
+                env.exception_refs[ref_idx].param_count = param_count;
+                @memcpy(
+                    env.exception_refs[ref_idx].params[0..param_count],
+                    exc_params[0..param_count],
+                );
+                if (track_owners)
+                    @memcpy(
+                        env.exception_refs[ref_idx].function_owners[0..param_count],
+                        exc_owners[0..param_count],
+                    )
+                else
+                    @memset(env.exception_refs[ref_idx].function_owners[0..param_count], null);
                 env.exception_ref_count = ref_idx + 1;
             }
             try env.push(.{ .exnref = ref_idx });
         }
         return .{ .ip = cr.ip, .label_sp = cr.label_sp };
-    } else {
-        env.pending_exception_tag = thrown_tag;
-        env.pending_exception_param_count = param_count;
-        var pi: u32 = 0;
-        while (pi < param_count) : (pi += 1) {
-            env.pending_exception_params[pi] = exc_params[pi];
-        }
-        return error.UncaughtException;
     }
+
+    env.pending_exception_tag = thrown_tag;
+    env.pending_exception_param_count = param_count;
+    var pi: u32 = 0;
+    while (pi < param_count) : (pi += 1) {
+        env.pending_exception_params[pi] = exc_params[pi];
+        env.pending_exception_function_owners[pi] =
+            if (track_owners) exc_owners[pi] else null;
+    }
+    return error.UncaughtException;
 }
 
 fn executeThrowRef(env: *ExecEnv, code: []const u8, active_labels: []const Label) TrapError!CatchTargetState {
@@ -2790,9 +2915,11 @@ fn executeThrowRef(env: *ExecEnv, code: []const u8, active_labels: []const Label
     const tags = env.module_inst.tags;
 
     var exc_params: [types.max_exception_params]types.Value = undefined;
+    var exc_owners: [types.max_exception_params]?*types.ModuleInstance = undefined;
     var pi: u32 = 0;
     while (pi < param_count) : (pi += 1) {
         exc_params[pi] = exc_ref.params[pi];
+        exc_owners[pi] = exc_ref.function_owners[pi];
     }
 
     const catch_result = searchCatchHandler(env, active_labels, code, thrown_tag, tags);
@@ -2800,7 +2927,10 @@ fn executeThrowRef(env: *ExecEnv, code: []const u8, active_labels: []const Label
         env.sp = cr.stack_height;
         pi = 0;
         while (pi < param_count) : (pi += 1) {
-            try env.push(exc_params[pi]);
+            if (exc_owners[pi]) |owner|
+                try env.pushFunction(exc_params[pi], owner)
+            else
+                try env.push(exc_params[pi]);
         }
         if (cr.is_ref) {
             try env.push(.{ .exnref = ref_idx });
@@ -2812,6 +2942,7 @@ fn executeThrowRef(env: *ExecEnv, code: []const u8, active_labels: []const Label
         pi = 0;
         while (pi < param_count) : (pi += 1) {
             env.pending_exception_params[pi] = exc_params[pi];
+            env.pending_exception_function_owners[pi] = exc_owners[pi];
         }
         return error.UncaughtException;
     }

@@ -143,3 +143,35 @@ test "structs and arrays stay in the instance that made them" {
         \\(assert_return (invoke "f"))
     );
 }
+
+test "function references in GC values and exceptions retain their instance" {
+    try expectPasses("gc-function-owners",
+        \\(module $a
+        \\  (type $t (func (result i32)))
+        \\  (memory 1)
+        \\  (data (i32.const 0) "\05\00\00\00")
+        \\  (func $f (type $t) (result i32) (i32.load (i32.const 0)))
+        \\  (elem declare func $f)
+        \\  (global (export "f") (ref $t) (ref.func $f)))
+        \\(register "a" $a)
+        \\(module
+        \\  (type $t (func (result i32)))
+        \\  (type $s (struct (field (ref $t))))
+        \\  (type $a (array (mut (ref $t))))
+        \\  (import "a" "f" (global $foreign (ref $t)))
+        \\  (memory 1)
+        \\  (data (i32.const 0) "\07\00\00\00")
+        \\  (func $local (type $t) (result i32) (i32.load (i32.const 0)))
+        \\  (elem declare func $local)
+        \\  (func (export "struct") (result i32) (local $v (ref $s))
+        \\    (local.set $v (struct.new $s (ref.func $local)))
+        \\    (drop (global.get $foreign))
+        \\    (call_ref $t (struct.get $s 0 (local.get $v))))
+        \\  (func (export "array") (result i32) (local $v (ref $a))
+        \\    (local.set $v (array.new_fixed $a 1 (ref.func $local)))
+        \\    (drop (global.get $foreign))
+        \\    (call_ref $t (array.get $a (local.get $v) (i32.const 0))))
+        \\(assert_return (invoke "struct") (i32.const 7))
+        \\(assert_return (invoke "array") (i32.const 7))
+    );
+}

@@ -13,6 +13,7 @@ const execution_context = @import("execution_context.zig");
 pub const ExceptionRef = struct {
     tag: ?*types.TagInstance = null,
     params: [types.max_exception_params]types.Value = undefined,
+    function_owners: [types.max_exception_params]?*types.ModuleInstance = @splat(null),
     param_count: u32 = 0,
 };
 
@@ -132,8 +133,8 @@ pub const ExecEnv = struct {
 
     /// Operand stack (fixed-size, allocated at creation).
     operand_stack: []types.Value,
-    /// Allocated only after a function reference from another instance reaches
-    /// this stack. Entries are null for ordinary values and same-family refs.
+    /// Allocated when the first non-null function reference reaches this stack.
+    /// Entries are null for ordinary and null values.
     function_owners: []?*types.ModuleInstance = &.{},
     /// Current operand stack pointer (index into operand_stack).
     sp: u32 = 0,
@@ -164,6 +165,7 @@ pub const ExecEnv = struct {
     pending_exception_tag: ?*types.TagInstance = null,
     /// Parameter values for the pending exception.
     pending_exception_params: [types.max_exception_params]types.Value = undefined,
+    pending_exception_function_owners: [types.max_exception_params]?*types.ModuleInstance = @splat(null),
     /// Number of valid entries in pending_exception_params.
     pending_exception_param_count: u32 = 0,
 
@@ -301,6 +303,14 @@ pub const ExecEnv = struct {
         try self.pushStack(.{ .value = val, .function_owner = owner });
     }
 
+    pub inline fn pushPendingExceptionParam(self: *ExecEnv, index: usize) !void {
+        const value = self.pending_exception_params[index];
+        if (self.pending_exception_function_owners[index]) |owner|
+            try self.pushFunction(value, owner)
+        else
+            try self.push(value);
+    }
+
     /// Pop a value from the operand stack.
     pub inline fn pop(self: *ExecEnv) !types.Value {
         if (self.sp == 0) return error.StackUnderflow;
@@ -329,7 +339,7 @@ pub const ExecEnv = struct {
         const value = self.operand_stack[index];
         return .{
             .value = value,
-            .function_owner = if (isNonNullFunction(value) and self.function_owners.len > 0)
+            .function_owner = if (self.function_owners.len > 0 and isNonNullFunction(value))
                 self.function_owners[index]
             else
                 null,
@@ -593,6 +603,21 @@ test "push and pop i64" {
     try env.pushI64(0x1_0000_0000);
     const val = try env.popI64();
     try std.testing.expectEqual(@as(i64, 0x1_0000_0000), val);
+}
+
+test "caught exception parameters replace stale function owners" {
+    const local = try createTestEnv(16);
+    defer local.deinit();
+    const foreign = try createTestEnv(16);
+    defer foreign.deinit();
+
+    try local.env.pushFunction(.{ .nonfuncref = 1 }, foreign.inst);
+    _ = try local.env.popStack();
+    local.env.pending_exception_params[0] = .{ .nonfuncref = 2 };
+    local.env.pending_exception_function_owners[0] = local.inst;
+    try local.env.pushPendingExceptionParam(0);
+    const caught = try local.env.popStack();
+    try std.testing.expectEqual(local.inst, caught.function_owner);
 }
 
 test "push and pop f32" {

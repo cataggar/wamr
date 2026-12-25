@@ -924,6 +924,8 @@ pub const TableInstance = struct {
     vmctx_subscribers: std.ArrayListUnmanaged(*anyopaque) = .empty,
     subscriber_allocator: ?std.mem.Allocator = null,
     subscriber_mutex: platform.Mutex = .init,
+    subscriber_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    only_subscriber: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     /// Effective upper bound, combining the Wasm max and host sandbox cap.
     pub fn effectiveMaxElements(self: *const TableInstance) u64 {
@@ -1102,6 +1104,11 @@ pub const TableInstance = struct {
         const subscriber_allocator = self.subscriber_allocator orelse allocator;
         self.subscriber_allocator = subscriber_allocator;
         try self.vmctx_subscribers.append(subscriber_allocator, vmctx);
+        self.only_subscriber.store(
+            if (self.vmctx_subscribers.items.len == 1) @intFromPtr(vmctx) else 0,
+            .release,
+        );
+        self.subscriber_count.store(@intCast(self.vmctx_subscribers.items.len), .release);
     }
 
     pub fn unsubscribeVmCtx(self: *TableInstance, vmctx: *anyopaque) void {
@@ -1110,19 +1117,24 @@ pub const TableInstance = struct {
         for (self.vmctx_subscribers.items, 0..) |subscriber, i| {
             if (subscriber == vmctx) {
                 _ = self.vmctx_subscribers.swapRemove(i);
+                self.only_subscriber.store(
+                    if (self.vmctx_subscribers.items.len == 1)
+                        @intFromPtr(self.vmctx_subscribers.items[0])
+                    else
+                        0,
+                    .release,
+                );
+                self.subscriber_count.store(@intCast(self.vmctx_subscribers.items.len), .release);
                 return;
             }
         }
     }
 
     pub fn hasOtherVmCtx(self: *const TableInstance, vmctx: *const anyopaque) bool {
-        const mutable = @constCast(self);
-        mutable.subscriber_mutex.lock();
-        defer mutable.subscriber_mutex.unlock();
-        for (mutable.vmctx_subscribers.items) |subscriber| {
-            if (subscriber != vmctx) return true;
-        }
-        return false;
+        const count = self.subscriber_count.load(.acquire);
+        if (count == 0) return false;
+        if (count > 1) return true;
+        return self.only_subscriber.load(.acquire) != @intFromPtr(vmctx);
     }
 
     pub inline fn elementCount(self: *TableInstance) usize {
@@ -1211,6 +1223,7 @@ pub const HostFnError = error{
 pub const GcObject = struct {
     type_idx: u32,
     fields: []Value,
+    function_owners: []?*ModuleInstance = &.{},
 };
 
 pub const ModuleInstance = struct {
@@ -1450,7 +1463,10 @@ pub const ModuleInstance = struct {
             if (maybe_values) |values| allocator.free(values);
         }
         if (self.cached_elem_values.len > 0) allocator.free(self.cached_elem_values);
-        for (self.gc_objects.items) |object| allocator.free(object.fields);
+        for (self.gc_objects.items) |object| {
+            allocator.free(object.fields);
+            if (object.function_owners.len > 0) allocator.free(object.function_owners);
+        }
         self.gc_objects.deinit(allocator);
         if (self.process_state) |state| state.release();
         allocator.destroy(self);

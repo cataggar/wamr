@@ -73,7 +73,7 @@ _ = outcome;
 Compilation is always explicit. `Instance.load` still accepts only precompiled
 bytes and never compiles. JIT artifacts pass the same native admission policy
 as `wamrc --profile=unikraft-x86_64`, before optimization and after lowering.
-They use the explicit **fuel subprofile** flag `0x554b0002`, contract 1 and the
+They use the explicit **fuel subprofile** flag `0x554b0002`, contract 2 and the
 same native CPU/ABI requirements; ordinary Linux containers are never relabelled.
 The original AOT subprofile `0x554b0001` and its compiler-free build remain
 unchanged. Native text is still trusted matching-compiler output.
