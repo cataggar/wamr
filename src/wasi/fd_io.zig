@@ -23,7 +23,9 @@ pub const IoError = error{
 };
 
 pub const max_host_io: usize = 0x7fff_f000;
-const max_nonblocking_write: usize = switch (builtin.os.tag) {
+/// The most a pipe takes in one write without blocking once poll(2) reports
+/// room (`PIPE_BUF`).
+pub const max_nonblocking_write: usize = switch (builtin.os.tag) {
     .linux => 4096,
     .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .netbsd, .openbsd, .dragonfly => 512,
     else => 512,
@@ -121,6 +123,11 @@ pub const LinuxSigpipeOperation = union(enum) {
         fd: std.posix.fd_t,
         data: []const u8,
     },
+    /// `pwritev2(RWF_NOWAIT)`: does not wait, whatever O_NONBLOCK says.
+    write_nowait: struct {
+        fd: std.posix.fd_t,
+        data: []const u8,
+    },
     splice: struct {
         in_fd: std.posix.fd_t,
         in_offset_arg: usize,
@@ -134,6 +141,10 @@ pub const LinuxSigpipeOperation = union(enum) {
         const linux = std.os.linux;
         return switch (self) {
             .write => |op| linux.write(op.fd, op.data.ptr, op.data.len),
+            .write_nowait => |op| nowait: {
+                const iov = [1]std.posix.iovec_const{.{ .base = op.data.ptr, .len = op.data.len }};
+                break :nowait linux.pwritev2(op.fd, &iov, 1, -1, linux.RWF.NOWAIT);
+            },
             .splice => |op| linux.syscall6(
                 .splice,
                 @as(usize, @bitCast(@as(isize, op.in_fd))),
@@ -267,6 +278,25 @@ pub fn writeHost(
     }
 }
 
+/// A write that does not wait, whatever the O_NONBLOCK flag of the open
+/// file, which other processes may share: Linux `pwritev2(RWF_NOWAIT)`
+/// takes as much as fits now. Null where the system, the kernel or the
+/// descriptor cannot do that.
+pub fn writeHostNoWait(fd: std.posix.fd_t, data: []const u8, suppress_sigpipe: bool) ?IoError!usize {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (data.len == 0) return 0;
+    const offered = data[0..@min(data.len, max_host_io)];
+    while (true) {
+        const rc = linuxSigpipeOperation(.{ .write_nowait = .{ .fd = fd, .data = offered } }, suppress_sigpipe);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => return @as(usize, @intCast(rc)),
+            .INTR => continue,
+            .OPNOTSUPP, .NOSYS, .INVAL => return null,
+            else => |err| return mapPosixError(err),
+        }
+    }
+}
+
 /// Windows has no append mode on a handle: a descriptor in append mode
 /// writes at the end of the file each time.
 fn writeWindowsFile(io: std.Io, fd: std.posix.fd_t, data: []const u8, append: bool) IoError!usize {
@@ -377,9 +407,34 @@ fn writeStandard(
         return writeHost(ctx.io, fd, offered, suppress_sigpipe);
     }
 
+    // A deadline or the end of a thread group can only stop a blocking write
+    // between system calls. With one armed, a write into a pipe, socket or
+    // terminal must not wait in write(2): it takes what fits now, or waits
+    // for room in slices, as a read does, and then offers no more than
+    // poll(2) promises to take.
+    const interruptible = entry.stdio_needs_poll and
+        (config.lib_wasi_threads or ctx.sandbox_cancel_flag != null);
+    var no_wait = true;
     var total: usize = 0;
     while (total < data.len) {
-        const n = writeHost(ctx.io, fd, data[total..], suppress_sigpipe) catch |err| {
+        const rest = data[total..];
+        const written: IoError!usize = attempt: {
+            if (comptime builtin.os.tag != .windows) {
+                if (interruptible) {
+                    if (no_wait) {
+                        if (writeHostNoWait(fd, rest, suppress_sigpipe)) |result| break :attempt result;
+                        no_wait = false;
+                    }
+                    waitPosix(ctx, fd, std.posix.POLL.OUT, -1) catch |wait_err| {
+                        if (wait_err == error.Terminated or total == 0) return wait_err;
+                        return total;
+                    };
+                    break :attempt writeHost(ctx.io, fd, rest[0..@min(rest.len, max_nonblocking_write)], suppress_sigpipe);
+                }
+            }
+            break :attempt writeHost(ctx.io, fd, rest, suppress_sigpipe);
+        };
+        const n = written catch |err| {
             if (err == error.Terminated) return err;
             if (err == error.WouldBlock and comptime builtin.os.tag != .windows) {
                 waitPosix(ctx, fd, std.posix.POLL.OUT, -1) catch |wait_err| {
@@ -681,6 +736,57 @@ test "blocking fd_write completes a nonblocking host pipe" {
     );
     try std.testing.expect(!reader.failed);
     try std.testing.expectEqual(@as(usize, Reader.target), reader.total);
+}
+
+test "blocking fd_write into a pipe nobody reads ends when the sandbox is cancelled" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    sigpipe_test_state.mutex.lock();
+    defer sigpipe_test_state.mutex.unlock();
+    resetSigpipeDispositionForTesting();
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS)
+        return error.SkipZigTest;
+    defer _ = linux.close(fds[1]);
+    var reader_open = true;
+    defer if (reader_open) {
+        _ = linux.close(fds[0]);
+    };
+
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    try ctx.fd_table.insert(1, .{ .kind = .stdout, .host_fd = fds[1] });
+    var cancelled = std.atomic.Value(u32).init(0);
+    ctx.setSandboxCancelFlag(&cancelled);
+    const mem = try std.testing.allocator.alloc(u8, 16 + (1 << 20));
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 'x');
+    _ = wasi_core.memWriteU32(mem, 0, 16);
+    _ = wasi_core.memWriteU32(mem, 4, 1 << 20);
+
+    const Writer = struct {
+        ctx: *wasi.WasiCtx,
+        mem: []u8,
+        result: i32 = 0,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.result = ctxFdIoCore(self.ctx, self.mem, 1, 0, 1, 8, .write);
+            self.done.store(true, .release);
+        }
+    };
+    var writer = Writer{ .ctx = ctx, .mem = mem };
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+    _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+    cancelled.store(1, .release);
+    var waited_ms: usize = 0;
+    while (!writer.done.load(.acquire) and waited_ms < 5000) : (waited_ms += 10)
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+    // A write that still waits is released by closing the reader.
+    _ = linux.close(fds[0]);
+    reader_open = false;
+    thread.join();
+    try std.testing.expectEqual(errnoValue(error.Terminated), writer.result);
 }
 
 test "nonblocking standard regular file write is not polled or capped" {
