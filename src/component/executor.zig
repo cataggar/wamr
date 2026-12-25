@@ -433,9 +433,9 @@ fn liftMemory(side: transfer.Side, frame: *CallFrame) ?[]u8 {
     return if (side.memory) |memory| memory.bytes() else frame.memory(0);
 }
 
-/// Copies the results of a call for the component that it returns to. The copy has to
-/// exist before other guest code of the callee runs: its post-return function frees the
-/// results, and its other threads can change them after they were checked.
+/// Copies the results of a call for the component or the host that it returns to. The
+/// copy has to exist before other guest code of the callee runs: its post-return function
+/// frees the results, and its other threads can change them after they were checked.
 const ResultReceiver = struct {
     transfer: transfer.Transfer,
     types: []const ctypes.ValType,
@@ -468,6 +468,9 @@ const ResultReceiver = struct {
 // translated correctly. Pure-scalar element types still take the
 // existing opaque-bytes fast path.
 
+/// Call an export from the host. Strings, lists and maps in `out_results` are addresses in
+/// the memory of the callee, whose `post-return` function has run when this returns and
+/// can have freed them. `callComponentFuncInto` copies them for the host before that.
 pub fn callComponentFunc(
     comp_inst: *const ComponentInstance,
     func_name: []const u8,
@@ -503,6 +506,35 @@ pub fn callComponentFuncWithHostTaskContext(
         host_task_context,
         allocator,
     );
+}
+
+/// Call an export from the host, and copy the strings, lists and maps of its results to
+/// `memory` before other code of the callee runs: its post-return function can free
+/// them, and its other threads change them. They then point into `memory`, in UTF-8.
+/// Results without them are not copied.
+pub fn callComponentFuncInto(
+    comp_inst: *const ComponentInstance,
+    func_name: []const u8,
+    args: []const InterfaceValue,
+    out_results: []InterfaceValue,
+    memory: *transfer.HostMemory,
+    host_task_context: ?*anyopaque,
+    allocator: Allocator,
+) ExecutionError!void {
+    const flat = flattenForwardedChain(comp_inst, func_name) orelse return error.FunctionNotFound;
+    const owner: *ComponentInstance = @constCast(flat.owner);
+    const registry = TypeRegistry.init(owner.component);
+    const func_type = switch (registry.get(flat.local.func_type_idx) orelse return error.InvalidFuncType) {
+        .func => |ft| ft,
+        else => return error.InvalidFuncType,
+    };
+    const types = getResultValTypes(func_type, allocator) catch return error.OutOfMemory;
+    defer allocator.free(types);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const callee = calleeSide(owner, LiftOptions.fromOpts(flat.local.opts));
+    const receiver: ResultReceiver = .{ .transfer = .init(callee, memory.side(owner), registry, arena.allocator()), .types = types, .context = null };
+    return callComponentFuncByLocalWithHostTaskContext(flat.owner, flat.local, args, out_results, receiver, host_task_context, allocator);
 }
 
 /// Walk an `ExportedFunc.forwarded` chain starting from `(comp_inst,

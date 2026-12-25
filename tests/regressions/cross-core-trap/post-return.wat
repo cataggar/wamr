@@ -2,6 +2,7 @@
 ;; $R passes them on and overwrites its copy in the same way.
 ;; Every export of $C returns 7 if it got them as they were before that,
 ;; `t:c/c` from $K and `t:c/relayed` from $R.
+;; The host calls those of $K as `t:k/k`.
 (component
   (component $K
     (core module $M
@@ -18,12 +19,14 @@
     (core instance $m (instantiate $M))
     (alias core export $m "memory" (core memory $memory))
     (alias core export $m "free" (core func $free))
-    (func (export "text") (result string)
+    (func $text (export "text") (result string)
       (canon lift (core func $m "text") (memory $memory) (post-return $free)))
-    (func (export "texts") (result (list string))
+    (func $texts (export "texts") (result (list string))
       (canon lift (core func $m "texts") (memory $memory) (post-return $free)))
-    (func (export "maybe") (result (result string))
-      (canon lift (core func $m "maybe") (memory $memory) (post-return $free))))
+    (func $maybe (export "maybe") (result (result string))
+      (canon lift (core func $m "maybe") (memory $memory) (post-return $free)))
+    (instance $i (export "text" (func $text)) (export "texts" (func $texts)) (export "maybe" (func $maybe)))
+    (export "k" (instance $i)))
   (component $R
     (import "text" (func $string (result string)))
     (import "texts" (func $strings (result (list string))))
@@ -113,4 +116,6 @@
   (instance $relayed (instantiate $C
     (with "text" (func $r "text")) (with "texts" (func $r "texts")) (with "maybe" (func $r "maybe"))))
   (export "t:c/c" (instance $c "t:c/c"))
-  (export "t:c/relayed" (instance $relayed "t:c/c")))
+  (export "t:c/relayed" (instance $relayed "t:c/c"))
+  (alias export $k "k" (instance $k_k))
+  (export "t:k/k" (instance $k_k)))

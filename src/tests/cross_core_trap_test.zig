@@ -1100,6 +1100,50 @@ test "a component gets results before their post-return function frees them" {
     }
 }
 
+test "the host gets results before their post-return function frees them" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        // A lazily compiled module can only have one instance, and this one has two.
+        if (mode != null and mode.?.options.lazy_jit) continue;
+        for ([_][]const u8{ "text", "texts", "maybe" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            var fixture = try Fixture.init(@embedFile("cross_core_trap_post-return"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            var memory: wamr.component_transfer.HostMemory = .{ .allocator = gpa };
+            defer memory.deinit();
+            var path: [32]u8 = undefined;
+            var results: [1]InterfaceValue = undefined;
+            try executor.callComponentFuncInto(fixture.inst, try std.fmt.bufPrint(&path, "t:k/k/{s}", .{name}), &.{}, &results, &memory, null, gpa);
+            defer results[0].deinit(gpa);
+            const data = memory.memory.data;
+            switch (results[0]) {
+                .string => |text| try std.testing.expectEqualStrings("hello", data[text.ptr..][0..text.len]),
+                .list => |list| {
+                    try std.testing.expectEqual(2, list.len);
+                    try std.testing.expectEqualStrings("hello", try storedString(data, list.ptr));
+                    try std.testing.expectEqualStrings("world!", try storedString(data, list.ptr + 8));
+                },
+                .result_val => |result| {
+                    try std.testing.expect(result.is_ok);
+                    const text = result.payload.?.string;
+                    try std.testing.expectEqualStrings("world!", data[text.ptr..][0..text.len]);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+}
+
+/// The string whose pointer and length are at `at`.
+fn storedString(memory: []const u8, at: u32) ![]const u8 {
+    const ptr = std.mem.readInt(u32, memory[at..][0..4], .little);
+    const len = std.mem.readInt(u32, memory[at + 4 ..][0..4], .little);
+    if (@as(u64, ptr) + len > memory.len) return error.TestUnexpectedResult;
+    return memory[ptr..][0..len];
+}
+
 test "GOAWAY after a trap tells which HTTP/2 requests the component did not see" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
