@@ -14,6 +14,7 @@ const abi = @import("canonical_abi.zig");
 const core_types = @import("../runtime/common/types.zig");
 const ctypes = @import("types.zig");
 const lift = @import("lift.zig");
+const unicode = @import("unicode.zig");
 const ComponentInstance = @import("instance.zig").ComponentInstance;
 
 const Allocator = std.mem.Allocator;
@@ -293,16 +294,25 @@ pub const Transfer = struct {
             }
             return new;
         }
-        const target: Text.Form = switch (self.to.encoding) {
-            .utf8 => .utf8,
-            .utf16 => .utf16,
-            .latin1_utf16 => if (try (try self.text(old)).fitsLatin1()) .latin1 else .utf16,
-        };
-        const size = try stringSize(try (try self.text(old)).sizeIn(target));
-        const read: Reading = .{ .ptr = old.ptr, .len = (try self.text(old)).bytes.len, .outer = self.reading };
-        const ptr = try self.alloc(&read, size, if (self.to.encoding == .utf8) 1 else 2);
         const source = try self.text(old);
-        try source.write(target, (try self.to.bytes())[ptr..][0..size]);
+        // Only UTF-16 that stays UTF-16 needs no pass before the copy.
+        const target: unicode.Form, const measured: usize = if (self.to.encoding == .utf16 and source.form == .utf16)
+            .{ .utf16, source.bytes.len }
+        else measured: {
+            const sizes = try unicode.measure(source.bytes, source.form);
+            const form: unicode.Form = switch (self.to.encoding) {
+                .utf8 => .utf8,
+                .utf16 => .utf16,
+                .latin1_utf16 => if (sizes.latin1 != null) .latin1 else .utf16,
+            };
+            break :measured .{ form, sizes.in(form).? };
+        };
+        const size = try stringSize(measured);
+        const read: Reading = .{ .ptr = old.ptr, .len = source.bytes.len, .outer = self.reading };
+        const ptr = try self.alloc(&read, size, if (self.to.encoding == .utf8) 1 else 2);
+        // `realloc` can have moved the memory.
+        const moved = try self.text(old);
+        try unicode.convert(moved.bytes, moved.form, (try self.to.bytes())[ptr..][0..size], target);
         const units: u32 = if (target == .utf16) size / 2 else size;
         const tag: u32 = if (self.to.encoding == .latin1_utf16 and target == .utf16) abi.LATIN1_UTF16_TAG else 0;
         const new: PtrLen = .{ .ptr = ptr, .len = units | tag };
@@ -377,13 +387,11 @@ pub fn callMemory(inst: *const ComponentInstance) ?*core_types.MemoryInstance {
 /// A string in the memory of a component. Its range and alignment are checked when it is
 /// read, and its text while it is converted: the source can have changed since the lift.
 const Text = struct {
-    const Form = enum { utf8, utf16, latin1 };
-
     bytes: []const u8,
-    form: Form,
+    form: unicode.Form,
 
     fn of(memory: []u8, string: PtrLen, encoding: ctypes.StringEncoding) error{ PointerOutOfBounds, UnalignedPointer }!Text {
-        const form: Form = switch (encoding) {
+        const form: unicode.Form = switch (encoding) {
             .utf8 => .utf8,
             .utf16 => .utf16,
             .latin1_utf16 => if (string.len & abi.LATIN1_UTF16_TAG != 0) .utf16 else .latin1,
@@ -391,76 +399,6 @@ const Text = struct {
         const units: u64 = if (encoding == .latin1_utf16) string.len & ~abi.LATIN1_UTF16_TAG else string.len;
         const width: u32 = if (form == .utf16) 2 else 1;
         return .{ .bytes = try range(memory, string.ptr, units * width, if (encoding == .utf8) 1 else 2), .form = form };
-    }
-
-    fn next(self: Text, at: *usize) error{InvalidString}!?u21 {
-        const rest = self.bytes[at.*..];
-        if (rest.len == 0) return null;
-        switch (self.form) {
-            .latin1 => {
-                at.* += 1;
-                return rest[0];
-            },
-            .utf8 => {
-                const len = std.unicode.utf8ByteSequenceLength(rest[0]) catch return error.InvalidString;
-                if (len > rest.len) return error.InvalidString;
-                at.* += len;
-                return std.unicode.utf8Decode(rest[0..len]) catch error.InvalidString;
-            },
-            .utf16 => {
-                const high = std.mem.readInt(u16, rest[0..2], .little);
-                at.* += 2;
-                if (std.unicode.utf16IsLowSurrogate(high)) return error.InvalidString;
-                if (!std.unicode.utf16IsHighSurrogate(high)) return high;
-                if (rest.len < 4) return error.InvalidString;
-                at.* += 2;
-                return std.unicode.utf16DecodeSurrogatePair(&.{ high, std.mem.readInt(u16, rest[2..4], .little) }) catch error.InvalidString;
-            },
-        }
-    }
-
-    fn fitsLatin1(self: Text) error{InvalidString}!bool {
-        if (self.form == .latin1) return true;
-        var at: usize = 0;
-        while (try self.next(&at)) |c| if (c > 0xff) return false;
-        return true;
-    }
-
-    fn sizeIn(self: Text, form: Form) error{InvalidString}!usize {
-        if (form == self.form) return self.bytes.len;
-        var size: usize = 0;
-        var at: usize = 0;
-        while (try self.next(&at)) |c| size += try sizeOf(c, form);
-        return size;
-    }
-
-    fn sizeOf(c: u21, form: Form) error{InvalidString}!usize {
-        return switch (form) {
-            .latin1 => 1,
-            .utf8 => std.unicode.utf8CodepointSequenceLength(c) catch error.InvalidString,
-            .utf16 => if (c >= 0x10000) 4 else 2,
-        };
-    }
-
-    fn write(self: Text, form: Form, target: []u8) error{InvalidString}!void {
-        if (form == self.form) return @memcpy(target, self.bytes);
-        var used: usize = 0;
-        var at: usize = 0;
-        while (try self.next(&at)) |c| {
-            const size = try sizeOf(c, form);
-            if (size > target.len - used) return error.InvalidString;
-            const out = target[used..][0..size];
-            used += size;
-            switch (form) {
-                .latin1 => out[0] = std.math.cast(u8, c) orelse return error.InvalidString,
-                .utf8 => _ = std.unicode.utf8Encode(c, out) catch return error.InvalidString,
-                .utf16 => if (c >= 0x10000) {
-                    std.mem.writeInt(u16, out[0..2], @intCast(0xd800 + (c - 0x10000 >> 10)), .little);
-                    std.mem.writeInt(u16, out[2..4], @intCast(0xdc00 + (c & 0x3ff)), .little);
-                } else std.mem.writeInt(u16, out[0..2], @intCast(c), .little),
-            }
-        }
-        if (used != target.len) return error.InvalidString;
     }
 };
 
