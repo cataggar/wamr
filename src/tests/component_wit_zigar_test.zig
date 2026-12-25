@@ -632,8 +632,8 @@ test "#1134: benchmark comptime CanonLift vs dynamic InterfaceValue host dispatc
         defer for (dyn_args) |arg| arg.deinit(allocator);
         var dyn_results = [_]abi.InterfaceValue{.{ .s64 = 0 }};
         try adapter.call(null, &comp_inst, dyn_args, &dyn_results, allocator);
-        var core_out: [2]u32 = undefined;
-        _ = try abi.lowerFlat(dyn_results[0], .s64, &core_out);
+        var core_out: [1]u64 = undefined;
+        try wamr.component_lower.flat(reg, .s64, dyn_results[0], &core_out);
         std.mem.doNotOptimizeAway(core_out[0]);
     }
     const t3 = std.Io.Clock.Timestamp.now(io, .awake);

@@ -4,6 +4,7 @@ const std = @import("std");
 const async_canon = @import("async_canon.zig");
 const OnEnd = @import("async.zig").Future.OnEnd;
 const handles = @import("handles.zig");
+const error_codes = @import("wasi_error_codes.zig");
 const InterfaceValue = @import("canonical_abi.zig").InterfaceValue;
 const ComponentInstance = @import("instance.zig").ComponentInstance;
 
@@ -356,9 +357,8 @@ pub fn getIncomingResponse(
         .ready_err => |code| blk: {
             const payload = try allocator.create(InterfaceValue);
             errdefer allocator.destroy(payload);
-            payload.* = .{
-                .variant_val = .{ .discriminant = code, .payload = null },
-            };
+            payload.* = try error_codes.http(allocator, code);
+            errdefer payload.deinit(allocator);
             const middle = try allocator.create(InterfaceValue);
             errdefer allocator.destroy(middle);
             middle.* = .{

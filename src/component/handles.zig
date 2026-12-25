@@ -326,7 +326,7 @@ pub const Give = struct {
     }
 
     /// Hosts have more than one form for some values. The ones that are not expected here
-    /// have no handles.
+    /// have no handles, or lowering refuses them.
     fn one(self: Give, t: ValType, value: InterfaceValue) error{ OutOfMemory, UnsupportedHandle }!InterfaceValue {
         if (!hasHandles(self.registry, t)) return value;
         switch (t) {
@@ -355,12 +355,12 @@ pub const Give = struct {
                         try self.stored(map.value, at + layout.val_offset);
                     }
                 },
-                .record => |record| if (value == .record_val) {
+                .record => |record| if (value == .record_val and value.record_val.len == record.fields.len) {
                     const fields = try self.arena.alloc(InterfaceValue, record.fields.len);
                     for (record.fields, value.record_val[0..fields.len], fields) |field, old, *new| new.* = try self.one(field.type, old);
                     return .{ .record_val = fields };
                 },
-                .tuple => |tuple| if (value == .tuple_val) {
+                .tuple => |tuple| if (value == .tuple_val and value.tuple_val.len == tuple.fields.len) {
                     const fields = try self.arena.alloc(InterfaceValue, tuple.fields.len);
                     for (tuple.fields, value.tuple_val[0..fields.len], fields) |field, old, *new| new.* = try self.one(field, old);
                     return .{ .tuple_val = fields };
@@ -505,6 +505,27 @@ fn any(registry: abi.TypeRegistry, t: ValType, visitor: anytype) bool {
         else => {},
     }
     return false;
+}
+
+test "Handles: removed entries do not pile up in the way of a search" {
+    const testing = std.testing;
+    var handles: Handles = .{};
+    defer handles.deinit(testing.allocator);
+    // The first 110 handles stay, and the others come and go.
+    for (0..20_000) |number| {
+        const key: Handles.Key = .{ .resource = resource_types.foreignSlot(1), .number = @intCast(number) };
+        try handles.add(testing.allocator, .own, key);
+        if (number < 110) continue;
+        const entry = (try handles.find(key)).?;
+        entry.value_ptr.owned = 0;
+        handles.removeIfUnused(entry);
+    }
+    try testing.expectEqual(110, handles.entries.count());
+    const capacity = handles.entries.capacity();
+    try testing.expectEqual(256, capacity);
+    var removed: u32 = 0;
+    for (handles.entries.metadata.?[0..capacity]) |slot| removed += @intFromBool(slot.isTombstone());
+    try testing.expect(removed <= capacity / 2);
 }
 
 test "Give: a host that leaves out a handle does not make the guest trap" {

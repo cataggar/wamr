@@ -992,10 +992,13 @@ pub fn storeValReg(memory: []u8, ptr: u32, t: ctypes.ValType, val: InterfaceValu
             // padding and any unused tail (smaller active arm) are
             // deterministically zero. See `zeroRange` (#842).
             zeroRange(memory, ptr, sizeOfType(reg, t));
+            // A host can give a case without payload as an enum.
+            const disc = try enumDiscriminantOf(val);
+            if (disc >= cases.len) return error.InvalidDiscriminant;
             switch (disc_sz) {
-                1 => storeU8(memory, ptr, @intCast(val.variant_val.discriminant)),
-                2 => storeU16(memory, ptr, @intCast(val.variant_val.discriminant)),
-                else => storeU32(memory, ptr, val.variant_val.discriminant),
+                1 => storeU8(memory, ptr, @intCast(disc)),
+                2 => storeU16(memory, ptr, @intCast(disc)),
+                else => storeU32(memory, ptr, disc),
             }
             // Per canon ABI: variant payload alignment is the **max**
             // alignment across all case payload types, not the current
@@ -1009,10 +1012,10 @@ pub fn storeValReg(memory: []u8, ptr: u32, t: ctypes.ValType, val: InterfaceValu
                     payload_align = @max(payload_align, alignOfType(reg, ct2));
                 }
             }
-            if (val.variant_val.payload) |payload| {
-                const ct = cases[val.variant_val.discriminant].type.?;
-                try storeValReg(memory, alignUp(ptr + disc_sz, payload_align), ct, payload.*, reg);
-            }
+            // A case without type can have an empty tuple as payload.
+            if (val == .variant_val) if (val.variant_val.payload) |payload| {
+                if (cases[disc].type) |ct| try storeValReg(memory, alignUp(ptr + disc_sz, payload_align), ct, payload.*, reg);
+            };
         },
         .option => {
             const idx = t.option;
@@ -1112,10 +1115,12 @@ fn storeValFromDef(memory: []u8, ptr: u32, td: ctypes.TypeDef, val: InterfaceVal
             const disc_sz = discriminantSize(v.cases.len);
             // Clear the whole variant region first (#842).
             zeroRange(memory, ptr, sizeOfTypeDef(reg, td));
+            const disc = try enumDiscriminantOf(val);
+            if (disc >= v.cases.len) return error.InvalidDiscriminant;
             switch (disc_sz) {
-                1 => storeU8(memory, ptr, @intCast(val.variant_val.discriminant)),
-                2 => storeU16(memory, ptr, @intCast(val.variant_val.discriminant)),
-                else => storeU32(memory, ptr, val.variant_val.discriminant),
+                1 => storeU8(memory, ptr, @intCast(disc)),
+                2 => storeU16(memory, ptr, @intCast(disc)),
+                else => storeU32(memory, ptr, disc),
             }
             // Per canon ABI: variant payload alignment is `max` across
             // all case payload types. (#520 wave 2)
@@ -1125,10 +1130,9 @@ fn storeValFromDef(memory: []u8, ptr: u32, td: ctypes.TypeDef, val: InterfaceVal
                     payload_align = @max(payload_align, alignOfType(reg, ct3));
                 }
             }
-            if (val.variant_val.payload) |payload| {
-                const ct = v.cases[val.variant_val.discriminant].type.?;
-                try storeValReg(memory, alignUp(ptr + disc_sz, payload_align), ct, payload.*, reg);
-            }
+            if (val == .variant_val) if (val.variant_val.payload) |payload| {
+                if (v.cases[disc].type) |ct| try storeValReg(memory, alignUp(ptr + disc_sz, payload_align), ct, payload.*, reg);
+            };
         },
         .flags => |fl| {
             if (fl.names.len <= 8) {
@@ -1201,92 +1205,6 @@ fn storeValFromDef(memory: []u8, ptr: u32, td: ctypes.TypeDef, val: InterfaceVal
         },
         .resource => storeU32(memory, ptr, handleWire(val)),
         else => {},
-    }
-}
-
-// ── Flat lowering (primitive) ────────────────────────────────────────────────
-
-/// Lower a primitive interface value to flat core values. Writes into `out`.
-/// Returns the number of core values written, or error for compound types.
-pub fn lowerFlat(val: InterfaceValue, t: ctypes.ValType, out: []u32) !u32 {
-    switch (t) {
-        .bool => {
-            out[0] = if (val.bool) 1 else 0;
-            return 1;
-        },
-        .s8 => {
-            out[0] = @as(u32, @intCast(@as(u8, @bitCast(val.s8))));
-            return 1;
-        },
-        .u8 => {
-            out[0] = val.u8;
-            return 1;
-        },
-        .s16 => {
-            out[0] = @as(u32, @intCast(@as(u16, @bitCast(val.s16))));
-            return 1;
-        },
-        .u16 => {
-            out[0] = val.u16;
-            return 1;
-        },
-        .s32 => {
-            out[0] = @bitCast(val.s32);
-            return 1;
-        },
-        .u32 => {
-            out[0] = val.u32;
-            return 1;
-        },
-        .char => {
-            out[0] = charOf(val);
-            return 1;
-        },
-        .s64 => {
-            const bits: u64 = @bitCast(val.s64);
-            out[0] = @truncate(bits);
-            if (out.len > 1) out[1] = @truncate(bits >> 32);
-            return 2;
-        },
-        .u64 => {
-            out[0] = @truncate(val.u64);
-            if (out.len > 1) out[1] = @truncate(val.u64 >> 32);
-            return 2;
-        },
-        .f32 => {
-            out[0] = val.f32;
-            return 1;
-        },
-        .f64 => {
-            out[0] = @truncate(val.f64);
-            if (out.len > 1) out[1] = @truncate(val.f64 >> 32);
-            return 2;
-        },
-        .own, .borrow => {
-            out[0] = handleWire(val);
-            return 1;
-        },
-        .future, .stream, .error_context => {
-            out[0] = val.handle;
-            return 1;
-        },
-        .string => {
-            out[0] = val.string.ptr;
-            if (out.len > 1) out[1] = val.string.len;
-            return 2;
-        },
-        .list => {
-            out[0] = val.list.ptr;
-            if (out.len > 1) out[1] = val.list.len;
-            return 2;
-        },
-        .map => {
-            const pl = if (val == .map) val.map else val.list;
-            out[0] = pl.ptr;
-            if (out.len > 1) out[1] = pl.len;
-            return 2;
-        },
-        .record, .variant, .tuple, .flags, .enum_, .option, .result, .type_idx => return error.CompoundNeedsRegistry,
     }
 }
 
@@ -1779,14 +1697,6 @@ test "loadVal: compound types return error" {
     var mem = @as([16]u8, @splat(0));
     try std.testing.expectError(error.CompoundNeedsRegistry, loadVal(&mem, 0, .{ .record = 0 }));
     try std.testing.expectError(error.CompoundNeedsRegistry, loadVal(&mem, 0, .{ .variant = 0 }));
-}
-
-test "lowerFlat: bool and string" {
-    var out: [2]u32 = undefined;
-    try std.testing.expectEqual(1, try lowerFlat(.{ .bool = true }, .bool, &out));
-    try std.testing.expectEqual(1, out[0]);
-    try std.testing.expectEqual(2, try lowerFlat(.{ .string = .{ .ptr = 200, .len = 10 } }, .string, &out));
-    try std.testing.expectEqual([_]u32{ 200, 10 }, out);
 }
 
 test "validateUtf8: valid and invalid" {
@@ -2521,10 +2431,6 @@ test "map<K, V> layout, store/load, flat lower, and validation (WASI 0.3.1)" {
     try std.testing.expect(loaded == .map);
     try std.testing.expectEqual(@as(u32, 16), loaded.map.ptr);
     try std.testing.expectEqual(@as(u32, 2), loaded.map.len);
-
-    var flat: [2]u32 = undefined;
-    try std.testing.expectEqual(@as(u32, 2), try lowerFlat(loaded, .{ .map = 0 }, &flat));
-    try std.testing.expectEqual([_]u32{ 16, 2 }, flat);
 
     try validatePtrLenValue(64, loaded, .{ .map = 0 }, reg, "map-test");
     if (comptime config.wamr_strict_canon) {

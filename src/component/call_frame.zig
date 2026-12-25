@@ -18,7 +18,6 @@
 //!   * `popSlot(t)`         — pop one core value, coerced to type `t`.
 //!   * `popLane()`          — pop the bits of one core value of any type
 //!                            (the last one first, on both engines).
-//!   * `pushSlotsU32(in)`   — push i32-flat slots in canonical order.
 //!   * `memory(idx)`        — borrow the active linear memory (may be
 //!                            invalidated by any subsequent realloc /
 //!                            executeCore on the same frame; callers
@@ -73,6 +72,16 @@ pub fn laneOf(v: core_types.Value) u64 {
     };
 }
 
+/// The core value of type `t` with the bits of `lane`, the inverse of `laneOf`.
+pub fn slotOf(t: core_types.ValType, lane: u64) core_types.Value {
+    return switch (t) {
+        .i64 => .{ .i64 = @bitCast(lane) },
+        .f32 => .{ .f32 = @bitCast(@as(u32, @truncate(lane))) },
+        .f64 => .{ .f64 = @bitCast(lane) },
+        else => .{ .i32 = @bitCast(@as(u32, @truncate(lane))) },
+    };
+}
+
 pub const FrameError = error{
     StackOverflow,
     StackUnderflow,
@@ -112,10 +121,6 @@ pub const InterpFrame = struct {
         return laneOf(self.env.pop() catch return error.StackUnderflow);
     }
 
-    pub fn pushSlotsU32(self: *InterpFrame, in: []const u32) FrameError!void {
-        for (in) |s| self.env.pushI32(@bitCast(s)) catch return error.StackOverflow;
-    }
-
     pub fn memory(self: *InterpFrame, memory_idx: u32) ?[]u8 {
         const mi = self.env.module_inst.getMemory(memory_idx) orelse return null;
         return mi.bytes();
@@ -143,7 +148,7 @@ pub const InterpFrame = struct {
     }
 
     /// Drive the core function `func_idx` with whatever args have
-    /// already been pushed via `pushSlot` / `pushSlotsU32`. Results
+    /// already been pushed via `pushSlot`. Results
     /// are left on the stack for the caller to pop via `popSlot` /
     /// `popLane`. `param_types` and `result_types` are advisory
     /// for the interp (the real signature is read from the module);
@@ -164,9 +169,8 @@ pub const InterpFrame = struct {
     }
 };
 
-/// AOT-backed frame. Buffers args lowered via `pushSlot` /
-/// `pushSlotsU32`, then drives `aot_runtime.callFuncScalar` on
-/// `executeCore`. Result slots from the core function are surfaced
+/// AOT-backed frame. Buffers args lowered via `pushSlot`,
+/// then drives `aot_runtime.callFuncScalar` on `executeCore`. Result slots from the core function are surfaced
 /// in canonical forward order via `popSlot` (cursor-advance into
 /// `results`), matching the abstraction the interp side gets from
 /// the operand stack.
@@ -280,10 +284,6 @@ pub const AotFrame = struct {
             .f64 => |x| @bitCast(x),
             else => error.StackUnderflow,
         };
-    }
-
-    pub fn pushSlotsU32(self: *AotFrame, in: []const u32) FrameError!void {
-        for (in) |s| try self.pushSlot(.{ .i32 = @bitCast(s) });
     }
 
     pub fn memory(self: *AotFrame, memory_idx: u32) ?[]u8 {
@@ -427,13 +427,6 @@ pub const CallFrame = union(enum) {
     pub fn popLane(self: *CallFrame) FrameError!u64 {
         return switch (self.*) {
             inline else => |*f| f.popLane(),
-        };
-    }
-
-    pub fn pushSlotsU32(self: *CallFrame, in: []const u32) FrameError!void {
-        return switch (self.*) {
-            .interp => |*f| f.pushSlotsU32(in),
-            .aot => |*f| f.pushSlotsU32(in),
         };
     }
 

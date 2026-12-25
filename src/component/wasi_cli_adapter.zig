@@ -46,6 +46,7 @@ const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
 const HttpInstance = @import("http_instance.zig").HttpInstance;
 const http_message_ends = @import("http_message_ends.zig");
+const error_codes = @import("wasi_error_codes.zig");
 const core_backend = @import("core_backend.zig");
 const debugAotEnabled = core_backend.debugAotEnabled;
 const adapter_resource = @import("../shared/adapter_resource.zig");
@@ -599,7 +600,7 @@ const sockets_p3_error_code_cases = [_]ctypes.Case{
     .{ .name = "other", .type = .{ .option = 13 } },
 };
 
-const sockets_p3_local_types = [_]ctypes.TypeDef{
+pub const sockets_p3_local_types = [_]ctypes.TypeDef{
     .{ .tuple = .{ .fields = &sockets_p3_ipv4_octets_fields } }, // 0
     .{ .tuple = .{ .fields = &sockets_p3_ipv6_groups_fields } }, // 1
     .{ .variant = .{ .cases = &sockets_p3_ip_address_cases } }, // 2
@@ -627,6 +628,7 @@ const SOCKETS_P3_RESULT_RESOLVE_IDX: u32 = 10;
 const SOCKETS_P3_RESULT_UDP_RECV_IDX: u32 = 11;
 const SOCKETS_P3_RESULT_UNIT_ERR_IDX: u32 = 12;
 const SOCKETS_P3_OPTION_STRING_IDX: u32 = 13;
+pub const SOCKETS_P3_ERROR_CODE_VARIANT_IDX: u32 = 9;
 /// Discriminant of the `other(option<string>)` arm in the 0.3
 /// error-code variant. Co-located with the case array so the helper
 /// fall-through path can route unmapped errors here without an
@@ -724,12 +726,8 @@ fn socketsP3LowerAsyncPayload(
 // `result<own<response>, error-code>` yields a 40-byte envelope
 // (`alignUp(alignUp(1, 8) + max(4, 32), 8) = 40`).
 //
-// The `mapHttpFetchError` table (#586) covers 17 distinct unit-payload
-// codes; the payload-bearing arms (DNS-error etc.) are still emitted with
-// `payload=null` and rely on the @memset(buf, 0) of the lower buffer to
-// produce a semantically-valid "no diagnostic info" payload (zeroed
-// `option<*>` == `none`). Declaring the payload arm types in this
-// registry is what keeps the envelope size matching wit-bindgen.
+// Error codes come from `wasi_error_codes.http`, which gives the payload arms
+// (DNS-error etc.) a payload without details (`option<*>` == `none`).
 
 const http_p3_dns_error_payload_fields = [_]ctypes.Field{
     .{ .name = "rcode", .type = .{ .option = 0 } },
@@ -750,9 +748,7 @@ const http_p3_field_size_payload_fields = [_]ctypes.Field{
 /// numeric discriminant matches `HttpErrorCode` (the 0.3 ordering, which
 /// happens to coincide with 0.2's). Several arms carry payloads in the
 /// 0.3 WIT — declared here so the variant envelope size matches what
-/// wit-bindgen produces; the host only ever emits unit-payload codes and
-/// relies on `@memset(buf, 0)` to leave the payload arm zeroed
-/// (option<*> = none, record { option<*> = none } etc.).
+/// wit-bindgen produces.
 const http_p3_error_code_cases = [_]ctypes.Case{
     .{ .name = "DNS-timeout", .type = null }, // 0
     .{ .name = "DNS-error", .type = .{ .record = 5 } }, // 1
@@ -795,7 +791,7 @@ const http_p3_error_code_cases = [_]ctypes.Case{
     .{ .name = "internal-error", .type = .{ .option = 0 } }, // 38
 };
 
-const http_p3_local_types = [_]ctypes.TypeDef{
+pub const http_p3_local_types = [_]ctypes.TypeDef{
     .{ .option = .{ .inner = .string } }, // 0: option<string>
     .{ .option = .{ .inner = .u8 } }, // 1: option<u8>
     .{ .option = .{ .inner = .u16 } }, // 2: option<u16>
@@ -823,7 +819,7 @@ const http_p3_filter_action_cases = [_]ctypes.Case{
     .{ .name = "respond", .type = .{ .own = 0 } },
 };
 
-const HTTP_P3_ERROR_CODE_VARIANT_IDX: u32 = 9;
+pub const HTTP_P3_ERROR_CODE_VARIANT_IDX: u32 = 9;
 const HTTP_P3_RESULT_CLIENT_SEND_IDX: u32 = 10;
 const HTTP_P3_RESULT_UNIT_ERR_IDX: u32 = 11;
 const HTTP_P3_RESULT_OPTION_TRAILERS_IDX: u32 = 13;
@@ -898,20 +894,15 @@ fn httpP3BuildClientSendOkIv(
 }
 
 /// Build a `result<own<response>, error-code>` err-arm InterfaceValue
-/// carrying the given 0.3 `error-code` discriminant. `payload=null`
-/// on the variant — the lowered buffer is `@memset(0)` first, so
-/// payload-bearing arms (DNS-error, internal-error, etc.) get a
-/// valid all-zero payload (`option<*>` = none, record { option<*>
-/// = none } etc.). Caller owns the returned tree and must `deinit`
-/// it after lowering.
+/// carrying the given 0.3 `error-code`. Caller owns the returned tree
+/// and must `deinit` it after lowering.
 fn httpP3BuildClientSendErrIv(
     allocator: Allocator,
     code: HttpErrorCode,
 ) !InterfaceValue {
     const err_payload = try allocator.create(InterfaceValue);
-    err_payload.* = .{
-        .variant_val = .{ .discriminant = @backingInt(code), .payload = null },
-    };
+    errdefer allocator.destroy(err_payload);
+    err_payload.* = try error_codes.http(allocator, @backingInt(code));
     return InterfaceValue{ .result_val = .{ .is_ok = false, .payload = err_payload } };
 }
 
@@ -3288,10 +3279,8 @@ fn mapFsError(err: anyerror) FsErrorCode {
 }
 
 /// `wasi:http/types.error-code` discriminant indices in WIT-declaration
-/// order. Used as `.variant_val.discriminant` for `result<_, error-code>`
-/// returns. Several variants carry payloads in the WIT (option<u64>,
-/// option<string>, etc.); the adapter only ever returns no-payload
-/// codes from default-deny stubs, so payload handling is deferred.
+/// order. `wasi_error_codes.http` builds the value, with the payload that
+/// some cases carry in the WIT (option<u64>, option<string>, etc.).
 pub const HttpErrorCode = enum(u32) {
     DNS_timeout = 0,
     DNS_error = 1,
@@ -4592,6 +4581,13 @@ pub const tchar_lut: [256]bool = blk: {
     while (c <= 'z') : (c += 1) t[c] = true;
     break :blk t;
 };
+
+/// RFC 3986 §3.1: `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn isValidScheme(text: []const u8) bool {
+    if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
+    for (text[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return false;
+    return true;
+}
 
 pub fn isValidFieldName(name: []const u8) bool {
     if (name.len == 0) return false;
@@ -7302,14 +7298,14 @@ pub fn inboundHttpStreamBufferLimit(
 
 pub fn notifyInboundHttpTaskReturn(
     thread_ctx: ?*execution_context.ThreadExecutionContext,
-    flat_values: []const u32,
+    flat_values: []const u64,
 ) void {
     const active = thread_ctx orelse return;
     const session = active.hostTaskContext(
         InboundHttpResponseSession,
     ) orelse return;
     if (flat_values.len < 2 or flat_values[0] != 0) return;
-    const response_handle = abi.decodeResourceWireAbi(flat_values[1]);
+    const response_handle = abi.decodeResourceWireAbi(@truncate(flat_values[1]));
     _ = session.selectP3Response(response_handle);
 }
 
@@ -18266,10 +18262,8 @@ pub const WasiCliAdapter = struct {
     /// targeting `wasi:sockets/types@0.3.0-rc-2026-03-15`. (#520 wave 2)
     fn socketResultErrP3(allocator: Allocator, code: SocketErrorCode) !InterfaceValue {
         const payload = try allocator.create(InterfaceValue);
-        payload.* = .{ .variant_val = .{
-            .discriminant = socketCodeToP3Disc(code),
-            .payload = null,
-        } };
+        errdefer allocator.destroy(payload);
+        payload.* = try error_codes.sockets(allocator, socketCodeToP3Disc(code), null);
         return .{ .result_val = .{ .is_ok = false, .payload = payload } };
     }
 
@@ -18290,35 +18284,15 @@ pub const WasiCliAdapter = struct {
         diag: ?[]const u8,
     ) !InterfaceValue {
         const disc = socketCodeToP3Disc(code);
+        const text: ?InterfaceValue.PtrLen = text: {
+            const msg = diag orelse break :text null;
+            if (disc != error_codes.sockets_other or msg.len == 0) break :text null;
+            const ptr = ci.hostAllocAndWrite(msg, 1) orelse break :text null;
+            break :text .{ .ptr = ptr, .len = @intCast(msg.len) };
+        };
         const payload = try allocator.create(InterfaceValue);
-        if (disc == SOCKETS_P3_ERROR_OTHER_DISC) {
-            if (diag) |msg| {
-                if (msg.len != 0) {
-                    if (ci.hostAllocAndWrite(msg, 1)) |ptr| {
-                        const str_iv = try allocator.create(InterfaceValue);
-                        str_iv.* = .{ .string = .{ .ptr = ptr, .len = @intCast(msg.len) } };
-                        const opt_iv = try allocator.create(InterfaceValue);
-                        opt_iv.* = .{ .option_val = .{ .is_some = true, .payload = str_iv } };
-                        payload.* = .{ .variant_val = .{
-                            .discriminant = disc,
-                            .payload = opt_iv,
-                        } };
-                        return .{ .result_val = .{ .is_ok = false, .payload = payload } };
-                    }
-                }
-            }
-            const none_iv = try allocator.create(InterfaceValue);
-            none_iv.* = .{ .option_val = .{ .is_some = false, .payload = null } };
-            payload.* = .{ .variant_val = .{
-                .discriminant = disc,
-                .payload = none_iv,
-            } };
-            return .{ .result_val = .{ .is_ok = false, .payload = payload } };
-        }
-        payload.* = .{ .variant_val = .{
-            .discriminant = disc,
-            .payload = null,
-        } };
+        errdefer allocator.destroy(payload);
+        payload.* = try error_codes.sockets(allocator, disc, text);
         return .{ .result_val = .{ .is_ok = false, .payload = payload } };
     }
 
@@ -18334,7 +18308,7 @@ pub const WasiCliAdapter = struct {
     /// 0.3 `variant` numbering expected by `wasi:sockets/types@0.3.0-*`
     /// guests. Used by `p3SocketWrapper` to share property setters /
     /// getters between the 0.2 and 0.3 binding tables (#561).
-    fn remapSocketErrDiscToP3(results: []InterfaceValue) void {
+    fn remapSocketErrDiscToP3(results: []InterfaceValue, allocator: Allocator) !void {
         if (results.len == 0) return;
         switch (results[0]) {
             .result_val => |rv| {
@@ -18342,9 +18316,9 @@ pub const WasiCliAdapter = struct {
                 const pl = rv.payload orelse return;
                 const mutable_pl: *InterfaceValue = @constCast(pl);
                 switch (mutable_pl.*) {
-                    .variant_val => |*vv| {
+                    .variant_val => |vv| {
                         const code: SocketErrorCode = @fromBackingInt(@intCast(vv.discriminant));
-                        vv.discriminant = socketCodeToP3Disc(code);
+                        mutable_pl.* = try error_codes.sockets(allocator, socketCodeToP3Disc(code), null);
                     },
                     else => {},
                 }
@@ -18373,7 +18347,7 @@ pub const WasiCliAdapter = struct {
                 allocator: Allocator,
             ) anyerror!void {
                 try inner(ctx_opaque, ci, args, results, allocator);
-                remapSocketErrDiscToP3(results);
+                try remapSocketErrDiscToP3(results, allocator);
             }
         };
     }
@@ -21537,20 +21511,9 @@ pub const WasiCliAdapter = struct {
         if (is_ok) {
             return InterfaceValue{ .result_val = .{ .is_ok = true, .payload = null } };
         }
-        const disc = socketCodeToP3Disc(code);
-        var err_arm_payload: ?*InterfaceValue = null;
-        if (disc == SOCKETS_P3_ERROR_OTHER_DISC) {
-            // Arm 14 is `other(option<string>)`. Emit `other(none)` so
-            // the lowering visits the option discriminant byte at the
-            // right offset (a `payload=null` here would leave the inner
-            // option's `is_some` byte unwritten — fine since we
-            // @memset(buf, 0) the buffer first, but explicit is safer).
-            const opt_iv = try allocator.create(InterfaceValue);
-            opt_iv.* = .{ .option_val = .{ .is_some = false, .payload = null } };
-            err_arm_payload = opt_iv;
-        }
         const err_iv = try allocator.create(InterfaceValue);
-        err_iv.* = .{ .variant_val = .{ .discriminant = disc, .payload = err_arm_payload } };
+        errdefer allocator.destroy(err_iv);
+        err_iv.* = try error_codes.sockets(allocator, socketCodeToP3Disc(code), null);
         return InterfaceValue{ .result_val = .{ .is_ok = false, .payload = err_iv } };
     }
 
@@ -23172,7 +23135,8 @@ pub const WasiCliAdapter = struct {
     /// Build a `result<X, http error-code>` err InterfaceValue.
     fn httpResultErr(allocator: Allocator, code: HttpErrorCode) !InterfaceValue {
         const payload = try allocator.create(InterfaceValue);
-        payload.* = .{ .variant_val = .{ .discriminant = @backingInt(code), .payload = null } };
+        errdefer allocator.destroy(payload);
+        payload.* = try error_codes.http(allocator, @backingInt(code));
         return .{ .result_val = .{ .is_ok = false, .payload = payload } };
     }
 
@@ -23201,18 +23165,64 @@ pub const WasiCliAdapter = struct {
         return .{ .option_val = .{ .is_some = true, .payload = payload } };
     }
 
-    fn httpVariantWithOptionalBytes(
-        ci: *ComponentInstance,
-        allocator: Allocator,
-        discriminant: u32,
-        maybe_bytes: ?[]const u8,
-    ) !InterfaceValue {
-        const payload: ?*InterfaceValue = if (maybe_bytes) |bytes| blk: {
-            const p = try allocator.create(InterfaceValue);
-            p.* = try httpBytesValue(ci, bytes);
-            break :blk p;
+    /// A `method` or `scheme`. Their case `other_case` carries `other`, which the setters
+    /// and the parsers of requests always store with it.
+    fn httpCaseWithText(ci: *ComponentInstance, allocator: Allocator, case: u32, other_case: u32, other: ?[]const u8) !InterfaceValue {
+        if (case != other_case) return .{ .variant_val = .{ .discriminant = case, .payload = null } };
+        const payload = try allocator.create(InterfaceValue);
+        errdefer allocator.destroy(payload);
+        payload.* = try httpBytesValue(ci, other orelse return error.InvalidArgs);
+        return .{ .variant_val = .{ .discriminant = case, .payload = payload } };
+    }
+
+    const HttpCase = struct { case: u32, other: ?[]u8 = null };
+
+    /// The case of a `method` or `scheme` that a guest passes, if it is valid. `names` are
+    /// the cases before `other`, whose text must be `valid`; a text that names a case
+    /// becomes that case.
+    fn httpCaseOf(self: *WasiCliAdapter, ci: *ComponentInstance, value: InterfaceValue, names: []const []const u8, comptime valid: fn ([]const u8) bool) !?HttpCase {
+        const other_case: u32 = @intCast(names.len);
+        const case: u32 = switch (value) {
+            .variant_val => |v| v.discriminant,
+            .enum_val, .u32 => |d| d,
+            else => return null,
+        };
+        if (case < other_case) return .{ .case = case };
+        if (case > other_case or value != .variant_val) return null;
+        const text = try extractArgBytesAlloc(self.allocator, ci, (value.variant_val.payload orelse return null).*) orelse return null;
+        const known = for (names, 0..) |name, i| {
+            if (asciiEqualIgnoreCase(text, name)) break i;
         } else null;
-        return .{ .variant_val = .{ .discriminant = discriminant, .payload = payload } };
+        if (!valid(text)) {
+            self.allocator.free(text);
+            return null;
+        }
+        const found = known orelse return .{ .case = other_case, .other = text };
+        self.allocator.free(text);
+        return .{ .case = @intCast(found) };
+    }
+
+    /// `set-method` of WASI 0.2 and 0.3. False if the method is not valid.
+    fn httpSetMethod(self: *WasiCliAdapter, ci: *ComponentInstance, request: anytype, value: InterfaceValue) !bool {
+        const method = try self.httpCaseOf(ci, value, &.{ "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH" }, isValidFieldName) orelse return false;
+        if (request.method_other) |old| self.allocator.free(old);
+        request.method_disc = method.case;
+        request.method_other = method.other;
+        return true;
+    }
+
+    /// `set-scheme` of WASI 0.2 and 0.3, with an `option<scheme>`. False if the scheme is
+    /// not valid.
+    fn httpSetScheme(self: *WasiCliAdapter, ci: *ComponentInstance, request: anytype, value: InterfaceValue) !bool {
+        const given: ?InterfaceValue = switch (value) {
+            .option_val => |option| if (option.is_some) (option.payload orelse return false).* else null,
+            else => value,
+        };
+        const scheme: ?HttpCase = if (given) |case| try self.httpCaseOf(ci, case, &.{ "HTTP", "HTTPS" }, isValidScheme) orelse return false else null;
+        if (request.scheme_other) |old| self.allocator.free(old);
+        request.scheme_disc = if (scheme) |known| known.case else null;
+        request.scheme_other = if (scheme) |known| known.other else null;
+        return true;
     }
 
     // Generic table push/lookup helpers for http resources. We reuse
@@ -24015,10 +24025,10 @@ pub const WasiCliAdapter = struct {
     /// carries a string payload. Default rep is `.get` (no payload).
     fn httpOutgoingRequestMethod(
         ctx_opaque: ?*anyopaque,
-        _: *ComponentInstance,
+        ci: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
-        _: Allocator,
+        allocator: Allocator,
     ) anyerror!void {
         const self: *WasiCliAdapter = @ptrCast(@alignCast(ctx_opaque.?));
         if (args.len < 1 or results.len == 0) return error.InvalidArgs;
@@ -24032,14 +24042,14 @@ pub const WasiCliAdapter = struct {
         };
         defer r_lease.release();
         const r = r_lease.value().*;
-        results[0] = .{ .variant_val = .{ .discriminant = r.method_disc, .payload = null } };
+        results[0] = try httpCaseWithText(ci, allocator, r.method_disc, 9, r.method_other);
     }
 
     /// `[method]outgoing-request.set-method(borrow, method)
     ///   -> result<_, _>`.
     fn httpOutgoingRequestSetMethod(
         ctx_opaque: ?*anyopaque,
-        _: *ComponentInstance,
+        ci: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
         _: Allocator,
@@ -24056,14 +24066,7 @@ pub const WasiCliAdapter = struct {
         };
         defer r_lease.release();
         const r = r_lease.value().*;
-        const disc: u32 = switch (args[1]) {
-            .variant_val => |v| v.discriminant,
-            .enum_val => |d| d,
-            .u32 => |d| d,
-            else => 0,
-        };
-        r.method_disc = disc;
-        results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
+        results[0] = .{ .result_val = .{ .is_ok = try self.httpSetMethod(ci, r, args[1]), .payload = null } };
     }
 
     /// `[method]outgoing-request.path-with-query(borrow)
@@ -24137,7 +24140,7 @@ pub const WasiCliAdapter = struct {
     /// `[method]outgoing-request.scheme(borrow) -> option<scheme>`.
     fn httpOutgoingRequestGetScheme(
         ctx_opaque: ?*anyopaque,
-        _: *ComponentInstance,
+        ci: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
         allocator: Allocator,
@@ -24156,7 +24159,8 @@ pub const WasiCliAdapter = struct {
         const r = r_lease.value().*;
         if (r.scheme_disc) |d| {
             const payload = try allocator.create(InterfaceValue);
-            payload.* = .{ .variant_val = .{ .discriminant = d, .payload = null } };
+            errdefer allocator.destroy(payload);
+            payload.* = try httpCaseWithText(ci, allocator, d, 2, r.scheme_other);
             results[0] = .{ .option_val = .{ .is_some = true, .payload = payload } };
         } else {
             results[0] = .{ .option_val = .{ .is_some = false, .payload = null } };
@@ -24167,7 +24171,7 @@ pub const WasiCliAdapter = struct {
     ///   -> result<_, _>`.
     fn httpOutgoingRequestSetScheme(
         ctx_opaque: ?*anyopaque,
-        _: *ComponentInstance,
+        ci: *ComponentInstance,
         args: []const InterfaceValue,
         results: []InterfaceValue,
         _: Allocator,
@@ -24184,33 +24188,7 @@ pub const WasiCliAdapter = struct {
         };
         defer r_lease.release();
         const r = r_lease.value().*;
-        switch (args[1]) {
-            .option_val => |opt| {
-                if (opt.is_some) {
-                    if (opt.payload) |p| {
-                        switch (p.*) {
-                            .variant_val => |v| {
-                                r.scheme_disc = v.discriminant;
-                            },
-                            .enum_val => |d| {
-                                r.scheme_disc = d;
-                            },
-                            .u32 => |d| {
-                                r.scheme_disc = d;
-                            },
-                            else => {},
-                        }
-                    }
-                } else {
-                    r.scheme_disc = null;
-                }
-            },
-            .variant_val => |v| {
-                r.scheme_disc = v.discriminant;
-            },
-            else => {},
-        }
-        results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
+        results[0] = .{ .result_val = .{ .is_ok = try self.httpSetScheme(ci, r, args[1]), .payload = null } };
     }
 
     /// `[method]outgoing-request.authority(borrow) -> option<string>`.
@@ -24537,12 +24515,7 @@ pub const WasiCliAdapter = struct {
         };
         defer r_lease.release();
         const r = r_lease.value().*;
-        results[0] = try httpVariantWithOptionalBytes(
-            ci,
-            allocator,
-            r.method_disc,
-            if (r.method_disc == 9) r.method_other else null,
-        );
+        results[0] = try httpCaseWithText(ci, allocator, r.method_disc, 9, r.method_other);
     }
 
     /// `[method]incoming-request.path-with-query(borrow)
@@ -24594,12 +24567,7 @@ pub const WasiCliAdapter = struct {
             return;
         };
         const payload = try allocator.create(InterfaceValue);
-        payload.* = try httpVariantWithOptionalBytes(
-            ci,
-            allocator,
-            disc,
-            if (disc == 2) r.scheme_other else null,
-        );
+        payload.* = try httpCaseWithText(ci, allocator, disc, 2, r.scheme_other);
         results[0] = .{ .option_val = .{ .is_some = true, .payload = payload } };
     }
 
@@ -25621,11 +25589,7 @@ pub const WasiCliAdapter = struct {
     ///
     /// Downcasts a borrowed `wasi:io/error.error` to the HTTP `error-code` it
     /// originated from. `none` if it is not an HTTP error. Today wamr's HTTP
-    /// pipeline reports failures as `error-code` and records none here. The
-    /// variant payload is `null`: payload-bearing arms (DNS-error,
-    /// internal-error, etc.) zero-fill in the canonical-ABI lower (see the
-    /// comment on `http_p3_error_code_cases`), giving a valid all-`none`
-    /// payload.
+    /// pipeline reports failures as `error-code` and records none here.
     fn httpErrorCodeFreeFn(
         ctx_opaque: ?*anyopaque,
         _: *ComponentInstance,
@@ -25640,9 +25604,8 @@ pub const WasiCliAdapter = struct {
             return;
         };
         const inner = try allocator.create(InterfaceValue);
-        inner.* = .{
-            .variant_val = .{ .discriminant = @backingInt(code), .payload = null },
-        };
+        errdefer allocator.destroy(inner);
+        inner.* = try error_codes.http(allocator, @backingInt(code));
         results[0] = .{ .option_val = .{ .is_some = true, .payload = inner } };
     }
 
@@ -27453,11 +27416,7 @@ pub const WasiCliAdapter = struct {
         };
         defer r_lease.release();
         const r = r_lease.value().*;
-        if (r.method_disc == 9 and r.method_other != null) {
-            results[0] = try httpVariantWithOptionalBytes(ci, allocator, 9, r.method_other);
-            return;
-        }
-        results[0] = .{ .variant_val = .{ .discriminant = r.method_disc, .payload = null } };
+        results[0] = try httpCaseWithText(ci, allocator, r.method_disc, 9, r.method_other);
     }
 
     fn httpRequestSetMethodP3(
@@ -27479,69 +27438,7 @@ pub const WasiCliAdapter = struct {
         };
         defer r_lease.release();
         const r = r_lease.value().*;
-
-        var disc: u32 = 0;
-        var other_view: ?[]const u8 = null;
-        var other_alloc: ?[]u8 = null;
-        defer if (other_alloc) |s| self.allocator.free(s);
-
-        switch (args[1]) {
-            .variant_val => |v| {
-                disc = v.discriminant;
-                if (v.discriminant == 9 and v.payload != null) {
-                    other_view = extractArgBytes(ci, v.payload.?.*);
-                    if (other_view == null) {
-                        other_alloc = try extractArgBytesAlloc(self.allocator, ci, v.payload.?.*);
-                    }
-                }
-            },
-            .enum_val => |d| disc = d,
-            .u32 => |d| disc = d,
-            else => {
-                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-                return;
-            },
-        }
-
-        // `Method::Other(name)` requires `name` to be a non-empty
-        // RFC 7230 token. The canonical tokens GET/HEAD/.../PATCH
-        // round-trip to the matching canonical discriminant (#538).
-        if (disc == 9) {
-            const name = other_view orelse (other_alloc orelse "");
-            if (!isValidFieldName(name)) {
-                results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-                return;
-            }
-            const canonical: ?u32 = blk: {
-                if (asciiEqualIgnoreCase(name, "GET")) break :blk 0;
-                if (asciiEqualIgnoreCase(name, "HEAD")) break :blk 1;
-                if (asciiEqualIgnoreCase(name, "POST")) break :blk 2;
-                if (asciiEqualIgnoreCase(name, "PUT")) break :blk 3;
-                if (asciiEqualIgnoreCase(name, "DELETE")) break :blk 4;
-                if (asciiEqualIgnoreCase(name, "CONNECT")) break :blk 5;
-                if (asciiEqualIgnoreCase(name, "OPTIONS")) break :blk 6;
-                if (asciiEqualIgnoreCase(name, "TRACE")) break :blk 7;
-                if (asciiEqualIgnoreCase(name, "PATCH")) break :blk 8;
-                break :blk null;
-            };
-            if (canonical) |cd| {
-                r.method_disc = cd;
-                if (r.method_other) |s| self.allocator.free(s);
-                r.method_other = null;
-            } else {
-                r.method_disc = 9;
-                if (r.method_other) |s| self.allocator.free(s);
-                r.method_other = try self.allocator.dupe(u8, name);
-            }
-        } else if (disc <= 8) {
-            r.method_disc = disc;
-            if (r.method_other) |s| self.allocator.free(s);
-            r.method_other = null;
-        } else {
-            results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-            return;
-        }
-        results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
+        results[0] = .{ .result_val = .{ .is_ok = try self.httpSetMethod(ci, r, args[1]), .payload = null } };
     }
 
     fn httpRequestGetPathP3(
@@ -27658,7 +27555,7 @@ pub const WasiCliAdapter = struct {
             return;
         };
         const inner = try allocator.create(InterfaceValue);
-        inner.* = try httpVariantWithOptionalBytes(ci, allocator, disc, if (disc == 2) r.scheme_other else null);
+        inner.* = try httpCaseWithText(ci, allocator, disc, 2, r.scheme_other);
         results[0] = .{ .option_val = .{ .is_some = true, .payload = inner } };
     }
 
@@ -27681,98 +27578,7 @@ pub const WasiCliAdapter = struct {
         };
         defer r_lease.release();
         const r = r_lease.value().*;
-
-        // Decompose `option<scheme>`:
-        //   .option_val (is_some=false)          → store None
-        //   .option_val payload=&variant_val     → use the variant
-        //   .variant_val direct                  → backward-compat
-        var new_disc: ?u32 = null;
-        var new_other_view: ?[]const u8 = null;
-        var new_other_alloc: ?[]u8 = null;
-        defer if (new_other_alloc) |s| self.allocator.free(s);
-
-        const variant_iv: ?InterfaceValue = switch (args[1]) {
-            .option_val => |opt| if (opt.is_some and opt.payload != null) opt.payload.?.* else null,
-            .variant_val, .enum_val, .u32 => args[1],
-            else => null,
-        };
-        if (variant_iv) |v| {
-            switch (v) {
-                .variant_val => |vv| {
-                    new_disc = vv.discriminant;
-                    if (vv.discriminant == 2 and vv.payload != null) {
-                        new_other_view = extractArgBytes(ci, vv.payload.?.*);
-                        if (new_other_view == null) {
-                            new_other_alloc = try extractArgBytesAlloc(self.allocator, ci, vv.payload.?.*);
-                        }
-                    }
-                },
-                .enum_val => |d| new_disc = d,
-                .u32 => |d| new_disc = d,
-                else => {},
-            }
-        }
-
-        if (new_disc) |raw_disc| {
-            // RFC 3986 §3.1: `scheme = ALPHA *(ALPHA / DIGIT / "+" /
-            // "-" / ".")`. The wasi-p3 `http-request` fixture's
-            // `test_schemes` checks single-char input (first byte
-            // ASCII-alpha → ok, anything else → err); the byte
-            // validator below also rejects multi-char inputs that
-            // contain non-scheme bytes (e.g. `http://` — the
-            // embedded colon / slash break the rule) per #552.
-            if (raw_disc == 2) {
-                const other_bytes = new_other_view orelse (new_other_alloc orelse "");
-                // Empty `Other` is invalid.
-                if (other_bytes.len == 0) {
-                    results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-                    return;
-                }
-                // The first byte must be ASCII-ALPHA per RFC 3986.
-                const first = other_bytes[0];
-                if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z'))) {
-                    results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-                    return;
-                }
-                // Subsequent bytes must each be ALPHA / DIGIT / "+" /
-                // "-" / ".". Reject anything outside that set —
-                // notably ":" and "/" which appear in URL fragments
-                // a guest might accidentally pass (#552).
-                for (other_bytes[1..]) |c| {
-                    const is_alpha = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
-                    const is_digit = c >= '0' and c <= '9';
-                    const is_sym = c == '+' or c == '-' or c == '.';
-                    if (!(is_alpha or is_digit or is_sym)) {
-                        results[0] = .{ .result_val = .{ .is_ok = false, .payload = null } };
-                        return;
-                    }
-                }
-                // Normalise `Other("http")` / `Other("https")` to the
-                // canonical `HTTP` / `HTTPS` variant.
-                if (asciiEqualIgnoreCase(other_bytes, "http")) {
-                    r.scheme_disc = 0;
-                    if (r.scheme_other) |s| self.allocator.free(s);
-                    r.scheme_other = null;
-                } else if (asciiEqualIgnoreCase(other_bytes, "https")) {
-                    r.scheme_disc = 1;
-                    if (r.scheme_other) |s| self.allocator.free(s);
-                    r.scheme_other = null;
-                } else {
-                    r.scheme_disc = 2;
-                    if (r.scheme_other) |s| self.allocator.free(s);
-                    r.scheme_other = try self.allocator.dupe(u8, other_bytes);
-                }
-            } else {
-                r.scheme_disc = raw_disc;
-                if (r.scheme_other) |s| self.allocator.free(s);
-                r.scheme_other = null;
-            }
-        } else {
-            r.scheme_disc = null;
-            if (r.scheme_other) |s| self.allocator.free(s);
-            r.scheme_other = null;
-        }
-        results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
+        results[0] = .{ .result_val = .{ .is_ok = try self.httpSetScheme(ci, r, args[1]), .payload = null } };
     }
 
     fn httpRequestGetAuthorityP3(
@@ -28627,9 +28433,7 @@ pub const WasiCliAdapter = struct {
             // exceptional code path. The deferred-completion
             // trampoline-shape requirement still holds for the
             // happy-deny path above.
-            const err_payload = try self.allocator.create(InterfaceValue);
-            err_payload.* = .{ .variant_val = .{ .discriminant = @backingInt(code), .payload = null } };
-            results[0] = .{ .result_val = .{ .is_ok = false, .payload = err_payload } };
+            results[0] = try httpP3BuildClientSendErrIv(self.allocator, code);
             return;
         };
         results[0] = .{ .handle = fh };
@@ -28663,10 +28467,10 @@ pub const WasiCliAdapter = struct {
         /// internal_error)`; len==1 → `(is_ok=disc==0, internal_error)`.
         /// Factored out of `dispatchHttpHandlerP3` so the decode is
         /// unit-testable in isolation (#570).
-        pub fn fromTaskReturnValues(flat: []const u32) HandleP3Outcome {
-            const disc: u32 = if (flat.len > 0) flat[0] else 1;
+        pub fn fromTaskReturnValues(flat: []const u64) HandleP3Outcome {
+            const disc: u32 = if (flat.len > 0) @truncate(flat[0]) else 1;
             const raw_payload: u32 = if (flat.len > 1)
-                flat[1]
+                @truncate(flat[1])
             else
                 @backingInt(HttpErrorCode.internal_error);
             const is_ok = disc == 0;
@@ -28704,18 +28508,18 @@ pub const WasiCliAdapter = struct {
         ///   - `flat[0]`: 0 = ok, 1 = err
         ///   - ok: `flat[1]` = 0 (forward) | 1 (respond), `flat[2]` = wire handle
         ///   - err: `flat[1]` = `error-code` discriminant
-        pub fn fromTaskReturnValues(flat: []const u32) FilterRequestP3Outcome {
-            const disc: u32 = if (flat.len > 0) flat[0] else 1;
+        pub fn fromTaskReturnValues(flat: []const u64) FilterRequestP3Outcome {
+            const disc: u32 = if (flat.len > 0) @truncate(flat[0]) else 1;
             if (disc != 0) {
                 const err_disc: u32 = if (flat.len > 1)
-                    flat[1]
+                    @truncate(flat[1])
                 else
                     @backingInt(HttpErrorCode.internal_error);
                 return .{ .err = err_disc };
             }
             if (flat.len < 3) return .{ .err = @backingInt(HttpErrorCode.internal_error) };
             const action_disc = flat[1];
-            const decoded_handle = executor_root.decodeResourceWire(flat[2]);
+            const decoded_handle = executor_root.decodeResourceWire(@truncate(flat[2]));
             return switch (action_disc) {
                 0 => .{ .forward = decoded_handle },
                 1 => .{ .respond = decoded_handle },
@@ -46174,6 +45978,71 @@ test "http #176: outgoing-request set-method persists" {
     try testing.expectEqual(@as(u32, 2), m_r[0].variant_val.discriminant);
 }
 
+test "wasi:http 0.2: set-method and set-scheme check the text of other, and keep the old value" {
+    const testing = std.testing;
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    var ci: ComponentInstance = undefined;
+    try ci.enableTestMem(testing.allocator, 4096);
+    defer ci.disableTestMem();
+    var f_r: [1]InterfaceValue = undefined;
+    try WasiCliAdapter.httpFieldsConstructor(&adapter, &ci, &.{}, &f_r, testing.allocator);
+    var req_r: [1]InterfaceValue = undefined;
+    try WasiCliAdapter.httpOutgoingRequestConstructor(&adapter, &ci, &.{.{ .handle = f_r[0].handle }}, &req_r, testing.allocator);
+    const rh = req_r[0].handle;
+    const request = adapter.http_outgoing_requests.unsafeGetPtrForTest(rh).?.*;
+    // Method or scheme, case, text, accepted, the case afterwards.
+    const Case = struct { bool, u32, []const u8, bool, u32 };
+    for ([_]Case{
+        .{ true, 9, "GET", true, 0 },
+        .{ true, 9, "PURGE", true, 9 },
+        .{ true, 9, "GET ", false, 9 },
+        .{ true, 9, "GET\r\n", false, 9 },
+        .{ true, 9, "", false, 9 },
+        .{ true, 10, "", false, 9 },
+        .{ false, 2, "https", true, 1 },
+        .{ false, 2, "x-custom", true, 2 },
+        .{ false, 2, "http://x/?", false, 2 },
+        .{ false, 2, "x custom", false, 2 },
+        .{ false, 2, "1http", false, 2 },
+        .{ false, 2, "", false, 2 },
+        .{ false, 3, "", false, 2 },
+    }) |case| {
+        errdefer std.debug.print("{s} {d} \"{s}\"\n", .{ if (case[0]) "method" else "scheme", case[1], case[2] });
+        const ptr = if (case[2].len == 0) 0 else ci.hostAllocAndWrite(case[2], 1).?;
+        const text: InterfaceValue = .{ .string = .{ .ptr = ptr, .len = @intCast(case[2].len) } };
+        const value: InterfaceValue = .{ .variant_val = .{ .discriminant = case[1], .payload = &text } };
+        const some: InterfaceValue = .{ .option_val = .{ .is_some = true, .payload = &value } };
+        var set: [1]InterfaceValue = undefined;
+        if (case[0])
+            try WasiCliAdapter.httpOutgoingRequestSetMethod(&adapter, &ci, &.{ .{ .handle = rh }, value }, &set, testing.allocator)
+        else
+            try WasiCliAdapter.httpOutgoingRequestSetScheme(&adapter, &ci, &.{ .{ .handle = rh }, some }, &set, testing.allocator);
+        try testing.expectEqual(case[3], set[0].result_val.is_ok);
+        try testing.expectEqual(case[4], if (case[0]) request.method_disc else request.scheme_disc.?);
+    }
+
+    // The getters give the text back, in the form of the WIT.
+    const other_cases = [_]ctypes.Case{.{ .name = "other", .type = .string }};
+    const types = abi.TypeRegistry.fromTypes(&.{
+        .{ .variant = .{ .cases = &(@as([9]ctypes.Case, @splat(.{ .name = "m", .type = null })) ++ other_cases) } },
+        .{ .variant = .{ .cases = &(@as([2]ctypes.Case, @splat(.{ .name = "s", .type = null })) ++ other_cases) } },
+        .{ .option = .{ .inner = .{ .variant = 1 } } },
+    });
+    var method: [1]InterfaceValue = undefined;
+    try WasiCliAdapter.httpOutgoingRequestMethod(&adapter, &ci, &.{.{ .handle = rh }}, &method, testing.allocator);
+    defer method[0].deinit(testing.allocator);
+    try @import("lower.zig").check(types, .{ .variant = 0 }, method[0]);
+    var scheme: [1]InterfaceValue = undefined;
+    try WasiCliAdapter.httpOutgoingRequestGetScheme(&adapter, &ci, &.{.{ .handle = rh }}, &scheme, testing.allocator);
+    defer scheme[0].deinit(testing.allocator);
+    try @import("lower.zig").check(types, .{ .option = 2 }, scheme[0]);
+    for ([_]struct { InterfaceValue, []const u8 }{ .{ method[0], "PURGE" }, .{ scheme[0].option_val.payload.?.*, "x-custom" } }) |got| {
+        const string = got[0].variant_val.payload.?.string;
+        try testing.expectEqualStrings(got[1], ci.readGuestBytes(string.ptr, string.len).?);
+    }
+}
+
 test "http #176: outgoing-request set-path persists" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
@@ -47050,6 +46919,29 @@ test "wasi:http #583 A2: future-response.drop while worker in flight defers slot
     }
     try testing.expect(!adapter.http_future_responses.contains(fut_handle));
     try testing.expectEqual(@as(usize, 0), adapter.pending_http_fetches.publishedCount());
+}
+
+test "wasi:http: future-incoming-response.get gives each error code the payload of its case" {
+    const testing = std.testing;
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    var ci: ComponentInstance = undefined;
+    // option<result<result<own<incoming-response>, error-code>>>
+    const types = abi.TypeRegistry.fromTypes(&(http_p3_local_types ++ [_]ctypes.TypeDef{
+        .{ .result = .{ .ok = .{ .result = HTTP_P3_RESULT_CLIENT_SEND_IDX }, .err = null } },
+        .{ .option = .{ .inner = .{ .result = http_p3_local_types.len } } },
+    }));
+    for (0..http_p3_error_code_cases.len) |case| {
+        errdefer std.debug.print("case {d}\n", .{case});
+        const future = try testing.allocator.create(FutureIncomingResponse);
+        future.* = .{ .state = .{ .ready_err = @intCast(case) } };
+        const handle = try adapter.pushFutureResponse(future);
+        var got: [1]InterfaceValue = undefined;
+        try WasiCliAdapter.httpFutureGet(&adapter, &ci, &.{.{ .handle = handle }}, &got, testing.allocator);
+        defer got[0].deinit(testing.allocator);
+        try @import("lower.zig").check(types, .{ .option = http_p3_local_types.len + 1 }, got[0]);
+        try WasiCliAdapter.httpFutureDrop(&adapter, &ci, &.{.{ .handle = handle }}, &.{}, testing.allocator);
+    }
 }
 
 test "adapter resource safety: future-response drop releases a ready response unless get moved it" {
@@ -52578,6 +52470,8 @@ test "wasi:http@0.3 (#552): scheme byte-validation accepts http/https, rejects b
     try testing.expect(!try Caller.callSet(&adapter, &ci, req_handle, "http://"));
     // Rejects empty.
     try testing.expect(!try Caller.callSet(&adapter, &ci, req_handle, ""));
+    // State preserved on rejection.
+    try testing.expectEqual(@as(?u32, 1), adapter.http_requests_p3.unsafeGetPtrForTest(req_handle).?.*.scheme_disc);
 }
 
 test "wasi:http@0.3 (#552): method byte-validation enforces RFC 7230 tchar" {
@@ -53545,6 +53439,7 @@ fn encodeLiveTrailerResult(
         .discriminant = 0,
         .payload = null,
     } };
+    defer error_value.deinit(allocator);
     const value = switch (result) {
         .none => InterfaceValue{ .result_val = .{
             .is_ok = true,
@@ -53562,10 +53457,7 @@ fn encodeLiveTrailerResult(
             } };
         },
         .err => |code| blk: {
-            error_value = .{ .variant_val = .{
-                .discriminant = @backingInt(code),
-                .payload = null,
-            } };
+            error_value = try error_codes.http(allocator, @backingInt(code));
             break :blk InterfaceValue{ .result_val = .{
                 .is_ok = false,
                 .payload = &error_value,
@@ -54816,7 +54708,7 @@ test "wasi:http #954 review: preassociated closed body starts writer before hand
     var thread_ctx = execution_context.ThreadExecutionContext{};
     var host_scope = thread_ctx.bindHostTaskContext(@ptrCast(session));
     defer host_scope.deinit();
-    const returned = [_]u32{
+    const returned = [_]u64{
         0,
         abi.encodeResourceWireAbi(fixture.response_handle),
     };
@@ -59579,7 +59471,7 @@ test "wasi:http@0.3 (#570): HandleP3Outcome.fromTaskReturnValues decodes Ok bran
     const HandleP3Outcome = WasiCliAdapter.HandleP3Outcome;
 
     // Ok branch with wire-encoded slot 1 → decoded payload 1.
-    const flat_ok = [_]u32{ 0, 2 };
+    const flat_ok = [_]u64{ 0, 2 };
     const out_ok = HandleP3Outcome.fromTaskReturnValues(&flat_ok);
     try testing.expect(out_ok.is_ok);
     try testing.expectEqual(@as(u32, 1), out_ok.payload);
@@ -59587,7 +59479,7 @@ test "wasi:http@0.3 (#570): HandleP3Outcome.fromTaskReturnValues decodes Ok bran
     // Wire 0 (sentinel "no resource") stays 0 after decode — the
     // host's `lookupHttpResponseP3(0)` then surfaces "invalid response
     // handle" cleanly rather than crashing.
-    const flat_ok_zero = [_]u32{ 0, 0 };
+    const flat_ok_zero = [_]u64{ 0, 0 };
     const out_ok_zero = HandleP3Outcome.fromTaskReturnValues(&flat_ok_zero);
     try testing.expect(out_ok_zero.is_ok);
     try testing.expectEqual(@as(u32, 0), out_ok_zero.payload);
@@ -59595,7 +59487,7 @@ test "wasi:http@0.3 (#570): HandleP3Outcome.fromTaskReturnValues decodes Ok bran
     // Trailing variant-join padding (wit-bindgen 0.45 produces 7 i32s
     // + 1 i64 = 8 slots for the joined `error-code` arm) is ignored —
     // only `flat[0..2]` is consulted.
-    const flat_ok_padded = [_]u32{ 0, 4, 0, 0, 0, 0, 0, 0 };
+    const flat_ok_padded = [_]u64{ 0, 4, 0, 0, 0, 0, 0, 0 };
     const out_ok_padded = HandleP3Outcome.fromTaskReturnValues(&flat_ok_padded);
     try testing.expect(out_ok_padded.is_ok);
     try testing.expectEqual(@as(u32, 3), out_ok_padded.payload); // wire 4 → slot 3
@@ -59609,7 +59501,7 @@ test "wasi:http@0.3 (#570): HandleP3Outcome.fromTaskReturnValues decodes Err bra
     const testing = std.testing;
     const HandleP3Outcome = WasiCliAdapter.HandleP3Outcome;
 
-    const flat_err = [_]u32{ 1, @backingInt(HttpErrorCode.HTTP_request_denied) };
+    const flat_err = [_]u64{ 1, @backingInt(HttpErrorCode.HTTP_request_denied) };
     const out = HandleP3Outcome.fromTaskReturnValues(&flat_err);
     try testing.expect(!out.is_ok);
     try testing.expectEqual(
@@ -59618,7 +59510,7 @@ test "wasi:http@0.3 (#570): HandleP3Outcome.fromTaskReturnValues decodes Err bra
     );
 
     // Defensive fallbacks: missing payload → internal_error.
-    const flat_err_short = [_]u32{1};
+    const flat_err_short = [_]u64{1};
     const out_short = HandleP3Outcome.fromTaskReturnValues(&flat_err_short);
     try testing.expect(!out_short.is_ok);
     try testing.expectEqual(

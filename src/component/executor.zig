@@ -26,6 +26,7 @@ const host_trampolines = @import("../runtime/aot/host_trampolines.zig");
 const core_backend = @import("core_backend.zig");
 const call_frame_mod = @import("call_frame.zig");
 const lift_mod = @import("lift.zig");
+const lower = @import("lower.zig");
 const handles_mod = @import("handles.zig");
 const resource_types = @import("resource_types.zig");
 const Lift = lift_mod.Lift;
@@ -1629,8 +1630,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
         core_rt_buf[0] = .i32;
         break :blk core_rt_buf[0..1];
     } else blk: {
-        core_rt_buf[0] = coreFlatSlotType(result_types[0], registry) catch
-            return error.AotPathUnsupported;
+        lower.coreTypes(registry, result_types[0], &core_rt_buf);
         break :blk core_rt_buf[0..1];
     };
 
@@ -1653,13 +1653,9 @@ fn callComponentFuncByLocalWithHostTaskContext(
     if (result_types.len == 0) {
         // No results — nothing to lift
     } else if (flat_result_count <= MAX_FLAT_RESULTS) {
-        const core_type: core_types.ValType = switch (singleFlatCoreType(registry, result_types[0])) {
-            .i64 => .i64,
-            .f32 => .f32,
-            .f64 => .f64,
-            else => .i32,
-        };
-        core_result = frame.popSlot(core_type) catch return error.StackUnderflow;
+        var core_type: [1]core_types.ValType = undefined;
+        lower.coreTypes(registry, result_types[0], &core_type);
+        core_result = frame.popSlot(core_type[0]) catch return error.StackUnderflow;
         const lanes = [_]u64{call_frame_mod.laneOf(core_result)};
         out_results[0] = lift.flat(result_types[0], &lanes) catch |err| return resultLiftFailed(exported.core_func_idx, err);
     } else {
@@ -1734,62 +1730,6 @@ fn endTrappedLift(
     const shared_trap = owner.threads.joinSharedThreads();
     if (had_shared_trap or shared_trap != null or coop_trap != null) return error.Trap;
     return if (frame.exited()) error.WasiExit else error.TrapInCoreFunction;
-}
-
-/// Map a single-flat-slot interface result type to its core wasm
-/// value type. Only valid when the interface type flattens to exactly
-/// one core slot (i.e. `flat_result_count <= MAX_FLAT_RESULTS=1`).
-/// Multi-slot results spill to memory: the lifted core function
-/// callee-allocates the buffer (via realloc) and returns its pointer
-/// as a single i32 (canon-ABI v1 spilled-result convention) — see
-/// the `flat_result_count > MAX_FLAT_RESULTS` branch in
-/// `callComponentFuncByLocal`.
-fn coreFlatSlotType(t: ctypes.ValType, registry: TypeRegistry) !core_types.ValType {
-    return switch (t) {
-        .bool, .s8, .u8, .s16, .u16, .s32, .u32, .char => .i32,
-        .s64, .u64 => .i64,
-        .f32 => .f32,
-        .f64 => .f64,
-        .enum_ => .i32,
-        .own, .borrow, .future, .stream, .error_context => .i32,
-        .result, .variant, .option, .flags, .tuple, .record => blk: {
-            if (abi.flattenCount(registry, t) != 1) return error.AotPathUnsupported;
-            break :blk switch (singleFlatCoreType(registry, t)) {
-                .i64 => .i64,
-                .f32 => .f32,
-                .f64 => .f64,
-                else => .i32,
-            };
-        },
-        .type_idx => |idx| blk: {
-            const td = registry.get(idx) orelse return error.AotPathUnsupported;
-            // Forward aggregate TypeDefs to the matching inline ValType so
-            // the recursion lands in the inline arm above (which enforces
-            // the `flattenCount == 1 → .i32` guard) or the direct `.enum_`
-            // arm. The `u32` payload of each ValType aggregate variant is
-            // itself a typeidx, and `flattenCount` collapses `type_idx`
-            // indirection identically to the inline form (see
-            // `canonical_abi.flattenCount` / `flattenCountDef`). So this
-            // is a pure reify-table extension — no semantic change.
-            // Without it, `wasi:cli/run.run`'s `result<unit,unit>`
-            // declared as a stand-alone TypeDef traps every AOT-backed
-            // export with `AotPathUnsupported` (issue #683).
-            const reified: ctypes.ValType = switch (td) {
-                .val => |inner| inner,
-                .resource => .{ .own = idx },
-                .result => .{ .result = idx },
-                .variant => .{ .variant = idx },
-                .option => .{ .option = idx },
-                .flags => .{ .flags = idx },
-                .enum_ => .{ .enum_ = idx },
-                .tuple => .{ .tuple = idx },
-                .record => .{ .record = idx },
-                else => return error.AotPathUnsupported,
-            };
-            break :blk try coreFlatSlotType(reified, registry);
-        },
-        else => error.AotPathUnsupported,
-    };
 }
 
 fn resolveAotCoreFuncResults(
@@ -2119,328 +2059,13 @@ fn argumentLift(
 // ── Helper: push/pop interface values as core stack values ──────────────────
 
 fn pushInterfaceValue(frame: *CallFrame, val: InterfaceValue, t: ctypes.ValType, registry: TypeRegistry) !void {
-    switch (t) {
-        .bool => try frame.pushSlot(.{ .i32 = if (val.bool) 1 else 0 }),
-        .s8 => try frame.pushSlot(.{ .i32 = @as(i32, val.s8) }),
-        .u8 => try frame.pushSlot(.{ .i32 = @as(i32, @intCast(val.u8)) }),
-        .s16 => try frame.pushSlot(.{ .i32 = @as(i32, val.s16) }),
-        .u16 => try frame.pushSlot(.{ .i32 = @as(i32, @intCast(val.u16)) }),
-        .s32 => try frame.pushSlot(.{ .i32 = val.s32 }),
-        .u32 => try frame.pushSlot(.{ .i32 = @bitCast(val.u32) }),
-        .char => try frame.pushSlot(.{ .i32 = @bitCast(abi.charOf(val)) }),
-        .s64 => try frame.pushSlot(.{ .i64 = val.s64 }),
-        .u64 => try frame.pushSlot(.{ .i64 = @bitCast(val.u64) }),
-        .f32 => try frame.pushSlot(.{ .f32 = @bitCast(val.f32) }),
-        .f64 => try frame.pushSlot(.{ .f64 = @bitCast(val.f64) }),
-        .own, .borrow => try frame.pushSlot(.{ .i32 = @bitCast(abi.handleWire(val)) }),
-        .future, .stream, .error_context => try frame.pushSlot(.{ .i32 = @bitCast(val.handle) }),
-        .string => {
-            try frame.pushSlot(.{ .i32 = @bitCast(val.string.ptr) });
-            try frame.pushSlot(.{ .i32 = @bitCast(val.string.len) });
-        },
-        .list => {
-            try frame.pushSlot(.{ .i32 = @bitCast(val.list.ptr) });
-            try frame.pushSlot(.{ .i32 = @bitCast(val.list.len) });
-        },
-        .map => {
-            const pl = if (val == .map) val.map else val.list;
-            try frame.pushSlot(.{ .i32 = @bitCast(pl.ptr) });
-            try frame.pushSlot(.{ .i32 = @bitCast(pl.len) });
-        },
-        // result<T, E>: flat repr is `[i32 disc] ++ join(flatten(T), flatten(E))`,
-        // where the per-slot join takes the wider of the two arms (treated as
-        // i32 here since stdio-echo's variants land on i32-only payloads).
-        // Inactive slots are zero-filled; payload values for the active arm
-        // are recursively pushed and any remaining slots are then zero-filled.
-        // A future slice can extend this to mixed i32/i64/f32/f64 joins.
-        .result => |idx| {
-            const td = registry.get(idx) orelse return error.CompoundNeedsRegistry;
-            const r = switch (td) {
-                .result => |rt| rt,
-                else => return error.CompoundNeedsRegistry,
-            };
-            const total_payload_slots = abi.flattenCount(registry, t) - 1;
-            const disc: i32 = if (val.result_val.is_ok) 0 else 1;
-            try frame.pushSlot(.{ .i32 = disc });
-
-            const arm_type: ?ctypes.ValType = if (val.result_val.is_ok) r.ok else r.err;
-            var pushed: u32 = 0;
-            if (arm_type) |at| {
-                if (val.result_val.payload) |p| {
-                    try pushInterfaceValue(frame, p.*, at, registry);
-                    pushed = abi.flattenCount(registry, at);
-                }
-            }
-            while (pushed < total_payload_slots) : (pushed += 1) {
-                try frame.pushSlot(.{ .i32 = 0 });
-            }
-        },
-        // Compound types — lower into a scratch buffer via
-        // `lowerFlatReg`, then push the flat i32 slots onto the stack
-        // in canonical order. The variant / record / tuple / flags /
-        // enum_ / option shapes show up in sockets/filesystem fixture
-        // results (e.g. a host that returns `result<_, error-code>`
-        // with an `error-code` variant payload). (#520 wave 2)
-        .record, .variant, .tuple, .flags, .enum_, .option => {
-            const total_slots = abi.flattenCount(registry, t);
-            var slot_buf: [32]u32 = undefined;
-            if (total_slots > slot_buf.len) return error.CompoundNeedsRegistry;
-            const written = try lowerFlatReg(slot_buf[0..total_slots], val, t, registry);
-            // Pad any unused tail with zero (variant / option / result
-            // join behaviour: shorter arms zero-fill the remaining
-            // slots so the join's flat width is constant).
-            for (written..total_slots) |k| slot_buf[k] = 0;
-            try frame.pushSlotsU32(slot_buf[0..total_slots]);
-        },
-        // Resolve `.type_idx` through the registry and re-dispatch on
-        // the reified ValType. The registry may have been extended with
-        // an instance-type body's local types (#156 H4a/H4b), so the
-        // index can land on a `.val v` wrapper, a resource definition,
-        // or any compound TypeDef.
-        .type_idx => |idx| {
-            const td = registry.get(idx) orelse return error.CompoundNeedsRegistry;
-            const reified: ctypes.ValType = switch (td) {
-                .val => |inner| inner,
-                .list => .{ .list = idx },
-                .map => .{ .map = idx },
-                .record => .{ .record = idx },
-                .tuple => .{ .tuple = idx },
-                .variant => .{ .variant = idx },
-                .flags => .{ .flags = idx },
-                .enum_ => .{ .enum_ = idx },
-                .option => .{ .option = idx },
-                .result => .{ .result = idx },
-                .resource => .{ .own = idx },
-                else => return error.CompoundNeedsRegistry,
-            };
-            try pushInterfaceValue(frame, val, reified, registry);
-        },
-    }
-}
-
-/// Lower a single value into a flat slot buffer (canonical order),
-/// returning the number of slots written. The buffer must be at least
-/// `flattenCount(registry, t)` slots long; the caller zero-pads any
-/// remaining tail (variant/option/result join behaviour). (#520 wave 2)
-fn lowerFlatReg(
-    out: []u32,
-    val: InterfaceValue,
-    t: ctypes.ValType,
-    registry: TypeRegistry,
-) error{ CompoundNeedsRegistry, InvalidTypeIndex, InvalidValue, BufferTooSmall }!u32 {
-    if (out.len == 0) return error.BufferTooSmall;
-    switch (t) {
-        .bool => {
-            out[0] = if (val.bool) 1 else 0;
-            return 1;
-        },
-        .s8 => {
-            out[0] = @as(u32, @intCast(@as(u8, @bitCast(val.s8))));
-            return 1;
-        },
-        .u8 => {
-            out[0] = val.u8;
-            return 1;
-        },
-        .s16 => {
-            out[0] = @as(u32, @intCast(@as(u16, @bitCast(val.s16))));
-            return 1;
-        },
-        .u16 => {
-            out[0] = val.u16;
-            return 1;
-        },
-        .s32 => {
-            out[0] = @bitCast(val.s32);
-            return 1;
-        },
-        .u32 => {
-            out[0] = val.u32;
-            return 1;
-        },
-        .char => {
-            out[0] = abi.charOf(val);
-            return 1;
-        },
-        .s64 => {
-            if (out.len < 2) return error.BufferTooSmall;
-            const bits: u64 = @bitCast(val.s64);
-            out[0] = @truncate(bits);
-            out[1] = @truncate(bits >> 32);
-            return 2;
-        },
-        .u64 => {
-            if (out.len < 2) return error.BufferTooSmall;
-            out[0] = @truncate(val.u64);
-            out[1] = @truncate(val.u64 >> 32);
-            return 2;
-        },
-        .f32 => {
-            out[0] = val.f32;
-            return 1;
-        },
-        .f64 => {
-            if (out.len < 2) return error.BufferTooSmall;
-            out[0] = @truncate(val.f64);
-            out[1] = @truncate(val.f64 >> 32);
-            return 2;
-        },
-        .own, .borrow => {
-            out[0] = abi.handleWire(val);
-            return 1;
-        },
-        .future, .stream, .error_context => {
-            out[0] = val.handle;
-            return 1;
-        },
-        .string => {
-            if (out.len < 2) return error.BufferTooSmall;
-            out[0] = val.string.ptr;
-            out[1] = val.string.len;
-            return 2;
-        },
-        .list => {
-            if (out.len < 2) return error.BufferTooSmall;
-            out[0] = val.list.ptr;
-            out[1] = val.list.len;
-            return 2;
-        },
-        .map => {
-            if (out.len < 2) return error.BufferTooSmall;
-            const pl = if (val == .map) val.map else val.list;
-            out[0] = pl.ptr;
-            out[1] = pl.len;
-            return 2;
-        },
-        .enum_ => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .enum_) return error.InvalidTypeIndex;
-            out[0] = switch (val) {
-                .enum_val => |e| e,
-                .variant_val => |v| v.discriminant,
-                else => return error.InvalidValue,
-            };
-            return 1;
-        },
-        .flags => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .flags) return error.InvalidTypeIndex;
-            const n_words: u32 = @intCast(@max(@as(usize, 1), (td.flags.names.len + 31) / 32));
-            if (out.len < n_words) return error.BufferTooSmall;
-            const words = val.flags_val;
-            for (0..n_words) |k| out[k] = if (k < words.len) words[k] else 0;
-            return n_words;
-        },
-        .record => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .record) return error.InvalidTypeIndex;
-            const fields_meta = td.record.fields;
-            const fields_val = val.record_val;
-            if (fields_val.len != fields_meta.len) return error.InvalidValue;
-            var off: u32 = 0;
-            for (fields_meta, 0..) |f, i| {
-                const ft = resolveArmType(f.type, registry);
-                const w = try lowerFlatReg(out[off..], fields_val[i], ft, registry);
-                off += w;
-            }
-            return off;
-        },
-        .tuple => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .tuple) return error.InvalidTypeIndex;
-            const fields_meta = td.tuple.fields;
-            const fields_val = val.tuple_val;
-            if (fields_val.len != fields_meta.len) return error.InvalidValue;
-            var off: u32 = 0;
-            for (fields_meta, 0..) |f, i| {
-                const ft = resolveArmType(f, registry);
-                const w = try lowerFlatReg(out[off..], fields_val[i], ft, registry);
-                off += w;
-            }
-            return off;
-        },
-        .variant => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .variant) return error.InvalidTypeIndex;
-            const cases = td.variant.cases;
-            const v = val.variant_val;
-            if (v.discriminant >= cases.len) return error.InvalidValue;
-            out[0] = v.discriminant;
-            var off: u32 = 1;
-            if (cases[v.discriminant].type) |ct| {
-                if (v.payload) |p| {
-                    const resolved = resolveArmType(ct, registry);
-                    off += try lowerFlatReg(out[off..], p.*, resolved, registry);
-                }
-            }
-            // Caller zero-pads tail to total flat width.
-            return off;
-        },
-        .option => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .option) return error.InvalidTypeIndex;
-            const o = val.option_val;
-            out[0] = if (o.is_some) 1 else 0;
-            var off: u32 = 1;
-            if (o.is_some) {
-                if (o.payload) |p| {
-                    const inner = resolveArmType(td.option.inner, registry);
-                    off += try lowerFlatReg(out[off..], p.*, inner, registry);
-                }
-            }
-            return off;
-        },
-        .result => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            if (td != .result) return error.InvalidTypeIndex;
-            const r = val.result_val;
-            out[0] = if (r.is_ok) 0 else 1;
-            var off: u32 = 1;
-            const arm_type: ?ctypes.ValType = if (r.is_ok) td.result.ok else td.result.err;
-            if (arm_type) |at| {
-                if (r.payload) |p| {
-                    const resolved = resolveArmType(at, registry);
-                    off += try lowerFlatReg(out[off..], p.*, resolved, registry);
-                }
-            }
-            return off;
-        },
-        .type_idx => |idx| {
-            const td = registry.get(idx) orelse return error.InvalidTypeIndex;
-            const reified: ctypes.ValType = switch (td) {
-                .val => |inner| inner,
-                .list => .{ .list = idx },
-                .map => .{ .map = idx },
-                .record => .{ .record = idx },
-                .tuple => .{ .tuple = idx },
-                .variant => .{ .variant = idx },
-                .flags => .{ .flags = idx },
-                .enum_ => .{ .enum_ = idx },
-                .option => .{ .option = idx },
-                .result => .{ .result = idx },
-                .resource => .{ .own = idx },
-                else => return error.InvalidTypeIndex,
-            };
-            return try lowerFlatReg(out, val, reified, registry);
-        },
-    }
-}
-
-/// Resolve a `.type_idx` ValType chain to a more concrete form so that
-/// `lowerFlatReg` can handle the
-/// common `result<own<R>, …>` / `option<own<R>>` shapes wabt emits
-/// (where R lives under `.type_idx -> .resource`).
-fn resolveArmType(t: ctypes.ValType, registry: TypeRegistry) ctypes.ValType {
-    var resolved = t;
-    while (resolved == .type_idx) {
-        const td = registry.get(resolved.type_idx) orelse return resolved;
-        resolved = switch (td) {
-            .val => |v| v,
-            .resource => return .{ .own = resolved.type_idx },
-            else => return resolved,
-        };
-    }
-    return resolved;
+    var lanes: [MAX_FLAT_PARAMS]u64 = undefined;
+    var types: [MAX_FLAT_PARAMS]core_types.ValType = undefined;
+    const count = abi.flattenCount(registry, t);
+    if (count > lanes.len) return error.CompoundNeedsRegistry;
+    try lower.flat(registry, t, val, lanes[0..count]);
+    lower.coreTypes(registry, t, types[0..count]);
+    for (lanes[0..count], types[0..count]) |lane, core_type| try frame.pushSlot(call_frame_mod.slotOf(core_type, lane));
 }
 
 // ── Helper: store interface values to linear memory ─────────────────────────
@@ -2451,7 +2076,8 @@ fn storeInterfaceValue(
     val: InterfaceValue,
     t: ctypes.ValType,
     registry: TypeRegistry,
-) abi.StoreError!void {
+) (abi.StoreError || lower.Error)!void {
+    try lower.check(registry, t, val);
     abi.storeVal(mem, ptr, t, val) catch |err| switch (err) {
         error.CompoundNeedsRegistry => {
             try abi.storeValReg(mem, ptr, t, val, registry);
@@ -2730,33 +2356,19 @@ pub fn dispatchCanonBuiltinWithCtx(
                     },
                 };
             };
-            const flat = allocator.alloc(u32, flat_count) catch return error.OutOfMemory;
-            errdefer allocator.free(flat);
             const lanes = allocator.alloc(u64, flat_count) catch return error.OutOfMemory;
-            defer allocator.free(lanes);
-            // Pop `flat_count` typed wasm operand slots in reverse
-            // (Canonical ABI pushes left-to-right). Each slot is one
-            // `Value` on the operand stack. i64/f64 are truncated
-            // to their low 32 bits, which is sufficient for
-            // our `[]u32` storage shape (i64 result slots in async
-            // result types are only used for payload-bearing variant
-            // cases the http-service fixture never produces). Long-term
-            // a typed flat storage will let us preserve i64 fidelity
-            // round-trip; for now we just need to keep the stack
-            // balanced and the first two i32 slots (disc + first-arm
-            // handle) intact.
+            errdefer allocator.free(lanes);
             var i: usize = flat_count;
             while (i > 0) {
                 i -= 1;
                 lanes[i] = call_frame_mod.laneOf(env.pop() catch return error.StackUnderflow);
             }
             try checkTaskReturn(comp_inst, registry, info.results, info.opts, lanes, allocator);
-            for (flat, lanes) |*low, lane| low.* = @truncate(lane);
             wasi_cli_adapter.notifyInboundHttpTaskReturn(
                 thread_context,
-                flat,
+                lanes,
             );
-            tm.returnTaskOwned(handle, flat, allocator);
+            tm.returnTaskOwned(handle, lanes, allocator);
         },
         .async_canon => |op| try dispatchAsyncCanon(
             comp_inst,
@@ -6247,63 +5859,49 @@ pub fn callComponentFuncAsyncWithHostTaskContext(
     }
 
     // Legacy sync-lift path: lift results, populate the task manually.
-    const result_count: usize = blk: {
-        const reg = TypeRegistry.init(owner_for_type.component);
-        if (reg.get(exported_local.func_type_idx)) |td| {
-            switch (td) {
-                .func => |ft| {
-                    switch (ft.results) {
-                        .none => break :blk 0,
-                        .unnamed => break :blk 1,
-                        .named => |named| break :blk named.len,
-                    }
-                },
-                else => break :blk 0,
-            }
-        }
-        break :blk 0;
+    const registry = TypeRegistry.init(owner_for_type.component);
+    const result_types = blk: {
+        const td = registry.get(exported_local.func_type_idx) orelse break :blk allocator.alloc(ctypes.ValType, 0);
+        break :blk if (td == .func) getResultValTypes(td.func, allocator) else allocator.alloc(ctypes.ValType, 0);
+    } catch {
+        task_manager.cancelTask(handle);
+        return error.OutOfMemory;
     };
+    defer allocator.free(result_types);
 
     // Execute synchronously (current impl — no real cooperative scheduling)
-    const results = allocator.alloc(InterfaceValue, result_count) catch {
+    const lanes = callForLanes(comp_inst, func_name, args, result_types, registry, host_task_context, allocator) catch |err| {
         task_manager.cancelTask(handle);
-        return error.OutOfMemory;
+        return err;
     };
-
-    callComponentFuncWithHostTaskContext(
-        comp_inst,
-        func_name,
-        args,
-        results,
-        host_task_context,
-        allocator,
-    ) catch |e| {
-        allocator.free(results);
-        task_manager.cancelTask(handle);
-        return e;
-    };
-
-    // Store flat results in the task (as u32 representation)
-    const flat_results = allocator.alloc(u32, result_count) catch {
-        for (results) |r| r.deinit(allocator);
-        allocator.free(results);
-        task_manager.cancelTask(handle);
-        return error.OutOfMemory;
-    };
-    for (results, 0..) |r, i| {
-        flat_results[i] = switch (r) {
-            .s32 => |v| @bitCast(v),
-            .u32 => |v| v,
-            .bool => |v| @intFromBool(v),
-            else => 0,
-        };
-        r.deinit(allocator);
-    }
-    allocator.free(results);
-
-    task_manager.returnTaskOwned(handle, flat_results, allocator);
+    task_manager.returnTaskOwned(handle, lanes, allocator);
 
     return handle;
+}
+
+/// Call an export and return the core values of its results.
+fn callForLanes(
+    comp_inst: *const ComponentInstance,
+    func_name: []const u8,
+    args: []const InterfaceValue,
+    result_types: []const ctypes.ValType,
+    registry: TypeRegistry,
+    host_task_context: ?*anyopaque,
+    allocator: Allocator,
+) ExecutionError![]u64 {
+    const results = allocator.alloc(InterfaceValue, result_types.len) catch return error.OutOfMemory;
+    defer allocator.free(results);
+    const lanes = allocator.alloc(u64, countFlatTypes(registry, result_types)) catch return error.OutOfMemory;
+    errdefer allocator.free(lanes);
+    try callComponentFuncWithHostTaskContext(comp_inst, func_name, args, results, host_task_context, allocator);
+    defer for (results) |result| result.deinit(allocator);
+    var used: usize = 0;
+    for (results, result_types) |result, t| {
+        const count = abi.flattenCount(registry, t);
+        lower.flat(registry, t, result, lanes[used..][0..count]) catch return error.LowerError;
+        used += count;
+    }
+    return lanes;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -6640,35 +6238,6 @@ test "dispatchCanonBuiltin: waitable.join late-arrival on a cancelled subtask ca
     try testing.expectEqual(STATUS_STARTED_CANCELLED, ws.items.items[0].code);
 }
 
-test "coreFlatSlotType: TypeDef indirection to single-slot result reifies to .i32 (#683)" {
-    // type 0: result<unit, unit> — discriminant only, flattens to 1 slot.
-    const result_unit = ctypes.TypeDef{ .result = .{ .ok = null, .err = null } };
-    const reg = TypeRegistry.fromTypes(&.{result_unit});
-    const slot = try coreFlatSlotType(.{ .type_idx = 0 }, reg);
-    try std.testing.expectEqual(core_types.ValType.i32, slot);
-}
-
-test "coreFlatSlotType: TypeDef indirection to multi-slot variant traps AotPathUnsupported (#683)" {
-    // type 0: variant { a, b(s64) } — 1 disc + 1 payload = 2 slots.
-    const variant_two_slot = ctypes.TypeDef{ .variant = .{ .cases = &.{
-        .{ .name = "a", .type = null },
-        .{ .name = "b", .type = .s64 },
-    } } };
-    const reg = TypeRegistry.fromTypes(&.{variant_two_slot});
-    const got = coreFlatSlotType(.{ .type_idx = 0 }, reg);
-    try std.testing.expectError(error.AotPathUnsupported, got);
-}
-
-test "coreFlatSlotType: TypeDef indirection to single-field record reifies to .i32 (#683)" {
-    // type 0: record { x: u32 } — flattens to 1 slot.
-    const record_one_slot = ctypes.TypeDef{ .record = .{ .fields = &.{
-        .{ .name = "x", .type = .u32 },
-    } } };
-    const reg = TypeRegistry.fromTypes(&.{record_one_slot});
-    const slot = try coreFlatSlotType(.{ .type_idx = 0 }, reg);
-    try std.testing.expectEqual(core_types.ValType.i32, slot);
-}
-
 test "countFlatTypes: primitives" {
     const reg = TypeRegistry.fromTypes(&.{});
     const types = [_]ctypes.ValType{ .s32, .s32, .f64 };
@@ -6832,14 +6401,14 @@ test "async poll flow: lift then return then poll" {
     try std.testing.expect(async_canon.asyncPollResult(&tm, lift_result.subtask_handle) == null);
 
     // Return values
-    var vals = [_]u32{ 42, 99 };
+    var vals = [_]u64{ 42, 99 };
     async_canon.asyncReturn(&tm, lift_result.subtask_handle, &vals);
 
     // Now poll — should get results
     const ret = async_canon.asyncPollResult(&tm, lift_result.subtask_handle);
     try std.testing.expect(ret != null);
-    try std.testing.expectEqual(@as(u32, 42), ret.?[0]);
-    try std.testing.expectEqual(@as(u32, 99), ret.?[1]);
+    try std.testing.expectEqual(42, ret.?[0]);
+    try std.testing.expectEqual(99, ret.?[1]);
 }
 
 test "async cancel flow: lift then cancel then poll" {
@@ -6880,7 +6449,7 @@ test "async waitable set: multiple subtasks" {
     try std.testing.expectEqual(@as(usize, 2), ws.items.items.len);
 
     // Complete first one
-    var vals1 = [_]u32{10};
+    var vals1 = [_]u64{10};
     async_canon.asyncReturn(&tm, r1.subtask_handle, &vals1);
 
     // First should be ready, second not
@@ -6888,7 +6457,7 @@ test "async waitable set: multiple subtasks" {
     try std.testing.expect(async_canon.asyncPollResult(&tm, r2.subtask_handle) == null);
 
     // Complete second
-    var vals2 = [_]u32{20};
+    var vals2 = [_]u64{20};
     async_canon.asyncReturn(&tm, r2.subtask_handle, &vals2);
     try std.testing.expect(async_canon.asyncPollResult(&tm, r2.subtask_handle) != null);
 }
@@ -10287,74 +9856,6 @@ pub const ComponentTrampolineCtx = struct {
     }
 };
 
-/// Shared trampoline entry point installed on every lowered core import.
-/// Reads the core arguments off the ExecEnv stack, lifts them into
-/// `InterfaceValue`s, invokes the bound `HostFunc`, and lowers the result
-/// values back onto the core stack.
-///
-/// Trampoline executed when a core wasm function imported by `canon.lower`
-/// is called. Pops args from the core stack, lifts them to component-level
-/// `InterfaceValue`s, invokes the bound `HostFunc`, and lowers the result
-/// values back onto the core stack.
-///
-/// Stack discipline mirrors the rest of the interpreter: args were pushed
-/// in natural order by the caller, so the last flat core value is on top.
-///
-/// Param/result spill follows the canon ABI for `lower`:
-/// - `flat_params <= MAX_FLAT_PARAMS`: each param is on the stack as flat
-///   core values (back-to-front pop order).
-/// - `flat_params > MAX_FLAT_PARAMS`: a single i32 ptr on the stack points
-///   at a tuple of params laid out per the canon ABI.
-/// - `flat_results <= MAX_FLAT_RESULTS`: results are pushed back as flat
-///   core values.
-/// - `flat_results > MAX_FLAT_RESULTS`: an additional i32 ptr was pushed by
-///   the caller (after the params or param-ptr) into which results must be
-///   stored. The trampoline returns nothing.
-///
-/// Either spill path requires `lower_opts.memory_idx` to resolve the linear
-/// memory; if absent the trampoline traps.
-fn singleFlatCoreType(registry: TypeRegistry, vt: ctypes.ValType) ctypes.CoreValType {
-    return switch (vt) {
-        .s64, .u64 => .i64,
-        .f32 => .f32,
-        .f64 => .f64,
-        .record => |idx| blk: {
-            const td = registry.get(idx) orelse break :blk .i32;
-            for (td.record.fields) |f| {
-                if (abi.flattenCount(registry, f.type) > 0) break :blk singleFlatCoreType(registry, f.type);
-            }
-            break :blk .i32;
-        },
-        .tuple => |idx| blk: {
-            const td = registry.get(idx) orelse break :blk .i32;
-            for (td.tuple.fields) |f| {
-                if (abi.flattenCount(registry, f) > 0) break :blk singleFlatCoreType(registry, f);
-            }
-            break :blk .i32;
-        },
-        .type_idx => |idx| blk: {
-            const td = registry.get(idx) orelse break :blk .i32;
-            break :blk switch (td) {
-                .val => |inner| singleFlatCoreType(registry, inner),
-                .record => |r| rec: {
-                    for (r.fields) |f| {
-                        if (abi.flattenCount(registry, f.type) > 0) break :rec singleFlatCoreType(registry, f.type);
-                    }
-                    break :rec .i32;
-                },
-                .tuple => |tup| tup_blk: {
-                    for (tup.fields) |f| {
-                        if (abi.flattenCount(registry, f) > 0) break :tup_blk singleFlatCoreType(registry, f);
-                    }
-                    break :tup_blk .i32;
-                },
-                else => .i32,
-            };
-        },
-        else => .i32,
-    };
-}
-
 /// Interpreter counterpart of `dispatchAotComponentTrampoline`.
 pub fn componentTrampoline(env_opaque: *anyopaque, ctx_opaque: ?*anyopaque) core_runtime_types.HostFnError!void {
     const ctx: *ComponentTrampolineCtx = @ptrCast(@alignCast(ctx_opaque.?));
@@ -10451,14 +9952,9 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
             ) catch |err| return trampolineTrap(env, ctx, err, .host_call);
             for (ctx.result_types) |t| handles_mod.receiveUnrecorded(ctx.comp_inst, registry, t) catch |err| return trampolineTrap(env, ctx, err, .lower_results);
             if (!results_spill and flat_results == 1 and ctx.result_types.len > 0) {
-                const raw_res = flat_results_buf[0];
-                switch (singleFlatCoreType(registry, ctx.result_types[0])) {
-                    .i32 => env.pushI32(@bitCast(@as(u32, @truncate(raw_res)))) catch |err| return trampolineTrap(env, ctx, err, .lower_results),
-                    .i64 => env.pushI64(@bitCast(raw_res)) catch |err| return trampolineTrap(env, ctx, err, .lower_results),
-                    .f32 => env.pushF32(@bitCast(@as(u32, @truncate(raw_res)))) catch |err| return trampolineTrap(env, ctx, err, .lower_results),
-                    .f64 => env.pushF64(@bitCast(raw_res)) catch |err| return trampolineTrap(env, ctx, err, .lower_results),
-                    else => unreachable,
-                }
+                var core_type: [1]core_types.ValType = undefined;
+                lower.coreTypes(registry, ctx.result_types[0], &core_type);
+                env.push(call_frame_mod.slotOf(core_type[0], flat_results_buf[0])) catch |err| return trampolineTrap(env, ctx, err, .lower_results);
             }
             return;
         }
@@ -11492,34 +10988,29 @@ fn runAotComponentTrampoline(
     if (params_spill and lowered_sig.param_types.len != 1) return error.UnsupportedSignature;
 
     if (ctx.lift_target == null) {
-        const result_is_int_or_void = lowered_sig.result_types.len == 0 or
-            (lowered_sig.result_types.len == 1 and
-                (lowered_sig.result_types[0] == .i32 or lowered_sig.result_types[0] == .i64));
-        if (result_is_int_or_void) {
-            if (ctx.host_func.call_flat) |call_flat| {
-                const retptr: u32 = if (lowered_sig.has_retptr)
-                    @truncate(regs[lowered_sig.param_types.len])
-                else
-                    0;
-                var flat_results_buf: [MAX_FLAT_RESULTS]u64 = .{0};
-                var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
-                const lower_scope = bindLowerCallContext(
-                    ctx.comp_inst,
-                    resolveAotLowerCallCtx(ctx, caller_vmctx),
-                    &lower_binding,
-                );
-                defer if (lower_scope) |scope| scope.deinit();
-                try call_flat(
-                    ctx.host_func.context,
-                    ctx.comp_inst,
-                    regs[0..lowered_sig.param_types.len],
-                    &flat_results_buf,
-                    retptr,
-                    allocator,
-                );
-                for (ctx.result_types) |t| try handles_mod.receiveUnrecorded(ctx.comp_inst, registry, t);
-                return flat_results_buf[0];
-            }
+        if (ctx.host_func.call_flat) |call_flat| {
+            const retptr: u32 = if (lowered_sig.has_retptr)
+                @truncate(regs[lowered_sig.param_types.len])
+            else
+                0;
+            var flat_results_buf: [MAX_FLAT_RESULTS]u64 = .{0};
+            var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
+            const lower_scope = bindLowerCallContext(
+                ctx.comp_inst,
+                resolveAotLowerCallCtx(ctx, caller_vmctx),
+                &lower_binding,
+            );
+            defer if (lower_scope) |scope| scope.deinit();
+            try call_flat(
+                ctx.host_func.context,
+                ctx.comp_inst,
+                regs[0..lowered_sig.param_types.len],
+                &flat_results_buf,
+                retptr,
+                allocator,
+            );
+            for (ctx.result_types) |t| try handles_mod.receiveUnrecorded(ctx.comp_inst, registry, t);
+            return flat_results_buf[0];
         }
     }
 
@@ -11616,62 +11107,13 @@ fn lowerAotDispatcherResult(
     lowered_ty: core_types.ValType,
     registry: TypeRegistry,
 ) error{UnsupportedSignature}!u64 {
-    if (lowered_ty == .f32 or lowered_ty == .f64) return error.UnsupportedSignature;
-    // Single-flat-slot interface results only — multi-slot shapes
-    // (string/list/multi-slot compounds) spill via the retptr path.
-    const lifted_core = coreFlatSlotType(t, registry) catch return error.UnsupportedSignature;
-    if (lifted_core != lowered_ty) return error.UnsupportedSignature;
-    return switch (t) {
-        .bool => @as(u64, @intCast(@as(u32, if (val.bool) 1 else 0))),
-        .s8 => @as(u64, @intCast(@as(u32, @bitCast(@as(i32, val.s8))))),
-        .u8 => @as(u64, val.u8),
-        .s16 => @as(u64, @intCast(@as(u32, @bitCast(@as(i32, val.s16))))),
-        .u16 => @as(u64, val.u16),
-        .s32 => @as(u64, @intCast(@as(u32, @bitCast(val.s32)))),
-        .u32 => @as(u64, val.u32),
-        .char => @as(u64, abi.charOf(val)),
-        .s64 => @as(u64, @bitCast(val.s64)),
-        .u64 => val.u64,
-        .enum_ => @as(u64, switch (val) {
-            .enum_val => |e| e,
-            .variant_val => |v| v.discriminant,
-            else => return error.UnsupportedSignature,
-        }),
-        .own, .borrow => @as(u64, abi.handleWire(val)),
-        .future, .stream, .error_context => @as(u64, val.handle),
-        .result => @as(u64, if (val.result_val.is_ok) 0 else 1),
-        .variant => @as(u64, switch (val) {
-            .variant_val => |v| v.discriminant,
-            .enum_val => |e| e,
-            else => return error.UnsupportedSignature,
-        }),
-        .option => @as(u64, if (val.option_val.is_some) 1 else 0),
-        // Resolve a typedef-encoded result through the registry and recurse.
-        // The shape is unwrapped exactly as `coreFlatSlotType` does for
-        // `.type_idx`, so it lands on one of the inline arms above (which
-        // are already guarded by the `flattenCount == 1` check inside
-        // `coreFlatSlotType`). Without this arm any canon.lower import
-        // returning a typedef-bound compound (e.g. an exported
-        // `result<unit, error-code>` alias) rejects with
-        // `UnsupportedSignature`. Issue #707.
-        .type_idx => |idx| blk: {
-            const td = registry.get(idx) orelse return error.UnsupportedSignature;
-            const reified: ctypes.ValType = switch (td) {
-                .val => |inner| inner,
-                .resource => .{ .own = idx },
-                .result => .{ .result = idx },
-                .variant => .{ .variant = idx },
-                .option => .{ .option = idx },
-                .flags => .{ .flags = idx },
-                .enum_ => .{ .enum_ = idx },
-                .tuple => .{ .tuple = idx },
-                .record => .{ .record = idx },
-                else => return error.UnsupportedSignature,
-            };
-            break :blk try lowerAotDispatcherResult(val, reified, lowered_ty, registry);
-        },
-        else => error.UnsupportedSignature,
-    };
+    if (abi.flattenCount(registry, t) != 1) return error.UnsupportedSignature;
+    var core_type: [1]core_types.ValType = undefined;
+    lower.coreTypes(registry, t, &core_type);
+    if (core_type[0] != lowered_ty) return error.UnsupportedSignature;
+    var lane: [1]u64 = undefined;
+    lower.flat(registry, t, val, &lane) catch return error.UnsupportedSignature;
+    return lane[0];
 }
 
 /// Async-lower (`canon.lower (async)`) status-word encoding (#551). Given

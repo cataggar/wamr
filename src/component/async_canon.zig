@@ -58,7 +58,7 @@ pub fn asyncLift(
 pub fn asyncReturn(
     task_manager: *async_mod.TaskManager,
     handle: u32,
-    return_values: []u32,
+    return_values: []u64,
 ) void {
     task_manager.returnTask(handle, return_values);
 }
@@ -184,7 +184,7 @@ pub fn taskYield(
 pub fn asyncPollResult(
     task_manager: *const async_mod.TaskManager,
     handle: u32,
-) ?[]u32 {
+) ?[]u64 {
     return task_manager.returnValuesForTesting(handle);
 }
 
@@ -192,7 +192,7 @@ pub fn asyncPollResultCopy(
     task_manager: *const async_mod.TaskManager,
     handle: u32,
     allocator: std.mem.Allocator,
-) !?[]u32 {
+) !?[]u64 {
     return task_manager.copyReturnValues(handle, allocator);
 }
 
@@ -225,12 +225,12 @@ test "asyncReturn: completes subtask" {
         .allocator = allocator,
     });
 
-    var vals = [_]u32{ 42, 99 };
+    var vals = [_]u64{ 42, 99 };
     asyncReturn(&tm, result.subtask_handle, &vals);
 
     const ret = asyncPollResult(&tm, result.subtask_handle);
     try std.testing.expect(ret != null);
-    try std.testing.expectEqual(@as(u32, 42), ret.?[0]);
+    try std.testing.expectEqual(42, ret.?[0]);
 }
 
 test "asyncCancel: cancels subtask" {
