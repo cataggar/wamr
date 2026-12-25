@@ -642,14 +642,10 @@ fn buildImportContext(
             },
             .function => {
                 if (is_spectest) {
-                    if (!isSpectestFunction(imp.field_name))
+                    const tidx = imp.func_type_idx orelse return error.ImportResolutionFailed;
+                    if (tidx >= module.types.len) return error.ImportResolutionFailed;
+                    root.host_signatures.check(imp.module_name, imp.field_name, module.types[tidx]) catch
                         return error.ImportResolutionFailed;
-                    if (imp.func_type_idx) |tidx| {
-                        if (tidx < module.types.len) {
-                            if (!spectestFuncTypeMatches(imp.field_name, module.types[tidx]))
-                                return error.ImportResolutionFailed;
-                        }
-                    }
                     // The interpreter has them built in. The empty entry keeps
                     // the later ones at their import index.
                     functions.append(allocator, null) catch return error.ImportResolutionFailed;
@@ -768,31 +764,12 @@ fn limitsMatch(exported: types.Limits, imported: types.Limits) bool {
     return true;
 }
 
-fn isSpectestFunction(name: []const u8) bool {
-    const known = [_][]const u8{ "print", "print_i32", "print_i64", "print_f32", "print_f64", "print_i32_f32", "print_f64_f64" };
-    for (known) |k| {
-        if (std.mem.eql(u8, name, k)) return true;
-    }
-    return false;
-}
-
 fn spectestGlobalType(name: []const u8) ?types.GlobalType {
     if (std.mem.eql(u8, name, "global_i32")) return .{ .val_type = .i32, .mutability = .immutable };
     if (std.mem.eql(u8, name, "global_i64")) return .{ .val_type = .i64, .mutability = .immutable };
     if (std.mem.eql(u8, name, "global_f32")) return .{ .val_type = .f32, .mutability = .immutable };
     if (std.mem.eql(u8, name, "global_f64")) return .{ .val_type = .f64, .mutability = .immutable };
     return null;
-}
-
-fn spectestFuncTypeMatches(name: []const u8, ft: types.FuncType) bool {
-    if (std.mem.eql(u8, name, "print")) return ft.params.len == 0 and ft.results.len == 0;
-    if (std.mem.eql(u8, name, "print_i32")) return ft.params.len == 1 and ft.params[0] == .i32 and ft.results.len == 0;
-    if (std.mem.eql(u8, name, "print_i64")) return ft.params.len == 1 and ft.params[0] == .i64 and ft.results.len == 0;
-    if (std.mem.eql(u8, name, "print_f32")) return ft.params.len == 1 and ft.params[0] == .f32 and ft.results.len == 0;
-    if (std.mem.eql(u8, name, "print_f64")) return ft.params.len == 1 and ft.params[0] == .f64 and ft.results.len == 0;
-    if (std.mem.eql(u8, name, "print_i32_f32")) return ft.params.len == 2 and ft.params[0] == .i32 and ft.params[1] == .f32 and ft.results.len == 0;
-    if (std.mem.eql(u8, name, "print_f64_f64")) return ft.params.len == 2 and ft.params[0] == .f64 and ft.params[1] == .f64 and ft.results.len == 0;
-    return false;
 }
 
 fn funcTypesMatch(a: types.FuncType, b: types.FuncType) bool {

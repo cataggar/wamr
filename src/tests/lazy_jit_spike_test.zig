@@ -573,6 +573,44 @@ test "#888 lazy-JIT: ref.func + table.set reaches a lazy target through the same
     );
 }
 
+// (module
+//   (type $t (func (param i32) (result i32)))
+//   (import "env" "missing" (func $missing (type $t)))
+//   (table 1 funcref)
+//   (elem declare func $missing)
+//   (func (export "direct") (type $t) (call $missing (local.get 0)))
+//   (func (export "table") (type $t)
+//     (table.set (i32.const 0) (ref.func $missing))
+//     (call_indirect (type $t) (local.get 0) (i32.const 0)))
+//   (func (export "outer") (type $t) (call 1 (local.get 0))))
+const lazy_unresolved_import_wasm = "\x00asm\x01\x00\x00\x00\x01\x06\x01\x60\x01\x7f\x01\x7f" ++
+    "\x02\x0f\x01\x03env\x07missing\x00\x00" ++ "\x03\x04\x03\x00\x00\x00" ++ "\x04\x04\x01\x70\x00\x01" ++
+    "\x07\x1a\x03\x06direct\x00\x01\x05table\x00\x02\x05outer\x00\x03" ++ "\x09\x05\x01\x03\x00\x01\x00" ++
+    "\x0a\x1f\x03\x06\x00\x20\x00\x10\x00\x0b\x0f\x00\x41\x00\xd2\x00\x26\x00\x20\x00\x41\x00\x11\x00\x00\x0b\x06\x00\x20\x00\x10\x01\x0b";
+
+test "lazy-JIT: a call of an unresolved import traps" {
+    if (comptime !config.lazy_jit) return error.SkipZigTest;
+    if (comptime !can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+
+    var fixture = try instantiateLazyFixture(gpa, lazy_unresolved_import_wasm);
+    defer {
+        aot_loader_mod.unload(fixture.module, gpa);
+        gpa.destroy(fixture.module);
+    }
+    defer fixture.driver.deinit();
+    defer aot_runtime_mod.destroy(fixture.inst);
+
+    // arm64 only defers functions that call nothing, and there is none here.
+    if (builtin.cpu.arch == .x86_64) try std.testing.expect(fixture.lazy_out.lazy_local_indices.len > 0);
+    aot_runtime_mod.ensurePosixTrapHandlerInstalled();
+    for ([_][]const u8{ "direct", "table", "outer" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        try std.testing.expectError(error.WasmTrap, callI32(fixture.inst, aot_runtime_mod.findExportFunc(fixture.inst, name).?, 7));
+        try std.testing.expectEqual(.unresolved_import, aot_runtime_mod.lastTrapReason(fixture.inst));
+    }
+}
+
 test "#862 lazy-JIT spike: leaf functions are deferred and compile correctly on first call" {
     if (comptime !config.lazy_jit) return error.SkipZigTest;
     if (comptime !can_exec_aot) return error.SkipZigTest;

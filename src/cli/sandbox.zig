@@ -262,6 +262,7 @@ pub fn printAotTrapError(
             .invalid_conversion_to_integer,
             .stack_overflow,
             .host_import_failed,
+            .unresolved_import,
             => |reason| {
                 std.debug.print("Error: AOT execution failed: {s}\n", .{wamr.aot_runtime.trapReasonText(reason)});
                 return;

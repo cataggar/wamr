@@ -168,6 +168,37 @@ pub fn unmapTracked(code: LazyCompiledFunc) void {
     JitCodeCache.unregister(code.size);
 }
 
+/// Code that an instance shares with its thread clones. The last one to release
+/// it unmaps it.
+pub const SharedCodeMapping = struct {
+    code: LazyCompiledFunc,
+    allocator: std.mem.Allocator,
+    references: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
+
+    pub fn create(allocator: std.mem.Allocator, code: []const u8) TierCompileError!*SharedCodeMapping {
+        const self = try allocator.create(SharedCodeMapping);
+        errdefer allocator.destroy(self);
+        self.* = .{ .code = try mapTrackedExecutableCode(code), .allocator = allocator };
+        return self;
+    }
+
+    pub fn retain(self: *SharedCodeMapping) void {
+        _ = self.references.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn release(self: *SharedCodeMapping) void {
+        const previous = self.references.fetchSub(1, .acq_rel);
+        std.debug.assert(previous > 0);
+        if (previous != 1) return;
+        unmapTracked(self.code);
+        self.allocator.destroy(self);
+    }
+
+    pub fn referenceCount(self: *const SharedCodeMapping) usize {
+        return self.references.load(.acquire);
+    }
+};
+
 // ── Legacy Lazy-JIT Spike State (#862/#887/#888/#894) ───────────────────────
 
 const LazySlotStateAtomic = std.atomic.Value(u8);

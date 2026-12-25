@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config");
 const types = @import("../runtime/common/types.zig");
+const host_signatures = @import("../runtime/common/host_signatures.zig");
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const wasi_core = @import("wasi_core.zig");
 const wasi = @import("wasi.zig");
@@ -3071,17 +3072,10 @@ pub fn resolveWasiHostFunctions(
     var func_idx: u32 = 0;
     for (module.imports) |imp| {
         if (imp.kind == .function) {
-            const is_wasi = std.mem.eql(u8, imp.module_name, "wasi_snapshot_preview1") or
-                std.mem.eql(u8, imp.module_name, "wasi_unstable") or
-                std.mem.eql(u8, imp.module_name, "wasi");
-
-            if (is_wasi) {
-                // These functions take and return numbers.
-                if (!module.types[imp.func_type_idx.?].hasReferences()) host_fns[func_idx] = resolveWasiFunction(imp.field_name);
-
-                if (host_fns[func_idx] == null) {
-                    std.debug.print("WASI: unresolved import: {s}.{s}\n", .{ imp.module_name, imp.field_name });
-                }
+            if (host_signatures.isWasiModule(imp.module_name)) {
+                const type_idx = imp.func_type_idx orelse module.types.len;
+                if (type_idx < module.types.len)
+                    host_fns[func_idx] = resolveWasiFunction(imp.field_name, module.types[type_idx]) catch null;
             }
             func_idx += 1;
         }
@@ -3090,7 +3084,9 @@ pub fn resolveWasiHostFunctions(
     return host_fns;
 }
 
-fn resolveWasiFunction(name: []const u8) ?types.HostFn {
+/// The host functions pop their arguments without a look at the import's type.
+pub fn resolveWasiFunction(name: []const u8, func_type: types.FuncType) host_signatures.ImportError!types.HostFn {
+    try host_signatures.check("wasi_snapshot_preview1", name, func_type);
     const map = .{
         .{ "proc_exit", &wasiProcExit },
         .{ "thread-spawn", &wasiThreadSpawn },
@@ -3144,7 +3140,7 @@ fn resolveWasiFunction(name: []const u8) ?types.HostFn {
     inline for (map) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
-    return null;
+    return error.UnknownImport;
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -3155,60 +3151,42 @@ test "resolveWasiHostFunctions: empty module" {
     try std.testing.expectEqual(@as(usize, 0), result.len);
 }
 
-test "resolveWasiHostFunctions: module with thread-spawn import" {
+test "resolveWasiHostFunctions: only WASI imports of the right type are bound" {
     const imports = [_]types.ImportDesc{
-        .{
-            .module_name = "wasi",
-            .field_name = "thread-spawn",
-            .kind = .function,
-            .func_type_idx = 0,
-        },
-    };
-    const func_types = [_]types.FuncType{.{ .params = &.{.i32}, .results = &.{} }};
-    const module: types.WasmModule = .{ .types = &func_types, .imports = &imports, .import_function_count = 1 };
-    const result = try resolveWasiHostFunctions(&module, std.testing.allocator);
-    defer std.testing.allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 1), result.len);
-    try std.testing.expect(result[0] != null);
-}
-
-test "resolveWasiHostFunctions: non-wasi import returns null" {
-    const imports = [_]types.ImportDesc{
-        .{
-            .module_name = "env",
-            .field_name = "some_func",
-            .kind = .function,
-            .func_type_idx = 0,
-        },
+        .{ .module_name = "wasi", .field_name = "thread-spawn", .kind = .function, .func_type_idx = 0 },
+        .{ .module_name = "env", .field_name = "fd_close", .kind = .function, .func_type_idx = 0 },
+        .{ .module_name = "wasi_snapshot_preview1", .field_name = "proc_exit", .kind = .function, .func_type_idx = 1 },
+        .{ .module_name = "wasi_snapshot_preview1", .field_name = "proc_exit", .kind = .function, .func_type_idx = 0 },
+        .{ .module_name = "wasi_snapshot_preview1", .field_name = "fd_close", .kind = .function, .func_type_idx = 2 },
     };
     const module = types.WasmModule{
+        .types = &.{
+            .{ .params = &.{.i32}, .results = &.{.i32} },
+            .{ .params = &.{.i32}, .results = &.{} },
+            .{ .params = &.{.i32}, .results = &.{.i64} },
+        },
         .imports = &imports,
-        .import_function_count = 1,
+        .import_function_count = imports.len,
     };
     const result = try resolveWasiHostFunctions(&module, std.testing.allocator);
     defer std.testing.allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 1), result.len);
-    try std.testing.expect(result[0] == null);
+    for ([_]bool{ true, false, true, false, false }, result) |bound, function| try std.testing.expectEqual(bound, function != null);
 }
 
-test "resolveWasiHostFunctions: proc_exit resolved" {
-    const imports = [_]types.ImportDesc{
-        .{
-            .module_name = "wasi_snapshot_preview1",
-            .field_name = "proc_exit",
-            .kind = .function,
-            .func_type_idx = 0,
-        },
-    };
-    const func_types = [_]types.FuncType{.{ .params = &.{.i32}, .results = &.{} }};
-    const module: types.WasmModule = .{ .types = &func_types, .imports = &imports, .import_function_count = 1 };
-    const result = try resolveWasiHostFunctions(&module, std.testing.allocator);
-    defer std.testing.allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 1), result.len);
-    try std.testing.expect(result[0] != null);
+test "every WASI function pops and pushes what its signature says" {
+    const allocator = std.testing.allocator;
+    const module = types.WasmModule{};
+    var inst: types.ModuleInstance = .{ .module = &module, .memories = &.{}, .tables = &.{}, .globals = &.{}, .allocator = allocator };
+    const env = try ExecEnv.create(&inst, 32, allocator);
+    defer env.destroy();
+    for (host_signatures.wasi.keys(), host_signatures.wasi.values()) |name, signature| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const function = try resolveWasiFunction(name, .{ .params = signature.params, .results = signature.results });
+        for (signature.params) |param| try env.push(if (param == .i64) .{ .i64 = -1 } else .{ .i32 = -1 });
+        function(@ptrCast(env)) catch |err| try std.testing.expect(err == error.Trap and std.mem.eql(u8, name, "proc_exit"));
+        try std.testing.expectEqual(signature.results.len, env.sp);
+        if (signature.results.len > 0) _ = (try env.pop()).i32;
+    }
 }
 
 test "wasiThreadSpawn: disabled feature preserves the negative rejection result" {
@@ -3301,46 +3279,6 @@ test "wasiProcExit: task cancellation cannot suppress process exit" {
     try std.testing.expectError(error.Trap, wasiProcExit(@ptrCast(env)));
     try std.testing.expectEqual(@as(?u32, 37), terminal.exitCode());
     try std.testing.expectEqual(termination.Kind.exit, terminal.outcome().?.kind);
-}
-
-test "resolveWasiFunction: fd_write resolves" {
-    const result = resolveWasiFunction("fd_write");
-    try std.testing.expect(result != null);
-}
-
-test "resolveWasiFunction: clock_time_get resolves" {
-    const result = resolveWasiFunction("clock_time_get");
-    try std.testing.expect(result != null);
-}
-
-test "resolveWasiFunction: unknown returns null" {
-    const result = resolveWasiFunction("nonexistent_function");
-    try std.testing.expect(result == null);
-}
-
-test "resolveWasiFunction: all 44 functions resolve" {
-    const names = [_][]const u8{
-        "proc_exit",             "thread-spawn",            "fd_write",
-        "fd_read",               "fd_pread",                "fd_pwrite",
-        "fd_readdir",            "fd_seek",                 "fd_close",
-        "fd_renumber",           "fd_fdstat_get",           "fd_fdstat_set_flags",
-        "fd_fdstat_set_rights",  "fd_filestat_get",         "fd_filestat_set_size",
-        "fd_filestat_set_times", "fd_advise",               "fd_allocate",
-        "fd_datasync",           "fd_sync",                 "fd_tell",
-        "fd_prestat_get",        "fd_prestat_dir_name",     "clock_time_get",
-        "environ_sizes_get",     "environ_get",             "args_sizes_get",
-        "args_get",              "random_get",              "path_open",
-        "path_filestat_get",     "path_filestat_set_times", "path_create_directory",
-        "path_remove_directory", "path_unlink_file",        "path_link",
-        "path_rename",           "path_symlink",            "path_readlink",
-        "poll_oneoff",           "sock_shutdown",           "clock_res_get",
-        "sock_accept",           "sock_recv",               "sock_send",
-        "sched_yield",           "proc_raise",
-    };
-    for (names) |name| {
-        const result = resolveWasiFunction(name);
-        try std.testing.expect(result != null);
-    }
 }
 
 const testing_io = std.testing.io;

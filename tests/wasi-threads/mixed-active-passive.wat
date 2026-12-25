@@ -1,7 +1,7 @@
 ;; Regression for #979: an active global.get segment before a passive
 ;; segment must not compact the AOT segment index space.
 (module
-  (import "env" "base" (global $base i32))
+  (global $base i32 (i32.const 0))
   (memory (export "memory") 1 2)
   (data (global.get $base) "\2a")
   (data $payload "\2b")

@@ -28,6 +28,7 @@ test {
     _ = @import("validation_test.zig");
     _ = @import("lowering_test.zig");
     _ = @import("initializers_test.zig");
+    _ = @import("unresolved_import_test.zig");
 }
 
 pub fn expectScriptPasses(name: []const u8, script: []const u8) !void {

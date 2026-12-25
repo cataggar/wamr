@@ -5,10 +5,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("../../config.zig");
-const core_types = @import("../../runtime/common/types.zig");
+const host_signatures = @import("../../runtime/common/host_signatures.zig");
 const wasi_mod = @import("../../wasi/wasi.zig");
 const wasi_host = @import("../../wasi/host_functions.zig");
 const aot_host_bridge = @import("../../runtime/aot/host_bridge.zig");
+const aot_loader = @import("../../runtime/aot/loader.zig");
 const c = @import("c_types.zig");
 const refs = @import("refs.zig");
 const ty = @import("types.zig");
@@ -18,84 +19,25 @@ const func_mod = @import("func.zig");
 const alloc = c.allocator;
 
 // ---------------------------------------------------------------------------
-// WASI module / function resolution tables
+// WASI module / function resolution
 // ---------------------------------------------------------------------------
 
-pub fn isWasiModuleName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "wasi_snapshot_preview1") or
-        std.mem.eql(u8, name, "wasi_unstable") or
-        std.mem.eql(u8, name, "wasi");
+pub const isWasiModuleName = host_signatures.isWasiModule;
+
+/// Resolve a WASI Preview 1 function of type `func_type` for the interpreter.
+pub const resolveInterpWasiFn = wasi_host.resolveWasiFunction;
+
+/// Resolve a WASI Preview 1 function of type `func_type` to its AOT host bridge pointer.
+pub fn resolveAotWasiFn(name: []const u8, func_type: aot_loader.AotFuncType) host_signatures.ImportError!*const anyopaque {
+    if (comptime !config.aot) return error.UnknownImport;
+    return aot_host_bridge.resolveImport("wasi_snapshot_preview1", name, func_type);
 }
 
-/// Resolve a WASI Preview 1 function name to its interpreter `HostFn`.
-pub fn resolveInterpWasiFn(name: []const u8) ?core_types.HostFn {
-    const map = .{
-        .{ "proc_exit", &wasi_host.wasiProcExit },
-        .{ "thread-spawn", &wasi_host.wasiThreadSpawn },
-        .{ "fd_write", &wasi_host.wasiFdWrite },
-        .{ "fd_read", &wasi_host.wasiFdRead },
-        .{ "fd_pread", &wasi_host.wasiFdPread },
-        .{ "fd_pwrite", &wasi_host.wasiFdPwrite },
-        .{ "fd_readdir", &wasi_host.wasiFdReaddir },
-        .{ "fd_seek", &wasi_host.wasiFdSeek },
-        .{ "fd_close", &wasi_host.wasiFdClose },
-        .{ "fd_renumber", &wasi_host.wasiFdRenumber },
-        .{ "fd_fdstat_get", &wasi_host.wasiFdFdstatGet },
-        .{ "fd_fdstat_set_flags", &wasi_host.wasiFdFdstatSetFlags },
-        .{ "fd_fdstat_set_rights", &wasi_host.wasiFdFdstatSetRights },
-        .{ "fd_filestat_get", &wasi_host.wasiFdFilestatGet },
-        .{ "fd_filestat_set_size", &wasi_host.wasiFdFilestatSetSize },
-        .{ "fd_filestat_set_times", &wasi_host.wasiFdFilestatSetTimes },
-        .{ "fd_advise", &wasi_host.wasiFdAdvise },
-        .{ "fd_allocate", &wasi_host.wasiFdAllocate },
-        .{ "fd_datasync", &wasi_host.wasiFdDatasync },
-        .{ "fd_sync", &wasi_host.wasiFdSync },
-        .{ "fd_tell", &wasi_host.wasiFdTell },
-        .{ "fd_prestat_get", &wasi_host.wasiFdPrestatGet },
-        .{ "fd_prestat_dir_name", &wasi_host.wasiFdPrestatDirName },
-        .{ "clock_time_get", &wasi_host.wasiClockTimeGet },
-        .{ "clock_res_get", &wasi_host.wasiClockResGet },
-        .{ "environ_sizes_get", &wasi_host.wasiEnvironSizesGet },
-        .{ "environ_get", &wasi_host.wasiEnvironGet },
-        .{ "args_sizes_get", &wasi_host.wasiArgsSizesGet },
-        .{ "args_get", &wasi_host.wasiArgsGet },
-        .{ "random_get", &wasi_host.wasiRandomGet },
-        .{ "path_open", &wasi_host.wasiPathOpen },
-        .{ "path_filestat_get", &wasi_host.wasiPathFilestatGet },
-        .{ "path_filestat_set_times", &wasi_host.wasiPathFilestatSetTimes },
-        .{ "path_create_directory", &wasi_host.wasiPathCreateDirectory },
-        .{ "path_remove_directory", &wasi_host.wasiPathRemoveDirectory },
-        .{ "path_unlink_file", &wasi_host.wasiPathUnlinkFile },
-        .{ "path_link", &wasi_host.wasiPathLink },
-        .{ "path_rename", &wasi_host.wasiPathRename },
-        .{ "path_symlink", &wasi_host.wasiPathSymlink },
-        .{ "path_readlink", &wasi_host.wasiPathReadlink },
-        .{ "poll_oneoff", &wasi_host.wasiPollOneoff },
-        .{ "sock_shutdown", &wasi_host.wasiSockShutdown },
-        .{ "sock_accept", &wasi_host.wasiSockAccept },
-        .{ "sock_recv", &wasi_host.wasiSockRecv },
-        .{ "sock_send", &wasi_host.wasiSockSend },
-        .{ "sched_yield", &wasi_host.wasiSchedYield },
-        .{ "proc_raise", &wasi_host.wasiProcRaise },
+pub fn importErrorMessage(err: host_signatures.ImportError) []const u8 {
+    return switch (err) {
+        error.UnknownImport => "unresolved WASI import function",
+        error.IncompatibleImportType => "incompatible WASI import function signature",
     };
-    inline for (map) |entry| {
-        if (std.mem.eql(u8, name, entry[0])) return entry[1];
-    }
-    return null;
-}
-
-/// Resolve a WASI Preview 1 function name to its AOT host bridge pointer.
-pub fn resolveAotWasiFn(name: []const u8) ?*const anyopaque {
-    if (comptime !config.aot) return null;
-    return aot_host_bridge.resolveAotHostFunction(name);
-}
-
-pub fn isKnownWasiFunction(name: []const u8) bool {
-    if (resolveInterpWasiFn(name) != null) return true;
-    if (comptime config.aot) {
-        if (aot_host_bridge.resolveAotHostFunction(name) != null) return true;
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -712,7 +654,8 @@ pub export fn wasi_instance_bind_import(
     if (imp.extern_type.kind != .func) return null;
     if (!inst.matchesModule(imp.module_name.slice())) return null;
     const field = imp.name.slice();
-    if (!isKnownWasiFunction(field)) return null;
+    const signature = host_signatures.wasi.get(field) orelse return null;
+    if (!imp.extern_type.funcMatches(signature.params, signature.results)) return null;
     const ft_copy = imp.extern_type.copy() orelse return null;
     const fn_obj = func_mod.FuncObj.createWasi(inst.store, ft_copy, @constCast(inst), field) orelse {
         ft_copy.destroy();

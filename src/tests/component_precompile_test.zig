@@ -163,7 +163,7 @@ test "#979 component AOT core compile preserves mixed data segment indices" {
         defer aot_loader_mod.unload(&module, allocator);
 
         try std.testing.expectEqual(@as(usize, 2), module.data_segments.len);
-        try std.testing.expectEqual(SegmentOffset{ .global = .{ .global = 0 } }, module.data_segments[0].offset);
+        try std.testing.expectEqual(SegmentOffset{ .constant = 0 }, module.data_segments[0].offset);
         try std.testing.expectEqual(SegmentOffset.passive, module.data_segments[1].offset);
     }
 }

@@ -8,6 +8,7 @@ const std = @import("std");
 const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
+const host_signatures = @import("../common/host_signatures.zig");
 const interp = @import("interp.zig");
 const immediates = @import("immediates.zig");
 const relations = @import("type_relations.zig");
@@ -82,7 +83,10 @@ pub const InstantiateOptions = struct {
 };
 
 /// Instantiate a module, producing a runnable ModuleInstance.
-/// If the module has imports and no `import_ctx` is provided, returns ImportResolutionFailed.
+/// A module that imports anything but functions needs `instantiateWithImports`
+/// (ImportResolutionFailed). Function imports are looked up in WASI; one that is
+/// not found, or has another type there, traps when it is called, see
+/// `firstUnresolvedImport`.
 pub fn instantiate(module: *const types.WasmModule, allocator: std.mem.Allocator) InstantiationError!*types.ModuleInstance {
     return instantiateWithImports(module, allocator, null);
 }
@@ -103,6 +107,41 @@ pub fn instantiateWithOptions(
     options: InstantiateOptions,
 ) InstantiationError!*types.ModuleInstance {
     return instantiateImpl(module, allocator, options.import_ctx, null, options.defer_start, options.defer_segments, options.max_memory_pages, options.max_table_elements);
+}
+
+/// The first function import of `inst` that nothing was linked to. Calling it
+/// traps. A caller that has no more imports to add should refuse to run it.
+pub fn firstUnresolvedImport(inst: *const types.ModuleInstance) ?host_signatures.UnresolvedImport {
+    var index: u32 = 0;
+    for (inst.module.imports) |import| {
+        if (import.kind != .function) continue;
+        defer index += 1;
+        if (index < inst.host_func_entries.len and inst.host_func_entries[index] != null) continue;
+        if (index < inst.host_functions.len and inst.host_functions[index] != null) continue;
+        if (index < inst.import_functions.len and inst.import_functions[index] != null) continue;
+        const func_type = inst.module.getFuncType(index) orelse return .of(import, error.UnknownImport);
+        if (interp.isSpectestPrint(import, func_type)) continue;
+        host_signatures.check(import.module_name, import.field_name, func_type) catch |err|
+            return .of(import, err);
+        return .of(import, error.UnknownImport);
+    }
+    return null;
+}
+
+/// The first import other than a function, for which `instantiate` returns
+/// ImportResolutionFailed. `memories_linked`: the caller has passed the memories.
+pub fn firstNotLinked(module: *const types.WasmModule, memories_linked: bool) ?host_signatures.UnresolvedImport {
+    for (module.imports) |import| {
+        if (import.kind == .function or (import.kind == .memory and memories_linked)) continue;
+        return .of(import, error.UnknownImport);
+    }
+    return null;
+}
+
+/// For callers that instantiated with `defer_segments = true`, before the start function.
+pub fn applyActiveSegments(inst: *types.ModuleInstance) InstantiationError!void {
+    try applyActiveElemSegments(inst.module, inst.tables, inst, inst.globals);
+    try applyActiveDataSegments(inst.module, inst.memories, inst.globals);
 }
 
 /// Run the module's `start` function if one is defined. Used by callers
@@ -166,6 +205,9 @@ fn instantiateImpl(
     if (has_non_func_imports and import_ctx == null) {
         return error.ImportResolutionFailed;
     }
+    if (import_ctx) |ctx| {
+        if (ctx.tags.len < module.import_tag_count) return error.ImportResolutionFailed;
+    }
 
     const inst = allocator.create(types.ModuleInstance) catch return error.OutOfMemory;
     inst.* = .{
@@ -213,7 +255,9 @@ fn instantiateImpl(
                         const is_cross = func_idx < cross_mask.len and cross_mask[func_idx];
                         if (!is_cross) {
                             if (HI.resolve(imp.module_name, imp.field_name)) |entry| {
-                                host_fns[func_idx] = entry.interp_fn;
+                                if (module.getFuncType(func_idx)) |ty| {
+                                    if (entry.signature.eql(ty)) host_fns[func_idx] = entry.interp_fn;
+                                }
                             }
                         }
                     }
@@ -288,10 +332,7 @@ fn instantiateImpl(
 
     try applyTableInitExprs(module, inst.tables, inst, inst.globals);
     // Ordinary Wasm linking retains writes from segments preceding a trap.
-    if (!defer_segments) {
-        try applyActiveElemSegments(module, inst.tables, inst, inst.globals);
-        try applyActiveDataSegments(module, inst.memories, inst.globals);
-    }
+    if (!defer_segments) try applyActiveSegments(inst);
 
     // Execute start function if present (§4.5.4 step 15) unless deferred.
     // The component-model instantiation path defers start so canon-lower
@@ -1690,4 +1731,41 @@ test "a failed instance leaves nothing in imported tables, or is kept" {
     try testing.expectEqual(1, failed.items.len);
     defer destroy(failed.items[0]);
     try testing.expectEqual(failed.items[0], element.module_inst.?);
+}
+
+test "instantiateWithImports: an import that is not a function needs an instance" {
+    for ([_]types.ExternalKind{ .table, .memory, .global, .tag }) |kind| {
+        errdefer std.debug.print("{t}\n", .{kind});
+        const imports = [_]types.ImportDesc{.{ .module_name = "env", .field_name = "missing", .kind = kind }};
+        const module = types.WasmModule{
+            .imports = &imports,
+            .import_table_count = @intFromBool(kind == .table),
+            .import_memory_count = @intFromBool(kind == .memory),
+            .import_global_count = @intFromBool(kind == .global),
+            .import_tag_count = @intFromBool(kind == .tag),
+        };
+        try testing.expectError(error.ImportResolutionFailed, instantiateWithImports(&module, testing.allocator, .{}));
+    }
+}
+
+test "instantiateWithHosts: a host function is only linked to an import of its own type" {
+    const Hosts = @import("../../api/host.zig").HostImports(.{
+        .{ "env", "double", struct {
+            fn double(_: @import("../../api/host.zig").HostContext, value: i32) i32 {
+                return value *% 2;
+            }
+        }.double },
+    });
+    const func_types = [_]types.FuncType{
+        .{ .params = &.{.i32}, .results = &.{.i32} },
+        .{ .params = &.{.i64}, .results = &.{.i32} },
+        .{ .params = &.{.i32}, .results = &.{.i64} },
+    };
+    for (0..func_types.len) |i| {
+        const imports = [_]types.ImportDesc{.{ .module_name = "env", .field_name = "double", .kind = .function, .func_type_idx = @intCast(i) }};
+        const module = types.WasmModule{ .types = &func_types, .imports = &imports, .import_function_count = 1 };
+        const inst = try instantiateWithHosts(&module, testing.allocator, Hosts);
+        defer destroy(inst);
+        try testing.expectEqual(i == 0, firstUnresolvedImport(inst) == null);
+    }
 }

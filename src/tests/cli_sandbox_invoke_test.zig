@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
+const wabt = @import("wabt");
 
 const can_exec_aot = switch (builtin.cpu.arch) {
     .x86_64, .aarch64 => true,
@@ -1179,6 +1180,173 @@ test "cli e2e: a component reads stdin to its end" {
             errdefer child.kill(io);
             // The exit code is the number of bytes, or the step that went wrong.
             try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = @intCast(input.len) }), try child.wait(io));
+        }
+    }
+}
+
+test "cli e2e: a module with an import that is not defined does not run" {
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    {
+        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        f.close(io);
+    }
+    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
+    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const wasm_name = "cli-unresolved-import.wasm";
+    const cwasm_name = "cli-unresolved-import.cwasm";
+    defer cache_dir.deleteFile(io, wasm_name) catch {};
+    defer cache_dir.deleteFile(io, cwasm_name) catch {};
+
+    const long_name: *const [4096]u8 = &@splat('x');
+    const cases = [_]struct { wat: []const u8, wasm: ?[]const u8 = null, message: ?[]const u8 = null }{
+        .{
+            .wat = "(module (import \"env\" \"missing\" (func $m)) (func (export \"_start\") (call $m)))",
+            .message = "import `env::missing` is not defined",
+        },
+        .{
+            .wat = "(module (import \"env\" \"unused\" (func)) (func (export \"_start\")))",
+            .message = "import `env::unused` is not defined",
+        },
+        .{
+            .wat = "(module (import \"env\" \"start\" (func $m)) (start $m) (func (export \"_start\")))",
+            .message = "import `env::start` is not defined",
+        },
+        .{
+            .wat = "(module (import \"env\" \"missing\" (func)) (memory 1) (data (i32.const 65535) \"ab\") (func (export \"_start\")))",
+            .message = "import `env::missing` is not defined",
+        },
+        .{
+            .wat = "(module (memory 1) (data (i32.const 65535) \"ab\") (func (export \"_start\")))",
+            .message = "DataSegmentOutOfBounds",
+        },
+        .{
+            .wat = "(module (import \"env\" \"g\" (global $g i32)) (func (export \"_start\") (drop (global.get $g))))",
+            .message = "import `env::g` is not defined",
+        },
+        .{
+            .wat = "(module (import \"env\" \"memory\" (memory 1)) (func (export \"_start\")))",
+            .message = "import `env::memory` is not defined",
+        },
+        .{
+            .wat = "(module (import \"env\" \"t\" (table 1 funcref)) (func (export \"_start\")))",
+            .message = "import `env::t` is not defined",
+        },
+        .{
+            .wat = "(module (import \"env\" \"e\" (tag)) (func (export \"_start\")))",
+            .message = "import `env::e` is not defined",
+        },
+        .{
+            .wat = "(module (import \"wasi_snapshot_preview1\" \"no_such_call\" (func)) (func (export \"_start\")))",
+            .message = "import `wasi_snapshot_preview1::no_such_call` is not defined",
+        },
+        .{
+            .wat = "(module (import \"wasi_snapshot_preview1\" \"a\\1b[2Jb\\0ac\" (func)) (func (export \"_start\")))",
+            .message = "import `wasi_snapshot_preview1::a\\x1b[2Jb\\nc` is not defined",
+        },
+        .{
+            .wat = "(module (import \"env\" \"" ++ long_name ++ "\" (global i32)) (func (export \"_start\")))",
+            .message = "import `env::" ++ long_name[0..128] ++ "...` is not defined",
+        },
+        .{
+            .wat = "(module (import \"wasi_snapshot_preview1\" \"fd_close\" (func $c (param i64) (result i32))) (func (export \"_start\") (drop (call $c (i64.const 1)))))",
+            .message = "import `wasi_snapshot_preview1::fd_close` has an incompatible type",
+        },
+        .{
+            .wat = "(module (import \"wasi_snapshot_preview1\" \"fd_close\" (func $c (param i32) (result i64))) (func (export \"_start\") (drop (call $c (i32.const 1)))))",
+            .message = "import `wasi_snapshot_preview1::fd_close` has an incompatible type",
+        },
+        .{
+            .wat = "(module (import \"spectest\" \"print_i32\" (func $p (param i64))) (func (export \"_start\") (call $p (i64.const 1))))",
+            .message = "import `spectest::print_i32` has an incompatible type",
+        },
+        .{ .wat = "(module (import \"spectest\" \"print_i32\" (func $p (param i32))) (func (export \"_start\") (call $p (i32.const 1))))" },
+        .{ .wat = "(module (import \"wasi_unstable\" \"sched_yield\" (func $y (result i32))) (func (export \"_start\") (drop (call $y))))" },
+        .{
+            // The text parser does not know shared memories.
+            .wat = "(module (import \"env\" \"memory\" (memory 1 1 shared)) (import \"wasi\" \"thread-spawn\" (func (param i32) (result i32))) (func (export \"_start\")))",
+            .wasm = "\x00asm\x01\x00\x00\x00\x01\x09\x02\x60\x01\x7f\x01\x7f\x60\x00\x00" ++
+                "\x02\x24\x02\x03env\x06memory\x02\x03\x01\x01\x04wasi\x0cthread-spawn\x00\x00" ++
+                "\x03\x02\x01\x01\x07\x0a\x01\x06_start\x00\x01\x0a\x04\x01\x02\x00\x0b",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.wat});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const wasm = case.wasm orelse blk: {
+            var module = try wabt.text.Parser.parseModule(arena.allocator(), case.wat);
+            break :blk try wabt.binary.writer.writeModule(arena.allocator(), &module);
+        };
+        try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm });
+
+        var artifacts: [2][]const u8 = undefined;
+        var count: usize = 0;
+        if (can_run_core_wasm) {
+            artifacts[count] = ".zig-cache/" ++ wasm_name;
+            count += 1;
+        }
+        if (has_aot) {
+            const compiled = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", ".zig-cache/" ++ wasm_name, "-o", ".zig-cache/" ++ cwasm_name });
+            defer compiled.deinit(testing.allocator);
+            try testing.expectEqual(@as(u8, 0), compiled.exit_code);
+            artifacts[count] = ".zig-cache/" ++ cwasm_name;
+            count += 1;
+        }
+        for (artifacts[0..count]) |artifact| {
+            const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", artifact });
+            defer r.deinit(testing.allocator);
+            errdefer std.debug.print("{s}: exit code {d}\n{s}\n", .{ artifact, r.exit_code, r.stderr });
+            try testing.expectEqual(@as(u8, if (case.message == null) 0 else 1), r.exit_code);
+            if (case.message) |message| {
+                try testing.expect(std.mem.indexOf(u8, r.stderr, message) != null);
+                // Nothing else shows the name as it is.
+                try testing.expect(std.mem.indexOfScalar(u8, r.stderr, 0x1b) == null);
+                try testing.expect(std.mem.indexOf(u8, r.stderr, long_name[0..129]) == null);
+            }
+        }
+    }
+}
+
+test "cli e2e: an unresolved import in a component traps" {
+    if (comptime !(wamr.config.aot and can_exec_aot)) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const output = "cli-unresolved-component";
+    cwd.createDirPath(io, ".zig-cache/" ++ output) catch return error.SkipZigTest;
+    defer cwd.deleteTree(io, ".zig-cache/" ++ output) catch {};
+
+    const cases = [_]struct { component: []const u8, import: []const u8 }{
+        .{ .component = "tests/regressions/unresolved-import/component.wasm", .import = "wasi_snapshot_preview1.no_such_call" },
+        .{ .component = "tests/regressions/unresolved-import/ignored-result.wasm", .import = "env.missing\\x1b[1m" },
+        .{ .component = "tests/regressions/unresolved-import/sibling.wasm", .import = "env.missing" },
+    };
+    for (cases) |case| {
+        const runs = [_]struct { bin: []const u8, args: []const []const u8, enabled: bool = true }{
+            .{ .bin = wamrc_bin, .args = &.{ "run", "-o", ".zig-cache/" ++ output ++ "/component.cwasm", case.component } },
+            .{ .bin = wamr_bin, .args = &.{ "run", case.component }, .enabled = wamr.config.jit },
+        };
+        for (runs) |run| {
+            if (!run.enabled) continue;
+            const r = try runBin(testing.allocator, io, run.bin, run.args);
+            defer r.deinit(testing.allocator);
+            errdefer std.debug.print("{s} {s}: exit code {d}\n{s}\n", .{ run.bin, case.component, r.exit_code, r.stderr });
+            try testing.expectEqual(@as(u8, 1), r.exit_code);
+            try testing.expect(std.mem.indexOf(u8, r.stderr, "trapped") != null);
+            try testing.expect(std.mem.indexOf(u8, r.stderr, case.import) != null);
+            try testing.expect(std.mem.indexOfScalar(u8, r.stderr, 0x1b) == null);
+            // No false alarm about a damaged stack.
+            try testing.expect(std.mem.indexOf(u8, r.stderr, "trap decoder") == null);
         }
     }
 }

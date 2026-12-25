@@ -89,7 +89,7 @@ WASI_API_EXTERN own wasi_instance_t* wasi_instance_new(
 
 /* Resolve a WASI module import descriptor into a bindable `wasm_extern_t*`
  * suitable for passing to `wasm_instance_new`. Returns NULL if the import
- * is not a supported WASI function. */
+ * is not a supported WASI function or has another type than that function. */
 WASI_API_EXTERN own wasm_extern_t* wasi_instance_bind_import(
   const wasi_instance_t* instance, const wasm_importtype_t* import_type);
 

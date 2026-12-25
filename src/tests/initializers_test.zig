@@ -395,13 +395,16 @@ test "data offsets from extended constant expressions" {
     var instance: Instance = undefined;
     try instance.init(
         \\(module (import "e" "g" (global $g i32)) (memory 1)
-        \\  (data (offset (i32.add (global.get $g) (i32.const -4))) "abc")
-        \\  (func (export "run") (param i32) (result i32) (i32.load8_u (local.get 0))))
+        \\  (data (offset (i32.add (global.get $g) (i32.const -4))) "abc") (data $passive "xyz")
+        \\  (func (export "run") (param i32) (result i32)
+        \\    (memory.init $passive (i32.const 40) (i32.const 1) (i32.const 1)) (i32.load8_u (local.get 0))))
     , .{ .i32 = 20 });
     defer instance.deinit();
     try std.testing.expectEqual('a', try instance.call(16));
     try std.testing.expectEqual('c', try instance.call(18));
     try std.testing.expectEqual(0, try instance.call(20));
+    // The first segment does not change the number of the second one.
+    try std.testing.expectEqual('y', try instance.call(40));
 }
 
 test "globals of a module that imports one" {

@@ -142,6 +142,17 @@ fn failWithTrap(trap_out: ?*?*c.WasmTrap, msg: []const u8) InstError {
     return error.Failed;
 }
 
+/// The entries for the imports of the module, in order. A vector that is null or
+/// empty leaves all of them open, and WASI can still provide them.
+fn suppliedImports(imports: ?*const c.WasmExternVec, expected: usize, trap_out: ?*?*c.WasmTrap) InstError![]const ?*c.WasmExtern {
+    const vector = imports orelse return &.{};
+    if (vector.size != 0 and vector.size != expected) {
+        var buf: [80]u8 = undefined;
+        return failWithTrap(trap_out, std.fmt.bufPrint(&buf, "expected {d} imports, found {d}", .{ expected, vector.size }) catch unreachable);
+    }
+    return vector.slice();
+}
+
 fn limitsCompatible(actual_min: u64, actual_max: ?u64, req_min: u64, req_max: ?u64) bool {
     if (actual_min < req_min) return false;
     if (req_max) |rm| {
@@ -265,7 +276,7 @@ fn instantiateInterpImpl(
         }
     }
 
-    const supplied_slice: []const ?*c.WasmExtern = if (imports_opt) |iv| iv.slice() else &.{};
+    const supplied_slice = try suppliedImports(imports_opt, wasm_mod.imports.len, trap_out);
     const auto_wasi_cfg = explicit_wasi_cfg orelse store.wasi_config;
 
     var mem_imports: std.ArrayListUnmanaged(*core_types.MemoryInstance) = .empty;
@@ -322,8 +333,8 @@ fn instantiateInterpImpl(
                     switch (fn_obj.variant) {
                         .wasi => |w| {
                             if (bound_wasi_inst == null) bound_wasi_inst = w.wasi_instance;
-                            const wasi_fn = wasi_api.resolveInterpWasiFn(w.field_name) orelse
-                                return failWithTrap(trap_out, "unsupported WASI import function");
+                            const wasi_fn = wasi_api.resolveInterpWasiFn(w.field_name, expected_ft) catch |err|
+                                return failWithTrap(trap_out, wasi_api.importErrorMessage(err));
                             host_entries[func_slot] = .{
                                 .func = &interpWasiSlotAdapter,
                                 .ctx = @ptrCast(@constCast(wasi_fn)),
@@ -337,8 +348,8 @@ fn instantiateInterpImpl(
                         },
                     }
                 } else if (auto_wasi_cfg != null and wasi_api.isWasiModuleName(imp.module_name)) {
-                    const wasi_fn = wasi_api.resolveInterpWasiFn(imp.field_name) orelse
-                        return failWithTrap(trap_out, "unresolved WASI import function");
+                    const wasi_fn = wasi_api.resolveInterpWasiFn(imp.field_name, expected_ft) catch |err|
+                        return failWithTrap(trap_out, wasi_api.importErrorMessage(err));
                     cross_mask[func_slot] = true;
                     host_entries[func_slot] = .{
                         .func = &interpWasiSlotAdapter,
@@ -621,7 +632,7 @@ fn instantiateAotImpl(
         }
     }
 
-    const supplied_slice: []const ?*c.WasmExtern = if (imports_opt) |iv| iv.slice() else &.{};
+    const supplied_slice = try suppliedImports(imports_opt, aot_mod.imports.len, trap_out);
     const auto_wasi_cfg = explicit_wasi_cfg orelse store.wasi_config;
 
     const tbl_overrides: []?*core_types.TableInstance = if (aot_mod.imported_tables.len > 0)
@@ -694,8 +705,8 @@ fn instantiateAotImpl(
                     switch (fn_obj.variant) {
                         .wasi => |w| {
                             if (bound_wasi_inst == null) bound_wasi_inst = w.wasi_instance;
-                            fn_overrides[fn_idx] = wasi_api.resolveAotWasiFn(w.field_name) orelse
-                                return failWithTrap(trap_out, "unsupported AOT WASI import");
+                            fn_overrides[fn_idx] = wasi_api.resolveAotWasiFn(w.field_name, expected_ft) catch |err|
+                                return failWithTrap(trap_out, wasi_api.importErrorMessage(err));
                         },
                         else => {
                             const effective_args = expected_ft.params.len + @intFromBool(expected_ft.results.len > 1);
@@ -725,8 +736,8 @@ fn instantiateAotImpl(
                         },
                     }
                 } else if (auto_wasi_cfg != null and wasi_api.isWasiModuleName(imp.module_name)) {
-                    fn_overrides[fn_idx] = wasi_api.resolveAotWasiFn(imp.field_name) orelse
-                        return failWithTrap(trap_out, "unresolved AOT WASI import");
+                    fn_overrides[fn_idx] = wasi_api.resolveAotWasiFn(imp.field_name, expected_ft) catch |err|
+                        return failWithTrap(trap_out, wasi_api.importErrorMessage(err));
                     needs_auto_wasi = true;
                 } else {
                     return failWithTrap(trap_out, "missing function import");

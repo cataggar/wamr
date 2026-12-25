@@ -7,6 +7,7 @@ const interp = @import("runtime/interpreter/interp.zig");
 const ExecEnv = @import("runtime/common/exec_env.zig").ExecEnv;
 const WasiCtx = @import("wasi/wasi.zig").WasiCtx;
 const cli_guest_env = @import("cli/guest_env.zig");
+const cli_imports = @import("cli/imports.zig");
 
 const default_stack_size: u32 = 64 * 1024;
 
@@ -184,11 +185,15 @@ fn executeCore(
         std.debug.print("error: failed to load core module: {s}\n", .{@errorName(err)});
         return 1;
     };
-    const module_inst = instance.instantiate(&module, allocator) catch |err| {
+    const module_inst = instance.instantiateWithOptions(&module, allocator, .{ .defer_start = true, .defer_segments = true }) catch |err|
+        return cli_imports.reportFailure(err, instance.firstNotLinked(&module, false));
+    defer instance.destroy(module_inst);
+    if (instance.firstUnresolvedImport(module_inst)) |unresolved| return cli_imports.reportUnresolved(unresolved);
+    instance.applyActiveSegments(module_inst) catch |err| return cli_imports.reportFailure(err, null);
+    instance.runStartFunction(module_inst) catch |err| {
         std.debug.print("error: failed to instantiate core module: {s}\n", .{@errorName(err)});
         return 1;
     };
-    defer instance.destroy(module_inst);
 
     const wasi_start = module.findExport("_start", .function);
     const start_func = wasi_start orelse module.findExport("main", .function) orelse {

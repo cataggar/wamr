@@ -165,8 +165,8 @@ test "a trap in a sibling core module ends the caller's call" {
 
 test "a sibling import that cannot be linked traps when it is called" {
     try expectTraps(cores_wasm, &.{
-        .{ "pair", .host_import_failed },
-        .{ "takes-ref", .host_import_failed },
+        .{ "pair", .unresolved_import },
+        .{ "takes-ref", .unresolved_import },
     });
 }
 

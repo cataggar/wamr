@@ -243,13 +243,14 @@ pub fn main(init: std.process.Init) !u8 {
                 (std.mem.eql(u8, basename, "passive-clobber.wat") and
                     err == error.InvalidDataIndex) or
                 (std.mem.eql(u8, basename, "passive-clobber-v128.wat") and
-                    err == error.TypeMismatch) or
-                (std.mem.eql(u8, basename, "mixed-active-passive.wat") and
-                    err == error.InvalidDataIndex);
+                    err == error.TypeMismatch);
+            const segment_offset_validator_gap =
+                std.mem.eql(u8, basename, "mixed-active-passive.wat") and
+                err == error.InvalidGlobalIndex;
             const tail_call_validator_gap =
                 std.mem.eql(u8, basename, "terminate-recursive-child.wat") and
                 err == error.TypeMismatch;
-            if (!passive_data_validator_gap and !tail_call_validator_gap) {
+            if (!passive_data_validator_gap and !segment_offset_validator_gap and !tail_call_validator_gap) {
                 std.debug.print(
                     "{s}: placeholder validation failed: {s}\n",
                     .{ args[i], @errorName(err) },
@@ -258,7 +259,8 @@ pub fn main(init: std.process.Init) !u8 {
             }
             // The pinned WABT parser/writer supports passive data and
             // return_call syntax, but its validator does not fully model
-            // data-count indices or tail-call typing. WAMR's loader validates
+            // data-count indices or tail-call typing, and only accepts an
+            // imported global in a segment offset. WAMR's loader validates
             // the emitted binary in both fixture suites, so narrowly bypass
             // only these known cases.
             std.debug.print(

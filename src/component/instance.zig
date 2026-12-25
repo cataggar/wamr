@@ -7,6 +7,7 @@ const std = @import("std");
 const config = @import("../config.zig");
 const ctypes = @import("types.zig");
 const core_types = @import("../runtime/common/types.zig");
+const guestText = @import("../runtime/common/guest_text.zig").guestText;
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const executor_mod = @import("executor.zig");
 const indexspace = @import("indexspace.zig");
@@ -591,8 +592,8 @@ pub const ComponentInstance = struct {
     /// what `deinit` walks to free the contexts exactly once. (#533)
     canon_builtin_ctx_by_canon_idx: std.AutoHashMapUnmanaged(u32, *executor_mod.CanonBuiltinTrampolineCtx) = .empty,
     /// Per-(component-instance) host-trampoline pool. Lazily created the
-    /// first time an AOT core needs a cross-instance fn-import thunk or a
-    /// trap-on-call stub (#662 Phase C). Slots own the executable shim
+    /// first time an AOT core needs a cross-instance fn-import thunk
+    /// (#662 Phase C). Slots own the executable shim
     /// memory; the `cross_instance_thunk_ctxs` ArrayList owns the per-slot
     /// `CrossInstanceThunkCtx` payloads they reference.
     aot_trampoline_pool: ?*host_trampolines.TrampolinePool = null,
@@ -602,11 +603,6 @@ pub const ComponentInstance = struct {
     /// in a sibling AOT instance's `host_functions[]` table; freed
     /// together on `deinit` (#662 Phase C).
     cross_instance_thunk_ctxs: std.ArrayListUnmanaged(*executor_mod.CrossInstanceThunkCtx) = .empty,
-    /// Per-(component-instance) ownership of trap-stub label C strings
-    /// (`*const [*:0]const u8` payloads). Each entry is referenced from a
-    /// `aot_trampoline_pool` trap slot's `ctx` so a debug-mode log line
-    /// can name the un-bridged import (#662 follow-up).
-    trap_stub_labels: std.ArrayListUnmanaged([*:0]const u8) = .empty,
     /// Pending core-module start functions whose execution was deferred
     /// during `instantiate` so canon-lower trampoline `host_funcs` can be
     /// bound by `linkImports` first. Drained by `linkImports` in core-instance
@@ -2510,8 +2506,8 @@ pub const ComponentInstance = struct {
             interp.executeFunction(env, start_idx) catch {
                 if (env.host_trap) |ht| {
                     if (!std.mem.eql(u8, ht.err_name, "WasiExit")) std.debug.print(
-                        "[component init trap] core_func_idx={d} import='{s}.{s}' stage={s} error={s}\n",
-                        .{ ht.core_func_idx, ht.import_module_name, ht.import_field_name, @tagName(ht.stage), ht.err_name },
+                        "[component init trap] core_func_idx={d} import='{f}.{f}' stage={s} error={s}\n",
+                        .{ ht.core_func_idx, guestText(ht.import_module_name), guestText(ht.import_field_name), @tagName(ht.stage), ht.err_name },
                     );
                 }
                 return inst_mod.InstantiationError.StartFunctionFailed;
@@ -2622,16 +2618,6 @@ pub const ComponentInstance = struct {
             self.allocator.destroy(ctx);
         }
         self.cross_instance_thunk_ctxs.deinit(self.allocator);
-        for (self.trap_stub_labels.items) |label_ptr| {
-            // Each label was allocated as a null-terminated `[]u8` via
-            // `allocator.alloc(u8, n)`; recover the slice (including the
-            // trailing nul) and free it.
-            const label_z: [*:0]const u8 = label_ptr;
-            const len = std.mem.len(label_z);
-            const slice = label_z[0 .. len + 1];
-            self.allocator.free(slice);
-        }
-        self.trap_stub_labels.deinit(self.allocator);
         if (self.aot_trampoline_pool) |pool| {
             pool.deinit(self.allocator);
             self.allocator.destroy(pool);
@@ -2856,13 +2842,13 @@ pub fn instantiateWithOptions(
                 if (firstUnsupportedAotImport(probe_mod)) |bad| {
                     if (core_backend.debugAotEnabled()) {
                         std.debug.print(
-                            "[aot-debug] core_module={d} has unresolvable import '{s}.{s}' (kind={s}); forcing ALL cores to interpreter to avoid cross-backend wiring gaps\n",
-                            .{ ie.module_idx, bad.module_name, bad.field_name, @tagName(bad.kind) },
+                            "[aot-debug] core_module={d} has unresolvable import '{f}.{f}' (kind={s}); forcing ALL cores to interpreter to avoid cross-backend wiring gaps\n",
+                            .{ ie.module_idx, guestText(bad.module_name), guestText(bad.field_name), @tagName(bad.kind) },
                         );
                     }
                     std.log.warn(
-                        "aot core {d} has import '{s}.{s}' ({s}) that AOT cannot resolve yet; forcing entire component to interpreter",
-                        .{ ie.module_idx, bad.module_name, bad.field_name, @tagName(bad.kind) },
+                        "aot core {d} has import '{f}.{f}' ({s}) that AOT cannot resolve yet; forcing entire component to interpreter",
+                        .{ ie.module_idx, guestText(bad.module_name), guestText(bad.field_name), @tagName(bad.kind) },
                     );
                     break :blk true;
                 }
@@ -2900,8 +2886,8 @@ pub fn instantiateWithOptions(
                 };
                 if (firstUnsupportedAotImport(probe_mod)) |bad| {
                     std.log.warn(
-                        "[aot reject] core module {d} import '{s}.{s}' ({s}) cannot be resolved by AOT yet (#644)",
-                        .{ ie.module_idx, bad.module_name, bad.field_name, @tagName(bad.kind) },
+                        "[aot reject] core module {d} import '{f}.{f}' ({s}) cannot be resolved by AOT yet (#644)",
+                        .{ ie.module_idx, guestText(bad.module_name), guestText(bad.field_name), @tagName(bad.kind) },
                     );
                     return error.AotImportUnresolvable;
                 }
@@ -2947,13 +2933,13 @@ pub fn instantiateWithOptions(
                             if (firstUnsupportedAotImport(aot_module_ptr)) |bad| {
                                 if (core_backend.debugAotEnabled()) {
                                     std.debug.print(
-                                        "[aot-debug] skipping AOT for core_module={d}: unresolvable import '{s}.{s}' (kind={s}); falling back to interpreter\n",
-                                        .{ ie.module_idx, bad.module_name, bad.field_name, @tagName(bad.kind) },
+                                        "[aot-debug] skipping AOT for core_module={d}: unresolvable import '{f}.{f}' (kind={s}); falling back to interpreter\n",
+                                        .{ ie.module_idx, guestText(bad.module_name), guestText(bad.field_name), @tagName(bad.kind) },
                                     );
                                 }
                                 std.log.warn(
-                                    "aot core {d} has import '{s}.{s}' ({s}) that AOT cannot resolve yet; running on interpreter",
-                                    .{ ie.module_idx, bad.module_name, bad.field_name, @tagName(bad.kind) },
+                                    "aot core {d} has import '{f}.{f}' ({s}) that AOT cannot resolve yet; running on interpreter",
+                                    .{ ie.module_idx, guestText(bad.module_name), guestText(bad.field_name), @tagName(bad.kind) },
                                 );
                                 if (aot_only) return error.AotImportUnresolvable;
                                 break :aot_blk;
@@ -3123,7 +3109,7 @@ pub fn instantiateWithOptions(
                             cis[ci_idx] = core;
                             // AOT cross-instance overrides were resolved
                             // above before instantiation; unresolved imports
-                            // either fall back to interp or use a trap stub.
+                            // either fall back to interp or trap when called.
                             continue;
                         }
                     }
@@ -3144,66 +3130,37 @@ pub fn instantiateWithOptions(
                     //     inline-exports bundle pointing at a `canon lower`
                     //     core func; install a `componentTrampoline` on
                     //     `host_func_entries[i]`.
-                    //   * Unresolved: function slots fall through to a no-op
-                    //     stub; non-function unresolved imports trap at
+                    //   * Unresolved: calling a function slot traps;
+                    //     non-function unresolved imports trap at
                     //     instantiation (current `instantiateWithImports`
                     //     contract — caller must satisfy them).
                     const import_func_count = module_ptr.import_function_count;
                     const import_mem_count = module_ptr.import_memory_count;
                     const import_tbl_count = module_ptr.import_table_count;
                     const import_glob_count = module_ptr.import_global_count;
+                    const import_tag_count = module_ptr.import_tag_count;
+                    // Everything below lives until the module is instantiated,
+                    // except `entries`, which the instance takes over.
+                    var link_arena = std.heap.ArenaAllocator.init(allocator);
+                    defer link_arena.deinit();
+                    const link_alloc = link_arena.allocator();
                     var entries: []?core_types.HostFnEntry = &.{};
-                    var imps_buf: []?core_types.ImportedFunction = &.{};
-                    var is_cross: []bool = &.{};
-                    var mems_buf: []*core_types.MemoryInstance = &.{};
-                    var tbls_buf: []*core_types.TableInstance = &.{};
-                    var globs_buf: []*core_types.GlobalInstance = &.{};
-                    var first_cross_src: ?*core_types.ModuleInstance = null;
-                    var has_imports_resolved = false;
+                    defer if (cis[ci_idx].module_inst == null and entries.len > 0) allocator.free(entries);
                     if (import_func_count > 0) {
                         entries = allocator.alloc(?core_types.HostFnEntry, import_func_count) catch continue;
                         @memset(entries, null);
-                        imps_buf = allocator.alloc(?core_types.ImportedFunction, import_func_count) catch {
-                            allocator.free(entries);
-                            continue;
-                        };
-                        is_cross = allocator.alloc(bool, import_func_count) catch {
-                            allocator.free(entries);
-                            allocator.free(imps_buf);
-                            continue;
-                        };
-                        @memset(is_cross, false);
-                        @memset(imps_buf, null);
                     }
-                    // Per-kind resolution buffers; allocated lazily so a module
-                    // with e.g. zero memory imports never touches the allocator.
-                    if (import_mem_count > 0) {
-                        mems_buf = allocator.alloc(*core_types.MemoryInstance, import_mem_count) catch {
-                            if (entries.len > 0) allocator.free(entries);
-                            if (imps_buf.len > 0) allocator.free(imps_buf);
-                            if (is_cross.len > 0) allocator.free(is_cross);
-                            continue;
-                        };
-                    }
-                    if (import_tbl_count > 0) {
-                        tbls_buf = allocator.alloc(*core_types.TableInstance, import_tbl_count) catch {
-                            if (entries.len > 0) allocator.free(entries);
-                            if (imps_buf.len > 0) allocator.free(imps_buf);
-                            if (is_cross.len > 0) allocator.free(is_cross);
-                            if (mems_buf.len > 0) allocator.free(mems_buf);
-                            continue;
-                        };
-                    }
-                    if (import_glob_count > 0) {
-                        globs_buf = allocator.alloc(*core_types.GlobalInstance, import_glob_count) catch {
-                            if (entries.len > 0) allocator.free(entries);
-                            if (imps_buf.len > 0) allocator.free(imps_buf);
-                            if (is_cross.len > 0) allocator.free(is_cross);
-                            if (mems_buf.len > 0) allocator.free(mems_buf);
-                            if (tbls_buf.len > 0) allocator.free(tbls_buf);
-                            continue;
-                        };
-                    }
+                    const imps_buf = link_alloc.alloc(?core_types.ImportedFunction, import_func_count) catch continue;
+                    @memset(imps_buf, null);
+                    const is_cross = link_alloc.alloc(bool, import_func_count) catch continue;
+                    @memset(is_cross, false);
+                    const mems_buf = link_alloc.alloc(*core_types.MemoryInstance, import_mem_count) catch continue;
+                    const tbls_buf = link_alloc.alloc(*core_types.TableInstance, import_tbl_count) catch continue;
+                    const globs_buf = link_alloc.alloc(*core_types.GlobalInstance, import_glob_count) catch continue;
+                    const tags_buf = link_alloc.alloc(*core_types.TagInstance, import_tag_count) catch continue;
+                    var has_imports_resolved = false;
+                    // Imports that need an instance before the module can run.
+                    var not_linked = import_mem_count + import_tbl_count + import_glob_count + import_tag_count;
 
                     // Walk imports once, dispatching by kind. Per-kind running
                     // index counters track the position within the per-kind
@@ -3214,6 +3171,7 @@ pub fn instantiateWithOptions(
                     var imp_mem_idx: u32 = 0;
                     var imp_tbl_idx: u32 = 0;
                     var imp_glob_idx: u32 = 0;
+                    var imp_tag_idx: u32 = 0;
                     for (module_ptr.imports) |imp| {
                         // Find the `with` arg whose name matches this import's
                         // wasm "module" string (component-model `with` keys).
@@ -3235,7 +3193,6 @@ pub fn instantiateWithOptions(
                                     const target_func_idx = src_mi.getExportFunc(imp.field_name) orelse continue;
                                     imps_buf[imp_func_idx] = .{ .module_inst = src_mi, .func_idx = target_func_idx };
                                     is_cross[imp_func_idx] = true;
-                                    if (first_cross_src == null) first_cross_src = src_mi;
                                     has_imports_resolved = true;
                                     continue;
                                 }
@@ -3275,7 +3232,6 @@ pub fn instantiateWithOptions(
                                         const al_func_idx = al_mi.getExportFunc(ie_al.name) orelse continue;
                                         imps_buf[imp_func_idx] = .{ .module_inst = al_mi, .func_idx = al_func_idx };
                                         is_cross[imp_func_idx] = true;
-                                        if (first_cross_src == null) first_cross_src = al_mi;
                                         has_imports_resolved = true;
                                         continue;
                                     },
@@ -3482,7 +3438,7 @@ pub fn instantiateWithOptions(
                                     const exp = src_mi.module.findExport(imp.field_name, .memory) orelse continue;
                                     if (exp.index >= src_mi.memories.len) continue;
                                     mems_buf[imp_mem_idx] = src_mi.memories[exp.index];
-                                    if (first_cross_src == null) first_cross_src = src_mi;
+                                    not_linked -= 1;
                                     has_imports_resolved = true;
                                     continue;
                                 }
@@ -3495,6 +3451,7 @@ pub fn instantiateWithOptions(
                                     if (mem.sort_idx.sort != .memory) break;
                                     const mi_ptr = resolveCoreMemoryToMI(inst, component, mem.sort_idx.idx) orelse break;
                                     mems_buf[imp_mem_idx] = mi_ptr;
+                                    not_linked -= 1;
                                     has_imports_resolved = true;
                                     break;
                                 }
@@ -3506,9 +3463,7 @@ pub fn instantiateWithOptions(
                                 const source_entry = cis[source_inst_idx];
                                 const t_ptr = resolveCoreInstanceTableExport(inst, component, source_entry, imp.field_name) orelse continue;
                                 tbls_buf[imp_tbl_idx] = t_ptr;
-                                if (first_cross_src == null) {
-                                    if (source_entry.module_inst) |src_mi| first_cross_src = src_mi;
-                                }
+                                not_linked -= 1;
                                 has_imports_resolved = true;
                             },
                             .global => {
@@ -3520,7 +3475,7 @@ pub fn instantiateWithOptions(
                                     const exp = src_mi.module.findExport(imp.field_name, .global) orelse continue;
                                     if (exp.index >= src_mi.globals.len) continue;
                                     globs_buf[imp_glob_idx] = src_mi.globals[exp.index];
-                                    if (first_cross_src == null) first_cross_src = src_mi;
+                                    not_linked -= 1;
                                     has_imports_resolved = true;
                                     continue;
                                 }
@@ -3529,101 +3484,54 @@ pub fn instantiateWithOptions(
                                     if (mem.sort_idx.sort != .global) break;
                                     const g_ptr = resolveCoreGlobalToMI(inst, component, mem.sort_idx.idx) orelse break;
                                     globs_buf[imp_glob_idx] = g_ptr;
+                                    not_linked -= 1;
                                     has_imports_resolved = true;
                                     break;
                                 }
                             },
-                            else => {},
+                            .tag => {
+                                defer imp_tag_idx += 1;
+                                if (source_inst_idx >= ci_idx) continue;
+                                tags_buf[imp_tag_idx] = resolveCoreInstanceTagExport(cis[source_inst_idx], imp.field_name) orelse continue;
+                                not_linked -= 1;
+                                has_imports_resolved = true;
+                            },
                         }
                     }
+                    if (not_linked > 0) continue;
 
                     // Instantiate, optionally seeding `import_functions` for
-                    // cross-instance wiring. The other slots are null.
-                    const mi = blk: {
-                        if (has_imports_resolved or first_cross_src != null) {
-                            const ctx = inst_mod.ImportContext{
-                                .functions = imps_buf,
-                                .memories = mems_buf,
-                                .tables = tbls_buf,
-                                .globals = globs_buf,
-                                .cross_instance_mask = is_cross,
-                            };
-                            // Defer core `(start ...)` execution so canon-lower
-                            // trampoline `host_funcs` are bound by `linkImports`
-                            // before any start runs (issue #308).
-                            break :blk inst_mod.instantiateWithOptions(module_ptr, allocator, .{
-                                .import_ctx = ctx,
-                                .defer_start = true,
-                                .max_memory_pages = inst.options.max_memory_pages,
-                                .max_table_elements = inst.options.max_table_elements,
-                            }) catch |err| {
-                                if (err == error.MemoryLimitExceeded or err == error.TableLimitExceeded) {
-                                    if (entries.len > 0) allocator.free(entries);
-                                    if (imps_buf.len > 0) allocator.free(imps_buf);
-                                    if (is_cross.len > 0) allocator.free(is_cross);
-                                    if (mems_buf.len > 0) allocator.free(mems_buf);
-                                    if (tbls_buf.len > 0) allocator.free(tbls_buf);
-                                    if (globs_buf.len > 0) allocator.free(globs_buf);
-                                    return if (err == error.MemoryLimitExceeded) error.MemoryLimitExceeded else error.TableLimitExceeded;
-                                }
-                                if (entries.len > 0) allocator.free(entries);
-                                if (imps_buf.len > 0) allocator.free(imps_buf);
-                                if (is_cross.len > 0) allocator.free(is_cross);
-                                if (mems_buf.len > 0) allocator.free(mems_buf);
-                                if (tbls_buf.len > 0) allocator.free(tbls_buf);
-                                if (globs_buf.len > 0) allocator.free(globs_buf);
-                                continue;
-                            };
-                        }
-                        break :blk inst_mod.instantiateWithOptions(module_ptr, allocator, .{
-                            .defer_start = true,
-                            .max_memory_pages = inst.options.max_memory_pages,
-                            .max_table_elements = inst.options.max_table_elements,
-                        }) catch |err| {
-                            if (err == error.MemoryLimitExceeded or err == error.TableLimitExceeded) {
-                                if (entries.len > 0) allocator.free(entries);
-                                if (imps_buf.len > 0) allocator.free(imps_buf);
-                                if (is_cross.len > 0) allocator.free(is_cross);
-                                if (mems_buf.len > 0) allocator.free(mems_buf);
-                                if (tbls_buf.len > 0) allocator.free(tbls_buf);
-                                if (globs_buf.len > 0) allocator.free(globs_buf);
-                                return if (err == error.MemoryLimitExceeded) error.MemoryLimitExceeded else error.TableLimitExceeded;
-                            }
-                            if (entries.len > 0) allocator.free(entries);
-                            if (imps_buf.len > 0) allocator.free(imps_buf);
-                            if (is_cross.len > 0) allocator.free(is_cross);
-                            if (mems_buf.len > 0) allocator.free(mems_buf);
-                            if (tbls_buf.len > 0) allocator.free(tbls_buf);
-                            if (globs_buf.len > 0) allocator.free(globs_buf);
-                            continue;
-                        };
+                    // cross-instance wiring. A slot that stays null has a
+                    // `host_func_entries[i]` (canon.lower) or is unresolved
+                    // and traps when called.
+                    const mi = inst_mod.instantiateWithOptions(module_ptr, allocator, .{
+                        .import_ctx = if (has_imports_resolved) .{
+                            .functions = imps_buf,
+                            .memories = mems_buf,
+                            .tables = tbls_buf,
+                            .globals = globs_buf,
+                            .tags = tags_buf,
+                            .cross_instance_mask = is_cross,
+                        } else null,
+                        // Defer core `(start ...)` execution so canon-lower
+                        // trampoline `host_funcs` are bound by `linkImports`
+                        // before any start runs (issue #308).
+                        .defer_start = true,
+                        .max_memory_pages = inst.options.max_memory_pages,
+                        .max_table_elements = inst.options.max_table_elements,
+                    }) catch |err| switch (err) {
+                        error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
+                        error.TableLimitExceeded => return error.TableLimitExceeded,
+                        else => continue,
                     };
                     cis[ci_idx] = .{ .module_inst = mi };
 
                     if (entries.len > 0) inst_mod.attachHostFuncEntries(mi, entries);
                     if (module_ptr.start_function != null) {
-                        inst.pending_core_starts.append(allocator, mi) catch {
-                            // OOM here is fatal — without the start running,
-                            // the component cannot reach a usable state.
-                            if (imps_buf.len > 0) allocator.free(imps_buf);
-                            if (is_cross.len > 0) allocator.free(is_cross);
-                            if (mems_buf.len > 0) allocator.free(mems_buf);
-                            if (tbls_buf.len > 0) allocator.free(tbls_buf);
-                            if (globs_buf.len > 0) allocator.free(globs_buf);
-                            return error.OutOfMemory;
-                        };
+                        // OOM here is fatal — without the start running,
+                        // the component cannot reach a usable state.
+                        inst.pending_core_starts.append(allocator, mi) catch return error.OutOfMemory;
                     }
-                    {
-                        var nset: u32 = 0;
-                        for (entries) |e| if (e != null) {
-                            nset += 1;
-                        };
-                    }
-                    if (imps_buf.len > 0) allocator.free(imps_buf);
-                    if (is_cross.len > 0) allocator.free(is_cross);
-                    if (mems_buf.len > 0) allocator.free(mems_buf);
-                    if (tbls_buf.len > 0) allocator.free(tbls_buf);
-                    if (globs_buf.len > 0) allocator.free(globs_buf);
                 },
             }
         }
@@ -4230,22 +4138,22 @@ fn resolveAotImportedTableOverrides(
         };
         if (source_inst_idx == std.math.maxInt(u32)) {
             std.log.warn(
-                "[aot reject] core module {d}: imported table '{s}.{s}' — instantiate arg '{s}' not provided to core_instance ci_idx={d}",
-                .{ module_idx, imp_tbl.module_name, imp_tbl.name, imp_tbl.module_name, ci_idx },
+                "[aot reject] core module {d}: imported table '{f}.{f}' — instantiate arg '{f}' not provided to core_instance ci_idx={d}",
+                .{ module_idx, guestText(imp_tbl.module_name), guestText(imp_tbl.name), guestText(imp_tbl.module_name), ci_idx },
             );
             return null;
         }
         if (source_inst_idx >= ci_idx) {
             std.log.warn(
-                "[aot reject] core module {d}: imported table '{s}.{s}' — source core_instance idx={d} is a forward reference (ci_idx={d})",
-                .{ module_idx, imp_tbl.module_name, imp_tbl.name, source_inst_idx, ci_idx },
+                "[aot reject] core module {d}: imported table '{f}.{f}' — source core_instance idx={d} is a forward reference (ci_idx={d})",
+                .{ module_idx, guestText(imp_tbl.module_name), guestText(imp_tbl.name), source_inst_idx, ci_idx },
             );
             return null;
         }
         overrides[i] = resolveCoreInstanceTableExport(inst, component, cis[source_inst_idx], imp_tbl.name) orelse {
             std.log.warn(
-                "[aot reject] core module {d}: imported table '{s}.{s}' — source core_instance idx={d} does not export a table named '{s}'",
-                .{ module_idx, imp_tbl.module_name, imp_tbl.name, source_inst_idx, imp_tbl.name },
+                "[aot reject] core module {d}: imported table '{f}.{f}' — source core_instance idx={d} does not export a table named '{f}'",
+                .{ module_idx, guestText(imp_tbl.module_name), guestText(imp_tbl.name), source_inst_idx, guestText(imp_tbl.name) },
             );
             return null;
         };
@@ -4303,22 +4211,22 @@ fn resolveAotImportedMemoryOverrides(
         };
         if (source_inst_idx == std.math.maxInt(u32)) {
             std.log.warn(
-                "[aot reject] core module {d}: imported memory '{s}.{s}' — instantiate arg '{s}' not provided to core_instance ci_idx={d}",
-                .{ module_idx, imp_mem.module_name, imp_mem.name, imp_mem.module_name, ci_idx },
+                "[aot reject] core module {d}: imported memory '{f}.{f}' — instantiate arg '{f}' not provided to core_instance ci_idx={d}",
+                .{ module_idx, guestText(imp_mem.module_name), guestText(imp_mem.name), guestText(imp_mem.module_name), ci_idx },
             );
             return null;
         }
         if (source_inst_idx >= ci_idx) {
             std.log.warn(
-                "[aot reject] core module {d}: imported memory '{s}.{s}' — source core_instance idx={d} is a forward reference (ci_idx={d})",
-                .{ module_idx, imp_mem.module_name, imp_mem.name, source_inst_idx, ci_idx },
+                "[aot reject] core module {d}: imported memory '{f}.{f}' — source core_instance idx={d} is a forward reference (ci_idx={d})",
+                .{ module_idx, guestText(imp_mem.module_name), guestText(imp_mem.name), source_inst_idx, ci_idx },
             );
             return null;
         }
         overrides[i] = resolveCoreInstanceMemoryExport(inst, component, cis[source_inst_idx], imp_mem.name) orelse {
             std.log.warn(
-                "[aot reject] core module {d}: imported memory '{s}.{s}' — source core_instance idx={d} does not export a memory named '{s}'",
-                .{ module_idx, imp_mem.module_name, imp_mem.name, source_inst_idx, imp_mem.name },
+                "[aot reject] core module {d}: imported memory '{f}.{f}' — source core_instance idx={d} does not export a memory named '{f}'",
+                .{ module_idx, guestText(imp_mem.module_name), guestText(imp_mem.name), source_inst_idx, guestText(imp_mem.name) },
             );
             return null;
         };
@@ -4376,22 +4284,22 @@ fn resolveAotImportedGlobalOverrides(
         };
         if (source_inst_idx == std.math.maxInt(u32)) {
             std.log.warn(
-                "[aot reject] core module {d}: imported global '{s}.{s}' — instantiate arg '{s}' not provided to core_instance ci_idx={d}",
-                .{ module_idx, imp_global.module_name, imp_global.name, imp_global.module_name, ci_idx },
+                "[aot reject] core module {d}: imported global '{f}.{f}' — instantiate arg '{f}' not provided to core_instance ci_idx={d}",
+                .{ module_idx, guestText(imp_global.module_name), guestText(imp_global.name), guestText(imp_global.module_name), ci_idx },
             );
             return null;
         }
         if (source_inst_idx >= ci_idx) {
             std.log.warn(
-                "[aot reject] core module {d}: imported global '{s}.{s}' — source core_instance idx={d} is a forward reference (ci_idx={d})",
-                .{ module_idx, imp_global.module_name, imp_global.name, source_inst_idx, ci_idx },
+                "[aot reject] core module {d}: imported global '{f}.{f}' — source core_instance idx={d} is a forward reference (ci_idx={d})",
+                .{ module_idx, guestText(imp_global.module_name), guestText(imp_global.name), source_inst_idx, ci_idx },
             );
             return null;
         }
         overrides[i] = resolveCoreInstanceGlobalExport(inst, component, cis[source_inst_idx], imp_global.name) orelse {
             std.log.warn(
-                "[aot reject] core module {d}: imported global '{s}.{s}' — source core_instance idx={d} does not export a global named '{s}'",
-                .{ module_idx, imp_global.module_name, imp_global.name, source_inst_idx, imp_global.name },
+                "[aot reject] core module {d}: imported global '{f}.{f}' — source core_instance idx={d} does not export a global named '{f}'",
+                .{ module_idx, guestText(imp_global.module_name), guestText(imp_global.name), source_inst_idx, guestText(imp_global.name) },
             );
             return null;
         };
@@ -4472,9 +4380,8 @@ fn ensureAotTrampolinePool(inst: *ComponentInstance) !*host_trampolines.Trampoli
 /// null (the AOT runtime fills them from `host_bridge` at resolve time).
 /// Every other function import either resolves to a sibling core's
 /// exported func (→ cross-instance thunk via the trampoline pool) or is
-/// left wired as a trap-on-call stub so instantiation succeeds but a
-/// later call surfaces a clean trap rather than a segfault through a
-/// null host slot. (#662 Phase C).
+/// left null, so that instantiation succeeds and the AOT runtime makes a
+/// later call trap. (#662 Phase C).
 fn resolveAotImportedFunctionOverrides(
     allocator: std.mem.Allocator,
     inst: *ComponentInstance,
@@ -4507,12 +4414,9 @@ fn resolveAotImportedFunctionOverrides(
             // fired ONCE on first refusal; emitting one
             // `[aot reject] ...` warning per remaining import
             // produces 30+ lines of noise (the pre-#756 failure
-            // shape) without changing the outcome (the guest will
-            // hit a null function pointer the moment it tries to
-            // call any import). Better: let the override stay
-            // null and leave the failure mode as "pool exhausted,
-            // see error above" instead of "pool exhausted +
-            // mystery segfault".
+            // shape) without changing the outcome: the override
+            // stays null, and the AOT runtime makes a call of such
+            // an import trap.
             if (pool.exhausted) {
                 overrides[func_idx] = null;
                 continue;
@@ -4570,8 +4474,8 @@ fn resolveAotImportedFunctionOverrides(
                             if (err == error.IncompatibleImport) return err;
                             if (err != error.OutOfTrampolineSlots) {
                                 std.log.warn(
-                                    "[aot reject] core module {d}: canon-lower thunk for '{s}.{s}' failed ({s}); falling back to cross-instance / trap-stub",
-                                    .{ module_idx, imp.module_name, imp.field_name, @errorName(err) },
+                                    "[aot reject] core module {d}: canon-lower thunk for '{f}.{f}' failed ({s}); trying a cross-instance thunk",
+                                    .{ module_idx, guestText(imp.module_name), guestText(imp.field_name), @errorName(err) },
                                 );
                             }
                             break :blk null;
@@ -4612,8 +4516,8 @@ fn resolveAotImportedFunctionOverrides(
                         ) catch |err| blk: {
                             if (err != error.OutOfTrampolineSlots) {
                                 std.log.warn(
-                                    "[aot reject] core module {d}: canon-builtin thunk for '{s}.{s}' failed ({s}); falling back to cross-instance / trap-stub",
-                                    .{ module_idx, imp.module_name, imp.field_name, @errorName(err) },
+                                    "[aot reject] core module {d}: canon-builtin thunk for '{f}.{f}' failed ({s}); trying a cross-instance thunk",
+                                    .{ module_idx, guestText(imp.module_name), guestText(imp.field_name), @errorName(err) },
                                 );
                             }
                             break :blk null;
@@ -4629,28 +4533,13 @@ fn resolveAotImportedFunctionOverrides(
                     if (err == error.IncompatibleImport) return err;
                     if (err != error.OutOfTrampolineSlots) {
                         std.log.warn(
-                            "[aot reject] core module {d}: cross-instance thunk for '{s}.{s}' failed ({s}); installing trap-on-call stub",
-                            .{ module_idx, imp.module_name, imp.field_name, @errorName(err) },
+                            "[aot reject] core module {d}: cross-instance thunk for '{f}.{f}' failed ({s}); a call will trap",
+                            .{ module_idx, guestText(imp.module_name), guestText(imp.field_name), @errorName(err) },
                         );
                     }
                     break :blk null;
                 };
             }
-        }
-
-        if (thunk == null) {
-            // No sibling-core wiring available — install a trap-on-call
-            // stub so instantiation succeeds. Any actual call surfaces a
-            // clean trap via `wamrAotDispatchTrapStub`.
-            thunk = installTrapStub(allocator, inst, imp, module_idx) catch |err| blk: {
-                if (err != error.OutOfTrampolineSlots) {
-                    std.log.warn(
-                        "[aot reject] core module {d}: failed to install trap stub for '{s}.{s}': {s}",
-                        .{ module_idx, imp.module_name, imp.field_name, @errorName(err) },
-                    );
-                }
-                break :blk null;
-            };
         }
 
         overrides[func_idx] = thunk;
@@ -4739,7 +4628,7 @@ fn installCrossInstanceThunk(
     errdefer allocator.free(result_types);
     for (ft.results, 0..) |r, i| result_types[i] = r;
 
-    const label = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ imp.module_name, imp.field_name });
+    const label = try std.fmt.allocPrint(allocator, "{f}.{f}", .{ guestText(imp.module_name), guestText(imp.field_name) });
     errdefer allocator.free(label);
 
     const ctx = try allocator.create(executor_mod.CrossInstanceThunkCtx);
@@ -4976,8 +4865,8 @@ fn installCanonLowerBackedCrossInstanceThunk(
     if (core_backend.debugAotEnabled()) {
         const realloc_dbg: ?u32 = if (ctx_ptr.lower_opts.realloc_idx) |r| r.value() else null;
         std.debug.print(
-            "[install canon-lower(aot)] slot={d} module='{s}' field='{s}' cfi={d} flat_results={d} has_retptr={} mem_opt={?} realloc_opt={?}\n",
-            .{ pool.next_slot - 1, imp.module_name, imp.field_name, ctx_ptr.component_func_idx, flat_result_count, has_retptr, ctx_ptr.lower_opts.memory_idx, realloc_dbg },
+            "[install canon-lower(aot)] slot={d} module='{f}' field='{f}' cfi={d} flat_results={d} has_retptr={} mem_opt={?} realloc_opt={?}\n",
+            .{ pool.next_slot - 1, guestText(imp.module_name), guestText(imp.field_name), ctx_ptr.component_func_idx, flat_result_count, has_retptr, ctx_ptr.lower_opts.memory_idx, realloc_dbg },
         );
     }
     return @ptrCast(stub);
@@ -5076,43 +4965,6 @@ fn installCanonBuiltinBackedCrossInstanceThunk(
         .result_types = lowered_results,
         .has_retptr = has_retptr,
     });
-    return @ptrCast(stub);
-}
-
-fn installTrapStub(
-    allocator: std.mem.Allocator,
-    inst: *ComponentInstance,
-    imp: aot_loader.AotImportDesc,
-    module_idx: u32,
-) !*const anyopaque {
-    // Allocate a null-terminated label so the dispatcher can `printf` it
-    // under WAMR_AOT_DEBUG without copying.
-    const len = imp.module_name.len + 1 + imp.field_name.len;
-    const buf = try allocator.alloc(u8, len + 1);
-    errdefer allocator.free(buf);
-    @memcpy(buf[0..imp.module_name.len], imp.module_name);
-    buf[imp.module_name.len] = '.';
-    @memcpy(buf[imp.module_name.len + 1 ..][0..imp.field_name.len], imp.field_name);
-    buf[len] = 0;
-
-    const label_z: [*:0]const u8 = @ptrCast(buf.ptr);
-    try inst.trap_stub_labels.append(allocator, label_z);
-    errdefer _ = inst.trap_stub_labels.pop();
-
-    if (core_backend.debugAotEnabled()) {
-        std.debug.print(
-            "[aot-bridge] core module {d}: installing trap-on-call stub for un-bridged import '{s}.{s}' (#662 follow-up)\n",
-            .{ module_idx, imp.module_name, imp.field_name },
-        );
-    }
-
-    const pool = try ensureAotTrampolinePool(inst);
-    // The trap dispatcher reads `ctx_opaque` as a `*const [*:0]const u8`
-    // when debug logging is enabled, so we hand it a pointer to the
-    // owned label entry in the ArrayList (stable because the list never
-    // shrinks before `deinit`).
-    const slot_ptr = &inst.trap_stub_labels.items[inst.trap_stub_labels.items.len - 1];
-    const stub = try pool.allocTrapSlot(@ptrCast(slot_ptr));
     return @ptrCast(stub);
 }
 
@@ -5628,7 +5480,10 @@ fn resolveLiftedCoreFunc(
                     .local_func_idx = exp.index,
                 };
             }
-            return null;
+            if (target.inline_exports.len > 0) return null;
+            // The module was not instantiated, because one of its imports is open. The
+            // call has to fail and must not run a function of another core module.
+            return .{ .core_instance_idx = ie.instance_idx, .local_func_idx = 0 };
         },
     }
 }
