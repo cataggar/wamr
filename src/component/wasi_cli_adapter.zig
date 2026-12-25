@@ -29,6 +29,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const net_io = @import("../wasi/net_io.zig");
+const beneath = @import("../wasi/beneath.zig");
 
 const build_options = @import("config");
 
@@ -1122,7 +1123,7 @@ fn closeFsDescriptor(d: FsDescriptor) void {
 /// `wasi:filesystem/types.error-code` discriminant indices, in the order
 /// the WIT spec declares them. Used as `.variant_val.discriminant` for
 /// the `result<_, error-code>` err arm.
-const FsErrorCode = enum(u32) {
+pub const FsErrorCode = enum(u32) {
     access = 0,
     would_block = 1,
     already = 2,
@@ -3262,6 +3263,7 @@ fn mapFsError(err: anyerror) FsErrorCode {
         error.LinkQuotaExceeded => .too_many_links,
         error.DiskQuota => .quota,
         error.NotLink => .invalid,
+        error.Escape => .not_permitted,
         else => .io,
     };
 }
@@ -15360,112 +15362,59 @@ pub const WasiCliAdapter = struct {
         });
     }
 
-    /// Reject paths that would escape the preopen sandbox: any `..` path
-    /// component, any `\\` separator, any `:` (Windows drive prefix), or
-    /// a leading `/` (absolute). Returns the appropriate `error-code`
-    /// per the 0.3 fixture expectations on rejection.
-    ///
-    /// The 0.3 fixtures (`filesystem-{open-errors, stat, mkdir-rmdir,
-    /// unlink-errors, rename, hard-links, metadata-hash}`) uniformly
-    /// expect `not-permitted` for any sandbox-escaping path:
-    /// absolute (`/...`), `..` components, etc. Windows-only escapes
-    /// (`\` separator, drive prefix `:`) remain `.access` since no
-    /// fixture targets them. (#571.)
+    /// Reject absolute paths with `not-permitted` and, on any host, `\`
+    /// separators and `:` (Windows drive prefixes and alternate data
+    /// streams) with `access`, as the 0.3 fixtures expect (#571). Whether
+    /// `..` or a symbolic link leaves the preopen is decided while the path
+    /// is resolved, by `beneath.zig`.
     pub fn validateSandboxPath(path: []const u8) ?FsErrorCode {
         if (path.len == 0) return null;
         if (path[0] == '/') return .not_permitted;
         for (path) |c| {
             if (c == '\\' or c == ':') return .access;
         }
-        var it = std.mem.splitScalar(u8, path, '/');
-        while (it.next()) |comp| {
-            if (std.mem.eql(u8, comp, "..")) return .not_permitted;
-        }
         return null;
     }
 
-    /// Walk each `/`-separated prefix of `path` and check whether any
-    /// component is a symlink in the host filesystem under `base_dir`.
-    ///
-    /// Per WASI sandbox semantics (#571): a symlink anywhere in a path
-    /// component creates a potential escape, so we reject the request
-    /// with `not-permitted` rather than letting the kernel follow the
-    /// link.
-    ///   - **Intermediate** symlinks are always rejected, regardless of
-    ///     the operation's `path-flags.symlink-follow` setting. Even an
-    ///     op that wouldn't normally follow the last component still
-    ///     traverses intermediates (e.g. `unlink-file-at("p/x")` walks
-    ///     `p` before unlinking `x`).
-    ///   - The **final** component is rejected only if the operation
-    ///     follows symlinks (e.g. `stat-at` with `SYMLINK_FOLLOW`,
-    ///     `open-at` with that flag, `link-at` with `follow_old=true`).
-    ///     If the op targets the link entry itself (e.g. `unlink-file-at`,
-    ///     `stat-at` without follow), the final symlink is permitted.
-    ///
-    /// Returns `null` if the path is clean; `.not_permitted` if a
-    /// disallowed symlink component is detected. Non-existent prefixes
-    /// pass through (the underlying op will surface the kernel error).
-    pub fn checkPathSymlinks(
-        base_dir: std.Io.Dir,
-        path: []const u8,
-        follow_final: bool,
-    ) ?FsErrorCode {
-        if (path.len == 0) return null;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const final_has_trailing_slash = path[path.len - 1] == '/';
-        var end: usize = 0;
-        while (end < path.len) {
-            while (end < path.len and path[end] == '/') end += 1;
-            if (end >= path.len) break;
-            while (end < path.len and path[end] != '/') end += 1;
-            const prefix = path[0..end];
-            const is_last = blk: {
-                var j = end;
-                while (j < path.len and path[j] == '/') j += 1;
-                break :blk (j >= path.len);
-            };
-            const st = base_dir.statFile(io, prefix, .{ .follow_symlinks = false }) catch {
-                // Component doesn't exist — can't be a symlink we'd follow.
-                return null;
-            };
-            if (st.kind == .sym_link) {
-                if (!is_last) return .not_permitted;
-                if (follow_final or final_has_trailing_slash) return .not_permitted;
-            }
+    /// Copies a guest path into `r` and checks it. On failure `results[0]`
+    /// holds the error and `r` needs no `deinit`.
+    fn fsInitPath(
+        r: *beneath.Resolver,
+        dir: std.Io.Dir,
+        ci: *ComponentInstance,
+        ptr: u32,
+        len: u32,
+        results: []InterfaceValue,
+        allocator: Allocator,
+    ) !bool {
+        const bytes = ci.readGuestBytes(ptr, len) orelse return error.OutOfBoundsMemory;
+        r.init(std.Io.Threaded.global_single_threaded.io(), dir, bytes) catch |err| {
+            results[0] = try fsResultErr(allocator, mapFsError(err));
+            return false;
+        };
+        if (validateSandboxPath(r.path())) |code| {
+            r.deinit();
+            results[0] = try fsResultErr(allocator, code);
+            return false;
         }
-        return null;
+        return true;
     }
 
-    /// Whether `path`'s last component is `.` or `..`, which POSIX
-    /// specifies as `EINVAL` for both `rmdir` and `rename`.
-    ///
-    /// For `rmdir`, Linux `unlinkat(AT_REMOVEDIR)` (and the Zig stdlib's
-    /// `dirDeleteDirPosix`) return `EINVAL`; both the kernel and Zig
-    /// stdlib treat this as a "programmer bug" and panic in debug
-    /// builds, and the 0.3 filesystem-mkdir-rmdir fixture explicitly
-    /// tests `rmdir(".")` expecting `Err(ErrorCode::Invalid | Access)`.
-    ///
-    /// For `rename`, hosts disagree: Linux reports `EBUSY` for
-    /// `rename(".", ...)`, but macOS reports `EINVAL`, which is absent
-    /// from Zig's `RenameError` set and so collapses to
-    /// `error.Unexpected` — surfacing to the guest as a misleading
-    /// `.io`. That is why filesystem-rename passed on Linux but failed
-    /// natively on macOS ARM64 (#616 D3).
-    ///
-    /// Detect early so every host agrees and the guest gets a clean
-    /// `.invalid` rather than a host trap. Empty path is left to the
-    /// kernel (NoEntry).
-    fn pathLastComponentIsDot(path: []const u8) bool {
-        if (path.len == 0) return false;
-        // Drop trailing slashes — `rmdir("foo/")` should behave like
-        // `rmdir("foo")` for the trailing-`.` check below.
-        var end = path.len;
-        while (end > 0 and path[end - 1] == '/') end -= 1;
-        if (end == 0) return true; // path was all `/` — kernel EINVAL.
-        var start = end;
-        while (start > 0 and path[start - 1] != '/') start -= 1;
-        const last = path[start..end];
-        return std.mem.eql(u8, last, ".") or std.mem.eql(u8, last, "..");
+    /// Whether the path names a directory itself (`.`, `a/..`), which POSIX
+    /// `rmdir` and `rename` refuse. Hosts disagree on the errno: Linux
+    /// reports `EBUSY` for `rename`, macOS `EINVAL`, which the standard
+    /// library treats as a programming error, as it does `EINVAL` from
+    /// `rmdir`. The guest gets `.invalid` on every host, as the 0.3
+    /// fixtures accept (#571, #616 D3); a path that leaves the preopen
+    /// fails with its own error first. Sets `results[0]` when true.
+    fn fsNamesDirItself(r: *beneath.Resolver, results: []InterfaceValue, allocator: Allocator) !bool {
+        const p = r.parent() catch |err| {
+            results[0] = try fsResultErr(allocator, mapFsError(err));
+            return true;
+        };
+        if (!std.mem.eql(u8, p.name, ".")) return false;
+        results[0] = try fsResultErr(allocator, .invalid);
+        return true;
     }
 
     fn lookupFsDescriptor(self: *WasiCliAdapter, handle: u32) ?FsDescriptorTable.Lease {
@@ -15474,7 +15423,7 @@ pub const WasiCliAdapter = struct {
 
     /// Append a new descriptor slot, returning the handle. Reuses null
     /// slots if any.
-    fn pushFsDescriptor(self: *WasiCliAdapter, d: FsDescriptor) !u32 {
+    pub fn pushFsDescriptor(self: *WasiCliAdapter, d: FsDescriptor) !u32 {
         return self.fs_descriptor_table.publish(d);
     }
 
@@ -15667,7 +15616,7 @@ pub const WasiCliAdapter = struct {
 
     /// `[method]descriptor.stat-at: (borrow<descriptor>, path-flags, string)
     ///   -> result<descriptor-stat, error-code>`.
-    fn fsDescriptorStatAt(
+    pub fn fsDescriptorStatAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -15704,22 +15653,11 @@ pub const WasiCliAdapter = struct {
             return;
         };
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
 
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, path_bytes, follow_symlinks)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const st = base_dir.statFile(io, path_bytes, .{
-            .follow_symlinks = follow_symlinks,
-        }) catch |err| {
+        const st = beneath.statFile(&r, follow_symlinks) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -15780,7 +15718,7 @@ pub const WasiCliAdapter = struct {
 
     /// `[method]descriptor.set-times-at: (borrow<descriptor>, path-flags, string,
     ///   new-timestamp, new-timestamp) -> result<_, error-code>`.
-    fn fsDescriptorSetTimesAt(
+    pub fn fsDescriptorSetTimesAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -15817,33 +15755,23 @@ pub const WasiCliAdapter = struct {
             return;
         };
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
-
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
 
         // path-flags bit 0 = symlink-follow (per WIT); 0 means "don't follow".
         const follow_symlinks = (path_flags & 0b1) != 0;
-        if (checkPathSymlinks(base_dir, path_bytes, follow_symlinks)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
         // Pre-check path existence: Zig stdlib's `Dir.setTimestamps`
         // error set has no `FileNotFound` variant, so the kernel
         // `ENOENT` on `utimensat` falls into `error.Unexpected` and
         // we'd return `.io` instead of the spec-required `.no_entry`.
         // Probe with `statFile` (which does have `FileNotFound`) and
         // map kernel errors here. (#571.)
-        _ = base_dir.statFile(io, path_bytes, .{ .follow_symlinks = follow_symlinks }) catch |err| {
+        _ = beneath.statFile(&r, follow_symlinks) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
-        base_dir.setTimestamps(io, path_bytes, .{
+        beneath.setTimestamps(&r, .{
             .follow_symlinks = follow_symlinks,
             .access_timestamp = ats,
             .modify_timestamp = mts,
@@ -15869,9 +15797,8 @@ pub const WasiCliAdapter = struct {
     /// - `mutate-directory` is only valid on directory descriptors and
     ///   is required on the *base* directory for any `open-at` that
     ///   would create, truncate, or open with write access.
-    /// `path-flags.symlink-follow` is plumbed into both `openDir` and
-    /// `openFile`. `createFile` ignores it because Zig 0.16's
-    /// `CreateFileOptions` has no `follow_symlinks` field.
+    /// `path-flags.symlink-follow` decides whether a link at the last
+    /// component is followed, also when creating.
     ///
     /// Flag propagation per `filesystem-flags-and-type` fixture (#571):
     /// - `OpenFlags::CREATE` implies `descriptor-flags::WRITE`.
@@ -15881,7 +15808,7 @@ pub const WasiCliAdapter = struct {
     /// - Opening a sub-directory always implies iteration capability.
     /// Truncation per `filesystem-set-size` (#571): if `TRUNCATE` and
     /// `WRITE`, the file is zero-sized after open via `setLength(0)`.
-    fn fsDescriptorOpenAt(
+    pub fn fsDescriptorOpenAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -15961,17 +15888,9 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
-
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, path_bytes, follow_symlinks)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
 
         // `mutate-directory` is only meaningful on directory descriptors;
         // strip it from the file-shaped child to keep `get-flags` honest.
@@ -15988,9 +15907,7 @@ pub const WasiCliAdapter = struct {
         // is requested (the path may not exist yet). (#571.)
         var open_as_directory = want_directory;
         if (!want_create) {
-            const probe = base_dir.statFile(io, path_bytes, .{
-                .follow_symlinks = follow_symlinks,
-            }) catch null;
+            const probe = beneath.statFile(&r, follow_symlinks) catch null;
             if (probe) |st| {
                 if (st.kind == .directory) {
                     if (want_write) {
@@ -16008,7 +15925,7 @@ pub const WasiCliAdapter = struct {
         if (open_as_directory) {
             // Directories are always iterable so `read-directory` works
             // on any guest-opened sub-dir (#571 follow-up to #476).
-            const new_dir = base_dir.openDir(io, path_bytes, .{
+            const new_dir = beneath.openDir(&r, .{
                 .follow_symlinks = follow_symlinks,
                 .iterate = true,
             }) catch |err| {
@@ -16027,14 +15944,14 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const new_file = if (want_create) base_dir.createFile(io, path_bytes, .{
+        const new_file = if (want_create) beneath.createFile(&r, .{
             .read = want_read,
             .truncate = want_truncate,
             .exclusive = want_exclusive,
-        }) catch |err| {
+        }, follow_symlinks) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
-        } else base_dir.openFile(io, path_bytes, .{
+        } else beneath.openFile(&r, .{
             .mode = if (want_write and want_read)
                 .read_write
             else if (want_write)
@@ -16675,7 +16592,7 @@ pub const WasiCliAdapter = struct {
 
     /// `[method]descriptor.metadata-hash-at: (borrow<descriptor>, path-flags, string)
     ///   -> result<metadata-hash-value, error-code>`. (#475)
-    fn fsDescriptorMetadataHashAt(
+    pub fn fsDescriptorMetadataHashAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -16711,22 +16628,11 @@ pub const WasiCliAdapter = struct {
             return;
         };
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
 
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, path_bytes, follow_symlinks)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const st = base_dir.statFile(io, path_bytes, .{
-            .follow_symlinks = follow_symlinks,
-        }) catch |err| {
+        const st = beneath.statFile(&r, follow_symlinks) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -16748,7 +16654,7 @@ pub const WasiCliAdapter = struct {
 
     /// `[method]descriptor.create-directory-at: (borrow<descriptor>, string)
     ///   -> result<_, error-code>`.
-    fn fsDescriptorCreateDirectoryAt(
+    pub fn fsDescriptorCreateDirectoryAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -16782,20 +16688,11 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
 
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, path_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        base_dir.createDir(io, path_bytes, .default_dir) catch |err| {
+        beneath.createDir(&r, .default_dir) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -16807,7 +16704,7 @@ pub const WasiCliAdapter = struct {
 
     /// `[method]descriptor.unlink-file-at: (borrow<descriptor>, string)
     ///   -> result<_, error-code>`.
-    fn fsDescriptorUnlinkFileAt(
+    pub fn fsDescriptorUnlinkFileAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -16841,20 +16738,11 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
 
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, path_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        base_dir.deleteFile(io, path_bytes) catch |err| {
+        beneath.deleteFile(&r) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -16868,7 +16756,7 @@ pub const WasiCliAdapter = struct {
     ///   -> result<_, error-code>`.
     ///
     /// Maps `error.DirNotEmpty` → `error-code.not-empty`.
-    fn fsDescriptorRemoveDirectoryAt(
+    pub fn fsDescriptorRemoveDirectoryAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -16902,29 +16790,11 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
-
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        // Linux `unlinkat(.., AT_REMOVEDIR)` returns `EINVAL` for path
-        // `.` or any path ending in `.` / `..`, which the Zig stdlib
-        // panics on as a "programmer bug". Guard explicitly so the
-        // guest sees `Err(ErrorCode::Invalid)` per `filesystem-mkdir-rmdir`
-        // (line 73-75 `Err(Invalid | Access)`). (#571.)
-        if (pathLastComponentIsDot(path_bytes)) {
-            results[0] = try fsResultErr(allocator, .invalid);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, path_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        base_dir.deleteDir(io, path_bytes) catch |err| {
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
+        if (try fsNamesDirItself(&r, results, allocator)) return;
+        beneath.deleteDir(&r) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -16940,7 +16810,7 @@ pub const WasiCliAdapter = struct {
     /// Lifts two descriptor handles (source parent + destination parent) and
     /// requires `mutate_directory` on **both**. Sandbox-validates both paths.
     /// Cross-filesystem moves surface as `error-code.cross-device`.
-    fn fsDescriptorRenameAt(
+    pub fn fsDescriptorRenameAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -16997,40 +16867,15 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const old_path_bytes = ci.readGuestBytes(old_path_pl.ptr, old_path_pl.len) orelse
-            return error.OutOfBoundsMemory;
-        const new_path_bytes = ci.readGuestBytes(new_path_pl.ptr, new_path_pl.len) orelse
-            return error.OutOfBoundsMemory;
-
-        if (validateSandboxPath(old_path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (validateSandboxPath(new_path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(old_dir, old_path_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(new_dir, new_path_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        // POSIX `EINVAL`: renaming to or from a path whose final
-        // component is `.` or `..`. Hosts disagree on the reported
-        // errno, so normalize before hitting the syscall. (#616 D3.)
-        if (pathLastComponentIsDot(old_path_bytes) or
-            pathLastComponentIsDot(new_path_bytes))
-        {
-            results[0] = try fsResultErr(allocator, .invalid);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        std.Io.Dir.rename(old_dir, old_path_bytes, new_dir, new_path_bytes, io) catch |err| {
+        var old_r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&old_r, old_dir, ci, old_path_pl.ptr, old_path_pl.len, results, allocator)) return;
+        defer old_r.deinit();
+        var new_r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&new_r, new_dir, ci, new_path_pl.ptr, new_path_pl.len, results, allocator)) return;
+        defer new_r.deinit();
+        if (try fsNamesDirItself(&old_r, results, allocator)) return;
+        if (try fsNamesDirItself(&new_r, results, allocator)) return;
+        beneath.rename(&old_r, &new_r) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -17047,7 +16892,7 @@ pub const WasiCliAdapter = struct {
     /// `new-path` (relative to the second). `path-flags.symlink-follow`
     /// is forwarded into `HardLinkOptions.follow_symlinks`. Requires
     /// `mutate_directory` on **both** base descriptors.
-    fn fsDescriptorLinkAt(
+    pub fn fsDescriptorLinkAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -17110,32 +16955,14 @@ pub const WasiCliAdapter = struct {
             return;
         }
 
-        const old_path_bytes = ci.readGuestBytes(old_path_pl.ptr, old_path_pl.len) orelse
-            return error.OutOfBoundsMemory;
-        const new_path_bytes = ci.readGuestBytes(new_path_pl.ptr, new_path_pl.len) orelse
-            return error.OutOfBoundsMemory;
+        var old_r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&old_r, old_dir, ci, old_path_pl.ptr, old_path_pl.len, results, allocator)) return;
+        defer old_r.deinit();
+        var new_r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&new_r, new_dir, ci, new_path_pl.ptr, new_path_pl.len, results, allocator)) return;
+        defer new_r.deinit();
 
-        if (validateSandboxPath(old_path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (validateSandboxPath(new_path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(old_dir, old_path_bytes, follow_symlinks)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(new_dir, new_path_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        std.Io.Dir.hardLink(old_dir, old_path_bytes, new_dir, new_path_bytes, io, .{
-            .follow_symlinks = follow_symlinks,
-        }) catch |err| {
+        beneath.hardLink(&old_r, &new_r, follow_symlinks) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -17154,7 +16981,7 @@ pub const WasiCliAdapter = struct {
     /// because a symlink may legitimately point outside the preopen
     /// (resolution-time validation in `open-at` re-checks the resolved
     /// path); the link path is.
-    fn fsDescriptorSymlinkAt(
+    pub fn fsDescriptorSymlinkAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -17197,23 +17024,14 @@ pub const WasiCliAdapter = struct {
 
         const target_bytes = ci.readGuestBytes(target_pl.ptr, target_pl.len) orelse
             return error.OutOfBoundsMemory;
-        const link_bytes = ci.readGuestBytes(link_pl.ptr, link_pl.len) orelse
-            return error.OutOfBoundsMemory;
-
         // Only the link path is constrained to the sandbox; the symlink
         // target (link contents) is intentionally unconstrained — see
         // doc-comment.
-        if (validateSandboxPath(link_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, link_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, link_pl.ptr, link_pl.len, results, allocator)) return;
+        defer r.deinit();
 
-        const io = std.Io.Threaded.global_single_threaded.io();
-        base_dir.symLink(io, target_bytes, link_bytes, .{}) catch |err| {
+        beneath.symLink(&r, target_bytes) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -17231,7 +17049,7 @@ pub const WasiCliAdapter = struct {
     /// guest memory via `hostAllocAndWrite`. Returns `.name_too_long` if
     /// the link target exceeds the buffer (no incremental read API in
     /// std.Io.Dir).
-    fn fsDescriptorReadlinkAt(
+    pub fn fsDescriptorReadlinkAt(
         ctx_opaque: ?*anyopaque,
         ci: *ComponentInstance,
         args: []const InterfaceValue,
@@ -17261,21 +17079,12 @@ pub const WasiCliAdapter = struct {
             return;
         };
 
-        const path_bytes = ci.readGuestBytes(path_pl.ptr, path_pl.len) orelse
-            return error.OutOfBoundsMemory;
-
-        if (validateSandboxPath(path_bytes)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
-        if (checkPathSymlinks(base_dir, path_bytes, false)) |code| {
-            results[0] = try fsResultErr(allocator, code);
-            return;
-        }
+        var r: beneath.Resolver = undefined;
+        if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
+        defer r.deinit();
 
         var buf: [4096]u8 = undefined;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const n = base_dir.readLink(io, path_bytes, &buf) catch |err| {
+        const n = beneath.readLink(&r, &buf) catch |err| {
             results[0] = try fsResultErr(allocator, mapFsError(err));
             return;
         };
@@ -39430,11 +39239,8 @@ test "filesystem: open-at sandbox rejects .. and absolute paths (#145)" {
     // POSIX-EACCES situation. (#571 follow-up to #564.)
     try testing.expectEqual(@as(?FsErrorCode, .not_permitted), WasiCliAdapter.validateSandboxPath("/etc/passwd"));
     try testing.expectEqual(@as(?FsErrorCode, .not_permitted), WasiCliAdapter.validateSandboxPath("/"));
-    // `..` components map to `not-permitted` per the 0.3 conformance
-    // fixture's expectation (filesystem-dotdot). Windows-style escapes
-    // still map to `access`. (#564.)
-    try testing.expectEqual(@as(?FsErrorCode, .not_permitted), WasiCliAdapter.validateSandboxPath("../escape"));
-    try testing.expectEqual(@as(?FsErrorCode, .not_permitted), WasiCliAdapter.validateSandboxPath("a/../b"));
+    // `..` is left to the resolver, which refuses it only where it would
+    // leave the preopen. Windows-style escapes still map to `access`.
     try testing.expectEqual(@as(?FsErrorCode, .access), WasiCliAdapter.validateSandboxPath("a\\b"));
     try testing.expectEqual(@as(?FsErrorCode, .access), WasiCliAdapter.validateSandboxPath("C:foo"));
     try testing.expectEqual(@as(?FsErrorCode, null), WasiCliAdapter.validateSandboxPath("a/b/c.txt"));
@@ -45850,30 +45656,15 @@ test "filesystem #571: intermediate symlink rejected by create-directory-at" {
     try testing.expect(!results[0].result_val.is_ok);
     // The "parent" symlink in the intermediate position of the path
     // would let `mkdirat(2)` create `../q.cleanup` *outside* the
-    // preopen — `checkPathSymlinks` short-circuits with `not-permitted`
-    // before the kernel runs the op.
+    // preopen; the resolver refuses it with `not-permitted`.
     try testing.expectEqual(
         @as(u32, @backingInt(FsErrorCode.not_permitted)),
         results[0].result_val.payload.?.*.variant_val.discriminant,
     );
 }
 
-test "filesystem #571: trailing slash on final symlink rejects traversal" {
-    const testing = std.testing;
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const io = std.Io.Threaded.global_single_threaded.io();
-    try tmp.dir.symLink(io, "..", "parent", .{});
-
-    try testing.expectEqual(
-        @as(?FsErrorCode, .not_permitted),
-        WasiCliAdapter.checkPathSymlinks(tmp.dir, "parent/", false),
-    );
-    try testing.expectEqual(
-        @as(?FsErrorCode, null),
-        WasiCliAdapter.checkPathSymlinks(tmp.dir, "parent", false),
-    );
+test {
+    _ = @import("fs_paths_test.zig");
 }
 
 test "filesystem #571: kernel-errno → 0.3 variant — absolute path is not-permitted" {

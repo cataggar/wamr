@@ -71,8 +71,11 @@ audit notes and record exact files/functions examined.
 
 - Treat every guest pointer/length pair as untrusted and check it before
   reading or writing guest memory.
-- Preserve preopen and path sandbox rules; reject absolute paths, `..`
-  components, Windows drive prefixes, and alternate separators where relevant.
+- Preserve preopen and path sandbox rules: resolve guest paths with
+  `src/wasi/beneath.zig`, which copies a path out of guest memory before
+  checking it and acts on (parent directory handle, last component), so
+  absolute paths, `..` or symbolic links that lead above the directory,
+  Windows drive prefixes, and alternate separators cannot leave it.
 - Keep socket, HTTP, stream, descriptor, and resource tables capability-scoped;
   stale handles must not resolve to newly authorized resources accidentally.
 - Record ownership for every resource type. Resource-drop paths must either

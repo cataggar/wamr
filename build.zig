@@ -1411,6 +1411,16 @@ pub fn build(b: *std.Build) void {
     );
     core_resource_test_step.dependOn(&run_core_resource_unit_tests.step);
 
+    const wasi_path_unit_tests = b.addTest(.{
+        .root_module = test_module,
+        .filters = &.{ "beneath:", "preview1 paths:", "component paths:" },
+    });
+    const wasi_path_test_step = b.step(
+        "test-wasi-paths",
+        "Run the tests of WASI path resolution below a directory",
+    );
+    wasi_path_test_step.dependOn(&b.addRunArtifact(wasi_path_unit_tests).step);
+
     const adapter_resource_unit_tests = b.addTest(.{
         .root_module = test_module,
         .filters = &.{
@@ -2556,6 +2566,19 @@ pub fn build(b: *std.Build) void {
     @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "WAMRC_BIN", wamrc.getEmittedBin());
     test_cli_sandbox_step.dependOn(&run_cli_sandbox_tests.step);
     test_cli_sandbox_step.dependOn(&run_cli_sandbox_blocking_tests.step);
+    const cli_paths_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cli_paths_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_paths_module.addImport("wamr", lib_module);
+    cli_paths_module.addImport("wabt", wabt_module);
+    const run_cli_paths_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_paths_module }));
+    @import("build/environment.zig").setPath(run_cli_paths_tests, "WAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_paths_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    test_cli_sandbox_step.dependOn(&run_cli_paths_tests.step);
+    test_step.dependOn(&run_cli_paths_tests.step);
+    test_jit_step.dependOn(&run_cli_paths_tests.step);
     test_step.dependOn(&run_cli_sandbox_tests.step);
     test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
     test_jit_step.dependOn(&run_cli_sandbox_tests.step);

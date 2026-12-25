@@ -1,30 +1,50 @@
 //! Preview 1 functions that take a path.
+//!
+//! Every path is copied out of guest memory once and resolved below the
+//! descriptor's directory by `beneath.zig`; nothing here hands a guest path to
+//! the operating system. A path that leaves the directory, through `..`, an
+//! absolute name or a symbolic link, fails with `perm`, as in Wasmtime.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const wasi_core = @import("wasi_core.zig");
 const wasi = @import("wasi.zig");
+const beneath = @import("beneath.zig");
 const host = @import("host_functions.zig");
 
-/// Lexically detect whether `path` would resolve outside its dirfd's
-/// subtree once `..` and `.` segments are normalised. Returns true if
-/// the running depth ever drops below zero (i.e. a `..` pops past the
-/// dirfd). Empty segments (consecutive `/`) and `.` segments are
-/// skipped per POSIX path resolution. Trailing/leading slashes are
-/// handled naturally by treating empty components as no-ops.
-///
-/// Note: this is a *pre-flight* check before the host openat — paths
-/// that don't escape lexically still get the host's traversal which
-/// enforces existence and follows symlinks subject to dirflags. We
-/// intentionally do NOT rewrite the path: the host can resolve
-/// balanced `..`s itself, and rewriting would change the meaning of
-/// symlinked intermediate components.
-fn pathEscapesSandbox(path: []const u8) bool {
+const Resolver = beneath.Resolver;
+
+fn errno(e: wasi.Errno) i32 {
+    return @intCast(@backingInt(e));
+}
+
+fn pathErr(err: anyerror) i32 {
+    return switch (err) {
+        error.Escape => errno(.perm),
+        else => host.mapStdIoErr(err),
+    };
+}
+
+/// Bounds-checks a guest path; the resolver copies it before reading it.
+fn guestPath(mem: []u8, ptr: u32, len: u32) ?[]const u8 {
+    if (@as(u64, ptr) + len > mem.len) return null;
+    return mem[ptr..][0..len];
+}
+
+/// Copies the guest path at `ptr` into `r`.
+fn initResolver(r: *Resolver, ctx: *wasi.WasiCtx, dir: std.Io.Dir, mem: []u8, ptr: u32, len: u32) ?i32 {
+    const path = guestPath(mem, ptr, len) orelse return wasi_core.WASI_EINVAL;
+    r.init(ctx.io, dir, path) catch |err| return pathErr(err);
+    return null;
+}
+
+/// Whether `path` climbs above its start through `..` alone, which needs
+/// no file system access to tell. Links are checked by the resolver.
+fn pathEscapesLexically(path: []const u8) bool {
     var depth: i32 = 0;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
-        if (seg.len == 0) continue;
-        if (std.mem.eql(u8, seg, ".")) continue;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) {
             depth -= 1;
             if (depth < 0) return true;
@@ -35,9 +55,52 @@ fn pathEscapesSandbox(path: []const u8) bool {
     return false;
 }
 
-/// `path_open` core: resolve `path` relative to the dirfd's host Dir,
-/// honor preview1 oflags / dirflags / fdflags, persist requested rights
-/// onto the new FdEntry, and write the new fd to `fd_ptr`.
+/// Validate that `dirfd` resolves to a directory entry with an open
+/// `host_dir`, returning a lease that keeps it open across host I/O.
+fn pPathLookup(
+    ctx: *wasi.WasiCtx,
+    dirfd: i32,
+) union(enum) {
+    ok: wasi.FdTable.Lease,
+    err: i32,
+} {
+    if (dirfd < 0) return .{ .err = wasi_core.WASI_EBADF };
+    const u_fd: u32 = @intCast(dirfd);
+    var lease = ctx.fd_table.acquire(u_fd) orelse return .{ .err = wasi_core.WASI_EBADF };
+    const entry = lease.snapshot();
+    if (entry.kind != .directory) {
+        lease.release();
+        return .{ .err = errno(.notdir) };
+    }
+    if (entry.host_dir == null) {
+        lease.release();
+        return .{ .err = wasi_core.WASI_EBADF };
+    }
+    return .{ .ok = lease };
+}
+
+fn publishDir(ctx: *wasi.WasiCtx, mem: []u8, dir: std.Io.Dir, fdflags: u32, base: u64, inh: u64, fd_ptr: u32) i32 {
+    const new_fd = ctx.fd_table.create(.{
+        .kind = .directory,
+        .host_dir = dir,
+        .fdflags = @intCast(fdflags & wasi.FDFLAGS_ALL),
+        .rights_base = base & wasi.DIRECTORY_BASE_RIGHTS,
+        .rights_inheriting = inh & wasi.DIRECTORY_INHERITING_RIGHTS,
+    }) catch {
+        var d = dir;
+        d.close(ctx.io);
+        return wasi_core.WASI_EINVAL;
+    };
+    if (!wasi_core.memWriteU32(mem, fd_ptr, new_fd)) {
+        std.debug.assert(ctx.fd_table.remove(new_fd));
+        return wasi_core.WASI_EINVAL;
+    }
+    return wasi_core.WASI_ESUCCESS;
+}
+
+/// `path_open` core: resolve `path` below the dirfd's host Dir, honor
+/// preview1 oflags / dirflags / fdflags, persist requested rights onto the
+/// new FdEntry, and write the new fd to `fd_ptr`.
 ///
 /// preview1 oflags bits: CREAT(0x1), DIRECTORY(0x2), EXCL(0x4), TRUNC(0x8).
 /// preview1 dirflags bit: SYMLINK_FOLLOW(0x1) — guests opt-in to follow
@@ -66,26 +129,14 @@ pub fn ctxPathOpenCore(
     };
     defer dir_lease.release();
     const dir_entry = dir_lease.snapshot();
-    const dir = dir_entry.host_dir.?;
-    const path = readGuestPath(mem, path_ptr, path_len) orelse
-        return wasi_core.WASI_EINVAL;
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_entry.host_dir.?, mem, path_ptr, path_len)) |e| return e;
+    defer r.deinit();
 
-    // wasi capability model: paths must be relative to a preopened
-    // dir. Absolute paths escape the sandbox and are rejected with
-    // notcapable.
-    if (path.len > 0 and path[0] == '/') {
-        return @intCast(@backingInt(wasi.Errno.notcapable));
-    }
-
-    // Reject paths that lexically escape the preopen via `..`. We track
-    // depth from the dirfd: each non-empty/non-"." component pushes a
-    // level, ".." pops one. Going below zero means the path would
-    // resolve outside the sandbox even if intermediate components
-    // exist on the host. Returns NOTCAPABLE before the host openat,
-    // matching wasi-libc / wasmtime semantics.
-    if (pathEscapesSandbox(path)) {
-        return @intCast(@backingInt(wasi.Errno.notcapable));
-    }
+    // Absolute paths and paths that climb above the dirfd are refused
+    // before the flags are checked; the resolver refuses links that leave.
+    const path = r.path();
+    if ((path.len > 0 and path[0] == '/') or pathEscapesLexically(path)) return errno(.perm);
 
     const want_creat = (oflags & 0x1) != 0;
     const want_dir = (oflags & 0x2) != 0;
@@ -100,7 +151,7 @@ pub fn ctxPathOpenCore(
     // fd_fdstat_set_rights.
     if (want_trunc) {
         if ((dir_entry.rights_base & wasi.RIGHTS_PATH_FILESTAT_SET_SIZE) == 0) {
-            return @intCast(@backingInt(wasi.Errno.notcapable));
+            return errno(.notcapable);
         }
     }
 
@@ -118,38 +169,24 @@ pub fn ctxPathOpenCore(
             wasi.RIGHTS_FD_ALLOCATE |
             wasi.RIGHTS_FD_FILESTAT_SET_SIZE;
         if ((fs_rights_base & write_class) != 0) {
-            return @intCast(@backingInt(wasi.Errno.isdir));
+            return errno(.isdir);
         }
     }
 
     if (want_dir) {
-        var new_dir = dir.openDir(ctx.io, path, .{
+        const new_dir = beneath.openDir(&r, .{
             .iterate = true,
             .follow_symlinks = follow,
-        }) catch |err| return host.mapStdIoErr(err);
-        const new_fd = ctx.fd_table.create(.{
-            .kind = .directory,
-            .host_dir = new_dir,
-            .fdflags = @intCast(fdflags & wasi.FDFLAGS_ALL),
-            .rights_base = base & wasi.DIRECTORY_BASE_RIGHTS,
-            .rights_inheriting = inh & wasi.DIRECTORY_INHERITING_RIGHTS,
-        }) catch {
-            new_dir.close(ctx.io);
-            return wasi_core.WASI_EINVAL;
-        };
-        if (!wasi_core.memWriteU32(mem, fd_ptr, new_fd)) {
-            std.debug.assert(ctx.fd_table.remove(new_fd));
-            return wasi_core.WASI_EINVAL;
-        }
-        return wasi_core.WASI_ESUCCESS;
+        }) catch |err| return pathErr(err);
+        return publishDir(ctx, mem, new_dir, fdflags, base, inh, fd_ptr);
     }
 
     var file: std.Io.File = if (want_creat) blk: {
-        break :blk dir.createFile(ctx.io, path, .{
+        break :blk beneath.createFile(&r, .{
             .read = can_read,
             .truncate = want_trunc,
             .exclusive = want_excl,
-        }) catch |err| return host.mapStdIoErr(err);
+        }, follow) catch |err| return pathErr(err);
     } else blk: {
         const mode: std.Io.Dir.OpenFileOptions.Mode = if (can_read and can_write)
             .read_write
@@ -157,7 +194,7 @@ pub fn ctxPathOpenCore(
             .write_only
         else
             .read_only;
-        var f = dir.openFile(ctx.io, path, .{
+        var f = beneath.openFile(&r, .{
             .mode = mode,
             .follow_symlinks = follow,
         }) catch |err| switch (err) {
@@ -165,27 +202,13 @@ pub fn ctxPathOpenCore(
             // OFLAGS_DIRECTORY is allowed in preview1: fall through to
             // openDir so the guest gets a directory fd.
             error.IsDir => {
-                var nd = dir.openDir(ctx.io, path, .{
+                const nd = beneath.openDir(&r, .{
                     .iterate = true,
                     .follow_symlinks = follow,
-                }) catch |err2| return host.mapStdIoErr(err2);
-                const new_fd = ctx.fd_table.create(.{
-                    .kind = .directory,
-                    .host_dir = nd,
-                    .fdflags = @intCast(fdflags & wasi.FDFLAGS_ALL),
-                    .rights_base = base & wasi.DIRECTORY_BASE_RIGHTS,
-                    .rights_inheriting = inh & wasi.DIRECTORY_INHERITING_RIGHTS,
-                }) catch {
-                    nd.close(ctx.io);
-                    return wasi_core.WASI_EINVAL;
-                };
-                if (!wasi_core.memWriteU32(mem, fd_ptr, new_fd)) {
-                    std.debug.assert(ctx.fd_table.remove(new_fd));
-                    return wasi_core.WASI_EINVAL;
-                }
-                return wasi_core.WASI_ESUCCESS;
+                }) catch |err2| return pathErr(err2);
+                return publishDir(ctx, mem, nd, fdflags, base, inh, fd_ptr);
             },
-            else => return host.mapStdIoErr(err),
+            else => return pathErr(err),
         };
         if (want_trunc) {
             f.setLength(ctx.io, 0) catch |err| {
@@ -233,42 +256,6 @@ pub fn ctxPathOpenCore(
     return wasi_core.WASI_ESUCCESS;
 }
 
-// ── path_* core helpers (issue #420 phase 3) ──────────────────────────
-
-/// Validate that `dirfd` resolves to a directory entry with an open
-/// `host_dir`, returning a lease that keeps it open across host I/O.
-fn pPathLookup(
-    ctx: *wasi.WasiCtx,
-    dirfd: i32,
-) union(enum) {
-    ok: wasi.FdTable.Lease,
-    err: i32,
-} {
-    if (dirfd < 0) return .{ .err = wasi_core.WASI_EBADF };
-    const u_fd: u32 = @intCast(dirfd);
-    var lease = ctx.fd_table.acquire(u_fd) orelse return .{ .err = wasi_core.WASI_EBADF };
-    const entry = lease.snapshot();
-    if (entry.kind != .directory) {
-        lease.release();
-        return .{ .err = @intCast(@backingInt(wasi.Errno.notdir)) };
-    }
-    if (entry.host_dir == null) {
-        lease.release();
-        return .{ .err = wasi_core.WASI_EBADF };
-    }
-    return .{ .ok = lease };
-}
-
-/// Bounds-check `(path_ptr, path_len)` against linear memory and reject
-/// embedded NUL bytes (preview1 paths are byte slices, not C strings, but
-/// the std.Io.Dir layer asserts no NULs).
-fn readGuestPath(mem: []u8, path_ptr: u32, path_len: u32) ?[]const u8 {
-    if (@as(u64, path_ptr) + path_len > mem.len) return null;
-    const slice = mem[path_ptr..][0..path_len];
-    if (std.mem.indexOfScalar(u8, slice, 0) != null) return null;
-    return slice;
-}
-
 pub fn ctxPathFilestatGetCore(
     ctx: *wasi.WasiCtx,
     mem: []u8,
@@ -283,13 +270,11 @@ pub fn ctxPathFilestatGetCore(
         .ok => |lease| lease,
     };
     defer dir_lease.release();
-    const dir = dir_lease.snapshot().host_dir.?;
-    const path = readGuestPath(mem, path_ptr, path_len) orelse return wasi_core.WASI_EINVAL;
-    const follow = (lookup_flags & 0x1) != 0;
-    const stat = dir.statFile(ctx.io, path, .{ .follow_symlinks = follow }) catch |err|
-        return host.mapStdIoErr(err);
-    const filetype = host.filetypeFromIoKind(stat.kind);
-    return host.writeFilestat(mem, buf_ptr, stat, filetype);
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
+    defer r.deinit();
+    const stat = beneath.statFile(&r, (lookup_flags & 0x1) != 0) catch |err| return pathErr(err);
+    return host.writeFilestat(mem, buf_ptr, stat, host.filetypeFromIoKind(stat.kind));
 }
 
 pub fn ctxPathFilestatSetTimesCore(
@@ -313,25 +298,26 @@ pub fn ctxPathFilestatSetTimesCore(
         .ok => |lease| lease,
     };
     defer dir_lease.release();
-    const dir = dir_lease.snapshot().host_dir.?;
-    const path = readGuestPath(mem, path_ptr, path_len) orelse return wasi_core.WASI_EINVAL;
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
+    defer r.deinit();
 
-    if (builtin.os.tag != .linux) return @intCast(@backingInt(wasi.Errno.notsup));
+    if (builtin.os.tag != .linux) return errno(.notsup);
     const linux = std.os.linux;
 
-    // utimensat takes a NUL-terminated C string; copy into a stack buffer.
-    var c_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (path.len >= c_path_buf.len) return @intCast(@backingInt(wasi.Errno.nametoolong));
-    @memcpy(c_path_buf[0..path.len], path);
-    c_path_buf[path.len] = 0;
-    const c_path: [*:0]const u8 = @ptrCast(&c_path_buf);
+    const p = r.followedParent((lookup_flags & 0x1) != 0) catch |err| return pathErr(err);
+    // utimensat takes a NUL-terminated C string; a component is short.
+    var c_name: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
+    if (p.name.len >= c_name.len) return errno(.nametoolong);
+    @memcpy(c_name[0..p.name.len], p.name);
+    c_name[p.name.len] = 0;
 
     var times: [2]linux.timespec = undefined;
     times[0] = host.nsToFutimens(atim, fst_flags, wasi.FSTFLAGS_ATIM, wasi.FSTFLAGS_ATIM_NOW);
     times[1] = host.nsToFutimens(mtim, fst_flags, wasi.FSTFLAGS_MTIM, wasi.FSTFLAGS_MTIM_NOW);
 
-    const flags: u32 = if ((lookup_flags & 0x1) == 0) linux.AT.SYMLINK_NOFOLLOW else 0;
-    const rc = linux.utimensat(@intCast(dir.handle), c_path, &times, flags);
+    // The resolver followed any link that should be; never follow here.
+    const rc = linux.utimensat(@intCast(p.dir.handle), @ptrCast(&c_name), &times, linux.AT.SYMLINK_NOFOLLOW);
     return host.mapLinuxErrno(rc);
 }
 
@@ -347,9 +333,10 @@ pub fn ctxPathCreateDirectoryCore(
         .ok => |lease| lease,
     };
     defer dir_lease.release();
-    const dir = dir_lease.snapshot().host_dir.?;
-    const path = readGuestPath(mem, path_ptr, path_len) orelse return wasi_core.WASI_EINVAL;
-    dir.createDir(ctx.io, path, .default_dir) catch |err| return host.mapStdIoErr(err);
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
+    defer r.deinit();
+    beneath.createDir(&r, .default_dir) catch |err| return pathErr(err);
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -365,9 +352,10 @@ pub fn ctxPathRemoveDirectoryCore(
         .ok => |lease| lease,
     };
     defer dir_lease.release();
-    const dir = dir_lease.snapshot().host_dir.?;
-    const path = readGuestPath(mem, path_ptr, path_len) orelse return wasi_core.WASI_EINVAL;
-    dir.deleteDir(ctx.io, path) catch |err| return host.mapStdIoErr(err);
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
+    defer r.deinit();
+    beneath.deleteDir(&r) catch |err| return pathErr(err);
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -383,9 +371,10 @@ pub fn ctxPathUnlinkFileCore(
         .ok => |lease| lease,
     };
     defer dir_lease.release();
-    const dir = dir_lease.snapshot().host_dir.?;
-    const path = readGuestPath(mem, path_ptr, path_len) orelse return wasi_core.WASI_EINVAL;
-    dir.deleteFile(ctx.io, path) catch |err| return host.mapStdIoErr(err);
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
+    defer r.deinit();
+    beneath.deleteFile(&r) catch |err| return pathErr(err);
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -410,21 +399,13 @@ pub fn ctxPathLinkCore(
         .ok => |lease| lease,
     };
     defer new_dir_lease.release();
-    const old_dir = old_dir_lease.snapshot().host_dir.?;
-    const new_dir = new_dir_lease.snapshot().host_dir.?;
-    const old_path = readGuestPath(mem, old_path_ptr, old_path_len) orelse
-        return wasi_core.WASI_EINVAL;
-    const new_path = readGuestPath(mem, new_path_ptr, new_path_len) orelse
-        return wasi_core.WASI_EINVAL;
-    const follow = (old_flags & 0x1) != 0;
-    std.Io.Dir.hardLink(
-        old_dir,
-        old_path,
-        new_dir,
-        new_path,
-        ctx.io,
-        .{ .follow_symlinks = follow },
-    ) catch |err| return host.mapStdIoErr(err);
+    var old: Resolver = undefined;
+    if (initResolver(&old, ctx, old_dir_lease.snapshot().host_dir.?, mem, old_path_ptr, old_path_len)) |e| return e;
+    defer old.deinit();
+    var new: Resolver = undefined;
+    if (initResolver(&new, ctx, new_dir_lease.snapshot().host_dir.?, mem, new_path_ptr, new_path_len)) |e| return e;
+    defer new.deinit();
+    beneath.hardLink(&old, &new, (old_flags & 0x1) != 0) catch |err| return pathErr(err);
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -448,14 +429,13 @@ pub fn ctxPathRenameCore(
         .ok => |lease| lease,
     };
     defer new_dir_lease.release();
-    const old_dir = old_dir_lease.snapshot().host_dir.?;
-    const new_dir = new_dir_lease.snapshot().host_dir.?;
-    const old_path = readGuestPath(mem, old_path_ptr, old_path_len) orelse
-        return wasi_core.WASI_EINVAL;
-    const new_path = readGuestPath(mem, new_path_ptr, new_path_len) orelse
-        return wasi_core.WASI_EINVAL;
-    std.Io.Dir.rename(old_dir, old_path, new_dir, new_path, ctx.io) catch |err|
-        return host.mapStdIoErr(err);
+    var old: Resolver = undefined;
+    if (initResolver(&old, ctx, old_dir_lease.snapshot().host_dir.?, mem, old_path_ptr, old_path_len)) |e| return e;
+    defer old.deinit();
+    var new: Resolver = undefined;
+    if (initResolver(&new, ctx, new_dir_lease.snapshot().host_dir.?, mem, new_path_ptr, new_path_len)) |e| return e;
+    defer new.deinit();
+    beneath.rename(&old, &new) catch |err| return pathErr(err);
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -473,20 +453,21 @@ pub fn ctxPathSymlinkCore(
         .ok => |lease| lease,
     };
     defer dir_lease.release();
-    const dir = dir_lease.snapshot().host_dir.?;
-    const old_path = readGuestPath(mem, old_path_ptr, old_path_len) orelse
+    const guest_target = guestPath(mem, old_path_ptr, old_path_len) orelse
         return wasi_core.WASI_EINVAL;
-    const new_path = readGuestPath(mem, new_path_ptr, new_path_len) orelse
-        return wasi_core.WASI_EINVAL;
-    // Reject absolute symlink targets — wasi-libc / wasi-tests treat any
-    // symlink whose target leaves the preopen sandbox as a capability
-    // violation. wasmtime returns NOTCAPABLE; PERM is also accepted by
-    // wasi-tests' assert_errno helper.
-    if (old_path.len > 0 and old_path[0] == '/') {
-        return @intCast(@backingInt(wasi.Errno.notcapable));
-    }
-    dir.symLink(ctx.io, old_path, new_path, .{}) catch |err|
-        return host.mapStdIoErr(err);
+    // The target is stored in the link, so check and store the same copy.
+    var target_buf: [beneath.max_path_bytes]u8 = undefined;
+    if (guest_target.len >= target_buf.len) return errno(.nametoolong);
+    const target = target_buf[0..guest_target.len];
+    @memcpy(target, guest_target);
+    if (std.mem.indexOfScalar(u8, target, 0) != null) return wasi_core.WASI_EINVAL;
+    // Absolute targets are refused, as in Wasmtime; relative ones, `..`
+    // included, are stored as given and checked when a path follows them.
+    if (target.len > 0 and target[0] == '/') return errno(.perm);
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, new_path_ptr, new_path_len)) |e| return e;
+    defer r.deinit();
+    beneath.symLink(&r, target) catch |err| return pathErr(err);
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -505,15 +486,22 @@ pub fn ctxPathReadlinkCore(
         .ok => |lease| lease,
     };
     defer dir_lease.release();
-    const dir = dir_lease.snapshot().host_dir.?;
-    const path = readGuestPath(mem, path_ptr, path_len) orelse return wasi_core.WASI_EINVAL;
+    var r: Resolver = undefined;
+    if (initResolver(&r, ctx, dir_lease.snapshot().host_dir.?, mem, path_ptr, path_len)) |e| return e;
+    defer r.deinit();
     if (@as(u64, buf_ptr) + buf_len > mem.len) return wasi_core.WASI_EINVAL;
     if (@as(u64, bufused_ptr) + 4 > mem.len) return wasi_core.WASI_EINVAL;
-    const n = if (buf_len == 0)
-        0
-    else
-        dir.readLink(ctx.io, path, mem[buf_ptr..][0..buf_len]) catch |err|
-            return host.mapStdIoErr(err);
-    if (!wasi_core.memWriteU32(mem, bufused_ptr, @intCast(n))) return wasi_core.WASI_EINVAL;
+    // An empty buffer still resolves the path and reads the link, as in
+    // Wasmtime, so that a path that leaves fails here too. Windows refuses a
+    // buffer that is too small for the target.
+    var scratch: [1024]u8 = undefined;
+    const dest = if (buf_len == 0) scratch[0..] else mem[buf_ptr..][0..buf_len];
+    const n = beneath.readLink(&r, dest) catch |err| return pathErr(err);
+    const used: u32 = if (buf_len == 0) 0 else @intCast(n);
+    if (!wasi_core.memWriteU32(mem, bufused_ptr, used)) return wasi_core.WASI_EINVAL;
     return wasi_core.WASI_ESUCCESS;
+}
+
+test {
+    _ = @import("path_functions_test.zig");
 }
