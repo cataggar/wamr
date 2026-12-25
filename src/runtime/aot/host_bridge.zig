@@ -202,6 +202,11 @@ pub fn aotFdPrestatDirName(vmctx: *VmCtx, fd: i32, path_ptr: i32, path_len: i32)
     return wasi_core.fdPrestatDirNameCore();
 }
 
+/// An `i32` argument after the eighth, which arm64 passes on the stack.
+/// Generated code gives each such argument eight bytes, as the standard ABI
+/// does, but Apple's gives an `i32` only four.
+const StackI32 = packed struct(u64) { value: u32, unused: u32 };
+
 pub fn aotPathOpen(
     vmctx: *VmCtx,
     dirfd: i32,
@@ -211,8 +216,8 @@ pub fn aotPathOpen(
     oflags: i32,
     fs_rights_base: i64,
     fs_rights_inh: i64,
-    fdflags: i32,
-    fd_ptr: i32,
+    fdflags: StackI32,
+    fd_ptr: StackI32,
 ) callconv(.c) i32 {
     const ctx = getCtx(vmctx) orelse return wasi_core.WASI_ENOSYS;
     const mem = getMemoryFromCtx(vmctx) orelse return wasi_core.WASI_EINVAL;
@@ -226,8 +231,8 @@ pub fn aotPathOpen(
         @bitCast(oflags),
         @bitCast(fs_rights_base),
         @bitCast(fs_rights_inh),
-        @bitCast(fdflags),
-        @bitCast(fd_ptr),
+        fdflags.value,
+        fd_ptr.value,
     );
 }
 
