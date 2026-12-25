@@ -36,10 +36,9 @@ const can_exec_aot = switch (builtin.cpu.arch) {
 const ThreadCount = 8;
 
 fn sleepNs(ns: u64) void {
-    const sec: i64 = @intCast(ns / std.time.ns_per_s);
-    const nsec: i64 = @intCast(ns % std.time.ns_per_s);
-    const ts = std.posix.timespec{ .sec = sec, .nsec = nsec };
-    _ = std.posix.system.nanosleep(&ts, null);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const duration: std.Io.Clock.Duration = .{ .raw = .{ .nanoseconds = @intCast(ns) }, .clock = .awake };
+    duration.sleep(io) catch {};
 }
 
 /// Portable monotonic-clock read in nanoseconds (mirrors
