@@ -2349,8 +2349,6 @@ fn ctxPollOneoffCoreWithHooks(
 /// classification-heavy; the real `shutdown(2)` call only fires for the
 /// `entry.kind == .socket` path with a valid `host_fd`.
 pub fn ctxSockShutdownCore(ctx: *wasi.WasiCtx, fd: i32, sdflags: i32) i32 {
-    if (comptime builtin.os.tag == .windows) return wasi_core.WASI_ENOSYS;
-
     if (sdflags < 0) return wasi_core.WASI_EINVAL;
     const u_flags: u32 = @intCast(sdflags);
     if (u_flags == 0) return wasi_core.WASI_EINVAL;
@@ -2385,10 +2383,26 @@ pub fn ctxSockShutdownCore(ctx: *wasi.WasiCtx, fd: i32, sdflags: i32) i32 {
     if (comptime builtin.os.tag == .linux) {
         const rc = std.os.linux.shutdown(host_fd, posix_how);
         return mapLinuxErrno(rc);
+    } else if (comptime posix_sockets) {
+        return file_ops.fromPosix(std.posix.errno(std.c.shutdown(host_fd, posix_how)));
     } else {
-        const rc = std.c.shutdown(host_fd, posix_how);
-        if (rc == 0) return wasi_core.WASI_ESUCCESS;
-        return wasi_core.WASI_EINVAL;
+        return @intCast(@backingInt(wasi.Errno.notsup));
+    }
+}
+
+/// macOS and the BSDs. Windows hands WASI no sockets of its own: the guest
+/// sees the same errors there, and `notsup` for a socket.
+const posix_sockets = switch (builtin.os.tag) {
+    .linux, .windows, .wasi => false,
+    else => true,
+};
+
+/// macOS has no `MSG_NOSIGNAL`; a socket option keeps a closed peer from
+/// raising SIGPIPE.
+fn noSigpipe(host_fd: std.posix.fd_t) void {
+    if (comptime @hasDecl(std.c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = std.c.setsockopt(host_fd, std.posix.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     }
 }
 
@@ -2451,8 +2465,6 @@ pub fn ctxSockAcceptCore(
     fdflags: i32,
     ro_fd_ptr: u32,
 ) i32 {
-    if (comptime builtin.os.tag == .windows) return wasi_core.WASI_ENOSYS;
-
     if (fdflags < 0) return wasi_core.WASI_EINVAL;
     const u_fdflags: u32 = @intCast(fdflags);
     // Only FDFLAGS_NONBLOCK is meaningful on a freshly-accepted fd.
@@ -2471,34 +2483,41 @@ pub fn ctxSockAcceptCore(
     }
 
     const host_listen_fd = entry.host_fd orelse return wasi_core.WASI_EBADF;
+    const nonblock = (u_fdflags & wasi.FDFLAGS_NONBLOCK) != 0;
 
-    if (comptime builtin.os.tag == .linux) {
+    const new_host_fd: std.posix.fd_t = if (comptime builtin.os.tag == .linux) blk: {
         const linux = std.os.linux;
         var accept_flags: u32 = linux.SOCK.CLOEXEC;
-        if ((u_fdflags & wasi.FDFLAGS_NONBLOCK) != 0) accept_flags |= linux.SOCK.NONBLOCK;
+        if (nonblock) accept_flags |= linux.SOCK.NONBLOCK;
         const rc = linux.accept4(host_listen_fd, null, null, accept_flags);
         const wasi_err = mapLinuxErrno(rc);
         if (wasi_err != wasi_core.WASI_ESUCCESS) return wasi_err;
-        const new_host_fd: std.posix.fd_t = @intCast(@as(isize, @bitCast(rc)));
+        break :blk @intCast(@as(isize, @bitCast(rc)));
+    } else if (comptime posix_sockets) blk: {
+        const rc = std.c.accept(host_listen_fd, null, null);
+        if (rc < 0) return file_ops.fromPosix(std.posix.errno(rc));
+        // `accept4` is Linux only: the flags follow the call.
+        _ = std.c.fcntl(rc, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+        if (nonblock) _ = file_ops.setHostFdflags(rc, wasi.FDFLAGS_NONBLOCK);
+        noSigpipe(rc);
+        break :blk rc;
+    } else return @intCast(@backingInt(wasi.Errno.notsup));
 
-        const new_guest_fd = ctx.fd_table.create(.{
-            .kind = .socket,
-            .host_fd = new_host_fd,
-            .rights_base = wasi.SOCKET_BASE_RIGHTS,
-            .rights_inheriting = wasi.SOCKET_BASE_RIGHTS,
-            .fdflags = @intCast(u_fdflags & wasi.FDFLAGS_NONBLOCK),
-        }) catch {
-            _ = linux.close(new_host_fd);
-            return wasi_core.WASI_EINVAL;
-        };
-        if (!wasi_core.memWriteU32(mem, ro_fd_ptr, new_guest_fd)) {
-            _ = ctx.fd_close(new_guest_fd);
-            return wasi_core.WASI_EINVAL;
-        }
-        return wasi_core.WASI_ESUCCESS;
-    } else {
-        return wasi_core.WASI_ENOSYS;
+    const new_guest_fd = ctx.fd_table.create(.{
+        .kind = .socket,
+        .host_fd = new_host_fd,
+        .rights_base = wasi.SOCKET_BASE_RIGHTS,
+        .rights_inheriting = wasi.SOCKET_BASE_RIGHTS,
+        .fdflags = @intCast(u_fdflags & wasi.FDFLAGS_NONBLOCK),
+    }) catch {
+        _ = std.posix.system.close(new_host_fd);
+        return wasi_core.WASI_EINVAL;
+    };
+    if (!wasi_core.memWriteU32(mem, ro_fd_ptr, new_guest_fd)) {
+        _ = ctx.fd_close(new_guest_fd);
+        return wasi_core.WASI_EINVAL;
     }
+    return wasi_core.WASI_ESUCCESS;
 }
 
 /// Receive a message on a connected socket. Builds an `iovec` array from
@@ -2516,8 +2535,6 @@ pub fn ctxSockRecvCore(
     ro_datalen_ptr: u32,
     ro_flags_ptr: u32,
 ) i32 {
-    if (comptime builtin.os.tag == .windows) return wasi_core.WASI_ENOSYS;
-
     if (ri_flags < 0) return wasi_core.WASI_EINVAL;
     const u_riflags: u32 = @intCast(ri_flags);
     if ((u_riflags & ~@as(u32, wasi.RIFLAGS_ALL)) != 0) return wasi_core.WASI_EINVAL;
@@ -2567,8 +2584,26 @@ pub fn ctxSockRecvCore(
         // roflags: we don't propagate MSG_TRUNC yet (follow-up).
         if (!wasi_core.memWriteU32(mem, ro_flags_ptr, 0)) return wasi_core.WASI_EINVAL;
         return wasi_core.WASI_ESUCCESS;
+    } else if (comptime posix_sockets) {
+        var iovs: [SOCK_IOV_MAX]std.posix.iovec = undefined;
+        const n_or_err = readRecvIovecs(mem, ri_data_ptr, ri_data_len, &iovs);
+        if (n_or_err < 0) return n_or_err;
+        const n: u32 = @intCast(n_or_err);
+        var got: u32 = 0;
+        if (n != 0) {
+            var msg_flags: u32 = 0;
+            if ((u_riflags & wasi.RIFLAGS_RECV_PEEK) != 0) msg_flags |= std.c.MSG.PEEK;
+            if ((u_riflags & wasi.RIFLAGS_RECV_WAITALL) != 0) msg_flags |= std.c.MSG.WAITALL;
+            var mh: std.c.msghdr = .{ .name = null, .namelen = 0, .iov = &iovs, .iovlen = n, .control = null, .controllen = 0, .flags = 0 };
+            const rc = std.c.recvmsg(host_fd, &mh, msg_flags);
+            if (rc < 0) return file_ops.fromPosix(std.posix.errno(rc));
+            got = @intCast(rc);
+        }
+        if (!wasi_core.memWriteU32(mem, ro_datalen_ptr, got)) return wasi_core.WASI_EINVAL;
+        if (!wasi_core.memWriteU32(mem, ro_flags_ptr, 0)) return wasi_core.WASI_EINVAL;
+        return wasi_core.WASI_ESUCCESS;
     } else {
-        return wasi_core.WASI_ENOSYS;
+        return @intCast(@backingInt(wasi.Errno.notsup));
     }
 }
 
@@ -2585,8 +2620,6 @@ pub fn ctxSockSendCore(
     si_flags: i32,
     so_datalen_ptr: u32,
 ) i32 {
-    if (comptime builtin.os.tag == .windows) return wasi_core.WASI_ENOSYS;
-
     if (si_flags != 0) return wasi_core.WASI_EINVAL;
 
     if (fd < 0) return wasi_core.WASI_EBADF;
@@ -2627,8 +2660,23 @@ pub fn ctxSockSendCore(
         const sent: u32 = @intCast(@as(isize, @bitCast(rc)));
         if (!wasi_core.memWriteU32(mem, so_datalen_ptr, sent)) return wasi_core.WASI_EINVAL;
         return wasi_core.WASI_ESUCCESS;
+    } else if (comptime posix_sockets) {
+        var iovs: [SOCK_IOV_MAX]std.posix.iovec_const = undefined;
+        const n_or_err = readSendIovecs(mem, si_data_ptr, si_data_len, &iovs);
+        if (n_or_err < 0) return n_or_err;
+        const n: u32 = @intCast(n_or_err);
+        var sent: u32 = 0;
+        if (n != 0) {
+            noSigpipe(host_fd);
+            const mh: std.c.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iovs, .iovlen = n, .control = null, .controllen = 0, .flags = 0 };
+            const rc = std.c.sendmsg(host_fd, &mh, 0);
+            if (rc < 0) return file_ops.fromPosix(std.posix.errno(rc));
+            sent = @intCast(rc);
+        }
+        if (!wasi_core.memWriteU32(mem, so_datalen_ptr, sent)) return wasi_core.WASI_EINVAL;
+        return wasi_core.WASI_ESUCCESS;
     } else {
-        return wasi_core.WASI_ENOSYS;
+        return @intCast(@backingInt(wasi.Errno.notsup));
     }
 }
 
@@ -5397,14 +5445,12 @@ test "poll_oneoff: regular file at EOF is ready without hangup" {
 // ── sock_shutdown tests (#420 phase 8) ──────────────────────────────
 
 test "ctxSockShutdownCore: sdflags == 0 → EINVAL" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxSockShutdownCore(ctx, 3, 0));
 }
 
 test "ctxSockShutdownCore: invalid bit in sdflags → EINVAL" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     // 0x10 is outside SDFLAGS_RD|SDFLAGS_WR.
@@ -5417,7 +5463,6 @@ test "ctxSockShutdownCore: invalid bit in sdflags → EINVAL" {
 }
 
 test "ctxSockShutdownCore: bad fd → EBADF" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     // Negative fd.
@@ -5433,7 +5478,6 @@ test "ctxSockShutdownCore: bad fd → EBADF" {
 }
 
 test "ctxSockShutdownCore: stdout fd → ENOTSOCK" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     // Stdout (fd 1) is registered as a `.stdout` kind by WasiCtx.init.
@@ -5445,7 +5489,6 @@ test "ctxSockShutdownCore: stdout fd → ENOTSOCK" {
 }
 
 test "ctxSockShutdownCore: regular_file fd → ENOTSOCK" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try ctx.fd_table.insert(100, .{ .kind = .regular_file });
@@ -5457,7 +5500,6 @@ test "ctxSockShutdownCore: regular_file fd → ENOTSOCK" {
 }
 
 test "ctxSockShutdownCore: directory fd → ENOTSOCK" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try ctx.fd_table.insert(101, .{ .kind = .directory });
@@ -5469,7 +5511,6 @@ test "ctxSockShutdownCore: directory fd → ENOTSOCK" {
 }
 
 test "ctxSockShutdownCore: socket without RIGHTS_SOCK_SHUTDOWN → ENOTCAPABLE" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try ctx.fd_table.insert(102, .{
@@ -5504,7 +5545,6 @@ fn insertSocketEntry(ctx: *wasi.WasiCtx, fd: u32, rights_base: u64) !void {
 }
 
 test "ctxSockAcceptCore: bad fd → EBADF" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [16]u8 = @splat(0);
@@ -5519,7 +5559,6 @@ test "ctxSockAcceptCore: bad fd → EBADF" {
 }
 
 test "ctxSockAcceptCore: stdout fd → ENOTSOCK" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [16]u8 = @splat(0);
@@ -5528,7 +5567,6 @@ test "ctxSockAcceptCore: stdout fd → ENOTSOCK" {
 }
 
 test "ctxSockAcceptCore: socket without RIGHTS_SOCK_ACCEPT → ENOTCAPABLE" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try insertSocketEntry(ctx, 102, 0);
@@ -5538,7 +5576,6 @@ test "ctxSockAcceptCore: socket without RIGHTS_SOCK_ACCEPT → ENOTCAPABLE" {
 }
 
 test "ctxSockAcceptCore: reserved fdflags bit → EINVAL" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try insertSocketEntry(ctx, 102, wasi.SOCKET_LISTEN_RIGHTS);
@@ -5551,7 +5588,6 @@ test "ctxSockAcceptCore: reserved fdflags bit → EINVAL" {
 }
 
 test "ctxSockRecvCore: bad fd → EBADF" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [64]u8 = @splat(0);
@@ -5566,7 +5602,6 @@ test "ctxSockRecvCore: bad fd → EBADF" {
 }
 
 test "ctxSockRecvCore: stdout fd → ENOTSOCK" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [64]u8 = @splat(0);
@@ -5575,7 +5610,6 @@ test "ctxSockRecvCore: stdout fd → ENOTSOCK" {
 }
 
 test "ctxSockRecvCore: socket without RIGHTS_FD_READ → ENOTCAPABLE" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     // Listener has SOCKET_LISTEN_RIGHTS which omits FD_READ on purpose.
@@ -5586,7 +5620,6 @@ test "ctxSockRecvCore: socket without RIGHTS_FD_READ → ENOTCAPABLE" {
 }
 
 test "ctxSockRecvCore: reserved ri_flags bit → EINVAL" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try insertSocketEntry(ctx, 102, wasi.SOCKET_BASE_RIGHTS);
@@ -5599,7 +5632,6 @@ test "ctxSockRecvCore: reserved ri_flags bit → EINVAL" {
 }
 
 test "ctxSockSendCore: bad fd → EBADF" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [64]u8 = @splat(0);
@@ -5614,7 +5646,6 @@ test "ctxSockSendCore: bad fd → EBADF" {
 }
 
 test "ctxSockSendCore: stdout fd → ENOTSOCK" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [64]u8 = @splat(0);
@@ -5623,7 +5654,6 @@ test "ctxSockSendCore: stdout fd → ENOTSOCK" {
 }
 
 test "ctxSockSendCore: socket without RIGHTS_FD_WRITE → ENOTCAPABLE" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try insertSocketEntry(ctx, 102, wasi.SOCKET_LISTEN_RIGHTS);
@@ -5633,7 +5663,6 @@ test "ctxSockSendCore: socket without RIGHTS_FD_WRITE → ENOTCAPABLE" {
 }
 
 test "ctxSockSendCore: si_flags != 0 → EINVAL" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     try insertSocketEntry(ctx, 102, wasi.SOCKET_BASE_RIGHTS);
