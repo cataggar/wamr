@@ -35,8 +35,10 @@ pub fn timeouts(env: *const std.process.Environ.Map, adapter: runtime.Runtime) !
     };
 }
 
-/// Equivalent to Python's `shlex.split(value)` without shell expansion.
+/// Equivalent to Python's `shlex.split(value)` without shell expansion. On
+/// Windows a backslash separates directories and escapes nothing.
 pub fn splitCommand(allocator: Allocator, value: []const u8) ![][]u8 {
+    const escapes = @import("builtin").os.tag != .windows;
     var tokens: std.ArrayList([]u8) = .empty;
     errdefer {
         for (tokens.items) |token| allocator.free(token);
@@ -59,7 +61,7 @@ pub fn splitCommand(allocator: Allocator, value: []const u8) ![][]u8 {
             },
             .double => switch (byte) {
                 '"' => quote = .none,
-                '\\' => {
+                '\\' => if (!escapes) try token.append(allocator, byte) else {
                     index += 1;
                     if (index == value.len) return error.NoEscapedCharacter;
                     const escaped = value[index];
@@ -89,8 +91,10 @@ pub fn splitCommand(allocator: Allocator, value: []const u8) ![][]u8 {
                 },
                 '\\' => {
                     started = true;
-                    index += 1;
-                    if (index == value.len) return error.NoEscapedCharacter;
+                    if (escapes) {
+                        index += 1;
+                        if (index == value.len) return error.NoEscapedCharacter;
+                    }
                     try token.append(allocator, value[index]);
                 },
                 else => {
@@ -118,6 +122,15 @@ pub fn freeCommand(allocator: Allocator, tokens: [][]u8) void {
 
 test "adapter commands honor shlex quoting, escapes, and empty arguments" {
     const allocator = std.testing.allocator;
+    if (@import("builtin").os.tag == .windows) {
+        const actual = try splitCommand(allocator, ".\\zig-out\\bin\\wamr.exe \"C:\\a b\\x\" 'y'");
+        defer freeCommand(allocator, actual);
+        try std.testing.expectEqual(3, actual.len);
+        try std.testing.expectEqualStrings(".\\zig-out\\bin\\wamr.exe", actual[0]);
+        try std.testing.expectEqualStrings("C:\\a b\\x", actual[1]);
+        try std.testing.expectEqualStrings("y", actual[2]);
+        return;
+    }
     const cases = [_]struct { source: []const u8, expected: []const []const u8 }{
         .{ .source = " x\\ y \"hi there\" 'x'\"y\" #literal", .expected = &.{ "x y", "hi there", "xy", "#literal" } },
         .{ .source = "\"a\\$b\" \"a\\\\b\" a\\\nb ''\"\"", .expected = &.{ "a\\$b", "a\\b", "a\nb", "" } },

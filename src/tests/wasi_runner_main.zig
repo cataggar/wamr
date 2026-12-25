@@ -219,6 +219,7 @@ pub fn main(init: std.process.Init) !void {
     };
     const failed = run(init, options) catch |err| {
         std.debug.print("wasi-suite-runner: {s}\n", .{@errorName(err)});
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
         std.process.exit(2);
     };
     if (failed) std.process.exit(1);

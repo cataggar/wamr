@@ -379,14 +379,9 @@ fn handleConnection(
 }
 
 fn setConnectionReadTimeout(stream: std.Io.net.Stream) void {
-    if (comptime builtin.os.tag == .windows) {
-        const ws2 = std.os.windows.ws2_32;
-        const timeout_ms: u32 = 2000;
-        const bytes = std.mem.asBytes(&timeout_ms);
-        _ = ws2.setsockopt(stream.socket.handle, ws2.SOL.SOCKET, ws2.SO.RCVTIMEO, bytes.ptr, @intCast(bytes.len));
-        _ = ws2.setsockopt(stream.socket.handle, ws2.SOL.SOCKET, ws2.SO.SNDTIMEO, bytes.ptr, @intCast(bytes.len));
-        return;
-    }
+    // The sockets of the standard library on Windows are no Winsock
+    // sockets, and it has no `setsockopt` for them.
+    if (comptime builtin.os.tag == .windows) return;
     const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
     std.posix.setsockopt(
         stream.socket.handle,
