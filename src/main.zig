@@ -555,7 +555,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             component_core_opts.fuel = comp_fuel;
             component_core_opts.timeout_ms = sandbox.timeout_ms;
 
-            return runComponent(wasm_data, allocator, path, wasm_args.items, env_list, map_dirs.items, allow_net.items, effective_log_level, effective_log_format, cfg_entries, keyvalue_store_path, component_core_opts);
+            return runComponent(wasm_data, loaded_manifest.?.parsedComponent(), allocator, path, wasm_args.items, env_list, map_dirs.items, allow_net.items, effective_log_level, effective_log_format, cfg_entries, keyvalue_store_path, component_core_opts);
         }
     }
 
@@ -939,7 +939,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     // Default to wasmtime's `127.0.0.1:8080` when `--addr` is omitted.
     const bind_addr = addr orelse (std.Io.net.IpAddress.parse("127.0.0.1", 8080) catch unreachable);
-    return runHttpComponent(wasm_data, allocator, path, wasm_args.items, env_list, allow_net.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts, serve_fuel, sandbox.timeout_ms);
+    return runHttpComponent(wasm_data, loaded_manifest.?.parsedComponent(), allocator, path, wasm_args.items, env_list, allow_net.items, bind_addr, effective_log_level, effective_log_format, if (tls_config) |*c| c else null, component_core_opts, serve_fuel, sandbox.timeout_ms);
 }
 
 fn parseMapDir(spec: []const u8) !MapDir {
@@ -973,6 +973,13 @@ const ComponentCoresSource = union(enum) {
         return switch (self.*) {
             .manifest => |*m| .{ .precompiled_cores = m.precompiledCores() },
             .in_memory => |*im| im.instantiationOptions(),
+        };
+    }
+
+    fn parsedComponent(self: *const ComponentCoresSource) ?*const wamr.component_types.Component {
+        return switch (self.*) {
+            .manifest => |*manifest| manifest.parsedComponent(),
+            .in_memory => null,
         };
     }
 
@@ -1210,6 +1217,7 @@ fn resolveLogFormat(
 
 fn runComponent(
     data: []const u8,
+    parsed_component: ?*const wamr.component_types.Component,
     allocator: std.mem.Allocator,
     wasm_path: []const u8,
     wasm_args: []const []const u8,
@@ -1325,7 +1333,13 @@ fn runComponent(
 
     var instantiation_opts = component_core_opts;
     instantiation_opts.aot_only = true;
-    const outcome = adapter_mod.runComponentBytes(data, arena_alloc, &adapter, instantiation_opts) catch |err| {
+    const outcome = (if (parsed_component) |component|
+        if (adapter_mod.hasWasiCliRunP3Export(component))
+            adapter_mod.runLoadedComponentP3(component, arena_alloc, &adapter, instantiation_opts)
+        else
+            adapter_mod.runLoadedComponent(component, arena_alloc, &adapter, instantiation_opts)
+    else
+        adapter_mod.runComponentBytes(data, arena_alloc, &adapter, instantiation_opts)) catch |err| {
         switch (err) {
             error.NoRunExport => std.debug.print(
                 "Error: component does not expose a top-level `run` export. " ++
@@ -1383,6 +1397,7 @@ fn runComponent(
 
 fn runHttpComponent(
     data: []const u8,
+    parsed_component: ?*const wamr.component_types.Component,
     allocator: std.mem.Allocator,
     wasm_path: []const u8,
     wasm_args: []const []const u8,
@@ -1426,13 +1441,17 @@ fn runHttpComponent(
 
     var instantiation_opts = component_core_opts;
     instantiation_opts.aot_only = true;
-    adapter_mod.serveHttpComponentBytes(data, arena_alloc, &adapter, .{
+    const serve_options: adapter_mod.ServeHttpOptions = .{
         .listen_address = listen_address,
         .announce_listening = listen_address.getPort() == 0,
         .tls_config = tls_config,
         .request_fuel = request_fuel,
         .request_timeout_ms = request_timeout_ms,
-    }, instantiation_opts) catch |err| {
+    };
+    (if (parsed_component) |component|
+        adapter_mod.serveLoadedHttpComponent(component, arena_alloc, &adapter, serve_options, instantiation_opts)
+    else
+        adapter_mod.serveHttpComponentBytes(data, arena_alloc, &adapter, serve_options, instantiation_opts)) catch |err| {
         switch (err) {
             error.NoIncomingHandlerExport => std.debug.print(
                 "Error: component does not export `wasi:http/incoming-handler.handle`.\n",
