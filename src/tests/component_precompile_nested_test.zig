@@ -122,7 +122,7 @@ test "#676: precompile recurses into nested sub-components" {
     var precomp = try component_aot_compile.precompileComponent(allocator, component_bytes, manifest_path, .{});
     defer precomp.deinit();
     try std.testing.expectEqual(@as(usize, 1), precomp.manifest.modules.len);
-    try std.testing.expect(precomp.manifest.modules[0].core_sha256 != null);
+    try std.testing.expect(precomp.manifest.modules[0].core_sha256 == null);
     try std.testing.expectEqual(@as(u32, 0), precomp.manifest.modules[0].idx);
 
     var loaded = try component_aot.loadManifest(allocator, manifest_path, component_bytes);

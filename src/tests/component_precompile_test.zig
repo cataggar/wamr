@@ -156,14 +156,13 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     const manifest_module = precomp.manifest.modules[0];
     const bad_manifest = try std.fmt.allocPrint(
         allocator,
-        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"sha256\":\"00\",\"core_sha256\":\"{s}\"}}]}}",
+        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"sha256\":\"00\"}}]}}",
         .{
             precomp.manifest.version,
             precomp.manifest.wamr_build_id,
             precomp.manifest.component_sha256,
             manifest_module.idx,
             manifest_module.path,
-            manifest_module.core_sha256.?,
         },
     );
     defer allocator.free(bad_manifest);

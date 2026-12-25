@@ -1035,11 +1035,6 @@ pub fn precompileComponent(
     // cold start. (#676)
     const CoreRef = struct {
         data: []const u8,
-        /// Position within the `core_modules[]` of the (sub-)component
-        /// that directly contains this core. Persisted as
-        /// `ManifestModuleEntry.idx` for human debugging and for the
-        /// v1-fallback loader path.
-        local_idx: u32,
     };
     var core_data_list: std.ArrayList(CoreRef) = .empty;
     defer core_data_list.deinit(allocator);
@@ -1054,8 +1049,8 @@ pub fn precompileComponent(
                 list: *std.ArrayList(CoreRef),
                 alloc: std.mem.Allocator,
             ) PrecompileError!void {
-                for (comp.core_modules, 0..) |cm, mi| {
-                    list.append(alloc, .{ .data = cm.data, .local_idx = @intCast(mi) }) catch
+                for (comp.core_modules) |cm| {
+                    list.append(alloc, .{ .data = cm.data }) catch
                         return error.OutOfMemory;
                 }
                 for (comp.components) |child| {
@@ -1156,12 +1151,11 @@ pub fn precompileComponent(
         };
 
         const hex = hexSha256(ra, cwasm) catch return error.OutOfMemory;
-        const core_hex = hexSha256(ra, core_ref.data) catch return error.OutOfMemory;
         entries.append(ra, .{
-            .idx = core_ref.local_idx,
+            .idx = @intCast(idx),
             .path = rel_path,
             .sha256 = hex,
-            .core_sha256 = core_hex,
+            .core_sha256 = null,
         }) catch return error.OutOfMemory;
     }
 
