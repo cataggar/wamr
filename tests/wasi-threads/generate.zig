@@ -88,7 +88,7 @@ fn rewriteAtomicText(
         allocator,
         rewritten,
         "i32.atomic.load",
-        "nop i32.load",
+        "nop nop nop nop i32.load",
     );
     allocator.free(rewritten);
     rewritten = next;
@@ -150,9 +150,10 @@ fn lowerAtomicMarkers(
                 try output.appendSlice(allocator, &.{ 0xfe, 0x17, 0x02 });
                 i += 3;
                 actual.stores += 1;
-            } else if (std.mem.startsWith(u8, remaining, &.{ 0x01, 0x28, 0x02 })) {
+            } else if (std.mem.startsWith(u8, remaining, &.{ 0x01, 0x01, 0x01, 0x01, 0x28, 0x02 })) {
+                // With a single `nop`, `local.get 1` before a plain load would match as well.
                 try output.appendSlice(allocator, &.{ 0xfe, 0x10, 0x02 });
-                i += 2;
+                i += 5;
                 actual.loads += 1;
             } else {
                 try output.append(allocator, function.code_bytes[i]);
