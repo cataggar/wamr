@@ -46,6 +46,7 @@ const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
 const HttpInstance = @import("http_instance.zig").HttpInstance;
 const http_message_ends = @import("http_message_ends.zig");
+const http_method = @import("http_method.zig");
 const error_codes = @import("wasi_error_codes.zig");
 const core_backend = @import("core_backend.zig");
 const debugAotEnabled = core_backend.debugAotEnabled;
@@ -2004,7 +2005,7 @@ pub const PendingHttpFetch = struct {
 /// is still writing the `body` stream or `trailers` future for `client.send`.
 pub const StagedHttpFetchP3 = struct {
     url: []u8,
-    method: std.http.Method,
+    method: http_method.Method,
     header_names: [][]u8,
     header_values: [][]u8,
     header_buf: []std.http.Header,
@@ -2015,6 +2016,7 @@ pub const StagedHttpFetchP3 = struct {
 
     fn deinit(self: *StagedHttpFetchP3, allocator: Allocator) void {
         allocator.free(self.url);
+        if (self.method.other) |o| allocator.free(o);
         for (self.header_names) |n| allocator.free(n);
         for (self.header_values) |v| allocator.free(v);
         allocator.free(self.header_names);
@@ -2065,7 +2067,7 @@ const HttpFetchRequest = struct {
     allocator: Allocator,
     io: std.Io,
     url: []u8,
-    method: std.http.Method,
+    method: http_method.Method,
     /// Scalar snapshot copied from the guest resource before the
     /// worker is spawned. Never points back into an adapter resource
     /// table, whose slot may be dropped while the worker is running.
@@ -2089,6 +2091,7 @@ const HttpFetchRequest = struct {
 
     fn deinit(self: *HttpFetchRequest) void {
         self.allocator.free(self.url);
+        if (self.method.other) |o| self.allocator.free(o);
         for (self.headers_names) |n| self.allocator.free(n);
         for (self.headers_values) |v| self.allocator.free(v);
         self.allocator.free(self.headers_names);
@@ -4098,14 +4101,14 @@ fn httpClientLowLevelFetch(
     options: HttpFetchOptions,
     cancelled: ?*std.atomic.Value(bool),
 ) anyerror!HttpLowLevelFetchResult {
-    return httpClientLowLevelFetchWithTrailers(allocator, io, url, method, extra_headers, payload, &.{}, false, null, null, null, options, cancelled);
+    return httpClientLowLevelFetchWithTrailers(allocator, io, url, .{ .known = method }, extra_headers, payload, &.{}, false, null, null, null, options, cancelled);
 }
 
 fn httpClientLowLevelFetchWithTrailers(
     allocator: Allocator,
     io: std.Io,
     url: []const u8,
-    method: std.http.Method,
+    method: http_method.Method,
     extra_headers: []const std.http.Header,
     payload: ?[]const u8,
     req_trailers: []const std.http.Header,
@@ -4125,6 +4128,8 @@ fn httpClientLowLevelFetchWithTrailers(
         .io = io,
     };
     defer client.deinit();
+    if (method.headBufferSize(url.len + http_redirect_buffer_bytes, extra_headers)) |size|
+        client.write_buffer_size = @max(client.write_buffer_size, size);
 
     // Redirect scratch. `Uri.resolveInPlace` consumes `aux_buf`
     // monotonically, so every hop's resolved URI keeps borrowing its
@@ -4193,7 +4198,7 @@ fn httpClientLowLevelFetchWithTrailers(
             null
         else
             try httpClientConnectWithTimeout(&client, uri, allow_list, connect_timeout, cancelled);
-        var req = client.request(hop_method, uri, .{
+        var req = client.request(hop_method.known, uri, .{
             .extra_headers = hop_headers,
             .keep_alive = false,
             .connection = connection,
@@ -4224,10 +4229,10 @@ fn httpClientLowLevelFetchWithTrailers(
         if (chunked_mode) {
             req.transfer_encoding = .chunked;
             var body_writer = try httpRunGuarded(
-                std.http.Client.Request.sendBodyUnflushed,
+                http_method.sendBodyUnflushed,
                 io,
                 cancelled,
-                .{ &req, &.{} },
+                .{ &req, &.{}, hop_method.other },
             );
             if (payload) |p| {
                 var offset: usize = 0;
@@ -4261,10 +4266,10 @@ fn httpClientLowLevelFetchWithTrailers(
         } else if (payload) |p| {
             req.transfer_encoding = .{ .content_length = p.len };
             var body_writer = try httpRunGuarded(
-                std.http.Client.Request.sendBodyUnflushed,
+                http_method.sendBodyUnflushed,
                 io,
                 cancelled,
-                .{ &req, &.{} },
+                .{ &req, &.{}, hop_method.other },
             );
             var offset: usize = 0;
             while (offset < p.len) {
@@ -4295,10 +4300,10 @@ fn httpClientLowLevelFetchWithTrailers(
             }
         } else {
             try httpRunGuarded(
-                std.http.Client.Request.sendBodiless,
+                http_method.sendBodiless,
                 io,
                 cancelled,
-                .{&req},
+                .{ &req, hop_method.other },
             );
             if (tx_done) |td| {
                 if (!td.swap(true, .acq_rel)) {
@@ -4347,7 +4352,10 @@ fn httpClientLowLevelFetchWithTrailers(
 
             if (req.connection) |conn| conn.closing = true;
 
-            hop_method = httpRedirectMethod(response.head.status, hop_method);
+            hop_method = .{
+                .known = httpRedirectMethod(response.head.status, hop_method.known),
+                .other = if (response.head.status == .see_other) null else hop_method.other,
+            };
             uri = next_uri;
             hops_remaining -= 1;
             continue;
@@ -12599,13 +12607,15 @@ pub const WasiCliAdapter = struct {
     fn spawnHttpFetchPending(
         self: *WasiCliAdapter,
         url: []const u8,
-        method: std.http.Method,
+        method: http_method.Method,
         headers: []const std.http.Header,
         payload: ?[]const u8,
         options: HttpFetchOptions,
     ) !u32 {
         const url_copy = try self.allocator.dupe(u8, url);
         errdefer self.allocator.free(url_copy);
+        const other_copy: ?[]u8 = if (method.other) |o| try self.allocator.dupe(u8, o) else null;
+        errdefer if (other_copy) |o| self.allocator.free(o);
 
         const names = try self.allocator.alloc([]u8, headers.len);
         errdefer self.allocator.free(names);
@@ -12653,7 +12663,7 @@ pub const WasiCliAdapter = struct {
             .allocator = self.allocator,
             .io = self.http_worker_io.io(),
             .url = url_copy,
-            .method = method,
+            .method = .{ .known = method.known, .other = other_copy },
             .options = options,
             .headers_buf = header_buf,
             .headers_names = names,
@@ -12719,7 +12729,7 @@ pub const WasiCliAdapter = struct {
     fn spawnHttpFetchWorkerThread(
         self: *WasiCliAdapter,
         url: []const u8,
-        method: std.http.Method,
+        method: http_method.Method,
         headers: []const std.http.Header,
         payload: ?[]const u8,
         req_trailers: []const std.http.Header,
@@ -12728,6 +12738,8 @@ pub const WasiCliAdapter = struct {
     ) !struct { thread: std.Thread, shared: *PendingHttpFetchShared } {
         const url_copy = try self.allocator.dupe(u8, url);
         errdefer self.allocator.free(url_copy);
+        const other_copy: ?[]u8 = if (method.other) |o| try self.allocator.dupe(u8, o) else null;
+        errdefer if (other_copy) |o| self.allocator.free(o);
 
         const names = try self.allocator.alloc([]u8, headers.len);
         errdefer self.allocator.free(names);
@@ -12792,7 +12804,7 @@ pub const WasiCliAdapter = struct {
             .allocator = self.allocator,
             .io = self.http_worker_io.io(),
             .url = url_copy,
-            .method = method,
+            .method = .{ .known = method.known, .other = other_copy },
             .options = options,
             .headers_buf = header_buf,
             .headers_names = names,
@@ -12814,7 +12826,7 @@ pub const WasiCliAdapter = struct {
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         url: []const u8,
-        method: std.http.Method,
+        method: http_method.Method,
         headers: []const std.http.Header,
         payload: ?[]const u8,
         req_trailers: []const std.http.Header,
@@ -12869,7 +12881,7 @@ pub const WasiCliAdapter = struct {
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         url: []const u8,
-        method: std.http.Method,
+        method: http_method.Method,
         headers: []const std.http.Header,
         options: HttpFetchOptions,
         body_stream_handle: ?u32,
@@ -12883,6 +12895,8 @@ pub const WasiCliAdapter = struct {
         var owned_by_staged = false;
         const url_copy = try self.allocator.dupe(u8, url);
         errdefer if (!owned_by_staged) self.allocator.free(url_copy);
+        const other_copy: ?[]u8 = if (method.other) |o| try self.allocator.dupe(u8, o) else null;
+        errdefer if (!owned_by_staged) if (other_copy) |o| self.allocator.free(o);
         const names = try self.allocator.alloc([]u8, headers.len);
         errdefer if (!owned_by_staged) self.allocator.free(names);
         const values = try self.allocator.alloc([]u8, headers.len);
@@ -12902,7 +12916,7 @@ pub const WasiCliAdapter = struct {
         const staged = try self.allocator.create(StagedHttpFetchP3);
         staged.* = .{
             .url = url_copy,
-            .method = method,
+            .method = .{ .known = method.known, .other = other_copy },
             .header_names = names,
             .header_values = values,
             .header_buf = header_buf,
@@ -23195,8 +23209,8 @@ pub const WasiCliAdapter = struct {
 
     /// The case of a `method` or `scheme` that a guest passes, if it is valid. `names` are
     /// the cases before `other`, whose text must be `valid`; a text that names a case
-    /// becomes that case.
-    fn httpCaseOf(self: *WasiCliAdapter, ci: *ComponentInstance, value: InterfaceValue, names: []const []const u8, comptime valid: fn ([]const u8) bool) !?HttpCase {
+    /// becomes that case. Methods are case-sensitive (RFC 9110), schemes are not.
+    fn httpCaseOf(self: *WasiCliAdapter, ci: *ComponentInstance, value: InterfaceValue, names: []const []const u8, comptime valid: fn ([]const u8) bool, comptime fold_case: bool) !?HttpCase {
         const other_case: u32 = @intCast(names.len);
         const case: u32 = switch (value) {
             .variant_val => |v| v.discriminant,
@@ -23207,7 +23221,7 @@ pub const WasiCliAdapter = struct {
         if (case > other_case or value != .variant_val) return null;
         const text = try extractArgBytesAlloc(self.allocator, ci, (value.variant_val.payload orelse return null).*) orelse return null;
         const known = for (names, 0..) |name, i| {
-            if (asciiEqualIgnoreCase(text, name)) break i;
+            if (if (fold_case) asciiEqualIgnoreCase(text, name) else std.mem.eql(u8, text, name)) break i;
         } else null;
         if (!valid(text)) {
             self.allocator.free(text);
@@ -23220,7 +23234,7 @@ pub const WasiCliAdapter = struct {
 
     /// `set-method` of WASI 0.2 and 0.3. False if the method is not valid.
     fn httpSetMethod(self: *WasiCliAdapter, ci: *ComponentInstance, request: anytype, value: InterfaceValue) !bool {
-        const method = try self.httpCaseOf(ci, value, &.{ "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH" }, isValidFieldName) orelse return false;
+        const method = try self.httpCaseOf(ci, value, &.{ "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH" }, isValidFieldName, false) orelse return false;
         if (request.method_other) |old| self.allocator.free(old);
         request.method_disc = method.case;
         request.method_other = method.other;
@@ -23234,7 +23248,7 @@ pub const WasiCliAdapter = struct {
             .option_val => |option| if (option.is_some) (option.payload orelse return false).* else null,
             else => value,
         };
-        const scheme: ?HttpCase = if (given) |case| try self.httpCaseOf(ci, case, &.{ "HTTP", "HTTPS" }, isValidScheme) orelse return false else null;
+        const scheme: ?HttpCase = if (given) |case| try self.httpCaseOf(ci, case, &.{ "HTTP", "HTTPS" }, isValidScheme, true) orelse return false else null;
         if (request.scheme_other) |old| self.allocator.free(old);
         request.scheme_disc = if (scheme) |known| known.case else null;
         request.scheme_other = if (scheme) |known| known.other else null;
@@ -25796,26 +25810,24 @@ pub const WasiCliAdapter = struct {
             _ = self.http_request_options.remove(handle);
         };
 
-        // Deny when allow-list is empty — synchronous ready-err.
-        if (!self.hasSocketsAllowList()) {
-            return httpHandlerDeny(self, results, allocator, .HTTP_request_denied);
-        }
-
         var req_lease = self.lookupOutgoingRequest(req_handle) orelse {
             return httpHandlerDeny(self, results, allocator, .HTTP_request_denied);
         };
         defer req_lease.release();
         const r = req_lease.value().*;
 
-        // Build scheme string. `std.http.Client.fetch` handles `http`
-        // and `https` natively (TLS via `std.crypto.tls`, #521). Any
-        // other scheme value falls through to `Uri.parse`, which will
-        // reject it in the worker and surface as `internal_error`.
-        const scheme: []const u8 = if (r.scheme_disc) |d| switch (d) {
-            0 => "http",
-            1 => "https",
-            else => if (r.scheme_other) |s| s else "https",
-        } else "https";
+        // Only `http` and `https` can be sent; like Wasmtime, any other
+        // scheme fails here with `HTTP-protocol-error`.
+        if ((r.scheme_disc orelse 1) > 1) {
+            results[0] = try httpResultErr(allocator, .HTTP_protocol_error);
+            return;
+        }
+        const scheme: []const u8 = if ((r.scheme_disc orelse 1) == 0) "http" else "https";
+
+        // Deny when allow-list is empty — synchronous ready-err.
+        if (!self.hasSocketsAllowList()) {
+            return httpHandlerDeny(self, results, allocator, .HTTP_request_denied);
+        }
 
         const authority = r.authority orelse {
             return httpHandlerDeny(self, results, allocator, .HTTP_request_URI_invalid);
@@ -25828,19 +25840,7 @@ pub const WasiCliAdapter = struct {
         };
         defer self.allocator.free(url);
 
-        // Map WIT method discriminant to std.http.Method
-        const method: std.http.Method = switch (r.method_disc) {
-            0 => .GET,
-            1 => .HEAD,
-            2 => .POST,
-            3 => .PUT,
-            4 => .DELETE,
-            5 => .CONNECT,
-            6 => .OPTIONS,
-            7 => .TRACE,
-            8 => .PATCH,
-            else => .GET,
-        };
+        const method = http_method.Method.fromWit(r.method_disc, r.method_other);
 
         // Collect request headers
         var headers_fields_lease = self.lookupHttpFields(r.headers_handle);
@@ -28282,18 +28282,18 @@ pub const WasiCliAdapter = struct {
             );
         const r = r_lease.value().*;
 
+        // Only `http` and `https` can be sent (TLS via `std.crypto.tls`,
+        // #521); like Wasmtime, any other scheme is `HTTP-protocol-error`.
+        if ((r.scheme_disc orelse 1) > 1) {
+            self.settleTxFutureP3(ci, r.transmission_future_handle, .HTTP_protocol_error, ci.allocator);
+            return self.httpClientSendP3DenyDeferred(ci, results, .HTTP_protocol_error);
+        }
+        const scheme: []const u8 = if ((r.scheme_disc orelse 1) == 0) "http" else "https";
+
         if (!self.hasSocketsAllowList()) {
             self.settleTxFutureP3(ci, r.transmission_future_handle, .HTTP_request_denied, ci.allocator);
             return self.httpClientSendP3DenyDeferred(ci, results, .HTTP_request_denied);
         }
-
-        // Scheme — `http` and `https` are both supported (#521).
-        // `std.http.Client` handles TLS via `std.crypto.tls`.
-        const scheme: []const u8 = if (r.scheme_disc) |d| switch (d) {
-            0 => "http",
-            1 => "https",
-            else => if (r.scheme_other) |s| s else "https",
-        } else "https";
 
         const authority = r.authority orelse {
             self.settleTxFutureP3(ci, r.transmission_future_handle, .HTTP_request_URI_invalid, ci.allocator);
@@ -28306,18 +28306,7 @@ pub const WasiCliAdapter = struct {
         };
         defer self.allocator.free(url);
 
-        const method: std.http.Method = switch (r.method_disc) {
-            0 => .GET,
-            1 => .HEAD,
-            2 => .POST,
-            3 => .PUT,
-            4 => .DELETE,
-            5 => .CONNECT,
-            6 => .OPTIONS,
-            7 => .TRACE,
-            8 => .PATCH,
-            else => .GET,
-        };
+        const method = http_method.Method.fromWit(r.method_disc, r.method_other);
 
         var extra_hdrs: std.ArrayListUnmanaged(std.http.Header) = .empty;
         defer extra_hdrs.deinit(self.allocator);
@@ -46435,6 +46424,115 @@ test "wasi:http #583 A2: outgoing-handler defers fetch and resolves via worker t
     try testing.expectEqual(@as(usize, 0), adapter.pending_http_fetches.publishedCount());
 }
 
+/// An outgoing request of WASI 0.2 to 127.0.0.1:`port`.
+fn testHttpOutgoingRequest(adapter: *WasiCliAdapter, port: u16, method_disc: u32, method_other: ?[]const u8, scheme_disc: u32, scheme_other: ?[]const u8) !u32 {
+    const allocator = std.testing.allocator;
+    const fields = try allocator.create(HttpFields);
+    fields.* = .{};
+    const req = try allocator.create(OutgoingRequest);
+    req.* = .{
+        .method_disc = method_disc,
+        .method_other = if (method_other) |m| try allocator.dupe(u8, m) else null,
+        .scheme_disc = scheme_disc,
+        .scheme_other = if (scheme_other) |s| try allocator.dupe(u8, s) else null,
+        .authority = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port}),
+        .path_with_query = try allocator.dupe(u8, "/dav"),
+        .headers_handle = try adapter.pushHttpFields(fields),
+    };
+    return adapter.pushOutgoingRequest(req);
+}
+
+test "wasi:http: outgoing-handler sends a method of its own as written" {
+    const testing = std.testing;
+    var server = TestHttpRedirectServer.serveLoopback(testing.allocator, 0, "", 1) catch
+        return error.SkipZigTest;
+    defer testing.allocator.destroy(server.ctx);
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    try p3SocketsAllowLoopback(&adapter);
+    var ci: ComponentInstance = undefined;
+
+    const args = [_]InterfaceValue{
+        .{ .handle = try testHttpOutgoingRequest(&adapter, server.port, 9, "PROPFIND", 0, null) },
+        .{ .option_val = .{ .is_some = false, .payload = null } },
+    };
+    var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
+    try WasiCliAdapter.httpOutgoingHandlerHandle(&adapter, &ci, &args, &results, testing.allocator);
+    defer results[0].deinit(testing.allocator);
+    const fut = adapter.http_future_responses.unsafeGetPtrForTest(results[0].result_val.payload.?.handle).?.*;
+    p3DrainPendingHttpUntilSettled(&adapter, fut, 10_000);
+    server.thread.join();
+    try testing.expect(fut.state == .ready_ok);
+    try testing.expectEqualStrings("PROPFIND /dav HTTP/1.1", server.requestLine(0));
+}
+
+test "wasi:http: a scheme other than http and https fails with HTTP-protocol-error" {
+    const testing = std.testing;
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    try p3SocketsAllowLoopback(&adapter);
+    var ci: ComponentInstance = undefined;
+
+    const args = [_]InterfaceValue{
+        .{ .handle = try testHttpOutgoingRequest(&adapter, 1, 0, null, 2, "ftp") },
+        .{ .option_val = .{ .is_some = false, .payload = null } },
+    };
+    var results: [1]InterfaceValue = .{.{ .u32 = 0 }};
+    try WasiCliAdapter.httpOutgoingHandlerHandle(&adapter, &ci, &args, &results, testing.allocator);
+    defer results[0].deinit(testing.allocator);
+    try testing.expect(!results[0].result_val.is_ok);
+    try testing.expectEqual(@as(u32, @backingInt(HttpErrorCode.HTTP_protocol_error)), results[0].result_val.payload.?.variant_val.discriminant);
+    try testing.expectEqual(@as(usize, 0), adapter.pending_http_fetches.publishedCount());
+}
+
+test "wasi:http@0.3: client.send sends a method of its own and refuses other schemes" {
+    const testing = std.testing;
+    var server = TestHttpRedirectServer.serveLoopback(testing.allocator, 0, "", 1) catch
+        return error.SkipZigTest;
+    defer testing.allocator.destroy(server.ctx);
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    try p3SocketsAllowLoopback(&adapter);
+    var ci = p3HttpTestCi(testing.allocator);
+    defer p3HttpTestCiDeinit(&ci);
+
+    for ([_]?[]const u8{ null, "ftp" }) |scheme_other| {
+        const trailers_h = ci.allocAsyncHandle();
+        try ci.futures.put(testing.allocator, trailers_h, .{ .elem_type_idx = 0, .state = .ready, .write_closed = true });
+        const new_args = [_]InterfaceValue{
+            .{ .handle = 0 },
+            .{ .option_val = .{ .is_some = false, .payload = null } },
+            .{ .handle = trailers_h },
+            .{ .option_val = .{ .is_some = false, .payload = null } },
+        };
+        var new_results: [1]InterfaceValue = undefined;
+        try WasiCliAdapter.httpRequestNewP3(&adapter, &ci, &new_args, &new_results, testing.allocator);
+        defer new_results[0].deinit(testing.allocator);
+        const req_handle = new_results[0].tuple_val[0].handle;
+        const req = adapter.http_requests_p3.unsafeGetPtrForTest(req_handle).?.*;
+        req.method_disc = 9;
+        req.method_other = try testing.allocator.dupe(u8, "PROPFIND");
+        req.scheme_disc = if (scheme_other == null) 0 else 2;
+        req.scheme_other = if (scheme_other) |s| try testing.allocator.dupe(u8, s) else null;
+        req.authority = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{server.port});
+        req.path_with_query = try testing.allocator.dupe(u8, "/dav");
+
+        var send_results: [1]InterfaceValue = undefined;
+        try WasiCliAdapter.httpClientSendP3(&adapter, &ci, &.{.{ .handle = req_handle }}, &send_results, testing.allocator);
+        defer send_results[0].deinit(testing.allocator);
+        http_test_support.drainPending(&adapter, &ci, send_results[0].handle, 10_000);
+        const decoded = decodeP3ClientSendBytes(ci.futures.getPtr(send_results[0].handle).?.payload.?);
+        if (scheme_other == null) {
+            try testing.expect(decoded.is_ok);
+        } else {
+            try testing.expect(!decoded.is_ok);
+            try testing.expectEqual(@as(u32, @backingInt(HttpErrorCode.HTTP_protocol_error)), decoded.payload);
+        }
+    }
+    server.thread.join();
+    try testing.expectEqualStrings("PROPFIND /dav HTTP/1.1", server.requestLine(0));
+}
+
 /// Spin up a one-shot HTTP/1.1 server bound to 127.0.0.1 on an arbitrary
 /// port whose response head is fully caller-supplied. Used by the
 /// #583 A4 response-header tests below — the existing
@@ -49803,7 +49901,7 @@ test "wasi:http #583 B1 follow-up: httpFetchWorker translates Cancelled to HTTP_
     // surface).
     const fh = try adapter.spawnHttpFetchPending(
         "http://127.0.0.1:1/",
-        .GET,
+        .{ .known = .GET },
         &.{},
         null,
         .{},
@@ -65245,7 +65343,7 @@ test "wasi:http hardening: cancelling a staged P3 fetch settles denied without s
     const fh = try adapter.spawnStagedHttpFetchPendingP3(
         ci,
         "http://127.0.0.1:1/never-sent",
-        .POST,
+        .{ .known = .POST },
         &.{},
         .{},
         body_sh,
