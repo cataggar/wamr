@@ -8,6 +8,7 @@ const config = @import("../../config.zig");
 const host_signatures = @import("../../runtime/common/host_signatures.zig");
 const wasi_mod = @import("../../wasi/wasi.zig");
 const wasi_host = @import("../../wasi/host_functions.zig");
+const fd_io = @import("../../wasi/fd_io.zig");
 const aot_host_bridge = @import("../../runtime/aot/host_bridge.zig");
 const aot_loader = @import("../../runtime/aot/loader.zig");
 const c = @import("c_types.zig");
@@ -672,4 +673,48 @@ pub export fn wasi_instance_exit_code(
     const code = inst.process_state.getExitCode() orelse return false;
     if (out) |dst| dst.* = code;
     return true;
+}
+
+test "C API WASI write survives the default SIGPIPE action" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    fd_io.sigpipe_test_state.mutex.lock();
+    defer fd_io.sigpipe_test_state.mutex.unlock();
+
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
+    _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+
+    const cfg = wasi_config_new().?;
+    defer wasi_config_delete(cfg);
+    wasi_config_inherit_stdout(cfg);
+    const state = try WasiConfigObj.fromC(cfg).?.buildProcessState();
+    defer state.deinit();
+    try state.fd_table.insert(1, .{ .kind = .stdout, .host_fd = fds[1] });
+
+    var default_action: linux.Sigaction = .{
+        .handler = .{ .handler = linux.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var old_action: linux.Sigaction = undefined;
+    std.posix.sigaction(linux.SIG.PIPE, &default_action, &old_action);
+    defer {
+        std.posix.sigaction(linux.SIG.PIPE, &old_action, null);
+        fd_io.resetSigpipeDispositionForTesting();
+    }
+    fd_io.resetSigpipeDispositionForTesting();
+
+    var mem: [32]u8 = @splat(0);
+    mem[16] = 120;
+    _ = @import("../../wasi/wasi_core.zig").memWriteU32(&mem, 0, 16);
+    _ = @import("../../wasi/wasi_core.zig").memWriteU32(&mem, 4, 1);
+    try std.testing.expectEqual(
+        @as(i32, @intCast(@backingInt(wasi_mod.Errno.pipe))),
+        fd_io.ctxFdIoCore(state, &mem, 1, 0, 1, 8, .write),
+    );
+    var current_action: linux.Sigaction = undefined;
+    std.posix.sigaction(linux.SIG.PIPE, null, &current_action);
+    try std.testing.expect(current_action.handler.handler == linux.SIG.DFL);
 }
