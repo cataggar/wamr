@@ -18,19 +18,20 @@
 //! …
 //! ```
 //!
-//! `loadManifest` is the inverse: parse `<stem>.cwasm.json`, mmap
-//! each referenced `.cwasm`, verify the embedded sha256s, and return
+//! `loadManifest` is the inverse: parse `<stem>.cwasm.json`, load
+//! each referenced `.cwasm` into shared metadata and anonymous code, and return
 //! a `LoadedManifest` whose `precompiledCores()` hands the slice
 //! directly to `instance.instantiateWithOptions`.
 //!
 //! Out of scope (per issue #625):
-//!   * Cross-process mmap sharing — every load reads its own copy.
+//!   * Cross-process code sharing — every process owns anonymous code pages.
 //!   * Cache invalidation beyond build-id + content-hash comparison.
 
 const std = @import("std");
 const ctypes = @import("types.zig");
 const component_loader = @import("loader.zig");
 const core_backend = @import("core_backend.zig");
+const aot_file_loader = @import("../runtime/aot/file_loader.zig");
 const name_section_mod = @import("../runtime/common/name_section.zig");
 const core_types = @import("../runtime/common/types.zig");
 const config = @import("../config.zig");
@@ -51,6 +52,7 @@ pub const LoadError = error{
     ComponentParseFailed,
     CwasmReadFailed,
     CwasmHashMismatch,
+    CwasmHashInvalid,
     OutOfMemory,
 };
 
@@ -119,17 +121,18 @@ pub const Manifest = struct {
     modules: []const ManifestModuleEntry,
 };
 
-/// The result of `loadManifest`: parsed manifest + a per-core buffer
-/// owned by the `LoadedManifest`. Callers turn it into the form
+/// The result of `loadManifest`: parsed manifest + shared loaded cores owned by
+/// the `LoadedManifest`. Callers turn it into the form
 /// `instance.instantiateWithOptions` consumes via `precompiledCores`.
 pub const LoadedManifest = struct {
     manifest: Manifest,
-    /// One owned `.cwasm` buffer per `manifest.modules[]` entry, in
-    /// the same order. Freed by `deinit`.
-    cwasm_buffers: []const []u8,
+    /// One parsed module and immutable code mapping per manifest entry.
+    loaded_modules: []?aot_file_loader.LoadedModule,
+    /// Invalid or incompatible artifacts retain the old byte-buffer path so
+    /// instantiation reports the same detailed rejection as before.
+    fallback_buffers: []?[]u8,
     /// Pre-built slice ready to pass as `Options.precompiled_cores`.
-    /// Borrows from `manifest.modules[]` (idx) and `cwasm_buffers`
-    /// (bytes); valid for the lifetime of this `LoadedManifest`.
+    /// Borrows from `manifest.modules[]` and `loaded_modules`.
     pcs: []const core_backend.PrecompiledCore,
     allocator: std.mem.Allocator,
     /// Backing storage for `manifest` strings + entries. The JSON
@@ -141,13 +144,22 @@ pub const LoadedManifest = struct {
     }
 
     pub fn deinit(self: *LoadedManifest) void {
-        for (self.cwasm_buffers) |buf| self.allocator.free(buf);
-        self.allocator.free(self.cwasm_buffers);
+        for (self.loaded_modules) |*maybe_module| if (maybe_module.*) |*module| module.deinit();
+        self.allocator.free(self.loaded_modules);
+        for (self.fallback_buffers) |maybe_buffer| if (maybe_buffer) |buffer| self.allocator.free(buffer);
+        self.allocator.free(self.fallback_buffers);
         self.allocator.free(self.pcs);
         self.arena.deinit();
         self.allocator.destroy(self.arena);
     }
 };
+
+fn parseSha256(hex: []const u8) ?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    if (hex.len != std.crypto.hash.sha2.Sha256.digest_length * 2) return null;
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    _ = std.fmt.hexToBytes(&digest, hex) catch return null;
+    return digest;
+}
 
 /// Per-core input descriptor for in-memory embedded AOT resolution
 /// (`@embedFile`-backed `.cwasm` slices paired with an embedded
@@ -423,28 +435,44 @@ pub fn loadManifest(
     }
     if (!std.mem.eql(u8, &expected_hex_buf, parsed.component_sha256)) return error.ManifestComponentMismatch;
 
-    const cwasm_buffers = allocator.alloc([]u8, parsed.modules.len) catch return error.OutOfMemory;
+    const loaded_modules = allocator.alloc(?aot_file_loader.LoadedModule, parsed.modules.len) catch
+        return error.OutOfMemory;
+    @memset(loaded_modules, null);
+    const fallback_buffers = allocator.alloc(?[]u8, parsed.modules.len) catch {
+        allocator.free(loaded_modules);
+        return error.OutOfMemory;
+    };
+    @memset(fallback_buffers, null);
     var loaded: usize = 0;
     errdefer {
-        for (cwasm_buffers[0..loaded]) |b| allocator.free(b);
-        allocator.free(cwasm_buffers);
+        for (loaded_modules[0..loaded]) |*maybe_module| if (maybe_module.*) |*module| module.deinit();
+        for (fallback_buffers[0..loaded]) |maybe_buffer| if (maybe_buffer) |buffer| allocator.free(buffer);
+        allocator.free(loaded_modules);
+        allocator.free(fallback_buffers);
     }
 
     for (parsed.modules, 0..) |mod, i| {
-        const buf = dir.readFileAlloc(io, mod.path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch
-            return error.CwasmReadFailed;
-        cwasm_buffers[i] = buf;
+        const digest = parseSha256(mod.sha256) orelse return error.CwasmHashInvalid;
+        loaded_modules[i] = aot_file_loader.loadFromDir(io, dir, mod.path, allocator, .{
+            .expected_digest = digest,
+        }) catch |err| switch (err) {
+            error.HashMismatch => return error.CwasmHashMismatch,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound, error.FileTooLarge, error.FileChanged, error.ReadFailed => return error.CwasmReadFailed,
+            else => fallback: {
+                const bytes = dir.readFileAlloc(io, mod.path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch
+                    return error.CwasmReadFailed;
+                var actual: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+                if (!std.mem.eql(u8, &actual, &digest)) {
+                    allocator.free(bytes);
+                    return error.CwasmHashMismatch;
+                }
+                fallback_buffers[i] = bytes;
+                break :fallback null;
+            },
+        };
         loaded += 1;
-
-        // Verify content hash.
-        var hex_buf: [64]u8 = undefined;
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(buf, &digest, .{});
-        for (digest, 0..) |b, j| {
-            hex_buf[j * 2] = hex_chars[b >> 4];
-            hex_buf[j * 2 + 1] = hex_chars[b & 0x0f];
-        }
-        if (!std.mem.eql(u8, &hex_buf, mod.sha256)) return error.CwasmHashMismatch;
     }
 
     const pcs = allocator.alloc(core_backend.PrecompiledCore, parsed.modules.len) catch return error.OutOfMemory;
@@ -512,7 +540,8 @@ pub fn loadManifest(
             const v = match orelse return error.ManifestCoreMismatch;
             pcs[i] = .{
                 .module_idx = v.local_idx,
-                .cwasm_bytes = cwasm_buffers[i],
+                .cwasm_bytes = fallback_buffers[i] orelse &.{},
+                .loaded_module = if (loaded_modules[i]) |*module| module else null,
                 .core_wasm = v.data,
             };
         }
@@ -520,13 +549,18 @@ pub fn loadManifest(
         // v1 fallback: legacy on-disk shape with top-level-only
         // cores keyed by root-local `module_idx`.
         for (parsed.modules, 0..) |mod, i| {
-            pcs[i] = .{ .module_idx = mod.idx, .cwasm_bytes = cwasm_buffers[i] };
+            pcs[i] = .{
+                .module_idx = mod.idx,
+                .cwasm_bytes = fallback_buffers[i] orelse &.{},
+                .loaded_module = if (loaded_modules[i]) |*module| module else null,
+            };
         }
     }
 
     return .{
         .manifest = parsed,
-        .cwasm_buffers = cwasm_buffers,
+        .loaded_modules = loaded_modules,
+        .fallback_buffers = fallback_buffers,
         .pcs = pcs,
         .allocator = allocator,
         .arena = arena,

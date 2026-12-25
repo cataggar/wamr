@@ -7,6 +7,7 @@ const cli_cache = @import("cli/cache.zig");
 const cli_bind_addr = @import("cli/bind_addr.zig");
 const cli_guest_env = @import("cli/guest_env.zig");
 const cli_imports = @import("cli/imports.zig");
+const cli_run_input = @import("cli/run_input.zig");
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
 // CLI threshold at info prevents in-process JIT optimization messages from
@@ -427,21 +428,56 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
-    const wasm_data = cwd.readFileAlloc(io, path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch |err| {
+    var input = cli_run_input.open(io, cwd, path, allocator) catch |err| {
+        if (err == error.InvalidVersion) {
+            std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version});
+            return 1;
+        }
+        switch (err) {
+            error.InvalidMagic,
+            error.InvalidSection,
+            error.UnexpectedEnd,
+            error.UnsupportedTarget,
+            error.OutOfMemory,
+            => {
+                std.debug.print("Error: failed to load AOT module: {}\n", .{err});
+                return 1;
+            },
+            error.CodeBudgetExceeded, error.CodeMappingFailed => {
+                std.debug.print("Error: failed to map code as executable: {}\n", .{err});
+                return 1;
+            },
+            error.FileChanged => {
+                std.debug.print("Error: '{s}' changed while it was read\n", .{path});
+                return 1;
+            },
+            else => {},
+        }
         wamr.utils.read_file.dieReadFileError(path, err);
     };
-    defer allocator.free(wasm_data);
+    defer input.deinit(allocator);
+    const wasm_data: []const u8 = switch (input) {
+        .loaded => |loaded| return runAot(
+            init.io,
+            allocator,
+            .{ .loaded = &loaded },
+            wasm_args.items,
+            guest_environment.encoded.items,
+            init.environ_map,
+            map_dirs.items,
+            benchmark_wasi_thread_manager_enabled,
+            sandbox,
+            invoke_spec,
+            null,
+        ),
+        .bytes => |bytes| bytes,
+    };
 
-    // Detect file type by magic bytes: AOT (\0aot) vs Wasm (\0asm).
-    // For an AOT image we still need a WASI host context (env, argv,
-    // preopens) — the same wiring `runCoreAot` used pre-#680 before the
-    // embedded compiler was removed. The `.cwasm` path now flows
-    // through this code via `wamrc compile` (or `wamrc run`).
     if (wasm_data.len >= 4 and std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.aot_magic) {
         return runAot(
             init.io,
             allocator,
-            wasm_data,
+            .{ .bytes = wasm_data },
             wasm_args.items,
             guest_environment.encoded.items,
             init.environ_map,
@@ -506,10 +542,9 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             };
             // #644 / #680 / #854: resolve the AOT precompiled-cores
             // manifest (shared with `wamr serve`). The `ComponentCoresSource`'s
-            // lifetime must outlive `runComponent` because the mmapped
-            // (or, on a `-Djit=true` in-process JIT compile, heap-owned)
-            // `.cwasm` buffers it owns are borrowed by the `PrecompiledCore`
-            // slice handed to the instance loader.
+            // lifetime must outlive `runComponent` because its parsed modules,
+            // shared code mappings, or in-memory `.cwasm` buffers are borrowed
+            // by the `PrecompiledCore` slice handed to the instance loader.
             var loaded_manifest: ?ComponentCoresSource = null;
             defer if (loaded_manifest) |*lm| lm.deinit();
             const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
@@ -568,7 +603,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         return runAot(
             init.io,
             allocator,
-            compiled.cwasm,
+            .{ .bytes = compiled.cwasm },
             wasm_args.items,
             guest_environment.encoded.items,
             init.environ_map,
@@ -1793,7 +1828,7 @@ fn runInterpreterCore(
 fn runAot(
     io: std.Io,
     allocator: std.mem.Allocator,
-    data: []const u8,
+    source: wamr.aot_file_loader.Source,
     wasm_args: []const []const u8,
     guest_env: []const []const u8,
     host_env: *const std.process.Environ.Map,
@@ -1807,7 +1842,7 @@ fn runAot(
         return runAotReal(
             io,
             allocator,
-            data,
+            source,
             wasm_args,
             guest_env,
             host_env,
@@ -1826,7 +1861,7 @@ fn runAot(
 fn runAotReal(
     io: std.Io,
     allocator: std.mem.Allocator,
-    data: []const u8,
+    source: wamr.aot_file_loader.Source,
     wasm_args: []const []const u8,
     guest_env: []const []const u8,
     host_env: *const std.process.Environ.Map,
@@ -1836,7 +1871,6 @@ fn runAotReal(
     invoke_spec: ?cli_invoke.InvokeSpec,
     jit_tier_wasm: ?[]const u8,
 ) u8 {
-    const aot_loader = wamr.aot_loader;
     const aot_runtime = wamr.aot_runtime;
 
     // 1. Build the WasiCtx (args, env, preopens). Same lifetime model
@@ -1867,24 +1901,20 @@ fn runAotReal(
     }
 
     // 2. Load + instantiate the AOT image.
-    const aot_module = aot_loader.load(data, allocator) catch |err| {
+    var resolved = source.resolve(allocator) catch |err| {
         if (err == error.InvalidVersion)
             std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version})
         else
             std.debug.print("Error: failed to load AOT module: {}\n", .{err});
         return 1;
     };
-    // Mirror the load/unload pairing used by every other `aot_loader.load`
-    // call site in the repo (compiler/emit_aot.zig, tests/coldstart_test.zig,
-    // tests/aot_harness.zig). Without this, owned slices on `AotModule`
-    // leak (DebugAllocator prints to stderr on exit).
-    defer aot_loader.unload(&aot_module, allocator);
-
+    defer resolved.deinit();
+    const aot_module = resolved.module;
     const aot_fuel = sandbox.aotFuelBudget() catch {
         std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
         return 2;
     };
-    if (aot_fuel != null and aot_runtime.usesWasiThreads(&aot_module)) {
+    if (aot_fuel != null and aot_runtime.usesWasiThreads(aot_module)) {
         std.debug.print("error: --fuel is not supported for modules using wasi:threads (use --timeout instead)\n", .{});
         return 2;
     }
@@ -1901,7 +1931,7 @@ fn runAotReal(
         return 2;
     }
 
-    const aot_inst = aot_runtime.instantiateWithLimits(&aot_module, allocator, .{
+    const aot_inst = aot_runtime.instantiateWithLimits(aot_module, allocator, .{
         .max_memory_pages = sandbox.maxMemoryPages(),
         .max_table_elements = sandbox.max_table_elements,
     }) catch |err| {
@@ -1916,6 +1946,10 @@ fn runAotReal(
     defer aot_runtime.destroy(aot_inst);
     if (aot_runtime.firstUnresolvedImport(aot_inst)) |unresolved| return cli_imports.reportUnresolved(unresolved);
 
+    source.attachCode(aot_inst) catch |err| {
+        std.debug.print("Error: failed to attach AOT code mapping: {s}\n", .{@errorName(err)});
+        return 1;
+    };
     aot_runtime.mapCodeExecutable(aot_inst) catch |err| {
         const out_of_bounds = err == error.ElemSegmentOutOfBounds or err == error.DataSegmentOutOfBounds;
         std.debug.print("Error: failed to {s}: {}\n", .{ if (out_of_bounds) "instantiate AOT module" else "map code as executable", err });
@@ -1940,7 +1974,7 @@ fn runAotReal(
     defer manager.deinit();
     const manager_enabled =
         wamr.config.lib_wasi_threads and
-        aot_runtime.usesWasiThreads(&aot_module) and
+        aot_runtime.usesWasiThreads(aot_module) and
         benchmark_wasi_thread_manager_enabled;
     if (manager_enabled) {
         aot_runtime.prepareWasiThreads(aot_inst, &manager) catch |err| {
@@ -1979,7 +2013,7 @@ fn runAotReal(
     };
 
     if (invoke_spec) |spec| {
-        const rc = cli_invoke.executeAot(io, allocator, &aot_module, aot_inst, ctx, active_manager, &wd, spec);
+        const rc = cli_invoke.executeAot(io, allocator, aot_module, aot_inst, ctx, active_manager, &wd, spec);
         if (manager_enabled) {
             thread_group_ended = true;
             _ = endThreadGroup(&manager, ctx);
@@ -2090,6 +2124,7 @@ fn loadManifestErrorMessage(err: wamr.component_aot.LoadError) []const u8 {
         error.ComponentParseFailed => "manifest is valid but the component bytes failed to re-parse for nested-core resolution",
         error.CwasmReadFailed => "could not read a .cwasm artifact referenced from the manifest",
         error.CwasmHashMismatch => "a .cwasm artifact's contents differ from the manifest's recorded hash (tampered or partial write)",
+        error.CwasmHashInvalid => "a .cwasm artifact hash is not exactly 64 hexadecimal digits",
         error.OutOfMemory => "out of memory while loading the manifest",
     };
 }
@@ -2450,10 +2485,7 @@ test "loadComponentConfigStore: file-only loads flat JSON object (#583 B6)" {
     // `zig build test` step runs in — typically the repo root.
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const tmp_dir = cwd.openDir(io, ".zig-cache", .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const tmp_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const file_name = "wasi-config-test-store.json";
     var file = try tmp_dir.createFile(io, file_name, .{ .truncate = true });
     defer {
@@ -2481,10 +2513,7 @@ test "loadComponentConfigStore: file overrides env on duplicate key (#583 B6)" {
 
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const tmp_dir = cwd.openDir(io, ".zig-cache", .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const tmp_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const file_name = "wasi-config-test-override.json";
     var file = try tmp_dir.createFile(io, file_name, .{ .truncate = true });
     defer {
@@ -2513,10 +2542,7 @@ test "loadComponentConfigStore: rejects non-string values and non-object roots (
 
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const tmp_dir = cwd.openDir(io, ".zig-cache", .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const tmp_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
 
     // Non-string value (int).
     {

@@ -71,6 +71,8 @@ pub const interp = @import("runtime/interpreter/interp.zig");
 
 /// AOT binary loader.
 pub const aot_loader = @import("runtime/aot/loader.zig");
+/// On-disk AOT loader with shared anonymous executable code.
+pub const aot_file_loader = @import("runtime/aot/file_loader.zig");
 
 /// AOT runtime.
 pub const aot_runtime = @import("runtime/aot/runtime.zig");

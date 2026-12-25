@@ -168,17 +168,23 @@ pub fn unmapTracked(code: LazyCompiledFunc) void {
     JitCodeCache.unregister(code.size);
 }
 
-/// Code that an instance shares with its thread clones. The last one to release
-/// it unmaps it.
+/// Immutable code shared by thread clones and by separate instances of one
+/// loaded core. A code address therefore identifies code, not an instance.
+/// The last owner to release the mapping unmaps it.
 pub const SharedCodeMapping = struct {
     code: LazyCompiledFunc,
     allocator: std.mem.Allocator,
     references: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
 
     pub fn create(allocator: std.mem.Allocator, code: []const u8) TierCompileError!*SharedCodeMapping {
+        const mapped = try mapTrackedExecutableCode(code);
+        errdefer unmapTracked(mapped);
+        return adopt(allocator, mapped);
+    }
+
+    pub fn adopt(allocator: std.mem.Allocator, code: LazyCompiledFunc) error{OutOfMemory}!*SharedCodeMapping {
         const self = try allocator.create(SharedCodeMapping);
-        errdefer allocator.destroy(self);
-        self.* = .{ .code = try mapTrackedExecutableCode(code), .allocator = allocator };
+        self.* = .{ .code = code, .allocator = allocator };
         return self;
     }
 

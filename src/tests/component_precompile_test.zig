@@ -100,6 +100,8 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     const pcs = loaded.precompiledCores();
     try std.testing.expectEqual(@as(usize, 1), pcs.len);
     try std.testing.expectEqual(@as(u32, 0), pcs[0].module_idx);
+    const shared_code = pcs[0].loaded_module.?.code.?;
+    try std.testing.expectEqual(@as(usize, 1), shared_code.referenceCount());
     // v2 manifests stamp `core_wasm` for slice-identity matching
     // across the runtime's separate parse of `component_bytes`.
     try std.testing.expect(pcs[0].core_wasm != null);
@@ -122,6 +124,16 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     try std.testing.expectEqual(@as(usize, 1), inst.core_instances.len);
     try std.testing.expect(inst.core_instances[0].module_inst == null);
     const ai = inst.core_instances[0].aot_inst orelse return error.TestFailed;
+    try std.testing.expectEqual(@as(usize, 2), shared_code.referenceCount());
+
+    const inst2 = try instance.instantiateWithOptions(&component, allocator, .{
+        .precompiled_cores = pcs,
+    });
+    defer inst2.deinit();
+    const ai2 = inst2.core_instances[0].aot_inst orelse return error.TestFailed;
+    try std.testing.expectEqual(@as(usize, 3), shared_code.referenceCount());
+    try std.testing.expect(ai.module == ai2.module);
+    try std.testing.expectEqual(ai.code_base, ai2.code_base);
 
     const be = inst.core_instances[0].backend() orelse return error.TestFailed;
     const fn_idx = be.findExportFunc("add42") orelse return error.TestFailed;
@@ -140,6 +152,124 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     );
     try std.testing.expectEqual(@as(usize, 1), results.len);
     try std.testing.expectEqual(@as(i32, 142), results[0].i32);
+
+    const manifest_module = precomp.manifest.modules[0];
+    const bad_manifest = try std.fmt.allocPrint(
+        allocator,
+        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"sha256\":\"00\",\"core_sha256\":\"{s}\"}}]}}",
+        .{
+            precomp.manifest.version,
+            precomp.manifest.wamr_build_id,
+            precomp.manifest.component_sha256,
+            manifest_module.idx,
+            manifest_module.path,
+            manifest_module.core_sha256.?,
+        },
+    );
+    defer allocator.free(bad_manifest);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "component.cwasm.json",
+        .data = bad_manifest,
+    });
+    try std.testing.expectError(
+        error.CwasmHashInvalid,
+        component_aot.loadManifest(allocator, manifest_path, component_bytes),
+    );
+}
+
+fn call(ai: *aot_runtime_mod.AotInstance, name: []const u8, args: []const i32, comptime returns: bool) !i32 {
+    const function = aot_runtime_mod.findExportFunc(ai, name) orelse return error.TestFailed;
+    const params: [2]core_types.ValType = .{ .i32, .i32 };
+    var values: [2]core_types.Value = undefined;
+    for (args, values[0..args.len]) |arg, *value| value.* = .{ .i32 = arg };
+    var buffer: [1]aot_runtime_mod.ScalarResult = .{.{ .i32 = 0 }};
+    const types: []const core_types.ValType = if (returns) &.{.i32} else &.{};
+    const results = try aot_runtime_mod.callFuncScalar(ai, function, params[0..args.len], types, values[0..args.len], &buffer);
+    return if (returns) results[0].i32 else 0;
+}
+
+test "two instances of one core in a component keep their functions apart" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const component_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/regressions/shared-code/two-instances.wasm", allocator, .limited(1 << 20));
+    defer allocator.free(component_bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const manifest_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/component.cwasm.json", .{tmp.sub_path});
+    defer allocator.free(manifest_path);
+    var precomp = try component_aot_compile.precompileComponent(allocator, component_bytes, manifest_path, .{});
+    defer precomp.deinit();
+    var loaded = try component_aot.loadManifest(allocator, manifest_path, component_bytes);
+    defer loaded.deinit();
+    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    defer parse_arena.deinit();
+    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const inst = try instance.instantiateWithOptions(&component, allocator, .{ .precompiled_cores = loaded.precompiledCores() });
+    defer inst.deinit();
+
+    var pair: [2]*aot_runtime_mod.AotInstance = undefined;
+    var found: usize = 0;
+    for (inst.core_instances) |entry| {
+        const ai = entry.aot_inst orelse continue;
+        if (aot_runtime_mod.findExportFunc(ai, "copy") == null) continue;
+        pair[found] = ai;
+        found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), found);
+    for (pair, [_]i32{ 5, 7 }, [_]i32{ 116, 229 }) |ai, stored, expected| {
+        _ = try call(ai, "init", &.{stored}, false);
+        try std.testing.expectEqual(expected, try call(ai, "own", &.{}, true));
+    }
+    // Each stores its function; the other one copies the entry.
+    const table = pair[0].tables[0];
+    for (pair, [_]*aot_runtime_mod.AotInstance{ pair[1], pair[0] }, [_]i32{ 0, 2 }) |owner, copier, slot| {
+        _ = try call(owner, "put", &.{slot}, false);
+        _ = try call(copier, "copy", &.{ slot, slot + 1 }, false);
+        for (table.elements[@intCast(slot)..][0..2]) |element|
+            try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(owner)), element.aot_inst);
+    }
+}
+
+test "an instance whose segments failed keeps its functions apart from a later instance of its core" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const component_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/regressions/shared-code/failed-instance.wasm", allocator, .limited(1 << 20));
+    defer allocator.free(component_bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const manifest_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/component.cwasm.json", .{tmp.sub_path});
+    defer allocator.free(manifest_path);
+    var precomp = try component_aot_compile.precompileComponent(allocator, component_bytes, manifest_path, .{});
+    defer precomp.deinit();
+    var loaded = try component_aot.loadManifest(allocator, manifest_path, component_bytes);
+    defer loaded.deinit();
+    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    defer parse_arena.deinit();
+    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    // Without `aot_only`, a core whose active segments fail is kept, and instantiation goes on.
+    const inst = try instance.instantiateWithOptions(&component, allocator, .{
+        .precompiled_cores = loaded.precompiledCores(),
+        .aot_only = false,
+    });
+    defer inst.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), inst.failed_core_instances.items.len);
+    const first = inst.failed_core_instances.items[0].aot_inst orelse return error.TestFailed;
+    var found: ?*aot_runtime_mod.AotInstance = null;
+    for (inst.core_instances) |entry| {
+        const ai = entry.aot_inst orelse continue;
+        if (aot_runtime_mod.findExportFunc(ai, "copy") != null) found = ai;
+    }
+    const second = found orelse return error.TestFailed;
+    try std.testing.expect(second.code_base != first.code_base);
+
+    const table = second.tables[0];
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(first)), table.elements[0].aot_inst);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(second)), table.elements[1].aot_inst);
+    _ = try call(second, "copy", &.{ 0, 3 }, false);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(first)), table.elements[3].aot_inst);
 }
 
 test "#979 component AOT core compile preserves mixed data segment indices" {

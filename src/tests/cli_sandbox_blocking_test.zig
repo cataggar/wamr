@@ -266,7 +266,7 @@ test "sandbox: --timeout interrupts blocking WASI poll_oneoff clock sleep prompt
         f.close(io);
     }
 
-    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_bytes = try buildPollOneoffSleepModule(testing.allocator);
     defer testing.allocator.free(wasm_bytes);
 
@@ -377,7 +377,7 @@ test "wasi-threads sandbox: _start spawns spinning worker and returns under --ti
         f.close(io);
     }
 
-    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_bytes = try buildSpawnSpinAndReturnModule(testing.allocator);
     defer testing.allocator.free(wasm_bytes);
 
@@ -502,7 +502,7 @@ test "sandbox: --timeout interrupts blocking fd_read(0) on idle stdin pipe" {
         f.close(io);
     }
 
-    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_bytes = try buildStdinReadModule(testing.allocator);
     defer testing.allocator.free(wasm_bytes);
 
@@ -647,7 +647,7 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
         f.close(io);
     }
 
-    const cache_dir = cwd.openDir(io, ".zig-cache", .{}) catch return error.SkipZigTest;
+    const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
     const has_aot = wamr.config.aot and can_exec_aot;
     if (!can_run_core_wasm and !has_aot) return;

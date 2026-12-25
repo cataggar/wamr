@@ -186,6 +186,7 @@ test "nonblocking Preview 1 pipes preserve bytes and host flags" {
     const write_wasm = fixture_dir ++ "write.wasm";
     const read_wasm = fixture_dir ++ "read.wasm";
     const flags_wasm = fixture_dir ++ "flags.wasm";
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache");
     const write_aot = ".zig-cache/pipe-nonblock-write.cwasm";
     const read_aot = ".zig-cache/pipe-nonblock-read.cwasm";
     const flags_aot = ".zig-cache/pipe-nonblock-flags.cwasm";
@@ -229,6 +230,7 @@ test "timeout interrupts blocking fd_write on a nonblocking host pipe" {
     if (!can_run_core_wasm and !has_aot) return;
 
     const wasm_path = fixture_dir ++ "timeout-write.wasm";
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache");
     const aot_path = ".zig-cache/pipe-timeout-write.cwasm";
     const target = if (can_run_core_wasm) wasm_path else blk: {
         const result = try runBin(

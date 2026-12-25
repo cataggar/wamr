@@ -37,6 +37,7 @@ const testing = std.testing;
 
 const wamr = @import("wamr");
 const aot_loader = wamr.aot_loader;
+const aot_file_loader = wamr.aot_file_loader;
 const aot_runtime = wamr.aot_runtime;
 
 const coldstart_options = @import("coldstart_options");
@@ -143,6 +144,40 @@ fn runOneCwasm(allocator: std.mem.Allocator) !void {
     const func_idx = aot_runtime.findExportFunc(aot_inst, "_start") orelse
         return error.FunctionNotFound;
     try aot_runtime.callFunc(aot_inst, func_idx, void);
+}
+
+test "on-disk AOT module executes after its path is replaced" {
+    if (!aot_supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "noop.cwasm", .data = NOOP_CWASM });
+    var loaded = try aot_file_loader.loadFromDir(
+        std.testing.io,
+        tmp.dir,
+        "noop.cwasm",
+        std.testing.allocator,
+        .{},
+    );
+    defer loaded.deinit();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "replacement", .data = "not native code" });
+    try tmp.dir.deleteFile(std.testing.io, "noop.cwasm");
+    try tmp.dir.rename("replacement", tmp.dir, "noop.cwasm", std.testing.io);
+
+    const first = try aot_runtime.instantiate(&loaded.module, std.testing.allocator);
+    defer aot_runtime.destroy(first);
+    try aot_runtime.attachCodeMapping(first, loaded.code.?);
+    try aot_runtime.mapCodeExecutable(first);
+
+    const second = try aot_runtime.instantiate(&loaded.module, std.testing.allocator);
+    defer aot_runtime.destroy(second);
+    try aot_runtime.attachCodeMapping(second, loaded.code.?);
+    try aot_runtime.mapCodeExecutable(second);
+
+    try std.testing.expect(first.module == second.module);
+    try std.testing.expectEqual(first.code_base, second.code_base);
+    const func_idx = aot_runtime.findExportFunc(first, "_start") orelse return error.FunctionNotFound;
+    try aot_runtime.callFunc(first, func_idx, void);
+    try aot_runtime.callFunc(second, func_idx, void);
 }
 
 /// Run `runOne` `SAMPLES` times under `clock_gettime(MONOTONIC)`,
