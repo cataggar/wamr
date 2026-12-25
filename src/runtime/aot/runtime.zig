@@ -1790,8 +1790,8 @@ pub fn tableGrowHelper(vmctx: *VmCtx, init_val: i64, delta: i32, table_idx: u32)
     const old_size = shared.native_backing.len;
     if (shared.type_backing.len != old_size or shared.elements.len != old_size)
         return -1;
-    if (old_size > std.math.maxInt(u32)) return -1;
-    if (delta_u == 0) return @intCast(old_size);
+    const result: i32 = @bitCast(std.math.cast(u32, old_size) orelse return -1);
+    if (delta_u == 0) return result;
     const ref = fill_ref.?;
     const new_size_u64 = @as(u64, old_size) + @as(u64, delta_u);
     const max_cap = shared.effectiveMaxElements();
@@ -1838,7 +1838,7 @@ pub fn tableGrowHelper(vmctx: *VmCtx, init_val: i64, delta: i32, table_idx: u32)
     } else {
         refreshVmCtxTable(inst, table_idx, shared);
     }
-    return @intCast(old_size);
+    return result;
 }
 
 /// Host helper invoked from AOT-compiled `table.init` sites.
@@ -4957,12 +4957,11 @@ fn allocateOneMemory(mem_type: types.MemoryType, allocator: std.mem.Allocator, m
             return error.OutOfMemory;
     }
 
-    if (max_memory_pages) |cap| {
-        if (mem_type.limits.min > cap) return error.MemoryLimitExceeded;
-    }
-    const page_cap: u64 = if (max_memory_pages) |cap| @min(@as(u64, cap), 65536) else 65536;
-    const initial_pages: u32 = @intCast(@min(mem_type.limits.min, page_cap));
-    const max_pages: u32 = @intCast(@min(mem_type.limits.max orelse 65536, page_cap));
+    const type_cap = @import("../common/memory_limits.zig").maxPages(mem_type);
+    const page_cap = @min(max_memory_pages orelse type_cap, type_cap);
+    if (mem_type.limits.min > page_cap) return error.MemoryLimitExceeded;
+    const initial_pages: u32 = @intCast(mem_type.limits.min);
+    const max_pages: u32 = @intCast(@min(mem_type.limits.max orelse page_cap, page_cap));
 
     // Prefer stable-address backing on platforms that support it (#752).
     // Reserving `max_pages * 64 KiB` of virtual address space up front

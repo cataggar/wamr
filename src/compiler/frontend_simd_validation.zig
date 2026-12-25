@@ -4,6 +4,7 @@ const types = @import("../runtime/common/types.zig");
 const opcode = @import("../runtime/interpreter/opcode.zig");
 const leb128 = @import("../shared/utils/leb128.zig");
 const control = @import("control.zig");
+const frontend_index = @import("frontend_index.zig");
 
 const SimdOpcode = opcode.SimdOpcode;
 
@@ -15,15 +16,18 @@ pub const LowerError = control.Error || error{
 
 pub const MemArg = struct {
     alignment: u32,
-    offset: u32,
-    memory_idx: u32,
+    offset: u64,
 };
 
 pub fn readU32(code: []const u8, ip: *usize) LowerError!u32 {
-    return @intCast(try readUnsigned(u32, code, ip));
+    return readUnsigned(u32, code, ip);
 }
 
-fn readUnsigned(comptime T: type, code: []const u8, ip: *usize) LowerError!u64 {
+fn readU64(code: []const u8, ip: *usize) LowerError!u64 {
+    return readUnsigned(u64, code, ip);
+}
+
+fn readUnsigned(comptime T: type, code: []const u8, ip: *usize) LowerError!T {
     if (ip.* > code.len) return error.InvalidBytecode;
     const result = leb128.readUnsigned(T, code[ip.*..]) catch return error.InvalidBytecode;
     ip.* += result.bytes_read;
@@ -36,13 +40,8 @@ pub fn readMemArg(code: []const u8, ip: *usize, sub: u32) LowerError!MemArg {
     const alignment = raw_align & 0x3F;
     if (alignment > (opcode.simdMemoryNaturalAlignment(sub) orelse return error.InvalidBytecode))
         return error.InvalidBytecode;
-    var memory_idx: u32 = 0;
-    if ((raw_align & 0x40) != 0) {
-        memory_idx = try readU32(code, ip);
-        if (memory_idx != 0) return error.UnsupportedOpcode;
-    }
-    const offset = std.math.cast(u32, try readUnsigned(u64, code, ip)) orelse return error.UnsupportedOpcode;
-    return .{ .alignment = alignment, .offset = offset, .memory_idx = memory_idx };
+    if ((raw_align & 0x40) != 0) try frontend_index.readMemoryIndex(code, ip);
+    return .{ .alignment = alignment, .offset = try readU64(code, ip) };
 }
 
 pub fn readByte(code: []const u8, ip: *usize) LowerError!u8 {
@@ -162,17 +161,15 @@ pub fn expectOperands(
     }
 }
 
-pub fn memoryAddressType(wasm_module: *const types.WasmModule, idx: u32) ir.IrType {
-    if (idx < wasm_module.import_memory_count) {
-        var memory_idx: u32 = 0;
-        for (wasm_module.imports) |imp| {
-            if (imp.kind != .memory) continue;
-            if (memory_idx == idx) return if (imp.memory_type) |mt| (if (mt.is_memory64) .i64 else .i32) else .i32;
-            memory_idx += 1;
-        }
-        return .i32;
-    }
-    const local_idx = idx - wasm_module.import_memory_count;
-    if (local_idx < wasm_module.memories.len and wasm_module.memories[local_idx].is_memory64) return .i64;
-    return .i32;
+/// Pop the base of a memory access and add the static offset in `memarg`.
+pub fn popAddress(
+    ir_func: *ir.IrFunction,
+    current_block: ir.BlockId,
+    stack: *std.ArrayList(ir.VReg),
+    wasm_module: *const types.WasmModule,
+    memarg: MemArg,
+) LowerError!frontend_index.Address {
+    const indices: frontend_index.Lowering = .init(ir_func, &current_block, wasm_module);
+    const base = try popExpect(ir_func, current_block, stack, if (indices.memory64) .i64 else .i32);
+    return indices.address(base, memarg.offset);
 }

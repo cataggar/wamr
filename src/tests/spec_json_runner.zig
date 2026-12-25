@@ -699,6 +699,11 @@ fn buildImportContext(
     };
 }
 
+/// Only this kind of trap is told apart, because engines word the others differently.
+fn expectsMisalignment(text: ?[]const u8) bool {
+    return std.mem.startsWith(u8, text orelse "", "unaligned atomic");
+}
+
 fn freeImportContext(ctx: instance_mod.ImportContext, allocator: std.mem.Allocator) void {
     for (ctx.memories) |m| @constCast(m).release(allocator);
     if (ctx.memories.len > 0) allocator.free(ctx.memories);
@@ -1439,8 +1444,10 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
             if (inst.call(field, args)) |results| {
                 allocator.free(results);
                 result.failed += 1; // should have trapped
-            } else |_| {
-                result.passed += 1; // trap expected
+            } else |err| {
+                const as_expected = expectsMisalignment(cmd.text) == std.mem.eql(u8, @errorName(err), "UnalignedAtomicAccess");
+                if (!as_expected) std.debug.print("  FAIL {s} line {d}: {s} trapped with {t}, expected: {?s}\n", .{ cmd.type, cmd.line, field, err, cmd.text });
+                (if (as_expected) &result.passed else &result.failed).* += 1;
             }
         } else if (std.mem.eql(u8, cmd.type, "assert_invalid") or
             std.mem.eql(u8, cmd.type, "assert_malformed"))
@@ -2270,7 +2277,12 @@ fn runSpecTestFileAot(
                 std.debug.print("  FAIL aot {s} line {d}: {s} returned normally (expected trap)\n", .{ cmd.type, cmd.line, field });
                 result.failed += 1;
             } else |err| switch (err) {
-                error.WasmTrap => result.passed += 1,
+                error.WasmTrap => {
+                    const reason = aot_runtime.lastTrapReason(h.inst);
+                    const as_expected = expectsMisalignment(cmd.text) == (reason == .unaligned_atomic);
+                    if (!as_expected) std.debug.print("  FAIL aot {s} line {d}: {s} trapped with {t}, expected: {?s}\n", .{ cmd.type, cmd.line, field, reason, cmd.text });
+                    (if (as_expected) &result.passed else &result.failed).* += 1;
+                },
                 error.UnsupportedSignature, error.InvalidArgType, error.ArgCountMismatch => {
                     recordSkip("bad_sig");
                     result.skipped += 1;

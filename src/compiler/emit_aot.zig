@@ -105,6 +105,7 @@ pub const ImportEntry = struct {
     table_elem_type: types.ValType = .funcref,
     table_min: u32 = 0,
     table_max: ?u32 = null,
+    table_is64: bool = false,
     memory_min: u32 = 0,
     memory_max: ?u32 = null,
     memory_is64: bool = false,
@@ -121,12 +122,14 @@ pub const MemoryEntry = struct {
     min_pages: u32,
     max_pages: ?u32,
     is_shared: bool = false,
+    is_memory64: bool = false,
 };
 
 pub const TableEntry = struct {
     elem_type: types.ValType,
     min: u32,
     max: ?u32,
+    is_table64: bool = false,
     /// The function that every element refers to at first; none if they are null.
     initial_function: ?u32 = null,
 };
@@ -288,12 +291,8 @@ pub fn emit(
                     .table => {
                         try tmp.append(allocator, @backingInt(imp.table_elem_type));
                         try appendU32Le(&tmp, allocator, imp.table_min);
-                        if (imp.table_max) |max| {
-                            try tmp.append(allocator, 1);
-                            try appendU32Le(&tmp, allocator, max);
-                        } else {
-                            try tmp.append(allocator, 0);
-                        }
+                        try tmp.append(allocator, @as(u8, @intFromBool(imp.table_max != null)) | @as(u8, if (imp.table_is64) 4 else 0));
+                        if (imp.table_max) |max| try appendU32Le(&tmp, allocator, max);
                     },
                     .memory => {
                         try appendU32Le(&tmp, allocator, imp.memory_min);
@@ -336,7 +335,7 @@ pub fn emit(
                 } else {
                     try tmp.append(allocator, 0);
                 }
-                try tmp.append(allocator, if (mem.is_shared) 1 else 0);
+                try tmp.append(allocator, @as(u8, @intFromBool(mem.is_shared)) | @as(u8, @intFromBool(mem.is_memory64)) << 1);
             }
             try emitSection(allocator, &buf, 9, tmp.items);
         }
@@ -406,11 +405,10 @@ pub fn emit(
 
     // Section 15: locally-defined tables (#681). Wire format mirrors the
     // imported-table tail in section 8, with an initial value:
-    //   elem_type (u8), min (u32 LE), flags (u8: 1 max, 2 initial function),
-    //   max (u32 LE if flagged), initial function (u32 LE if flagged).
-    // The other TableType fields (`elem_tidx`, `is_table64`) are
-    // intentionally not round-tripped — imported tables don't carry them
-    // either, and the AOT runtime ignores them when allocating tables.
+    //   elem_type (u8), min (u32 LE), flags (u8: 1 max, 2 initial function,
+    //   4 table64), max (u32 LE if flagged), initial function (u32 LE if flagged).
+    // `elem_tidx` is intentionally not round-tripped — imported tables don't
+    // carry it either, and the AOT runtime ignores it when allocating tables.
     if (tables) |tbl_list| {
         if (tbl_list.len > 0) {
             var tmp: std.ArrayList(u8) = .empty;
@@ -419,7 +417,7 @@ pub fn emit(
             for (tbl_list) |t| {
                 try tmp.append(allocator, @backingInt(t.elem_type));
                 try appendU32Le(&tmp, allocator, t.min);
-                try tmp.append(allocator, @as(u8, @intFromBool(t.max != null)) | @as(u8, if (t.initial_function != null) 2 else 0));
+                try tmp.append(allocator, @as(u8, @intFromBool(t.max != null)) | @as(u8, if (t.initial_function != null) 2 else 0) | @as(u8, if (t.is_table64) 4 else 0));
                 if (t.max) |max| try appendU32Le(&tmp, allocator, max);
                 if (t.initial_function) |index| try appendU32Le(&tmp, allocator, index);
             }
@@ -712,7 +710,7 @@ test "emit: import section round-trip" {
 
     const import_entries = [_]ImportEntry{
         .{ .module_name = "wasi_snapshot_preview1", .field_name = "fd_write", .kind = .function, .func_type_idx = 0 },
-        .{ .module_name = "env", .field_name = "tbl", .kind = .table, .table_elem_type = .funcref, .table_min = 8, .table_max = 8 },
+        .{ .module_name = "env", .field_name = "tbl", .kind = .table, .table_elem_type = .funcref, .table_min = 8, .table_max = 8, .table_is64 = true },
         .{ .module_name = "wasi_snapshot_preview1", .field_name = "clock_time_get", .kind = .function, .func_type_idx = 1 },
         .{ .module_name = "env", .field_name = "shared_mem", .kind = .memory, .memory_min = 1, .memory_max = 8, .memory_shared = true },
     };
@@ -732,6 +730,7 @@ test "emit: import section round-trip" {
     try std.testing.expect(std.mem.eql(u8, module.imported_tables[0].module_name, "env"));
     try std.testing.expect(std.mem.eql(u8, module.imported_tables[0].name, "tbl"));
     try std.testing.expectEqual(types.ValType.funcref, module.imported_tables[0].elem_type);
+    try std.testing.expect(module.imported_tables[0].is64);
     try std.testing.expectEqual(@as(u32, 8), module.imported_tables[0].min);
     try std.testing.expectEqual(@as(?u32, 8), module.imported_tables[0].max);
     try std.testing.expectEqual(@as(usize, 1), module.imported_memories.len);
@@ -746,6 +745,7 @@ test "emit: memory section round-trip" {
     const mem_entries = [_]MemoryEntry{
         .{ .min_pages = 2, .max_pages = null },
         .{ .min_pages = 1, .max_pages = 256, .is_shared = true },
+        .{ .min_pages = 1, .max_pages = null, .is_memory64 = true },
     };
     const data = try emit(allocator, &.{}, &.{}, &.{}, .{}, null, null, &mem_entries, null, null, null, null, null, null, null, null);
     defer allocator.free(data);
@@ -753,12 +753,15 @@ test "emit: memory section round-trip" {
     const module = try aot_loader.load(data, allocator);
     defer aot_loader.unload(&module, allocator);
 
-    try std.testing.expectEqual(@as(usize, 2), module.memories.len);
+    try std.testing.expectEqual(@as(usize, 3), module.memories.len);
     try std.testing.expectEqual(@as(u64, 2), module.memories[0].limits.min);
     try std.testing.expect(module.memories[0].limits.max == null);
     try std.testing.expectEqual(@as(u64, 1), module.memories[1].limits.min);
     try std.testing.expectEqual(@as(u64, 256), module.memories[1].limits.max.?);
     try std.testing.expect(module.memories[1].is_shared);
+    try std.testing.expect(!module.memories[1].is_memory64);
+    try std.testing.expect(module.memories[2].is_memory64);
+    try std.testing.expect(!module.memories[2].is_shared);
 }
 
 test "emit: locally-defined table section round-trip (#681)" {
@@ -768,6 +771,7 @@ test "emit: locally-defined table section round-trip (#681)" {
     const tbl_entries = [_]TableEntry{
         .{ .elem_type = .funcref, .min = 1, .max = null },
         .{ .elem_type = .funcref, .min = 2, .max = 10 },
+        .{ .elem_type = .funcref, .min = 3, .max = null, .is_table64 = true, .initial_function = 9 },
     };
     const data = try emit(allocator, &.{}, &.{}, &.{}, .{}, null, null, null, null, null, null, null, null, null, &tbl_entries, null);
     defer allocator.free(data);
@@ -775,13 +779,16 @@ test "emit: locally-defined table section round-trip (#681)" {
     const module = try aot_loader.load(data, allocator);
     defer aot_loader.unload(&module, allocator);
 
-    try std.testing.expectEqual(@as(usize, 2), module.tables.len);
+    try std.testing.expectEqual(@as(usize, 3), module.tables.len);
     try std.testing.expectEqual(types.ValType.funcref, module.tables[0].elem_type);
     try std.testing.expectEqual(@as(u64, 1), module.tables[0].limits.min);
     try std.testing.expect(module.tables[0].limits.max == null);
     try std.testing.expectEqual(types.ValType.funcref, module.tables[1].elem_type);
     try std.testing.expectEqual(@as(u64, 2), module.tables[1].limits.min);
     try std.testing.expectEqual(@as(u64, 10), module.tables[1].limits.max.?);
+    try std.testing.expect(!module.tables[1].is_table64);
+    try std.testing.expect(module.tables[2].is_table64);
+    try std.testing.expectEqual(9, module.tables[2].init_expr.?.ref_func);
 }
 
 test "emit: v128 global init payload round-trip" {

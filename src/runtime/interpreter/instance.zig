@@ -566,13 +566,11 @@ fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocato
         if (max_memory_pages) |cap| {
             if (mem_type.limits.min > cap) return error.MemoryLimitExceeded;
         }
-        if (mem_type.limits.min > types.MemoryInstance.max_addressable_pages)
+        const type_cap = @import("../common/memory_limits.zig").maxPages(mem_type);
+        if (mem_type.limits.min > type_cap)
             return error.MemoryAllocationFailed;
         const min_pages: u32 = @intCast(mem_type.limits.min);
-        const host_cap: u64 = if (max_memory_pages) |cap|
-            @min(@as(u64, cap), types.MemoryInstance.max_addressable_pages)
-        else
-            types.MemoryInstance.max_addressable_pages;
+        const host_cap: u64 = @min(max_memory_pages orelse type_cap, type_cap);
         const max_pages: u32 = @intCast(@min(
             mem_type.limits.max orelse 65536,
             host_cap,

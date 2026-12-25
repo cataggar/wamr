@@ -588,6 +588,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
                     .table_elem_type = table_type.elem_type,
                     .table_min = std.math.lossyCast(u32, table_type.limits.min),
                     .table_max = if (table_type.limits.max) |m| std.math.lossyCast(u32, m) else null,
+                    .table_is64 = table_type.is_table64,
                 });
             },
             .memory => {
@@ -645,6 +646,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             .min_pages = std.math.lossyCast(u32, mem.limits.min),
             .max_pages = if (mem.limits.max) |m| std.math.lossyCast(u32, m) else null,
             .is_shared = mem.is_shared,
+            .is_memory64 = mem.is_memory64,
         });
     }
 
@@ -666,6 +668,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             .elem_type = t.elem_type,
             .min = std.math.lossyCast(u32, t.limits.min),
             .max = if (t.limits.max) |m| std.math.lossyCast(u32, m) else null,
+            .is_table64 = t.is_table64,
             .initial_function = initial_function,
         });
     }

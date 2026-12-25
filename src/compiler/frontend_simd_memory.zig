@@ -18,12 +18,12 @@ pub fn lower(
     switch (simd_op) {
         .v128_load => {
             const memarg = try validation.readMemArg(code, ip, sub);
-            const base = try validation.popExpect(ir_func, current_block, vreg_stack, validation.memoryAddressType(wasm_module, memarg.memory_idx));
+            const addr = try validation.popAddress(ir_func, current_block, vreg_stack, wasm_module, memarg);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_load = .{
-                    .base = base,
-                    .offset = memarg.offset,
+                    .base = addr.base,
+                    .offset = addr.offset,
                     .alignment = memarg.alignment,
                 } },
                 .dest = dest,
@@ -39,7 +39,7 @@ pub fn lower(
         .v128_load32x2_u,
         => {
             const memarg = try validation.readMemArg(code, ip, sub);
-            const base = try validation.popExpect(ir_func, current_block, vreg_stack, validation.memoryAddressType(wasm_module, memarg.memory_idx));
+            const addr = try validation.popAddress(ir_func, current_block, vreg_stack, wasm_module, memarg);
             const dest = ir_func.newVReg();
             const src_width: ir.Inst.V128LoadExtendWidth = switch (simd_op) {
                 .v128_load8x8_s, .v128_load8x8_u => .i8x8,
@@ -56,8 +56,8 @@ pub fn lower(
                 .op = .{ .v128_load_extend = .{
                     .src_width = src_width,
                     .sign = sign,
-                    .base = base,
-                    .offset = memarg.offset,
+                    .base = addr.base,
+                    .offset = addr.offset,
                     .alignment = memarg.alignment,
                 } },
                 .dest = dest,
@@ -71,7 +71,7 @@ pub fn lower(
         .v128_load64_splat,
         => {
             const memarg = try validation.readMemArg(code, ip, sub);
-            const base = try validation.popExpect(ir_func, current_block, vreg_stack, validation.memoryAddressType(wasm_module, memarg.memory_idx));
+            const addr = try validation.popAddress(ir_func, current_block, vreg_stack, wasm_module, memarg);
             const dest = ir_func.newVReg();
             const width: ir.Inst.V128LoadSplatWidth = switch (simd_op) {
                 .v128_load8_splat => .i8x16,
@@ -83,8 +83,8 @@ pub fn lower(
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_load_splat = .{
                     .width = width,
-                    .base = base,
-                    .offset = memarg.offset,
+                    .base = addr.base,
+                    .offset = addr.offset,
                     .alignment = memarg.alignment,
                 } },
                 .dest = dest,
@@ -96,7 +96,7 @@ pub fn lower(
         .v128_load64_zero,
         => {
             const memarg = try validation.readMemArg(code, ip, sub);
-            const base = try validation.popExpect(ir_func, current_block, vreg_stack, validation.memoryAddressType(wasm_module, memarg.memory_idx));
+            const addr = try validation.popAddress(ir_func, current_block, vreg_stack, wasm_module, memarg);
             const dest = ir_func.newVReg();
             const width: ir.Inst.V128LoadZeroWidth = switch (simd_op) {
                 .v128_load32_zero => .i32,
@@ -106,8 +106,8 @@ pub fn lower(
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_load_zero = .{
                     .width = width,
-                    .base = base,
-                    .offset = memarg.offset,
+                    .base = addr.base,
+                    .offset = addr.offset,
                     .alignment = memarg.alignment,
                 } },
                 .dest = dest,
@@ -131,13 +131,13 @@ pub fn lower(
             };
             if (lane >= width.laneCount()) return error.InvalidBytecode;
             const vector = try validation.popExpect(ir_func, current_block, vreg_stack, .v128);
-            const base = try validation.popExpect(ir_func, current_block, vreg_stack, validation.memoryAddressType(wasm_module, memarg.memory_idx));
+            const addr = try validation.popAddress(ir_func, current_block, vreg_stack, wasm_module, memarg);
             const dest = ir_func.newVReg();
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_load_lane = .{
                     .width = width,
-                    .base = base,
-                    .offset = memarg.offset,
+                    .base = addr.base,
+                    .offset = addr.offset,
                     .alignment = memarg.alignment,
                     .vector = vector,
                     .lane = lane,
@@ -150,11 +150,11 @@ pub fn lower(
         .v128_store => {
             const memarg = try validation.readMemArg(code, ip, sub);
             const value = try validation.popExpect(ir_func, current_block, vreg_stack, .v128);
-            const base = try validation.popExpect(ir_func, current_block, vreg_stack, validation.memoryAddressType(wasm_module, memarg.memory_idx));
+            const addr = try validation.popAddress(ir_func, current_block, vreg_stack, wasm_module, memarg);
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_store = .{
-                    .base = base,
-                    .offset = memarg.offset,
+                    .base = addr.base,
+                    .offset = addr.offset,
                     .alignment = memarg.alignment,
                     .val = value,
                 } },
@@ -176,12 +176,12 @@ pub fn lower(
             };
             if (lane >= width.laneCount()) return error.InvalidBytecode;
             const vector = try validation.popExpect(ir_func, current_block, vreg_stack, .v128);
-            const base = try validation.popExpect(ir_func, current_block, vreg_stack, validation.memoryAddressType(wasm_module, memarg.memory_idx));
+            const addr = try validation.popAddress(ir_func, current_block, vreg_stack, wasm_module, memarg);
             try ir_func.getBlock(current_block).append(.{
                 .op = .{ .v128_store_lane = .{
                     .width = width,
-                    .base = base,
-                    .offset = memarg.offset,
+                    .base = addr.base,
+                    .offset = addr.offset,
                     .alignment = memarg.alignment,
                     .vector = vector,
                     .lane = lane,

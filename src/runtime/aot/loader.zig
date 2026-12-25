@@ -78,9 +78,10 @@ pub const ImportedTableDesc = struct {
     elem_type: types.ValType,
     min: u32,
     max: ?u32,
+    is64: bool = false,
 
     pub fn tableType(self: ImportedTableDesc) types.TableType {
-        return .{ .elem_type = self.elem_type, .limits = .{ .min = self.min, .max = if (self.max) |max| max else null } };
+        return .{ .elem_type = self.elem_type, .limits = .{ .min = self.min, .max = if (self.max) |max| max else null }, .is_table64 = self.is64 };
     }
 };
 
@@ -584,14 +585,16 @@ fn parseImportSection(reader: *BinaryReader, module: *AotModule, allocator: std.
             .table => {
                 const elem_type = try reader.readEnum(types.ValType);
                 const min = try reader.readU32Le();
-                const has_max = try reader.readByte();
-                const max: ?u32 = if (has_max != 0) try reader.readU32Le() else null;
+                const flags = try reader.readByte();
+                if (flags & ~@as(u8, 5) != 0) return error.InvalidSection;
+                const max: ?u32 = if (flags & 1 != 0) try reader.readU32Le() else null;
                 table_descs.append(allocator, .{
                     .module_name = mod_name,
                     .name = field_name,
                     .elem_type = elem_type,
                     .min = min,
                     .max = max,
+                    .is64 = flags & 4 != 0,
                 }) catch return error.OutOfMemory;
             },
             .memory => {
@@ -654,11 +657,12 @@ fn parseTableSection(reader: *BinaryReader, module: *AotModule, allocator: std.m
         const elem_type = try reader.readEnum(types.ValType);
         const min = try reader.readU32Le();
         const flags = try reader.readByte();
-        if (flags > 3) return error.InvalidSection;
+        if (flags > 7) return error.InvalidSection;
         const max: ?u64 = if (flags & 1 != 0) @as(u64, try reader.readU32Le()) else null;
         table.* = .{
             .elem_type = elem_type,
             .limits = .{ .min = min, .max = max },
+            .is_table64 = flags & 4 != 0,
             .init_expr = if (flags & 2 != 0) .{ .ref_func = try reader.readU32Le() } else null,
         };
     }
@@ -671,10 +675,12 @@ fn parseMemorySection(reader: *BinaryReader, module: *AotModule, allocator: std.
         const min_pages = try reader.readU32Le();
         const has_max = try reader.readByte();
         const max_pages: ?u64 = if (has_max != 0) @as(u64, try reader.readU32Le()) else null;
-        const is_shared = (try reader.readByte()) != 0;
+        const flags = try reader.readByte();
+        if (flags > 3) return error.InvalidSection;
         memory.* = .{
             .limits = .{ .min = min_pages, .max = max_pages },
-            .is_shared = is_shared,
+            .is_shared = flags & 1 != 0,
+            .is_memory64 = flags & 2 != 0,
         };
     }
     module.memories = mem_types;
