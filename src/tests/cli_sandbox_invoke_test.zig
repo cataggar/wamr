@@ -868,6 +868,38 @@ test "cli e2e: wamrc serve reports an option without its value" {
     }
 }
 
+test "cli e2e: a component opens and drops more files than the host allows at once" {
+    if (comptime !(wamr.config.aot and can_exec_aot) or builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const component = "tests/regressions/resource-release/files.wasm";
+    const output = ".zig-cache/cli-resource-release";
+    cwd.createDirPath(io, output ++ "/files") catch return error.SkipZigTest;
+    defer cwd.deleteTree(io, output) catch {};
+    for ([_][]const u8{ "first", "second" }) |name| {
+        var path: [64]u8 = undefined;
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, output ++ "/files/{s}", .{name}), .data = name });
+    }
+
+    const limited = [_][]const u8{ "sh", "-c", "ulimit -n 64 && exec \"$@\"", "sh" };
+    const commands = [_][]const []const u8{
+        &limited ++ .{ wamrc_bin, "run", "-o", output ++ "/files.cwasm", component, "--map-dir", output ++ "/files::/" },
+        &limited ++ .{ wamr_bin, "run", "--map-dir", output ++ "/files::/", component },
+    };
+    for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+        errdefer std.debug.print("{s} {s}\n", .{ argv[4], argv[5] });
+        var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore });
+        errdefer child.kill(io);
+        // The exit code is 0, or the step that went wrong.
+        try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = 0 }), try child.wait(io));
+    }
+}
+
 test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, and atomic.wait timeout" {
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -1347,6 +1379,40 @@ test "cli e2e: an unresolved import in a component traps" {
             try testing.expect(std.mem.indexOfScalar(u8, r.stderr, 0x1b) == null);
             // No false alarm about a damaged stack.
             try testing.expect(std.mem.indexOf(u8, r.stderr, "trap decoder") == null);
+        }
+    }
+}
+
+test "cli e2e: a component owns the error of a failed write" {
+    if (comptime !(wamr.config.aot and can_exec_aot) or builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
+    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
+    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const component = "tests/regressions/stream-end/failure.wasm";
+    const output = ".zig-cache/cli-stream-failure";
+    cwd.createDirPath(io, output) catch return error.SkipZigTest;
+    defer cwd.deleteTree(io, output) catch {};
+
+    const commands = [_][]const []const u8{
+        &.{ wamrc_bin, "run", "-o", output ++ "/failure.cwasm", component },
+        &.{ wamr_bin, "run", component },
+    };
+    const full = try cwd.openFile(io, "/dev/full", .{ .mode = .write_only });
+    defer full.close(io);
+    // Normal use, use after the drop, and a second drop. The last two trap.
+    for ([_][]const u8{ "n", "u", "d" }, [_]u8{ 0, 1, 1 }) |mode, code| {
+        try cwd.writeFile(io, .{ .sub_path = output ++ "/input", .data = mode });
+        for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+            errdefer std.debug.print("{s}: {s} {s}\n", .{ mode, argv[0], argv[1] });
+            const file = try cwd.openFile(io, output ++ "/input", .{});
+            defer file.close(io);
+            var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .{ .file = file }, .stdout = .{ .file = full }, .stderr = .{ .file = full } });
+            errdefer child.kill(io);
+            try testing.expectEqual(@as(std.process.Child.Term, .{ .exited = code }), try child.wait(io));
         }
     }
 }

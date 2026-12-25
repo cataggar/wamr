@@ -435,13 +435,37 @@ pub fn forwardingHostFnCall(
         }
         effective_args = buf;
     }
-    try callComponentFuncByLocal(ctx.owner, ctx.local, effective_args, out_results, allocator);
-    if (have_types) {
-        try rewriteResultsBackToCallerTyped(ci, @constCast(ctx.owner), out_results, ctx.result_types, ctx.registry, allocator);
-    } else {
-        try rewriteResultsBackToCaller(ci, @constCast(ctx.owner), out_results, allocator);
-    }
+    try callComponentFuncByLocalWithHostTaskContext(
+        ctx.owner,
+        ctx.local,
+        effective_args,
+        out_results,
+        .{ .caller = ci, .context = execution_context.current(), .forwarding = ctx, .typed = have_types },
+        null,
+        allocator,
+    );
 }
+
+/// The component that a call returns to. Its copy of the results has to exist
+/// before the callee's post-return function runs, because that frees them.
+const ResultReceiver = struct {
+    caller: *ComponentInstance,
+    /// Where the caller's `realloc` option is found.
+    context: ?*execution_context.ThreadExecutionContext,
+    forwarding: *const ForwardingHostFnCtx,
+    typed: bool,
+
+    fn take(self: ResultReceiver, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        const callee: *ComponentInstance = @constCast(self.forwarding.owner);
+        var scope: ?execution_context.ActiveScope = if (self.context) |context| context.enter() else null;
+        defer if (scope) |*active| active.deinit();
+        if (self.typed) {
+            try rewriteResultsBackToCallerTyped(self.caller, callee, results, self.forwarding.result_types, self.forwarding.registry, allocator);
+        } else {
+            try rewriteResultsBackToCaller(self.caller, callee, results, allocator);
+        }
+    }
+};
 
 /// Mirror of the arg-side marshaling block in `forwardingHostFnCall`,
 /// applied to the results returned by `callComponentFuncByLocal`.
@@ -1296,6 +1320,7 @@ pub fn callComponentFuncWithHostTaskContext(
         flat.local,
         args,
         out_results,
+        null,
         host_task_context,
         allocator,
     );
@@ -1390,6 +1415,7 @@ pub fn callComponentFuncByLocal(
         args,
         out_results,
         null,
+        null,
         allocator,
     );
 }
@@ -1399,6 +1425,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
     exported: ComponentInstance.ExportedFunc.Local,
     args: []const InterfaceValue,
     out_results: []InterfaceValue,
+    receiver: ?ResultReceiver,
     host_task_context: ?*anyopaque,
     allocator: Allocator,
 ) ExecutionError!void {
@@ -1655,6 +1682,8 @@ fn callComponentFuncByLocalWithHostTaskContext(
         taskManagerFor(active_thread_ctx),
         allocator,
     );
+
+    if (receiver) |to| to.take(out_results, allocator) catch |err| return resultLiftFailed(exported.core_func_idx, err);
 
     // 7. Post-return callback
     if (resolved_post_return_idx) |pr_idx| {
@@ -2582,8 +2611,8 @@ pub fn dispatchCanonBuiltinWithCtx(
             const handle: u32 = @bitCast(env.popI32() catch return error.StackUnderflow);
             const resource = TypeRegistry.init(comp_inst.component).resourceId(resource_idx);
             const owned = handles_mod.drop(comp_inst, resource, handle) catch |err| return handleTrap("resource.drop", err);
-            // Let the host adapter release what belongs to the resource. (#575)
             if (owned and resource_types.definedSlot(resource) == null) {
+                handles_mod.releaseHostResource(comp_inst, resource, handle, allocator) catch |err| return handleTrap("resource.drop", err);
                 if (comp_inst.on_resource_drop) |hook| hook(comp_inst.on_resource_drop_ctx, comp_inst, resource_idx, handle);
             }
         },
@@ -3501,7 +3530,7 @@ fn dispatchAsyncCanon(
                 else
                     null;
                 const waitable = if (transitioned) s.write_waitable else null;
-                const fully_closed = s.read_closed and s.write_closed;
+                var fully_closed = s.read_closed and s.write_closed;
                 const callback_active = drop_callback != null;
                 if (callback_active) s.host_read_inflight = true;
                 suspendStreamLeaseForCallback(&stream_lease);
@@ -3518,6 +3547,12 @@ fn dispatchAsyncCanon(
                     stream_lease.release();
                     comp_inst.streams.collectRetired();
                 } else {
+                    const final_stream = stream_lease.value();
+                    if (final_stream.host_driver != null) {
+                        final_stream.write_closed = true;
+                    }
+                    fully_closed =
+                        final_stream.read_closed and final_stream.write_closed;
                     stream_lease.release();
                 }
                 // Wake a parked writer so it can observe CANCELLED.
@@ -3597,12 +3632,10 @@ fn dispatchAsyncCanon(
                 }
                 if (survived) {
                     const final_stream = stream_lease.value();
-                    // A host-attached sink only needs the read end open
-                    // long enough to receive synchronous `stream.write`
-                    // forwards. After the writer drops, the host is
-                    // done — close the read end so the stream entry is
-                    // freed (and `on_destroy` reclaims `ctx`).
-                    if (handler_drop != null) {
+                    // A host-attached sink or driver owns the opposite end.
+                    // After the guest drops its end, the host is done too,
+                    // so the stream entry can release its context.
+                    if (handler_drop != null or final_stream.host_driver != null) {
                         final_stream.read_closed = true;
                     }
                     fully_closed =
@@ -8868,6 +8901,61 @@ test "component resource safety: drop callback can remove its own stream" {
     try testing.expectEqual(@as(usize, 0), inst.streams.count());
 }
 
+test "component resource safety: dropping a host-driven stream releases its context" {
+    const testing = std.testing;
+    const core_types_mod = @import("../runtime/common/types.zig");
+    const inst_mod_core = @import("../runtime/interpreter/instance.zig");
+
+    var module = core_types_mod.WasmModule{};
+    const core_inst = try inst_mod_core.instantiate(&module, testing.allocator);
+    defer inst_mod_core.destroy(core_inst);
+    const env = try ExecEnv.create(core_inst, 64, testing.allocator);
+    defer env.destroy();
+
+    const inst = try newStreamU32Inst(testing.allocator);
+    defer destroyStreamInst(inst);
+
+    const State = struct {
+        destroyed: u32 = 0,
+
+        fn onDestroy(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.destroyed += 1;
+        }
+    };
+
+    for ([_]bool{ true, false }) |readable| {
+        const handle = inst.allocAsyncHandle();
+        var state = State{};
+        try inst.streams.put(testing.allocator, handle, .{
+            .host_driver = .{
+                .context = &state,
+                .on_destroy = &State.onDestroy,
+            },
+        });
+        try env.pushI32(@bitCast(handle));
+        if (readable) {
+            try dispatchCanonBuiltin(
+                inst,
+                .{ .async_canon = .{ .stream_drop_readable = .{ .type_idx = 0 } } },
+                env,
+                null,
+                testing.allocator,
+            );
+        } else {
+            try dispatchCanonBuiltin(
+                inst,
+                .{ .async_canon = .{ .stream_drop_writable = .{ .type_idx = 0 } } },
+                env,
+                null,
+                testing.allocator,
+            );
+        }
+        try testing.expectEqual(@as(u32, 1), state.destroyed);
+        try testing.expectEqual(@as(usize, 0), inst.streams.count());
+    }
+}
+
 // ── #583 B2: zero-copy `on_read_into` host_driver specialisation ────────
 
 fn newStreamU8Inst(testing_allocator: std.mem.Allocator) !*instance_mod.ComponentInstance {
@@ -10471,60 +10559,28 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
             else => 0,
         };
 
-        // Flag the bridging future as subtask-managed so a subsequent
-        // `waitable.join` on the guest side routes the handle through
-        // the `.subtask` waitable kind (delivering EVENT_SUBTASK +
-        // STATUS_* per the wit-bindgen `Subtask` decoder). This is a
-        // no-op for `wasi:clocks` timer-futures (already true) and
-        // unconditional for the freshly-minted filesystem/sockets
-        // futures from the P3 adapter. (#564.)
         if (handle != 0) {
-            if (ctx.comp_inst.futures.acquire(handle)) |initial_lease| {
-                var future_lease = initial_lease;
-                defer future_lease.release();
-                const fut = future_lease.value();
-                if (!fut.subtask_managed) fut.subtask_managed = true;
-
-                // For the with-result async-lower shape, write the
-                // future's pre-lowered canonical-ABI bytes to the
-                // caller's retptr. This is the sync-completion fast
-                // path used by every current `wasi:filesystem` /
-                // `wasi:sockets` P3 adapter (each `[method]descriptor.*`
-                // and the sockets-P3 `connect` / `bind` / etc. mint
-                // already-`.ready` futures via `spawnReadyFsFuture` /
-                // `socketReadyResultFuture`). Pending futures leave
-                // retptr untouched here; the deferred-completion path
-                // is wired separately via `Future.async_lower_retptr`
-                // and the relevant settle hooks.
-                if (async_with_result_retptr) {
-                    const async_result: handles_mod.Pending = .{
-                        .registry = registry,
-                        .type = ctx.result_types[0],
-                        .memory_idx = ctx.lower_opts.memory_idx.?,
-                        .at = result_dest_ptr,
-                    };
-                    if (fut.state == .ready or fut.state == .closed) {
-                        if (fut.payload) |bytes| {
-                            const mem_idx = ctx.lower_opts.memory_idx.?;
-                            const mem = ctx.comp_inst.resolveTopLevelMemory(mem_idx) orelse
-                                return trampolineTrap(env, ctx, error.MemoryNotAvailable, .memory_resolve);
-                            if (@as(u64, result_dest_ptr) + bytes.len > mem.byteLen()) {
-                                return trampolineTrap(env, ctx, error.MemoryNotAvailable, .lower_results);
-                            }
-                            @memcpy(mem.data[result_dest_ptr .. result_dest_ptr + bytes.len], bytes);
-                            async_result.receive(ctx.comp_inst);
-                        }
-                    } else {
-                        ctx.comp_inst.handles.expect(ctx.comp_inst.allocator, handle, async_result) catch |err|
-                            return trampolineTrap(env, ctx, err, .lower_results);
-                        // Pending: stash retptr so the host settle path
-                        // can complete the lower-results copy on
-                        // future-state transition. (#564 forward-compat
-                        // for genuinely-async host bodies.)
-                        fut.async_lower_retptr = result_dest_ptr;
-                    }
-                }
-            }
+            const result: ?handles_mod.Pending = if (async_with_result_retptr) .{
+                .registry = registry,
+                .type = ctx.result_types[0],
+                .memory_idx = ctx.lower_opts.memory_idx.?,
+                .at = result_dest_ptr,
+            } else null;
+            const memory = if (result) |expected|
+                ctx.comp_inst.resolveTopLevelMemory(expected.memory_idx)
+            else
+                null;
+            completeAsyncImport(
+                ctx.comp_inst,
+                handle,
+                result,
+                if (memory) |known| known.data[0..known.byteLen()] else null,
+            ) catch |err| return trampolineTrap(
+                env,
+                ctx,
+                err,
+                if (memory == null) .memory_resolve else .lower_results,
+            );
         }
 
         const packed_status = packAsyncLowerStatus(ctx.comp_inst, handle);
@@ -11331,35 +11387,72 @@ fn dispatchAotAsyncComponentTrampoline(
         else => 0,
     };
     if (handle != 0) {
-        if (ctx.comp_inst.futures.acquire(handle)) |initial_lease| {
-            var future_lease = initial_lease;
-            defer future_lease.release();
-            const future = future_lease.value();
-            future.subtask_managed = true;
-            if (async_with_result_retptr) {
-                const async_result: handles_mod.Pending = .{
-                    .registry = registry,
-                    .type = ctx.result_types[0],
-                    .memory_idx = ctx.lower_opts.memory_idx.?,
-                    .at = result_dest_ptr,
-                };
-                if (future.state == .ready or future.state == .closed) {
-                    if (future.payload) |bytes| {
-                        const memory = caller_memory orelse return error.MemoryNotAvailable;
-                        if (@as(u64, result_dest_ptr) + bytes.len > memory.byteLen())
-                            return error.MemoryNotAvailable;
-                        @memcpy(memory.data[result_dest_ptr .. result_dest_ptr + bytes.len], bytes);
-                        async_result.receive(ctx.comp_inst);
-                    }
-                } else {
-                    try ctx.comp_inst.handles.expect(ctx.comp_inst.allocator, handle, async_result);
-                    future.async_lower_retptr = result_dest_ptr;
-                }
-            }
-        }
+        const result: ?handles_mod.Pending = if (async_with_result_retptr) .{
+            .registry = registry,
+            .type = ctx.result_types[0],
+            .memory_idx = ctx.lower_opts.memory_idx.?,
+            .at = result_dest_ptr,
+        } else null;
+        try completeAsyncImport(
+            ctx.comp_inst,
+            handle,
+            result,
+            if (caller_memory) |memory| memory.data[0..memory.byteLen()] else null,
+        );
     }
 
     return @as(u64, packAsyncLowerStatus(ctx.comp_inst, handle));
+}
+
+const AsyncImportResult = enum { copied, pending, none };
+
+/// Make the future of an async import a subtask, so that `waitable.join` reports
+/// it as one, and copy its result to `result.at` if it is ready. With `wait`, a
+/// result that is not ready is left for the host to copy when it completes.
+fn lowerAsyncImportResult(
+    inst: *ComponentInstance,
+    handle: u32,
+    result: ?handles_mod.Pending,
+    memory: ?[]u8,
+    wait: bool,
+) error{MemoryNotAvailable}!AsyncImportResult {
+    var future_lease = inst.futures.acquire(handle) orelse return .none;
+    defer future_lease.release();
+    const future = future_lease.value();
+    future.subtask_managed = true;
+    const expected = result orelse return .none;
+    if (future.state == .ready or future.state == .closed) {
+        const bytes = future.payload orelse return .none;
+        const data = memory orelse return error.MemoryNotAvailable;
+        if (@as(u64, expected.at) + bytes.len > data.len) return error.MemoryNotAvailable;
+        @memcpy(data[expected.at..][0..bytes.len], bytes);
+        return .copied;
+    }
+    if (wait) future.async_lower_retptr = expected.at;
+    return .pending;
+}
+
+/// The handle table ranks below the future, so it is used without the future's
+/// lease. The handles of a result that is not ready are expected before the
+/// host may copy it.
+fn completeAsyncImport(
+    inst: *ComponentInstance,
+    handle: u32,
+    result: ?handles_mod.Pending,
+    memory: ?[]u8,
+) error{ MemoryNotAvailable, OutOfMemory }!void {
+    var lowered = try lowerAsyncImportResult(inst, handle, result, memory, false);
+    if (lowered == .pending) {
+        try inst.handles.expect(inst.allocator, handle, result.?);
+        lowered = lowerAsyncImportResult(inst, handle, result, memory, true) catch |err| {
+            _ = inst.handles.takePending(handle);
+            return err;
+        };
+        if (lowered == .pending) return;
+        // The host completed the future before it knew where to copy the result.
+        _ = inst.handles.takePending(handle);
+    }
+    if (lowered == .copied) result.?.receive(inst);
 }
 
 /// Run a lowered import. A host function may hide the trap of guest code that it
@@ -12719,6 +12812,72 @@ test "wamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resourc
     try testing.expectEqual(@as(u32, 1), rep_after.status);
     const drop_again = wamrAotDispatchCanonBuiltin(@ptrCast(@constCast(&drop_import_ctx)), &sig_one_to_void, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0);
     try testing.expectEqual(@as(u32, 1), drop_again.status);
+}
+
+test "a dropped host resource is released by its type" {
+    const allocator = std.testing.allocator;
+    // Two resource types of one interface. `b` is also known by a second name.
+    const decls = [_]ctypes.Decl{
+        .{ .@"export" = .{ .name = "a", .desc = .{ .type = .sub_resource } } },
+        .{ .@"export" = .{ .name = "b", .desc = .{ .type = .sub_resource } } },
+        .{ .@"export" = .{ .name = "c", .desc = .{ .type = .{ .eq = 1 } } } },
+    };
+    const aliases = [_]ctypes.Alias{
+        .{ .instance_export = .{ .sort = .type, .instance_idx = 0, .name = "a" } },
+        .{ .instance_export = .{ .sort = .type, .instance_idx = 0, .name = "b" } },
+        .{ .instance_export = .{ .sort = .type, .instance_idx = 0, .name = "c" } },
+    };
+    const component = ctypes.Component{
+        .core_modules = &.{},
+        .core_instances = &.{},
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &aliases,
+        .types = &.{.{ .instance = .{ .decls = &decls } }},
+        .canons = &.{},
+        .imports = &.{.{ .name = "host", .desc = .{ .instance = 0 } }},
+        .exports = &.{},
+    };
+    const ids = try resource_types.collect(allocator, &.{ .{ .alias = 0 }, .{ .alias = 1 }, .{ .alias = 2 } }, &component);
+    defer allocator.free(ids);
+    const inst = try instance_mod.instantiate(&component, allocator);
+    defer inst.deinit();
+
+    const Host = struct {
+        dropped: ?u32 = null,
+
+        fn drop(ctx: ?*anyopaque, _: *ComponentInstance, args: []const InterfaceValue, _: []InterfaceValue, _: Allocator) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.dropped = args[0].handle;
+        }
+    };
+    var a = Host{};
+    var b = Host{};
+    var host = instance_mod.HostInstance{};
+    defer host.deinit(allocator);
+    try host.members.put(allocator, "[resource-drop]a", .{ .func = .{ .context = &a, .call = &Host.drop } });
+    try host.members.put(allocator, "[resource-drop]b", .{ .func = .{ .context = &b, .call = &Host.drop } });
+    try inst.imports.put(allocator, "host", .{ .host_instance = &host });
+
+    for (ids[1..]) |id| {
+        b.dropped = null;
+        try handles_mod.releaseHostResource(inst, id, encodeResourceWire(7), allocator);
+        try std.testing.expectEqual(7, b.dropped);
+    }
+    try std.testing.expectEqual(null, a.dropped);
+    try handles_mod.releaseHostResource(inst, resource_types.unknown, encodeResourceWire(7), allocator);
+    try handles_mod.releaseHostResource(inst, ids[0], encodeResourceWire(7), allocator);
+    try std.testing.expectEqual(7, a.dropped);
+
+    // The end of an instance releases what it owns, but not what it borrows.
+    a.dropped = null;
+    b.dropped = null;
+    try inst.handles.entries.put(allocator, .{ .resource = ids[0], .number = 8 }, .{ .borrowed = 1 });
+    try inst.handles.entries.put(allocator, .{ .resource = ids[1], .number = 9 }, .{ .owned = 2 });
+    handles_mod.releaseHostResources(inst, allocator);
+    try std.testing.expectEqual(null, a.dropped);
+    try std.testing.expectEqual(9, b.dropped);
 }
 
 test "wamrAotDispatchCanonBuiltin: async context, task, waitable, future, and multi-result ABI (#881)" {

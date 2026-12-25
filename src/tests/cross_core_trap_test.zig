@@ -78,7 +78,7 @@ const Fixture = struct {
 
     fn call(self: *Fixture, name: []const u8) !u32 {
         var buffer: [32]u8 = undefined;
-        const path = if (self.inst.getExport(name) == null)
+        const path = if (self.inst.getExport(name) == null and std.mem.indexOfScalar(u8, name, '/') == null)
             try std.fmt.bufPrint(&buffer, "t:c/c/{s}", .{name})
         else
             name;
@@ -659,6 +659,23 @@ test "a trap in another thread of the component counts, also after the first one
             const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
             if (std.mem.eql(u8, name, "waits")) try std.testing.expect(std.meta.isError(task));
             try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
+        }
+    }
+}
+
+test "a component gets results before their post-return function frees them" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        // A lazily compiled module can only have one instance, and this one has two.
+        if (mode != null and mode.?.options.lazy_jit) continue;
+        // The second three went through a component in between.
+        for ([_][]const u8{ "text", "texts", "maybe", "t:c/relayed/text", "t:c/relayed/texts", "t:c/relayed/maybe" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            // $K has overwritten its data after the first call.
+            var fixture = try Fixture.init(@embedFile("cross_core_trap_post-return"), if (mode) |m| m.options else null);
+            defer fixture.deinit();
+            try std.testing.expectEqual(7, try fixture.call(name));
         }
     }
 }

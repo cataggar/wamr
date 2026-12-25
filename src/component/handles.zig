@@ -248,6 +248,38 @@ pub fn take(inst: *ComponentInstance, kind: Kind, resource: Id, wire: u32, lent:
     return number;
 }
 
+/// Tell the host that the component dropped its last handle for a resource. Hosts know
+/// this function as the member `[resource-drop]NAME` of the instance with the type.
+pub fn releaseHostResource(inst: *ComponentInstance, resource: Id, wire: u32, allocator: Allocator) anyerror!void {
+    if (wire == 0) return;
+    const origin = resource_types.origin(inst.component, resource) orelse return;
+    const binding = inst.imports.get(origin.import) orelse return;
+    if (binding != .host_instance) return;
+    const name = try std.fmt.allocPrint(allocator, "[resource-drop]{s}", .{origin.name});
+    defer allocator.free(name);
+    const member = binding.host_instance.members.get(name) orelse return;
+    if (member != .func) return;
+    const call = member.func.call orelse return;
+    try call(member.func.context, inst, &.{.{ .handle = wire - 1 }}, &.{}, allocator);
+}
+
+/// Release what an instance that ends still owns of the host.
+pub fn releaseHostResources(inst: *ComponentInstance, allocator: Allocator) void {
+    for (inst.sub_instances) |child| if (child) |instance| releaseHostResources(instance, allocator);
+    // A host refuses to release some resources before others that belong to them.
+    var progress = true;
+    while (progress) {
+        progress = false;
+        var entries = inst.handles.entries.iterator();
+        while (entries.next()) |entry| {
+            if (entry.value_ptr.owned == 0) continue;
+            releaseHostResource(inst, entry.key_ptr.resource, entry.key_ptr.number + 1, allocator) catch continue;
+            entry.value_ptr.owned = 0;
+            progress = true;
+        }
+    }
+}
+
 /// `resource.drop`. Returns whether the component owned the resource and has no other
 /// handle for it. A host can return the same resource several times.
 pub fn drop(inst: *ComponentInstance, resource: Id, wire: u32) Error!bool {

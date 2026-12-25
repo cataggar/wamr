@@ -819,6 +819,12 @@ pub fn StableHandleTableForStart(
             };
         }
 
+        /// A slot whose generations are used up is never reused, so the
+        /// directory gets a chunk for every `chunk_capacity` such slots.
+        pub fn directoryBytes(self: *Self) usize {
+            return self.stats().chunks * @sizeOf(Chunk);
+        }
+
         /// Return a point-in-time copy of all currently published handles.
         /// No table-owned pointers escape the directory lock.
         pub fn snapshotHandles(self: *Self, allocator: std.mem.Allocator) ![]Handle {
@@ -1053,6 +1059,10 @@ pub fn StableKeyedHandleTableFor(
                 .context = context,
                 .resources = if (enabled) try Resources.init(allocator, context) else {},
             };
+        }
+
+        pub fn directoryBytes(self: *Self) usize {
+            return if (comptime enabled) self.resources.directoryBytes() else 0;
         }
 
         pub fn publishAt(self: *Self, public_handle: Handle, value: T) !void {
