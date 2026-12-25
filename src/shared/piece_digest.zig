@@ -1,16 +1,10 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const Sha256 = @import("sha256.zig").Sha256;
+const piece_workers = @import("piece_workers.zig");
 
 pub const piece_size: usize = 1024 * 1024;
 pub const digest_length = Sha256.digest_length;
-
-const max_workers: usize = 4;
-
-fn workerCount(piece_count: usize) usize {
-    if (piece_count <= 1 or builtin.single_threaded) return 1;
-    return @min(piece_count, @min(max_workers, std.Thread.getCpuCount() catch 1));
-}
+pub const default_workers = 4;
 
 fn rootDigest(digests: []const [digest_length]u8) [digest_length]u8 {
     var result: [digest_length]u8 = undefined;
@@ -18,107 +12,64 @@ fn rootDigest(digests: []const [digest_length]u8) [digest_length]u8 {
     return result;
 }
 
+pub fn pieceCount(size: u64) error{OutOfMemory}!usize {
+    if (size == 0) return 0;
+    return std.math.cast(usize, (size - 1) / piece_size + 1) orelse error.OutOfMemory;
+}
+
+pub fn hashWith(
+    allocator: std.mem.Allocator,
+    size: u64,
+    worker_limit: usize,
+    context: anytype,
+    comptime process: anytype,
+) anyerror![digest_length]u8 {
+    const count = try pieceCount(size);
+    const digests = allocator.alloc([digest_length]u8, count) catch return error.OutOfMemory;
+    defer allocator.free(digests);
+    if (count == 0) return rootDigest(digests);
+
+    const Context = struct {
+        user: @TypeOf(context),
+        size: u64,
+        digests: [][digest_length]u8,
+
+        fn run(self: *@This(), index: usize) anyerror!void {
+            const offset = @as(u64, @intCast(index)) * piece_size;
+            const len: usize = @intCast(@min(piece_size, self.size - offset));
+            try process(self.user, index, offset, len, &self.digests[index]);
+        }
+    };
+    var wrapped: Context = .{ .user = context, .size = size, .digests = digests };
+    try piece_workers.run(&wrapped, count, worker_limit, Context.run);
+    return rootDigest(digests);
+}
+
+pub fn hashBytesWithWorkers(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    worker_limit: usize,
+) error{OutOfMemory}![digest_length]u8 {
+    const Context = struct {
+        bytes: []const u8,
+
+        fn hash(self: *@This(), _: usize, offset: u64, len: usize, digest: *[digest_length]u8) error{}!void {
+            const start: usize = @intCast(offset);
+            Sha256.hash(self.bytes[start..][0..len], digest, .{});
+        }
+    };
+    var context: Context = .{ .bytes = bytes };
+    return hashWith(allocator, bytes.len, worker_limit, &context, Context.hash) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => unreachable,
+    };
+}
+
 pub fn hashBytes(
     allocator: std.mem.Allocator,
     bytes: []const u8,
 ) error{OutOfMemory}![digest_length]u8 {
-    const piece_count = (bytes.len + piece_size - 1) / piece_size;
-    const digests = allocator.alloc([digest_length]u8, piece_count) catch return error.OutOfMemory;
-    defer allocator.free(digests);
-    if (piece_count == 0) return rootDigest(digests);
-
-    const Context = struct {
-        bytes: []const u8,
-        digests: [][digest_length]u8,
-        next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-
-        fn run(self: *@This()) void {
-            while (true) {
-                const index = self.next.fetchAdd(1, .monotonic);
-                if (index >= self.digests.len) return;
-                const start = index * piece_size;
-                const end = @min(start + piece_size, self.bytes.len);
-                Sha256.hash(self.bytes[start..end], &self.digests[index], .{});
-            }
-        }
-    };
-    var context: Context = .{ .bytes = bytes, .digests = digests };
-    if (comptime !builtin.single_threaded) {
-        var threads: [max_workers - 1]?std.Thread = @splat(null);
-        const workers = workerCount(piece_count);
-        for (threads[0 .. workers - 1]) |*slot|
-            slot.* = std.Thread.spawn(.{}, Context.run, .{&context}) catch null;
-        Context.run(&context);
-        for (threads[0 .. workers - 1]) |thread| if (thread) |handle| handle.join();
-    } else Context.run(&context);
-    return rootDigest(digests);
-}
-
-pub const FileError = error{ OutOfMemory, ReadFailed, FileChanged };
-
-pub fn hashFile(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    file: std.Io.File,
-    size: u64,
-) FileError![digest_length]u8 {
-    const piece_count_u64 = (size + piece_size - 1) / piece_size;
-    const piece_count: usize = std.math.cast(usize, piece_count_u64) orelse return error.OutOfMemory;
-    const digests = allocator.alloc([digest_length]u8, piece_count) catch return error.OutOfMemory;
-    defer allocator.free(digests);
-    if (piece_count == 0) return rootDigest(digests);
-
-    const Context = struct {
-        io: std.Io,
-        file: std.Io.File,
-        size: u64,
-        digests: [][digest_length]u8,
-        next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        failed: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
-
-        fn run(self: *@This()) void {
-            const buffer = std.heap.page_allocator.alloc(u8, piece_size) catch {
-                self.failed.store(1, .release);
-                return;
-            };
-            defer std.heap.page_allocator.free(buffer);
-            while (self.failed.load(.acquire) == 0) {
-                const index = self.next.fetchAdd(1, .monotonic);
-                if (index >= self.digests.len) return;
-                const offset: u64 = @as(u64, @intCast(index)) * piece_size;
-                const len: usize = @intCast(@min(piece_size, self.size - offset));
-                const got = self.file.readPositionalAll(self.io, buffer[0..len], offset) catch {
-                    self.failed.store(2, .release);
-                    return;
-                };
-                if (got != len) {
-                    self.failed.store(3, .release);
-                    return;
-                }
-                Sha256.hash(buffer[0..len], &self.digests[index], .{});
-            }
-        }
-    };
-    var context: Context = .{
-        .io = io,
-        .file = file,
-        .size = size,
-        .digests = digests,
-    };
-    if (comptime !builtin.single_threaded) {
-        var threads: [max_workers - 1]?std.Thread = @splat(null);
-        const workers = workerCount(piece_count);
-        for (threads[0 .. workers - 1]) |*slot|
-            slot.* = std.Thread.spawn(.{}, Context.run, .{&context}) catch null;
-        Context.run(&context);
-        for (threads[0 .. workers - 1]) |thread| if (thread) |handle| handle.join();
-    } else Context.run(&context);
-    return switch (context.failed.load(.acquire)) {
-        0 => rootDigest(digests),
-        1 => error.OutOfMemory,
-        2 => error.ReadFailed,
-        else => error.FileChanged,
-    };
+    return hashBytesWithWorkers(allocator, bytes, default_workers);
 }
 
 test "piece digest matches a serial reference around boundaries" {

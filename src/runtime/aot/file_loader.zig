@@ -6,6 +6,7 @@
 //! size have been validated. Manifest piece digests use the same open handle.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aot_loader = @import("loader.zig");
 const aot_runtime = @import("runtime.zig");
 const platform = @import("../../platform/platform.zig");
@@ -14,7 +15,9 @@ const types = @import("../common/types.zig");
 
 const Sha256 = @import("../../shared/sha256.zig").Sha256;
 const piece_digest = @import("../../shared/piece_digest.zig");
+const piece_workers = @import("../../shared/piece_workers.zig");
 const max_file_bytes = 256 * 1024 * 1024;
+const file_workers = 4;
 
 pub const Error = aot_loader.LoadError || shared_code.Error || error{
     FileNotFound,
@@ -26,12 +29,14 @@ pub const Error = aot_loader.LoadError || shared_code.Error || error{
 
 pub const TestHook = struct {
     context: *anyopaque,
-    after_section_header: *const fn (context: *anyopaque, section_id: u32) void,
+    after_section_header: ?*const fn (context: *anyopaque, section_id: u32) void = null,
+    after_piece: ?*const fn (context: *anyopaque, piece_index: usize) void = null,
 };
 
 pub const Options = struct {
     expected_digest: ?[Sha256.digest_length]u8 = null,
     test_hook: ?TestHook = null,
+    worker_limit: usize = file_workers,
 };
 
 pub const LoadedModule = struct {
@@ -171,6 +176,108 @@ fn readCodeExact(io: std.Io, file: std.Io.File, dest: []u8, offset: u64) Error!v
     }
 }
 
+fn readRange(
+    io: std.Io,
+    file: std.Io.File,
+    dest: []u8,
+    offset: u64,
+    worker_limit: usize,
+) Error!void {
+    const Context = struct {
+        io: std.Io,
+        file: std.Io.File,
+        dest: []u8,
+        offset: u64,
+
+        fn read(self: *@This(), index: usize) Error!void {
+            const start = index * piece_digest.piece_size;
+            const len = @min(piece_digest.piece_size, self.dest.len - start);
+            try readCodeExact(
+                self.io,
+                self.file,
+                self.dest[start..][0..len],
+                self.offset + @as(u64, @intCast(start)),
+            );
+        }
+    };
+    var context: Context = .{ .io = io, .file = file, .dest = dest, .offset = offset };
+    const count = piece_digest.pieceCount(dest.len) catch return error.OutOfMemory;
+    piece_workers.run(
+        &context,
+        count,
+        if (comptime platform.macos_jit) 1 else worker_limit,
+        Context.read,
+    ) catch |err| return switch (err) {
+        error.FileChanged => error.FileChanged,
+        error.ReadFailed => error.ReadFailed,
+        else => error.ReadFailed,
+    };
+}
+
+const CanonicalRead = struct {
+    io: std.Io,
+    file: std.Io.File,
+    file_len: u64,
+    text_len: u64,
+    metadata: []u8,
+    code: []u8,
+    hook: ?TestHook,
+
+    fn loadPiece(
+        self: *@This(),
+        index: usize,
+        offset: u64,
+        len: usize,
+        digest: ?*[Sha256.digest_length]u8,
+    ) Error!void {
+        const text_offset: u64 = 64;
+        const suffix_offset = text_offset + self.text_len;
+        const end = offset + len;
+        var cursor = offset;
+        var hasher = Sha256.init(.{});
+        const Part = struct { end: u64, bytes: []u8 };
+        while (cursor < end) {
+            const part: Part = if (cursor < text_offset) part: {
+                const next = @min(end, text_offset);
+                break :part .{ .end = next, .bytes = self.metadata[@intCast(cursor)..@intCast(next)] };
+            } else if (cursor < suffix_offset) part: {
+                const next = @min(end, suffix_offset);
+                const start: usize = @intCast(cursor - text_offset);
+                const dest = self.code[start..][0..@intCast(next - cursor)];
+                try readCodeExact(self.io, self.file, dest, cursor);
+                break :part .{ .end = next, .bytes = dest };
+            } else part: {
+                const start: usize = 64 + @as(usize, @intCast(cursor - suffix_offset));
+                const dest = self.metadata[start..][0..@intCast(end - cursor)];
+                try readExact(self.io, self.file, dest, cursor);
+                break :part .{ .end = end, .bytes = dest };
+            };
+            if (digest != null) hasher.update(part.bytes);
+            cursor = part.end;
+        }
+        if (digest) |out| hasher.final(out);
+        if (self.hook) |hook| {
+            if (hook.after_piece) |after_piece| after_piece(hook.context, index);
+        }
+    }
+
+    fn read(self: *@This(), index: usize) Error!void {
+        const offset = @as(u64, @intCast(index)) * piece_digest.piece_size;
+        const len: usize = @intCast(@min(piece_digest.piece_size, self.file_len - offset));
+        try self.loadPiece(index, offset, len, null);
+    }
+
+    fn hash(
+        self: *@This(),
+        index: usize,
+        offset: u64,
+        len: usize,
+        digest: *[Sha256.digest_length]u8,
+    ) Error!void {
+        try self.loadPiece(index, offset, len, digest);
+    }
+};
+
 fn appendSlice(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) Error!void {
     list.appendSlice(allocator, bytes) catch return error.OutOfMemory;
 }
@@ -189,15 +296,7 @@ fn loadOpenFile(
 
     var metadata: std.ArrayList(u8) = .empty;
     defer metadata.deinit(allocator);
-    const digest: ?[Sha256.digest_length]u8 = if (options.expected_digest) |expected| digest: {
-        const actual = piece_digest.hashFile(allocator, io, file, file_len) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ReadFailed => return error.ReadFailed,
-            error.FileChanged => return error.FileChanged,
-        };
-        if (!std.mem.eql(u8, &actual, &expected)) return error.HashMismatch;
-        break :digest actual;
-    } else null;
+    var digest: ?[Sha256.digest_length]u8 = null;
     var text_builder: ?shared_code.Builder = null;
     defer if (text_builder) |*builder| builder.deinit();
 
@@ -222,24 +321,62 @@ fn loadOpenFile(
             const text_len: u64 = std.mem.readInt(u32, front[60..64], .little);
             if (text_len > file_len - 64) return error.UnexpectedEnd;
             if (options.test_hook) |hook| {
-                hook.after_section_header(hook.context, @backingInt(aot_loader.AotSectionType.target_info));
-                hook.after_section_header(hook.context, @backingInt(aot_loader.AotSectionType.text));
+                if (hook.after_section_header) |after_section_header| {
+                    after_section_header(hook.context, @backingInt(aot_loader.AotSectionType.target_info));
+                    after_section_header(hook.context, @backingInt(aot_loader.AotSectionType.text));
+                }
             }
             const suffix_offset = 64 + text_len;
             const suffix_len: usize = @intCast(file_len - suffix_offset);
             metadata.resize(allocator, 64 + suffix_len) catch return error.OutOfMemory;
             @memcpy(metadata.items[0..64], &front);
-            std.mem.writeInt(u32, metadata.items[60..64], 0, .little);
             if (text_len > 0) {
                 text_builder = try shared_code.Builder.init(@intCast(text_len));
-                try readCodeExact(io, file, text_builder.?.bytes(), 64);
             }
-            try readExact(io, file, metadata.items[64..], suffix_offset);
+            var read_context: CanonicalRead = .{
+                .io = io,
+                .file = file,
+                .file_len = file_len,
+                .text_len = text_len,
+                .metadata = metadata.items,
+                .code = if (text_builder) |*builder| builder.bytes() else metadata.items[0..0],
+                .hook = options.test_hook,
+            };
+            if (options.expected_digest) |expected| {
+                const actual = piece_digest.hashWith(
+                    allocator,
+                    file_len,
+                    options.worker_limit,
+                    &read_context,
+                    CanonicalRead.hash,
+                ) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.FileChanged => error.FileChanged,
+                    error.ReadFailed => error.ReadFailed,
+                    else => error.ReadFailed,
+                };
+                if (!std.mem.eql(u8, &actual, &expected)) return error.HashMismatch;
+                digest = actual;
+            } else {
+                const count = piece_digest.pieceCount(file_len) catch return error.OutOfMemory;
+                piece_workers.run(
+                    &read_context,
+                    count,
+                    if (comptime platform.macos_jit) 1 else options.worker_limit,
+                    CanonicalRead.read,
+                ) catch |err| return switch (err) {
+                    error.FileChanged => error.FileChanged,
+                    error.ReadFailed => error.ReadFailed,
+                    else => error.ReadFailed,
+                };
+            }
+            std.mem.writeInt(u32, metadata.items[60..64], 0, .little);
             offset = file_len;
         }
     }
 
     if (offset == 0) {
+        if (options.expected_digest != null) return error.InvalidSection;
         var header: [8]u8 = undefined;
         try readExact(io, file, &header, 0);
         if (std.mem.readInt(u32, header[0..4], .little) != types.aot_magic) return error.InvalidMagic;
@@ -256,7 +393,10 @@ fn loadOpenFile(
         const section_len: u64 = std.mem.readInt(u32, section_header[4..8], .little);
         offset += section_header.len;
         if (section_len > file_len - offset) return error.UnexpectedEnd;
-        if (options.test_hook) |hook| hook.after_section_header(hook.context, section_id);
+        if (options.test_hook) |hook| {
+            if (hook.after_section_header) |after_section_header|
+                after_section_header(hook.context, section_id);
+        }
 
         if (section_id == @backingInt(aot_loader.AotSectionType.text)) {
             if (text_builder != null) return error.InvalidSection;
@@ -265,7 +405,7 @@ fn loadOpenFile(
             try appendSlice(&metadata, allocator, &metadata_header);
             if (section_len > 0) {
                 text_builder = try shared_code.Builder.init(@intCast(section_len));
-                try readCodeExact(io, file, text_builder.?.bytes(), offset);
+                try readRange(io, file, text_builder.?.bytes(), offset, options.worker_limit);
             }
         } else {
             try appendSlice(&metadata, allocator, &section_header);
@@ -332,8 +472,7 @@ fn appendSection(
     try out.appendSlice(allocator, bytes);
 }
 
-fn testAot(allocator: std.mem.Allocator, result: u8) ![]u8 {
-    const builtin = @import("builtin");
+fn testAotWithTextLen(allocator: std.mem.Allocator, result: u8, text_len: usize) ![]u8 {
     var code_storage: [8]u8 = undefined;
     const code: []const u8 = switch (builtin.cpu.arch) {
         .x86_64 => &.{ 0xB8, result, 0, 0, 0, 0xC3 },
@@ -345,10 +484,33 @@ fn testAot(allocator: std.mem.Allocator, result: u8) ![]u8 {
         },
         else => return error.SkipZigTest,
     };
+    if (text_len < code.len) return error.TestUnexpectedResult;
+    const text = try allocator.alloc(u8, text_len);
+    defer allocator.free(text);
+    @memset(text, 0);
+    @memcpy(text[0..code.len], code);
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try appendU32(&out, allocator, types.aot_magic);
     try appendU32(&out, allocator, types.aot_version);
+
+    var target_info: [40]u8 = @splat(0);
+    std.mem.writeInt(u16, target_info[0..2], 1, .little);
+    std.mem.writeInt(u16, target_info[4..6], 2, .little);
+    switch (builtin.cpu.arch) {
+        .x86_64 => {
+            std.mem.writeInt(u16, target_info[6..8], 0x3e, .little);
+            @memcpy(target_info[16..32], "x86_64\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        },
+        .aarch64 => {
+            std.mem.writeInt(u16, target_info[6..8], 0xb7, .little);
+            @memcpy(target_info[16..32], "aarch64\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        },
+        else => unreachable,
+    }
+    try appendSection(&out, allocator, .target_info, &target_info);
+    try appendSection(&out, allocator, .text, text);
 
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(allocator);
@@ -386,13 +548,21 @@ fn testAot(allocator: std.mem.Allocator, result: u8) ![]u8 {
     try names.appendSlice(allocator, "answer");
     try appendSection(&out, allocator, .name, names.items);
 
-    try appendSection(&out, allocator, .text, code);
     var functions: [12]u8 = undefined;
     std.mem.writeInt(u32, functions[0..4], 1, .little);
     std.mem.writeInt(u32, functions[4..8], 0, .little);
     std.mem.writeInt(u32, functions[8..12], 0, .little);
     try appendSection(&out, allocator, .function, &functions);
     return out.toOwnedSlice(allocator);
+}
+
+fn testAot(allocator: std.mem.Allocator, result: u8) ![]u8 {
+    const text_len = switch (builtin.cpu.arch) {
+        .x86_64 => 6,
+        .aarch64 => 8,
+        else => return error.SkipZigTest,
+    };
+    return testAotWithTextLen(allocator, result, text_len);
 }
 
 fn callTestCode(code: *const shared_code.Mapping) i32 {
@@ -484,4 +654,42 @@ test "on-disk loader hashes the bytes in executable memory" {
             .expected_digest = @splat(0),
         }),
     );
+}
+
+test "on-disk digest cannot authenticate bytes changed between pieces" {
+    const allocator = std.testing.allocator;
+    const bytes = try testAotWithTextLen(allocator, 42, piece_digest.piece_size * 2);
+    defer allocator.free(bytes);
+    const digest = try piece_digest.hashBytes(allocator, bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "changing.cwasm", .data = bytes });
+    const writer = try tmp.dir.openFile(std.testing.io, "changing.cwasm", .{ .mode = .read_write });
+    defer writer.close(std.testing.io);
+
+    const Mutation = struct {
+        file: std.Io.File,
+        fired: bool = false,
+
+        fn run(raw: *anyopaque, piece_index: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fired or piece_index != 0) return;
+            self.fired = true;
+            self.file.writePositionalAll(
+                std.testing.io,
+                &.{0xff},
+                piece_digest.piece_size + 64,
+            ) catch @panic("test mutation failed");
+        }
+    };
+    var mutation: Mutation = .{ .file = writer };
+    try std.testing.expectError(
+        error.HashMismatch,
+        loadFromDir(std.testing.io, tmp.dir, "changing.cwasm", allocator, .{
+            .expected_digest = digest,
+            .test_hook = .{ .context = &mutation, .after_piece = Mutation.run },
+            .worker_limit = 1,
+        }),
+    );
+    try std.testing.expect(mutation.fired);
 }

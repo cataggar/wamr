@@ -5,6 +5,7 @@
 //! protection, no page is writable and executable at the same time.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const platform = @import("platform.zig");
 
 pub const Error = error{ OutOfMemory, ProtectionFailed };
@@ -12,6 +13,7 @@ pub const Error = error{ OutOfMemory, ProtectionFailed };
 pub const Writer = struct {
     memory: [*]u8,
     len: usize,
+    mapping_len: usize,
     owned: bool = true,
     sealed: bool = false,
     macos_write_enabled: bool = false,
@@ -31,13 +33,40 @@ pub const Writer = struct {
             return .{
                 .memory = mapped.ptr,
                 .len = len,
+                .mapping_len = mapped.len,
                 .macos_write_enabled = true,
             };
+        }
+        const huge_size = 2 * 1024 * 1024;
+        if (comptime builtin.os.tag == .linux) {
+            if (len >= huge_size) {
+                const page_len = std.mem.alignForward(usize, len, std.heap.pageSize());
+                const total = std.math.add(usize, page_len, huge_size) catch
+                    return error.OutOfMemory;
+                const mapped = std.posix.mmap(
+                    null,
+                    total,
+                    .{ .READ = true, .WRITE = true },
+                    .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                    -1,
+                    0,
+                ) catch return error.OutOfMemory;
+                const base = @intFromPtr(mapped.ptr);
+                const aligned = std.mem.alignForward(usize, base, huge_size);
+                const prefix = aligned - base;
+                if (prefix > 0) platform.munmap(mapped.ptr, prefix);
+                const suffix = total - prefix - page_len;
+                if (suffix > 0) platform.munmap(mapped.ptr + prefix + page_len, suffix);
+                const memory: [*]u8 = @ptrFromInt(aligned);
+                std.posix.madvise(@alignCast(memory), page_len, std.posix.MADV.HUGEPAGE) catch {};
+                return .{ .memory = memory, .len = len, .mapping_len = page_len };
+            }
         }
         return .{
             .memory = platform.mmap(null, len, .{ .read = true, .write = true }, .{}) orelse
                 return error.OutOfMemory,
             .len = len,
+            .mapping_len = len,
         };
     }
 
@@ -71,13 +100,12 @@ pub const Writer = struct {
         if (comptime platform.macos_jit) {
             if (self.macos_write_enabled) platform.jitWriteProtect(true);
         }
-        platform.munmap(self.memory, self.len);
+        platform.munmap(self.memory, self.mapping_len);
         self.owned = false;
     }
 };
 
 test "executable writer seals native code" {
-    const builtin = @import("builtin");
     if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)
         return error.SkipZigTest;
     const body: []const u8 = switch (builtin.cpu.arch) {
