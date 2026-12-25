@@ -2827,6 +2827,19 @@ pub fn build(b: *std.Build) void {
         thread_lifecycle_test_step.dependOn(&run_cross_core_trap_tests.step);
     }
 
+    const serve_p3_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/serve_p3_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    serve_p3_module.addImport("wamr", lib_module);
+    serve_p3_module.addAnonymousImport("serve_p3_handler", .{
+        .root_source_file = b.path("tests/regressions/serve-p3/handler.wasm"),
+    });
+    const run_serve_p3_tests = b.addRunArtifact(b.addTest(.{ .root_module = serve_p3_module }));
+    test_step.dependOn(&run_serve_p3_tests.step);
+    b.step("test-serve-p3", "Run `wamr serve` tests with a WASI P3 handler").dependOn(&run_serve_p3_tests.step);
+
     // WASI v0.3.3 cumulative component conformance suite (map<K, V>,
     // implements/@external-id, wasi:http/filter@0.3.3, wasi:clocks/timezone@0.3.3,
     // and cooperative threading 0x26..0x2d across interpreter and AOT).
