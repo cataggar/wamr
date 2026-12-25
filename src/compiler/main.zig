@@ -586,8 +586,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
                     .field_name = imp.field_name,
                     .kind = .table,
                     .table_elem_type = table_type.elem_type,
-                    .table_min = @intCast(table_type.limits.min),
-                    .table_max = if (table_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
+                    .table_min = std.math.lossyCast(u32, table_type.limits.min),
+                    .table_max = if (table_type.limits.max) |m| std.math.lossyCast(u32, m) else null,
                 });
             },
             .memory => {
@@ -596,8 +596,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
                     .module_name = imp.module_name,
                     .field_name = imp.field_name,
                     .kind = .memory,
-                    .memory_min = @intCast(memory_type.limits.min),
-                    .memory_max = if (memory_type.limits.max) |m| @as(?u32, @intCast(m)) else null,
+                    .memory_min = std.math.lossyCast(u32, memory_type.limits.min),
+                    .memory_max = if (memory_type.limits.max) |m| std.math.lossyCast(u32, m) else null,
                     .memory_is64 = memory_type.is_memory64,
                     .memory_shared = memory_type.is_shared,
                 });
@@ -642,8 +642,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     defer mem_entries.deinit(allocator);
     for (module.memories) |mem| {
         try mem_entries.append(allocator, .{
-            .min_pages = @intCast(mem.limits.min),
-            .max_pages = if (mem.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .min_pages = std.math.lossyCast(u32, mem.limits.min),
+            .max_pages = if (mem.limits.max) |m| std.math.lossyCast(u32, m) else null,
             .is_shared = mem.is_shared,
         });
     }
@@ -664,8 +664,8 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         };
         try table_entries.append(allocator, .{
             .elem_type = t.elem_type,
-            .min = @intCast(t.limits.min),
-            .max = if (t.limits.max) |m| @as(?u32, @intCast(m)) else null,
+            .min = std.math.lossyCast(u32, t.limits.min),
+            .max = if (t.limits.max) |m| std.math.lossyCast(u32, m) else null,
             .initial_function = initial_function,
         });
     }
@@ -752,7 +752,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     };
     defer if (fn_name_entries) |e| allocator.free(e);
 
-    const aot_binary = try emit_aot.emit(
+    const aot_binary = try emit_aot.withTypeDigests(allocator, try emit_aot.emit(
         allocator,
         compiled.code,
         compiled.offsets,
@@ -778,7 +778,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         if (tag_entries.items.len > 0) tag_entries.items else null,
         if (table_entries.items.len > 0) table_entries.items else null,
         fn_name_entries,
-    );
+    ), &module);
     defer allocator.free(aot_binary);
 
     // 7. Write output

@@ -8,15 +8,15 @@
 //!  * `id = 0` is reserved for "null funcref" / uninitialized slots.
 //!  * Ids are assigned sequentially from 1 in insertion order and are stable
 //!    for the lifetime of the registry.
-//!  * Only structural equality of the function-type shape is considered; this
-//!    is sufficient for Wasm MVP / reference-types call_indirect semantics.
-//!    GC subtyping is intentionally not modelled here — the AOT inline compare
-//!    targets non-GC parity only.
+//!  * Types are equal if their value types and their digests are. Subtyping is
+//!    not modelled: the compilers refuse an indirect call to a type that has
+//!    subtypes.
 //!  * Access is serialised with a simple spinlock mutex so the registry can be
 //!    shared across instantiation of multiple modules in the same process.
 
 const std = @import("std");
 const types = @import("types.zig");
+const type_digest = @import("type_digest.zig");
 
 const FuncType = types.FuncType;
 const ValType = types.ValType;
@@ -180,6 +180,7 @@ fn copyFuncType(allocator: std.mem.Allocator, ft: *const FuncType) !FuncType {
         .field_tidxs = field_tidxs,
         .field_types = field_types,
         .field_muts = field_muts,
+        .digest = ft.digest,
         .supertype_idx = ft.supertype_idx,
         .is_final = ft.is_final,
     };
@@ -201,11 +202,10 @@ fn freeFuncType(allocator: std.mem.Allocator, ft: FuncType) void {
 ///   u16  params_len   u8*   params  (ValType bytes)
 ///   u16  results_len  u8*   results
 ///   u16  fields_len   u8*   field_types   u8* field_muts
+///   the digest, if there is one
 ///
-/// `param_tidxs` / `result_tidxs` / `field_tidxs` are deliberately NOT part of
-/// the key: they reference module-local type indices and have no meaning in
-/// the process-wide registry. Structural equality over ValTypes is what the
-/// Wasm MVP call_indirect check requires.
+/// `param_tidxs` / `result_tidxs` / `field_tidxs` are NOT part of the key: they
+/// are indices in one module. The digest stands for the types they refer to.
 fn encodeKey(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), ft: *const FuncType) !void {
     try buf.append(allocator, @backingInt(ft.kind));
     try appendU16(allocator, buf, @intCast(ft.params.len));
@@ -215,10 +215,7 @@ fn encodeKey(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), ft: *const F
     try appendU16(allocator, buf, @intCast(ft.field_types.len));
     for (ft.field_types) |v| try buf.append(allocator, @backingInt(v));
     for (ft.field_muts) |m| try buf.append(allocator, m);
-    // Recursive group context: types in different groups or at different
-    // positions within their group are distinct for call_indirect.
-    try appendU16(allocator, buf, ft.rec_group_size);
-    try appendU16(allocator, buf, ft.rec_group_position);
+    if (!type_digest.eql(ft.digest, type_digest.none)) try buf.appendSlice(allocator, &ft.digest);
 }
 
 fn appendU16(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), v: u16) !void {

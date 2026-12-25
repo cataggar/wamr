@@ -12,7 +12,7 @@ const execution_context = @import("execution_context.zig");
 /// A stored exception reference (for catch_ref / throw_ref).
 pub const ExceptionRef = struct {
     tag: ?*types.TagInstance = null,
-    params: [16]types.Value = undefined,
+    params: [types.max_exception_params]types.Value = undefined,
     param_count: u32 = 0,
 };
 
@@ -144,7 +144,7 @@ pub const ExecEnv = struct {
     /// Pending uncaught exception tag (set by throw when no handler found).
     pending_exception_tag: ?*types.TagInstance = null,
     /// Parameter values for the pending exception.
-    pending_exception_params: [16]types.Value = undefined,
+    pending_exception_params: [types.max_exception_params]types.Value = undefined,
     /// Number of valid entries in pending_exception_params.
     pending_exception_param_count: u32 = 0,
 

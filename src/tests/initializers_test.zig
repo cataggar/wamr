@@ -23,20 +23,21 @@ const Instance = struct {
 
     /// `imported` is the value of the only imported global, if there is one.
     fn init(self: *Instance, wat: []const u8, imported: ?types.Value) !void {
+        const value = imported orelse return self.link(wat, &.{});
+        const global = try allocator.create(types.GlobalInstance);
+        global.* = .{ .global_type = .{ .val_type = if (value == .i64) .i64 else .i32, .mutability = .immutable }, .value = value };
+        defer global.release(allocator);
+        return self.link(wat, &.{global});
+    }
+
+    fn link(self: *Instance, wat: []const u8, globals: []const ?*types.GlobalInstance) !void {
         const wasm = try assemble(wat);
         defer allocator.free(wasm);
         const cwasm = try compile.compileCoreWasm(allocator, wasm, .{});
         defer allocator.free(cwasm);
         self.module = try wamr.aot_loader.load(cwasm, allocator);
         errdefer wamr.aot_loader.unload(&self.module, allocator);
-        var overrides: [1]?*types.GlobalInstance = .{null};
-        if (imported) |value| {
-            const global = try allocator.create(types.GlobalInstance);
-            global.* = .{ .global_type = .{ .val_type = if (value == .i64) .i64 else .i32, .mutability = .immutable }, .value = value };
-            overrides[0] = global;
-        }
-        defer if (overrides[0]) |global| global.release(allocator);
-        self.inst = try wamr.aot_runtime.instantiateWithOverrides(&self.module, allocator, &.{}, &.{}, if (imported == null) &.{} else &overrides, &.{}, &.{});
+        self.inst = try wamr.aot_runtime.instantiateWithOverrides(&self.module, allocator, &.{}, &.{}, globals, &.{}, &.{});
         errdefer wamr.aot_runtime.destroy(self.inst);
         try wamr.aot_runtime.mapCodeExecutable(self.inst);
     }
@@ -91,6 +92,37 @@ test "elements from globals" {
         \\(global $a funcref (ref.func $seven)) (global $b funcref (global.get $a))
         \\(table $t 6 funcref) (elem (table $t) (i32.const 3) funcref (global.get $b) (ref.func $eight))
     , null);
+}
+
+test "an immutable global is imported as a supertype of its type" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const types_of_exporter =
+        \\(module
+        \\  (type $super (sub (func (result i32)))) (type $middle (sub $super (func (result i32)))) (type $sub (sub $middle (func (result i32))))
+        \\  (func $f (type $sub) (i32.const 5)) (elem declare func $f)
+    ;
+    const importing =
+        \\(module
+        \\  (type $super (sub (func (result i32)))) (import "a" "g" (global $g (ref null $super)))
+        \\  (func (export "run") (param i32) (result i32) (ref.is_null (global.get $g))))
+    ;
+    var exporter: Instance = undefined;
+    try exporter.init(types_of_exporter ++ "(global (export \"g\") (ref null $sub) (ref.null $sub)))", null);
+    defer exporter.deinit();
+    var importer: Instance = undefined;
+    try importer.link(importing, exporter.inst.globals);
+    defer importer.deinit();
+    try std.testing.expectEqual(1, try importer.call(0));
+    var refused: Instance = undefined;
+    try std.testing.expectError(error.IncompatibleImport, refused.link(
+        \\(module (type $other (sub (func (result i64)))) (import "a" "g" (global (ref null $other))))
+    , exporter.inst.globals));
+
+    // A function runs only with the memory and globals of its own instance.
+    var exporter_of_function: Instance = undefined;
+    try exporter_of_function.init(types_of_exporter ++ "(global (export \"g\") (ref null $sub) (ref.func $f)))", null);
+    defer exporter_of_function.deinit();
+    try std.testing.expectError(error.IncompatibleImport, refused.link(importing, exporter_of_function.inst.globals));
 }
 
 test "declarative segments keep the numbers of later ones" {
@@ -408,10 +440,10 @@ test "initializers that cannot be computed are refused" {
     inline for (.{
         .{ error.UnsupportedElementSegment, "(import \"e\" \"r\" (global $r funcref)) (table 1 funcref) (elem (i32.const 0) funcref (global.get $r))" },
         .{ error.UnsupportedElementSegment, "(import \"e\" \"a\" (global $a i32)) (import \"e\" \"b\" (global $b i32)) (table 1 funcref) (func $f) (elem (offset (i32.add (global.get $a) (global.get $b))) func $f)" },
-        // Only immutable globals are allowed in an initializer.
-        .{ error.UnsupportedDataSegmentOffset, "(import \"e\" \"g\" (global $g (mut i32))) (memory 1) (data (offset (i32.add (global.get $g) (i32.const 1))) \"x\")" },
-        .{ error.UnsupportedElementSegment, "(import \"e\" \"g\" (global $g (mut i32))) (table 1 funcref) (func $f) (elem (offset (i32.add (global.get $g) (i32.const 1))) func $f)" },
-        .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"g\" (global $g (mut i32))) (global i32 (i32.sub (global.get $g) (i32.const 1)))" },
+        // Only immutable globals are allowed in an initializer; the loader refuses these.
+        .{ error.CoreCompileFailed, "(import \"e\" \"g\" (global $g (mut i32))) (memory 1) (data (offset (i32.add (global.get $g) (i32.const 1))) \"x\")" },
+        .{ error.CoreCompileFailed, "(import \"e\" \"g\" (global $g (mut i32))) (table 1 funcref) (func $f) (elem (offset (i32.add (global.get $g) (i32.const 1))) func $f)" },
+        .{ error.CoreCompileFailed, "(import \"e\" \"g\" (global $g (mut i32))) (global i32 (i32.sub (global.get $g) (i32.const 1)))" },
         .{ error.UnsupportedDataSegmentOffset, "(memory i64 1) (data (i64.const 0) \"x\")" },
         .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"r\" (global $r funcref)) (global funcref (global.get $r))" },
         .{ error.UnsupportedGlobalInitializer, "(import \"e\" \"a\" (global $a i32)) (global i32 (i32.mul (global.get $a) (global.get $a)))" },

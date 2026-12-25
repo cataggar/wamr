@@ -7,6 +7,7 @@
 const std = @import("std");
 const types = @import("../common/types.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
+const leb128 = @import("../../shared/utils/leb128.zig");
 
 // ── Lane type aliases ───────────────────────────────────────────────────
 
@@ -84,20 +85,23 @@ fn readU32(code: []const u8, ip: *usize) u32 {
     return result;
 }
 
-const Memarg = struct { mem_idx: u32, offset: u32 };
+const Memarg = struct { mem_idx: u32, offset: u64 };
 
 fn readMemarg(code: []const u8, ip: *usize) Memarg {
     const align_flags = readU32(code, ip);
     const mem_idx: u32 = if (align_flags & 0x40 != 0) readU32(code, ip) else 0;
-    const offset = readU32(code, ip);
+    const offset = leb128.readUnsignedLossy(u64, code, ip);
     return .{ .mem_idx = mem_idx, .offset = offset };
 }
 
 fn getMemSlice(env: *ExecEnv, ma: Memarg, size: u64) SimdError![]u8 {
-    const base: u32 = @bitCast(popI32(env) catch return error.StackUnderflow);
-    const addr = @as(u64, base) + ma.offset;
     const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
-    if (addr + size > mem.byteLen()) return error.OutOfBoundsMemoryAccess;
+    const base: u64 = if (mem.memory_type.is_memory64)
+        @bitCast(env.popI64() catch return error.StackUnderflow)
+    else
+        @as(u32, @bitCast(popI32(env) catch return error.StackUnderflow));
+    const addr = base +| ma.offset;
+    if (addr > mem.byteLen() or size > mem.byteLen() - addr) return error.OutOfBoundsMemoryAccess;
     const a: usize = @intCast(addr);
     return mem.data[a..][0..@intCast(size)];
 }
@@ -230,12 +234,8 @@ pub fn executeSIMD(env: *ExecEnv, code: []const u8, ip: *usize) SimdError!void {
         0x0B => { // v128.store
             const ma = readMemarg(code, ip);
             const val = try popV128(env);
-            const base: u32 = @bitCast(try popI32(env));
-            const addr = @as(u64, base) + ma.offset;
-            const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
-            if (addr + 16 > mem.byteLen()) return error.OutOfBoundsMemoryAccess;
-            const a: usize = @intCast(addr);
-            std.mem.writeInt(u128, mem.data[a..][0..16], val, .little);
+            const slice = try getMemSlice(env, ma, 16);
+            std.mem.writeInt(u128, slice[0..16], val, .little);
         },
 
         // ── v128.const ──────────────────────────────────────────────
@@ -801,12 +801,8 @@ fn storeLane(env: *ExecEnv, code: []const u8, ip: *usize, comptime byte_width: c
     ip.* += 1;
     if (lane_idx >= 16 / byte_width) return error.UnknownOpcode;
     const v: [16]u8 = @bitCast(try popV128(env));
-    const base: u32 = @bitCast(popI32(env) catch return error.StackUnderflow);
-    const addr = @as(u64, base) + ma.offset;
-    const mem = env.module_inst.getMemory(ma.mem_idx) orelse return error.OutOfBoundsMemoryAccess;
-    if (addr + byte_width > mem.byteLen()) return error.OutOfBoundsMemoryAccess;
-    const a: usize = @intCast(addr);
-    @memcpy(mem.data[a..][0..byte_width], v[lane_idx * byte_width ..][0..byte_width]);
+    const slice = try getMemSlice(env, ma, byte_width);
+    @memcpy(slice, v[lane_idx * byte_width ..][0..byte_width]);
 }
 
 // ── Generic comparison ──────────────────────────────────────────────────

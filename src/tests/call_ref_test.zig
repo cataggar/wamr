@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const aot_harness = @import("aot_harness.zig");
+const wast_runner = @import("wast_runner.zig");
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
 const expectScriptPassesIn = @import("trap_order_test.zig").expectScriptPassesIn;
 
@@ -163,4 +164,45 @@ test "call_ref and tables: an imported function runs in its own instance" {
     aot_harness.g_optimize = false;
     defer aot_harness.g_optimize = true;
     try expectScriptPassesIn(arena.allocator(), "imported-refs", imported_script);
+}
+
+test "calls: twenty results in order" {
+    const twenty = comptime repeat(" i32", 20);
+    // Each result is worth a digit's weight, so a lost or moved one changes the sum.
+    try expectScriptPasses("twenty-results", comptime "(module (type $t (func (result" ++ twenty ++ ")))\n(table funcref (elem $f $tail))\n" ++
+        "(func $f (type $t)" ++ repeat(" (i32.const 1)", 18) ++ " (i32.const 2) (i32.const 3))\n" ++
+        "(func $tail (type $t) (return_call $f))\n" ++
+        "(func (export \"direct\") (result i32) (call $f) (i32.sub)" ++ repeat(" (i32.add)", 18) ++ ")\n" ++
+        "(func (export \"tail\") (result i32) (call $tail) (i32.sub)" ++ repeat(" (i32.add)", 18) ++ ")\n" ++
+        "(func (export \"indirect\") (param i32) (result i32) (call_indirect (type $t) (local.get 0)) (i32.sub)" ++ repeat(" (i32.add)", 18) ++ "))\n" ++
+        \\(assert_return (invoke "direct") (i32.const 17))
+        \\(assert_return (invoke "tail") (i32.const 17))
+        \\(assert_return (invoke "indirect" (i32.const 0)) (i32.const 17))
+        \\(assert_return (invoke "indirect" (i32.const 1)) (i32.const 17))
+    );
+}
+
+test "calls: more results than fit eight bits in compiled code" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const keep_ends = comptime " (local.set $last)" ++ repeat(" (drop)", 298) ++ " (i64.sub (local.get $last))";
+    const many = comptime "(module (type $many (func (param i64) (result" ++ repeat(" i64", 300) ++ ")))\n" ++
+        "(table funcref (elem $f))\n(func $f (type $many) (local.get 0)" ++ repeat(" (i64.const 5)", 298) ++ " (i64.const 7))\n" ++
+        "(func (export \"direct\") (param i64) (result i64) (local $last i64) (call $f (local.get 0))" ++ keep_ends ++ ")\n" ++
+        "(func (export \"indirect\") (param i64) (result i64) (local $last i64) (call_indirect (type $many) (local.get 0) (i32.const 0))" ++ keep_ends ++ ")\n" ++
+        "(func (export \"ref\") (param i64) (result i64) (local $last i64) (call_ref $many (local.get 0) (ref.func $f))" ++ keep_ends ++ "))\n" ++
+        \\(assert_return (invoke "direct" (i64.const 49)) (i64.const 42))
+        \\(assert_return (invoke "indirect" (i64.const 49)) (i64.const 42))
+        \\(assert_return (invoke "ref" (i64.const 49)) (i64.const 42))
+    ;
+    const result = wast_runner.runMode(std.testing.allocator, many, "many-results", std.testing.io, .aot);
+    try std.testing.expectEqual(@as(u32, 0), result.failed + result.skipped);
+    try std.testing.expect(result.passed >= 3);
+}
+
+fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
+    comptime {
+        const copies: [count][text.len]u8 = @splat(text[0..text.len].*);
+        const flat: [count * text.len]u8 = @bitCast(copies);
+        return &flat;
+    }
 }

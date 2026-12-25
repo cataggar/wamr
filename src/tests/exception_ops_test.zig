@@ -14,6 +14,7 @@ const wabt = @import("wabt");
 const aot_harness = @import("aot_harness.zig");
 const wast_runner = @import("wast_runner.zig");
 const spec_json_runner = @import("spec_json_runner.zig");
+const trap_order = @import("trap_order_test.zig");
 
 const aot_runtime = wamr.aot_runtime;
 const ir = wamr.ir;
@@ -337,7 +338,7 @@ test "exception ops: baseline tier falls back per function and callers still pro
         for ([_]jit_tiering.JitTier{ .baseline, .tiered }) |tier| {
             var compiled = try jit_tiering.compileModuleBaseline(allocator, &parsed, .{ .jit_tier = tier });
             defer compiled.deinit(allocator);
-            try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, true, true }, compiled.fell_back_to_ssa);
+            try std.testing.expectEqualSlices(bool, &.{ true, false, false, false, false, true }, compiled.fell_back_to_ssa);
         }
     }
 
@@ -408,6 +409,23 @@ test "exception ops: the optimizer leaves such functions alone" {
     try std.testing.expectEqualSlices(u8, unoptimized, optimized);
 }
 
+test "exception ops: the interpreter takes tags of up to sixteen parameters" {
+    inline for (.{ " i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64", " i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64" }, .{ true, false }) |params, accepted| {
+        const wasm = try compileText("(module (tag (param" ++ params ++ ")))");
+        defer allocator.free(wasm);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const module = try wamr.loader.load(wasm, arena.allocator());
+        if (wamr.instance.instantiate(&module, allocator)) |inst| {
+            defer wamr.instance.destroy(inst);
+            try std.testing.expect(accepted);
+        } else |err| {
+            try std.testing.expect(!accepted);
+            try std.testing.expectEqual(error.TooManyTagParameters, err);
+        }
+    }
+}
+
 test "codegen rejects a block without a terminator" {
     inline for (.{ wamr.x86_64_compile, wamr.aarch64_compile }) |backend| {
         for ([_]bool{ true, false }) |terminated| {
@@ -433,4 +451,19 @@ test "codegen rejects a block without a terminator" {
             }
         }
     }
+}
+
+test "a try block that delegates is skipped as a whole" {
+    // run:    local.get 0, if, try, nop, delegate 0, end, i32.const 7
+    // nested: block, local.get 0, br_if 0, try, nop, delegate 0, end, i32.const 7
+    // The compilers do not take this form.
+    try trap_order.expectModesPass(&.{.interp}, allocator, "delegate",
+        \\(module binary
+        \\  "\00\61\73\6d\01\00\00\00\01\06\01\60\01\7f\01\7f\03\03\02\00\00"
+        \\  "\07\10\02\03\72\75\6e\00\00\06\6e\65\73\74\65\64\00\01\0a\21\02"
+        \\  "\0e\00\20\00\04\40\06\40\01\18\00\0b\41\07\0b"
+        \\  "\10\00\02\40\20\00\0d\00\06\40\01\18\00\0b\41\07\0b")
+        \\(assert_return (invoke "run" (i32.const 0)) (i32.const 7))
+        \\(assert_return (invoke "nested" (i32.const 1)) (i32.const 7))
+    );
 }

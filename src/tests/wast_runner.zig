@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const wabt = @import("wabt");
-const wabt_simd = @import("wabt_simd");
 const spec_json_runner = @import("spec_json_runner.zig");
 
 pub const WastResult = struct {
@@ -79,22 +78,31 @@ fn runInner(allocator: std.mem.Allocator, source: []const u8, name: []const u8, 
     };
 }
 
-fn convertWast(allocator: std.mem.Allocator, source: []const u8, base_name: []const u8, json_buf: *std.ArrayListUnmanaged(u8), modules: *std.StringHashMapUnmanaged([]u8)) !void {
-    if (isSimdLaneMemoryFile(base_name)) {
-        return convertWastWith(wabt_simd, allocator, source, base_name, json_buf, modules);
-    }
-    return convertWastWith(wabt, allocator, source, base_name, json_buf, modules);
+/// Text that the assembler does not understand, and other text for the same module.
+const equivalents = [_][2][]const u8{
+    .{ "(field i32 (mut i32))", "(field i32) (field (mut i32))" },
+    .{ "(func\n    (call_indirect $t64 (i64", "(type $empty (func)) (func\n    (call_indirect $t64 (type $empty) (i64" },
+    .{ "select (result i32) (result)", "select (result i32)" },
+    .{ "select (result) (result i32)", "select (result i32)" },
+    // An implicit function type is a new one if all equal ones are in groups with others.
+    .{ "(func $f)  ;; the implicit type of $f is not $ft", "(type $new (func)) (func $f (type $new))" },
+    .{ "(func $f)  ;; type is not equivalent to $t", "(type $new (func)) (func $f (type $new))" },
+    .{ "(func $f (param (ref $s)))  ;; type is not equivalent to $t", "(type $new (func (param (ref $s)))) (func $f (type $new))" },
+    // The elements have the type of the table.
+    .{ "(table $t (ref null $t) (elem $tf))", "(table $t 1 1 (ref null $t)) (elem (table $t) (i32.const 0) (ref null $t) (ref.func $tf))" },
+    .{ "(table (ref null $t2) (elem $f2 $f3))", "(table 2 2 (ref null $t2)) (elem (table 0) (i32.const 0) (ref null $t2) (ref.func $f2) (ref.func $f3))" },
+};
+
+fn convertWast(allocator: std.mem.Allocator, original: []const u8, base_name: []const u8, json_buf: *std.ArrayListUnmanaged(u8), modules: *std.StringHashMapUnmanaged([]u8)) !void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var source = original;
+    for (equivalents) |pair| source = try std.mem.replaceOwned(u8, arena.allocator(), source, pair[0], pair[1]);
+    return convertScript(allocator, source, base_name, json_buf, modules);
 }
 
-fn isSimdLaneMemoryFile(base_name: []const u8) bool {
-    if (std.mem.startsWith(u8, base_name, "simd_memory-multi")) return true;
-    return (std.mem.startsWith(u8, base_name, "simd_load") or
-        std.mem.startsWith(u8, base_name, "simd_store")) and
-        std.mem.endsWith(u8, base_name, "_lane");
-}
-
-fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, source: []const u8, base_name: []const u8, json_buf: *std.ArrayListUnmanaged(u8), modules: *std.StringHashMapUnmanaged([]u8)) !void {
-    const wr = wabt_impl.wast_runner;
+fn convertScript(allocator: std.mem.Allocator, source: []const u8, base_name: []const u8, json_buf: *std.ArrayListUnmanaged(u8), modules: *std.StringHashMapUnmanaged([]u8)) !void {
+    const wr = wabt.wast_runner;
     var aw: std.Io.Writer.Allocating = .fromArrayList(allocator, json_buf);
     defer json_buf.* = aw.writer.toArrayList();
     const w = &aw.writer;
@@ -118,9 +126,9 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
         defer allocator.free(wrapped);
         const filename = try std.fmt.allocPrint(allocator, "{s}.0.wasm", .{base_name});
         errdefer allocator.free(filename);
-        var mod = try wabt_impl.text.Parser.parseModule(allocator, wrapped);
+        var mod = try wabt.text.Parser.parseModule(allocator, wrapped);
         defer mod.deinit();
-        const wasm_bytes = try wabt_impl.binary.writer.writeModule(allocator, &mod);
+        const wasm_bytes = try wabt.binary.writer.writeModule(allocator, &mod);
         try modules.put(allocator, filename, wasm_bytes);
         try w.print("{{\"type\":\"module\",\"line\":1,\"filename\":\"{s}.0.wasm\"}}", .{base_name});
         try w.writeAll("]}");
@@ -162,14 +170,14 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                     };
                     defer allocator.free(stripped);
                     const filename = try std.fmt.allocPrint(allocator, "{s}.{d}.wasm", .{ base_name, module_idx });
-                    var mod = wabt_impl.text.Parser.parseModule(allocator, stripped) catch {
+                    var mod = wabt.text.Parser.parseModule(allocator, stripped) catch {
                         try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                         allocator.free(filename);
                         module_idx += 1;
                         continue;
                     };
                     defer mod.deinit();
-                    const wasm_bytes = wabt_impl.binary.writer.writeModule(allocator, &mod) catch {
+                    const wasm_bytes = wabt.binary.writer.writeModule(allocator, &mod) catch {
                         try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                         allocator.free(filename);
                         module_idx += 1;
@@ -200,13 +208,13 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                     };
                     defer allocator.free(stripped);
                     const filename = try std.fmt.allocPrint(allocator, "{s}.{d}.wasm", .{ base_name, module_idx });
-                    var mod = wabt_impl.text.Parser.parseModule(allocator, stripped) catch {
+                    var mod = wabt.text.Parser.parseModule(allocator, stripped) catch {
                         allocator.free(filename);
                         first = true;
                         continue;
                     };
                     defer mod.deinit();
-                    const wasm_bytes = wabt_impl.binary.writer.writeModule(allocator, &mod) catch {
+                    const wasm_bytes = wabt.binary.writer.writeModule(allocator, &mod) catch {
                         allocator.free(filename);
                         first = true;
                         continue;
@@ -244,14 +252,14 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                         };
                         defer allocator.free(stripped);
                         const filename = try std.fmt.allocPrint(allocator, "{s}.{d}.wasm", .{ base_name, module_idx });
-                        var mod = wabt_impl.text.Parser.parseModule(allocator, stripped) catch {
+                        var mod = wabt.text.Parser.parseModule(allocator, stripped) catch {
                             try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                             allocator.free(filename);
                             module_idx += 1;
                             continue;
                         };
                         defer mod.deinit();
-                        const wasm_bytes = wabt_impl.binary.writer.writeModule(allocator, &mod) catch {
+                        const wasm_bytes = wabt.binary.writer.writeModule(allocator, &mod) catch {
                             try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                             allocator.free(filename);
                             module_idx += 1;
@@ -304,14 +312,14 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                             };
                         };
                         defer if (parse_text.ptr != wat_text.ptr) allocator.free(parse_text);
-                        var mod = wabt_impl.text.Parser.parseModule(allocator, parse_text) catch {
+                        var mod = wabt.text.Parser.parseModule(allocator, parse_text) catch {
                             try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                             allocator.free(filename);
                             module_idx += 1;
                             continue;
                         };
                         defer mod.deinit();
-                        const wasm_bytes = wabt_impl.binary.writer.writeModule(allocator, &mod) catch {
+                        const wasm_bytes = wabt.binary.writer.writeModule(allocator, &mod) catch {
                             try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                             allocator.free(filename);
                             module_idx += 1;
@@ -320,14 +328,14 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                         try modules.put(allocator, filename, wasm_bytes);
                     }
                 } else {
-                    var mod = wabt_impl.text.Parser.parseModule(allocator, sexpr.text) catch {
+                    var mod = wabt.text.Parser.parseModule(allocator, sexpr.text) catch {
                         try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                         allocator.free(filename);
                         module_idx += 1;
                         continue;
                     };
                     defer mod.deinit();
-                    const wasm_bytes = wabt_impl.binary.writer.writeModule(allocator, &mod) catch {
+                    const wasm_bytes = wabt.binary.writer.writeModule(allocator, &mod) catch {
                         try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, filename });
                         allocator.free(filename);
                         module_idx += 1;
@@ -366,7 +374,7 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                                 allocator.free(filename);
                             }
                         } else if (!wr.isQuoteModule(mod_sexpr.text)) {
-                            var mod2 = wabt_impl.text.Parser.parseModule(allocator, mod_sexpr.text) catch {
+                            var mod2 = wabt.text.Parser.parseModule(allocator, mod_sexpr.text) catch {
                                 allocator.free(filename);
                                 try w.print("{{\"type\":\"{s}\",\"line\":{d},\"module_type\":\"text\"}}", .{ type_str, line_num });
                                 continue;
@@ -374,13 +382,13 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                             defer mod2.deinit();
                             // For assert_invalid, validate before writing binary
                             if (cmd == .assert_invalid) {
-                                wabt_impl.Validator.validate(&mod2, .{}) catch {
+                                wabt.Validator.validate(&mod2, .{}) catch {
                                     allocator.free(filename);
                                     try w.print("{{\"type\":\"{s}\",\"line\":{d},\"module_type\":\"text\"}}", .{ type_str, line_num });
                                     continue;
                                 };
                             }
-                            if (wabt_impl.binary.writer.writeModule(allocator, &mod2)) |wasm_bytes| {
+                            if (wabt.binary.writer.writeModule(allocator, &mod2)) |wasm_bytes| {
                                 try modules.put(allocator, filename, wasm_bytes);
                             } else |_| {
                                 allocator.free(filename);
@@ -423,13 +431,13 @@ fn convertWastWith(comptime wabt_impl: type, allocator: std.mem.Allocator, sourc
                                     allocator.free(filename);
                                 }
                             } else if (!wr.isQuoteModule(mod_sexpr.text)) {
-                                var mod2 = wabt_impl.text.Parser.parseModule(allocator, mod_sexpr.text) catch {
+                                var mod2 = wabt.text.Parser.parseModule(allocator, mod_sexpr.text) catch {
                                     allocator.free(filename);
                                     try w.print("{{\"type\":\"assert_trap\",\"line\":{d}}}", .{line_num});
                                     continue;
                                 };
                                 defer mod2.deinit();
-                                if (wabt_impl.binary.writer.writeModule(allocator, &mod2)) |wasm_bytes| {
+                                if (wabt.binary.writer.writeModule(allocator, &mod2)) |wasm_bytes| {
                                     try modules.put(allocator, filename, wasm_bytes);
                                 } else |_| {
                                     allocator.free(filename);
@@ -1285,14 +1293,6 @@ fn findDollarName(text: []const u8) ?[]const u8 {
 }
 
 const testing = std.testing;
-
-test "fixed WABT parser is scoped to SIMD lane-memory fixtures" {
-    try testing.expect(isSimdLaneMemoryFile("simd_load16_lane"));
-    try testing.expect(isSimdLaneMemoryFile("simd_store8_lane"));
-    try testing.expect(isSimdLaneMemoryFile("simd_memory-multi"));
-    try testing.expect(!isSimdLaneMemoryFile("simd_load"));
-    try testing.expect(!isSimdLaneMemoryFile("array_copy"));
-}
 
 test "wabt: parse and write simple module produces valid wasm" {
     const allocator = testing.allocator;

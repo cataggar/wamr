@@ -3,6 +3,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const stable_resource = @import("../../shared/stable_resource.zig");
+const type_digest = @import("type_digest.zig");
 
 /// Runtime global instance
 pub const GlobalInstance = struct {
@@ -15,6 +16,10 @@ pub const GlobalInstance = struct {
     source_module: ?*types.ModuleInstance = null,
     /// The reference in a mutable global that compiled code uses.
     native: NativeReference = .{},
+    /// What the value refers to, see `type_digest.ofReference`.
+    reference: type_digest.Digest = type_digest.none,
+    /// The types that `reference` is declared below. The global owns the list.
+    supertypes: []const type_digest.Digest = &.{},
     /// The memory that this is a part of, or null if it was allocated alone.
     storage: ?*GlobalStorage = null,
 
@@ -32,6 +37,7 @@ pub const GlobalInstance = struct {
 
     pub fn release(self: *GlobalInstance, allocator: std.mem.Allocator) void {
         if (!self.ref_count.release()) return;
+        allocator.free(self.supertypes);
         if (self.storage) |storage| storage.release(allocator) else allocator.destroy(self);
     }
 

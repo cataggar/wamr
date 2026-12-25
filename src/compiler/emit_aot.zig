@@ -11,6 +11,7 @@ const std = @import("std");
 const types = @import("../runtime/common/types.zig");
 const link_values = @import("../runtime/common/link_values.zig");
 const SegmentOffset = link_values.SegmentOffset;
+const type_digest = @import("../runtime/common/type_digest.zig");
 pub const native_abi = @import("../runtime/aot/native_abi.zig");
 
 /// AOT binary magic number ("\0aot" little-endian).
@@ -452,6 +453,56 @@ pub fn emit(
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+/// Adds the digests of types and references to the compiled module `image`, if
+/// the value types in it do not say everything. Takes `image`.
+pub fn withTypeDigests(allocator: std.mem.Allocator, image: []u8, module: *const types.WasmModule) error{OutOfMemory}![]u8 {
+    var result: std.ArrayList(u8) = .fromOwnedSlice(image);
+    errdefer result.deinit(allocator);
+    if (module.type_digests.len == 0) return result.toOwnedSlice(allocator);
+
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(allocator);
+    try appendU32Le(&payload, allocator, @intCast(module.types.len));
+    for (0..module.types.len) |i| try payload.appendSlice(allocator, &type_digest.ofSignature(module, @intCast(i)));
+
+    const Writer = struct {
+        fn reference(list: *std.ArrayList(u8), gpa: std.mem.Allocator, owner: *const types.WasmModule, kind: types.ExternalKind, index: u32, type_index: u32) !void {
+            const digest = type_digest.ofReference(owner, type_index);
+            if (!type_digest.eql(digest, type_digest.none)) try entry(list, gpa, kind, index, digest);
+        }
+
+        fn global(list: *std.ArrayList(u8), gpa: std.mem.Allocator, owner: *const types.WasmModule, index: u32, global_type: types.GlobalType) !void {
+            try reference(list, gpa, owner, .global, index, global_type.type_idx);
+            if (global_type.mutability == .mutable) return;
+            const supertypes = try type_digest.ofSupertypes(gpa, owner, global_type.type_idx);
+            defer gpa.free(supertypes);
+            for (supertypes) |digest| try entry(list, gpa, .global, index, digest);
+        }
+
+        fn entry(list: *std.ArrayList(u8), gpa: std.mem.Allocator, kind: types.ExternalKind, index: u32, digest: type_digest.Digest) !void {
+            try list.append(gpa, @backingInt(kind));
+            try appendU32Le(list, gpa, index);
+            try list.appendSlice(gpa, &digest);
+        }
+    };
+    var tables: u32 = 0;
+    for (module.imports) |imp| {
+        const table = imp.table_type orelse continue;
+        try Writer.reference(&payload, allocator, module, .table, tables, table.elem_tidx);
+        tables += 1;
+    }
+    for (module.tables, tables..) |table, i| try Writer.reference(&payload, allocator, module, .table, @intCast(i), table.elem_tidx);
+    var globals: u32 = 0;
+    for (module.imports) |imp| {
+        const global = imp.global_type orelse continue;
+        try Writer.reference(&payload, allocator, module, .global, globals, global.type_idx);
+        globals += 1;
+    }
+    for (module.globals, globals..) |global, i| try Writer.global(&payload, allocator, module, @intCast(i), global.global_type);
+    try emitSection(allocator, &result, 16, payload.items);
+    return result.toOwnedSlice(allocator);
+}
 
 fn emitSection(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), section_type: u32, payload: []const u8) !void {
     try appendU32Le(buf, allocator, section_type);

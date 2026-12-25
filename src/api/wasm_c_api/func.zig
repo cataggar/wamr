@@ -284,6 +284,7 @@ pub fn trapMessageForAotError(reason: aot_runtime.TrapReason, err: anyerror) []c
         => |tag| "wasm trap: " ++ comptime aot_runtime.trapReasonText(tag),
         .out_of_bounds_memory => "wasm trap: out of bounds memory access",
         .unaligned_atomic => "wasm trap: unaligned atomic",
+        .expected_shared_memory => "wasm trap: expected shared memory",
         .fuel_exhausted => "wasm trap: fuel exhausted",
         .timed_out => "wasm trap: execution timed out",
         .uncaught_exception => "wasm trap: uncaught exception",

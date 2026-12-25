@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const types = @import("../../runtime/common/types.zig");
 const global_slots = @import("../../runtime/common/global_slots.zig");
 const opcode_mod = @import("../../runtime/interpreter/opcode.zig");
+const immediates = @import("../../runtime/interpreter/immediates.zig");
 const leb128 = @import("../../shared/utils/leb128.zig");
 const emit = @import("x86_64_emit.zig");
 const stk = @import("x86_64_stack.zig");
@@ -161,7 +162,9 @@ inline fn readMemArg(bytes: []const u8, ip: *usize) BaselineError!u32 {
         const mem_idx = try readU32(bytes, ip);
         if (mem_idx != 0) return error.BaselineUnsupported;
     }
-    return readU32(bytes, ip);
+    const offset = leb128.readUnsigned(u64, bytes[ip.*..]) catch return error.InvalidBytecode;
+    ip.* += offset.bytes_read;
+    return std.math.cast(u32, offset.value) orelse error.BaselineUnsupported;
 }
 
 fn globalKindByIdx(module: *const types.WasmModule, idx: u32) BaselineError!ValKind {
@@ -514,8 +517,15 @@ pub fn compileFunction(
     var fused_cc: ?Cc = null;
     var func_closed = false;
 
+    // Where the reader that the loader uses sees the next instruction.
+    var checked_ip: usize = 0;
+
     while (ip < bytes.len) {
         if (ctrl.items.len == 0) return error.InvalidBytecode;
+        if (std.debug.runtime_safety) {
+            std.debug.assert(ip == checked_ip);
+            _ = immediates.next(bytes, &checked_ip) catch return error.BaselineUnsupported;
+        }
         const op_offset = ip;
         const raw_op = bytes[ip];
         ip += 1;
@@ -1302,64 +1312,15 @@ fn hasLoop(bytes: []const u8) bool {
     if (std.mem.indexOfScalar(u8, bytes, @backingInt(Opcode.loop)) == null) return false;
     var ip: usize = 0;
     while (ip < bytes.len) {
-        const op: Opcode = @fromBackingInt(bytes[ip]);
-        ip += 1;
-        switch (op) {
-            .loop => return true,
-            .block, .@"if" => _ = readS33(bytes, &ip) catch return true,
-            .@"else", .end => {},
-            else => skipDeadOpImmediates(op, bytes, &ip) catch return true,
-        }
+        const ins = immediates.next(bytes, &ip) catch return true;
+        if (ins.op == @backingInt(Opcode.loop)) return true;
     }
     return false;
 }
 
 /// Advance `ip` past the immediates of any supported non-control opcode.
 pub fn skipDeadOpImmediates(op: Opcode, bytes: []const u8, ip: *usize) BaselineError!void {
-    switch (op) {
-        .@"unreachable", .nop, .@"return", .drop, .select, .ref_is_null => {},
-        .br, .br_if, .call, .call_ref, .local_get, .local_set, .local_tee, .global_get, .global_set, .table_get, .table_set, .ref_func, .memory_size, .memory_grow => {
-            _ = try readU32(bytes, ip);
-        },
-        .call_indirect => {
-            _ = try readU32(bytes, ip);
-            _ = try readU32(bytes, ip);
-        },
-        .br_table => {
-            const n = try readU32(bytes, ip);
-            for (0..n) |_| _ = try readU32(bytes, ip);
-            _ = try readU32(bytes, ip);
-        },
-        .select_t => {
-            const n = try readU32(bytes, ip);
-            if (ip.* + n > bytes.len) return error.InvalidBytecode;
-            ip.* += n;
-        },
-        .ref_null => _ = try readS33(bytes, ip),
-        .i32_const => _ = try readI32(bytes, ip),
-        .i64_const => _ = try readI64(bytes, ip),
-        .f32_const => {
-            if (ip.* + 4 > bytes.len) return error.InvalidBytecode;
-            ip.* += 4;
-        },
-        .f64_const => {
-            if (ip.* + 8 > bytes.len) return error.InvalidBytecode;
-            ip.* += 8;
-        },
-        .i32_load, .i64_load, .f32_load, .f64_load, .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u, .i64_load8_s, .i64_load8_u, .i64_load16_s, .i64_load16_u, .i64_load32_s, .i64_load32_u, .i32_store, .i64_store, .f32_store, .f64_store, .i32_store8, .i32_store16, .i64_store8, .i64_store16, .i64_store32 => _ = try readMemArg(bytes, ip),
-        .misc_prefix => {
-            const sub: MiscOpcode = @fromBackingInt(try readU32(bytes, ip));
-            switch (sub) {
-                .i32_trunc_sat_f32_s, .i32_trunc_sat_f32_u, .i32_trunc_sat_f64_s, .i32_trunc_sat_f64_u, .i64_trunc_sat_f32_s, .i64_trunc_sat_f32_u, .i64_trunc_sat_f64_s, .i64_trunc_sat_f64_u => {},
-                .data_drop, .memory_fill, .elem_drop, .table_grow, .table_size => _ = try readU32(bytes, ip),
-                .memory_init, .memory_copy, .table_init => {
-                    _ = try readU32(bytes, ip);
-                    _ = try readU32(bytes, ip);
-                },
-                else => return error.BaselineUnsupported,
-            }
-        },
-        .i32_eqz, .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u, .i64_eqz, .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u, .f32_eq, .f32_ne, .f32_lt, .f32_gt, .f32_le, .f32_ge, .f64_eq, .f64_ne, .f64_lt, .f64_gt, .f64_le, .f64_ge, .i32_clz, .i32_ctz, .i32_popcnt, .i32_add, .i32_sub, .i32_mul, .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u, .i32_and, .i32_or, .i32_xor, .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotl, .i32_rotr, .i64_clz, .i64_ctz, .i64_popcnt, .i64_add, .i64_sub, .i64_mul, .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotl, .i64_rotr, .f32_abs, .f32_neg, .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest, .f32_sqrt, .f32_add, .f32_sub, .f32_mul, .f32_div, .f32_min, .f32_max, .f32_copysign, .f64_abs, .f64_neg, .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest, .f64_sqrt, .f64_add, .f64_sub, .f64_mul, .f64_div, .f64_min, .f64_max, .f64_copysign, .i32_wrap_i64, .i32_trunc_f32_s, .i32_trunc_f32_u, .i32_trunc_f64_s, .i32_trunc_f64_u, .i64_extend_i32_s, .i64_extend_i32_u, .i64_trunc_f32_s, .i64_trunc_f32_u, .i64_trunc_f64_s, .i64_trunc_f64_u, .f32_convert_i32_s, .f32_convert_i32_u, .f32_convert_i64_s, .f32_convert_i64_u, .f32_demote_f64, .f64_convert_i32_s, .f64_convert_i32_u, .f64_convert_i64_s, .f64_convert_i64_u, .f64_promote_f32, .i32_reinterpret_f32, .i64_reinterpret_f64, .f32_reinterpret_i32, .f64_reinterpret_i64, .i32_extend8_s, .i32_extend16_s, .i64_extend8_s, .i64_extend16_s, .i64_extend32_s => {},
-        else => return error.BaselineUnsupported,
-    }
+    // These open a block, which is not tracked.
+    if (op == .@"try" or op == .try_table) return error.BaselineUnsupported;
+    _ = immediates.after(bytes, ip, @backingInt(op)) catch return error.InvalidBytecode;
 }

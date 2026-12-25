@@ -10308,7 +10308,7 @@ fn emitCallRef(
 fn emitCallResult(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
-    idx: u8,
+    idx: u16,
     reg_map: *RegMap,
     v128_map: *V128StackMap,
     v128_cache: *V128RegCache,

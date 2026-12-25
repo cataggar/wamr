@@ -3153,7 +3153,7 @@ pub fn instantiateWithOptions(
                     const import_tbl_count = module_ptr.import_table_count;
                     const import_glob_count = module_ptr.import_global_count;
                     var entries: []?core_types.HostFnEntry = &.{};
-                    var imps_buf: []core_types.ImportedFunction = &.{};
+                    var imps_buf: []?core_types.ImportedFunction = &.{};
                     var is_cross: []bool = &.{};
                     var mems_buf: []*core_types.MemoryInstance = &.{};
                     var tbls_buf: []*core_types.TableInstance = &.{};
@@ -3163,7 +3163,7 @@ pub fn instantiateWithOptions(
                     if (import_func_count > 0) {
                         entries = allocator.alloc(?core_types.HostFnEntry, import_func_count) catch continue;
                         @memset(entries, null);
-                        imps_buf = allocator.alloc(core_types.ImportedFunction, import_func_count) catch {
+                        imps_buf = allocator.alloc(?core_types.ImportedFunction, import_func_count) catch {
                             allocator.free(entries);
                             continue;
                         };
@@ -3173,6 +3173,7 @@ pub fn instantiateWithOptions(
                             continue;
                         };
                         @memset(is_cross, false);
+                        @memset(imps_buf, null);
                     }
                     // Per-kind resolution buffers; allocated lazily so a module
                     // with e.g. zero memory imports never touches the allocator.
@@ -3361,6 +3362,8 @@ pub fn instantiateWithOptions(
                                         continue;
                                     },
                                 }
+                                // Lowered functions take and return numbers.
+                                if (module_ptr.types[imp.func_type_idx.?].hasReferences()) continue;
                                 const canon_idx = cfref.lowered;
                                 const canon = component.canons[canon_idx];
                                 const lower = switch (canon) {
@@ -3535,21 +3538,9 @@ pub fn instantiateWithOptions(
                     }
 
                     // Instantiate, optionally seeding `import_functions` for
-                    // cross-instance wiring. Slots that aren't cross-instance
-                    // get a safe placeholder pointing at any cross-source we
-                    // saw — interp dispatch never reaches them because their
-                    // `host_func_entries[i]` is non-null (canon.lower) or the
-                    // import is unresolved (caught by the no-op stub before
-                    // `import_functions` is consulted).
+                    // cross-instance wiring. The other slots are null.
                     const mi = blk: {
                         if (has_imports_resolved or first_cross_src != null) {
-                            if (first_cross_src) |placeholder| {
-                                for (imps_buf, 0..) |*slot, i| {
-                                    if (!is_cross[i]) {
-                                        slot.* = .{ .module_inst = placeholder, .func_idx = 0 };
-                                    }
-                                }
-                            }
                             const ctx = inst_mod.ImportContext{
                                 .functions = imps_buf,
                                 .memories = mems_buf,
@@ -4576,6 +4567,7 @@ fn resolveAotImportedFunctionOverrides(
                             imp,
                             module,
                         ) catch |err| blk: {
+                            if (err == error.IncompatibleImport) return err;
                             if (err != error.OutOfTrampolineSlots) {
                                 std.log.warn(
                                     "[aot reject] core module {d}: canon-lower thunk for '{s}.{s}' failed ({s}); falling back to cross-instance / trap-stub",
@@ -4633,13 +4625,8 @@ fn resolveAotImportedFunctionOverrides(
 
             if (thunk == null) {
                 thunk = installCrossInstanceThunk(allocator, inst, component, src_entry, imp, module) catch |err| blk: {
-                    // Suppress the per-import warning when the pool
-                    // is exhausted: the structured `[aot trampoline-
-                    // pool] exhausted ...` error already fired once
-                    // from `reserveSlot`, and the next-loop-iteration
-                    // `pool.exhausted` short-circuit kicks in
-                    // immediately so the user sees one diagnostic
-                    // instead of a 30-line warning storm (#756).
+                    // `reserveSlot` has reported an exhausted pool already (#756).
+                    if (err == error.IncompatibleImport) return err;
                     if (err != error.OutOfTrampolineSlots) {
                         std.log.warn(
                             "[aot reject] core module {d}: cross-instance thunk for '{s}.{s}' failed ({s}); installing trap-on-call stub",
@@ -4727,6 +4714,7 @@ fn installCrossInstanceThunk(
 
     if (imp.func_type_idx >= module.func_types.len) return error.InvalidFuncType;
     const ft = module.func_types[imp.func_type_idx];
+    if (!aot_runtime.functionHasType(target_ai, target_func_idx, ft)) return error.IncompatibleImport;
 
     // Scalar signatures use either the normal nine-arg relay or the
     // dedicated 10–15 arg relay. The latter is required for lowered socket
@@ -4953,6 +4941,7 @@ fn installCanonLowerBackedCrossInstanceThunk(
     // `UnsupportedSignature` — silently degraded by `genericDispatcher`
     // (`host_trampolines.zig:175`) to a `return 0`. Issue #707.
     if (imp.func_type_idx >= module.func_types.len) return error.InvalidFuncType;
+    if (module.hasReferencesInType(imp.func_type_idx)) return error.IncompatibleImport;
     const ft = module.func_types[imp.func_type_idx];
 
     const canonical_abi = @import("canonical_abi.zig");

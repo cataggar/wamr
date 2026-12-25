@@ -143,7 +143,7 @@ pub fn emitTypedCall(
     }
 }
 
-pub fn emitTypedCallResult(code: *emit.CodeBuffer, inst: ir.Inst, idx: u8, sctx: *const SimdCtx) !void {
+pub fn emitTypedCallResult(code: *emit.CodeBuffer, inst: ir.Inst, idx: u16, sctx: *const SimdCtx) !void {
     const dest = inst.dest orelse return;
     const rel_off = sctx.call_result_layout.offsets.get(dest) orelse (@as(u32, idx) * 8);
     const disp: i32 = sctx.call_result_layout.scratch_base_off + @as(i32, @intCast(rel_off));

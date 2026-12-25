@@ -27,6 +27,7 @@ const types = @import("../../runtime/common/types.zig");
 const GlobalSlot = @import("../../runtime/common/global_slots.zig").GlobalSlot;
 const opcode_mod = @import("../../runtime/interpreter/opcode.zig");
 const leb128 = @import("../../shared/utils/leb128.zig");
+const immediates = @import("../../runtime/interpreter/immediates.zig");
 const baseline = @import("x86_64.zig");
 const emit = @import("x86_64_emit.zig");
 const osr = @import("x86_64_osr.zig");
@@ -217,7 +218,7 @@ const Writer = struct {
         ip.* += 1;
         switch (op) {
             .block, .loop, .@"if" => {
-                try self.skipBlockType(ip);
+                try self.skipBlockType(op, ip);
                 region.nested += 1;
             },
             .@"else" => {},
@@ -268,7 +269,7 @@ const Writer = struct {
             ip += 1;
             switch (op) {
                 .block, .loop, .@"if" => {
-                    try self.skipBlockType(&ip);
+                    try self.skipBlockType(op, &ip);
                     nested += 1;
                 },
                 .@"else" => {},
@@ -317,9 +318,8 @@ const Writer = struct {
         return r.value;
     }
 
-    fn skipBlockType(self: *const Writer, ip: *usize) Error!void {
-        const r = leb128.readSigned(i64, self.source[ip.*..]) catch return error.InvalidBytecode;
-        ip.* += r.bytes_read;
+    fn skipBlockType(self: *const Writer, op: Opcode, ip: *usize) Error!void {
+        _ = immediates.after(self.source, ip, @backingInt(op)) catch return error.InvalidBytecode;
     }
 
     fn byte(self: *Writer, b: u8) Error!void {

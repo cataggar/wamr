@@ -1368,7 +1368,3 @@ pub fn lowerSimd(
         },
     }
 }
-
-pub fn skipSimdOperands(code: []const u8, ip: *usize) LowerError!void {
-    return validation.skipSimdOperands(code, ip);
-}

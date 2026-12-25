@@ -17,11 +17,15 @@ const wast_runner = @import("wast_runner.zig");
 
 test {
     // Shares this binary, which links the whole runtime.
+    _ = @import("immediates_test.zig");
+    _ = @import("index64_test.zig");
     _ = @import("integer_width_test.zig");
     _ = @import("call_ref_test.zig");
     _ = @import("reference_branches_test.zig");
     _ = @import("codegen_values_test.zig");
     _ = @import("exception_ops_test.zig");
+    _ = @import("gc_values_test.zig");
+    _ = @import("validation_test.zig");
     _ = @import("lowering_test.zig");
     _ = @import("initializers_test.zig");
 }

@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const wamr = @import("wamr");
+const wabt = @import("wabt");
 const aot_harness = @import("aot_harness.zig");
 
 const instance = wamr.component_instance;
@@ -801,4 +802,81 @@ test "#670 / #672 commit 5: instantiateWithOverrides shares imported tags across
     try std.testing.expectEqual(@as(usize, 1), importer_inst.tags.len);
     try std.testing.expectEqual(exporter_inst.tags[0], importer_inst.tags[0]);
     try std.testing.expect(!importer_inst.tags_owned[0]);
+}
+
+test "an import between core instances has the type that is supplied" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+
+    const definitions = "(type $a (func (param i32))) (type $b (func (param i64))) (func $f (type $a)) (elem declare func $f)";
+    const Case = struct { exported: []const u8, same: []const u8, other: []const u8 };
+    const cases = [_]Case{
+        .{ .exported = "(func (export \"x\") (param i64))", .same = "(func (param i64))", .other = "(func (param i32))" },
+        .{ .exported = "(func (export \"x\") (result i64) (i64.const 1))", .same = "(func (result i64))", .other = "(func (result f64))" },
+        .{ .exported = "(global (export \"x\") i64 (i64.const 1))", .same = "(global i64)", .other = "(global f64)" },
+        .{ .exported = "(global (export \"x\") i64 (i64.const 1))", .same = "(global i64)", .other = "(global (mut i64))" },
+        .{ .exported = "(global (export \"x\") (ref null $a) (ref.null $a))", .same = "(global (ref null $a))", .other = "(global (ref null $b))" },
+        .{ .exported = "(global (export \"x\") (ref null $a) (ref.null $a))", .same = "(global funcref)", .other = "(global externref)" },
+        .{ .exported = "(table (export \"x\") 1 (ref null $a))", .same = "(table 1 (ref null $a))", .other = "(table 1 (ref null $b))" },
+        .{ .exported = "(table (export \"x\") 1 (ref null $a))", .same = "(table 1 (ref null $a))", .other = "(table 1 funcref)" },
+        .{ .exported = "(table (export \"x\") 1 2 funcref)", .same = "(table 1 funcref)", .other = "(table 2 funcref)" },
+        .{ .exported = "(memory (export \"x\") 1 2)", .same = "(memory 1 3)", .other = "(memory 1 1)" },
+        .{ .exported = "(tag (export \"x\") (param i64))", .same = "(tag (param i64))", .other = "(tag (param f64))" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.exported});
+        for ([_]bool{ false, true }) |aot_only| {
+            // The interpreter does not link the tags of components.
+            if (!aot_only and std.mem.startsWith(u8, case.exported, "(tag")) continue;
+            try std.testing.expect(try canLink(definitions, case.exported, case.same, aot_only));
+            try std.testing.expect(!try canLink(definitions, case.exported, case.other, aot_only));
+        }
+    }
+    // Compiled code would call the function with the memory and globals of the importing module.
+    const function = "(global (export \"x\") (ref $a) (ref.func $f))";
+    try std.testing.expect(try canLink(definitions, function, "(global funcref)", false));
+    try std.testing.expect(!try canLink(definitions, function, "(global funcref)", true));
+}
+
+/// Instantiates a component of a core module that exports `x` and one that imports it.
+fn canLink(definitions: []const u8, exported: []const u8, imported: []const u8, aot_only: bool) !bool {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const exporter = try assemble(allocator, &.{ "(module ", definitions, exported, ")" });
+    const importer = try assemble(allocator, &.{ "(module (type $a (func (param i32))) (type $b (func (param i64))) (import \"a\" \"x\" ", imported, ") (func (export \"run\")))" });
+
+    const core_modules = [_]ctypes.CoreModule{ .{ .data = exporter }, .{ .data = importer } };
+    const importer_args = [_]ctypes.CoreInstantiateArg{.{ .name = "a", .instance_idx = 0 }};
+    const core_insts = [_]ctypes.CoreInstanceExpr{
+        .{ .instantiate = .{ .module_idx = 0, .args = &.{} } },
+        .{ .instantiate = .{ .module_idx = 1, .args = &importer_args } },
+    };
+    const component = ctypes.Component{
+        .core_modules = &core_modules,
+        .core_instances = &core_insts,
+        .core_types = &.{},
+        .components = &.{},
+        .instances = &.{},
+        .aliases = &.{},
+        .types = &.{},
+        .canons = &.{},
+        .imports = &.{},
+        .exports = &.{},
+    };
+    const pcs = [_]instance.PrecompiledCore{
+        .{ .module_idx = 0, .cwasm_bytes = try aot_harness.compileWasmToAot(allocator, exporter) },
+        .{ .module_idx = 1, .cwasm_bytes = try aot_harness.compileWasmToAot(allocator, importer) },
+    };
+    const inst = instance.instantiateWithOptions(&component, std.testing.allocator, .{
+        .precompiled_cores = if (aot_only) &pcs else &.{},
+        .aot_only = aot_only,
+    }) catch |err| return if (err == error.AotImportUnresolvable) false else err;
+    defer inst.deinit();
+    const linked = inst.core_instances[1];
+    return linked.aot_inst != null or linked.module_inst != null;
+}
+
+fn assemble(allocator: std.mem.Allocator, parts: []const []const u8) ![]const u8 {
+    var module = try wabt.text.Parser.parseModule(allocator, try std.mem.concat(allocator, u8, parts));
+    return wabt.binary.writer.writeModule(allocator, &module);
 }

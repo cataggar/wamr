@@ -561,7 +561,7 @@ pub const TieringDriver = struct {
         if (self.tier0_module != null) return;
         var arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
         errdefer arena.deinit();
-        const mod = core_loader.loadValidated(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
+        const mod = core_loader.load(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
         const goffs = baseline_x86_64.computeGlobalOffsets(&mod, self.scratch_allocator) catch return error.OutOfMemory;
         self.tier0_arena = arena;
         self.tier0_module = mod;
@@ -575,7 +575,7 @@ pub const TieringDriver = struct {
         if (self.worker_module != null) return;
         var arena = std.heap.ArenaAllocator.init(self.scratch_allocator);
         errdefer arena.deinit();
-        const mod = core_loader.loadValidated(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
+        const mod = core_loader.load(self.wasm_bytes, arena.allocator()) catch return error.CodeMappingFailed;
         if (self.isShuttingDown()) return error.CodeMappingFailed;
         const goffs = baseline_x86_64.computeGlobalOffsets(&mod, self.scratch_allocator) catch return error.OutOfMemory;
         self.worker_arena = arena;

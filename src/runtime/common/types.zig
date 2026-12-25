@@ -1,6 +1,7 @@
 //! Core WebAssembly types used throughout the runtime.
 
 const std = @import("std");
+const type_digest = @import("type_digest.zig");
 const builtin = @import("builtin");
 const config = @import("config");
 const platform = @import("../../platform/platform.zig");
@@ -127,16 +128,23 @@ pub const FuncType = struct {
     field_types: []const ValType = &.{},
     /// For struct/array: field mutability (0=immutable, 1=mutable).
     field_muts: []const u8 = &.{},
+    /// For struct: whether every field has a default value.
+    has_defaults: bool = false,
     /// Declared supertype index (0xFFFFFFFF = none).
     supertype_idx: u32 = 0xFFFFFFFF,
     /// Whether this type is declared `final` (cannot be subtyped).
     is_final: bool = false,
-    /// Recursive group size (1 = singleton/implicit group).
-    rec_group_size: u16 = 1,
-    /// Position of this type within its recursive group (0-based).
-    rec_group_position: u16 = 0,
+    /// Whether another type of the module is declared below this one.
+    has_subtypes: bool = false,
+    /// What `params` and `results` do not say, see `type_digest.ofSignature`.
+    digest: type_digest.Digest = type_digest.none,
 
     pub const Kind = enum(u2) { func, struct_, array };
+
+    pub fn hasReferences(self: *const FuncType) bool {
+        for ([_][]const ValType{ self.params, self.results }) |list| for (list) |value_type| if (value_type.isRef()) return true;
+        return false;
+    }
 };
 
 /// Limits (§2.3.4) — uses u64 to support memory64 proposal.
@@ -175,30 +183,6 @@ pub const GlobalType = struct {
         immutable = 0,
         mutable = 1,
     };
-
-    /// Check if an exported global type is compatible with an imported global type.
-    /// For mutable globals: types must match exactly (invariant).
-    /// For immutable globals: export type must be a subtype of import type (covariant).
-    pub fn importMatches(exp: GlobalType, imp: GlobalType) bool {
-        if (exp.mutability != imp.mutability) return false;
-        if (imp.mutability == .mutable) {
-            return exp.val_type == imp.val_type and exp.type_idx == imp.type_idx;
-        }
-        // Covariant: export subtype of import
-        if (exp.val_type == imp.val_type) {
-            if (imp.type_idx == 0xFFFFFFFF) return true;
-            return exp.type_idx == imp.type_idx;
-        }
-        if (exp.val_type == .nonfuncref and imp.val_type == .funcref) {
-            if (imp.type_idx == 0xFFFFFFFF) return true;
-            return exp.type_idx == imp.type_idx;
-        }
-        if (exp.val_type == .nonexternref and imp.val_type == .externref) {
-            if (imp.type_idx == 0xFFFFFFFF) return true;
-            return exp.type_idx == imp.type_idx;
-        }
-        return false;
-    }
 };
 
 /// Import/Export kinds (§2.5)
@@ -365,6 +349,8 @@ pub const WasmModule = struct {
     /// Canonical type index mapping (same length as types).
     /// canonical_type_map[i] = the canonical index for type i.
     canonical_type_map: []const u32 = &.{},
+    /// The digest of each type, empty if no other module needs them.
+    type_digests: []const type_digest.Digest = &.{},
     imports: []const ImportDesc = &.{},
     functions: []const WasmFunction = &.{},
     tables: []const TableType = &.{},
@@ -1025,6 +1011,8 @@ pub const TableInitialization = struct { context: *anyopaque, token: *const anyo
 
 pub const TableInstance = struct {
     table_type: TableType,
+    /// What the elements refer to, see `type_digest.ofReference`.
+    reference: type_digest.Digest = type_digest.none,
     elements: []TableElement,
     /// Optional host-imposed cap on table element count (sandbox --max-table-elements).
     host_max_elements: ?u32 = null,
@@ -1259,7 +1247,12 @@ pub const earlierImport = @import("global_instance.zig").earlierImport;
 pub const TagInstance = struct {
     /// Number of parameters this tag carries.
     param_arity: u32,
+    /// Their types, see `type_digest.ofParameters`.
+    parameters: type_digest.Digest = type_digest.none,
 };
+
+/// Instantiating a module with a tag of more parameters fails.
+pub const max_exception_params = 16;
 
 /// A resolved imported function target
 pub const ImportedFunction = struct {
@@ -1305,7 +1298,8 @@ pub const ModuleInstance = struct {
     memories: []*MemoryInstance,
     tables: []*TableInstance,
     globals: []*GlobalInstance,
-    import_functions: []const ImportedFunction = &.{},
+    /// Functions of other instances by import function index; null if not linked.
+    import_functions: []const ?ImportedFunction = &.{},
     /// Host (native) functions indexed by import function index.
     /// `host_functions[i]` is the native callback for import function i, or null.
     host_functions: []const ?HostFn = &.{},

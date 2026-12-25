@@ -13,6 +13,7 @@ const std = @import("std");
 const types = @import("../common/types.zig");
 const link_values = @import("../common/link_values.zig");
 const SegmentOffset = link_values.SegmentOffset;
+const type_digest = @import("../common/type_digest.zig");
 const native_abi = @import("native_abi.zig");
 
 // ─── AOT section types ──────────────────────────────────────────────────────
@@ -34,6 +35,7 @@ pub const AotSectionType = enum(u32) {
     type = 13,
     tag = 14,
     table = 15,
+    type_digest = 16,
     _,
 };
 
@@ -76,6 +78,10 @@ pub const ImportedTableDesc = struct {
     elem_type: types.ValType,
     min: u32,
     max: ?u32,
+
+    pub fn tableType(self: ImportedTableDesc) types.TableType {
+        return .{ .elem_type = self.elem_type, .limits = .{ .min = self.min, .max = if (self.max) |max| max else null } };
+    }
 };
 
 pub const ImportedMemoryDesc = struct {
@@ -85,6 +91,14 @@ pub const ImportedMemoryDesc = struct {
     max: ?u32,
     is64: bool = false,
     is_shared: bool = false,
+
+    pub fn memoryType(self: ImportedMemoryDesc) types.MemoryType {
+        return .{
+            .limits = .{ .min = self.min, .max = if (self.max) |max| max else null },
+            .is_memory64 = self.is64,
+            .is_shared = self.is_shared,
+        };
+    }
 };
 
 pub const ImportedGlobalDesc = struct {
@@ -128,6 +142,46 @@ pub const AotElemSegment = struct {
 pub const AotFuncType = struct {
     params: []const types.ValType,
     results: []const types.ValType,
+    /// What these do not say, see `type_digest.ofSignature`.
+    digest: type_digest.Digest = type_digest.none,
+
+    pub fn hasReferences(self: *const AotFuncType) bool {
+        const func_type: types.FuncType = .{ .params = self.params, .results = self.results };
+        return func_type.hasReferences();
+    }
+
+    pub fn eql(self: *const AotFuncType, other: *const AotFuncType) bool {
+        return std.mem.eql(types.ValType, self.params, other.params) and
+            std.mem.eql(types.ValType, self.results, other.results) and type_digest.eql(self.digest, other.digest);
+    }
+
+    /// Whether a caller that gives values of `params` and takes `results` passes
+    /// numbers for numbers and references for references. One result can be left
+    /// where it is returned.
+    pub fn canBeCalledWith(self: *const AotFuncType, params: []const types.ValType, results: []const types.ValType) bool {
+        return sameKinds(params, self.params) and (sameKinds(results, self.results) or (results.len == 0 and self.results.len == 1));
+    }
+
+    fn sameKinds(given: []const types.ValType, declared: []const types.ValType) bool {
+        if (given.len != declared.len) return false;
+        for (given, declared) |a, b| if (a.isRef() != b.isRef() or a.isExternRef() != b.isExternRef()) return false;
+        return true;
+    }
+};
+
+/// What the elements of a table or the value of a global refer to, where the
+/// `ValType` does not say all of it. For an immutable global the types follow that
+/// this one is declared below, in entries of the same index.
+pub const AotReference = struct {
+    kind: types.ExternalKind,
+    /// The index of the table or global, imports first.
+    index: u32,
+    digest: type_digest.Digest,
+
+    fn order(context: AotReference, item: AotReference) std.math.Order {
+        const by_kind = std.math.order(@backingInt(context.kind), @backingInt(item.kind));
+        return if (by_kind == .eq) std.math.order(context.index, item.index) else by_kind;
+    }
 };
 
 pub const AotModule = struct {
@@ -155,6 +209,8 @@ pub const AotModule = struct {
     tag_types: []const u32 = &.{},
     memories: []const types.MemoryType = &.{},
     tables: []const types.TableType = &.{},
+    /// In the order of kind and index.
+    references: []const AotReference = &.{},
     data_segments: []const AotDataSegment = &.{},
     global_inits: []const AotGlobalInit = &.{},
     elem_segments: []const AotElemSegment = &.{},
@@ -172,6 +228,38 @@ pub const AotModule = struct {
             if (exp.kind == kind and std.mem.eql(u8, exp.name, name)) return exp;
         }
         return null;
+    }
+
+    /// The digest of the reference in a table or global, `none` if it has none.
+    pub fn referenceDigest(self: *const AotModule, kind: types.ExternalKind, index: usize) type_digest.Digest {
+        const found = self.referencesOf(kind, index);
+        return if (found.len > 0) found[0].digest else type_digest.none;
+    }
+
+    fn referencesOf(self: *const AotModule, kind: types.ExternalKind, index: usize) []const AotReference {
+        const wanted: AotReference = .{ .kind = kind, .index = @intCast(index), .digest = undefined };
+        const start, const end = std.sort.equalRange(AotReference, self.references, wanted, AotReference.order);
+        return self.references[start..end];
+    }
+
+    /// For `GlobalInstance.supertypes`. The caller owns the list.
+    pub fn supertypes(self: *const AotModule, allocator: std.mem.Allocator, global: usize) error{OutOfMemory}![]const type_digest.Digest {
+        const found = self.referencesOf(.global, global);
+        if (found.len < 2) return &.{};
+        const digests = try allocator.alloc(type_digest.Digest, found.len - 1);
+        for (digests, found[1..]) |*digest, reference| digest.* = reference.digest;
+        return digests;
+    }
+
+    /// Functions of the host take and return numbers.
+    pub fn hasReferencesInType(self: *const AotModule, type_idx: u32) bool {
+        return type_idx >= self.func_types.len or self.func_types[type_idx].hasReferences();
+    }
+
+    /// The digest of what an exception with a tag of this type carries.
+    pub fn tagParameters(self: *const AotModule, type_idx: u32) type_digest.Digest {
+        if (type_idx >= self.func_types.len) return type_digest.none;
+        return type_digest.ofParameters(self.func_types[type_idx].params, self.func_types[type_idx].digest);
     }
 
     pub fn importedTables(self: *const AotModule) []const ImportedTableDesc {
@@ -328,6 +416,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!AotModule 
             .tag => try parseTagSection(&section, &module, arena.allocator()),
             .table => try parseTableSection(&section, &module, arena.allocator()),
             .name => try parseNameSection(&section, &module, arena.allocator()),
+            .type_digest => try parseTypeDigestSection(&section, &module, arena.allocator()),
             else => {}, // Skip unknown/unhandled sections
         }
     }
@@ -379,6 +468,36 @@ fn parseTypeSection(reader: *BinaryReader, module: *AotModule, allocator: std.me
         entry.* = .{ .params = params, .results = try reader.readValTypes(allocator) };
     }
     module.func_types = entries;
+}
+
+/// A digest for each type, all zero where the value types say everything, then
+/// the references of tables and globals that need one.
+fn parseTypeDigestSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const section_size = reader.remaining();
+    const digest_length = type_digest.none.len;
+    const size = section_size -| 4;
+    const type_bytes = @as(usize, module.func_types.len) * digest_length;
+    const entry_length = 5 + digest_length;
+    if (module.references.len > 0 or section_size < 4 or size < type_bytes or (size - type_bytes) % entry_length != 0) return error.InvalidSection;
+    if (try reader.readU32Le() != module.func_types.len) return error.InvalidSection;
+    for (@constCast(module.func_types)) |*func_type| func_type.digest = (try reader.readBytes(digest_length))[0..digest_length].*;
+    const references = allocator.alloc(AotReference, (size - type_bytes) / entry_length) catch return error.OutOfMemory;
+    for (references, 0..) |*reference, i| {
+        const kind = std.enums.fromInt(types.ExternalKind, try reader.readByte()) orelse return error.InvalidSection;
+        reference.* = .{ .kind = kind, .index = try reader.readU32Le(), .digest = (try reader.readBytes(digest_length))[0..digest_length].* };
+        const count = switch (kind) {
+            .table => module.imported_tables.len + module.tables.len,
+            .global => module.imported_globals.len + module.global_inits.len,
+            else => return error.InvalidSection,
+        };
+        if (reference.index >= count or !type_digest.isReference(reference.digest)) return error.InvalidSection;
+        if (i > 0) switch (references[i - 1].order(reference.*)) {
+            .lt => {},
+            .eq => if (kind != .global) return error.InvalidSection,
+            .gt => return error.InvalidSection,
+        };
+    }
+    module.references = references;
 }
 
 /// Parse the AOT tag section (#672): a u32 count followed by `count` u32

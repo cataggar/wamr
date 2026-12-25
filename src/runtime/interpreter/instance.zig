@@ -9,6 +9,9 @@ const types = @import("../common/types.zig");
 const leb128_mod = @import("../../shared/utils/leb128.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
 const interp = @import("interp.zig");
+const immediates = @import("immediates.zig");
+const relations = @import("type_relations.zig");
+const type_digest = @import("../common/type_digest.zig");
 const config = @import("../../config.zig");
 
 pub const InstantiationError = error{
@@ -26,6 +29,9 @@ pub const InstantiationError = error{
     StartFunctionFailed,
     InvalidWasiThreadSpawnSignature,
     WasiThreadsSharedMemoryRequired,
+    TooManyTagParameters,
+    /// What is supplied for an import does not have the type the module declares.
+    IncompatibleImport,
 };
 
 /// Resolved imports passed during instantiation.
@@ -35,8 +41,15 @@ pub const ImportContext = struct {
     globals: []const *types.GlobalInstance = &.{},
     memories: []const *types.MemoryInstance = &.{},
     tables: []const *types.TableInstance = &.{},
-    functions: []const types.ImportedFunction = &.{},
+    /// By import function index; null for one that comes from the host or from
+    /// nowhere.
+    functions: []const ?types.ImportedFunction = &.{},
     tags: []const *types.TagInstance = &.{},
+    /// Instances whose instantiation failed after they had put functions in an
+    /// imported table. The functions can be called as long as the table is
+    /// there; the caller destroys the instances. Without a list, the functions
+    /// are taken out of the table.
+    failed_instances: ?*std.ArrayListUnmanaged(*types.ModuleInstance) = null,
     /// Per-function-import mask (indexed identically to `functions`):
     /// `true` means the slot has been satisfied by a binding from
     /// another module instance (cross-instance wiring), so neither the
@@ -154,9 +167,7 @@ fn instantiateImpl(
         return error.ImportResolutionFailed;
     }
 
-    var inst = allocator.create(types.ModuleInstance) catch return error.OutOfMemory;
-    errdefer allocator.destroy(inst);
-
+    const inst = allocator.create(types.ModuleInstance) catch return error.OutOfMemory;
     inst.* = .{
         .module = module,
         .memories = &.{},
@@ -164,21 +175,18 @@ fn instantiateImpl(
         .globals = &.{},
         .allocator = allocator,
     };
-    errdefer freeGcObjects(inst, allocator);
+    errdefer abandon(inst, if (import_ctx) |ctx| ctx.failed_instances else null);
+
+    if (import_ctx) |ctx| try checkImports(module, ctx);
 
     inst.memories = try allocateMemories(module, allocator, import_ctx, max_memory_pages);
-    errdefer freeMemories(inst.memories, allocator);
-
     inst.tables = try allocateTables(module, allocator, import_ctx, max_table_elements);
-    errdefer freeTables(inst.tables, allocator);
-
     inst.globals = try initializeGlobals(module, allocator, import_ctx, inst);
-    errdefer freeGlobals(inst.globals, allocator);
 
     // Store imported function references
     if (import_ctx) |ctx| {
         if (ctx.functions.len > 0) {
-            inst.import_functions = allocator.dupe(types.ImportedFunction, ctx.functions) catch return error.OutOfMemory;
+            inst.import_functions = allocator.dupe(?types.ImportedFunction, ctx.functions) catch return error.OutOfMemory;
         }
     }
 
@@ -191,6 +199,8 @@ fn instantiateImpl(
     if (module.import_function_count > 0) {
         const host_fns = allocator.alloc(?types.HostFn, module.import_function_count) catch return error.OutOfMemory;
         @memset(host_fns, null);
+        inst.host_functions = host_fns;
+        inst.owns_host_functions = true;
 
         const cross_mask: []const bool = if (import_ctx) |c| c.cross_instance_mask else &.{};
 
@@ -221,36 +231,17 @@ fn instantiateImpl(
             if (i < cross_mask.len and cross_mask[i]) continue;
             host_fns[i] = wasi_fn;
         }
-
-        inst.host_functions = host_fns;
-        inst.owns_host_functions = true;
     }
 
-    // Allocate tags: imported tags + locally defined tags
-    const total_tags = module.import_tag_count + @as(u32, @intCast(module.tag_types.len));
-    if (total_tags > 0) {
-        inst.tags = allocator.alloc(*types.TagInstance, total_tags) catch return error.OutOfMemory;
-        // Imported tags: shared pointers from exporting instances
-        if (import_ctx) |ctx| {
-            for (ctx.tags, 0..) |t, i| {
-                inst.tags[i] = t;
-            }
-        }
-        // Locally defined tags: create new instances
-        for (module.tag_types, 0..) |type_idx, i| {
-            const tag = allocator.create(types.TagInstance) catch return error.OutOfMemory;
-            const arity: u32 = if (type_idx < module.types.len) @intCast(module.types[type_idx].params.len) else 0;
-            tag.* = .{ .param_arity = arity };
-            inst.tags[module.import_tag_count + i] = tag;
-        }
+    for (module.tag_types) |type_idx| {
+        if (type_idx < module.types.len and module.types[type_idx].params.len > types.max_exception_params)
+            return error.TooManyTagParameters;
+    }
+    if (import_ctx) |ctx| {
+        for (ctx.tags) |tag| if (tag.param_arity > types.max_exception_params) return error.TooManyTagParameters;
     }
 
-    try applyTableInitExprs(module, inst.tables, inst, inst.globals);
-    // Ordinary Wasm linking retains writes from segments preceding a trap.
-    if (!defer_segments) {
-        try applyActiveElemSegments(module, inst.tables, inst, inst.globals);
-        try applyActiveDataSegments(module, inst.memories, inst.globals);
-    }
+    inst.tags = try allocateTags(module, allocator, import_ctx);
 
     // Set source_module for locally-created funcref globals
     for (module.globals, 0..) |global, i| {
@@ -270,47 +261,36 @@ fn instantiateImpl(
     // Cache evaluated element segment values (spec requires one-time evaluation)
     if (module.elements.len > 0) {
         inst.cached_elem_values = allocator.alloc(?[]types.Value, module.elements.len) catch return error.OutOfMemory;
-        for (module.elements, 0..) |elem, seg_i| {
-            if (elem.elem_exprs.len == 0 and elem.func_indices.len == 0) {
-                inst.cached_elem_values[seg_i] = null;
-                continue;
-            }
-            const count = @max(elem.elem_exprs.len, elem.func_indices.len);
-            const vals = allocator.alloc(types.Value, count) catch {
-                inst.cached_elem_values[seg_i] = null;
-                continue;
-            };
-            for (0..count) |i| {
-                const si = @as(u32, @intCast(i));
-                if (elem.elem_exprs.len > si) {
-                    if (elem.elem_exprs[si]) |expr| {
-                        switch (expr) {
-                            .ref_func => |fidx| {
-                                vals[i] = .{ .nonfuncref = fidx };
-                                continue;
-                            },
-                            .bytecode => |bc| {
-                                vals[i] = evalInitBytecode(bc, &.{}, inst) catch .{ .funcref = null };
-                                continue;
-                            },
-                            else => {},
-                        }
-                    }
-                }
-                if (si < elem.func_indices.len) {
-                    vals[i] = if (elem.func_indices[si]) |fi| .{ .nonfuncref = fi } else .{ .funcref = null };
-                } else {
-                    vals[i] = .{ .funcref = null };
+        @memset(inst.cached_elem_values, null);
+        for (module.elements, inst.cached_elem_values) |elem, *cached| {
+            if (!elem.is_passive or elem.func_indices.len == 0) continue;
+            const values = allocator.alloc(types.Value, elem.func_indices.len) catch return error.OutOfMemory;
+            cached.* = values;
+            for (values, elem.func_indices, 0..) |*value, func_idx, i| {
+                const expr = if (i < elem.elem_exprs.len) elem.elem_exprs[i] else null;
+                value.* = if (expr) |e|
+                    try evalInitExpr(e, inst.globals, inst)
+                else if (func_idx) |f| .{ .nonfuncref = f } else .{ .funcref = null };
+                if (expr != null and expr.? == .global_get) {
+                    // The index of a function of another instance means nothing here.
+                    const source = inst.globals[expr.?.global_get].source_module orelse continue;
+                    if (source != inst and (value.* == .funcref or value.* == .nonfuncref)) value.* = .{ .funcref = null };
                 }
             }
-            inst.cached_elem_values[seg_i] = vals;
         }
     }
 
     // Initialize dropped data segments tracking
     if (module.data_segments.len > 0) {
         inst.dropped_data = allocator.alloc(bool, module.data_segments.len) catch return error.OutOfMemory;
-        @memset(inst.dropped_data, false);
+        for (module.data_segments, inst.dropped_data) |segment, *dropped| dropped.* = !segment.is_passive;
+    }
+
+    try applyTableInitExprs(module, inst.tables, inst, inst.globals);
+    // Ordinary Wasm linking retains writes from segments preceding a trap.
+    if (!defer_segments) {
+        try applyActiveElemSegments(module, inst.tables, inst, inst.globals);
+        try applyActiveDataSegments(module, inst.memories, inst.globals);
     }
 
     // Execute start function if present (§4.5.4 step 15) unless deferred.
@@ -396,6 +376,30 @@ pub fn attachHostFuncEntries(
     inst.owns_host_func_entries = true;
 }
 
+/// Gets rid of an instance that is not finished, unless its functions are in an
+/// imported table and somebody keeps such instances.
+fn abandon(inst: *types.ModuleInstance, failed_instances: ?*std.ArrayListUnmanaged(*types.ModuleInstance)) void {
+    const imported = inst.tables[0..@min(inst.tables.len, inst.module.import_table_count)];
+    if (failed_instances) |list| {
+        for (imported) |table| {
+            table.lock();
+            defer table.unlock();
+            for (table.elements) |element| {
+                if (element.module_inst != inst) continue;
+                return list.append(inst.allocator, inst) catch break;
+            }
+        }
+    }
+    for (imported) |table| {
+        table.lock();
+        defer table.unlock();
+        for (table.elements) |*element| {
+            if (element.module_inst == inst) element.* = types.TableElement.nullForType(table.table_type.elem_type);
+        }
+    }
+    destroy(inst);
+}
+
 /// Destroy a module instance, freeing all allocated resources.
 pub fn destroy(inst: *types.ModuleInstance) void {
     const allocator = inst.allocator;
@@ -408,8 +412,10 @@ pub fn destroy(inst: *types.ModuleInstance) void {
     if (inst.owns_host_func_entries and inst.host_func_entries.len > 0)
         allocator.free(inst.host_func_entries);
     // Free locally defined tags (imported tags are owned by their source instance)
-    for (inst.tags[inst.module.import_tag_count..]) |t| allocator.destroy(t);
-    if (inst.tags.len > 0) allocator.free(inst.tags);
+    if (inst.tags.len > 0) {
+        for (inst.tags[inst.module.import_tag_count..]) |t| allocator.destroy(t);
+        allocator.free(inst.tags);
+    }
     if (inst.dropped_elems.len > 0) allocator.free(inst.dropped_elems);
     if (inst.dropped_data.len > 0) allocator.free(inst.dropped_data);
     // Free cached element segment values
@@ -423,6 +429,90 @@ pub fn destroy(inst: *types.ModuleInstance) void {
 }
 
 // ─── Allocation helpers ─────────────────────────────────────────────────────
+
+/// Whether values of a type can be structs or arrays. A reference to one is an
+/// index in the instance that has it.
+fn staysInside(module: *const types.WasmModule, value_type: types.ValType, index: u32) bool {
+    return switch (value_type) {
+        .anyref, .eqref, .structref, .arrayref => true,
+        .funcref, .nonfuncref => index < module.types.len and module.types[index].kind != .func,
+        else => false,
+    };
+}
+
+/// Checks that what `ctx` supplies has the types that the module declares, and
+/// that no struct or array comes from another instance.
+fn checkImports(module: *const types.WasmModule, ctx: ImportContext) InstantiationError!void {
+    var next: std.EnumArray(types.ExternalKind, usize) = .initFill(0);
+    for (module.imports) |imp| {
+        const i = next.get(imp.kind);
+        next.set(imp.kind, i + 1);
+        const matches = switch (imp.kind) {
+            .function => blk: {
+                if (i >= ctx.functions.len) continue;
+                const function = ctx.functions[i] orelse continue;
+                const source = function.module_inst.module;
+                const actual = source.getRawFuncTypeIdx(function.func_idx) orelse return error.IncompatibleImport;
+                break :blk type_digest.functionMatches(source, actual, module, imp.func_type_idx.?);
+            },
+            .table => i >= ctx.tables.len or
+                type_digest.tableMatches(ctx.tables[i], imp.table_type.?, type_digest.ofReference(module, imp.table_type.?.elem_tidx)),
+            .memory => i >= ctx.memories.len or type_digest.memoryMatches(ctx.memories[i], imp.memory_type.?),
+            .global => i >= ctx.globals.len or
+                type_digest.globalMatches(ctx.globals[i], imp.global_type.?, type_digest.ofReference(module, imp.global_type.?.type_idx)),
+            .tag => i >= ctx.tags.len or type_digest.eql(ctx.tags[i].parameters, tagParameters(module, imp.tag_type_idx.?)),
+        };
+        const is_supplied = switch (imp.kind) {
+            .function => true,
+            .table => i < ctx.tables.len,
+            .memory => i < ctx.memories.len,
+            .global => i < ctx.globals.len,
+            .tag => i < ctx.tags.len,
+        };
+        if (!matches or (is_supplied and importStaysInside(module, imp))) return error.IncompatibleImport;
+    }
+}
+
+fn importStaysInside(module: *const types.WasmModule, imp: types.ImportDesc) bool {
+    switch (imp.kind) {
+        .memory => return false,
+        .table => return staysInside(module, imp.table_type.?.elem_type, imp.table_type.?.elem_tidx),
+        .global => return staysInside(module, imp.global_type.?.val_type, imp.global_type.?.type_idx),
+        .function, .tag => {
+            const signature = &module.types[(if (imp.kind == .tag) imp.tag_type_idx else imp.func_type_idx).?];
+            for ([_][]const types.ValType{ signature.params, signature.results }, [_][]const u32{ signature.param_tidxs, signature.result_tidxs }) |value_types, indices| {
+                for (value_types, 0..) |value_type, i| if (staysInside(module, value_type, relations.indexAt(indices, i))) return true;
+            }
+            return false;
+        },
+    }
+}
+
+fn tagParameters(module: *const types.WasmModule, type_idx: u32) type_digest.Digest {
+    return type_digest.ofParameters(module.types[type_idx].params, type_digest.ofSignature(module, type_idx));
+}
+
+/// The tags of the exporting instances, then new ones for those the module defines.
+fn allocateTags(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext) InstantiationError![]*types.TagInstance {
+    const imported: []const *types.TagInstance = if (import_ctx) |ctx| ctx.tags else &.{};
+    if (imported.len < module.import_tag_count) return error.ImportResolutionFailed;
+    const total = module.import_tag_count + module.tag_types.len;
+    if (total == 0) return &.{};
+    const tags = allocator.alloc(*types.TagInstance, total) catch return error.OutOfMemory;
+    @memcpy(tags[0..module.import_tag_count], imported[0..module.import_tag_count]);
+    var made: usize = module.import_tag_count;
+    errdefer {
+        for (tags[module.import_tag_count..made]) |tag| allocator.destroy(tag);
+        allocator.free(tags);
+    }
+    for (module.tag_types) |type_idx| {
+        const tag = allocator.create(types.TagInstance) catch return error.OutOfMemory;
+        tag.* = .{ .param_arity = @intCast(module.types[type_idx].params.len), .parameters = tagParameters(module, type_idx) };
+        tags[made] = tag;
+        made += 1;
+    }
+    return tags;
+}
 
 fn allocateMemories(module: *const types.WasmModule, allocator: std.mem.Allocator, import_ctx: ?ImportContext, max_memory_pages: ?u32) InstantiationError![]*types.MemoryInstance {
     const import_count = module.import_memory_count;
@@ -563,7 +653,12 @@ fn allocateTables(module: *const types.WasmModule, allocator: std.mem.Allocator,
             allocator.free(elems);
             return error.TableAllocationFailed;
         };
-        tbl.* = .{ .table_type = table_type, .elements = elems, .host_max_elements = max_table_elements };
+        tbl.* = .{
+            .table_type = table_type,
+            .reference = type_digest.ofReference(module, table_type.elem_tidx),
+            .elements = elems,
+            .host_max_elements = max_table_elements,
+        };
         tables[import_count + i] = tbl;
         initialized += 1;
     }
@@ -602,8 +697,11 @@ fn initializeGlobals(module: *const types.WasmModule, allocator: std.mem.Allocat
     for (module.globals, 0..) |global, i| {
         const value = try evalInitExpr(global.init_expr, globals[0 .. import_count + i], inst);
         const g = allocator.create(types.GlobalInstance) catch return error.OutOfMemory;
+        errdefer allocator.destroy(g);
         g.* = .{
             .global_type = global.global_type,
+            .reference = type_digest.ofReference(module, global.global_type.type_idx),
+            .supertypes = if (global.global_type.mutability == .mutable) &.{} else try type_digest.ofSupertypes(allocator, module, global.global_type.type_idx),
             .value = value,
         };
         // For ref_func globals, source_module will be set after inst is fully created
@@ -651,7 +749,7 @@ pub fn evalInitExpr(expr: types.InitExpr, preceding_globals: []const *types.Glob
 
 /// Evaluate compound constant expression bytecode using a mini stack machine.
 pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance, inst: ?*types.ModuleInstance) InstantiationError!types.Value {
-    var stack: [16]types.Value = undefined;
+    var stack: [1024]types.Value = undefined;
     var sp: u32 = 0;
     var ip: usize = 0;
     while (ip < code.len) {
@@ -697,31 +795,9 @@ pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance
                 sp += 1;
             },
             0xD0 => { // ref.null
-                if (ip >= code.len) return error.InvalidInitExpr;
-                const ht = code[ip];
-                ip += 1;
-                // For concrete type indices, consume remaining LEB128 bytes
-                if (ht & 0x80 != 0) {
-                    while (ip < code.len) {
-                        if (code[ip] & 0x80 == 0) {
-                            ip += 1;
-                            break;
-                        }
-                        ip += 1;
-                    }
-                }
+                const ref = immediates.heapType(code, &ip) catch return error.InvalidInitExpr;
                 if (sp >= stack.len) return error.InvalidInitExpr;
-                stack[sp] = switch (ht) {
-                    0x6F, 0x72, 0x74 => .{ .externref = null },
-                    0x6E => .{ .anyref = null },
-                    0x6D => .{ .eqref = null },
-                    0x6C => .{ .i31ref = null },
-                    0x6B => .{ .structref = null },
-                    0x6A => .{ .arrayref = null },
-                    0x65 => .{ .nullref = null },
-                    0x69, 0x68 => .{ .exnref = null },
-                    else => .{ .funcref = null },
-                };
+                stack[sp] = try evalInitExpr(.{ .ref_null = ref.vt }, globals, inst);
                 sp += 1;
             },
             0xD2 => { // ref.func
@@ -763,181 +839,23 @@ pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance
                 sp -= 1;
                 stack[sp - 1] = .{ .i64 = stack[sp - 1].i64 *% stack[sp].i64 };
             },
-            // GC prefix opcodes
-            0xFB => {
-                const r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                ip += r.bytes_read;
-                switch (r.value) {
-                    0x1C => { // ref.i31: pop i32, push i31ref
-                        if (sp < 1) return error.InvalidInitExpr;
-                        const i32_val = stack[sp - 1].i32;
-                        stack[sp - 1] = .{ .i31ref = @as(u32, @bitCast(i32_val)) & 0x7FFF_FFFF };
-                    },
-                    0x1A => { // any.convert_extern: pop externref, push anyref
-                        if (sp < 1) return error.InvalidInitExpr;
-                        const val: ?u32 = switch (stack[sp - 1]) {
-                            .externref, .nonexternref => |v| v,
-                            .funcref, .nonfuncref => |v| v,
-                            else => null,
-                        };
-                        stack[sp - 1] = .{ .anyref = val };
-                    },
-                    0x1B => { // extern.convert_any: pop anyref, push externref
-                        if (sp < 1) return error.InvalidInitExpr;
-                        const val: ?u32 = switch (stack[sp - 1]) {
-                            .funcref, .nonfuncref => |v| v,
-                            .externref, .nonexternref => |v| v,
-                            else => null,
-                        };
-                        stack[sp - 1] = .{ .externref = val };
-                    },
-                    0x00, 0x01 => { // struct.new, struct.new_default
-                        const type_idx_r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r.bytes_read;
-                        const type_idx = type_idx_r.value;
-                        if (inst) |mi| {
-                            const module = mi.module;
-                            if (type_idx >= module.types.len) return error.InvalidInitExpr;
-                            const ft = module.types[type_idx];
-                            const field_count = ft.field_types.len;
-                            var fields_buf: [256]types.Value = undefined;
-                            if (field_count > fields_buf.len) return error.InvalidInitExpr;
-                            if (r.value == 0x01) { // struct.new_default
-                                for (ft.field_types, 0..) |fvt, fi| {
-                                    fields_buf[fi] = switch (fvt) {
-                                        .i32 => .{ .i32 = 0 },
-                                        .i64 => .{ .i64 = 0 },
-                                        .f32 => .{ .f32 = 0.0 },
-                                        .f64 => .{ .f64 = 0.0 },
-                                        .funcref => .{ .funcref = null },
-                                        .externref => .{ .externref = null },
-                                        .anyref => .{ .anyref = null },
-                                        .eqref => .{ .eqref = null },
-                                        .i31ref => .{ .i31ref = null },
-                                        .structref => .{ .structref = null },
-                                        .arrayref => .{ .arrayref = null },
-                                        .nullref => .{ .nullref = null },
-                                        .v128 => .{ .v128 = 0 },
-                                        else => .{ .i32 = 0 },
-                                    };
-                                }
-                            } else { // struct.new: pop fields in reverse
-                                if (sp < field_count) return error.InvalidInitExpr;
-                                var fi = field_count;
-                                while (fi > 0) {
-                                    fi -= 1;
-                                    sp -= 1;
-                                    fields_buf[fi] = stack[sp];
-                                }
-                            }
-                            const fields_copy = mi.allocator.alloc(types.Value, field_count) catch return error.InvalidInitExpr;
-                            @memcpy(fields_copy, fields_buf[0..field_count]);
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .structref = obj_idx };
-                            sp += 1;
-                        } else {
-                            // No module instance — push null placeholder
-                            if (r.value == 0x00) {
-                                // struct.new: need to pop fields but don't know count without types
-                                return error.InvalidInitExpr;
-                            }
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .structref = null };
-                            sp += 1;
-                        }
-                    },
-                    0x08 => { // array.new_fixed: type_idx + count
-                        const type_idx_r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r.bytes_read;
-                        const count_r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += count_r.bytes_read;
-                        const elem_count = count_r.value;
-                        if (sp < elem_count) return error.InvalidInitExpr;
-                        if (inst) |mi| {
-                            var elems_buf: [65536]types.Value = undefined;
-                            if (elem_count > elems_buf.len) return error.InvalidInitExpr;
-                            // Pop elements in reverse
-                            var ei = elem_count;
-                            while (ei > 0) {
-                                ei -= 1;
-                                sp -= 1;
-                                elems_buf[ei] = stack[sp];
-                            }
-                            const fields_copy = mi.allocator.alloc(types.Value, elem_count) catch return error.InvalidInitExpr;
-                            @memcpy(fields_copy, elems_buf[0..elem_count]);
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx_r.value, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = obj_idx };
-                            sp += 1;
-                        } else {
-                            sp -= elem_count;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = null };
-                            sp += 1;
-                        }
-                    },
-                    0x06 => { // array.new: pop init_val + length, allocate array
-                        const type_idx_r2 = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r2.bytes_read;
-                        if (sp < 2) return error.InvalidInitExpr;
-                        sp -= 1;
-                        const len: u32 = @bitCast(stack[sp].i32);
-                        sp -= 1;
-                        const init_val = stack[sp];
-                        if (inst) |mi| {
-                            const fields_copy = mi.allocator.alloc(types.Value, len) catch return error.InvalidInitExpr;
-                            for (fields_copy) |*f| f.* = init_val;
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx_r2.value, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = obj_idx };
-                            sp += 1;
-                        } else {
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = null };
-                            sp += 1;
-                        }
-                    },
-                    0x07 => { // array.new_default: pop length, allocate zero-initialized array
-                        const type_idx_r2 = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
-                        ip += type_idx_r2.bytes_read;
-                        if (sp < 1) return error.InvalidInitExpr;
-                        sp -= 1;
-                        const len: u32 = @bitCast(stack[sp].i32);
-                        if (inst) |mi| {
-                            const module = mi.module;
-                            const elem_vt: types.ValType = if (type_idx_r2.value < module.types.len) blk: {
-                                const ft = module.types[type_idx_r2.value];
-                                break :blk if (ft.field_types.len > 0) ft.field_types[0] else .i32;
-                            } else .i32;
-                            const default_val: types.Value = switch (elem_vt) {
-                                .i32 => .{ .i32 = 0 },
-                                .i64 => .{ .i64 = 0 },
-                                .f32 => .{ .f32 = 0.0 },
-                                .f64 => .{ .f64 = 0.0 },
-                                .funcref => .{ .funcref = null },
-                                .externref => .{ .externref = null },
-                                .anyref => .{ .anyref = null },
-                                else => .{ .i32 = 0 },
-                            };
-                            const fields_copy = mi.allocator.alloc(types.Value, len) catch return error.InvalidInitExpr;
-                            for (fields_copy) |*f| f.* = default_val;
-                            const obj_idx: u32 = @intCast(mi.gc_objects.items.len);
-                            mi.gc_objects.append(mi.allocator, .{ .type_idx = type_idx_r2.value, .fields = fields_copy }) catch return error.InvalidInitExpr;
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = obj_idx };
-                            sp += 1;
-                        } else {
-                            if (sp >= stack.len) return error.InvalidInitExpr;
-                            stack[sp] = .{ .arrayref = null };
-                            sp += 1;
-                        }
-                    },
-                    else => return error.InvalidInitExpr,
+            0xFB => { // struct.new*, array.new, new_default, new_fixed, conversions, ref.i31
+                const sub = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
+                ip += sub.bytes_read;
+                var indices: [2]u32 = undefined;
+                for (indices[0..switch (sub.value) {
+                    0x00, 0x01, 0x06, 0x07 => 1,
+                    0x08 => 2,
+                    else => 0,
+                }]) |*index| {
+                    const r = leb128_mod.readUnsigned(u32, code[ip..]) catch return error.InvalidInitExpr;
+                    ip += r.bytes_read;
+                    index.* = r.value;
                 }
+                const value = evalInitComposite(inst, sub.value, indices, &stack, &sp) catch return error.InvalidInitExpr;
+                if (sp >= stack.len) return error.InvalidInitExpr;
+                stack[sp] = value;
+                sp += 1;
             },
             // SIMD prefix: v128.const
             0xFD => {
@@ -960,6 +878,48 @@ pub fn evalInitBytecode(code: []const u8, globals: []const *types.GlobalInstance
     }
     if (sp != 1) return error.InvalidInitExpr;
     return stack[0];
+}
+
+/// Takes the operands of an instruction with prefix 0xFB from the stack and
+/// returns its result. Structs, arrays and conversions need an instance.
+fn evalInitComposite(maybe_inst: ?*types.ModuleInstance, sub: u32, indices: [2]u32, stack: []types.Value, sp: *u32) !types.Value {
+    if (sub == 0x1C and sp.* > 0) { // ref.i31
+        sp.* -= 1;
+        return .{ .i31ref = @as(u32, @bitCast(stack[sp.*].i32)) & 0x7FFF_FFFF };
+    }
+    const inst = maybe_inst orelse return error.InvalidInitExpr;
+    const operand_count: usize = switch (sub) {
+        0x00 => inst.module.types[indices[0]].field_types.len, // struct.new
+        0x01 => 0, // struct.new_default
+        0x06 => 2, // array.new
+        0x07, 0x1A, 0x1B => 1, // array.new_default, conversions
+        0x08 => indices[1], // array.new_fixed
+        else => return error.InvalidInitExpr,
+    };
+    if (operand_count > sp.*) return error.InvalidInitExpr;
+    sp.* -= @intCast(operand_count);
+    const operands = stack[sp.*..][0..operand_count];
+    switch (sub) {
+        0x1A => return interp.externToAny(inst, operands[0]),
+        0x1B => return interp.anyToExtern(inst, operands[0]),
+        0x00 => return .{ .structref = try interp.allocGcObject(inst, indices[0], operands) },
+        0x08 => return .{ .arrayref = try interp.allocGcObject(inst, indices[0], operands) },
+        else => {},
+    }
+    const field_types = inst.module.types[indices[0]].field_types;
+    const count: usize = if (sub == 0x01) field_types.len else @as(u32, @bitCast(operands[operand_count - 1].i32));
+    if (count > interp.max_array_elements) return error.InvalidInitExpr;
+    const values = try inst.allocator.alloc(types.Value, count);
+    defer inst.allocator.free(values);
+    switch (sub) {
+        0x01 => for (values, field_types) |*value, field_type| {
+            value.* = interp.defaultValue(field_type);
+        },
+        0x06 => @memset(values, operands[0]),
+        else => @memset(values, interp.defaultValue(field_types[0])),
+    }
+    const object = try interp.allocGcObject(inst, indices[0], values);
+    return if (sub == 0x01) .{ .structref = object } else .{ .arrayref = object };
 }
 
 // ─── Segment application ────────────────────────────────────────────────────
@@ -1099,7 +1059,7 @@ pub fn applyActiveElemSegments(module: *const types.WasmModule, tables: []*types
 fn evalInitExprAsU32(expr: types.InitExpr, globals: []const *types.GlobalInstance) InstantiationError!u32 {
     const val = try evalInitExpr(expr, globals, null);
     return switch (val) {
-        .i32 => |v| if (v < 0) return error.DataSegmentOutOfBounds else @intCast(v),
+        .i32 => |v| @as(u32, @bitCast(v)),
         .i64 => |v| if (v < 0 or v > std.math.maxInt(u32)) return error.DataSegmentOutOfBounds else @intCast(v),
         else => return error.InvalidInitExpr,
     };
@@ -1110,7 +1070,7 @@ fn evalInitExprAsU64(expr: types.InitExpr, globals: []const *types.GlobalInstanc
     const val = try evalInitExpr(expr, globals, null);
     return switch (val) {
         .i64 => |v| if (v < 0) return error.DataSegmentOutOfBounds else @intCast(v),
-        .i32 => |v| if (v < 0) return error.DataSegmentOutOfBounds else @intCast(v),
+        .i32 => |v| @as(u32, @bitCast(v)),
         else => return error.InvalidInitExpr,
     };
 }
@@ -1666,12 +1626,15 @@ test "instantiate: cross_instance_mask gates WASI auto-resolution (#448)" {
     // Now: build a sibling `ModuleInstance` and present it as the
     // cross-instance source via `ImportContext`. Mask = [true] →
     // auto-resolver must skip the slot.
-    var sibling_module = types.WasmModule{};
+    var sibling_module = types.WasmModule{
+        .types = &func_types,
+        .functions = &.{.{ .type_idx = 0, .func_type = func_types[0], .local_count = 0, .locals = &.{}, .code = &.{0x0B} }},
+    };
     const sibling = try instantiate(&sibling_module, testing.allocator);
     defer destroy(sibling);
 
     const ctx = ImportContext{
-        .functions = &[_]types.ImportedFunction{.{ .module_inst = sibling, .func_idx = 0 }},
+        .functions = &.{.{ .module_inst = sibling, .func_idx = 0 }},
         .cross_instance_mask = &[_]bool{true},
     };
     const inst = try instantiateWithImports(&module, testing.allocator, ctx);
@@ -1680,5 +1643,53 @@ test "instantiate: cross_instance_mask gates WASI auto-resolution (#448)" {
     try testing.expectEqual(@as(usize, 1), inst.host_functions.len);
     try testing.expect(inst.host_functions[0] == null);
     try testing.expectEqual(@as(usize, 1), inst.import_functions.len);
-    try testing.expectEqual(sibling, inst.import_functions[0].module_inst);
+    try testing.expectEqual(sibling, inst.import_functions[0].?.module_inst);
+}
+
+test "nothing is left when a module cannot be instantiated" {
+    const allocator = testing.allocator;
+    const nothing: types.FuncType = .{ .params = &.{}, .results = &.{} };
+    const array: types.FuncType = .{ .params = &.{}, .results = &.{}, .kind = .array, .field_types = &.{.i32}, .field_muts = &.{0} };
+    const module: types.WasmModule = .{
+        .types = &.{ nothing, array },
+        .imports = &.{.{ .module_name = "a", .field_name = "f", .kind = .function, .func_type_idx = 0 }},
+        .import_function_count = 1,
+        .tag_types = &.{0},
+        .memories = &.{.{ .limits = .{ .min = 0 } }},
+        .tables = &.{.{ .elem_type = .funcref, .limits = .{ .min = 1 } }},
+        // array.new_default with one element
+        .globals = &.{.{ .global_type = .{ .val_type = .nonfuncref, .mutability = .immutable, .type_idx = 1 }, .init_expr = .{ .bytecode = &.{ 0x41, 1, 0xFB, 7, 1 } } }},
+        .data_segments = &.{.{ .memory_idx = 0, .offset = .{ .i32_const = 0 }, .data = "a" }},
+    };
+    try testing.expectError(error.DataSegmentOutOfBounds, instantiate(&module, allocator));
+}
+
+test "a failed instance leaves nothing in imported tables, or is kept" {
+    const allocator = testing.allocator;
+    const nothing: types.FuncType = .{ .params = &.{}, .results = &.{} };
+    const table_type: types.TableType = .{ .elem_type = .funcref, .limits = .{ .min = 2 } };
+    const owner_module: types.WasmModule = .{ .tables = &.{table_type} };
+    const owner = try instantiate(&owner_module, allocator);
+    defer destroy(owner);
+    const module: types.WasmModule = .{
+        .types = &.{nothing},
+        .imports = &.{.{ .module_name = "a", .field_name = "t", .kind = .table, .table_type = table_type }},
+        .import_table_count = 1,
+        .functions = &.{.{ .type_idx = 0, .func_type = nothing, .local_count = 0, .locals = &.{}, .code = &.{0x0B} }},
+        .elements = &.{
+            .{ .table_idx = 0, .offset = .{ .i32_const = 1 }, .func_indices = &.{0}, .kind = .func_ref },
+            .{ .table_idx = 0, .offset = .{ .i32_const = 2 }, .func_indices = &.{0}, .kind = .func_ref },
+        },
+    };
+    const element = &owner.tables[0].elements[1];
+    try testing.expectError(error.ElemSegmentOutOfBounds, instantiateWithImports(&module, allocator, .{ .tables = owner.tables }));
+    try testing.expectEqual(null, element.module_inst);
+    try testing.expectEqual(null, element.value.funcref);
+
+    var failed: std.ArrayListUnmanaged(*types.ModuleInstance) = .empty;
+    defer failed.deinit(allocator);
+    try testing.expectError(error.ElemSegmentOutOfBounds, instantiateWithImports(&module, allocator, .{ .tables = owner.tables, .failed_instances = &failed }));
+    try testing.expectEqual(1, failed.items.len);
+    defer destroy(failed.items[0]);
+    try testing.expectEqual(failed.items[0], element.module_inst.?);
 }

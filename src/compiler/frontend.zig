@@ -8,13 +8,15 @@ const global_slots = @import("../runtime/common/global_slots.zig");
 const ir = @import("ir/ir.zig");
 const Opcode = @import("../runtime/interpreter/opcode.zig").Opcode;
 const SimdOpcode = @import("../runtime/interpreter/opcode.zig").SimdOpcode;
+const immediates = @import("../runtime/interpreter/immediates.zig");
 const MiscOpcode = @import("../runtime/interpreter/opcode.zig").MiscOpcode;
 const AtomicOpcode = @import("../runtime/interpreter/opcode.zig").AtomicOpcode;
 const leb128 = @import("../shared/utils/leb128.zig");
 const threads_feature = @import("../threads_feature.zig");
 const control = @import("control.zig");
 const frontend_simd = @import("frontend_simd.zig");
-const lookupVRegType = @import("frontend_simd_validation.zig").lookupVRegType;
+const frontend_simd_validation = @import("frontend_simd_validation.zig");
+const lookupVRegType = frontend_simd_validation.lookupVRegType;
 const frontend_jobs = @import("frontend_jobs.zig");
 
 pub const LowerError = control.Error || error{
@@ -245,6 +247,18 @@ pub fn lowerModuleControlled(wasm_module: *const types.WasmModule, allocator: st
     return ir_module;
 }
 
+/// Whether functions of other types can be called as if they had this one.
+/// Compiled code only looks whether two types are the same.
+fn hasSubtypes(wasm_module: *const types.WasmModule, type_idx: u32) bool {
+    if (type_idx >= wasm_module.canonical_type_map.len) return false;
+    return wasm_module.types[wasm_module.canonical_type_map[type_idx]].has_subtypes;
+}
+
+/// How many results of a call come after the first.
+fn extraResults(count: u32) LowerError!u16 {
+    return std.math.cast(u16, count -| 1) orelse error.UnsupportedOpcode;
+}
+
 /// Lower a single Wasm function into IR.
 pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.FuncType, wasm_module: *const types.WasmModule, allocator: std.mem.Allocator) LowerError!ir.IrFunction {
     const param_count: u32 = @intCast(func_type.params.len);
@@ -331,6 +345,8 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
         /// At `end`/`else` the stack is trimmed to this depth, then result
         /// vregs are pushed to satisfy the continuation arity.
         stack_depth: usize,
+        /// Whether the block begins in unreachable code. Only its place counts then.
+        is_dead: bool = false,
         /// Block parameter types (borrowed for the function's lifetime).
         param_types: []const ir.IrType,
         /// Block result types (borrowed for the function's lifetime).
@@ -440,12 +456,22 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
         }
     }.call;
 
+    const only_plain_memory = wasm_module.import_memory_count + wasm_module.memories.len <= 1 and
+        frontend_simd_validation.memoryAddressType(wasm_module, 0) == .i32;
+
     // Walk bytecode and emit IR instructions
     var ip: usize = 0;
     const code = func.code;
     var dead_code = false; // true after unconditional br/return/unreachable
 
+    // Where the reader that the loader uses sees the next instruction.
+    var checked_ip: usize = 0;
+
     while (ip < code.len) {
+        if (std.debug.runtime_safety) {
+            std.debug.assert(ip == checked_ip);
+            _ = immediates.next(code, &checked_ip) catch return error.InvalidBytecode;
+        }
         const byte = code[ip];
         ip += 1;
         const op: Opcode = @fromBackingInt(@intCast(byte));
@@ -454,13 +480,14 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
         // In dead code, skip instructions until we reach a block boundary
         if (dead_code) {
             switch (op) {
-                .end => {
+                .end, .@"else" => {
+                    if (block_stack.items.len > 0 and block_stack.items[block_stack.items.len - 1].is_dead) {
+                        // What follows is in unreachable code as well.
+                        if (op == .end) _ = block_stack.pop();
+                        continue;
+                    }
                     dead_code = false;
-                    // Fall through to normal end handling below
-                },
-                .@"else" => {
-                    dead_code = false;
-                    // Fall through to normal else handling below
+                    // Fall through to the normal handling below
                 },
                 // Skip block-structured opcodes by reading their block type
                 .block, .loop => {
@@ -472,6 +499,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         .end_block = 0,
                         .else_block = null,
                         .stack_depth = vreg_stack.items.len,
+                        .is_dead = true,
                         .param_types = NO_TYPES,
                         .result_types = NO_TYPES,
                         .param_locals = &[_]u32{},
@@ -481,17 +509,13 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 },
                 .@"if" => {
                     _ = readBlockType(code, &ip, module_sigs);
-                    // Dead-code `if`: push a dummy `.@"if"` frame with a
-                    // dummy else_block so a subsequent `else` in dead code
-                    // doesn't trip the non-null check in the real handler.
-                    // The else branch of a dead if is also dead; we stay
-                    // in dead_code mode through the fall-through.
                     try block_stack.append(allocator, .{
                         .kind = .@"if",
                         .target_block = 0,
                         .end_block = 0,
                         .else_block = 0,
                         .stack_depth = vreg_stack.items.len,
+                        .is_dead = true,
                         .param_types = NO_TYPES,
                         .result_types = NO_TYPES,
                         .param_locals = &[_]u32{},
@@ -516,6 +540,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         .end_block = 0,
                         .else_block = null,
                         .stack_depth = vreg_stack.items.len,
+                        .is_dead = true,
                         .param_types = NO_TYPES,
                         .result_types = NO_TYPES,
                         .param_locals = &[_]u32{},
@@ -534,6 +559,8 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 },
             }
         }
+
+        if (!only_plain_memory) try refuseOtherMemory(code, ip - 1);
 
         switch (op) {
             .end => {
@@ -1028,7 +1055,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     args[arg_count - 1 - i] = safePop(&vreg_stack);
                 }
                 const dest = ir_func.newVReg();
-                const extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call = .{
                     .func_idx = func_idx,
                     .args = args,
@@ -1211,8 +1238,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .f32_load,
             .f64_load,
             => {
-                _ = readU32(code, &ip); // alignment
-                const offset = readU32(code, &ip);
+                const offset = readOffset(code, &ip);
                 const base = safePop(&vreg_stack);
                 const dest = ir_func.newVReg();
                 const size: u8 = switch (op) {
@@ -1251,8 +1277,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .f32_store,
             .f64_store,
             => {
-                _ = readU32(code, &ip); // alignment
-                const offset = readU32(code, &ip);
+                const offset = readOffset(code, &ip);
                 const val = safePop(&vreg_stack);
                 const base = safePop(&vreg_stack);
                 const size: u8 = switch (op) {
@@ -1379,6 +1404,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             },
             .call_indirect => {
                 const type_idx = readU32(code, &ip);
+                if (hasSubtypes(wasm_module, type_idx)) return error.UnsupportedOpcode;
                 const table_idx = readU32(code, &ip);
                 const elem_idx = safePop(&vreg_stack); // table element index
 
@@ -1399,7 +1425,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const ind_extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const ind_extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_indirect = .{
                     .type_idx = type_idx,
                     .elem_idx = elem_idx,
@@ -1443,7 +1469,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     args[arg_count - 1 - ai] = safePop(&vreg_stack);
                 }
                 const dest = ir_func.newVReg();
-                const extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call = .{
                     .func_idx = func_idx,
                     .args = args,
@@ -1454,6 +1480,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             },
             .return_call_indirect => {
                 const type_idx = readU32(code, &ip);
+                if (hasSubtypes(wasm_module, type_idx)) return error.UnsupportedOpcode;
                 const table_idx = readU32(code, &ip);
                 const elem_idx = safePop(&vreg_stack);
                 const callee_type = if (type_idx < wasm_module.types.len) &wasm_module.types[type_idx] else null;
@@ -1469,7 +1496,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_indirect = .{
                     .type_idx = type_idx,
                     .elem_idx = elem_idx,
@@ -1855,8 +1882,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
 
                     .memory_atomic_notify => {
-                        _ = readU32(code, &ip);
-                        const offset = readU32(code, &ip);
+                        const offset = readOffset(code, &ip);
                         const count = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
                         const dest = ir_func.newVReg();
@@ -1865,8 +1891,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
 
                     .memory_atomic_wait32, .memory_atomic_wait64 => {
-                        _ = readU32(code, &ip);
-                        const offset = readU32(code, &ip);
+                        const offset = readOffset(code, &ip);
                         const timeout = safePop(&vreg_stack);
                         const expected = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
@@ -1888,8 +1913,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_load16_u,
                     .i64_atomic_load32_u,
                     => {
-                        _ = readU32(code, &ip);
-                        const offset = readU32(code, &ip);
+                        const offset = readOffset(code, &ip);
                         const base = safePop(&vreg_stack);
                         const dest = ir_func.newVReg();
                         const size: u8 = switch (sub_opcode) {
@@ -1916,8 +1940,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_store16,
                     .i64_atomic_store32,
                     => {
-                        _ = readU32(code, &ip);
-                        const offset = readU32(code, &ip);
+                        const offset = readOffset(code, &ip);
                         const val = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
                         const size: u8 = switch (sub_opcode) {
@@ -1974,8 +1997,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_rmw16_xchg_u,
                     .i64_atomic_rmw32_xchg_u,
                     => {
-                        _ = readU32(code, &ip);
-                        const offset = readU32(code, &ip);
+                        const offset = readOffset(code, &ip);
                         const val = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
                         const dest = ir_func.newVReg();
@@ -2012,8 +2034,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_rmw16_cmpxchg_u,
                     .i64_atomic_rmw32_cmpxchg_u,
                     => {
-                        _ = readU32(code, &ip);
-                        const offset = readU32(code, &ip);
+                        const offset = readOffset(code, &ip);
                         const replacement = safePop(&vreg_stack);
                         const expected = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
@@ -2292,7 +2313,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const cr_extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const cr_extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_ref = .{
                     .type_idx = type_idx,
                     .func_ref = func_ref,
@@ -2325,7 +2346,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     valTypeToIr(callee_type.?.results[0])
                 else
                     .i32;
-                const cr_extra_results: u8 = if (call_result_count > 1) @intCast(call_result_count - 1) else 0;
+                const cr_extra_results = try extraResults(call_result_count);
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .call_ref = .{
                     .type_idx = type_idx,
                     .func_ref = func_ref,
@@ -2421,116 +2442,27 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
     return ir_func;
 }
 
-/// Skip operands of a dead instruction to keep IP in sync.
-fn skipOperands(code: []const u8, ip: *usize, op: Opcode) LowerError!void {
-    switch (op) {
-        // Fixed-width immediate operands
-        .i32_const => _ = readI32(code, ip),
-        .i64_const => _ = readI64(code, ip),
-        .f32_const => ip.* += 4,
-        .f64_const => ip.* += 8,
-        .local_get, .local_set, .local_tee => _ = readU32(code, ip),
-        .global_get, .global_set => _ = readU32(code, ip),
-        .br, .br_if => _ = readU32(code, ip),
-        .call => _ = readU32(code, ip),
-        .return_call => _ = readU32(code, ip),
-        .call_indirect => {
-            _ = readU32(code, ip); // type
-            _ = readU32(code, ip); // table
-        },
-        .return_call_indirect => {
-            _ = readU32(code, ip); // type
-            _ = readU32(code, ip); // table
-        },
-        .memory_size, .memory_grow => _ = readU32(code, ip),
-        .table_get, .table_set => _ = readU32(code, ip),
-        .br_table => {
-            const count = readU32(code, ip);
-            var i: u32 = 0;
-            while (i <= count) : (i += 1) _ = readU32(code, ip);
-        },
-        // Load/store ops have align + offset
-        .i32_load,
-        .i64_load,
-        .f32_load,
-        .f64_load,
-        .i32_load8_s,
-        .i32_load8_u,
-        .i32_load16_s,
-        .i32_load16_u,
-        .i64_load8_s,
-        .i64_load8_u,
-        .i64_load16_s,
-        .i64_load16_u,
-        .i64_load32_s,
-        .i64_load32_u,
-        .i32_store,
-        .i64_store,
-        .f32_store,
-        .f64_store,
-        .i32_store8,
-        .i32_store16,
-        .i64_store8,
-        .i64_store16,
-        .i64_store32,
-        => {
-            _ = readU32(code, ip); // align
-            _ = readU32(code, ip); // offset
-        },
-        // Prefix opcodes
-        .misc_prefix => _ = readU32(code, ip),
-        .simd_prefix => try skipSimdOperands(code, ip),
-        .atomic_prefix => {
-            _ = readU32(code, ip); // sub-opcode
-            _ = readU32(code, ip); // align
-            _ = readU32(code, ip); // offset
-        },
-        // Reference-type ops with immediates
-        .ref_null => _ = readI64(code, ip),
-        .ref_func => _ = readU32(code, ip),
-        .select_t => {
-            const cnt = readU32(code, ip);
-            ip.* += cnt; // one reftype byte per entry
-        },
-        .br_on_null, .br_on_non_null => _ = readU32(code, ip), // label depth
-        .call_ref, .return_call_ref => _ = readU32(code, ip), // typeidx
-        // ref_as_non_null has no operands
-        // #672 EH: try_table has blocktype + clause list; throw has a
-        // single u32 tag idx; throw_ref has no immediates.
-        .try_table => {
-            // Block type: signed-LEB128 byte (or multi-byte ref-htype) —
-            // mirrors the parsing in `readBlockType`. Simple skip suffices
-            // here because we never re-read these bytes.
-            if (ip.* < code.len) {
-                const b0 = code[ip.*];
-                if (b0 == 0x63 or b0 == 0x64) {
-                    ip.* += 1;
-                    while (ip.* < code.len) {
-                        const hb = code[ip.*];
-                        ip.* += 1;
-                        if ((hb & 0x80) == 0) break;
-                    }
-                } else {
-                    _ = leb128.readSignedLossy(i64, code, ip);
-                }
-            }
-            const clause_count = readU32(code, ip);
-            var ci: u32 = 0;
-            while (ci < clause_count) : (ci += 1) {
-                const ck = readU32(code, ip);
-                if (ck == 0 or ck == 1) _ = readU32(code, ip);
-                _ = readU32(code, ip);
-            }
-        },
-        .throw => _ = readU32(code, ip),
-        .throw_ref => {},
-        // No operands
-        else => {},
-    }
+/// Reads the operand of a memory access up to its offset, a number of 64 bits.
+/// The index of the memory can be there, too. `refuseOtherMemory` has seen that
+/// the index is 0 and that the offset fits in 32 bits.
+fn readOffset(code: []const u8, ip: *usize) u32 {
+    if (readU32(code, ip) & 0x40 != 0) _ = readU32(code, ip);
+    return @truncate(leb128.readUnsignedLossy(u64, code, ip));
 }
 
-fn skipSimdOperands(code: []const u8, ip: *usize) LowerError!void {
-    try frontend_simd.skipSimdOperands(code, ip);
+/// Compiled code reaches the first memory only, with static offsets of 32 bits.
+fn refuseOtherMemory(code: []const u8, at: usize) LowerError!void {
+    var ip = at;
+    const ins = immediates.next(code, &ip) catch return error.InvalidBytecode;
+    const copies_other = ins.op == @backingInt(Opcode.misc_prefix) and
+        ins.sub == @backingInt(MiscOpcode.memory_copy) and (ins.index | ins.index2) != 0;
+    if (copies_other or ins.memory != 0 or ins.offset > std.math.maxInt(u32)) return error.UnsupportedOpcode;
+}
+
+/// Skip operands of a dead instruction to keep IP in sync.
+fn skipOperands(code: []const u8, ip: *usize, op: Opcode) LowerError!void {
+    if (op == .@"try") return error.UnsupportedOpcode; // would open a block
+    _ = immediates.after(code, ip, @backingInt(op)) catch return error.InvalidBytecode;
 }
 
 // ── LEB128 decoders ────────────────────────────────────────────────

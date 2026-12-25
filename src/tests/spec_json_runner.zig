@@ -507,7 +507,10 @@ fn buildImportContext(
         module.import_tag_count == 0) return null;
 
     var globals: std.ArrayList(*types.GlobalInstance) = .empty;
-    defer globals.deinit(allocator);
+    defer {
+        for (globals.items) |g| g.release(allocator);
+        globals.deinit(allocator);
+    }
     var memories: std.ArrayList(*types.MemoryInstance) = .empty;
     defer {
         for (memories.items) |m| m.release(allocator);
@@ -518,7 +521,7 @@ fn buildImportContext(
         for (tables.items) |t| t.release(allocator);
         tables.deinit(allocator);
     }
-    var functions: std.ArrayList(types.ImportedFunction) = .empty;
+    var functions: std.ArrayList(?types.ImportedFunction) = .empty;
     defer functions.deinit(allocator);
     var tags: std.ArrayList(*types.TagInstance) = .empty;
     defer tags.deinit(allocator);
@@ -551,7 +554,7 @@ fn buildImportContext(
                         return error.ImportResolutionFailed;
                     if (exp.index >= ri.globals.len) return error.ImportResolutionFailed;
                     const eg = ri.globals[exp.index];
-                    if (!types.GlobalType.importMatches(eg.global_type, gt))
+                    if (!root.type_digest.globalMatches(eg, gt, root.type_digest.ofReference(module, gt.type_idx)))
                         return error.ImportResolutionFailed;
                     // Share the global by pointer — mutable globals must be aliased
                     eg.retain();
@@ -647,7 +650,9 @@ fn buildImportContext(
                                 return error.ImportResolutionFailed;
                         }
                     }
-                    // spectest functions remain as stubs (no ImportedFunction entry)
+                    // The interpreter has them built in. The empty entry keeps
+                    // the later ones at their import index.
+                    functions.append(allocator, null) catch return error.ImportResolutionFailed;
                 } else {
                     const ri = reg_inst.?;
                     const exp = ri.module.findExport(imp.field_name, .function) orelse
@@ -699,18 +704,18 @@ fn freeImportContext(ctx: instance_mod.ImportContext, allocator: std.mem.Allocat
     if (ctx.memories.len > 0) allocator.free(ctx.memories);
     for (ctx.tables) |t| @constCast(t).release(allocator);
     if (ctx.tables.len > 0) allocator.free(ctx.tables);
-    for (ctx.globals) |g| {
-        if (g.owned) allocator.destroy(g);
-    }
+    for (ctx.globals) |g| g.release(allocator);
     if (ctx.globals.len > 0) allocator.free(ctx.globals);
     if (ctx.functions.len > 0) allocator.free(ctx.functions);
     if (ctx.tags.len > 0) allocator.free(ctx.tags);
 }
 
-/// Success-path cleanup: the instance took ownership via retain().
+/// Success-path cleanup: the instance took ownership of memories and tables, and
+/// has references to the globals of its own.
 fn freeImportContextSlices(ctx: instance_mod.ImportContext, allocator: std.mem.Allocator) void {
     if (ctx.memories.len > 0) allocator.free(ctx.memories);
     if (ctx.tables.len > 0) allocator.free(ctx.tables);
+    for (ctx.globals) |g| g.release(allocator);
     if (ctx.globals.len > 0) allocator.free(ctx.globals);
     if (ctx.functions.len > 0) allocator.free(ctx.functions);
     if (ctx.tags.len > 0) allocator.free(ctx.tags);
@@ -1065,6 +1070,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
     var reg_mod_ptrs: std.ArrayList(*wamr.Module) = .empty;
     var reg_instances: std.ArrayList(wamr.Instance) = .empty;
     var reg_wasm_data: std.ArrayList([]u8) = .empty;
+    var failed_instances: std.ArrayListUnmanaged(*types.ModuleInstance) = .empty;
 
     defer {
         if (current_instance_owned) {
@@ -1074,6 +1080,8 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
         if (current_wasm_data) |d| allocator.free(d);
     }
     defer {
+        for (failed_instances.items) |failed| root.instance.destroy(failed);
+        failed_instances.deinit(allocator);
         for (reg_instances.items) |*i| @constCast(i).deinit();
         reg_instances.deinit(allocator);
         for (reg_mod_ptrs.items) |p| {
@@ -1591,7 +1599,9 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 result.passed += 1;
                 continue;
             };
-            if (import_ctx) |ctx| {
+            if (import_ctx) |context| {
+                var ctx = context;
+                ctx.failed_instances = &failed_instances;
                 var inst_or_err = mod.instantiateWithImports(ctx);
                 if (inst_or_err) |*inst| {
                     inst.deinit();
@@ -1610,6 +1620,10 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                         continue;
                     };
                     mod_heap.* = mod;
+                    if (failed_instances.items.len > 0) {
+                        const last = failed_instances.items[failed_instances.items.len - 1];
+                        if (last.module == &mod.inner) last.module = &mod_heap.inner;
+                    }
                     reg_mod_ptrs.append(allocator, mod_heap) catch {
                         mod.deinit();
                         allocator.destroy(mod_heap);
@@ -1802,18 +1816,13 @@ fn runSpecTestFileAot(
     // import "spectest"/"memory" or "spectest"/"table" get the
     // canonical shared instances rather than fresh zero-page locals.
     const spectest_mem = makeSpectestMemory(allocator);
-    defer if (spectest_mem) |m| {
-        allocator.free(m.data);
-        allocator.destroy(m);
-    };
+    // Retained instances can hold them longer.
+    defer if (spectest_mem) |m| m.release(allocator);
     if (spectest_mem) |m| {
         import_registry.putMemory("spectest", "memory", m) catch {};
     }
     const spectest_tbl = makeSpectestTable(allocator, false);
-    defer if (spectest_tbl) |t| {
-        allocator.free(t.elements);
-        allocator.destroy(t);
-    };
+    defer if (spectest_tbl) |t| t.release(allocator);
     if (spectest_tbl) |t| {
         import_registry.putTable("spectest", "table", t) catch {};
     }
