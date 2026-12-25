@@ -911,7 +911,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         defer testing.allocator.free(old_core);
         std.mem.writeInt(u32, old_core[4..8], 0, .little);
         try cwd.writeFile(io, .{ .sub_path = core_path, .data = old_core });
-        const old_hash = wamr.component_aot.sha256Hex(old_core);
+        const old_hash = try wamr.component_aot.manifestDigestHex(testing.allocator, old_core);
         const hash_offset = std.mem.indexOf(u8, manifest_bytes, module.sha256) orelse return error.TestUnexpectedResult;
         @memcpy(manifest_bytes[hash_offset..][0..old_hash.len], &old_hash);
         try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = manifest_bytes });

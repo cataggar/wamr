@@ -36,6 +36,7 @@ const name_section_mod = @import("../runtime/common/name_section.zig");
 const core_types = @import("../runtime/common/types.zig");
 const config = @import("../config.zig");
 const Sha256 = @import("../shared/sha256.zig").Sha256;
+const piece_digest = @import("../shared/piece_digest.zig");
 
 pub const LoadError = error{
     ManifestNotFound,
@@ -43,10 +44,8 @@ pub const LoadError = error{
     ManifestVersionMismatch,
     ManifestBuildIdMismatch,
     ManifestComponentMismatch,
-    /// v2 manifest references a `core_sha256` that no core in the
-    /// supplied component bytes matches (or vice versa) — the
-    /// manifest was produced from a different component shape than
-    /// the one being loaded.
+    /// The manifest's ordered core list does not match the authenticated
+    /// component's recursive core walk.
     ManifestCoreMismatch,
     /// v2 loader couldn't re-parse `expected_component_bytes` to
     /// walk its nested-component tree.
@@ -73,36 +72,20 @@ pub fn defaultManifestPathFor(allocator: std.mem.Allocator, in_path: []const u8)
 /// Manifest schema version. Bump when the on-disk layout or
 /// serialization changes in a way that older loaders cannot read.
 ///
-/// History:
-///   * v1 — single top-level loop, one `ManifestModuleEntry` per
-///     `component.core_modules[idx]`. No `core_sha256`; matching at
-///     load time was `module_idx`-only against the root component.
-///   * v2 — recursive walker; one entry per *leaf* core anywhere in
-///     the nested-component tree. `core_sha256` is the primary key.
-///     Required for `wabt component compose -d` /
-///     `wasm-tools compose` output whose cores live inside
-///     sub-components. (#676)
-///   * v3 — the component digest authenticates the complete component,
-///     so entries use the recursive walk ordinal instead of hashing
-///     every embedded core a second time.
-pub const manifest_format_version: u32 = 3;
+/// v4 uses the authenticated component's recursive core-walk order and
+/// piece-list digests. Older build-id-bound unreleased manifests are rejected.
+pub const manifest_format_version: u32 = 4;
 
 /// Per-core entry in the manifest.
 pub const ManifestModuleEntry = struct {
-    /// v1/v2: leaf-local core-module index. v3: ordinal in the
-    /// depth-first recursive core walk used by both compiler and loader.
+    /// Ordinal in the depth-first recursive core walk used by both compiler
+    /// and loader.
     idx: u32,
     /// Relative path under the manifest's directory (e.g. `module3.cwasm`).
     path: []const u8,
-    /// Hex sha256 of the `.cwasm` bytes, used to detect tampering
-    /// or partial writes on load.
+    /// Hex SHA-256 over the ordered list of 1 MiB piece digests for the
+    /// `.cwasm`, used to detect tampering or partial writes on load.
     sha256: []const u8,
-    /// Hex sha256 of the **raw core-module bytes** (`core_mod.data`)
-    /// that produced this cwasm. Primary key for cross-parse
-    /// identity in v2 manifests — `loadManifest` recomputes this
-    /// per visited core in the live component tree and matches
-    /// against this field. Null on v1 and v3 manifests.
-    core_sha256: ?[]const u8 = null,
 };
 
 /// Top-level manifest. Serialized to / parsed from `<stem>.cwasm.json`.
@@ -114,9 +97,8 @@ pub const Manifest = struct {
     /// on load when the runtime's build id is different — AOT codegen
     /// is not stable across wamr versions.
     wamr_build_id: []const u8,
-    /// Hex sha256 of the **original component binary** that was fed
-    /// to `precompileComponent`. Cross-checked on load against the
-    /// component bytes the caller hands to `loadManifest`.
+    /// Hex SHA-256 over the ordered list of 1 MiB piece digests for the
+    /// original component binary.
     component_sha256: []const u8,
     modules: []const ManifestModuleEntry,
 };
@@ -134,6 +116,9 @@ pub const LoadedManifest = struct {
     /// Pre-built slice ready to pass as `Options.precompiled_cores`.
     /// Borrows from `manifest.modules[]` and `loaded_modules`.
     pcs: []const core_backend.PrecompiledCore,
+    /// v4 manifests parse the authenticated component once and retain it for
+    /// the CLI's subsequent instantiation.
+    component: ?ctypes.Component = null,
     allocator: std.mem.Allocator,
     /// Backing storage for `manifest` strings + entries. The JSON
     /// parser allocates into this arena; `deinit` tears it down.
@@ -141,6 +126,10 @@ pub const LoadedManifest = struct {
 
     pub fn precompiledCores(self: *const LoadedManifest) []const core_backend.PrecompiledCore {
         return self.pcs;
+    }
+
+    pub fn parsedComponent(self: *const LoadedManifest) ?*const ctypes.Component {
+        return if (self.component) |*component| component else null;
     }
 
     pub fn deinit(self: *LoadedManifest) void {
@@ -203,6 +192,11 @@ pub fn sha256Hex(bytes: []const u8) [64]u8 {
         hex_buf[i * 2 + 1] = hex_chars[b & 0x0f];
     }
     return hex_buf;
+}
+
+pub fn manifestDigestHex(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![64]u8 {
+    const digest = try piece_digest.hashBytes(allocator, bytes);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 /// Resolve an in-memory list of embedded `.cwasm` cores against an
@@ -350,12 +344,12 @@ pub fn loadEmbeddedManifest(
         .{ .ignore_unknown_fields = true },
     ) catch return error.ManifestParseFailed;
 
-    if (parsed.version < 1 or parsed.version > manifest_format_version)
+    if (parsed.version != manifest_format_version)
         return error.ManifestVersionMismatch;
     if (!std.mem.eql(u8, parsed.wamr_build_id, config.version))
         return error.ManifestBuildIdMismatch;
 
-    const expected_comp_sha = sha256Hex(expected_component_bytes);
+    const expected_comp_sha = try manifestDigestHex(allocator, expected_component_bytes);
     if (!std.mem.eql(u8, &expected_comp_sha, parsed.component_sha256))
         return error.ManifestComponentMismatch;
 
@@ -365,24 +359,21 @@ pub fn loadEmbeddedManifest(
     const inputs = arena.allocator().alloc(EmbeddedCoreInput, parsed.modules.len) catch
         return error.OutOfMemory;
     for (parsed.modules, 0..) |mod, i| {
-        const blob_sha = sha256Hex(cwasm_blobs[i]);
+        const blob_sha = try manifestDigestHex(allocator, cwasm_blobs[i]);
         if (!std.mem.eql(u8, &blob_sha, mod.sha256)) return error.CwasmHashMismatch;
         inputs[i] = .{
             .idx = mod.idx,
             .cwasm_bytes = cwasm_blobs[i],
-            .sha256 = mod.sha256,
-            .core_sha256 = mod.core_sha256,
+            .sha256 = null,
+            .core_sha256 = null,
         };
     }
 
-    if (parsed.version >= 3) {
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        const live = component_loader.load(expected_component_bytes, scratch.allocator()) catch
-            return error.ComponentParseFailed;
-        return resolveEmbeddedCoresForComponentMode(allocator, &live, inputs, true);
-    }
-    return resolveEmbeddedCores(allocator, expected_component_bytes, inputs);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const live = component_loader.load(expected_component_bytes, scratch.allocator()) catch
+        return error.ComponentParseFailed;
+    return resolveEmbeddedCoresForComponentMode(allocator, &live, inputs, true);
 }
 
 /// Options controlling `precompileComponent`. Today only the target
@@ -441,25 +432,14 @@ pub fn loadManifest(
         .{ .ignore_unknown_fields = true },
     ) catch return error.ManifestParseFailed;
 
-    // v1 was top-level-only and matched by root `module_idx`; v2
-    // (#676) recurses into nested sub-components and matches by raw
-    // core-bytes sha256. Both still rejected when `wamr_build_id`
-    // doesn't match — AOT codegen isn't stable across versions.
-    if (parsed.version < 1 or parsed.version > manifest_format_version)
+    if (parsed.version != manifest_format_version)
         return error.ManifestVersionMismatch;
     if (!std.mem.eql(u8, parsed.wamr_build_id, config.version)) return error.ManifestBuildIdMismatch;
 
-    // Verify the manifest was produced from the component the caller
-    // is about to instantiate.
-    var expected_hex_buf: [64]u8 = undefined;
-    var expected_digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(expected_component_bytes, &expected_digest, .{});
-    const hex_chars = "0123456789abcdef";
-    for (expected_digest, 0..) |b, i| {
-        expected_hex_buf[i * 2] = hex_chars[b >> 4];
-        expected_hex_buf[i * 2 + 1] = hex_chars[b & 0x0f];
-    }
-    if (!std.mem.eql(u8, &expected_hex_buf, parsed.component_sha256)) return error.ManifestComponentMismatch;
+    const component_hash = manifestDigestHex(allocator, expected_component_bytes) catch
+        return error.OutOfMemory;
+    if (!std.mem.eql(u8, &component_hash, parsed.component_sha256))
+        return error.ManifestComponentMismatch;
 
     const loaded_modules = allocator.alloc(?aot_file_loader.LoadedModule, parsed.modules.len) catch
         return error.OutOfMemory;
@@ -488,8 +468,10 @@ pub fn loadManifest(
             else => fallback: {
                 const bytes = dir.readFileAlloc(io, mod.path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch
                     return error.CwasmReadFailed;
-                var actual: [Sha256.digest_length]u8 = undefined;
-                Sha256.hash(bytes, &actual, .{});
+                const actual = piece_digest.hashBytes(allocator, bytes) catch {
+                    allocator.free(bytes);
+                    return error.OutOfMemory;
+                };
                 if (!std.mem.eql(u8, &actual, &digest)) {
                     allocator.free(bytes);
                     return error.CwasmHashMismatch;
@@ -504,117 +486,38 @@ pub fn loadManifest(
     const pcs = allocator.alloc(core_backend.PrecompiledCore, parsed.modules.len) catch return error.OutOfMemory;
     errdefer allocator.free(pcs);
 
-    // v2 (or any manifest entry carrying `core_sha256`) lets us
-    // recurse into nested sub-components and match each on-disk
-    // entry to the live core_modules[i].data slice by raw-bytes
-    // sha256. The runtime's `findPrecompiled` then matches by
-    // slice identity, sidestepping module_idx collisions across
-    // sibling sub-components. (#676)
-    const any_core_sha = blk: {
-        for (parsed.modules) |mod| if (mod.core_sha256 != null) break :blk true;
-        break :blk false;
+    var loaded_component: ?ctypes.Component = null;
+    loaded_component = component_loader.load(expected_component_bytes, arena.allocator()) catch
+        return error.ComponentParseFailed;
+    const live = &loaded_component.?;
+
+    const Visit = struct { data: []const u8, local_idx: u32 };
+    var visits: std.ArrayList(Visit) = .empty;
+    defer visits.deinit(arena.allocator());
+    const Walker = struct {
+        fn walk(
+            comp: *const ctypes.Component,
+            list: *std.ArrayList(Visit),
+            alloc: std.mem.Allocator,
+        ) error{OutOfMemory}!void {
+            for (comp.core_modules, 0..) |cm, mi| {
+                try list.append(alloc, .{ .data = cm.data, .local_idx = @intCast(mi) });
+            }
+            for (comp.components) |child| try walk(child, list, alloc);
+        }
     };
+    Walker.walk(live, &visits, arena.allocator()) catch return error.OutOfMemory;
+    if (visits.items.len != parsed.modules.len) return error.ManifestCoreMismatch;
 
-    if (parsed.version >= 3) {
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        const live = component_loader.load(expected_component_bytes, scratch.allocator()) catch
-            return error.ComponentParseFailed;
-
-        const Visit = struct { data: []const u8, local_idx: u32 };
-        var visits: std.ArrayList(Visit) = .empty;
-        defer visits.deinit(scratch.allocator());
-        const Walker = struct {
-            fn walk(
-                comp: *const ctypes.Component,
-                list: *std.ArrayList(Visit),
-                alloc: std.mem.Allocator,
-            ) error{OutOfMemory}!void {
-                for (comp.core_modules, 0..) |cm, mi| {
-                    try list.append(alloc, .{ .data = cm.data, .local_idx = @intCast(mi) });
-                }
-                for (comp.components) |child| try walk(child, list, alloc);
-            }
+    for (parsed.modules, 0..) |mod, i| {
+        if (mod.idx != @as(u32, @intCast(i))) return error.ManifestCoreMismatch;
+        const v = visits.items[i];
+        pcs[i] = .{
+            .module_idx = v.local_idx,
+            .cwasm_bytes = fallback_buffers[i] orelse &.{},
+            .loaded_module = if (loaded_modules[i]) |*module| module else null,
+            .core_wasm = v.data,
         };
-        Walker.walk(&live, &visits, scratch.allocator()) catch return error.OutOfMemory;
-        if (visits.items.len != parsed.modules.len) return error.ManifestCoreMismatch;
-
-        for (parsed.modules, 0..) |mod, i| {
-            if (mod.idx != @as(u32, @intCast(i))) return error.ManifestCoreMismatch;
-            const v = visits.items[i];
-            pcs[i] = .{
-                .module_idx = v.local_idx,
-                .cwasm_bytes = fallback_buffers[i] orelse &.{},
-                .loaded_module = if (loaded_modules[i]) |*module| module else null,
-                .core_wasm = v.data,
-            };
-        }
-    } else if (any_core_sha) {
-        // Re-parse the component into a scratch arena to walk its
-        // nested-component tree. `core_mod.data` slices reference
-        // `expected_component_bytes` (owned by the caller) so they
-        // remain valid after `scratch.deinit()`; only the parse
-        // bookkeeping lives in the arena.
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        const live = component_loader.load(expected_component_bytes, scratch.allocator()) catch
-            return error.ComponentParseFailed;
-
-        const Visit = struct { data: []const u8, local_idx: u32, hex: [64]u8 };
-        var visits: std.ArrayList(Visit) = .empty;
-        defer visits.deinit(scratch.allocator());
-
-        const Walker = struct {
-            fn walk(
-                comp: *const ctypes.Component,
-                list: *std.ArrayList(Visit),
-                alloc: std.mem.Allocator,
-            ) error{OutOfMemory}!void {
-                for (comp.core_modules, 0..) |cm, mi| {
-                    var d: [Sha256.digest_length]u8 = undefined;
-                    Sha256.hash(cm.data, &d, .{});
-                    var h: [64]u8 = undefined;
-                    const hc = "0123456789abcdef";
-                    for (d, 0..) |b, j| {
-                        h[j * 2] = hc[b >> 4];
-                        h[j * 2 + 1] = hc[b & 0x0f];
-                    }
-                    try list.append(alloc, .{ .data = cm.data, .local_idx = @intCast(mi), .hex = h });
-                }
-                for (comp.components) |child| try walk(child, list, alloc);
-            }
-        };
-        Walker.walk(&live, &visits, scratch.allocator()) catch return error.OutOfMemory;
-
-        // For every manifest entry, locate the matching live core by
-        // core_sha256 and stamp a `PrecompiledCore` with slice
-        // identity (`core_wasm = core_mod.data`).
-        for (parsed.modules, 0..) |mod, i| {
-            const want = mod.core_sha256 orelse return error.ManifestCoreMismatch;
-            const match = blk: {
-                for (visits.items) |v| {
-                    if (std.mem.eql(u8, &v.hex, want)) break :blk v;
-                }
-                break :blk null;
-            };
-            const v = match orelse return error.ManifestCoreMismatch;
-            pcs[i] = .{
-                .module_idx = v.local_idx,
-                .cwasm_bytes = fallback_buffers[i] orelse &.{},
-                .loaded_module = if (loaded_modules[i]) |*module| module else null,
-                .core_wasm = v.data,
-            };
-        }
-    } else {
-        // v1 fallback: legacy on-disk shape with top-level-only
-        // cores keyed by root-local `module_idx`.
-        for (parsed.modules, 0..) |mod, i| {
-            pcs[i] = .{
-                .module_idx = mod.idx,
-                .cwasm_bytes = fallback_buffers[i] orelse &.{},
-                .loaded_module = if (loaded_modules[i]) |*module| module else null,
-            };
-        }
     }
 
     return .{
@@ -622,6 +525,7 @@ pub fn loadManifest(
         .loaded_modules = loaded_modules,
         .fallback_buffers = fallback_buffers,
         .pcs = pcs,
+        .component = loaded_component,
         .allocator = allocator,
         .arena = arena,
     };
@@ -798,7 +702,8 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
     const fake_cwasm = "WAMR_CWASM_NESTED_0";
     const cwasm_sha = sha256Hex(fake_cwasm);
     const core_sha = sha256Hex(&test_core_wasm);
-    const comp_sha = sha256Hex(comp_bytes);
+    const manifest_cwasm_sha = try manifestDigestHex(alloc, fake_cwasm);
+    const comp_sha = try manifestDigestHex(alloc, comp_bytes);
     const bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
 
     // Bad cwasm sha256 in resolveEmbeddedCores.
@@ -828,13 +733,12 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
         \\    {{
         \\      "idx": 0,
         \\      "path": "nested.0.cwasm",
-        \\      "sha256": "{s}",
-        \\      "core_sha256": "{s}"
+        \\      "sha256": "{s}"
         \\    }}
         \\  ]
         \\}}
     ,
-        .{ manifest_format_version, config.version, &comp_sha, &cwasm_sha, &core_sha },
+        .{ manifest_format_version, config.version, &comp_sha, &manifest_cwasm_sha },
     );
     defer alloc.free(manifest_json);
 

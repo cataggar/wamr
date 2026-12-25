@@ -56,14 +56,15 @@ fn buildMinimalComponent(allocator: std.mem.Allocator) ![]u8 {
     try writeLeb(&out, allocator, @intCast(core_wasm.len));
     try out.appendSlice(allocator, &core_wasm);
 
-    // Section 2 (core_instance): count=1, tag=0x00 (instantiate),
-    // module_idx=0, arg_count=0.
+    // Section 2 (core_instance): instantiate the same module twice.
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
-    try writeLeb(&body, allocator, 1); // count
-    try body.append(allocator, 0x00); // tag
-    try writeLeb(&body, allocator, 0); // module_idx
-    try writeLeb(&body, allocator, 0); // arg_count
+    try writeLeb(&body, allocator, 2); // count
+    for (0..2) |_| {
+        try body.append(allocator, 0x00); // tag
+        try writeLeb(&body, allocator, 0); // module_idx
+        try writeLeb(&body, allocator, 0); // arg_count
+    }
 
     try out.append(allocator, 2);
     try writeLeb(&out, allocator, @intCast(body.items.len));
@@ -121,10 +122,13 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     });
     defer inst.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), inst.core_instances.len);
+    try std.testing.expectEqual(@as(usize, 2), inst.core_instances.len);
     try std.testing.expect(inst.core_instances[0].module_inst == null);
     const ai = inst.core_instances[0].aot_inst orelse return error.TestFailed;
+    const sibling = inst.core_instances[1].aot_inst orelse return error.TestFailed;
     try std.testing.expectEqual(@as(usize, 2), shared_code.referenceCount());
+    try std.testing.expect(ai.module == sibling.module);
+    try std.testing.expect(ai.code_base != sibling.code_base);
 
     const inst2 = try instance.instantiateWithOptions(&component, allocator, .{
         .precompiled_cores = pcs,
@@ -438,7 +442,16 @@ test "#625 phase 2: loadManifest rejects mismatched component bytes" {
     var precomp = try component_aot_compile.precompileComponent(allocator, component_bytes, manifest_path, .{});
     defer precomp.deinit();
 
-    // Hash should reject any other bytes.
+    // The component mismatch has diagnostic priority even when a referenced
+    // core is unreadable.
+    const parent = std.fs.path.dirname(manifest_path) orelse ".";
+    const core_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/{s}",
+        .{ parent, precomp.manifest.modules[0].path },
+    );
+    defer allocator.free(core_path);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, core_path);
     const other_bytes = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
     try std.testing.expectError(error.ManifestComponentMismatch, component_aot.loadManifest(allocator, manifest_path, &other_bytes));
 }

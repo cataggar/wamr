@@ -40,6 +40,7 @@ const control = @import("../compiler/control.zig");
 const native_profile = @import("../compiler/native_profile.zig");
 const jit_tiering = @import("jit_tiering.zig");
 const cwasm_cache = @import("cwasm_cache.zig");
+const piece_digest = @import("../shared/piece_digest.zig");
 
 // Re-export the on-disk JSON schema from `aot.zig` so `precompileComponent`
 // and `loadManifest` agree on layout without duplicating the schema.
@@ -978,9 +979,8 @@ pub fn setupLazyJit(
 }
 
 /// Hex-encode a sha256 digest into a fresh allocator-owned string.
-fn hexSha256(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+fn hexPieceDigest(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const digest = try piece_digest.hashBytes(allocator, bytes);
     const hex = try allocator.alloc(u8, digest.len * 2);
     const hex_chars = "0123456789abcdef";
     for (digest, 0..) |b, i| {
@@ -1150,16 +1150,15 @@ pub fn precompileComponent(
             }
         };
 
-        const hex = hexSha256(ra, cwasm) catch return error.OutOfMemory;
+        const hex = hexPieceDigest(ra, cwasm) catch return error.OutOfMemory;
         entries.append(ra, .{
             .idx = @intCast(idx),
             .path = rel_path,
             .sha256 = hex,
-            .core_sha256 = null,
         }) catch return error.OutOfMemory;
     }
 
-    const component_hex = hexSha256(ra, component_bytes) catch return error.OutOfMemory;
+    const component_hex = hexPieceDigest(ra, component_bytes) catch return error.OutOfMemory;
     const build_id = ra.dupe(u8, config.version) catch return error.OutOfMemory;
 
     const manifest = Manifest{

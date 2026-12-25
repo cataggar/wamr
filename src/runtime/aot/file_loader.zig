@@ -1,9 +1,9 @@
 //! Loads an on-disk `.cwasm` without retaining the file bytes.
 //!
 //! Metadata sections are handed to the ordinary byte-slice loader. The text
-//! section is read exactly once, directly into its final anonymous code
-//! mapping, hashed there, and changed from writable to executable only after
-//! every section and the stable file size have been validated.
+//! section is read directly into its final anonymous code mapping and changed
+//! from writable to executable only after every section and the stable file
+//! size have been validated. Manifest piece digests use the same open handle.
 
 const std = @import("std");
 const aot_loader = @import("loader.zig");
@@ -13,6 +13,7 @@ const shared_code = @import("shared_code.zig");
 const types = @import("../common/types.zig");
 
 const Sha256 = @import("../../shared/sha256.zig").Sha256;
+const piece_digest = @import("../../shared/piece_digest.zig");
 const max_file_bytes = 256 * 1024 * 1024;
 
 pub const Error = aot_loader.LoadError || shared_code.Error || error{
@@ -37,11 +38,13 @@ pub const LoadedModule = struct {
     module: aot_loader.AotModule,
     code: ?*shared_code.Mapping,
     digest: ?[Sha256.digest_length]u8,
+    metadata: std.ArrayList(u8),
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *LoadedModule) void {
         if (self.code) |code| code.release();
         aot_loader.unload(&self.module, self.allocator);
+        self.metadata.deinit(self.allocator);
         self.* = undefined;
     }
 };
@@ -186,10 +189,15 @@ fn loadOpenFile(
 
     var metadata: std.ArrayList(u8) = .empty;
     defer metadata.deinit(allocator);
-    // Manifests provide a trusted digest, so hash the exact text bytes that
-    // will execute. A standalone core has no digest to compare; stable file
-    // metadata before/after the positional reads detects in-place changes.
-    var hasher: ?Sha256 = if (options.expected_digest != null) Sha256.init(.{}) else null;
+    const digest: ?[Sha256.digest_length]u8 = if (options.expected_digest) |expected| digest: {
+        const actual = piece_digest.hashFile(allocator, io, file, file_len) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed => return error.ReadFailed,
+            error.FileChanged => return error.FileChanged,
+        };
+        if (!std.mem.eql(u8, &actual, &expected)) return error.HashMismatch;
+        break :digest actual;
+    } else null;
     var text_builder: ?shared_code.Builder = null;
     defer if (text_builder) |*builder| builder.deinit();
 
@@ -222,14 +230,11 @@ fn loadOpenFile(
             metadata.resize(allocator, 64 + suffix_len) catch return error.OutOfMemory;
             @memcpy(metadata.items[0..64], &front);
             std.mem.writeInt(u32, metadata.items[60..64], 0, .little);
-            if (hasher) |*h| h.update(&front);
             if (text_len > 0) {
                 text_builder = try shared_code.Builder.init(@intCast(text_len));
                 try readCodeExact(io, file, text_builder.?.bytes(), 64);
-                if (hasher) |*h| h.update(text_builder.?.bytes());
             }
             try readExact(io, file, metadata.items[64..], suffix_offset);
-            if (hasher) |*h| h.update(metadata.items[64..]);
             offset = file_len;
         }
     }
@@ -240,7 +245,6 @@ fn loadOpenFile(
         if (std.mem.readInt(u32, header[0..4], .little) != types.aot_magic) return error.InvalidMagic;
         if (std.mem.readInt(u32, header[4..8], .little) != types.aot_version) return error.InvalidVersion;
         try appendSlice(&metadata, allocator, &header);
-        if (hasher) |*h| h.update(&header);
         offset = header.len;
     }
 
@@ -248,7 +252,6 @@ fn loadOpenFile(
         if (file_len - offset < 8) return error.UnexpectedEnd;
         var section_header: [8]u8 = undefined;
         try readExact(io, file, &section_header, offset);
-        if (hasher) |*h| h.update(&section_header);
         const section_id = std.mem.readInt(u32, section_header[0..4], .little);
         const section_len: u64 = std.mem.readInt(u32, section_header[4..8], .little);
         offset += section_header.len;
@@ -263,7 +266,6 @@ fn loadOpenFile(
             if (section_len > 0) {
                 text_builder = try shared_code.Builder.init(@intCast(section_len));
                 try readCodeExact(io, file, text_builder.?.bytes(), offset);
-                if (hasher) |*h| h.update(text_builder.?.bytes());
             }
         } else {
             try appendSlice(&metadata, allocator, &section_header);
@@ -271,7 +273,6 @@ fn loadOpenFile(
             const payload_len: usize = @intCast(section_len);
             metadata.resize(allocator, old_len + payload_len) catch return error.OutOfMemory;
             try readExact(io, file, metadata.items[old_len..], offset);
-            if (hasher) |*h| h.update(metadata.items[old_len..]);
         }
         offset += section_len;
     }
@@ -280,22 +281,23 @@ fn loadOpenFile(
     if (final_stat.size != file_len or
         final_stat.mtime.nanoseconds != initial_stat.mtime.nanoseconds)
         return error.FileChanged;
-    const digest: ?[Sha256.digest_length]u8 = if (hasher) |*h| blk: {
-        var actual: [Sha256.digest_length]u8 = undefined;
-        h.final(&actual);
-        if (!std.mem.eql(u8, &actual, &options.expected_digest.?)) return error.HashMismatch;
-        break :blk actual;
-    } else null;
-
-    var module = try aot_loader.load(metadata.items, allocator);
+    var module = try aot_loader.loadWithOptions(metadata.items, allocator, .{
+        .borrow_data_segment_bytes = true,
+    });
     errdefer aot_loader.unload(&module, allocator);
     module.text_section = null;
-    const code = if (text_builder) |*builder| try builder.finish(allocator) else null;
-    text_builder = null;
+    const code = if (text_builder) |*builder| built: {
+        const mapping = try builder.finish(allocator);
+        text_builder = null;
+        break :built mapping;
+    } else null;
+    const owned_metadata = metadata;
+    metadata = .empty;
     return .{
         .module = module,
         .code = code,
         .digest = digest,
+        .metadata = owned_metadata,
         .allocator = allocator,
     };
 }
@@ -402,8 +404,7 @@ test "on-disk loader retains metadata but not source text" {
     const allocator = std.testing.allocator;
     const bytes = try testAot(allocator, 42);
     defer allocator.free(bytes);
-    var digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(bytes, &digest, .{});
+    const digest = try piece_digest.hashBytes(allocator, bytes);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "module.cwasm", .data = bytes });

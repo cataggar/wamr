@@ -384,6 +384,18 @@ const BinaryReader = struct {
 
 /// Load an AOT binary from raw bytes into an AotModule.
 pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!AotModule {
+    return loadWithOptions(data, allocator, .{});
+}
+
+pub const LoadOptions = struct {
+    borrow_data_segment_bytes: bool = false,
+};
+
+pub fn loadWithOptions(
+    data: []const u8,
+    allocator: std.mem.Allocator,
+    options: LoadOptions,
+) LoadError!AotModule {
     var reader = BinaryReader{ .data = data };
 
     // Validate magic number
@@ -413,7 +425,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!AotModule 
             .text => module.text_section = section.data,
             .function => try parseFunctionSection(&section, &module, arena.allocator()),
             .@"export" => try parseExportSection(&section, &module, arena.allocator()),
-            .data => try parseDataSection(&section, &module, arena.allocator()),
+            .data => try parseDataSection(&section, &module, arena.allocator(), options.borrow_data_segment_bytes),
             .import => try parseImportSection(&section, &module, arena.allocator()),
             .memory => try parseMemorySection(&section, &module, arena.allocator()),
             .global => try parseGlobalSection(&section, &module, arena.allocator()),
@@ -556,13 +568,26 @@ fn parseExportSection(reader: *BinaryReader, module: *AotModule, allocator: std.
     module.exports = exports;
 }
 
-fn parseDataSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+fn parseDataSection(
+    reader: *BinaryReader,
+    module: *AotModule,
+    allocator: std.mem.Allocator,
+    borrow_bytes: bool,
+) LoadError!void {
     const segments = try reader.allocate(AotDataSegment, allocator, try reader.readU32Le(), 9);
     for (segments) |*segment| {
         const kind = try reader.readByte();
         const memory_idx = try reader.readU32Le();
         const offset = try readSegmentOffset(reader, kind);
-        segment.* = .{ .memory_idx = memory_idx, .offset = offset, .data = try reader.readCopy(allocator) };
+        const bytes = try reader.readBytes(try reader.readU32Le());
+        segment.* = .{
+            .memory_idx = memory_idx,
+            .offset = offset,
+            .data = if (borrow_bytes)
+                bytes
+            else
+                allocator.dupe(u8, bytes) catch return error.OutOfMemory,
+        };
     }
     module.data_segments = segments;
 }
