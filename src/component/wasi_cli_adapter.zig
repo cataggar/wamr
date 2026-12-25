@@ -1066,6 +1066,11 @@ pub const FsDescriptor = union(enum) {
     pub const FsDir = struct {
         dir: std.Io.Dir,
         flags: FsDescriptorFlags = .{},
+        /// Set by `open-at` when its base directory may mutate. Like
+        /// Wasmtime, a sub-directory keeps that capability whatever flags
+        /// it was opened with (the Preview 1 adapter never asks for
+        /// `mutate-directory`); `flags` still reports what was requested.
+        inherits_mutate: bool = false,
     };
 
     pub fn flags(self: FsDescriptor) FsDescriptorFlags {
@@ -1073,6 +1078,15 @@ pub const FsDescriptor = union(enum) {
             .file => |f| f.flags,
             .dir => |d| d.flags,
             .preopen => |d| d.flags,
+        };
+    }
+
+    /// Whether operations through this directory may create, remove or
+    /// change entries, or open a writable child.
+    pub fn mayMutate(self: FsDescriptor) bool {
+        return switch (self) {
+            .file => false,
+            .dir, .preopen => |d| d.flags.mutate_directory or d.inherits_mutate,
         };
     }
 
@@ -15728,7 +15742,7 @@ pub const WasiCliAdapter = struct {
         };
         defer d_lease.release();
         const d = d_lease.value();
-        const base_flags = d.flags();
+        const base_may_mutate = d.mayMutate();
         const base_dir: std.Io.Dir = d.asDir() orelse {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
@@ -15762,7 +15776,7 @@ pub const WasiCliAdapter = struct {
         // Cheap check before we touch guest memory.
         const wants_mutate = want_create or want_truncate or want_write or
             child_flags.mutate_directory;
-        if (wants_mutate and !base_flags.mutate_directory) {
+        if (wants_mutate and !base_may_mutate) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -15814,6 +15828,7 @@ pub const WasiCliAdapter = struct {
             const new_handle = self.pushFsDescriptor(.{ .dir = .{
                 .dir = new_dir,
                 .flags = stored_flags,
+                .inherits_mutate = base_may_mutate,
             } }) catch {
                 new_dir.close(io);
                 results[0] = try fsResultErr(allocator, .insufficient_memory);
@@ -16562,7 +16577,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!d.flags().mutate_directory) {
+        if (!d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -16612,7 +16627,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!d.flags().mutate_directory) {
+        if (!d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -16664,7 +16679,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!d.flags().mutate_directory) {
+        if (!d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -16726,7 +16741,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!old_d.flags().mutate_directory) {
+        if (!old_d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -16741,7 +16756,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!new_d.flags().mutate_directory) {
+        if (!new_d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -16814,7 +16829,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!old_d.flags().mutate_directory) {
+        if (!old_d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -16829,7 +16844,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!new_d.flags().mutate_directory) {
+        if (!new_d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -16896,7 +16911,7 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
-        if (!d.flags().mutate_directory) {
+        if (!d.mayMutate()) {
             results[0] = try fsResultErr(allocator, .read_only);
             return;
         }
@@ -45381,6 +45396,7 @@ test "filesystem #571: intermediate symlink rejected by create-directory-at" {
 
 test {
     _ = @import("fs_paths_test.zig");
+    _ = @import("fs_mutate_test.zig");
 }
 
 test "filesystem #571: kernel-errno → 0.3 variant — absolute path is not-permitted" {
