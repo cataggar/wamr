@@ -167,7 +167,11 @@ pub fn clockTimeGetCore(mem: []u8, clock_id: i32, time_ptr: u32) i32 {
             break :blk std.math.cast(u64, now.nanoseconds) orelse return WASI_EINVAL;
         },
         WASI_CLOCK_MONOTONIC => platform.timeGetBootUs() * std.time.ns_per_us,
-        else => return WASI_ENOSYS,
+        else => blk: {
+            const clock: std.Io.Clock = if (clock_id == WASI_CLOCK_PROCESS_CPUTIME) .cpu_process else .cpu_thread;
+            const now = clock.now(std.Io.Threaded.global_single_threaded.io());
+            break :blk std.math.cast(u64, now.nanoseconds) orelse return WASI_EINVAL;
+        },
     };
     return if (memWriteU64(mem, time_ptr, nanos)) WASI_ESUCCESS else WASI_EINVAL;
 }
@@ -435,19 +439,16 @@ test "clockTimeGetCore: monotonic succeeds" {
     try std.testing.expectEqual(WASI_ESUCCESS, result);
 }
 
-test "clockTimeGetCore: CPU clocks succeed on Linux" {
+test "clockTimeGetCore: CPU clocks succeed" {
     var mem = @as([16]u8, @splat(0));
     for ([_]i32{
         WASI_CLOCK_PROCESS_CPUTIME,
         WASI_CLOCK_THREAD_CPUTIME,
     }) |clock_id| {
-        const result = clockTimeGetCore(&mem, clock_id, 0);
-        if (builtin.os.tag == .linux) {
-            try std.testing.expectEqual(WASI_ESUCCESS, result);
+        try std.testing.expectEqual(WASI_ESUCCESS, clockTimeGetCore(&mem, clock_id, 0));
+        // Windows counts the time of a thread in ticks of about 16 ms.
+        if (builtin.os.tag == .linux or clock_id == WASI_CLOCK_PROCESS_CPUTIME)
             try std.testing.expect(memReadU64(&mem, 0).? > 0);
-        } else {
-            try std.testing.expectEqual(WASI_ENOSYS, result);
-        }
     }
 }
 
