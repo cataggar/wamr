@@ -31,6 +31,7 @@ const windows_poll = @import("../platform/windows_poll.zig");
 const path_functions = @import("path_functions.zig");
 const io_wait = @import("io_wait.zig");
 const fd_io = @import("fd_io.zig");
+const file_ops = @import("file_ops.zig");
 
 const is_single_threaded = builtin.single_threaded;
 
@@ -1117,53 +1118,26 @@ pub fn writeStringTable(mem: []u8, entries: []const []const u8, argv_ptrs: u32, 
 
 /// fdstat layout (24 bytes): fs_filetype(u8) + 1 pad + fs_flags(u16) +
 /// 4 pad + fs_rights_base(u64) + fs_rights_inheriting(u64).
-fn writeFdstat(mem: []u8, buf_ptr: u32, entry: wasi.FdEntrySnapshot) i32 {
+fn writeFdstat(io: std.Io, mem: []u8, buf_ptr: u32, entry: wasi.FdEntrySnapshot) i32 {
     if (!wasi_core.inMemory(mem, buf_ptr, 24)) return wasi_core.WASI_EINVAL;
     @memset(mem[buf_ptr..][0..24], 0);
-    mem[buf_ptr] = @backingInt(filetypeForEntry(entry));
+    mem[buf_ptr] = @backingInt(filetypeForEntry(io, entry));
     _ = wasi_core.memWriteU16(mem, buf_ptr + 2, entry.fdflags);
     _ = wasi_core.memWriteU64(mem, buf_ptr + 8, entry.rights_base);
     _ = wasi_core.memWriteU64(mem, buf_ptr + 16, entry.rights_inheriting);
     return wasi_core.WASI_ESUCCESS;
 }
 
-/// Resolve the WASI `filetype` for an fd entry. Stdio fds are looked up
-/// via `std.posix.isatty` so `wasi-libc`'s `isatty(3)` (which checks
-/// `fs_filetype == character_device`) returns the right answer when the
-/// host stdio is/isn't a TTY. For regular files, sockets and directories
-/// the kind is determined statically by the FdEntry; for an unmapped
-/// stdio fd that isn't a TTY we report `unknown` so guests don't
-/// incorrectly treat a pipe as a TTY.
-fn filetypeForEntry(entry: wasi.FdEntrySnapshot) wasi.Filetype {
+/// Resolve the WASI `filetype` for an fd entry. A standard stream is a
+/// `character_device` when it is a terminal and `unknown` otherwise, as in
+/// Wasmtime, so `isatty(3)` of `wasi-libc` tells the truth.
+fn filetypeForEntry(io: std.Io, entry: wasi.FdEntrySnapshot) wasi.Filetype {
     return switch (entry.kind) {
-        .stdin => stdioFiletype(0),
-        .stdout => stdioFiletype(1),
-        .stderr => stdioFiletype(2),
+        .stdin, .stdout, .stderr => if (file_ops.isTerminal(io, entryHostFd(entry).?)) .character_device else .unknown,
         .regular_file => .regular_file,
         .directory => .directory,
         .socket => .socket_stream,
     };
-}
-
-/// Probe whether the given POSIX-style stdio descriptor is a TTY. Only
-/// meaningful on Linux; other platforms return `.unknown` so the caller
-/// falls back to the FdEntry kind. The parameter is `i32` (rather than
-/// `std.posix.fd_t`) because Windows uses HANDLE-based fd_t but doesn't
-/// expose positional stdio fds — keeping the type as a plain integer
-/// keeps the helper buildable on every target.
-fn stdioFiletype(host_fd: i32) wasi.Filetype {
-    if (builtin.os.tag == .linux) {
-        // F_GETFL doesn't tell us whether the fd is a tty; use isatty()
-        // syscall via the standard linux ioctl wrapper. std.os.linux
-        // exposes `isatty` indirectly through the TIOCGWINSZ probe used
-        // by `tcgetattr`, so use the dedicated linux syscall path here.
-        const linux = std.os.linux;
-        var termios: linux.termios = undefined;
-        const rc = linux.tcgetattr(host_fd, &termios);
-        if (linux.errno(rc) == .SUCCESS) return .character_device;
-        return .unknown;
-    }
-    return .unknown;
 }
 
 pub fn ctxFdFdstatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32) i32 {
@@ -1177,19 +1151,13 @@ pub fn ctxFdFdstatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32) 
     // terminal or another process that shares the open file description.
     if (entry.kind == .regular_file or entry.kind == .socket) {
         const host_fd = entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
-        if (builtin.os.tag == .linux) {
-            const flags = std.os.linux.fcntl(host_fd, std.os.linux.F.GETFL, 0);
-            if (std.os.linux.errno(flags) == .SUCCESS) {
-                const o: std.os.linux.O = @bitCast(@as(u32, @intCast(flags & 0xFFFF_FFFF)));
-                var fd_flags: u16 = entry.fdflags & ~(wasi.FDFLAGS_APPEND | wasi.FDFLAGS_NONBLOCK);
-                if (o.APPEND) fd_flags |= wasi.FDFLAGS_APPEND;
-                if (o.NONBLOCK) fd_flags |= wasi.FDFLAGS_NONBLOCK;
-                entry.fdflags = fd_flags;
-                lease.setFdFlags(fd_flags);
-            }
+        if (file_ops.hostFdflags(host_fd)) |host_flags| {
+            const fd_flags: u16 = (entry.fdflags & ~(wasi.FDFLAGS_APPEND | wasi.FDFLAGS_NONBLOCK)) | host_flags;
+            entry.fdflags = fd_flags;
+            lease.setFdFlags(fd_flags);
         }
     }
-    return writeFdstat(mem, buf_ptr, entry);
+    return writeFdstat(ctx.io, mem, buf_ptr, entry);
 }
 
 /// Look up the host fd backing an FdEntry. Returns null for directories.
@@ -1270,22 +1238,6 @@ pub fn ctxFdSeekCore(
     return wasi_core.WASI_ESUCCESS;
 }
 
-/// Translate a Linux `getdents64` `d_type` to a WASI preview1 `filetype`.
-/// `DT_FIFO`, `DT_WHT`, and any unknown values fall through to `unknown`
-/// since preview1 has no dedicated FIFO/whiteout filetype.
-fn wasiFiletypeFromDt(dt: u8) wasi.Filetype {
-    const linux = std.os.linux;
-    return switch (dt) {
-        linux.DT.REG => .regular_file,
-        linux.DT.DIR => .directory,
-        linux.DT.CHR => .character_device,
-        linux.DT.BLK => .block_device,
-        linux.DT.LNK => .symbolic_link,
-        linux.DT.SOCK => .socket_stream,
-        else => .unknown,
-    };
-}
-
 /// Validate `fd` for fd_pread / fd_pwrite, returning a stable lease
 /// or a WASI errno. The host-fd null check is deliberately deferred so
 /// callers can apply per-flavour rejections (e.g. fd_pwrite refuses
@@ -1335,25 +1287,23 @@ pub fn ctxFdPreadCore(
     const entry = lease.snapshot();
     const host_fd = entry.host_fd orelse return wasi_core.WASI_EBADF;
 
-    if (builtin.os.tag != .linux) return wasi_core.WASI_ENOSYS;
-    const linux = std.os.linux;
-
     var total: u32 = 0;
-    var cur_off: i64 = offset;
+    var cur_off: u64 = @intCast(offset);
     var i: u32 = 0;
     while (i < iovs_len) : (i += 1) {
         const iov = wasi_core.readIovec(mem, iovs_ptr, i) orelse return wasi_core.WASI_EINVAL;
         if (iov.len > std.math.maxInt(u32) - total) break;
         if (iov.len == 0) continue;
         const dst = mem[iov.ptr..][0..iov.len];
-        const rc = linux.pread(host_fd, dst.ptr, dst.len, cur_off);
-        if (linux.errno(rc) != .SUCCESS) {
-            if (total != 0) break;
-            return mapLinuxErrno(rc);
-        }
-        const n: u32 = @intCast(rc);
+        const n: u32 = switch (file_ops.pread(host_fd, dst, cur_off)) {
+            .n => |n| @intCast(n),
+            .err => |e| {
+                if (total != 0) break;
+                return e;
+            },
+        };
         total += n;
-        cur_off += @intCast(n);
+        cur_off += n;
         if (n < dst.len) break; // EOF or short read
     }
 
@@ -1382,26 +1332,25 @@ pub fn ctxFdPwriteCore(
     // explicitly accepts either offset (POSIX or Linux). Crucially we
     // don't update entry.pos here since pwrite doesn't move the cursor.
     const host_fd = entry.host_fd orelse return wasi_core.WASI_EBADF;
-
-    if (builtin.os.tag != .linux) return wasi_core.WASI_ENOSYS;
-    const linux = std.os.linux;
+    const append = (entry.fdflags & wasi.FDFLAGS_APPEND) != 0;
 
     var total: u32 = 0;
-    var cur_off: i64 = offset;
+    var cur_off: u64 = @intCast(offset);
     var i: u32 = 0;
     while (i < iovs_len) : (i += 1) {
         const iov = wasi_core.readIovec(mem, iovs_ptr, i) orelse return wasi_core.WASI_EINVAL;
         if (iov.len > std.math.maxInt(u32) - total) break;
         if (iov.len == 0) continue;
         const src = mem[iov.ptr..][0..iov.len];
-        const rc = linux.pwrite(host_fd, src.ptr, src.len, cur_off);
-        if (linux.errno(rc) != .SUCCESS) {
-            if (total != 0) break;
-            return mapLinuxErrno(rc);
-        }
-        const n: u32 = @intCast(rc);
+        const n: u32 = switch (file_ops.pwrite(host_fd, src, cur_off, append)) {
+            .n => |n| @intCast(n),
+            .err => |e| {
+                if (total != 0) break;
+                return e;
+            },
+        };
         total += n;
-        cur_off += @intCast(n);
+        cur_off += n;
         if (n < src.len) break; // partial write — unusual but possible
     }
 
@@ -1409,11 +1358,12 @@ pub fn ctxFdPwriteCore(
     return wasi_core.WASI_ESUCCESS;
 }
 
-/// Encode `getdents64`-derived directory entries into the guest buffer
-/// using the preview1 `dirent` layout (24-byte header + name bytes, no
-/// NUL). Truncates on overflow, matching the wasi-libc expectation that
-/// `bufused == buf_len` signals "more entries may exist; retry with the
-/// last complete entry's `d_next` cookie".
+/// Encode directory entries into the guest buffer using the preview1
+/// `dirent` layout (24-byte header + name bytes, no NUL). Truncates on
+/// overflow, matching the wasi-libc expectation that `bufused == buf_len`
+/// signals "more entries may exist; retry with the last complete entry's
+/// `d_next` cookie". Linux uses the kernel's positions as cookies, macOS
+/// and Windows the number of entries before the next one, as Wasmtime.
 pub fn ctxFdReaddirCore(
     ctx: *wasi.WasiCtx,
     mem: []u8,
@@ -1433,69 +1383,13 @@ pub fn ctxFdReaddirCore(
     if (entry.kind != .directory) return @intCast(@backingInt(wasi.Errno.notdir));
     const dir = entry.host_dir orelse return wasi_core.WASI_EBADF;
 
-    if (builtin.os.tag != .linux) return wasi_core.WASI_ENOSYS;
-    const linux = std.os.linux;
-    var operation_dir = dir.openDir(ctx.io, ".", .{ .iterate = true }) catch |err|
-        return mapStdIoErr(err);
-    defer operation_dir.close(ctx.io);
-
-    // Use an operation-local directory cursor so concurrent readdir calls on
-    // the same guest descriptor cannot overwrite each other's cookie seek.
-    const seek_off: i64 = @bitCast(cookie);
-    const lrc = linux.lseek(operation_dir.handle, seek_off, linux.SEEK.SET);
-    if (linux.errno(lrc) != .SUCCESS) return mapLinuxErrno(lrc);
-
-    var bufused: u32 = 0;
-    var staging: [4096]u8 = undefined;
-
-    outer: while (true) {
-        const grc = linux.getdents64(operation_dir.handle, &staging, staging.len);
-        if (linux.errno(grc) != .SUCCESS) return mapLinuxErrno(grc);
-        if (grc == 0) break; // end of directory
-
-        var pos: usize = 0;
-        while (pos < grc) {
-            // linux_dirent64: u64 d_ino, s64 d_off, u16 d_reclen, u8 d_type, char d_name[].
-            const ino = std.mem.readInt(u64, staging[pos..][0..8], .little);
-            const off_raw = std.mem.readInt(u64, staging[pos + 8 ..][0..8], .little);
-            const reclen = std.mem.readInt(u16, staging[pos + 16 ..][0..2], .little);
-            const dt = staging[pos + 18];
-            const name_start = pos + 19;
-            const name_end_max = pos + reclen;
-            var name_len: usize = 0;
-            while (name_start + name_len < name_end_max and staging[name_start + name_len] != 0) {
-                name_len += 1;
-            }
-            const name = staging[name_start..][0..name_len];
-
-            // Encode the 24-byte preview1 dirent header.
-            var hdr: [24]u8 = @splat(0);
-            std.mem.writeInt(u64, hdr[0..8], off_raw, .little);
-            std.mem.writeInt(u64, hdr[8..16], ino, .little);
-            std.mem.writeInt(u32, hdr[16..20], @intCast(name_len), .little);
-            hdr[20] = @backingInt(wasiFiletypeFromDt(dt));
-
-            // Header — copy as much as fits.
-            const remaining_h = buf_len - bufused;
-            if (remaining_h == 0) break :outer;
-            const hdr_to_copy = @min(@as(u32, @intCast(hdr.len)), remaining_h);
-            @memcpy(mem[buf_ptr + bufused ..][0..hdr_to_copy], hdr[0..hdr_to_copy]);
-            bufused += hdr_to_copy;
-            if (hdr_to_copy < hdr.len) break :outer;
-
-            // Name — copy as much as fits.
-            const remaining_n = buf_len - bufused;
-            if (remaining_n == 0) break :outer;
-            const name_to_copy = @min(@as(u32, @intCast(name_len)), remaining_n);
-            @memcpy(mem[buf_ptr + bufused ..][0..name_to_copy], name[0..name_to_copy]);
-            bufused += name_to_copy;
-            if (name_to_copy < name_len) break :outer;
-
-            pos += reclen;
-        }
-    }
-
-    if (!wasi_core.memWriteU32(mem, bufused_ptr, bufused)) return wasi_core.WASI_EINVAL;
+    var writer: file_ops.DirentWriter = .{ .buf = mem[buf_ptr..][0..buf_len] };
+    const rc = if (comptime builtin.os.tag == .linux)
+        file_ops.readdirLinux(ctx.io, dir, cookie, &writer)
+    else
+        file_ops.readdirPortable(ctx.io, dir, cookie, &writer);
+    if (rc != wasi_core.WASI_ESUCCESS) return rc;
+    if (!wasi_core.memWriteU32(mem, bufused_ptr, @intCast(writer.used))) return wasi_core.WASI_EINVAL;
     return wasi_core.WASI_ESUCCESS;
 }
 
@@ -1511,42 +1405,9 @@ pub const ctxPathRenameCore = path_functions.ctxPathRenameCore;
 pub const ctxPathSymlinkCore = path_functions.ctxPathSymlinkCore;
 pub const ctxPathReadlinkCore = path_functions.ctxPathReadlinkCore;
 
-/// Translate a `std.Io.Dir.{CreateDir,DeleteFile,DeleteDir,Rename,HardLink,
-/// StatFile}Error` (or any superset) into the matching preview1 errno.
-/// Errors not enumerated fall through to `inval`.
-pub fn mapStdIoErr(err: anyerror) i32 {
-    return switch (err) {
-        error.FileNotFound => @intCast(@backingInt(wasi.Errno.noent)),
-        error.PathAlreadyExists => @intCast(@backingInt(wasi.Errno.exist)),
-        error.AccessDenied, error.PermissionDenied => @intCast(@backingInt(wasi.Errno.acces)),
-        error.IsDir => @intCast(@backingInt(wasi.Errno.isdir)),
-        error.NotDir => @intCast(@backingInt(wasi.Errno.notdir)),
-        error.DirNotEmpty => @intCast(@backingInt(wasi.Errno.notempty)),
-        error.SymLinkLoop => @intCast(@backingInt(wasi.Errno.loop)),
-        error.NameTooLong => @intCast(@backingInt(wasi.Errno.nametoolong)),
-        error.BadPathName => wasi_core.WASI_EINVAL,
-        error.NoSpaceLeft => @intCast(@backingInt(wasi.Errno.nospc)),
-        error.DiskQuota => @intCast(@backingInt(wasi.Errno.dquot)),
-        error.ReadOnlyFileSystem => @intCast(@backingInt(wasi.Errno.rofs)),
-        error.FileBusy => @intCast(@backingInt(wasi.Errno.busy)),
-        error.LinkQuotaExceeded => @intCast(@backingInt(wasi.Errno.mlink)),
-        error.CrossDevice => @intCast(@backingInt(wasi.Errno.xdev)),
-        error.OperationUnsupported => @intCast(@backingInt(wasi.Errno.notsup)),
-        error.SystemResources => @intCast(@backingInt(wasi.Errno.nomem)),
-        error.NoDevice => @intCast(@backingInt(wasi.Errno.nodev)),
-        error.NotLink => wasi_core.WASI_EINVAL,
-        error.FileSystem, error.AntivirusInterference => @intCast(@backingInt(wasi.Errno.io)),
-        error.NetworkNotFound => @intCast(@backingInt(wasi.Errno.noent)),
-        error.UnsupportedReparsePointType => @intCast(@backingInt(wasi.Errno.notsup)),
-        error.PipeBusy, error.DeviceBusy => @intCast(@backingInt(wasi.Errno.busy)),
-        error.FileLocksUnsupported => @intCast(@backingInt(wasi.Errno.notsup)),
-        error.FileTooBig => @intCast(@backingInt(wasi.Errno.fbig)),
-        error.WouldBlock => @intCast(@backingInt(wasi.Errno.again)),
-        error.ProcessFdQuotaExceeded => @intCast(@backingInt(wasi.Errno.mfile)),
-        error.SystemFdQuotaExceeded => @intCast(@backingInt(wasi.Errno.nfile)),
-        else => wasi_core.WASI_EINVAL,
-    };
-}
+/// Translate a `std.Io.Dir` or `std.Io.File` error into the matching
+/// preview1 errno. Errors not enumerated fall through to `inval`.
+pub const mapStdIoErr = file_ops.fromStdError;
 
 // ── fd metadata core helpers (issue #420 phase 1) ─────────────────────
 
@@ -1574,17 +1435,7 @@ fn timestampToNs(ts: std.Io.Timestamp) u64 {
     return @intCast(ts.nanoseconds);
 }
 
-pub fn filetypeFromIoKind(kind: std.Io.File.Kind) wasi.Filetype {
-    return switch (kind) {
-        .block_device => .block_device,
-        .character_device => .character_device,
-        .directory => .directory,
-        .named_pipe, .unix_domain_socket => .socket_stream,
-        .sym_link => .symbolic_link,
-        .file => .regular_file,
-        else => .unknown,
-    };
-}
+pub const filetypeFromIoKind = file_ops.filetypeFromKind;
 
 pub fn ctxFdFilestatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32) i32 {
     if (fd < 0) return wasi_core.WASI_EBADF;
@@ -1607,14 +1458,14 @@ pub fn ctxFdFilestatGetCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, buf_ptr: u32
         error.Streaming => {
             // Pipes / ttys can't be stat'd. Synthesise a zeroed filestat
             // and best-effort filetype.
-            return writeFilestatSynthesised(mem, buf_ptr, filetypeForEntry(entry));
+            return writeFilestatSynthesised(mem, buf_ptr, filetypeForEntry(ctx.io, entry));
         },
         else => return errnoToI32(err),
     };
     const filetype: wasi.Filetype = switch (entry.kind) {
         .regular_file => filetypeFromIoKind(stat.kind),
         .socket => .socket_stream,
-        else => filetypeForEntry(entry),
+        else => filetypeForEntry(ctx.io, entry),
     };
     return writeFilestat(mem, buf_ptr, stat, filetype);
 }
@@ -1637,12 +1488,8 @@ pub fn ctxFdFilestatSetSizeCore(ctx: *wasi.WasiCtx, fd: i32, size: i64) i32 {
     if (entry.kind == .directory) return @intCast(@backingInt(wasi.Errno.isdir));
     if (entry.kind != .regular_file) return @intCast(@backingInt(wasi.Errno.inval));
 
-    if (builtin.os.tag != .linux) return wasi_core.WASI_ENOSYS;
-
-    const linux = std.os.linux;
     const host_fd = entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
-    const rc = linux.ftruncate(@intCast(host_fd), size);
-    return mapLinuxErrno(rc);
+    return file_ops.setSize(host_fd, @intCast(size));
 }
 
 pub fn ctxFdFilestatSetTimesCore(ctx: *wasi.WasiCtx, fd: i32, atim: u64, mtim: u64, fst_flags: u16) i32 {
@@ -1657,23 +1504,11 @@ pub fn ctxFdFilestatSetTimesCore(ctx: *wasi.WasiCtx, fd: i32, atim: u64, mtim: u
     defer lease.release();
     const entry = lease.snapshot();
 
-    if (builtin.os.tag != .linux) return wasi_core.WASI_ENOSYS;
-    const linux = std.os.linux;
-    var times: [2]linux.timespec = undefined;
-    times[0] = nsToFutimens(atim, fst_flags, wasi.FSTFLAGS_ATIM, wasi.FSTFLAGS_ATIM_NOW);
-    times[1] = nsToFutimens(mtim, fst_flags, wasi.FSTFLAGS_MTIM, wasi.FSTFLAGS_MTIM_NOW);
-
-    const host_fd = entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
-    const rc = linux.futimens(@intCast(host_fd), &times);
-    return mapLinuxErrno(rc);
-}
-
-pub fn nsToFutimens(ns: u64, flags: u16, set_bit: u16, now_bit: u16) std.os.linux.timespec {
-    if ((flags & now_bit) != 0) return std.os.linux.UTIME.NOW;
-    if ((flags & set_bit) == 0) return std.os.linux.UTIME.OMIT;
-    const sec: isize = @intCast(ns / std.time.ns_per_s);
-    const nsec: isize = @intCast(ns % std.time.ns_per_s);
-    return .{ .sec = sec, .nsec = nsec };
+    const handle = if (entry.kind == .directory)
+        (entry.host_dir orelse return wasi_core.WASI_EBADF).handle
+    else
+        entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
+    return file_ops.setTimes(handle, .{ .atim = atim, .mtim = mtim, .flags = fst_flags });
 }
 
 pub fn ctxFdFdstatSetFlagsCore(ctx: *wasi.WasiCtx, fd: i32, fdflags: u16) i32 {
@@ -1708,20 +1543,11 @@ pub fn ctxFdFdstatSetFlagsCore(ctx: *wasi.WasiCtx, fd: i32, fdflags: u16) i32 {
         else => {},
     }
 
-    if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        const host_fd = entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
-        const cur = linux.fcntl(host_fd, linux.F.GETFL, 0);
-        if (linux.errno(cur) != .SUCCESS) return mapLinuxErrno(cur);
-
-        var o: linux.O = @bitCast(@as(u32, @intCast(cur & 0xFFFF_FFFF)));
-        o.APPEND = (fdflags & wasi.FDFLAGS_APPEND) != 0;
-        o.NONBLOCK = (fdflags & wasi.FDFLAGS_NONBLOCK) != 0;
-        const new_flags: u32 = @bitCast(o);
-
-        const rc = linux.fcntl(host_fd, linux.F.SETFL, new_flags);
-        if (linux.errno(rc) != .SUCCESS) return mapLinuxErrno(rc);
-    }
+    // Windows has no such flags on a handle; writes in append mode go to
+    // the end of the file there by themselves (see `fd_io.zig`).
+    const host_fd = entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
+    const rc = file_ops.setHostFdflags(host_fd, fdflags);
+    if (rc != wasi_core.WASI_ESUCCESS) return rc;
 
     lease.setFdFlags(fdflags);
     return wasi_core.WASI_ESUCCESS;
@@ -1779,7 +1605,8 @@ pub fn ctxFdAllocateCore(ctx: *wasi.WasiCtx, fd: i32, offset: i64, len: i64) i32
         .stdin, .stdout, .stderr, .socket => return @intCast(@backingInt(wasi.Errno.spipe)),
     }
 
-    if (builtin.os.tag != .linux) return wasi_core.WASI_ENOSYS;
+    // Wasmtime answers `notsup` on every system.
+    if (builtin.os.tag != .linux) return @intCast(@backingInt(wasi.Errno.notsup));
 
     const linux = std.os.linux;
     const host_fd = entryHostFd(entry) orelse return wasi_core.WASI_EBADF;
@@ -1811,13 +1638,7 @@ pub fn ctxFdSyncCore(ctx: *wasi.WasiCtx, fd: i32, mode: SyncMode) i32 {
     const entry = lease.snapshot();
 
     if (entry.kind == .directory) {
-        if (entry.host_dir) |dir| {
-            if (builtin.os.tag == .linux) {
-                const rc = std.os.linux.fsync(dir.handle);
-                return mapLinuxErrno(rc);
-            }
-            return wasi_core.WASI_ESUCCESS;
-        }
+        if (entry.host_dir) |dir| return file_ops.syncDir(dir.handle);
         return wasi_core.WASI_EBADF;
     }
 
@@ -1876,50 +1697,7 @@ pub fn ctxFdTellCore(ctx: *wasi.WasiCtx, mem: []u8, fd: i32, offset_ptr: u32) i3
 
 /// Map a raw linux syscall return into a WASI errno (or success).
 pub fn mapLinuxErrno(rc: usize) i32 {
-    const linux = std.os.linux;
-    return switch (linux.errno(rc)) {
-        .SUCCESS => wasi_core.WASI_ESUCCESS,
-        .BADF => wasi_core.WASI_EBADF,
-        .INVAL => wasi_core.WASI_EINVAL,
-        .ACCES => @intCast(@backingInt(wasi.Errno.acces)),
-        .PERM => @intCast(@backingInt(wasi.Errno.perm)),
-        .NOSPC => @intCast(@backingInt(wasi.Errno.nospc)),
-        .ROFS => @intCast(@backingInt(wasi.Errno.rofs)),
-        .ISDIR => @intCast(@backingInt(wasi.Errno.isdir)),
-        .NOTDIR => @intCast(@backingInt(wasi.Errno.notdir)),
-        .NOTEMPTY => @intCast(@backingInt(wasi.Errno.notempty)),
-        .NOENT => @intCast(@backingInt(wasi.Errno.noent)),
-        .EXIST => @intCast(@backingInt(wasi.Errno.exist)),
-        .FBIG => @intCast(@backingInt(wasi.Errno.fbig)),
-        .IO => @intCast(@backingInt(wasi.Errno.io)),
-        .SPIPE => @intCast(@backingInt(wasi.Errno.spipe)),
-        .OPNOTSUPP => @intCast(@backingInt(wasi.Errno.notsup)),
-        .DQUOT => @intCast(@backingInt(wasi.Errno.dquot)),
-        .NXIO => @intCast(@backingInt(wasi.Errno.nxio)),
-        .LOOP => @intCast(@backingInt(wasi.Errno.loop)),
-        .NAMETOOLONG => @intCast(@backingInt(wasi.Errno.nametoolong)),
-        .XDEV => @intCast(@backingInt(wasi.Errno.xdev)),
-        .MLINK => @intCast(@backingInt(wasi.Errno.mlink)),
-        // Socket-relevant errnos for sock_accept / sock_recv / sock_send.
-        .AGAIN => @intCast(@backingInt(wasi.Errno.again)),
-        .INTR => @intCast(@backingInt(wasi.Errno.intr)),
-        .CONNABORTED => @intCast(@backingInt(wasi.Errno.connaborted)),
-        .CONNRESET => @intCast(@backingInt(wasi.Errno.connreset)),
-        .CONNREFUSED => @intCast(@backingInt(wasi.Errno.connrefused)),
-        .NOTCONN => @intCast(@backingInt(wasi.Errno.notconn)),
-        .NOTSOCK => @intCast(@backingInt(wasi.Errno.notsock)),
-        .PIPE => @intCast(@backingInt(wasi.Errno.pipe)),
-        .NOBUFS => @intCast(@backingInt(wasi.Errno.nobufs)),
-        .NOMEM => @intCast(@backingInt(wasi.Errno.nomem)),
-        .MFILE => @intCast(@backingInt(wasi.Errno.mfile)),
-        .NFILE => @intCast(@backingInt(wasi.Errno.nfile)),
-        .MSGSIZE => @intCast(@backingInt(wasi.Errno.msgsize)),
-        .HOSTUNREACH => @intCast(@backingInt(wasi.Errno.hostunreach)),
-        .NETUNREACH => @intCast(@backingInt(wasi.Errno.netunreach)),
-        .NETDOWN => @intCast(@backingInt(wasi.Errno.netdown)),
-        .FAULT => @intCast(@backingInt(wasi.Errno.fault)),
-        else => wasi_core.WASI_EINVAL,
-    };
+    return file_ops.fromPosix(std.os.linux.errno(rc));
 }
 
 // ── poll_oneoff (#420 phase 7) ─────────────────────────────────────────
@@ -3261,8 +3039,6 @@ test "ctxFdReaddirCore: bad fd / notdir / inval buf" {
 }
 
 test "ctxFdPreadCore: reads at offset without moving cached pos" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3300,8 +3076,6 @@ test "ctxFdPreadCore: reads at offset without moving cached pos" {
 }
 
 test "ctxFdPwriteCore: writes at offset without moving cached pos" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3395,12 +3169,10 @@ test "core resource concurrent sequential reads consume distinct bytes" {
 }
 
 test "ctxFdReaddirCore: encodes preview1 dirents" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    // Populate a small set of entries; getdents64 also returns "." and "..".
+    // Populate a small set of entries; the listing also has "." and "..".
     const f_a = try tmp.dir.createFile(testing_io, "alpha", .{});
     f_a.close(testing_io);
     const f_b = try tmp.dir.createFile(testing_io, "beta", .{});
@@ -3511,8 +3283,6 @@ test "ctxPathFilestatGetCore: bad fd / not-a-directory dirfd / noent" {
 }
 
 test "ctxPathFilestatGetCore: happy path on a regular file" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3539,8 +3309,6 @@ test "ctxPathFilestatGetCore: happy path on a regular file" {
 }
 
 test "ctxPathFilestatSetTimesCore: explicit ns round-trip via stat" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 

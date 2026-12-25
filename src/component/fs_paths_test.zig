@@ -177,10 +177,8 @@ test "component paths: dot-dot and links that stay inside work" {
             try expectCode(null, try g.one(A.fsDescriptorCreateDirectoryAt, d, "ok/new"), "mkdir ok/new");
             try expectCode(null, try g.two(A.fsDescriptorRenameAt, d, "sub/new", "a/../moved"), "rename");
             try expectCode(null, try g.one(A.fsDescriptorRemoveDirectoryAt, d, "sub/par/moved"), "rmdir");
-            // The standard library does neither on Windows.
-            const unsupported: ?FsErrorCode = if (builtin.os.tag == .windows) .unsupported else null;
-            try expectCode(unsupported, try g.link(d, "okf", "hard", true), "link okf");
-            try expectCode(unsupported, try g.times(d, "sub/back", true), "set-times-at");
+            try expectCode(null, try g.link(d, "okf", "hard", true), "link okf");
+            try expectCode(null, try g.times(d, "sub/back", true), "set-times-at");
             try expectCode(null, try g.one(A.fsDescriptorUnlinkFileAt, d, "sub/par/ok/x.txt"), "unlink");
             try expectCode(null, try g.open(d, "dangle", true, create), "create through dangle");
             try t.outsideIntact();
