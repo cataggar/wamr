@@ -30354,7 +30354,7 @@ pub const WasiCliAdapter = struct {
                 500,
                 "invalid response handle\n",
                 request_method,
-            );
+            ) catch error.ResponsePartlySent;
         };
         defer response_lease.release();
         const response = response_lease.value().*;
@@ -30387,7 +30387,7 @@ pub const WasiCliAdapter = struct {
                         500,
                         "invalid response header\n",
                         request_method,
-                    );
+                    ) catch error.ResponsePartlySent;
                 }
                 try h2_headers.append(self.allocator, .{
                     .name = entry.name,
@@ -30451,7 +30451,8 @@ pub const WasiCliAdapter = struct {
             }
         }
 
-        try self.emitHttp2ResponseFrames(
+        // Frames of the response can be on the wire when this fails.
+        self.emitHttp2ResponseFrames(
             out,
             hpack_encoder,
             stream_id,
@@ -30461,7 +30462,7 @@ pub const WasiCliAdapter = struct {
             body,
             h2_trailers.items,
             semantics.wire_body_allowed,
-        );
+        ) catch return error.ResponsePartlySent;
     }
 
     fn dispatchHttp2CompletedStream(
@@ -30558,7 +30559,21 @@ pub const WasiCliAdapter = struct {
                 parsed.request_method,
                 http_live_response_completion_timeout_ns,
                 &fallback_ticket,
-            ) catch {
+            ) catch |err| {
+                // A response that fails its checks has sent nothing yet. Once frames
+                // of it may be on the wire, a second status would break the stream.
+                if (err == error.ResponsePartlySent)
+                    self.sendHttp2RstStream(output, stream.stream_id, .internal_error)
+                else
+                    self.writeHttp2SimpleResponseForMethod(
+                        output,
+                        hpack_encoder,
+                        stream.stream_id,
+                        peer_max_frame_size,
+                        500,
+                        "invalid response\n",
+                        parsed.request_method,
+                    ) catch {};
                 self.failHttpResponseTransmission(ci, outcome.payload);
                 cancelAllPendingAsyncOps(self, ci, null, self.allocator);
                 return;
