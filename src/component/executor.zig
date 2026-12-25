@@ -27,6 +27,7 @@ const core_backend = @import("core_backend.zig");
 const call_frame_mod = @import("call_frame.zig");
 const lift_mod = @import("lift.zig");
 const lower = @import("lower.zig");
+const transfer = @import("transfer.zig");
 const handles_mod = @import("handles.zig");
 const resource_types = @import("resource_types.zig");
 const Lift = lift_mod.Lift;
@@ -385,391 +386,67 @@ pub fn forwardingHostFnCall(
     allocator: Allocator,
 ) anyerror!void {
     const ctx: *const ForwardingHostFnCtx = @ptrCast(@alignCast(ctx_opaque orelse return error.FunctionNotFound));
-    // Cross-component forwarding (issue #719): string/list args lifted
-    // from the CALLER's guest memory carry (ptr, len) tuples whose
-    // `ptr` is only valid in the caller's address space. The callee's
-    // `canon lift` pushes those slots straight onto its own stack, so
-    // without an explicit copy step the callee would dereference a
-    // caller-memory pointer that is out of bounds (or worse: points
-    // at unrelated data) inside its own linear memory and trap.
-    //
-    // Materialise top-level `string` / `list<u8>` args into the
-    // callee's guest memory before forwarding: read source bytes
-    // through `ci.readGuestBytes`, allocate destination bytes via
-    // `ctx.owner.hostAllocGuest` (which routes through the callee's
-    // `cabi_realloc`), copy, and rewrite the PtrLen.
-    //
-    // Recurses through compound shapes (option / result / variant /
-    // record / tuple) so a `result<string, error-code>` or a record
-    // field of type `string` is translated, not just top-level
-    // `.string` / `.list` args. The rewritten tree is owned by a
-    // single arena so cleanup is `arena.deinit()`. (#719 Bug B path 2.)
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const have_types = ctx.param_types.len == args.len;
-    var needs_rewrite = false;
-    if (have_types) {
-        for (ctx.param_types) |pt| {
-            if (valTypeHasPtrLen(ctx.registry, pt)) {
-                needs_rewrite = true;
-                break;
-            }
-        }
-    } else {
-        for (args) |a| {
-            if (interfaceValueContainsPtrLen(a)) {
-                needs_rewrite = true;
-                break;
-            }
-        }
-    }
-    var effective_args: []const InterfaceValue = args;
-    if (needs_rewrite and ctx.owner != ci) {
-        const owner_mut: *ComponentInstance = @constCast(ctx.owner);
-        const arena_alloc = arena.allocator();
-        const buf = try arena_alloc.alloc(InterfaceValue, args.len);
-        for (args, 0..) |a, i| {
-            buf[i] = if (have_types)
-                try marshalValueAcrossMemoryTyped(ci, owner_mut, a, ctx.param_types[i], ctx.registry, arena_alloc)
-            else
-                try marshalValueAcrossMemory(ci, owner_mut, a, arena_alloc);
-        }
-        effective_args = buf;
-    }
+    const caller = callerSide(ci);
+    const callee = calleeSide(@constCast(ctx.owner), LiftOptions.fromOpts(ctx.local.opts));
+    // Strings and lists have to be in the memory of the callee. (#719)
+    const moved = try arena.allocator().alloc(InterfaceValue, args.len);
+    if (ctx.param_types.len != args.len) return error.InvalidFuncType;
+    const arguments: transfer.Transfer = .{ .from = caller, .to = callee, .registry = ctx.registry, .arena = arena.allocator() };
+    for (args, ctx.param_types, moved) |arg, t, *new| new.* = try arguments.value(t, arg);
     try callComponentFuncByLocalWithHostTaskContext(
         ctx.owner,
         ctx.local,
-        effective_args,
+        moved,
         out_results,
-        .{ .caller = ci, .context = execution_context.current(), .forwarding = ctx, .typed = have_types },
+        .{ .transfer = .{ .from = callee, .to = caller, .registry = ctx.registry, .arena = arena.allocator() }, .types = ctx.result_types, .context = execution_context.current() },
         null,
         allocator,
     );
 }
 
-/// The component that a call returns to. Its copy of the results has to exist
-/// before the callee's post-return function runs, because that frees them.
-const ResultReceiver = struct {
-    caller: *ComponentInstance,
-    /// Where the caller's `realloc` option is found.
-    context: ?*execution_context.ThreadExecutionContext,
-    forwarding: *const ForwardingHostFnCtx,
-    typed: bool,
-
-    fn take(self: ResultReceiver, results: []InterfaceValue, allocator: Allocator) anyerror!void {
-        const callee: *ComponentInstance = @constCast(self.forwarding.owner);
-        var scope: ?execution_context.ActiveScope = if (self.context) |context| context.enter() else null;
-        defer if (scope) |*active| active.deinit();
-        if (self.typed) {
-            try rewriteResultsBackToCallerTyped(self.caller, callee, results, self.forwarding.result_types, self.forwarding.registry, allocator);
-        } else {
-            try rewriteResultsBackToCaller(self.caller, callee, results, allocator);
-        }
-    }
-};
-
-/// Mirror of the arg-side marshaling block in `forwardingHostFnCall`,
-/// applied to the results returned by `callComponentFuncByLocal`.
-///
-/// Background (#719 Bug B, Path 3): a sibling/parent-component's lifted
-/// callee returns `out_results` whose `.string` / `.list` PtrLens point
-/// into the CALLEE's linear memory. When control returns to the child
-/// component that originally invoked the import, the caller's
-/// trampoline lowers those PtrLens back onto its own core stack (or
-/// stores them at `retptr` in its own linear memory). At that point
-/// the i32 ptr is reinterpreted at the same numeric offset inside the
-/// CALLER's memory — wrong memory, silent corruption (or a clean
-/// `LiftedResultInvariantViolated` trap when `checkHostResults`
-/// catches it).
-///
-/// This helper walks the returned tree and translates every nested
-/// PtrLen from callee-memory (`callee`) back into caller-memory
-/// (`caller`) via `caller.hostAllocGuest` + bytewise copy. After it
-/// runs, the caller's downstream lowering writes pointers that are
-/// valid in its own memory.
-///
-/// Bytes copied during arg-side marshaling (`marshalValueAcrossMemory`
-/// allocated into callee memory) and any extra callee-side allocations
-/// done by the lifted call body remain live in the callee — there is
-/// no general way to free them here without a per-component
-/// post-return hook. This matches the pre-existing arg-side
-/// asymmetry: cross-component byte-copies leak into the dst memory
-/// until that core instance is torn down. Out of scope for this PR;
-/// tracked separately.
-fn rewriteResultsBackToCaller(
-    caller: *ComponentInstance,
-    callee: *ComponentInstance,
-    out_results: []InterfaceValue,
-    allocator: Allocator,
-) anyerror!void {
-    if (caller == callee) return;
-    var needs_rewrite = false;
-    for (out_results) |r| {
-        if (interfaceValueContainsPtrLen(r)) {
-            needs_rewrite = true;
-            break;
-        }
-    }
-    if (!needs_rewrite) return;
-
-    // The translated tree is owned by an arena that the caller's
-    // downstream lowering does NOT free (it only reads the
-    // InterfaceValue's flat tags). We have to keep that storage alive
-    // for the duration of the caller's lowering. The simplest contract
-    // that doesn't require changing `out_results`' allocator is: free
-    // any compound payloads previously allocated against `allocator`
-    // (via `InterfaceValue.deinit`), then overwrite each slot in place
-    // with a fresh deep-copy whose compound payloads are re-allocated
-    // against `allocator`. This keeps the existing deinit-by-allocator
-    // ownership contract intact at every call site.
-    for (out_results) |*slot| {
-        const original = slot.*;
-        const translated = try rewriteValueBackToCallerOwned(caller, callee, original, allocator);
-        original.deinit(allocator);
-        slot.* = translated;
-    }
+/// The side of a call that lowered the function, which is active now.
+fn callerSide(ci: *ComponentInstance) transfer.Side {
+    const options = ci.activeCanonLowerCallCtx() orelse return .{ .inst = ci };
+    return .{ .inst = ci, .memory = options.memory, .realloc = options.realloc, .encoding = options.encoding };
 }
 
-/// Typed companion to `rewriteResultsBackToCaller`. Used when
-/// `forwardingHostFnCall` has populated `ctx.result_types` so
-/// `list<compound>` results can be element-walked per #726.
-fn rewriteResultsBackToCallerTyped(
-    caller: *ComponentInstance,
-    callee: *ComponentInstance,
-    out_results: []InterfaceValue,
-    result_types: []const ctypes.ValType,
-    reg: TypeRegistry,
-    allocator: Allocator,
-) anyerror!void {
-    if (caller == callee) return;
-    var needs_rewrite = false;
-    for (result_types) |rt| {
-        if (valTypeHasPtrLen(reg, rt)) {
-            needs_rewrite = true;
-            break;
-        }
-    }
-    if (!needs_rewrite) return;
-    const n = @min(out_results.len, result_types.len);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const original = out_results[i];
-        const translated = try rewriteValueBackToCallerOwnedTyped(caller, callee, original, result_types[i], reg, allocator);
-        original.deinit(allocator);
-        out_results[i] = translated;
-    }
-}
-
-/// Deep-copy `val` and translate every nested `.string` / `.list`
-/// PtrLen from `callee` to `caller`. The returned tree owns its
-/// allocations via `allocator` so the caller's existing
-/// `InterfaceValue.deinit` cleanup contract continues to hold.
-fn rewriteValueBackToCallerOwned(
-    caller: *ComponentInstance,
-    callee: *ComponentInstance,
-    val: InterfaceValue,
-    allocator: Allocator,
-) anyerror!InterfaceValue {
-    switch (val) {
-        .string => |pl| {
-            if (pl.len == 0) return .{ .string = .{ .ptr = 0, .len = 0 } };
-            const bytes = callee.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = caller.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = caller.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .string = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .list => |pl| {
-            if (pl.len == 0) return .{ .list = .{ .ptr = 0, .len = 0 } };
-            const bytes = callee.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = caller.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = caller.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .map => |pl| {
-            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
-            return error.LiftError;
-        },
-        .record_val => |fields| {
-            const out = try allocator.alloc(InterfaceValue, fields.len);
-            errdefer allocator.free(out);
-            var produced: usize = 0;
-            errdefer for (out[0..produced]) |o| o.deinit(allocator);
-            for (fields, 0..) |f, i| {
-                out[i] = try rewriteValueBackToCallerOwned(caller, callee, f, allocator);
-                produced = i + 1;
-            }
-            return .{ .record_val = out };
-        },
-        .tuple_val => |fields| {
-            const out = try allocator.alloc(InterfaceValue, fields.len);
-            errdefer allocator.free(out);
-            var produced: usize = 0;
-            errdefer for (out[0..produced]) |o| o.deinit(allocator);
-            for (fields, 0..) |f, i| {
-                out[i] = try rewriteValueBackToCallerOwned(caller, callee, f, allocator);
-                produced = i + 1;
-            }
-            return .{ .tuple_val = out };
-        },
-        .variant_val => |v| {
-            const new_payload: ?*const InterfaceValue = if (v.payload) |p| blk: {
-                const nv = try allocator.create(InterfaceValue);
-                errdefer allocator.destroy(nv);
-                nv.* = try rewriteValueBackToCallerOwned(caller, callee, p.*, allocator);
-                break :blk nv;
-            } else null;
-            return .{ .variant_val = .{ .discriminant = v.discriminant, .payload = new_payload } };
-        },
-        .option_val => |o| {
-            const new_payload: ?*const InterfaceValue = if (o.payload) |p| blk: {
-                const nv = try allocator.create(InterfaceValue);
-                errdefer allocator.destroy(nv);
-                nv.* = try rewriteValueBackToCallerOwned(caller, callee, p.*, allocator);
-                break :blk nv;
-            } else null;
-            return .{ .option_val = .{ .is_some = o.is_some, .payload = new_payload } };
-        },
-        .result_val => |r| {
-            const new_payload: ?*const InterfaceValue = if (r.payload) |p| blk: {
-                const nv = try allocator.create(InterfaceValue);
-                errdefer allocator.destroy(nv);
-                nv.* = try rewriteValueBackToCallerOwned(caller, callee, p.*, allocator);
-                break :blk nv;
-            } else null;
-            return .{ .result_val = .{ .is_ok = r.is_ok, .payload = new_payload } };
-        },
-        .flags_val => |words| {
-            const copy = try allocator.alloc(u32, words.len);
-            @memcpy(copy, words);
-            return .{ .flags_val = copy };
-        },
-        // Pure scalars / handles / enums: no nested PtrLen, no owned heap.
-        else => return val,
-    }
-}
-
-/// Cheap pre-flight: does `val` contain any `.string` / `.list` PtrLen,
-/// possibly nested inside compound shapes? Used by
-/// `forwardingHostFnCall` to skip the marshaling arena when there is
-/// nothing to translate (pure-scalar sigs are the common case).
-fn interfaceValueContainsPtrLen(val: InterfaceValue) bool {
-    return switch (val) {
-        .string, .list, .map => true,
-        .record_val => |fields| blk: {
-            for (fields) |f| if (interfaceValueContainsPtrLen(f)) break :blk true;
-            break :blk false;
-        },
-        .tuple_val => |fields| blk: {
-            for (fields) |f| if (interfaceValueContainsPtrLen(f)) break :blk true;
-            break :blk false;
-        },
-        .variant_val => |v| if (v.payload) |p| interfaceValueContainsPtrLen(p.*) else false,
-        .option_val => |o| if (o.payload) |p| interfaceValueContainsPtrLen(p.*) else false,
-        .result_val => |r| if (r.payload) |p| interfaceValueContainsPtrLen(p.*) else false,
-        else => false,
+/// The side of a call that lifted the function.
+fn calleeSide(owner: *ComponentInstance, options: LiftOptions) transfer.Side {
+    return .{
+        .inst = owner,
+        .memory = owner.resolveTopLevelMemory(options.memory_idx orelse 0),
+        .realloc = if (options.realloc_idx) |index| owner.resolveTopLevelCoreFuncAny(index.value()) else null,
+        .encoding = options.string_encoding,
     };
 }
 
-/// Recursively materialise every `.string` / `.list` PtrLen in `val`
-/// into `dst`-side guest memory, copying source bytes through `src`.
-/// Compound shapes (record / tuple / variant / option / result) are
-/// walked so nested PtrLens — `option<string>`, `result<string, e>`,
-/// `record { name: string }`, etc. — are translated too. The
-/// rewritten tree is allocated inside `arena`; on success the caller
-/// hands it to the callee and frees the entire tree by tearing the
-/// arena down.
-///
-/// Limitations:
-/// * `.list` is byte-copied opaque (no element walk). Lists whose
-///   element type itself contains a PtrLen (e.g. `list<string>`,
-///   `list<list<u8>>`) will leave their inner pointers pointing into
-///   the source memory. This matches the pre-existing
-///   `forwardingHostFnCall` behaviour for top-level lists and the
-///   limitation that prompted that helper's "list<u8> only" comment.
-///   Element-size-aware re-lifting would require type info from the
-///   FuncType — out of scope for this helper, which intentionally
-///   operates on the InterfaceValue tree alone.
-fn marshalValueAcrossMemory(
-    src: *ComponentInstance,
-    dst: *ComponentInstance,
-    val: InterfaceValue,
-    arena: std.mem.Allocator,
-) anyerror!InterfaceValue {
-    switch (val) {
-        .string => |pl| {
-            if (pl.len == 0) return .{ .string = .{ .ptr = 0, .len = 0 } };
-            const bytes = src.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = dst.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = dst.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .string = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .list => |pl| {
-            if (pl.len == 0) return .{ .list = .{ .ptr = 0, .len = 0 } };
-            const bytes = src.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = dst.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = dst.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .map => |pl| {
-            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
-            // Non-empty maps require element layout (`marshalValueAcrossMemoryTyped`);
-            // copying `pl.len` raw bytes would silently truncate entries.
-            return error.LiftError;
-        },
-        .record_val => |fields| {
-            const out = try arena.alloc(InterfaceValue, fields.len);
-            for (fields, 0..) |f, i| out[i] = try marshalValueAcrossMemory(src, dst, f, arena);
-            return .{ .record_val = out };
-        },
-        .tuple_val => |fields| {
-            const out = try arena.alloc(InterfaceValue, fields.len);
-            for (fields, 0..) |f, i| out[i] = try marshalValueAcrossMemory(src, dst, f, arena);
-            return .{ .tuple_val = out };
-        },
-        .variant_val => |v| {
-            const new_payload: ?*const InterfaceValue = if (v.payload) |p| blk: {
-                const nv = try arena.create(InterfaceValue);
-                nv.* = try marshalValueAcrossMemory(src, dst, p.*, arena);
-                break :blk nv;
-            } else null;
-            return .{ .variant_val = .{ .discriminant = v.discriminant, .payload = new_payload } };
-        },
-        .option_val => |o| {
-            const new_payload: ?*const InterfaceValue = if (o.payload) |p| blk: {
-                const nv = try arena.create(InterfaceValue);
-                nv.* = try marshalValueAcrossMemory(src, dst, p.*, arena);
-                break :blk nv;
-            } else null;
-            return .{ .option_val = .{ .is_some = o.is_some, .payload = new_payload } };
-        },
-        .result_val => |r| {
-            const new_payload: ?*const InterfaceValue = if (r.payload) |p| blk: {
-                const nv = try arena.create(InterfaceValue);
-                nv.* = try marshalValueAcrossMemory(src, dst, p.*, arena);
-                break :blk nv;
-            } else null;
-            return .{ .result_val = .{ .is_ok = r.is_ok, .payload = new_payload } };
-        },
-        // Pure scalars / handles / flags / enums: no nested PtrLen.
-        else => return val,
-    }
+/// Guest code can move the memory, so nobody keeps the result across a call.
+fn liftMemory(side: transfer.Side, frame: *CallFrame) ?[]u8 {
+    return if (side.memory) |memory| memory.bytes() else frame.memory(0);
 }
+
+/// Copies the results of a call for the component that it returns to. The copy has to
+/// exist before other guest code of the callee runs: its post-return function frees the
+/// results, and its other threads can change them after they were checked.
+const ResultReceiver = struct {
+    transfer: transfer.Transfer,
+    types: []const ctypes.ValType,
+    /// The one of the caller, in which its `realloc` runs.
+    context: ?*execution_context.ThreadExecutionContext,
+
+    fn take(self: ResultReceiver, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+        var scope: ?execution_context.ActiveScope = if (self.context) |context| context.enter() else null;
+        defer if (scope) |*active| active.deinit();
+        for (results, self.types) |*result, t| {
+            if (!transfer.hasPointers(self.transfer.registry, t)) continue;
+            const new = try transfer.copy(try self.transfer.value(t, result.*), allocator);
+            result.deinit(allocator);
+            result.* = new;
+        }
+    }
+};
 
 // ── #726: typed cross-memory marshaling for `list<compound>` ────────────────
 //
@@ -787,508 +464,6 @@ fn marshalValueAcrossMemory(
 // the source/destination memories so element-internal pointers are
 // translated correctly. Pure-scalar element types still take the
 // existing opaque-bytes fast path.
-
-/// Recursive: does the canonical-ABI representation of `t` carry any
-/// `.string` / `.list` payload that needs cross-memory translation?
-/// Lookups stop at unresolved/recursive types and conservatively
-/// return false (no translation), matching the pre-#726 behaviour for
-/// untyped values.
-fn valTypeHasPtrLen(reg: TypeRegistry, t: ctypes.ValType) bool {
-    switch (t) {
-        .string, .list, .map => return true,
-        .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .f32, .f64, .char, .own, .borrow, .future, .stream, .error_context => return false,
-        else => {},
-    }
-    const td = reg.resolve(t) orelse return false;
-    return switch (td) {
-        .record => |r| blk: {
-            for (r.fields) |f| if (valTypeHasPtrLen(reg, f.type)) break :blk true;
-            break :blk false;
-        },
-        .tuple => |tup| blk: {
-            for (tup.fields) |f| if (valTypeHasPtrLen(reg, f)) break :blk true;
-            break :blk false;
-        },
-        .variant => |v| blk: {
-            for (v.cases) |c| if (c.type) |ct| if (valTypeHasPtrLen(reg, ct)) break :blk true;
-            break :blk false;
-        },
-        .option => |o| valTypeHasPtrLen(reg, o.inner),
-        .result => |r| (if (r.ok) |ok| valTypeHasPtrLen(reg, ok) else false) or
-            (if (r.err) |er| valTypeHasPtrLen(reg, er) else false),
-        .list => |l| valTypeHasPtrLen(reg, l.element) or true, // .list itself is a PtrLen
-        .map => |m| valTypeHasPtrLen(reg, m.key) or valTypeHasPtrLen(reg, m.value) or true, // .map itself is a PtrLen
-        .flags, .enum_, .resource => false,
-        .val => |v| valTypeHasPtrLen(reg, v),
-        .func, .component, .instance => false,
-    };
-}
-
-/// Whether another component may get the bytes of a value as they are. It must see
-/// neither pointers into this memory nor the unused bits of a `bool` or `flags`.
-fn copiesAsBytes(reg: TypeRegistry, t: ctypes.ValType) bool {
-    return !valTypeHasPtrLen(reg, t) and !lift_mod.hasUnusedBits(reg, t);
-}
-
-/// Per-element list stride (size rounded up to element alignment).
-fn listElementStride(reg: TypeRegistry, elem_t: ctypes.ValType) u32 {
-    const sz = abi.sizeOfType(reg, elem_t);
-    const al = abi.alignOfType(reg, elem_t);
-    return abi.alignUp(sz, al);
-}
-
-/// Typed companion to `marshalValueAcrossMemory`. Drives per-element
-/// translation for `.list` when the element type contains a PtrLen;
-/// otherwise reuses the opaque-bytes fast path.
-fn marshalValueAcrossMemoryTyped(
-    src: *ComponentInstance,
-    dst: *ComponentInstance,
-    val: InterfaceValue,
-    t: ctypes.ValType,
-    reg: TypeRegistry,
-    arena: std.mem.Allocator,
-) anyerror!InterfaceValue {
-    switch (val) {
-        .string => |pl| {
-            if (pl.len == 0) return .{ .string = .{ .ptr = 0, .len = 0 } };
-            const bytes = src.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = dst.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = dst.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .string = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .list => |pl| {
-            if (pl.len == 0) return .{ .list = .{ .ptr = 0, .len = 0 } };
-            const elem_t = blk: {
-                const td = reg.resolve(t) orelse break :blk null;
-                break :blk switch (td) {
-                    .list => |l| l.element,
-                    else => null,
-                };
-            };
-            // Without a resolvable element type we can't compute
-            // stride/load/store; fall back to the opaque byte-copy.
-            // This is also the right behaviour for primitive-element
-            // lists where the bytewise copy already does the job.
-            if (elem_t == null or copiesAsBytes(reg, elem_t.?)) {
-                // Bytewise copy with correct stride: pl.len is the
-                // element count, not the byte size. For primitive
-                // elements stride == elemSize so this also handles
-                // alignment. For untyped fallback (elem_t == null)
-                // we have no stride info, so we delegate to the
-                // untyped helper which preserves the legacy behaviour
-                // for test-only paths that don't supply a registry.
-                if (elem_t == null) {
-                    return try marshalValueAcrossMemory(src, dst, val, arena);
-                }
-                const et2 = elem_t.?;
-                const stride2 = listElementStride(reg, et2);
-                const elem_align2 = abi.alignOfType(reg, et2);
-                const total_bytes2 = std.math.mul(u32, pl.len, stride2) catch
-                    return error.MemoryNotAvailable;
-                const bytes = src.readGuestBytes(pl.ptr, total_bytes2) orelse
-                    return error.MemoryNotAvailable;
-                const new_ptr = dst.hostAllocGuest(total_bytes2, elem_align2) orelse
-                    return error.ReallocFailed;
-                const dest = dst.writableGuestBytes(new_ptr, total_bytes2) orelse
-                    return error.MemoryNotAvailable;
-                @memcpy(dest, bytes);
-                return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
-            }
-            // Slow path: per-element re-lift / re-lower.
-            const et = elem_t.?;
-            const stride = listElementStride(reg, et);
-            const elem_align = abi.alignOfType(reg, et);
-            const total_bytes = std.math.mul(u32, pl.len, stride) catch
-                return error.MemoryNotAvailable;
-            const src_bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = dst.hostAllocGuest(total_bytes, elem_align) orelse
-                return error.ReallocFailed;
-            // `loadValReg` reads ptrs out of src_bytes (so element
-            // PtrLens still address src memory); the translated value
-            // is then stored into dst_bytes via `storeValReg`.
-            var i: u32 = 0;
-            while (i < pl.len) : (i += 1) {
-                const off: u32 = i * stride;
-                const lifted = try abi.loadValReg(src_bytes, off, et, reg, arena);
-                const translated = try marshalValueAcrossMemoryTyped(src, dst, lifted, et, reg, arena);
-                // Re-read writable dst_bytes inside the loop in case
-                // `dst.hostAllocGuest` invalidated the previous view
-                // (memory.grow during a nested element translation).
-                const dst_bytes = dst.writableGuestBytes(new_ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                try abi.storeValReg(dst_bytes, off, et, translated, reg);
-            }
-            return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .map => |pl| {
-            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
-            const map_t: ?ctypes.MapType = blk: {
-                const td = reg.resolve(t) orelse break :blk null;
-                break :blk switch (td) {
-                    .map => |m| m,
-                    else => null,
-                };
-            };
-            if (map_t == null) return try marshalValueAcrossMemory(src, dst, val, arena);
-            const mt = map_t.?;
-            const layout = abi.mapEntryLayout(reg, mt);
-            const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
-                return error.MemoryNotAvailable;
-            if (copiesAsBytes(reg, mt.key) and copiesAsBytes(reg, mt.value)) {
-                if (src.readGuestBytes(pl.ptr, total_bytes) == null)
-                    return error.MemoryNotAvailable;
-                const new_ptr = dst.hostAllocGuest(total_bytes, layout.alignment) orelse
-                    return error.ReallocFailed;
-                const bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                const dest = dst.writableGuestBytes(new_ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                @memcpy(dest, bytes);
-                return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
-            }
-            if (src.readGuestBytes(pl.ptr, total_bytes) == null)
-                return error.MemoryNotAvailable;
-            const new_ptr = dst.hostAllocGuest(total_bytes, layout.alignment) orelse
-                return error.ReallocFailed;
-            var i: u32 = 0;
-            while (i < pl.len) : (i += 1) {
-                const off: u32 = i * layout.size;
-                // Re-fetch source slice after any hostAllocGuest / memory.grow.
-                const src_bytes = src.readGuestBytes(pl.ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                const lifted_k = try abi.loadValReg(src_bytes, off, mt.key, reg, arena);
-                const lifted_v = try abi.loadValReg(src_bytes, off + layout.val_offset, mt.value, reg, arena);
-                const trans_k = try marshalValueAcrossMemoryTyped(src, dst, lifted_k, mt.key, reg, arena);
-                const trans_v = try marshalValueAcrossMemoryTyped(src, dst, lifted_v, mt.value, reg, arena);
-                const dst_bytes = dst.writableGuestBytes(new_ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                try abi.storeValReg(dst_bytes, off, mt.key, trans_k, reg);
-                try abi.storeValReg(dst_bytes, off + layout.val_offset, mt.value, trans_v, reg);
-            }
-            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .record_val => |fields| {
-            const td = reg.resolve(t);
-            const field_types: ?[]const ctypes.Field = if (td) |d| switch (d) {
-                .record => |r| r.fields,
-                else => null,
-            } else null;
-            const out = try arena.alloc(InterfaceValue, fields.len);
-            for (fields, 0..) |f, i| {
-                if (field_types) |ft| if (i < ft.len) {
-                    out[i] = try marshalValueAcrossMemoryTyped(src, dst, f, ft[i].type, reg, arena);
-                    continue;
-                };
-                out[i] = try marshalValueAcrossMemory(src, dst, f, arena);
-            }
-            return .{ .record_val = out };
-        },
-        .tuple_val => |fields| {
-            const td = reg.resolve(t);
-            const field_types: ?[]const ctypes.ValType = if (td) |d| switch (d) {
-                .tuple => |tup| tup.fields,
-                else => null,
-            } else null;
-            const out = try arena.alloc(InterfaceValue, fields.len);
-            for (fields, 0..) |f, i| {
-                if (field_types) |ft| if (i < ft.len) {
-                    out[i] = try marshalValueAcrossMemoryTyped(src, dst, f, ft[i], reg, arena);
-                    continue;
-                };
-                out[i] = try marshalValueAcrossMemory(src, dst, f, arena);
-            }
-            return .{ .tuple_val = out };
-        },
-        .variant_val => |v| {
-            const td = reg.resolve(t);
-            const case_t: ?ctypes.ValType = if (td) |d| switch (d) {
-                .variant => |vt| if (v.discriminant < vt.cases.len) vt.cases[v.discriminant].type else null,
-                else => null,
-            } else null;
-            const new_payload: ?*const InterfaceValue = if (v.payload) |p| blk: {
-                const nv = try arena.create(InterfaceValue);
-                nv.* = if (case_t) |ct|
-                    try marshalValueAcrossMemoryTyped(src, dst, p.*, ct, reg, arena)
-                else
-                    try marshalValueAcrossMemory(src, dst, p.*, arena);
-                break :blk nv;
-            } else null;
-            return .{ .variant_val = .{ .discriminant = v.discriminant, .payload = new_payload } };
-        },
-        .option_val => |o| {
-            const td = reg.resolve(t);
-            const inner_t: ?ctypes.ValType = if (td) |d| switch (d) {
-                .option => |ot| ot.inner,
-                else => null,
-            } else null;
-            const new_payload: ?*const InterfaceValue = if (o.payload) |p| blk: {
-                const nv = try arena.create(InterfaceValue);
-                nv.* = if (inner_t) |it|
-                    try marshalValueAcrossMemoryTyped(src, dst, p.*, it, reg, arena)
-                else
-                    try marshalValueAcrossMemory(src, dst, p.*, arena);
-                break :blk nv;
-            } else null;
-            return .{ .option_val = .{ .is_some = o.is_some, .payload = new_payload } };
-        },
-        .result_val => |r| {
-            const td = reg.resolve(t);
-            const arm_t: ?ctypes.ValType = if (td) |d| switch (d) {
-                .result => |rt| if (r.is_ok) rt.ok else rt.err,
-                else => null,
-            } else null;
-            const new_payload: ?*const InterfaceValue = if (r.payload) |p| blk: {
-                const nv = try arena.create(InterfaceValue);
-                nv.* = if (arm_t) |at|
-                    try marshalValueAcrossMemoryTyped(src, dst, p.*, at, reg, arena)
-                else
-                    try marshalValueAcrossMemory(src, dst, p.*, arena);
-                break :blk nv;
-            } else null;
-            return .{ .result_val = .{ .is_ok = r.is_ok, .payload = new_payload } };
-        },
-        else => return val,
-    }
-}
-
-/// Typed companion to `rewriteValueBackToCallerOwned`. Mirror of
-/// `marshalValueAcrossMemoryTyped` for the result direction: deep-copy
-/// into `allocator` so the existing `InterfaceValue.deinit` ownership
-/// contract continues to hold at the call site.
-fn rewriteValueBackToCallerOwnedTyped(
-    caller: *ComponentInstance,
-    callee: *ComponentInstance,
-    val: InterfaceValue,
-    t: ctypes.ValType,
-    reg: TypeRegistry,
-    allocator: Allocator,
-) anyerror!InterfaceValue {
-    switch (val) {
-        .string => |pl| {
-            if (pl.len == 0) return .{ .string = .{ .ptr = 0, .len = 0 } };
-            const bytes = callee.readGuestBytes(pl.ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = caller.hostAllocGuest(pl.len, 1) orelse
-                return error.ReallocFailed;
-            const dest = caller.writableGuestBytes(new_ptr, pl.len) orelse
-                return error.MemoryNotAvailable;
-            @memcpy(dest, bytes);
-            return .{ .string = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .list => |pl| {
-            if (pl.len == 0) return .{ .list = .{ .ptr = 0, .len = 0 } };
-            const elem_t = blk: {
-                const td = reg.resolve(t) orelse break :blk null;
-                break :blk switch (td) {
-                    .list => |l| l.element,
-                    else => null,
-                };
-            };
-            if (elem_t == null or copiesAsBytes(reg, elem_t.?)) {
-                if (elem_t == null) {
-                    return try rewriteValueBackToCallerOwned(caller, callee, val, allocator);
-                }
-                const et2 = elem_t.?;
-                const stride2 = listElementStride(reg, et2);
-                const elem_align2 = abi.alignOfType(reg, et2);
-                const total_bytes2 = std.math.mul(u32, pl.len, stride2) catch
-                    return error.MemoryNotAvailable;
-                const bytes = callee.readGuestBytes(pl.ptr, total_bytes2) orelse
-                    return error.MemoryNotAvailable;
-                const new_ptr = caller.hostAllocGuest(total_bytes2, elem_align2) orelse
-                    return error.ReallocFailed;
-                const dest = caller.writableGuestBytes(new_ptr, total_bytes2) orelse
-                    return error.MemoryNotAvailable;
-                @memcpy(dest, bytes);
-                return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
-            }
-            const et = elem_t.?;
-            const stride = listElementStride(reg, et);
-            const elem_align = abi.alignOfType(reg, et);
-            const total_bytes = std.math.mul(u32, pl.len, stride) catch
-                return error.MemoryNotAvailable;
-            const src_bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
-                return error.MemoryNotAvailable;
-            const new_ptr = caller.hostAllocGuest(total_bytes, elem_align) orelse
-                return error.ReallocFailed;
-            var i: u32 = 0;
-            while (i < pl.len) : (i += 1) {
-                const off: u32 = i * stride;
-                // Use a transient arena for the lifted intermediate so
-                // we don't leak callee-side allocations into the
-                // caller-owned tree's allocator. The intermediate is
-                // freed by `arena.deinit` at end of element.
-                var arena = std.heap.ArenaAllocator.init(allocator);
-                defer arena.deinit();
-                const arena_alloc = arena.allocator();
-                const lifted = try abi.loadValReg(src_bytes, off, et, reg, arena_alloc);
-                // Translate into caller memory through the typed
-                // marshaler (writes new ptrs through caller.hostAllocGuest).
-                const translated = try marshalValueAcrossMemoryTyped(callee, caller, lifted, et, reg, arena_alloc);
-                const dst_bytes = caller.writableGuestBytes(new_ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                try abi.storeValReg(dst_bytes, off, et, translated, reg);
-            }
-            return .{ .list = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .map => |pl| {
-            if (pl.len == 0) return .{ .map = .{ .ptr = 0, .len = 0 } };
-            const map_t: ?ctypes.MapType = blk: {
-                const td = reg.resolve(t) orelse break :blk null;
-                break :blk switch (td) {
-                    .map => |m| m,
-                    else => null,
-                };
-            };
-            if (map_t == null) return try rewriteValueBackToCallerOwned(caller, callee, val, allocator);
-            const mt = map_t.?;
-            const layout = abi.mapEntryLayout(reg, mt);
-            const total_bytes = std.math.mul(u32, pl.len, layout.size) catch
-                return error.MemoryNotAvailable;
-            if (copiesAsBytes(reg, mt.key) and copiesAsBytes(reg, mt.value)) {
-                if (callee.readGuestBytes(pl.ptr, total_bytes) == null)
-                    return error.MemoryNotAvailable;
-                const new_ptr = caller.hostAllocGuest(total_bytes, layout.alignment) orelse
-                    return error.ReallocFailed;
-                const bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                const dest = caller.writableGuestBytes(new_ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                @memcpy(dest, bytes);
-                return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
-            }
-            if (callee.readGuestBytes(pl.ptr, total_bytes) == null)
-                return error.MemoryNotAvailable;
-            const new_ptr = caller.hostAllocGuest(total_bytes, layout.alignment) orelse
-                return error.ReallocFailed;
-            var i: u32 = 0;
-            while (i < pl.len) : (i += 1) {
-                const off: u32 = i * layout.size;
-                var arena = std.heap.ArenaAllocator.init(allocator);
-                defer arena.deinit();
-                const arena_alloc = arena.allocator();
-                // Re-fetch callee slice after any hostAllocGuest / memory.grow.
-                const src_bytes = callee.readGuestBytes(pl.ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                const lifted_k = try abi.loadValReg(src_bytes, off, mt.key, reg, arena_alloc);
-                const lifted_v = try abi.loadValReg(src_bytes, off + layout.val_offset, mt.value, reg, arena_alloc);
-                const trans_k = try marshalValueAcrossMemoryTyped(callee, caller, lifted_k, mt.key, reg, arena_alloc);
-                const trans_v = try marshalValueAcrossMemoryTyped(callee, caller, lifted_v, mt.value, reg, arena_alloc);
-                const dst_bytes = caller.writableGuestBytes(new_ptr, total_bytes) orelse
-                    return error.MemoryNotAvailable;
-                try abi.storeValReg(dst_bytes, off, mt.key, trans_k, reg);
-                try abi.storeValReg(dst_bytes, off + layout.val_offset, mt.value, trans_v, reg);
-            }
-            return .{ .map = .{ .ptr = new_ptr, .len = pl.len } };
-        },
-        .record_val => |fields| {
-            const td = reg.resolve(t);
-            const field_types: ?[]const ctypes.Field = if (td) |d| switch (d) {
-                .record => |r| r.fields,
-                else => null,
-            } else null;
-            const out = try allocator.alloc(InterfaceValue, fields.len);
-            errdefer allocator.free(out);
-            var produced: usize = 0;
-            errdefer for (out[0..produced]) |o| o.deinit(allocator);
-            for (fields, 0..) |f, i| {
-                out[i] = if (field_types) |ft|
-                    (if (i < ft.len)
-                        try rewriteValueBackToCallerOwnedTyped(caller, callee, f, ft[i].type, reg, allocator)
-                    else
-                        try rewriteValueBackToCallerOwned(caller, callee, f, allocator))
-                else
-                    try rewriteValueBackToCallerOwned(caller, callee, f, allocator);
-                produced = i + 1;
-            }
-            return .{ .record_val = out };
-        },
-        .tuple_val => |fields| {
-            const td = reg.resolve(t);
-            const field_types: ?[]const ctypes.ValType = if (td) |d| switch (d) {
-                .tuple => |tup| tup.fields,
-                else => null,
-            } else null;
-            const out = try allocator.alloc(InterfaceValue, fields.len);
-            errdefer allocator.free(out);
-            var produced: usize = 0;
-            errdefer for (out[0..produced]) |o| o.deinit(allocator);
-            for (fields, 0..) |f, i| {
-                out[i] = if (field_types) |ft|
-                    (if (i < ft.len)
-                        try rewriteValueBackToCallerOwnedTyped(caller, callee, f, ft[i], reg, allocator)
-                    else
-                        try rewriteValueBackToCallerOwned(caller, callee, f, allocator))
-                else
-                    try rewriteValueBackToCallerOwned(caller, callee, f, allocator);
-                produced = i + 1;
-            }
-            return .{ .tuple_val = out };
-        },
-        .variant_val => |v| {
-            const td = reg.resolve(t);
-            const case_t: ?ctypes.ValType = if (td) |d| switch (d) {
-                .variant => |vt| if (v.discriminant < vt.cases.len) vt.cases[v.discriminant].type else null,
-                else => null,
-            } else null;
-            const new_payload: ?*const InterfaceValue = if (v.payload) |p| blk: {
-                const nv = try allocator.create(InterfaceValue);
-                errdefer allocator.destroy(nv);
-                nv.* = if (case_t) |ct|
-                    try rewriteValueBackToCallerOwnedTyped(caller, callee, p.*, ct, reg, allocator)
-                else
-                    try rewriteValueBackToCallerOwned(caller, callee, p.*, allocator);
-                break :blk nv;
-            } else null;
-            return .{ .variant_val = .{ .discriminant = v.discriminant, .payload = new_payload } };
-        },
-        .option_val => |o| {
-            const td = reg.resolve(t);
-            const inner_t: ?ctypes.ValType = if (td) |d| switch (d) {
-                .option => |ot| ot.inner,
-                else => null,
-            } else null;
-            const new_payload: ?*const InterfaceValue = if (o.payload) |p| blk: {
-                const nv = try allocator.create(InterfaceValue);
-                errdefer allocator.destroy(nv);
-                nv.* = if (inner_t) |it|
-                    try rewriteValueBackToCallerOwnedTyped(caller, callee, p.*, it, reg, allocator)
-                else
-                    try rewriteValueBackToCallerOwned(caller, callee, p.*, allocator);
-                break :blk nv;
-            } else null;
-            return .{ .option_val = .{ .is_some = o.is_some, .payload = new_payload } };
-        },
-        .result_val => |r| {
-            const td = reg.resolve(t);
-            const arm_t: ?ctypes.ValType = if (td) |d| switch (d) {
-                .result => |rt| if (r.is_ok) rt.ok else rt.err,
-                else => null,
-            } else null;
-            const new_payload: ?*const InterfaceValue = if (r.payload) |p| blk: {
-                const nv = try allocator.create(InterfaceValue);
-                errdefer allocator.destroy(nv);
-                nv.* = if (arm_t) |at|
-                    try rewriteValueBackToCallerOwnedTyped(caller, callee, p.*, at, reg, allocator)
-                else
-                    try rewriteValueBackToCallerOwned(caller, callee, p.*, allocator);
-                break :blk nv;
-            } else null;
-            return .{ .result_val = .{ .is_ok = r.is_ok, .payload = new_payload } };
-        },
-        .flags_val => |words| {
-            const copy = try allocator.alloc(u32, words.len);
-            @memcpy(copy, words);
-            return .{ .flags_val = copy };
-        },
-        else => return val,
-    }
-}
 
 pub fn callComponentFunc(
     comp_inst: *const ComponentInstance,
@@ -1515,29 +690,10 @@ fn callComponentFuncByLocalWithHostTaskContext(
     // Parse canonical options
     const lift_opts = LiftOptions.fromOpts(exported.opts);
 
-    // Translate the component-level `realloc` and `post_return`
-    // core-funcidx (as carried in `canon lift` opts) into function
-    // indices local to the lifted core function's own AOT module /
-    // interp module instance. Without this translation,
-    // `AotFrame.realloc` / `InterpFrame.realloc` (or `executeCore` for
-    // post_return) would dispatch against the WRONG wasm function —
-    // sometimes landing inside an unrelated once-init guard whose body
-    // starts with `unreachable` (#719: tcgc.compile trapping at
-    // `local_func[26]+0x23f` because component-level realloc_idx 81
-    // was passed straight through as a module-local funcidx). The
-    // `CoreFuncIdxComponent` / `CoreFuncIdxLocal` newtype enums make
-    // this conversion explicit and compiler-enforced.
-    //
-    // Per Canon ABI v1, `(realloc $f)` and `(post-return $f)` must
-    // live on the same core module as the lift's memory; we treat a
-    // cross-instance resolve as a malformed component. Hand-authored
-    // test fixtures that do not register an `aliases[]` entry for
-    // their realloc/post_return export fall back to interpreting the
-    // index as module-local (the pre-#719 behaviour) — real
-    // wit-component output always carries a corresponding alias and
-    // hits the translation path.
-    const resolved_realloc_idx: ?CoreFuncIdxLocal =
-        try translateComponentFuncIdx(owner_inst, core_entry, lift_opts.realloc_idx);
+    // Translate the component-level `post_return` core-funcidx into a
+    // function index local to the module of the lifted core function.
+    // Hand-authored test fixtures that do not register an `aliases[]`
+    // entry fall back to interpreting the index as module-local. (#719)
     const resolved_post_return_idx: ?CoreFuncIdxLocal =
         try translateComponentFuncIdx(owner_inst, core_entry, lift_opts.post_return_idx);
 
@@ -1563,19 +719,12 @@ fn callComponentFuncByLocalWithHostTaskContext(
     const flat_param_count = countFlatTypes(registry, param_types);
     const flat_result_count = countFlatTypes(registry, result_types);
 
-    // Get memory (default to memory 0 when no explicit memory_idx is
-    // bound in lift opts — matches canon ABI's default-memory rule and
-    // the prior AOT/interp behaviour). Re-fetch around any realloc /
-    // executeCore call since `memory.grow` may relocate the backing
-    // slice.
-    const default_mem_idx: u32 = lift_opts.memory_idx orelse 0;
-    var memory: ?[]u8 = frame.memory(default_mem_idx);
-
     const mut_owner: *ComponentInstance = @constCast(owner_inst);
+    const side = calleeSide(mut_owner, lift_opts);
     const borrowed_before = mut_owner.handles.borrowedCount();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const lowered = (handles_mod.Give{ .instance = mut_owner, .registry = registry, .memory = memory, .arena = arena.allocator() })
+    const lowered = (handles_mod.Give{ .instance = mut_owner, .registry = registry, .memory = liftMemory(side, &frame), .arena = arena.allocator() })
         .all(param_types, args) catch return error.LowerError;
 
     // 4. Lower args onto the core stack
@@ -1586,16 +735,10 @@ fn callComponentFuncByLocalWithHostTaskContext(
         }
     } else {
         // Spill to memory: allocate space via realloc, store tuple, push ptr
-        const realloc_idx = resolved_realloc_idx orelse return error.ReallocNotAvailable;
-        const tuple_size = computeTupleSize(registry, param_types);
-        const tuple_align = computeTupleAlign(registry, param_types);
-        const saved_may_leave = @atomicLoad(bool, &mut_owner.may_leave, .acquire);
-        @atomicStore(bool, &mut_owner.may_leave, false, .release);
-        defer @atomicStore(bool, &mut_owner.may_leave, saved_may_leave, .release);
-        const ptr = try callRealloc(&frame, realloc_idx, 0, 0, tuple_align, tuple_size);
-        // Re-fetch memory: realloc may have grown it (relocating the slice).
-        memory = frame.memory(default_mem_idx);
-        try storeArguments(memory orelse return error.MemoryNotAvailable, ptr, lowered, param_types, registry);
+        if (lift_opts.realloc_idx == null) return error.ReallocNotAvailable;
+        const ptr = mut_owner.allocGuest(side.realloc, computeTupleSize(registry, param_types), computeTupleAlign(registry, param_types)) orelse
+            return error.ReallocFailed;
+        try storeArguments(liftMemory(side, &frame) orelse return error.MemoryNotAvailable, ptr, lowered, param_types, registry);
 
         frame.pushSlot(.{ .i32 = @bitCast(ptr) }) catch return error.StackOverflow;
     }
@@ -1645,7 +788,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
     // Guest code may have grown the memory.
     var lift = Lift{
         .registry = registry,
-        .memory = frame.memory(default_mem_idx),
+        .memory = liftMemory(side, &frame),
         .encoding = lift_opts.string_encoding,
         .allocator = allocator,
         .lent = &lent,
@@ -1670,6 +813,10 @@ fn callComponentFuncByLocalWithHostTaskContext(
     if (mut_owner.handles.borrowedCount() > borrowed_before)
         return resultLiftFailed(exported.core_func_idx, error.BorrowedHandleNotDropped);
 
+    // The caller gets the results as they were checked, before other threads of the
+    // callee can change them.
+    if (receiver) |to| to.take(out_results, allocator) catch |err| return resultLiftFailed(exported.core_func_idx, err);
+
     // Drain any queued `.ready` explicit component threads before post-return.
     const active_thread_ctx = execution_context.current();
     try runReadyComponentThreads(
@@ -1678,8 +825,6 @@ fn callComponentFuncByLocalWithHostTaskContext(
         taskManagerFor(active_thread_ctx),
         allocator,
     );
-
-    if (receiver) |to| to.take(out_results, allocator) catch |err| return resultLiftFailed(exported.core_func_idx, err);
 
     // 7. Post-return callback
     if (resolved_post_return_idx) |pr_idx| {
@@ -1875,12 +1020,10 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
     var host_task_scope = thread_ctx.bindHostTaskContext(host_task_context);
     defer host_task_scope.deinit();
 
-    const memory_idx = lift_opts.memory_idx orelse 0;
-    var memory = frame.memory(memory_idx);
-
+    const side = calleeSide(@constCast(owner_inst), lift_opts);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const lowered = (handles_mod.Give{ .instance = @constCast(owner_inst), .registry = registry, .memory = memory, .arena = arena.allocator() })
+    const lowered = (handles_mod.Give{ .instance = @constCast(owner_inst), .registry = registry, .memory = liftMemory(side, &frame), .arena = arena.allocator() })
         .all(param_types, args) catch return error.LowerError;
 
     // Lower args — same logic as the sync path.
@@ -1889,18 +1032,10 @@ fn callComponentFuncByLocalAsyncLiftedWithHostTaskContext(
             pushInterfaceValue(&frame, arg, pt, registry) catch return error.LowerError;
         }
     } else {
-        if (memory == null) return error.MemoryNotAvailable;
-        const realloc_idx = try translateComponentFuncIdx(owner_inst, core_entry, lift_opts.realloc_idx) orelse
-            return error.ReallocNotAvailable;
-        const tuple_size = computeTupleSize(registry, param_types);
-        const tuple_align = computeTupleAlign(registry, param_types);
-        const mut_owner_realloc: *ComponentInstance = @constCast(owner_inst);
-        const saved_may_leave = @atomicLoad(bool, &mut_owner_realloc.may_leave, .acquire);
-        @atomicStore(bool, &mut_owner_realloc.may_leave, false, .release);
-        defer @atomicStore(bool, &mut_owner_realloc.may_leave, saved_may_leave, .release);
-        const ptr = try callRealloc(&frame, realloc_idx, 0, 0, tuple_align, tuple_size);
-        memory = frame.memory(memory_idx);
-        try storeArguments(memory orelse return error.MemoryNotAvailable, ptr, lowered, param_types, registry);
+        if (lift_opts.realloc_idx == null) return error.ReallocNotAvailable;
+        const ptr = side.inst.allocGuest(side.realloc, computeTupleSize(registry, param_types), computeTupleAlign(registry, param_types)) orelse
+            return error.ReallocFailed;
+        try storeArguments(liftMemory(side, &frame) orelse return error.MemoryNotAvailable, ptr, lowered, param_types, registry);
         frame.pushSlot(.{ .i32 = @bitCast(ptr) }) catch return error.StackOverflow;
     }
 
@@ -2024,10 +1159,11 @@ fn typeSize(registry: TypeRegistry, t: ctypes.ValType) u32 {
 }
 
 /// Check pointers that a host function returned, if the build has such checks.
-fn checkHostResults(mem: []const u8, results: []const InterfaceValue, types: []const ctypes.ValType, registry: TypeRegistry) !void {
+fn checkHostResults(ctx: *const ComponentTrampolineCtx, mem: []const u8, results: []const InterfaceValue, registry: TypeRegistry) !void {
     if (comptime !config.wamr_strict_canon) return;
-    for (results, types) |result, t| {
-        if (valTypeHasPtrLen(registry, t)) try abi.validatePtrLenValue(mem.len, result, t, registry, "canon-lift");
+    if (ctx.lower_opts.string_encoding != .utf8) return;
+    for (results, ctx.result_types) |result, t| {
+        if (transfer.hasPointers(registry, t)) try abi.validatePtrLenValue(mem.len, result, t, registry, "canon-lift");
     }
 }
 
@@ -2041,7 +1177,7 @@ fn argumentLift(
     lent: *handles_mod.Lent,
 ) Lift {
     const needs_memory = spilled or for (ctx.param_types) |t| {
-        if (valTypeHasPtrLen(registry, t)) break true;
+        if (transfer.hasPointers(registry, t)) break true;
     } else false;
     const used = if (needs_memory)
         memory orelse ctx.comp_inst.resolveTopLevelMemory(ctx.lower_opts.memory_idx orelse 0)
@@ -9751,7 +8887,7 @@ fn resolveLowerCallCtx(
     lower_opts: LowerOptions,
 ) ?ComponentInstance.CanonLowerCallCtx {
     if (lower_opts.memory_idx == null and lower_opts.realloc_idx == null) return null;
-    var cctx: ComponentInstance.CanonLowerCallCtx = .{};
+    var cctx: ComponentInstance.CanonLowerCallCtx = .{ .encoding = lower_opts.string_encoding };
     if (lower_opts.memory_idx) |midx| {
         cctx.memory = comp_inst.resolveTopLevelMemory(midx);
     }
@@ -9844,6 +8980,65 @@ pub const ComponentTrampolineCtx = struct {
         return registry;
     }
 
+    /// Whether the host function needs copies of the strings in UTF-8.
+    fn convertsStrings(self: *const ComponentTrampolineCtx) bool {
+        if (self.lower_opts.string_encoding == .utf8 or self.host_func.call == &forwardingHostFnCall) return false;
+        const registry = self.typeRegistry();
+        return transfer.hasStrings(registry, self.param_types) or transfer.hasStrings(registry, self.result_types);
+    }
+
+    fn flatCall(self: *const ComponentTrampolineCtx) @FieldType(HostFunc, "call_flat") {
+        return if (self.host_func.call != null and self.convertsStrings()) null else self.host_func.call_flat;
+    }
+
+    fn callHost(
+        self: *const ComponentTrampolineCtx,
+        options: ?ComponentInstance.CanonLowerCallCtx,
+        args: []const InterfaceValue,
+        results: []InterfaceValue,
+        allocator: Allocator,
+    ) anyerror!void {
+        const call = self.host_func.call orelse return error.HostFuncNotBound;
+        const inst = self.comp_inst;
+        var binding: ComponentInstance.CanonLowerCallBinding = undefined;
+        if (!self.convertsStrings()) {
+            const scope = bindLowerCallContext(inst, options, &binding);
+            defer if (scope) |bound| bound.deinit();
+            return call(self.host_func.context, inst, args, results, allocator);
+        }
+        const registry = self.typeRegistry();
+        // The results of an asynchronous call can arrive after this call.
+        if (self.lower_opts.is_async or self.is_async_func) for (self.result_types) |t| {
+            if (transfer.hasPointers(registry, t)) return error.UnsupportedStringEncoding;
+        };
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var memory: transfer.HostMemory = .{ .allocator = allocator };
+        defer memory.deinit();
+        const host = memory.side(inst);
+        const guest: transfer.Side = .{
+            .inst = inst,
+            .memory = if (options) |o| o.memory else null,
+            .realloc = if (options) |o| o.realloc else null,
+            .encoding = self.lower_opts.string_encoding,
+        };
+        const moved = try arena.allocator().alloc(InterfaceValue, args.len);
+        const to_host: transfer.Transfer = .{ .from = guest, .to = host, .registry = registry, .arena = arena.allocator() };
+        for (args, self.param_types, moved) |arg, t, *new| new.* = try to_host.value(t, arg);
+        {
+            const scope = bindLowerCallContext(inst, .{ .memory = host.memory, .host = host.host }, &binding);
+            defer if (scope) |bound| bound.deinit();
+            try call(self.host_func.context, inst, moved, results, allocator);
+        }
+        errdefer for (results) |result| result.deinit(allocator);
+        const receiver: ResultReceiver = .{
+            .transfer = .{ .from = host, .to = guest, .registry = registry, .arena = arena.allocator() },
+            .types = self.result_types,
+            .context = null,
+        };
+        if (self.result_types.len == results.len) try receiver.take(results, allocator);
+    }
+
     /// Give the handles in the results to the caller.
     fn receiveResults(self: *const ComponentTrampolineCtx, registry: TypeRegistry, results: []const InterfaceValue, arena: Allocator) ![]const InterfaceValue {
         const memory = self.comp_inst.resolveTopLevelMemory(self.lower_opts.memory_idx orelse 0);
@@ -9925,7 +9120,7 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
     // Comptime-generated flat canonical-ABI fast path (#1134): bypasses
     // runtime `InterfaceValue` allocation and `TypeRegistry` traversal.
     if (!is_async_lower and ctx.lift_target == null) {
-        if (ctx.host_func.call_flat) |call_flat| {
+        if (ctx.flatCall()) |call_flat| {
             var flat_args: [MAX_FLAT_PARAMS]u64 = undefined;
             const arg_count: usize = if (params_spill) 1 else flat_params;
             var idx: usize = arg_count;
@@ -10030,15 +9225,7 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
         // uninitialised memory).
         results[0] = .{ .u32 = 0 };
     }
-    const call = ctx.host_func.call orelse {
-        return trampolineTrap(env, ctx, error.HostFuncNotBound, .host_call);
-    };
-    var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
-    const lower_scope = bindLowerCallContext(ctx.comp_inst, call_ctx, &lower_binding);
-    defer if (lower_scope) |scope| scope.deinit();
-    call(ctx.host_func.context, ctx.comp_inst, args, results, allocator) catch |err| {
-        return trampolineTrap(env, ctx, err, .host_call);
-    };
+    ctx.callHost(call_ctx, args, results, allocator) catch |err| return trampolineTrap(env, ctx, err, .host_call);
     // A failed call may leave some of the results undefined.
     defer for (results) |r| r.deinit(allocator);
 
@@ -10095,7 +9282,7 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
         const mem_via_resolve = ctx.comp_inst.resolveTopLevelMemory(mem_idx);
         const mem = mem_via_resolve orelse
             return trampolineTrap(env, ctx, error.MemoryNotAvailable, .memory_resolve);
-        checkHostResults(mem.bytes(), lowered, ctx.result_types, registry) catch |err| return trampolineTrap(env, ctx, err, .lower_results);
+        checkHostResults(ctx, mem.bytes(), lowered, registry) catch |err| return trampolineTrap(env, ctx, err, .lower_results);
         var offset: u32 = result_dest_ptr;
         for (lowered, ctx.result_types) |r, t| {
             const al = typeAlign(registry, t);
@@ -10593,14 +9780,11 @@ fn resolveAotCanonBuiltinCallCtx(
     }
     var call_ctx = resolveLowerCallCtx(ctx.comp_inst, lower_opts);
 
-    // The importer's vmctx is authoritative for raw pointer arguments. It
-    // matters for stream/future/error-context operations because their
-    // pointers are in the importing AOT core's memory, not necessarily the
-    // first component memory. Keep a resolved realloc from canon options,
-    // while pinning memory to the actual caller.
+    // Without a memory option, pointers are in the memory of the caller, which
+    // is not always the first memory of the component.
     if (aotCallerMemory(caller_vmctx)) |memory| {
         if (call_ctx) |*existing| {
-            existing.memory = memory;
+            if (existing.memory == null) existing.memory = memory;
         } else {
             call_ctx = .{ .memory = memory };
         }
@@ -10774,7 +9958,7 @@ fn resolveAotLowerCallCtx(
     var call_ctx = resolveLowerCallCtx(ctx.comp_inst, ctx.lower_opts);
     if (aotCallerMemory(caller_vmctx)) |memory| {
         if (call_ctx) |*existing| {
-            existing.memory = memory;
+            if (existing.memory == null) existing.memory = memory;
         } else {
             call_ctx = .{ .memory = memory };
         }
@@ -10803,8 +9987,7 @@ fn dispatchAotAsyncComponentTrampoline(
     const registry = ctx.typeRegistry();
     const flat_params = countFlatTypes(registry, ctx.param_types);
     const params_spill = flat_params > MAX_FLAT_PARAMS_ASYNC;
-    const caller_memory = aotCallerMemory(caller_vmctx) orelse
-        ctx.comp_inst.resolveTopLevelMemory(ctx.lower_opts.memory_idx orelse 0);
+    const caller_memory = ctx.comp_inst.resolveTopLevelMemory(ctx.lower_opts.memory_idx orelse 0);
 
     if (params_spill or async_with_result_retptr) {
         if (ctx.lower_opts.memory_idx == null) return error.MemoryNotAvailable;
@@ -10862,18 +10045,11 @@ fn dispatchAotAsyncComponentTrampoline(
         results_filled = 1;
     }
 
-    var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
-    const lower_scope = bindLowerCallContext(
-        ctx.comp_inst,
-        resolveAotLowerCallCtx(ctx, caller_vmctx),
-        &lower_binding,
-    );
-    defer if (lower_scope) |scope| scope.deinit();
+    const call_ctx = resolveAotLowerCallCtx(ctx, caller_vmctx);
     if (ctx.lift_target) |target| {
         try callComponentFuncByLocal(ctx.comp_inst, target, args, results, allocator);
     } else {
-        const call = ctx.host_func.call orelse return error.HostFuncNotBound;
-        try call(ctx.host_func.context, ctx.comp_inst, args, results, allocator);
+        try ctx.callHost(call_ctx, args, results, allocator);
     }
     results_filled = results.len;
 
@@ -10988,7 +10164,7 @@ fn runAotComponentTrampoline(
     if (params_spill and lowered_sig.param_types.len != 1) return error.UnsupportedSignature;
 
     if (ctx.lift_target == null) {
-        if (ctx.host_func.call_flat) |call_flat| {
+        if (ctx.flatCall()) |call_flat| {
             const retptr: u32 = if (lowered_sig.has_retptr)
                 @truncate(regs[lowered_sig.param_types.len])
             else
@@ -11059,11 +10235,7 @@ fn runAotComponentTrampoline(
     if (ctx.lift_target) |target| {
         try callComponentFuncByLocal(ctx.comp_inst, target, args, results, allocator);
     } else {
-        const call = ctx.host_func.call orelse return error.HostFuncNotBound;
-        var lower_binding: ComponentInstance.CanonLowerCallBinding = undefined;
-        const lower_scope = bindLowerCallContext(ctx.comp_inst, call_ctx, &lower_binding);
-        defer if (lower_scope) |scope| scope.deinit();
-        try call(ctx.host_func.context, ctx.comp_inst, args, results, allocator);
+        try ctx.callHost(call_ctx, args, results, allocator);
     }
     results_filled = results.len;
     if (debugAotEnabled()) {
@@ -11081,7 +10253,7 @@ fn runAotComponentTrampoline(
         // single core memory is what the AOT caller's retptr points into.
         const mem_idx = ctx.lower_opts.memory_idx orelse 0;
         const mem = ctx.comp_inst.resolveTopLevelMemory(mem_idx) orelse return error.MemoryNotAvailable;
-        checkHostResults(mem.bytes(), lowered, ctx.result_types, registry) catch return error.LiftedResultInvariantViolated;
+        checkHostResults(ctx, mem.bytes(), lowered, registry) catch return error.LiftedResultInvariantViolated;
         var offset: u32 = result_dest_ptr;
         for (lowered, ctx.result_types) |r, t| {
             const al = typeAlign(registry, t);
@@ -12561,454 +11733,6 @@ test "wamrAotDispatchCanonBuiltin: rejects malformed lowered_sig (#701)" {
     try testing.expectEqual(@as(u32, 1), res2.status);
 }
 
-test "marshalValueAcrossMemory: nested string in result<string, _> is translated (#719 Bug B)" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{},
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const src = try instance_mod.instantiate(&comp, testing.allocator);
-    defer src.deinit();
-    try src.enableTestMem(testing.allocator, 4096);
-    defer src.disableTestMem();
-
-    const dst = try instance_mod.instantiate(&comp, testing.allocator);
-    defer dst.deinit();
-    try dst.enableTestMem(testing.allocator, 4096);
-    defer dst.disableTestMem();
-
-    // Plant the source string at a known offset; bump the dst's
-    // allocator a bit first so the translated ptr can't accidentally
-    // equal the source ptr.
-    _ = dst.hostAllocGuest(64, 1).?;
-    const msg = "hello cross-memory";
-    const src_ptr = src.hostAllocAndWrite(msg, 1).?;
-
-    // Build result<string, _> with the ok arm carrying our string.
-    const inner: InterfaceValue = .{ .string = .{ .ptr = src_ptr, .len = @intCast(msg.len) } };
-    const val: InterfaceValue = .{ .result_val = .{ .is_ok = true, .payload = &inner } };
-
-    try testing.expect(interfaceValueContainsPtrLen(val));
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const out = try marshalValueAcrossMemory(src, dst, val, arena.allocator());
-
-    try testing.expect(out.result_val.is_ok);
-    const new_pl = out.result_val.payload.?.*;
-    switch (new_pl) {
-        .string => |pl| {
-            try testing.expect(pl.ptr != src_ptr);
-            try testing.expectEqual(@as(u32, msg.len), pl.len);
-            const dst_bytes = dst.readGuestBytes(pl.ptr, pl.len).?;
-            try testing.expectEqualStrings(msg, dst_bytes);
-        },
-        else => return error.UnexpectedTag,
-    }
-}
-
-test "marshalValueAcrossMemory: string inside record_val is translated (#719 Bug B)" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{},
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const src = try instance_mod.instantiate(&comp, testing.allocator);
-    defer src.deinit();
-    try src.enableTestMem(testing.allocator, 4096);
-    defer src.disableTestMem();
-
-    const dst = try instance_mod.instantiate(&comp, testing.allocator);
-    defer dst.deinit();
-    try dst.enableTestMem(testing.allocator, 4096);
-    defer dst.disableTestMem();
-
-    _ = dst.hostAllocGuest(128, 1).?;
-    const name = "bug-b";
-    const name_ptr = src.hostAllocAndWrite(name, 1).?;
-
-    // record { name: string, age: u32 }
-    const fields = [_]InterfaceValue{
-        .{ .string = .{ .ptr = name_ptr, .len = @intCast(name.len) } },
-        .{ .u32 = 42 },
-    };
-    const val: InterfaceValue = .{ .record_val = &fields };
-
-    try testing.expect(interfaceValueContainsPtrLen(val));
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const out = try marshalValueAcrossMemory(src, dst, val, arena.allocator());
-
-    const out_fields = out.record_val;
-    try testing.expectEqual(@as(usize, 2), out_fields.len);
-    const name_field = out_fields[0];
-    switch (name_field) {
-        .string => |pl| {
-            try testing.expect(pl.ptr != name_ptr);
-            try testing.expectEqual(@as(u32, name.len), pl.len);
-            const dst_bytes = dst.readGuestBytes(pl.ptr, pl.len).?;
-            try testing.expectEqualStrings(name, dst_bytes);
-        },
-        else => return error.UnexpectedTag,
-    }
-    try testing.expectEqual(@as(u32, 42), out_fields[1].u32);
-}
-
-test "interfaceValueContainsPtrLen: returns false for pure scalars" {
-    const testing = std.testing;
-    try testing.expect(!interfaceValueContainsPtrLen(.{ .u32 = 1 }));
-    try testing.expect(!interfaceValueContainsPtrLen(.{ .s64 = -1 }));
-    try testing.expect(!interfaceValueContainsPtrLen(.{ .bool = true }));
-    try testing.expect(!interfaceValueContainsPtrLen(.{ .enum_val = 3 }));
-    // result<_, _> with no payload also has no PtrLen.
-    try testing.expect(!interfaceValueContainsPtrLen(.{
-        .result_val = .{ .is_ok = true, .payload = null },
-    }));
-    // option<u32> with payload is still scalar inside.
-    const u32_payload: InterfaceValue = .{ .u32 = 7 };
-    try testing.expect(!interfaceValueContainsPtrLen(.{
-        .option_val = .{ .is_some = true, .payload = &u32_payload },
-    }));
-}
-
-test "rewriteResultsBackToCaller: nested string in result<string, _> translated callee→caller (#719 Path 3)" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{},
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const caller = try instance_mod.instantiate(&comp, testing.allocator);
-    defer caller.deinit();
-    try caller.enableTestMem(testing.allocator, 4096);
-    defer caller.disableTestMem();
-
-    const callee = try instance_mod.instantiate(&comp, testing.allocator);
-    defer callee.deinit();
-    try callee.enableTestMem(testing.allocator, 4096);
-    defer callee.disableTestMem();
-
-    // Bump the caller's bump-allocator first so the freshly-translated
-    // ptr can't accidentally equal the callee ptr by sheer luck.
-    _ = caller.hostAllocGuest(64, 1).?;
-    const msg = "callee-allocated";
-    const callee_ptr = callee.hostAllocAndWrite(msg, 1).?;
-
-    // Build a result<string, _> as it would arrive from the callee.
-    const inner_str: InterfaceValue = .{ .string = .{ .ptr = callee_ptr, .len = @intCast(msg.len) } };
-    const inner_copy = try testing.allocator.create(InterfaceValue);
-    inner_copy.* = inner_str;
-    var out_results = [_]InterfaceValue{
-        .{ .result_val = .{ .is_ok = true, .payload = inner_copy } },
-    };
-    defer for (out_results) |r| r.deinit(testing.allocator);
-
-    try rewriteResultsBackToCaller(caller, callee, &out_results, testing.allocator);
-
-    try testing.expect(out_results[0].result_val.is_ok);
-    const new_pl = out_results[0].result_val.payload.?.*;
-    switch (new_pl) {
-        .string => |pl| {
-            try testing.expect(pl.ptr != callee_ptr);
-            try testing.expectEqual(@as(u32, msg.len), pl.len);
-            const caller_bytes = caller.readGuestBytes(pl.ptr, pl.len).?;
-            try testing.expectEqualStrings(msg, caller_bytes);
-        },
-        else => return error.UnexpectedTag,
-    }
-}
-
-test "rewriteResultsBackToCaller: no-op when caller == callee" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{},
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const inst = try instance_mod.instantiate(&comp, testing.allocator);
-    defer inst.deinit();
-    try inst.enableTestMem(testing.allocator, 4096);
-    defer inst.disableTestMem();
-
-    const msg = "intra-component";
-    const ptr = inst.hostAllocAndWrite(msg, 1).?;
-    var out_results = [_]InterfaceValue{
-        .{ .string = .{ .ptr = ptr, .len = @intCast(msg.len) } },
-    };
-
-    try rewriteResultsBackToCaller(inst, inst, &out_results, testing.allocator);
-
-    // No rewrite, ptr unchanged.
-    try testing.expectEqual(ptr, out_results[0].string.ptr);
-    try testing.expectEqual(@as(u32, msg.len), out_results[0].string.len);
-}
-
-test "valTypeHasPtrLen: scalars vs strings vs lists vs nested compounds (#726)" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{
-            // 0: list<string>
-            .{ .list = .{ .element = .string } },
-            // 1: list<u32>
-            .{ .list = .{ .element = .u32 } },
-            // 2: record { name: string, age: u32 }
-            .{ .record = .{ .fields = &.{
-                .{ .name = "name", .type = .string },
-                .{ .name = "age", .type = .u32 },
-            } } },
-            // 3: record { id: u32, name: string }
-            // 4: tuple<u32, u32>
-            .{ .tuple = .{ .fields = &.{ .u32, .u32 } } },
-        },
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const reg = abi.TypeRegistry.init(&comp);
-
-    try testing.expect(!valTypeHasPtrLen(reg, .u32));
-    try testing.expect(!valTypeHasPtrLen(reg, .u64));
-    try testing.expect(!valTypeHasPtrLen(reg, .bool));
-    try testing.expect(valTypeHasPtrLen(reg, .string));
-    try testing.expect(valTypeHasPtrLen(reg, .{ .list = 0 })); // list<string>
-    try testing.expect(valTypeHasPtrLen(reg, .{ .list = 1 })); // list<u32> — still a PtrLen itself
-    try testing.expect(valTypeHasPtrLen(reg, .{ .record = 2 })); // record has string field
-    try testing.expect(!valTypeHasPtrLen(reg, .{ .tuple = 4 })); // pure u32 tuple
-}
-
-test "marshalValueAcrossMemoryTyped: list<string> element ptrs translated to dst memory (#726)" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{
-            // 0: list<string>
-            .{ .list = .{ .element = .string } },
-        },
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const src = try instance_mod.instantiate(&comp, testing.allocator);
-    defer src.deinit();
-    try src.enableTestMem(testing.allocator, 4096);
-    defer src.disableTestMem();
-
-    const dst = try instance_mod.instantiate(&comp, testing.allocator);
-    defer dst.deinit();
-    try dst.enableTestMem(testing.allocator, 4096);
-    defer dst.disableTestMem();
-
-    // Skew dst's bump so dst pointers can't accidentally equal src pointers.
-    _ = dst.hostAllocGuest(128, 1).?;
-
-    // Plant the three element string payloads in src.
-    const msgs = [_][]const u8{ "alpha", "beta", "gamma-longer" };
-    var src_ptrs: [3]u32 = undefined;
-    for (msgs, 0..) |m, i| {
-        src_ptrs[i] = src.hostAllocAndWrite(m, 1).?;
-    }
-
-    // Plant the (ptr, len) array (3 elements × 8 bytes = 24 bytes) in src.
-    const list_ptr = src.hostAllocGuest(24, 4).?;
-    {
-        const list_bytes = src.writableGuestBytes(list_ptr, 24).?;
-        for (msgs, 0..) |m, i| {
-            const off = i * 8;
-            std.mem.writeInt(u32, list_bytes[off..][0..4], src_ptrs[i], .little);
-            std.mem.writeInt(u32, list_bytes[off + 4 ..][0..4], @intCast(m.len), .little);
-        }
-    }
-
-    const val: InterfaceValue = .{ .list = .{ .ptr = list_ptr, .len = @intCast(msgs.len) } };
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-
-    const reg = abi.TypeRegistry.init(&comp);
-    const out = try marshalValueAcrossMemoryTyped(src, dst, val, .{ .list = 0 }, reg, arena.allocator());
-
-    // Outer list ptr must have moved into dst.
-    try testing.expect(out.list.ptr != list_ptr);
-    try testing.expectEqual(@as(u32, msgs.len), out.list.len);
-
-    // Read the translated (ptr, len) array out of dst and verify each
-    // element ptr is in dst (not in src) and payload bytes match.
-    const dst_list_bytes = dst.readGuestBytes(out.list.ptr, 24).?;
-    for (msgs, 0..) |m, i| {
-        const off = i * 8;
-        const new_elem_ptr = std.mem.readInt(u32, dst_list_bytes[off..][0..4], .little);
-        const new_elem_len = std.mem.readInt(u32, dst_list_bytes[off + 4 ..][0..4], .little);
-        try testing.expect(new_elem_ptr != src_ptrs[i]);
-        try testing.expectEqual(@as(u32, @intCast(m.len)), new_elem_len);
-        const new_bytes = dst.readGuestBytes(new_elem_ptr, new_elem_len).?;
-        try testing.expectEqualStrings(m, new_bytes);
-    }
-}
-
-test "marshalValueAcrossMemoryTyped: list<u32> uses fast bytewise copy (#726)" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{
-            // 0: list<u32>
-            .{ .list = .{ .element = .u32 } },
-        },
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const src = try instance_mod.instantiate(&comp, testing.allocator);
-    defer src.deinit();
-    try src.enableTestMem(testing.allocator, 4096);
-    defer src.disableTestMem();
-
-    const dst = try instance_mod.instantiate(&comp, testing.allocator);
-    defer dst.deinit();
-    try dst.enableTestMem(testing.allocator, 4096);
-    defer dst.disableTestMem();
-
-    _ = dst.hostAllocGuest(64, 1).?;
-
-    const values = [_]u32{ 0x11111111, 0x22222222, 0x33333333, 0x44444444 };
-    const total_bytes: u32 = @intCast(values.len * 4);
-    const src_ptr = src.hostAllocGuest(total_bytes, 4).?;
-    {
-        const sb = src.writableGuestBytes(src_ptr, total_bytes).?;
-        for (values, 0..) |v, i| {
-            std.mem.writeInt(u32, sb[i * 4 ..][0..4], v, .little);
-        }
-    }
-
-    const val: InterfaceValue = .{ .list = .{ .ptr = src_ptr, .len = @intCast(values.len) } };
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const reg = abi.TypeRegistry.init(&comp);
-    const out = try marshalValueAcrossMemoryTyped(src, dst, val, .{ .list = 0 }, reg, arena.allocator());
-
-    try testing.expect(out.list.ptr != src_ptr);
-    try testing.expectEqual(@as(u32, values.len), out.list.len);
-    const dst_bytes = dst.readGuestBytes(out.list.ptr, total_bytes).?;
-    for (values, 0..) |v, i| {
-        const got = std.mem.readInt(u32, dst_bytes[i * 4 ..][0..4], .little);
-        try testing.expectEqual(v, got);
-    }
-}
-
-test "rewriteValueBackToCallerOwnedTyped: list<string> translated callee→caller (#726)" {
-    const testing = std.testing;
-
-    var comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{
-            .{ .list = .{ .element = .string } },
-        },
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const caller = try instance_mod.instantiate(&comp, testing.allocator);
-    defer caller.deinit();
-    try caller.enableTestMem(testing.allocator, 4096);
-    defer caller.disableTestMem();
-
-    const callee = try instance_mod.instantiate(&comp, testing.allocator);
-    defer callee.deinit();
-    try callee.enableTestMem(testing.allocator, 4096);
-    defer callee.disableTestMem();
-
-    _ = caller.hostAllocGuest(96, 1).?;
-
-    // Plant a list<string> with two elements in callee memory.
-    const msgs = [_][]const u8{ "first-result", "second" };
-    var callee_ptrs: [2]u32 = undefined;
-    for (msgs, 0..) |m, i| {
-        callee_ptrs[i] = callee.hostAllocAndWrite(m, 1).?;
-    }
-    const list_ptr = callee.hostAllocGuest(16, 4).?;
-    {
-        const lb = callee.writableGuestBytes(list_ptr, 16).?;
-        for (msgs, 0..) |m, i| {
-            std.mem.writeInt(u32, lb[i * 8 ..][0..4], callee_ptrs[i], .little);
-            std.mem.writeInt(u32, lb[i * 8 + 4 ..][0..4], @intCast(m.len), .little);
-        }
-    }
-
-    const original: InterfaceValue = .{ .list = .{ .ptr = list_ptr, .len = @intCast(msgs.len) } };
-    const reg = abi.TypeRegistry.init(&comp);
-    const out = try rewriteValueBackToCallerOwnedTyped(caller, callee, original, .{ .list = 0 }, reg, testing.allocator);
-    defer out.deinit(testing.allocator);
-
-    try testing.expect(out.list.ptr != list_ptr);
-    try testing.expectEqual(@as(u32, msgs.len), out.list.len);
-    const cb = caller.readGuestBytes(out.list.ptr, 16).?;
-    for (msgs, 0..) |m, i| {
-        const np = std.mem.readInt(u32, cb[i * 8 ..][0..4], .little);
-        const nl = std.mem.readInt(u32, cb[i * 8 + 4 ..][0..4], .little);
-        try testing.expect(np != callee_ptrs[i]);
-        try testing.expectEqual(@as(u32, @intCast(m.len)), nl);
-        try testing.expectEqualStrings(m, caller.readGuestBytes(np, nl).?);
-    }
-}
-
 test "nested AOT async-lift frames enter their own task-manager context" {
     const builtin = @import("builtin");
     if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)
@@ -14064,74 +12788,6 @@ test "component shared-everything threads: worker trap in thread.spawn-indirect 
     try testing.expect(Spawn.trapped);
     try testing.expect(inst.thread_termination.isTerminating());
     try testing.expectEqual(@as(usize, 0), inst.thread_manager.activeComponentThreadCount());
-}
-
-test "marshalValueAcrossMemoryTyped: map<string, u32> translates nested key pointers across memories (WASI 0.3.1)" {
-    const testing = std.testing;
-    var src_comp = ctypes.Component{
-        .core_modules = &.{},
-        .core_instances = &.{},
-        .core_types = &.{},
-        .components = &.{},
-        .instances = &.{},
-        .aliases = &.{},
-        .types = &.{},
-        .canons = &.{},
-        .imports = &.{},
-        .exports = &.{},
-    };
-    const src = try instance_mod.instantiate(&src_comp, testing.allocator);
-    defer src.deinit();
-    try src.enableTestMem(testing.allocator, 4096);
-    defer src.disableTestMem();
-    const dst = try instance_mod.instantiate(&src_comp, testing.allocator);
-    defer dst.deinit();
-    try dst.enableTestMem(testing.allocator, 4096);
-    defer dst.disableTestMem();
-    _ = dst.hostAllocGuest(64, 1).?;
-
-    const types = [_]ctypes.TypeDef{
-        .{ .map = .{ .key = .string, .value = .u32 } },
-    };
-    const reg = TypeRegistry.fromTypes(&types);
-
-    const k1 = "one";
-    const k2 = "two";
-    const k1_ptr = src.hostAllocGuest(@intCast(k1.len), 1).?;
-    @memcpy(src.writableGuestBytes(k1_ptr, @intCast(k1.len)).?, k1);
-    const k2_ptr = src.hostAllocGuest(@intCast(k2.len), 1).?;
-    @memcpy(src.writableGuestBytes(k2_ptr, @intCast(k2.len)).?, k2);
-
-    const layout = abi.mapEntryLayout(reg, types[0].map);
-    const map_ptr = src.hostAllocGuest(layout.size * 2, layout.alignment).?;
-    const src_entries = src.writableGuestBytes(map_ptr, layout.size * 2).?;
-    try abi.storeValReg(src_entries, 0, .string, .{ .string = .{ .ptr = k1_ptr, .len = @intCast(k1.len) } }, reg);
-    try abi.storeValReg(src_entries, layout.val_offset, .u32, .{ .u32 = 1 }, reg);
-    try abi.storeValReg(src_entries, layout.size, .string, .{ .string = .{ .ptr = k2_ptr, .len = @intCast(k2.len) } }, reg);
-    try abi.storeValReg(src_entries, layout.size + layout.val_offset, .u32, .{ .u32 = 2 }, reg);
-
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const out = try marshalValueAcrossMemoryTyped(
-        src,
-        dst,
-        .{ .map = .{ .ptr = map_ptr, .len = 2 } },
-        .{ .map = 0 },
-        reg,
-        arena.allocator(),
-    );
-    try testing.expect(out == .map);
-    try testing.expectEqual(@as(u32, 2), out.map.len);
-
-    const dst_entries = dst.readGuestBytes(out.map.ptr, layout.size * 2).?;
-    const dst_k1 = try abi.loadValReg(dst_entries, 0, .string, reg, arena.allocator());
-    const dst_v1 = try abi.loadValReg(dst_entries, layout.val_offset, .u32, reg, arena.allocator());
-    const dst_k2 = try abi.loadValReg(dst_entries, layout.size, .string, reg, arena.allocator());
-    const dst_v2 = try abi.loadValReg(dst_entries, layout.size + layout.val_offset, .u32, reg, arena.allocator());
-    try testing.expectEqualStrings("one", dst.readGuestBytes(dst_k1.string.ptr, dst_k1.string.len).?);
-    try testing.expectEqual(@as(u32, 1), dst_v1.u32);
-    try testing.expectEqualStrings("two", dst.readGuestBytes(dst_k2.string.ptr, dst_k2.string.len).?);
-    try testing.expectEqual(@as(u32, 2), dst_v2.u32);
 }
 
 test "WASI 0.3.3 cooperative threading: multi-hop ping-pong, per-thread context isolation, promote fallback, and trap propagation" {

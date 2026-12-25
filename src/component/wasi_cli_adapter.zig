@@ -985,6 +985,7 @@ fn decodeHttpTrailerPayload(payload: []const u8, allocator: Allocator) DecodedHt
 const streams = @import("../wasi/preview2/streams.zig");
 const fd_io = @import("../wasi/fd_io.zig");
 const stream_error = @import("stream_error.zig");
+const transfer = @import("transfer.zig");
 const wasi_p2_core = @import("../wasi/preview2/core.zig");
 
 /// Captured stdout adapter. Owns its `OutputStream` and the `HostInstance`
@@ -23472,7 +23473,7 @@ pub const WasiCliAdapter = struct {
         // `HttpFields` slot.
         var lifted_entries: []HttpFieldEntry = &.{};
         if (list.len > 0) {
-            const mem = ci.canonicalMemory() orelse return error.OutOfBoundsMemory;
+            const mem = transfer.callMemory(ci) orelse return error.OutOfBoundsMemory;
             lifted_entries = liftFieldEntries(self.allocator, mem.bytes(), list.ptr, list.len) catch |e| switch (e) {
                 error.InvalidFieldSyntax => {
                     results[0] = try httpHeaderErr(allocator, .invalid_syntax);
@@ -23785,7 +23786,7 @@ pub const WasiCliAdapter = struct {
         // is atomic per the WIT semantics. We pre-scan values to catch
         // an invalid one without partially clobbering `f.entries`.
         if (vals_pl.len > 0) {
-            const mem_for_scan = ci.canonicalMemory() orelse {
+            const mem_for_scan = transfer.callMemory(ci) orelse {
                 results[0] = try httpHeaderErr(allocator, .invalid_syntax);
                 return;
             };
@@ -23821,7 +23822,7 @@ pub const WasiCliAdapter = struct {
             results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
             return;
         }
-        const mem = ci.canonicalMemory() orelse {
+        const mem = transfer.callMemory(ci) orelse {
             results[0] = .{ .result_val = .{ .is_ok = true, .payload = null } };
             return;
         };

@@ -835,6 +835,8 @@ pub const ComponentInstance = struct {
     pub const CanonLowerCallCtx = struct {
         memory: ?*core_types.MemoryInstance = null,
         realloc: ?ReallocTarget = null,
+        encoding: ctypes.StringEncoding = .utf8,
+        host: ?*@import("transfer.zig").HostMemory = null,
     };
 
     /// Execution-local binding installed while a canon-lower host call is
@@ -857,8 +859,7 @@ pub const ComponentInstance = struct {
     }
 
     /// A directly-callable realloc, resolved from a top-level core-func
-    /// index in canon-lower opts. Backend-tagged because realloc can
-    /// live on either a fully-AOT-precompiled core or an interp core.
+    /// index in canon-lower opts.
     pub const ReallocTarget = union(enum) {
         interp: struct {
             mi: *core_types.ModuleInstance,
@@ -1737,6 +1738,12 @@ pub const ComponentInstance = struct {
     /// host-constructed lists / strings into guest memory before the
     /// canonical ABI sees a `(ptr, len)` PtrLen.
     pub fn hostAllocGuest(self: *ComponentInstance, size: u32, align_: u32) ?u32 {
+        const cctx = self.activeCanonLowerCallCtx() orelse return self.allocGuest(null, size, align_);
+        return if (cctx.host) |memory| memory.alloc(size, align_) else self.allocGuest(cctx.realloc, size, align_);
+    }
+
+    /// Call `realloc`, or the `cabi_realloc` of the component if it is null.
+    pub fn allocGuest(self: *ComponentInstance, realloc: ?ReallocTarget, size: u32, align_: u32) ?u32 {
         _ = @atomicRmw(usize, &self.realloc_call_count, .Add, 1, .monotonic);
         if (self.test_mem) |tm| return tm.alloc(size, align_);
         if (self.hasTrapped()) return null;
@@ -1753,19 +1760,17 @@ pub const ComponentInstance = struct {
         // module's `cabi_realloc` here returns a ptr in the wrong
         // memory and trips an assertion inside the adapter's
         // `fd_readdir` handler. (#715.)
-        if (self.activeCanonLowerCallCtx()) |cctx| {
-            if (cctx.realloc) |target| {
-                const executor = @import("executor.zig");
-                switch (target) {
-                    .aot => |t| {
-                        var frame: executor.CallFrame = .{
-                            .aot = call_frame_mod.AotFrame.init(t.ai, self.allocator),
-                        };
-                        defer frame.deinit();
-                        return executor.callRealloc(&frame, t.local_idx, 0, 0, a, size) catch self.reallocFailed(&frame);
-                    },
-                    .interp => |t| return self.callInterpRealloc(t.mi, t.local_idx, a, size),
-                }
+        if (realloc) |target| {
+            const executor = @import("executor.zig");
+            switch (target) {
+                .aot => |t| {
+                    var frame: executor.CallFrame = .{
+                        .aot = call_frame_mod.AotFrame.init(t.ai, self.allocator),
+                    };
+                    defer frame.deinit();
+                    return executor.callRealloc(&frame, t.local_idx, 0, 0, a, size) catch self.reallocFailed(&frame);
+                },
+                .interp => |t| return self.callInterpRealloc(t.mi, t.local_idx, a, size),
             }
         }
         // Prefer the AOT path when a precompiled core owns `cabi_realloc`:

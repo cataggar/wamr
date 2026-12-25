@@ -402,8 +402,6 @@ test "a component cannot pass on an invalid value" {
                 var path: [32]u8 = undefined;
                 const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ callee, words.next().? });
                 const valid = std.mem.eql(u8, words.next().?, "ok");
-                // Strings are not transcoded between components.
-                if (valid and (std.mem.eql(u8, name, "t:c/component/a-string16") or std.mem.eql(u8, name, "t:c/component/a-latin1"))) continue;
                 var args: [7]InterfaceValue = undefined;
                 var count: usize = 0;
                 while (words.next()) |word| : (count += 1) {
@@ -434,6 +432,95 @@ test "a component cannot pass on an invalid value" {
                 }
             }
         }
+    }
+}
+
+/// The functions of $h in strings.wat, which do the same as those of $K.
+const StringHost = struct {
+    const WitString = wamr.component_canon_comptime.WitString;
+    const PtrLen = InterfaceValue.PtrLen;
+
+    fn digest(start: u64, text: []const u8) u64 {
+        var sum = (start ^ text.len) *% 0x100000001b3;
+        for (text) |byte| sum = (sum ^ byte) *% 0x100000001b3;
+        return sum;
+    }
+    fn see(_: *ComponentInstance, text: WitString) u64 {
+        return digest(1, text.slice());
+    }
+    fn echo(_: ?*anyopaque, inst: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        results[0] = .{ .string = try copied(inst, inst.readGuestBytes(args[0].string.ptr, args[0].string.len).?) };
+    }
+    fn copied(inst: *ComponentInstance, text: []const u8) !PtrLen {
+        const gpa = std.testing.allocator;
+        // The allocation can move the memory with the text.
+        const bytes = try gpa.dupe(u8, text);
+        defer gpa.free(bytes);
+        return .{ .ptr = inst.hostAllocAndWrite(bytes, 1).?, .len = @intCast(bytes.len) };
+    }
+    fn many(_: ?*anyopaque, inst: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        var sum: u64 = 0;
+        for (args) |arg| sum = digest(sum, inst.readGuestBytes(arg.string.ptr, arg.string.len).?);
+        results[0] = .{ .u64 = sum };
+    }
+    fn nest(_: ?*anyopaque, inst: *ComponentInstance, args: []const InterfaceValue, results: []InterfaceValue, allocator: std.mem.Allocator) anyerror!void {
+        const items = args[0].list;
+        var sum: u64 = 0;
+        const list = inst.hostAllocGuest(items.len * 8, 4).?;
+        for (0..items.len) |i| {
+            const item = inst.readGuestBytes(@intCast(items.ptr + i * 24), 24).?[0..24].*;
+            const words: [6]u32 = @bitCast(item);
+            sum = digest(sum, inst.readGuestBytes(words[1], words[2]).?) + item[0];
+            if (item[12] != 0) sum = digest(sum, inst.readGuestBytes(words[4], words[5]).?);
+            @memcpy(inst.writableGuestBytes(@intCast(list + i * 8), 8).?, item[4..12]);
+        }
+        const strings = try allocator.create(InterfaceValue);
+        strings.* = .{ .list = .{ .ptr = list, .len = items.len } };
+        const fields = try allocator.dupe(InterfaceValue, &.{ .{ .u64 = sum }, .{ .result_val = .{ .is_ok = true, .payload = strings } } });
+        results[0] = .{ .tuple_val = fields };
+    }
+};
+
+test "both sides of a call choose where strings go and their encoding" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    try host.members.put(gpa, "see", .{ .func = wamr.component_canon_comptime.makeHostFunc(StringHost.see) });
+    inline for (.{ "echo", "many", "nest" }) |name| try host.members.put(gpa, name, .{ .func = .{ .call = &@field(StringHost, name) } });
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "h", .{ .host_instance = &host });
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        var fixture = try Fixture.load(@embedFile("cross_core_trap_strings"), if (mode) |m| m.options else null);
+        defer fixture.deinit();
+        try fixture.inst.linkImports(providers);
+        var failed = false;
+        var lines = std.mem.tokenizeAny(u8, @embedFile("cross_core_trap_strings_table"), "\r\n");
+        while (lines.next()) |line| {
+            if (line[0] == '#') continue;
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            var path: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&path, "t:c/component/{s}", .{words.next().?});
+            const from = try std.fmt.parseInt(u32, words.next().?, 10);
+            const to = try std.fmt.parseInt(u32, words.next().?, 10);
+            const args: usize = if (std.mem.endsWith(u8, name, "e") or std.mem.endsWith(u8, name, "o")) 3 else 2;
+            var text: u32 = 0;
+            while (words.next()) |word| : (text += 1) {
+                // What a host function gets and returns is the same as for a component with UTF-8.
+                for ([_]u32{ to, 3 }) |callee| {
+                    if (callee == 3 and to != 0) continue;
+                    var results: [1]InterfaceValue = undefined;
+                    errdefer std.debug.print("{s} {} {} {}\n", .{ name, from, callee, text });
+                    try executor.callComponentFunc(fixture.inst, name, ([_]InterfaceValue{ .{ .u32 = from }, .{ .u32 = callee }, .{ .u32 = text } })[0..args], &results, gpa);
+                    if (results[0].u64 == try std.fmt.parseInt(u64, word, 0)) continue;
+                    std.debug.print("{s} {} {} {}: got 0x{x:0>16}, not {s}\n", .{ name, from, callee, text, results[0].u64, word });
+                    failed = true;
+                }
+            }
+        }
+        try std.testing.expect(!failed);
     }
 }
 
@@ -828,6 +915,16 @@ test "a trap in another thread of the component counts, also after the first one
             if (std.mem.eql(u8, name, "waits")) try std.testing.expect(std.meta.isError(task));
             try std.testing.expectError(error.CannotEnterInstance, fixture.call("ok"));
         }
+    }
+}
+
+test "a component gets results before other threads of the callee run" {
+    if (comptime !aot_harness.can_exec_aot or builtin.single_threaded) return error.SkipZigTest;
+    for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        var fixture = try Fixture.init(@embedFile("cross_core_trap_ready-thread"), if (mode) |m| m.options else null);
+        defer fixture.deinit();
+        try std.testing.expectEqual(7, try fixture.call("text"));
     }
 }
 

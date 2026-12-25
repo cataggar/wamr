@@ -189,6 +189,7 @@ pub const component_http_instance = @import("component/http_instance.zig");
 pub const http_message_ends = @import("component/http_message_ends.zig");
 pub const http_test_support = @import("component/http_test_support.zig");
 pub const component_lift = @import("component/lift.zig");
+pub const component_transfer = @import("component/transfer.zig");
 pub const component_lower = @import("component/lower.zig");
 pub const wasi_error_codes = @import("component/wasi_error_codes.zig");
 
