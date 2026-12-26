@@ -27,11 +27,16 @@
 //! and a reference to a type that is not known yet is refused. Nested scopes are
 //! checked with an explicit stack, so nothing recurses here.
 //!
-//! Less than wasmparser is counted in three cases, which the code here does not
+//! A component aliased from a component around a nested component counts with
+//! its check, which the loader finds through the component index space.
+//!
+//! Less than wasmparser is counted in these cases, which the code here does not
 //! recurse through: a core module counts 1 (wasmparser adds its imports and
-//! exports), a component or type aliased from the component around a nested
-//! component counts 1 (the canonical ABI does not resolve such a type either),
-//! and the work of aliasing outer types is not budgeted.
+//! exports); a type aliased from the component around a nested component counts
+//! 1 (the canonical ABI does not resolve such a type either), and so does a
+//! component aliased from there that the component around imports or aliases
+//! from an instance (the runtime does not instantiate it); and the work of
+//! aliasing outer types is not budgeted.
 
 const std = @import("std");
 const ctypes = @import("types.zig");
@@ -138,6 +143,9 @@ pub const Checks = struct {
     /// As wasmparser's `instantiate_type_size` for the whole component: the sizes of the types of
     /// all components it and its nested components instantiate, and 1 for each core module.
     instantiated: u32 = 0,
+    /// Each component checked so far. An outer alias can only name a component that comes before
+    /// the nested component, which is checked before it.
+    checked: std.AutoHashMapUnmanaged(*const ctypes.Component, Checked) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Checks {
         return .{ .arena = .init(allocator) };
@@ -218,6 +226,7 @@ pub fn check(checks: *Checks, component: *const ctypes.Component, type_sources: 
     // Types that the binary did not reach, which only a component built by hand has.
     for (@min(checker.next_type, copied)..copied) |index| try checker.topType(@intCast(index));
     for (0..component.types.len) |index| try checker.ensureDef(.{ .scope = top, .def = @intCast(index) });
+    try checks.checked.put(checker.arena, component, summary);
     return summary;
 }
 
@@ -314,13 +323,21 @@ const Checker = struct {
                     .value, .core => {},
                 }
             },
-            // The component around a nested component is not known here.
+            // The types of the component around a nested component are not known here.
             .outer => |outer| switch (outer.sort) {
                 .type => try checker.nextType(),
-                .component => try top.components.append(checker.arena, .{}),
+                .component => try top.components.append(checker.arena, checker.outerComponent()),
                 else => {},
             },
         }
+    }
+
+    /// The component that an outer alias names, which the loader resolved and is the next one of
+    /// the component index space.
+    fn outerComponent(checker: *const Checker) Component {
+        const ref = checker.component.componentAt(@intCast(checker.top.components.items.len)) orelse return .{};
+        const checked = checker.checks.checked.get(ref.component) orelse return .{};
+        return checked.*;
     }
 
     /// An instance of inline exports, or of a component.
@@ -982,6 +999,40 @@ test "the component loader refuses types and components that nest too deeply" {
     const allocator = arena.allocator();
     _ = try loader.load(try optionChainComponent(allocator, max_depth - 1), allocator);
     try std.testing.expectError(error.TypeNestingTooDeep, loader.load(try optionChainComponent(allocator, max_depth), allocator));
+}
+
+/// A component that defines an empty component and `levels` components after it, each of which
+/// aliases the one before from the component around it, instantiates it four times and exports
+/// the four instances.
+fn outerAliasChain(allocator: std.mem.Allocator, levels: u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, component_header);
+    try appendSection(&out, allocator, 4, component_header);
+    for (0..levels) |level| {
+        var child: std.ArrayList(u8) = .empty;
+        defer child.deinit(allocator);
+        try child.appendSlice(allocator, component_header);
+        try appendSection(&child, allocator, 6, &.{ 1, 0x04, 0x02, 1, @intCast(level) });
+        try appendSection(&child, allocator, 5, &.{ 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        var exports: [29]u8 = undefined;
+        exports[0] = 4;
+        for (0..4) |i| exports[1 + 7 * i ..][0..7].* = .{ 0, 2, 'i', '0' + @as(u8, @intCast(i)), 0x05, @intCast(i), 0 };
+        try appendSection(&child, allocator, 11, &exports);
+        try appendSection(&out, allocator, 4, child.items);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "each instantiation of a component aliased from an outer component counts with its type" {
+    // As `wasm-tools validate`: with four instantiations per level, 9 levels are accepted and the
+    // 10th makes the effective type size exceed 1,000,000.
+    const loader = @import("loader.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    _ = try loader.load(try outerAliasChain(allocator, 9), allocator);
+    try std.testing.expectError(error.TypeTooLarge, loader.load(try outerAliasChain(allocator, 10), allocator));
 }
 
 test "components and component and instance types nest 100 levels on a stack of 256 KiB, and no deeper" {

@@ -1,0 +1,124 @@
+//! The component and core module index spaces of a component.
+//!
+//! Definitions, imports, aliases and exports add to them in binary order. An
+//! outer alias names a component or core module of an enclosing component; it
+//! can only name what comes before the nested component, so the loader resolves
+//! it when it loads the nested component.
+
+const std = @import("std");
+const ctypes = @import("types.zig");
+
+/// The index spaces of the enclosing components, the innermost first.
+pub const Scope = struct {
+    outer: ?*const Scope,
+    components: []const ?ctypes.ComponentRef,
+    core_modules: []const ?ctypes.CoreModule,
+};
+
+pub const Error = error{ OutOfMemory, InvalidEncoding };
+
+/// A nested component, which the loader loads after the component around it, and how many
+/// entries each index space of that component had before it.
+pub const Nested = struct {
+    data: []const u8,
+    components: usize,
+    core_modules: usize,
+
+    /// The scope of the nested component, in `component` around it.
+    pub fn scope(n: Nested, component: *const ctypes.Component, outer: ?*const Scope) Scope {
+        return .{
+            .outer = outer,
+            .components = component.component_indexspace[0..n.components],
+            .core_modules = component.core_module_indexspace[0..n.core_modules],
+        };
+    }
+};
+
+/// Collects both index spaces of one component during loading. An import, or an
+/// alias of an instance export, is null: there is nothing here to instantiate.
+pub const Builder = struct {
+    components: std.ArrayListUnmanaged(*ctypes.Component) = .empty,
+    core_modules: std.ArrayListUnmanaged(ctypes.CoreModule) = .empty,
+    component_indexspace: std.ArrayListUnmanaged(?ctypes.ComponentRef) = .empty,
+    core_module_indexspace: std.ArrayListUnmanaged(?ctypes.CoreModule) = .empty,
+
+    pub fn defineComponent(self: *Builder, allocator: std.mem.Allocator, child: *ctypes.Component) Error!void {
+        try self.components.append(allocator, child);
+        try self.component_indexspace.append(allocator, .{ .component = child });
+    }
+
+    pub fn defineCoreModule(self: *Builder, allocator: std.mem.Allocator, module: ctypes.CoreModule) Error!void {
+        try self.core_modules.append(allocator, module);
+        try self.core_module_indexspace.append(allocator, module);
+    }
+
+    /// A component that is nested here, before it is defined.
+    pub fn nest(self: *const Builder, data: []const u8) Nested {
+        return .{ .data = data, .components = self.component_indexspace.items.len, .core_modules = self.core_module_indexspace.items.len };
+    }
+
+    /// The scope of this component, so far.
+    fn scope(self: *const Builder, outer: ?*const Scope) Scope {
+        return .{
+            .outer = outer,
+            .components = self.component_indexspace.items,
+            .core_modules = self.core_module_indexspace.items,
+        };
+    }
+
+    pub fn alias(self: *Builder, allocator: std.mem.Allocator, a: ctypes.Alias, outer: ?*const Scope) Error!void {
+        switch (a) {
+            .instance_export => |ie| try self.addUnknown(allocator, ie.sort),
+            .outer => |o| {
+                if (o.sort != .component and !isCoreModule(o.sort)) return;
+                var target = self.scope(outer);
+                for (0..o.outer_count) |_| target = (target.outer orelse return error.InvalidEncoding).*;
+                // With a count of 0 the target is this component: copy before `append` moves it.
+                if (o.sort == .component) {
+                    if (o.idx >= target.components.len) return error.InvalidEncoding;
+                    const aliased = target.components[o.idx];
+                    try self.component_indexspace.append(allocator, if (aliased) |ref| .{ .component = ref.component, .outer = ref.outer + o.outer_count } else null);
+                } else {
+                    if (o.idx >= target.core_modules.len) return error.InvalidEncoding;
+                    const aliased = target.core_modules[o.idx];
+                    try self.core_module_indexspace.append(allocator, aliased);
+                }
+            },
+        }
+    }
+
+    pub fn import(self: *Builder, allocator: std.mem.Allocator, desc: ctypes.ExternDesc) Error!void {
+        switch (desc) {
+            .component => try self.addUnknown(allocator, .component),
+            .module => try self.addUnknown(allocator, .{ .core = .module }),
+            else => {},
+        }
+    }
+
+    /// A top-level export adds an index for what it exports.
+    pub fn exportItem(self: *Builder, allocator: std.mem.Allocator, sort_idx: ?ctypes.SortIdx) Error!void {
+        const si = sort_idx orelse return;
+        // Copy before `append` moves the items.
+        if (si.sort == .component) {
+            if (si.idx >= self.component_indexspace.items.len) return error.InvalidEncoding;
+            const exported = self.component_indexspace.items[si.idx];
+            try self.component_indexspace.append(allocator, exported);
+        } else if (isCoreModule(si.sort)) {
+            if (si.idx >= self.core_module_indexspace.items.len) return error.InvalidEncoding;
+            const exported = self.core_module_indexspace.items[si.idx];
+            try self.core_module_indexspace.append(allocator, exported);
+        }
+    }
+
+    fn addUnknown(self: *Builder, allocator: std.mem.Allocator, sort: ctypes.Sort) Error!void {
+        if (sort == .component) try self.component_indexspace.append(allocator, null);
+        if (isCoreModule(sort)) try self.core_module_indexspace.append(allocator, null);
+    }
+};
+
+fn isCoreModule(sort: ctypes.Sort) bool {
+    return switch (sort) {
+        .core => |core| core == .module,
+        else => false,
+    };
+}

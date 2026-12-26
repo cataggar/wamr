@@ -705,6 +705,8 @@ pub const ComponentInstance = struct {
     /// `deinit()` path. `ComponentInstance.deinit` walks this slice
     /// before tearing down its own state. (Issue #355.)
     sub_instances: []?*ComponentInstance = &.{},
+    /// The instance of the component that defines this one's component, which outer aliases
+    /// reach; not always the instance that instantiated this one.
     parent: ?*ComponentInstance = null,
     /// Set on the outermost component, see `markTrapped`.
     trapped: std.atomic.Value(bool) = .init(false),
@@ -2145,9 +2147,7 @@ pub const ComponentInstance = struct {
             .instantiate => |x| x,
             .exports => return, // synthesized from inline exports — no runtime import wiring needed
         };
-        if (ie.component_idx >= parent_comp.components.len)
-            return error.SubComponentLinkFailed;
-        const subcomp = parent_comp.components[ie.component_idx];
+        const subcomp = child.component;
 
         var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
         defer providers.deinit(self.allocator);
@@ -2835,15 +2835,17 @@ pub fn instantiateWithOptions(
     options: Options,
 ) InstantiationError!*ComponentInstance {
     var counts: core_backend.Counts = .{};
-    return instantiateCounted(component, allocator, options, &counts);
+    return instantiateIn(component, allocator, options, &counts, null);
 }
 
 /// `counts` holds what the outermost component and its nested components have made so far.
-fn instantiateCounted(
+/// `parent` is the instance of the component that defines `component`.
+fn instantiateIn(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     options: Options,
     counts: *core_backend.Counts,
+    parent: ?*ComponentInstance,
 ) InstantiationError!*ComponentInstance {
     const inst = allocator.create(ComponentInstance) catch return error.OutOfMemory;
     const async_tables = blk: {
@@ -2876,6 +2878,7 @@ fn instantiateCounted(
 
     inst.* = .{
         .component = component,
+        .parent = parent,
         .module_arena = std.heap.ArenaAllocator.init(allocator),
         .core_instances = &.{},
         .resource_tables = ResourceTableRegistry.init(allocator),
@@ -2939,8 +2942,8 @@ fn instantiateCounted(
                     .instantiate => |x| x,
                     else => continue,
                 };
-                if (ie.module_idx >= component.core_modules.len) continue;
-                const entry = inst.options.findPrecompiledEntry(component.core_modules[ie.module_idx].data, ie.module_idx) orelse continue;
+                const core_mod = component.coreModuleAt(ie.module_idx) orelse continue;
+                const entry = inst.options.findPrecompiledEntry(core_mod.data, ie.module_idx) orelse continue;
                 const mod_alloc = inst.module_arena.allocator();
                 const probe_mod = entry.loadModule(mod_alloc) catch break :blk true;
                 if (firstUnsupportedAotImport(probe_mod)) |bad| {
@@ -2971,8 +2974,8 @@ fn instantiateCounted(
                     .instantiate => |x| x,
                     else => continue,
                 };
-                if (ie.module_idx >= component.core_modules.len) continue;
-                const entry = inst.options.findPrecompiledEntry(component.core_modules[ie.module_idx].data, ie.module_idx) orelse {
+                const core_mod = component.coreModuleAt(ie.module_idx) orelse continue;
+                const entry = inst.options.findPrecompiledEntry(core_mod.data, ie.module_idx) orelse {
                     std.log.warn(
                         "[aot reject] core module {d} has no precompiled artifact; `wamr` is AOT-only (#644)",
                         .{ie.module_idx},
@@ -3003,8 +3006,7 @@ fn instantiateCounted(
                     cis[ci_idx] = .{ .inline_exports = inline_exports };
                 },
                 .instantiate => |ie| {
-                    if (ie.module_idx >= component.core_modules.len) continue;
-                    const core_mod = component.core_modules[ie.module_idx];
+                    const core_mod = component.coreModuleAt(ie.module_idx) orelse return error.CoreModuleInstantiateFailed;
                     // Counted once, also when AOT falls back to the interpreter.
                     var counted = false;
 
@@ -3740,25 +3742,15 @@ fn instantiateCounted(
                 // runtime sub-instance is needed.
                 .exports => continue,
                 .instantiate => |ie| {
-                    if (ie.component_idx >= component.components.len) continue;
-                    const subcomp = component.components[ie.component_idx];
-                    if (isImportFuncReExportShim(subcomp)) {
-                        // The wit-bindgen "0.2.0-shim" pattern — the
-                        // sub-component is purely an imported-func
-                        // re-export wrapper. The existing
-                        // `registerInstanceExport.instantiate` arm
-                        // resolves these via parent-side `with`-arg
-                        // matching without ever instantiating the
-                        // sub-component. Leave the slot null so that
-                        // path keeps handling them.
-                        continue;
-                    }
-                    // `PrecompiledCore.component` scopes the entries of
-                    // `precompiled_cores` to one (sub-)component each, so
-                    // siblings do not collide on `module_idx`. (#662 phase D)
-                    subs[i] = instantiateCounted(subcomp, allocator, inst.options, counts) catch |err|
+                    const sub = component.componentAt(ie.component_idx) orelse
+                        return error.SubComponentInstantiateFailed;
+                    // A wit-bindgen shim that only re-exports imported functions gets no instance:
+                    // `registerInstanceExportLocal` follows the `with` arguments instead.
+                    if (isImportFuncReExportShim(sub.component)) continue;
+                    var outer = inst;
+                    for (0..sub.outer) |_| outer = outer.parent orelse break;
+                    subs[i] = instantiateIn(sub.component, allocator, inst.options, counts, outer) catch |err|
                         return if (err == error.InstanceLimitExceeded) err else error.SubComponentInstantiateFailed;
-                    subs[i].?.parent = inst;
                 },
             }
         }
@@ -3929,8 +3921,7 @@ fn registerInstanceExportLocal(
             //   4. resolving the parent's argument through the parent's
             //      indexspace. The parent func ref is the one we
             //      register under `<instance>/<member>`.
-            if (inst_expr.component_idx >= component.components.len) return;
-            const subcomp = component.components[inst_expr.component_idx];
+            const subcomp = (component.componentAt(inst_expr.component_idx) orelse return).component;
 
             // If we instantiated this sub-component as a real runtime
             // instance (i.e. it is NOT an imported-func re-export

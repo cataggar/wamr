@@ -947,6 +947,32 @@ pub const Component = struct {
     /// For each slot of the type index space, which resource type it names. See
     /// `resource_types.zig`. Empty if the component was constructed without a loader.
     resource_ids: []const u64 = &.{},
+    /// The component index space: definitions, imports, aliases and exports in
+    /// binary order (see `component_indexspace.zig`). Null for an import or an
+    /// alias of an instance export. Empty if the component was constructed
+    /// without a loader; then `components` is the index space.
+    component_indexspace: []const ?ComponentRef = &.{},
+    /// The core module index space, built the same way.
+    core_module_indexspace: []const ?CoreModule = &.{},
+
+    /// The component that `instantiate` of index `idx` instantiates.
+    pub fn componentAt(self: *const Component, idx: u32) ?ComponentRef {
+        if (self.component_indexspace.len == 0) return if (idx < self.components.len) .{ .component = self.components[idx] } else null;
+        return if (idx < self.component_indexspace.len) self.component_indexspace[idx] else null;
+    }
+
+    /// The core module that `instantiate` of index `idx` instantiates.
+    pub fn coreModuleAt(self: *const Component, idx: u32) ?CoreModule {
+        if (self.core_module_indexspace.len == 0) return if (idx < self.core_modules.len) self.core_modules[idx] else null;
+        return if (idx < self.core_module_indexspace.len) self.core_module_indexspace[idx] else null;
+    }
+};
+
+/// A component that the component index space names.
+pub const ComponentRef = struct {
+    component: *const Component,
+    /// How many components out from this one is the component that defines it.
+    outer: u32 = 0,
 };
 
 /// A single contributor to the core-func index space.
