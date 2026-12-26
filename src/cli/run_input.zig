@@ -15,17 +15,28 @@ pub const Bytes = struct {
     digest: ?[piece_digest.digest_length]u8 = null,
     mapping: ?anonymous_memory.Mapping = null,
 
-    fn init(allocator: std.mem.Allocator, len: usize) error{OutOfMemory}!Bytes {
+    pub fn init(allocator: std.mem.Allocator, len: usize) error{OutOfMemory}!Bytes {
         if (try anonymous_memory.mapHugeWritable(len)) |mapping|
             return .{ .data = mapping.bytes(), .mapping = mapping };
         return .{ .data = allocator.alloc(u8, len) catch return error.OutOfMemory };
     }
 
-    fn deinit(self: *Bytes, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Bytes, allocator: std.mem.Allocator) void {
         if (self.mapping) |mapping|
             mapping.deinit()
         else
             allocator.free(self.data);
+        self.* = undefined;
+    }
+};
+
+pub const PendingComponent = struct {
+    io: std.Io,
+    file: std.Io.File,
+    stat: std.Io.File.Stat,
+
+    pub fn deinit(self: *PendingComponent) void {
+        self.file.close(self.io);
         self.* = undefined;
     }
 };
@@ -47,6 +58,27 @@ pub const Options = struct {
     hash_regular: bool = false,
     worker_limit: usize = regular_file_workers,
 };
+
+pub fn openPendingComponent(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) !?PendingComponent {
+    const file = dir.openFile(io, path, .{}) catch return null;
+    var keep_file = false;
+    defer if (!keep_file) file.close(io);
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file or stat.size < 8 or stat.size > max_input_bytes)
+        return null;
+    var prefix: [8]u8 = undefined;
+    const got = file.readPositionalAll(io, &prefix, 0) catch return null;
+    if (got != prefix.len or
+        std.mem.readInt(u32, prefix[0..4], .little) != wamr.types.wasm_magic or
+        std.mem.readInt(u32, prefix[4..8], .little) != wamr.types.component_version)
+        return null;
+    keep_file = true;
+    return .{ .io = io, .file = file, .stat = stat };
+}
 
 fn readToEnd(
     io: std.Io,

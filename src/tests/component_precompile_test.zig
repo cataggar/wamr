@@ -604,4 +604,29 @@ test "#625 phase 2: loadManifest rejects mismatched component bytes" {
     try std.Io.Dir.cwd().deleteFile(std.testing.io, core_path);
     const other_bytes = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
     try std.testing.expectError(error.ManifestComponentMismatch, component_aot.loadManifest(allocator, manifest_path, &other_bytes));
+
+    const component_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/other.wasm",
+        .{tmp.sub_path},
+    );
+    defer allocator.free(component_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = component_path,
+        .data = &other_bytes,
+    });
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, component_path, .{});
+    defer file.close(std.testing.io);
+    const stat = try file.stat(std.testing.io);
+    const destination = try allocator.alloc(u8, other_bytes.len);
+    defer allocator.free(destination);
+    try std.testing.expectError(
+        error.ManifestComponentMismatch,
+        component_aot.loadManifestFromOpenComponent(
+            allocator,
+            manifest_path,
+            destination,
+            .{ .io = std.testing.io, .file = file, .initial_stat = stat },
+        ),
+    );
 }

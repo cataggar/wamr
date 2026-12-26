@@ -7,6 +7,7 @@ const cli_cache = @import("cli/cache.zig");
 const cli_bind_addr = @import("cli/bind_addr.zig");
 const cli_guest_env = @import("cli/guest_env.zig");
 const cli_imports = @import("cli/imports.zig");
+const cli_precompiled_component = @import("cli/precompiled_component.zig");
 const cli_run_input = @import("cli/run_input.zig");
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
@@ -428,34 +429,62 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
-    var input = cli_run_input.open(io, cwd, path, allocator, .{
-        .hash_regular = shouldHashComponentInput(io, allocator, path, precompiled_manifest),
-    }) catch |err| {
-        if (err == error.InvalidVersion) {
-            std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version});
-            return 1;
-        }
-        switch (err) {
-            error.InvalidMagic,
-            error.InvalidSection,
-            error.UnexpectedEnd,
-            error.UnsupportedTarget,
-            error.OutOfMemory,
-            => {
-                std.debug.print("Error: failed to load AOT module: {}\n", .{err});
+    var preload = cli_precompiled_component.open(
+        io,
+        cwd,
+        allocator,
+        path,
+        precompiled_manifest,
+    ) catch {
+        std.debug.print("Error: failed to load component: error.OutOfMemory\n", .{});
+        return 1;
+    };
+    defer preload.deinit(allocator);
+    var preloaded_manifest: ?ComponentCoresSource = null;
+    defer if (preloaded_manifest) |*source| source.deinit();
+    var input: cli_run_input.Input = switch (preload) {
+        .loaded => |*loaded| blk: {
+            const rc = cli_precompiled_component.finalize(
+                "run",
+                loaded.manifest_path,
+                loaded.manifest.?.precompiledCores().len,
+            );
+            if (rc != 0) return rc;
+            preloaded_manifest = .{ .manifest = loaded.takeManifest() };
+            break :blk loaded.takeInput();
+        },
+        .failed => |failure| {
+            return cli_precompiled_component.printFailure(failure, path);
+        },
+        .none => cli_run_input.open(io, cwd, path, allocator, .{
+            .hash_regular = shouldHashComponentInput(io, allocator, path, precompiled_manifest),
+        }) catch |err| {
+            if (err == error.InvalidVersion) {
+                std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version});
                 return 1;
-            },
-            error.CodeBudgetExceeded, error.CodeMappingFailed => {
-                std.debug.print("Error: failed to map code as executable: {}\n", .{err});
-                return 1;
-            },
-            error.FileChanged => {
-                std.debug.print("Error: '{s}' changed while it was read\n", .{path});
-                return 1;
-            },
-            else => {},
-        }
-        wamr.utils.read_file.dieReadFileError(path, err);
+            }
+            switch (err) {
+                error.InvalidMagic,
+                error.InvalidSection,
+                error.UnexpectedEnd,
+                error.UnsupportedTarget,
+                error.OutOfMemory,
+                => {
+                    std.debug.print("Error: failed to load AOT module: {}\n", .{err});
+                    return 1;
+                },
+                error.CodeBudgetExceeded, error.CodeMappingFailed => {
+                    std.debug.print("Error: failed to map code as executable: {}\n", .{err});
+                    return 1;
+                },
+                error.FileChanged => {
+                    std.debug.print("Error: '{s}' changed while it was read\n", .{path});
+                    return 1;
+                },
+                else => {},
+            }
+            wamr.utils.read_file.dieReadFileError(path, err);
+        },
     };
     defer input.deinit(allocator);
     const component_digest: ?[32]u8 = switch (input) {
@@ -551,10 +580,13 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             // lifetime must outlive `runComponent` because its parsed modules,
             // shared code mappings, or in-memory `.cwasm` buffers are borrowed
             // by the `PrecompiledCore` slice handed to the instance loader.
-            var loaded_manifest: ?ComponentCoresSource = null;
+            var loaded_manifest: ?ComponentCoresSource = preloaded_manifest;
+            preloaded_manifest = null;
             defer if (loaded_manifest) |*lm| lm.deinit();
-            const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, component_digest, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
-            if (manifest_rc != 0) return manifest_rc;
+            if (loaded_manifest == null) {
+                const manifest_rc = loadComponentManifestOrPrint(init, allocator, "run", path, wasm_data, component_digest, precompiled_manifest, sandbox, &cache_session, &loaded_manifest);
+                if (manifest_rc != 0) return manifest_rc;
+            }
             var component_core_opts = loaded_manifest.?.instantiationOptions();
             component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
             component_core_opts.max_table_elements = sandbox.max_table_elements;
@@ -1065,13 +1097,10 @@ fn loadComponentManifestOrPrint(
 ) u8 {
     if (precompiled_manifest) |mp| {
         const loaded = wamr.component_aot.loadManifestWithDigest(allocator, mp, wasm_data, component_digest) catch |err| {
-            std.debug.print("Error: --precompiled-manifest '{s}': {s}\n", .{ mp, loadManifestErrorMessage(err) });
+            std.debug.print("Error: --precompiled-manifest '{s}': {s}\n", .{ mp, cli_precompiled_component.errorMessage(err) });
             return 2;
         };
         out_source.* = .{ .manifest = loaded };
-        const n = out_source.*.?.precompiledCores().len;
-        if (wamr.component_core_backend.debugAotEnabled())
-            std.debug.print("wamr: loaded AOT manifest from {s} ({d} core{s} precompiled)\n", .{ mp, n, if (n == 1) @as([]const u8, "") else "s" });
     } else {
         // Auto-probe `<input>.cwasm.json`. Without an embedded compiler
         // the absence of a sibling manifest is fatal — direct the user
@@ -1121,31 +1150,20 @@ fn loadComponentManifestOrPrint(
                 std.debug.print(
                     "Error: AOT manifest at '{s}' is stale or invalid: {s}.\n" ++
                         "  Rebuild it with `wamrc compile-component {s}` or run `wamrc {s} {s}`.\n",
-                    .{ sibling, loadManifestErrorMessage(err), path, verb, path },
+                    .{ sibling, cli_precompiled_component.errorMessage(err), path, verb, path },
                 );
                 return 2;
             };
             out_source.* = .{ .manifest = loaded };
-            const n = out_source.*.?.precompiledCores().len;
-            if (wamr.component_core_backend.debugAotEnabled())
-                std.debug.print("wamr: loaded AOT manifest from {s} ({d} core{s} precompiled)\n", .{ sibling, n, if (n == 1) @as([]const u8, "") else "s" });
+            return cli_precompiled_component.finalize(verb, sibling, out_source.*.?.precompiledCores().len);
         }
     }
 
-    // #644: AOT-only policy. `wamr run`/`serve` require a precompiled
-    // bundle for every component — there is no interp fallback at the CLI
-    // surface, and no in-process compiler unless `-Djit=true`. An empty
-    // bundle means the component had no core modules (an empty /
-    // malformed input that survived parsing).
-    if (out_source.*.?.precompiledCores().len == 0) {
-        std.debug.print(
-            "Error: component has no AOT-compiled cores and `wamr {s}` is AOT-only.\n" ++
-                "  See issue #644.\n",
-            .{verb},
-        );
-        return 2;
-    }
-    return 0;
+    return cli_precompiled_component.finalize(
+        verb,
+        precompiled_manifest,
+        out_source.*.?.precompiledCores().len,
+    );
 }
 
 /// Assemble the merged `wasi:config/store@0.2.0-rc.1` backing slice
@@ -2156,25 +2174,6 @@ fn runAotReal(
 fn writeStdout(io: std.Io, text: []const u8) void {
     var stdout_file = std.Io.File.stdout();
     stdout_file.writeStreamingAll(io, text) catch {};
-}
-
-/// Map a `component_aot.LoadError` to a short, user-facing
-/// diagnostic string. Used by `runRun` to surface manifest load
-/// failures in a uniform format.
-fn loadManifestErrorMessage(err: wamr.component_aot.LoadError) []const u8 {
-    return switch (err) {
-        error.ManifestNotFound => "manifest sidecar not found at the given path",
-        error.ManifestParseFailed => "manifest sidecar could not be parsed",
-        error.ManifestVersionMismatch => "manifest format version not understood by this build",
-        error.ManifestBuildIdMismatch => "manifest was produced by a different wamr build (recompile with `wamrc compile-component`)",
-        error.ManifestComponentMismatch => "manifest's component hash does not match this component (stale — recompile with `wamrc compile-component`)",
-        error.ManifestCoreMismatch => "manifest references a core module that does not appear in this component (stale — recompile with `wamrc compile-component`)",
-        error.ComponentParseFailed => "manifest is valid but the component bytes failed to re-parse for nested-core resolution",
-        error.CwasmReadFailed => "could not read a .cwasm artifact referenced from the manifest",
-        error.CwasmHashMismatch => "a .cwasm artifact's contents differ from the manifest's recorded hash (tampered or partial write)",
-        error.CwasmHashInvalid => "a .cwasm artifact hash is not exactly 64 hexadecimal digits",
-        error.OutOfMemory => "out of memory while loading the manifest",
-    };
 }
 
 fn tlsLoadErrorMessage(err: wamr.wasi_cli_adapter.HttpsTlsConfig.LoadError) []const u8 {

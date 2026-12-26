@@ -165,7 +165,7 @@ pub fn loadFromDir(
         )};
         defer prepared[0].deinit();
         var loaded: [1]LoadedModule = undefined;
-        try loadPreparedGroup(&prepared, allocator, options.worker_limit, &loaded);
+        try loadPreparedGroup(&prepared, allocator, options.worker_limit, &loaded, null);
         return loaded[0];
     }
     defer file.close(io);
@@ -176,6 +176,67 @@ pub fn loadFromDir(
 pub const BatchEntry = struct {
     path: []const u8,
     expected_digest: [Sha256.digest_length]u8,
+};
+
+pub const BatchExtraFile = struct {
+    io: std.Io,
+    file: std.Io.File,
+    initial_stat: std.Io.File.Stat,
+    bytes: []u8,
+    expected_digest: [Sha256.digest_length]u8,
+    after_read_context: ?*anyopaque = null,
+    after_read: ?*const fn (context: *anyopaque, bytes: []const u8) void = null,
+    digest: [Sha256.digest_length]u8 = undefined,
+    digests: piece_digest.PieceDigests,
+    remaining: std.atomic.Value(usize),
+
+    pub fn init(
+        io: std.Io,
+        file: std.Io.File,
+        initial_stat: std.Io.File.Stat,
+        bytes: []u8,
+        expected_digest: [Sha256.digest_length]u8,
+        allocator: std.mem.Allocator,
+    ) Error!BatchExtraFile {
+        if (initial_stat.size != bytes.len) return error.FileChanged;
+        var digests = try piece_digest.PieceDigests.init(allocator, initial_stat.size);
+        errdefer digests.deinit();
+        return .{
+            .io = io,
+            .file = file,
+            .initial_stat = initial_stat,
+            .bytes = bytes,
+            .expected_digest = expected_digest,
+            .digests = digests,
+            .remaining = std.atomic.Value(usize).init(digests.values.len),
+        };
+    }
+
+    pub fn deinit(self: *BatchExtraFile) void {
+        self.digests.deinit();
+        self.* = undefined;
+    }
+
+    fn readPiece(self: *BatchExtraFile, piece_index: usize) Error!void {
+        const offset = @as(u64, @intCast(piece_index)) * piece_digest.piece_size;
+        const len: usize = @intCast(@min(piece_digest.piece_size, self.initial_stat.size - offset));
+        const bytes = self.bytes[@intCast(offset)..][0..len];
+        const got = self.file.readPositionalAll(self.io, bytes, offset) catch
+            return error.ReadFailed;
+        if (got != len) return error.FileChanged;
+        Sha256.hash(bytes, &self.digests.values[piece_index], .{});
+        if (self.remaining.fetchSub(1, .acq_rel) != 1) return;
+
+        self.digest = self.digests.finish();
+        if (!std.mem.eql(u8, &self.digest, &self.expected_digest))
+            return error.HashMismatch;
+        const final_stat = self.file.stat(self.io) catch return error.ReadFailed;
+        if (final_stat.size != self.initial_stat.size or
+            final_stat.mtime.nanoseconds != self.initial_stat.mtime.nanoseconds)
+            return error.FileChanged;
+        if (self.after_read) |after_read|
+            after_read(self.after_read_context.?, self.bytes);
+    }
 };
 
 fn readExact(io: std.Io, file: std.Io.File, dest: []u8, offset: u64) Error!void {
@@ -443,12 +504,13 @@ fn loadPreparedGroup(
     allocator: std.mem.Allocator,
     worker_limit: usize,
     loaded: []LoadedModule,
+    extra: ?*BatchExtraFile,
 ) Error!void {
     std.debug.assert(prepared.len == loaded.len);
     const Job = struct { module: usize, piece: usize };
     var jobs: std.ArrayList(Job) = .empty;
     defer jobs.deinit(allocator);
-    var total_pieces: usize = 0;
+    var total_pieces: usize = if (extra) |file| file.digests.values.len else 0;
     for (prepared) |*item| total_pieces += item.digests.values.len;
     try jobs.ensureTotalCapacity(allocator, total_pieces);
     for (prepared, 0..) |*item, module_index| {
@@ -458,14 +520,20 @@ fn loadPreparedGroup(
     const Context = struct {
         prepared: []BatchPrepared,
         jobs: []const Job,
+        extra: ?*BatchExtraFile,
 
         fn run(self: *@This(), index: usize) Error!void {
+            if (self.extra) |file| {
+                if (index < file.digests.values.len) return file.readPiece(index);
+                const job = self.jobs[index - file.digests.values.len];
+                return self.prepared[job.module].readPiece(job.piece);
+            }
             const job = self.jobs[index];
             try self.prepared[job.module].readPiece(job.piece);
         }
     };
-    var context: Context = .{ .prepared = prepared, .jobs = jobs.items };
-    piece_workers.run(&context, jobs.items.len, worker_limit, Context.run) catch |err|
+    var context: Context = .{ .prepared = prepared, .jobs = jobs.items, .extra = extra };
+    piece_workers.run(&context, total_pieces, worker_limit, Context.run) catch |err|
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.FileChanged => error.FileChanged,
@@ -490,6 +558,17 @@ pub fn loadManyFromDir(
     allocator: std.mem.Allocator,
     worker_limit: usize,
 ) Error![]LoadedModule {
+    return loadManyFromDirWithExtra(io, dir, entries, allocator, worker_limit, null);
+}
+
+pub fn loadManyFromDirWithExtra(
+    io: std.Io,
+    dir: std.Io.Dir,
+    entries: []const BatchEntry,
+    allocator: std.mem.Allocator,
+    worker_limit: usize,
+    extra: ?*BatchExtraFile,
+) Error![]LoadedModule {
     const loaded = allocator.alloc(LoadedModule, entries.len) catch return error.OutOfMemory;
     var loaded_count: usize = 0;
     errdefer {
@@ -499,7 +578,8 @@ pub fn loadManyFromDir(
 
     const max_open_files: usize = 64;
     var group_start: usize = 0;
-    while (group_start < entries.len) {
+    var first_group = true;
+    while (group_start < entries.len or (first_group and extra != null)) {
         const group_end = @min(group_start + max_open_files, entries.len);
         {
             var prepared: std.ArrayList(BatchPrepared) = .empty;
@@ -528,8 +608,10 @@ pub fn loadManyFromDir(
                 allocator,
                 worker_limit,
                 loaded[group_start..group_end],
+                if (first_group) extra else null,
             );
         }
+        first_group = false;
         loaded_count = group_end;
         group_start = group_end;
     }

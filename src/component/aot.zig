@@ -44,6 +44,8 @@ pub const LoadError = error{
     ManifestVersionMismatch,
     ManifestBuildIdMismatch,
     ManifestComponentMismatch,
+    ComponentReadFailed,
+    ComponentChanged,
     /// The manifest's ordered core list does not match the authenticated
     /// component's recursive core walk.
     ManifestCoreMismatch,
@@ -433,6 +435,43 @@ pub fn loadManifestWithDigest(
     expected_component_bytes: []const u8,
     expected_component_digest: ?[piece_digest.digest_length]u8,
 ) LoadError!LoadedManifest {
+    return loadManifestImpl(
+        allocator,
+        manifest_path,
+        expected_component_bytes,
+        expected_component_digest,
+        null,
+    );
+}
+
+pub const OpenComponentFile = struct {
+    io: std.Io,
+    file: std.Io.File,
+    initial_stat: std.Io.File.Stat,
+};
+
+pub fn loadManifestFromOpenComponent(
+    allocator: std.mem.Allocator,
+    manifest_path: []const u8,
+    component_bytes: []u8,
+    component_file: OpenComponentFile,
+) LoadError!LoadedManifest {
+    return loadManifestImpl(
+        allocator,
+        manifest_path,
+        component_bytes,
+        null,
+        component_file,
+    );
+}
+
+fn loadManifestImpl(
+    allocator: std.mem.Allocator,
+    manifest_path: []const u8,
+    expected_component_bytes: []const u8,
+    expected_component_digest: ?[piece_digest.digest_length]u8,
+    open_component: ?OpenComponentFile,
+) LoadError!LoadedManifest {
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
     const parent = std.fs.path.dirname(manifest_path) orelse ".";
@@ -460,12 +499,16 @@ pub fn loadManifestWithDigest(
         return error.ManifestVersionMismatch;
     if (!std.mem.eql(u8, parsed.wamr_build_id, config.version)) return error.ManifestBuildIdMismatch;
 
-    const component_hash = if (expected_component_digest) |digest|
-        digestHex(digest)
-    else
-        manifestDigestHex(allocator, expected_component_bytes) catch return error.OutOfMemory;
-    if (!std.mem.eql(u8, &component_hash, parsed.component_digest))
+    const component_digest = parseSha256(parsed.component_digest) orelse
         return error.ManifestComponentMismatch;
+    if (open_component == null) {
+        const component_hash = if (expected_component_digest) |digest|
+            digestHex(digest)
+        else
+            manifestDigestHex(allocator, expected_component_bytes) catch return error.OutOfMemory;
+        if (!std.mem.eql(u8, &component_hash, parsed.component_digest))
+            return error.ManifestComponentMismatch;
+    }
 
     const loaded_modules = allocator.alloc(?aot_file_loader.LoadedModule, parsed.modules.len) catch
         return error.OutOfMemory;
@@ -492,17 +535,100 @@ pub fn loadManifestWithDigest(
             .expected_digest = parseSha256(mod.digest) orelse return error.CwasmHashInvalid,
         };
     }
-    const batch = aot_file_loader.loadManyFromDir(
+    const ParseContext = struct {
+        arena: std.mem.Allocator,
+        component: ?ctypes.Component = null,
+        failed: bool = false,
+
+        fn run(raw: *anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.component = component_loader.load(bytes, self.arena) catch {
+                self.failed = true;
+                return;
+            };
+        }
+    };
+    var parse_context: ParseContext = .{ .arena = arena.allocator() };
+    var extra: ?aot_file_loader.BatchExtraFile = if (open_component) |component_file|
+        aot_file_loader.BatchExtraFile.init(
+            component_file.io,
+            component_file.file,
+            component_file.initial_stat,
+            @constCast(expected_component_bytes),
+            component_digest,
+            allocator,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.CwasmReadFailed,
+        }
+    else
+        null;
+    defer if (extra) |*file| file.deinit();
+    if (extra) |*file| {
+        file.after_read_context = &parse_context;
+        file.after_read = ParseContext.run;
+    }
+    const FinishComponent = struct {
+        fn run(
+            file: *aot_file_loader.BatchExtraFile,
+            component_file: OpenComponentFile,
+            bytes: []const u8,
+            expected: [piece_digest.digest_length]u8,
+            alloc: std.mem.Allocator,
+            parse: *ParseContext,
+        ) LoadError!void {
+            if (file.remaining.load(.acquire) != 0) {
+                const actual = piece_digest.readFileInto(
+                    alloc,
+                    component_file.io,
+                    component_file.file,
+                    @constCast(bytes),
+                    0,
+                    8,
+                    true,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.FileChanged => return error.ComponentChanged,
+                    else => return error.ComponentReadFailed,
+                };
+                file.digest = actual.?;
+                file.remaining.store(0, .release);
+                const final_stat = component_file.file.stat(component_file.io) catch
+                    return error.ComponentReadFailed;
+                if (final_stat.size != component_file.initial_stat.size or
+                    final_stat.mtime.nanoseconds != component_file.initial_stat.mtime.nanoseconds)
+                    return error.ComponentChanged;
+            }
+            if (!std.mem.eql(u8, &file.digest, &expected))
+                return error.ManifestComponentMismatch;
+            if (parse.component == null and !parse.failed)
+                ParseContext.run(parse, bytes);
+        }
+    };
+
+    const batch = aot_file_loader.loadManyFromDirWithExtra(
         io,
         dir,
         batch_entries,
         allocator,
         8,
-    ) catch |err| switch (err) {
-        error.HashMismatch => return error.CwasmHashMismatch,
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound, error.FileTooLarge, error.FileChanged, error.ReadFailed => return error.CwasmReadFailed,
-        else => null,
+        if (extra) |*file| file else null,
+    ) catch |err| batch: {
+        if (extra) |*file|
+            try FinishComponent.run(
+                file,
+                open_component.?,
+                expected_component_bytes,
+                component_digest,
+                allocator,
+                &parse_context,
+            );
+        break :batch switch (err) {
+            error.HashMismatch => return error.CwasmHashMismatch,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound, error.FileTooLarge, error.FileChanged, error.ReadFailed => return error.CwasmReadFailed,
+            else => null,
+        };
     };
     if (batch) |modules| {
         defer allocator.free(modules);
@@ -539,8 +665,18 @@ pub fn loadManifestWithDigest(
     const pcs = allocator.alloc(core_backend.PrecompiledCore, parsed.modules.len) catch return error.OutOfMemory;
     errdefer allocator.free(pcs);
 
-    var loaded_component: ?ctypes.Component = null;
-    loaded_component = component_loader.load(expected_component_bytes, arena.allocator()) catch
+    var loaded_component: ?ctypes.Component = if (open_component != null) blk: {
+        try FinishComponent.run(
+            &extra.?,
+            open_component.?,
+            expected_component_bytes,
+            component_digest,
+            allocator,
+            &parse_context,
+        );
+        if (parse_context.failed) return error.ComponentParseFailed;
+        break :blk parse_context.component orelse return error.ComponentParseFailed;
+    } else component_loader.load(expected_component_bytes, arena.allocator()) catch
         return error.ComponentParseFailed;
     const live = &loaded_component.?;
 

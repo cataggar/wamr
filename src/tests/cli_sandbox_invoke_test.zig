@@ -844,6 +844,48 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         defer component_compile.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), component_compile.exit_code);
 
+        const missing_component = ".zig-cache/cli-stream-component-missing.wasm";
+        const missing_component_result = try runBin(testing.allocator, io, wamr_bin, &.{
+            "run",
+            "--precompiled-manifest",
+            manifest_path,
+            missing_component,
+        });
+        defer missing_component_result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), missing_component_result.exit_code);
+        try testing.expectEqualStrings(
+            "Error: '.zig-cache/cli-stream-component-missing.wasm' does not exist\n",
+            missing_component_result.stderr,
+        );
+
+        const empty_component = ".zig-cache/cli-empty-component.wasm";
+        const empty_manifest = ".zig-cache/cli-empty-component.cwasm.json";
+        defer cwd.deleteFile(io, empty_component) catch {};
+        defer cwd.deleteFile(io, empty_manifest) catch {};
+        try cwd.writeFile(io, .{
+            .sub_path = empty_component,
+            .data = &.{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 },
+        });
+        const empty_compile = try runBin(testing.allocator, io, wamrc_bin, &.{
+            "compile-component",
+            empty_component,
+            "-o",
+            empty_manifest,
+        });
+        defer empty_compile.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 0), empty_compile.exit_code);
+        const empty_result = try runBin(testing.allocator, io, wamr_bin, &.{
+            "run",
+            empty_component,
+        });
+        defer empty_result.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), empty_result.exit_code);
+        try testing.expectEqualStrings(
+            "Error: component has no AOT-compiled cores and `wamr run` is AOT-only.\n" ++
+                "  See issue #644.\n",
+            empty_result.stderr,
+        );
+
         const missing_manifest = ".zig-cache/cli-stream-manifest-missing.json";
         const missing_manifest_result = try runBin(testing.allocator, io, wamr_bin, &.{
             "serve",
