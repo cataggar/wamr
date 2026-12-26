@@ -18,6 +18,10 @@ const initializers = wamr.initializers;
 
 const TargetArch = passes.TargetArch;
 
+// As in `wamr`: a debug build would print the debug log of the compiler on the stderr
+// that `wamrc run` and `wamrc serve` share with the program they start.
+pub const std_options: std.Options = .{ .log_level = .info };
+
 const verify_mod = @import("verify.zig");
 const usage = @import("usage.zig");
 const jobs_option = @import("jobs_option.zig");
@@ -1096,8 +1100,9 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []cons
 }
 
 /// Shared tail for `wamrc run` / `wamrc serve` (#845): compile the input
-/// if its artifact is missing or stale, then spawn `wamr <verb>` with
-/// stdio inherited and propagate the exit code. `forward_args` are passed
+/// if its artifact is missing or stale, then run `wamr <verb>` in place of
+/// this process (spawned with stdio inherited and its exit code propagated
+/// where a process cannot be replaced). `forward_args` are passed
 /// verbatim to `wamr <verb>` *before* the module positional (they are
 /// `wamr`-side options, which stop at the first positional).
 fn compileAndSpawn(
@@ -1239,6 +1244,16 @@ fn compileAndSpawn(
         try child_argv.append(allocator, artifact_path);
     }
 
+    // `wamr` takes the place of this process, so that a signal for it, such as SIGTERM
+    // or SIGINT, reaches `wamr`, and the parent sees `wamr` end. Windows cannot replace
+    // a process.
+    switch (std.process.replace(io, .{ .argv = child_argv.items })) {
+        error.OperationUnsupported => {},
+        else => |err| {
+            std.debug.print("error: failed to start '{s}': {s}\n", .{ wamr_bin, @errorName(err) });
+            std.process.exit(1);
+        },
+    }
     var child = std.process.spawn(io, .{
         .argv = child_argv.items,
         .stdin = .inherit,
