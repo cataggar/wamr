@@ -671,3 +671,84 @@ test "AOT generic trampolines retain their owning pool" {
         try std.testing.expectEqual(@as(u64, 11), worker.value);
     }
 }
+
+const CodeMappings = struct { writable_code: bool = false, code: bool = false };
+
+/// Whether a mapping in `[start, end)` is executable, and whether one is also
+/// writable, after /proc/self/maps.
+fn linuxCodeMappings(contents: []u8, start: usize, end: usize) !CodeMappings {
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, "/proc/self/maps", .{}, 0);
+    defer _ = std.posix.system.close(fd);
+    var total: usize = 0;
+    while (total < contents.len) {
+        const amt = try std.posix.read(fd, contents[total..]);
+        if (amt == 0) break;
+        total += amt;
+    }
+    var found: CodeMappings = .{};
+    var lines = std.mem.tokenizeScalar(u8, contents[0..total], '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        const range = fields.next() orelse continue;
+        const perms = fields.next() orelse continue;
+        const dash = std.mem.indexOfScalar(u8, range, '-') orelse continue;
+        const low = std.fmt.parseUnsigned(usize, range[0..dash], 16) catch continue;
+        const high = std.fmt.parseUnsigned(usize, range[dash + 1 ..], 16) catch continue;
+        if (high <= start or low >= end or perms.len < 3 or perms[2] != 'x') continue;
+        found.code = true;
+        if (perms[1] == 'w') found.writable_code = true;
+    }
+    return found;
+}
+
+test "trampoline pages are written before use and are never writable and executable" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const Sig = host_trampolines.LoweredSig;
+    const Host = struct {
+        fn add(ctx: *anyopaque, _: *const Sig, _: u64, a1: u64, a2: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) callconv(.c) host_trampolines.DispatchResult {
+            const base: *const u64 = @ptrCast(@alignCast(ctx));
+            return .{ .status = 0, .value = base.* + a1 + a2 };
+        }
+        fn addWide(ctx: *anyopaque, _: *const Sig, _: u64, a1: u64, a2: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, a15: u64) callconv(.c) host_trampolines.DispatchResult {
+            const base: *const u64 = @ptrCast(@alignCast(ctx));
+            return .{ .status = 0, .value = base.* + a1 + a2 + a15 };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const maps_buffer = try allocator.alloc(u8, 1 << 20);
+    defer allocator.free(maps_buffer);
+    var pool = try host_trampolines.TrampolinePool.initWithCap(allocator, 500);
+    defer pool.deinit(allocator);
+    const start = @intFromPtr(pool.memory.ptr);
+    try std.testing.expect(!(try linuxCodeMappings(maps_buffer, start, start + pool.memory.len)).code);
+
+    // More slots than a page holds, in all four kinds of stub.
+    const narrow: Sig = .{ .param_types = &.{ .i64, .i64 }, .result_types = &.{.i64} };
+    const wide_params: [15]core_types.ValType = @splat(.i64);
+    const wide: Sig = .{ .param_types = &wide_params, .result_types = &.{.i64} };
+    var bases: [300]u64 = undefined;
+    var stubs: [300]host_trampolines.DirectSlot = undefined;
+    var dummy: usize = 0;
+    for (&bases, &stubs, 0..) |*base, *stub, i| {
+        base.* = 1000 * i;
+        stub.* = try pool.allocDirectCallbackSlot(base, if (i % 5 == 4) wide else narrow, Host.add, Host.addWide);
+        if (i % 3 == 0) _ = try pool.allocSlot(@ptrCast(&dummy), 0);
+        if (i % 50 == 0) _ = try pool.allocCrossInstanceSlot(@ptrCast(&dummy), wide);
+    }
+    const maps = try linuxCodeMappings(maps_buffer, start, start + pool.memory.len);
+    try std.testing.expect(maps.code);
+    try std.testing.expect(!maps.writable_code);
+
+    const Narrow = *const fn (u64, u64, u64) callconv(.c) u64;
+    const Wide = *const fn (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) callconv(.c) u64;
+    for (bases, stubs, 0..) |base, stub, i| {
+        if (i % 5 == 4) {
+            const f: Wide = @ptrCast(stub.stub);
+            try std.testing.expectEqual(base + 3 + 15, f(0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15));
+        } else {
+            const f: Narrow = @ptrCast(stub.stub);
+            try std.testing.expectEqual(base + 3, f(0, 1, 2));
+        }
+    }
+}

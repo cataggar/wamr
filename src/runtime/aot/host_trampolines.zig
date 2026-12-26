@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("../../platform/platform.zig");
+const stub_pages = @import("stub_pages.zig");
 const core_types = @import("../common/types.zig");
 const aot_runtime = @import("runtime.zig");
 const guestText = @import("../common/guest_text.zig").guestText;
@@ -32,8 +33,9 @@ pub const STUB_BYTES: usize = switch (builtin.cpu.arch) {
     .aarch64 => aarch64_wide_stub_bytes,
     else => 1,
 };
-/// Default per-`TrampolinePool` slot count. The pool memory cost is
-/// `cap * (@sizeOf(Slot) + STUB_BYTES)` plus page alignment.
+/// Default per-`TrampolinePool` slot count. A pool allocates
+/// `cap * @sizeOf(Slot)` and reserves four times `cap * STUB_BYTES` of
+/// address space, of which only the pages with stubs in use are written.
 ///
 /// Real-world measurements (instrumented `pool.next_slot` at the end
 /// of `instantiateWithOptions`):
@@ -315,7 +317,7 @@ fn trapGuest(packed_id: u64, kind: ?DispatchKind, err_name: ?[*:0]const u8) nore
         const kind_name = if (kind) |k| @tagName(k) else "unknown";
         const cause = if (err_name) |name| std.mem.span(name) else "unknown";
         if (std.mem.eql(u8, cause, "WasiExit")) aot_runtime.trapFromImport(.guest_exit);
-        if (aot_runtime.activeImport(stubAddress(packed_id))) |import| {
+        if (aot_runtime.activeImport(if (kind) |k| stubAddress(packed_id, k) else 0)) |import| {
             std.log.warn("[aot dispatch] import '{f}.{f}' failed, trapping: kind={s} err={s}", .{ guestText(import.module_name), guestText(import.field_name), kind_name, cause });
         } else {
             std.log.warn("[aot dispatch] function behind slot {d} failed, trapping: kind={s} err={s}", .{ @as(SlotId, @bitCast(packed_id)).slot, kind_name, cause });
@@ -449,8 +451,54 @@ const Registration = struct {
     mutex: platform.Mutex = .init,
     generation: u32 = 0,
     slots: ?[]const Slot = null,
-    /// Address of the stub for slot 0.
-    stubs: usize = 0,
+    layout: Layout = .{},
+};
+
+/// The dispatcher and the width of the stubs on a page. Every slot has a stub at the
+/// same place in each region, so a page is written whole, once, before any of its
+/// stubs runs, and a slot uses the stub in the region of its kind.
+const Region = enum(u2) {
+    generic,
+    generic_wide,
+    direct,
+    direct_wide,
+
+    const count = std.enums.values(Region).len;
+
+    fn of(kind: DispatchKind) Region {
+        return switch (kind) {
+            .canon_lower_aot_wide, .cross_instance_wide => .generic_wide,
+            .direct_callback => .direct,
+            .direct_callback_wide => .direct_wide,
+            else => .generic,
+        };
+    }
+
+    fn isWide(self: Region) bool {
+        return self == .generic_wide or self == .direct_wide;
+    }
+};
+
+const Layout = struct {
+    base: usize = 0,
+    page_len: usize = 1,
+    region_pages: usize = 0,
+
+    fn init(base: usize, page_len: usize, cap: u32) Layout {
+        return .{ .base = base, .page_len = page_len, .region_pages = std.math.divCeil(usize, cap, page_len / STUB_BYTES) catch unreachable };
+    }
+
+    fn perPage(self: Layout) usize {
+        return self.page_len / STUB_BYTES;
+    }
+
+    fn page(self: Layout, region: Region, slot: usize) usize {
+        return @as(usize, @backingInt(region)) * self.region_pages + slot / self.perPage();
+    }
+
+    fn address(self: Layout, region: Region, slot: usize) usize {
+        return self.base + self.page(region, slot) * self.page_len + slot % self.perPage() * STUB_BYTES;
+    }
 };
 var g_pools: [4096]Registration = @splat(.{});
 
@@ -466,13 +514,13 @@ fn lookupSlot(packed_id: u64) error{ NoActivePool, SlotOutOfRange }!Slot {
     return if (id.slot < slots.len) slots[id.slot] else error.SlotOutOfRange;
 }
 
-fn stubAddress(packed_id: u64) usize {
+fn stubAddress(packed_id: u64, kind: DispatchKind) usize {
     const id: SlotId = @bitCast(packed_id);
     if (id.pool_id == 0 or id.pool_id > g_pools.len) return 0;
     const reg = &g_pools[id.pool_id - 1];
     reg.mutex.lock();
     defer reg.mutex.unlock();
-    return if (reg.generation == id.generation) reg.stubs + @as(usize, id.slot) * STUB_BYTES else 0;
+    return if (reg.generation == id.generation) reg.layout.address(Region.of(kind), id.slot) else 0;
 }
 
 pub const DirectSlot = struct {
@@ -553,7 +601,13 @@ pub fn directDispatcherWide(
 }
 
 pub const TrampolinePool = struct {
+    /// The pages of all regions, reserved at once and written by `installStub`.
     memory: []align(page_size) u8,
+    page_len: usize,
+    layout: Layout,
+    /// The last page of each region that is written. Slots are only added, so a
+    /// region needs its pages in order and never one before its last.
+    written_pages: [Region.count]?usize = @splat(null),
     slots: []Slot,
     /// Per-pool slot cap. Snapshot of `current_max_slots` at `init`
     /// time, clamped to `MAX_SLOTS_HARD`. Used by `allocSlot*`
@@ -581,25 +635,11 @@ pub const TrampolinePool = struct {
     pool_id: u16 = 0,
     allocation_mutex: platform.Mutex = .init,
 
-    // Whether RWX trampoline pages are supported on the build target.
-    // Gated at comptime so the `std.posix.mmap` call below is not analysed
-    // on Windows / unsupported arches — that previously forced an explicit
-    // `linkLibC` on every binary reachable from `TrampolinePool.init`
-    // (broke `wamr.exe` Windows build under #662 Phase C, where the lazy
-    // pool ctor became reachable from the CLI).
-    //
-    // macOS aarch64 (Apple Silicon) IS supported: it forbids a plain RWX
-    // `mmap`, but the region can be mapped `MAP_JIT` and written under
-    // per-thread `pthread_jit_write_protect_np` toggling (see
-    // `platform.jitWriteProtect`). Required so cross-instance / canon-lower
-    // thunks resolve on Apple Silicon instead of trap-stubbing and then
-    // segfaulting (the wasi:http component path).
-    //
-    // Windows x86-64 IS supported (#831 follow-up): `std.posix.mmap` is
-    // POSIX-only, so the pool routes its RWX page allocation through the
-    // platform layer's NT-API `platform.mmap` (PAGE_EXECUTE_READWRITE)
-    // instead — see `initWithCap`. The stub uses the Win64 ABI encoder
-    // (`encodeWin64Stub`). aarch64-windows is not wired yet.
+    // Targets with a stub encoder. The pages come from `stub_pages`: reserved
+    // without access and written one at a time, then executable and read-only;
+    // macOS on arm64 maps them MAP_JIT and writes under per-thread write
+    // protection. Windows x86-64 uses the Win64 encoder (`encodeWin64Stub`);
+    // aarch64-windows is not wired yet.
     const supports_pool: bool = blk: {
         if (builtin.os.tag == .windows) break :blk builtin.cpu.arch == .x86_64;
         if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) break :blk false;
@@ -620,43 +660,13 @@ pub const TrampolinePool = struct {
         const slots = try allocator.alloc(Slot, cap);
         errdefer allocator.free(slots);
 
-        const map_len = std.mem.alignForward(usize, @as(usize, cap) * STUB_BYTES, page_size);
-        const memory: []align(page_size) u8 = if (comptime is_windows) win: {
-            // Windows: `std.posix.mmap` is POSIX-only (and pulls in libc),
-            // so allocate the RWX region through the platform layer's
-            // NT-API mapping, which commits PAGE_EXECUTE_READWRITE pages.
-            const ptr = platform.mmap(
-                null,
-                map_len,
-                .{ .read = true, .write = true, .exec = true },
-                .{},
-            ) orelse return error.OutOfMemory;
-            // NtAllocateVirtualMemory hands back page-aligned memory.
-            break :win @as([*]align(page_size) u8, @alignCast(ptr))[0..map_len];
-        } else posix: {
-            // macOS aarch64 needs MAP_JIT; the field only exists on darwin so
-            // build the flags via a comptime branch to stay portable.
-            const map_flags: std.posix.MAP = if (comptime platform.macos_jit)
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }
-            else
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
-            break :posix try std.posix.mmap(
-                null,
-                map_len,
-                .{ .READ = true, .WRITE = true, .EXEC = true },
-                map_flags,
-                -1,
-                0,
-            );
-        };
-        // Under MAP_JIT the region starts execute-protected for this
-        // thread; flip it writable to zero-fill, then back to executable.
-        platform.jitWriteProtect(false);
-        @memset(memory, 0);
-        platform.jitWriteProtect(true);
-
+        const page_len = std.heap.pageSize();
+        const layout: Layout = .init(0, page_len, cap);
+        const pages = try stub_pages.Pages.reserve(Region.count * layout.region_pages);
         return .{
-            .memory = memory,
+            .memory = pages.memory,
+            .page_len = pages.page_len,
+            .layout = .init(@intFromPtr(pages.memory.ptr), page_len, cap),
             .slots = slots,
             .cap = cap,
         };
@@ -702,7 +712,7 @@ pub const TrampolinePool = struct {
                 if (reg.slots != null or reg.generation == std.math.maxInt(u32)) continue;
                 reg.generation += 1;
                 reg.slots = self.slots[0..0];
-                reg.stubs = @intFromPtr(self.memory.ptr);
+                reg.layout = self.layout;
                 self.pool_id = @intCast(i + 1);
                 break;
             } else return error.OutOfTrampolineSlots;
@@ -750,12 +760,9 @@ pub const TrampolinePool = struct {
         const slot = try self.reserveRegisteredSlot();
         self.slots[slot] = entry;
         self.slots[slot].lowered_sig.slot = slot;
-        const wide = switch (entry.dispatch_kind) {
-            .cross_instance_wide, .canon_lower_aot_wide => true,
-            else => false,
-        };
-        self.installStub(slot, wide, if (wide) @intFromPtr(&genericDispatcherWide) else @intFromPtr(&genericDispatcher));
-        return @ptrFromInt(@intFromPtr(self.stubPtr(slot)));
+        const region = Region.of(entry.dispatch_kind);
+        std.debug.assert(region == .generic or region == .generic_wide);
+        return @ptrFromInt(try self.installStub(slot, region, if (region.isWide()) @intFromPtr(&genericDispatcherWide) else @intFromPtr(&genericDispatcher)));
     }
 
     pub fn allocSlotWithCtx(self: *TrampolinePool, ctx: *anyopaque, lowered_sig: LoweredSig) !StubFn {
@@ -851,7 +858,7 @@ pub const TrampolinePool = struct {
         lowered_sig: LoweredSig,
         direct_fn: DirectCallback,
         wide_fn: DirectCallbackWide,
-    ) error{ OutOfTrampolineSlots, SignatureTooWide }!DirectSlot {
+    ) error{ OutOfTrampolineSlots, SignatureTooWide, OutOfMemory }!DirectSlot {
         const effective_args = lowered_sig.param_types.len + @intFromBool(lowered_sig.has_retptr);
         if (effective_args > 15 or lowered_sig.result_types.len > 16) {
             return error.SignatureTooWide;
@@ -871,9 +878,10 @@ pub const TrampolinePool = struct {
             .direct_wide_fn = wide_fn,
         };
         self.slots[slot].lowered_sig.slot = slot;
-        self.installStub(slot, needs_wide, if (needs_wide) @intFromPtr(&directDispatcherWide) else @intFromPtr(&directDispatcher));
+        const region: Region = if (needs_wide) .direct_wide else .direct;
         return .{
-            .stub = @ptrFromInt(@intFromPtr(self.stubPtr(slot))),
+            .stub = @ptrFromInt(self.installStub(slot, region, if (needs_wide) @intFromPtr(&directDispatcherWide) else @intFromPtr(&directDispatcher)) catch
+                return error.OutOfMemory),
             .slot = slot,
         };
     }
@@ -893,36 +901,47 @@ pub const TrampolinePool = struct {
             self.* = undefined;
             return;
         }
-        if (comptime is_windows) {
-            platform.munmap(self.memory.ptr, self.memory.len);
-        } else {
-            std.posix.munmap(self.memory);
-        }
+        var pages: stub_pages.Pages = .{ .memory = self.memory, .page_len = self.page_len };
+        pages.release();
         allocator.free(self.slots);
         self.allocation_mutex.unlock();
         self.* = undefined;
     }
 
-    fn stubPtr(self: *TrampolinePool, slot: u32) [*]u8 {
-        return self.memory.ptr + (@as(usize, slot) * STUB_BYTES);
-    }
+    /// Publish `slot` and return the address of its stub in `region`, whose
+    /// stubs call `dispatcher`. The page with the stub is written the first
+    /// time a slot of the region needs it, with the stubs of all its slots.
+    fn installStub(self: *TrampolinePool, slot: u32, region: Region, dispatcher: usize) stub_pages.Error!usize {
+        const page = self.layout.page(region, slot);
+        const written = &self.written_pages[@backingInt(region)];
+        if (written.* != page) {
+            std.debug.assert(written.* == null or written.*.? < page);
+            const Page = struct {
+                pool: *const TrampolinePool,
+                first_slot: usize,
+                wide: bool,
+                dispatcher: usize,
 
-    fn stubBytes(self: *TrampolinePool, slot: u32) []u8 {
-        const start = @as(usize, slot) * STUB_BYTES;
-        return self.memory[start .. start + STUB_BYTES];
-    }
-
-    /// Write the arch-specific shim for `slot` into the pool's
-    /// executable memory and flush the icache. On macOS aarch64 the
-    /// MAP_JIT region is flipped writable for the write and back to
-    /// executable afterward (`platform.jitWriteProtect`); a no-op
-    /// elsewhere.
-    fn installStub(self: *TrampolinePool, slot: u32, is_wide: bool, dispatcher: usize) void {
-        platform.jitWriteProtect(false);
-        writeStub(self.stubBytes(slot), self.packedSlot(@intCast(slot)), is_wide, dispatcher);
-        platform.jitWriteProtect(true);
-        platform.icacheFlush(self.stubPtr(slot), STUB_BYTES);
+                fn write(p: @This(), bytes: []u8) void {
+                    @memset(bytes, if (builtin.cpu.arch == .x86_64) 0xCC else 0);
+                    for (0..p.pool.layout.perPage()) |i| {
+                        const s = p.first_slot + i;
+                        if (s >= p.pool.cap) break;
+                        writeStub(bytes[i * STUB_BYTES ..][0..STUB_BYTES], p.pool.packedSlot(@intCast(s)), p.wide, p.dispatcher);
+                    }
+                }
+            };
+            var pages: stub_pages.Pages = .{ .memory = self.memory, .page_len = self.page_len };
+            try pages.seal(page, Page{
+                .pool = self,
+                .first_slot = slot - slot % self.layout.perPage(),
+                .wide = region.isWide(),
+                .dispatcher = dispatcher,
+            }, Page.write);
+            written.* = page;
+        }
         self.publishSlot();
+        return self.layout.address(region, slot);
     }
 };
 
@@ -1484,7 +1503,7 @@ test "#691: x86_64 stub keeps SysV 16-byte stack alignment at dispatcher entry" 
     if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     if (builtin.os.tag == .windows or builtin.os.tag == .macos) return error.SkipZigTest;
 
-    // Allocate one RWX page for a hand-written stub that targets
+    // Map a hand-written stub that targets
     // `alignmentRecorder` (instead of `genericDispatcher`). The recorder
     // captures rsp at entry and returns; we then assert SysV's
     // `(rsp+8) % 16 == 0` invariant — equivalent to `rsp % 16 == 8` —
@@ -1492,22 +1511,19 @@ test "#691: x86_64 stub keeps SysV 16-byte stack alignment at dispatcher entry" 
     // introduced by #690 left rsp at 0 mod 16 at the dispatcher, which
     // faulted the first 16-aligned op inside `callFuncScalar` (e.g.
     // `SmpAllocator.alloc` via vtable) on cross-instance calls.
-    const memory = try std.posix.mmap(
-        null,
-        page_size,
-        .{ .READ = true, .WRITE = true, .EXEC = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-        -1,
-        0,
-    );
-    defer std.posix.munmap(memory);
-    @memset(memory, 0);
-
-    encodeX8664Stub(memory[0..STUB_BYTES], 0, @intFromPtr(&alignmentRecorder));
+    var pages = try stub_pages.Pages.reserve(1);
+    defer pages.release();
+    const Page = struct {
+        fn write(_: void, bytes: []u8) void {
+            @memset(bytes, 0);
+            encodeX8664Stub(bytes[0..STUB_BYTES], 0, @intFromPtr(&alignmentRecorder));
+        }
+    };
+    try pages.seal(0, {}, Page.write);
 
     alignment_captured_rsp = 0;
     const Stub = *const fn (u64, u64, u64, u64, u64, u64, u64, u64, u64) callconv(.c) u64;
-    const stub: Stub = @ptrCast(memory.ptr);
+    const stub: Stub = @ptrCast(pages.memory.ptr);
     _ = stub(1, 2, 3, 4, 5, 6, 7, 8, 9);
 
     try std.testing.expect(alignment_captured_rsp != 0);
