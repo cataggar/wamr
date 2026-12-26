@@ -13,6 +13,7 @@ const ctypes = @import("types.zig");
 const core_types = @import("../runtime/common/types.zig");
 const leb128_mod = @import("../shared/utils/leb128.zig");
 const resource_types = @import("resource_types.zig");
+const type_nesting = @import("type_nesting.zig");
 
 pub const LoadError = error{
     InvalidMagic,
@@ -25,6 +26,8 @@ pub const LoadError = error{
     OutOfMemory,
     Overflow,
     InvalidUtf8,
+    TypeNestingTooDeep,
+    ComponentNestingTooDeep,
 };
 
 /// A streaming reader over the component binary.
@@ -113,8 +116,23 @@ const SectionId = enum(u8) {
     value = 12,
 };
 
+const max_component_nesting = 100; // each level is a frame of `loadNested`, which loads nested components last to keep it small
+
 /// Load a WebAssembly Component from binary data.
 pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Component {
+    var component: ctypes.Component = undefined;
+    try loadNested(&component, data, allocator, 0);
+    return component;
+}
+
+fn loadNested(component: *ctypes.Component, data: []const u8, allocator: std.mem.Allocator, nesting: u32) LoadError!void {
+    var nested: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer nested.deinit(allocator);
+    component.* = try loadOne(data, allocator, nesting, &nested);
+    for (component.components, nested.items) |child, child_data| try loadNested(child, child_data, allocator, nesting + 1);
+}
+
+fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested: *std.ArrayListUnmanaged([]const u8)) LoadError!ctypes.Component {
     var reader = BinaryReader{ .data = data };
 
     // Validate preamble
@@ -166,12 +184,8 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
             return error.InvalidSectionId;
 
         switch (section_id) {
-            .custom => {
-                // Skip custom sections
-                reader.pos = section_start + section_size;
-            },
+            .custom, .value => reader.pos = section_start + section_size, // values are a gated feature
             .core_module => {
-                // The core module is stored as raw bytes (nested module binary)
                 const module_data = reader.data[section_start .. section_start + section_size];
                 try core_modules.append(allocator, .{ .data = module_data });
                 reader.pos = section_start + section_size;
@@ -191,11 +205,9 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                 }
             },
             .component => {
-                // Nested component — recursively parse
-                const comp_data = reader.data[section_start .. section_start + section_size];
-                const child = try allocator.create(ctypes.Component);
-                child.* = try load(comp_data, allocator);
-                try components.append(allocator, child);
+                if (nesting == max_component_nesting) return error.ComponentNestingTooDeep;
+                try components.append(allocator, try allocator.create(ctypes.Component));
+                try nested.append(allocator, reader.data[section_start .. section_start + section_size]);
                 reader.pos = section_start + section_size;
             },
             .instance => {
@@ -318,14 +330,8 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
                     };
                 }
             },
-            .value => {
-                // Value definitions — skip for now (gated feature)
-                reader.pos = section_start + section_size;
-            },
         }
-        // Defensive: every typed-section parser above should have consumed
-        // exactly `section_size` bytes. If a bug causes under- or over-read
-        // we'd otherwise misalign the next section header.
+        // Every parser above must consume exactly `section_size` bytes, or the next header is misread.
         if (reader.pos != section_start + section_size) return error.InvalidSectionSize;
     }
 
@@ -364,6 +370,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
         .comp_instance_indexspace = try comp_instance_indexspace.toOwnedSlice(allocator),
         .alias_type_slot = try alias_type_slot.toOwnedSlice(allocator),
     };
+    try type_nesting.check(allocator, &component, type_sources.items);
     component.resource_ids = try resource_types.collect(allocator, type_sources.items, &component);
     return component;
 }
@@ -660,14 +667,8 @@ fn materializeInnerType(
 
     const td = slots.concrete[cidx].?;
 
-    // Reserve a parent slot before recursing so self/mutually-recursive
-    // references resolve to this same position.
-    const local: u32 = @intCast(type_defs.items.len);
-    try type_defs.append(allocator, td);
-    const pos: u32 = @intCast(type_indexspace.items.len);
-    try type_indexspace.append(allocator, local);
-    try memo.put(allocator, cidx, pos);
-
+    // The types it refers to come first, as in a component (`type_nesting` relies on it). Types do
+    // not refer to themselves; a cycle ends at the depth limit.
     const remapped = (try remapInstanceBodyTypeDef(
         allocator,
         slots,
@@ -677,7 +678,10 @@ fn materializeInnerType(
         memo,
         depth,
     )) orelse return null;
-    type_defs.items[local] = remapped;
+    const pos: u32 = @intCast(type_indexspace.items.len);
+    try type_indexspace.append(allocator, @intCast(type_defs.items.len));
+    try type_defs.append(allocator, remapped);
+    try memo.put(allocator, cidx, pos);
     return pos;
 }
 
@@ -848,7 +852,7 @@ fn isDirectForbiddenMapValue(vt: ctypes.ValType) bool {
     };
 }
 
-const max_type_nesting_depth: u32 = 64;
+const max_type_nesting_depth: u32 = type_nesting.max_depth;
 
 /// A resolved type definition together with the scope in which its own
 /// inner type indices live (so `.outer` aliases resolve their inner fields
@@ -886,7 +890,7 @@ fn validateMapKeyValType(
     vt: ctypes.ValType,
     depth: u32,
 ) LoadError!void {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
     switch (vt) {
         .bool, .s8, .u8, .s16, .u16, .s32, .u32, .s64, .u64, .char, .string => return,
         .type_idx => |idx| {
@@ -915,7 +919,7 @@ fn valTypeContainsForbiddenMapValue(
     vt: ctypes.ValType,
     depth: u32,
 ) LoadError!ForbiddenCheck {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
     return switch (vt) {
         .own, .borrow, .future, .stream, .error_context => .{ .forbidden = true, .max_subdepth = 0 },
         .record, .variant, .list, .map, .tuple, .flags, .enum_, .option, .result, .type_idx => blk: {
@@ -937,7 +941,7 @@ fn valTypeContainsForbiddenMapValue(
                 1 => return error.InvalidEncoding,
                 2 => {
                     const cached_sub: u32 = ref.scope.memo_depth[ref.def_idx];
-                    if (depth + cached_sub > max_type_nesting_depth) return error.InvalidEncoding;
+                    if (depth + cached_sub > max_type_nesting_depth) return error.TypeNestingTooDeep;
                     break :blk .{ .forbidden = false, .max_subdepth = cached_sub };
                 },
                 3 => break :blk .{ .forbidden = true, .max_subdepth = 0 },
@@ -963,7 +967,7 @@ fn typeDefContainsForbiddenMapValue(
     td: ctypes.TypeDef,
     depth: u32,
 ) LoadError!ForbiddenCheck {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
     return switch (td) {
         .val => |v| valTypeContainsForbiddenMapValue(scope, v, depth + 1),
         .record => |r| blk: {
@@ -1031,7 +1035,7 @@ fn validateMapScope(
     allocator: std.mem.Allocator,
     depth: u32,
 ) LoadError!void {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
     for (scope.type_defs) |td| {
         switch (td) {
             .map => |m| {
@@ -1052,7 +1056,7 @@ fn validateMapTypeDefs(
     allocator: std.mem.Allocator,
     depth: u32,
 ) LoadError!void {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
 
     const memo_state: []u8 = if (type_defs.len > 0) try allocator.alloc(u8, type_defs.len) else &.{};
     defer if (memo_state.len > 0) allocator.free(memo_state);
@@ -1105,21 +1109,13 @@ fn resolveOuterTypeSlot(
     return target_scope.slots[idx];
 }
 
-fn validateMapInDecls(
-    decls: []const ctypes.Decl,
-    allocator: std.mem.Allocator,
-    depth: u32,
-) LoadError!void {
-    return validateMapInDeclsScoped(decls, null, allocator, depth);
-}
-
 fn validateMapInDeclsScoped(
     decls: []const ctypes.Decl,
     parent: ?*const MapTypeScope,
     allocator: std.mem.Allocator,
     depth: u32,
 ) LoadError!void {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
 
     var local_defs: std.ArrayListUnmanaged(ctypes.TypeDef) = .empty;
     defer local_defs.deinit(allocator);
@@ -1150,12 +1146,19 @@ fn validateMapInDeclsScoped(
         .memo_depth = memo_depth,
         .key_visiting = key_visiting,
     };
+    try appendMapDeclSlots(&local_slots, decls, &scope, allocator);
+    scope.slots = local_slots.items;
+    try validateMapScope(&scope, allocator, depth);
+}
 
+/// Apart from `validateMapInDeclsScoped` to keep the frames of its recursion small.
+fn appendMapDeclSlots(local_slots: *std.ArrayListUnmanaged(?ScopedTypeRef), decls: []const ctypes.Decl, scope: *const MapTypeScope, allocator: std.mem.Allocator) LoadError!void {
+    const parent = scope.parent;
     var def_cursor: u32 = 0;
     for (decls) |d| {
         switch (d) {
             .type => {
-                try local_slots.append(allocator, .{ .scope = &scope, .def_idx = def_cursor });
+                try local_slots.append(allocator, .{ .scope = scope, .def_idx = def_cursor });
                 def_cursor += 1;
             },
             .alias => |al| {
@@ -1187,8 +1190,6 @@ fn validateMapInDeclsScoped(
             .core_type => {},
         }
     }
-    scope.slots = local_slots.items;
-    try validateMapScope(&scope, allocator, depth);
 }
 
 fn isPrimitiveValType(vt: ctypes.ValType) bool {
@@ -1528,16 +1529,28 @@ fn parseTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!c
 }
 
 fn parseTypeDefDepth(reader: *BinaryReader, allocator: std.mem.Allocator, depth: u32) LoadError!ctypes.TypeDef {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
     const tag = try reader.peekByte();
     return switch (tag) {
-        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x63, 0x3F, 0x40, 0x41, 0x42, 0x43 => parseCompoundTypeDefDepth(reader, allocator, depth),
+        0x41, 0x42 => parseDeclsDepth(reader, allocator, depth),
+        0x72, 0x71, 0x70, 0x6F, 0x6E, 0x6D, 0x6B, 0x6A, 0x63, 0x3F, 0x40, 0x43 => parseCompoundTypeDef(reader, allocator),
         else => .{ .val = try readValType(reader) },
     };
 }
 
-fn parseCompoundTypeDefDepth(reader: *BinaryReader, allocator: std.mem.Allocator, depth: u32) LoadError!ctypes.TypeDef {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+/// A component (0x41) or instance (0x42) type, apart to keep the frames of the recursion small.
+fn parseDeclsDepth(reader: *BinaryReader, allocator: std.mem.Allocator, depth: u32) LoadError!ctypes.TypeDef {
+    const scope: DeclScope = if (try reader.readByte() == 0x41) .component_type else .instance_type;
+    if (depth >= max_type_nesting_depth) return error.TypeNestingTooDeep;
+    const count = try reader.readU32();
+    if (count > reader.data.len - reader.pos) return error.InvalidEncoding;
+    const decls = try allocator.alloc(ctypes.Decl, count);
+    errdefer allocator.free(decls);
+    for (decls) |*d| d.* = try parseDeclDepth(reader, allocator, scope, depth + 1);
+    return if (scope == .component_type) .{ .component = .{ .decls = decls } } else .{ .instance = .{ .decls = decls } };
+}
+
+fn parseCompoundTypeDef(reader: *BinaryReader, allocator: std.mem.Allocator) LoadError!ctypes.TypeDef {
     const tag = try reader.readByte();
     return switch (tag) {
         // Defined types
@@ -1645,24 +1658,6 @@ fn parseCompoundTypeDefDepth(reader: *BinaryReader, allocator: std.mem.Allocator
             };
             break :blk .{ .func = .{ .params = params, .results = results, .is_async = is_async } };
         },
-        0x41 => blk: {
-            // component type
-            const count = try reader.readU32();
-            if (count > reader.data.len - reader.pos) return error.InvalidEncoding;
-            const decls = try allocator.alloc(ctypes.Decl, count);
-            errdefer allocator.free(decls);
-            for (decls) |*d| d.* = try parseDeclDepth(reader, allocator, .component_type, depth + 1);
-            break :blk .{ .component = .{ .decls = decls } };
-        },
-        0x42 => blk: {
-            // instance type
-            const count = try reader.readU32();
-            if (count > reader.data.len - reader.pos) return error.InvalidEncoding;
-            const decls = try allocator.alloc(ctypes.Decl, count);
-            errdefer allocator.free(decls);
-            for (decls) |*d| d.* = try parseDeclDepth(reader, allocator, .instance_type, depth + 1);
-            break :blk .{ .instance = .{ .decls = decls } };
-        },
         else => error.InvalidEncoding,
     };
 }
@@ -1679,7 +1674,7 @@ fn parseDeclDepth(
     scope: DeclScope,
     depth: u32,
 ) LoadError!ctypes.Decl {
-    if (depth > max_type_nesting_depth) return error.InvalidEncoding;
+    if (depth > max_type_nesting_depth) return error.TypeNestingTooDeep;
     const tag = try reader.readByte();
     return switch (tag) {
         0x00 => .{ .core_type = try parseCoreType(reader, allocator) },
@@ -3078,7 +3073,7 @@ test "loader: deeply nested component/instance types reject cleanly without stac
         if (len == 0) break;
     }
     try bytes.appendSlice(a, body.items);
-    try std.testing.expectError(error.InvalidEncoding, load(bytes.items, a));
+    try std.testing.expectError(error.TypeNestingTooDeep, load(bytes.items, a));
 }
 
 test "validateMap: rejects invalid map past 512 decls in nested instance type" {
@@ -3091,7 +3086,7 @@ test "validateMap: rejects invalid map past 512 decls in nested instance type" {
         d.* = .{ .type = .{ .val = .u32 } };
     }
     decls[total_decls - 1] = .{ .type = .{ .map = .{ .key = .f32, .value = .u32 } } };
-    try std.testing.expectError(error.InvalidEncoding, validateMapInDecls(decls, a, 0));
+    try std.testing.expectError(error.InvalidEncoding, validateMapInDeclsScoped(decls, null, a, 0));
 }
 
 test "readExternName: rejects attribute count > 3 before allocation" {
@@ -3170,5 +3165,5 @@ test "validateMap: rejects abstract imported type used as map key" {
         .{ .import = .{ .name = "k", .desc = .{ .type = .sub_resource } } },
         .{ .type = .{ .map = .{ .key = .{ .type_idx = 0 }, .value = .u32 } } },
     };
-    try std.testing.expectError(error.InvalidEncoding, validateMapInDecls(&decls, a, 0));
+    try std.testing.expectError(error.InvalidEncoding, validateMapInDeclsScoped(&decls, null, a, 0));
 }

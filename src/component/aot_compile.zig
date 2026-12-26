@@ -51,6 +51,8 @@ pub const JitTier = jit_tiering.JitTier;
 
 pub const PrecompileError = control.Error || error{
     InvalidComponent,
+    TypeNestingTooDeep,
+    ComponentNestingTooDeep,
     CoreCompileFailed,
     WriteFailed,
     OutOfMemory,
@@ -64,6 +66,14 @@ pub const PrecompileError = control.Error || error{
     UnsupportedNativeFeature,
     UnsupportedOptions,
 };
+
+/// Keep the reason when the loader refuses a component that nests too deeply.
+fn invalidComponent(err: component_loader.LoadError) PrecompileError {
+    return switch (err) {
+        error.TypeNestingTooDeep, error.ComponentNestingTooDeep, error.OutOfMemory => |e| e,
+        else => error.InvalidComponent,
+    };
+}
 
 /// Surface the IR verifier's diagnostic detail to stderr when a
 /// per-pass verify check trips inside `precompileComponent`. The
@@ -1048,8 +1058,8 @@ pub fn precompileComponent(
     {
         var load_arena = std.heap.ArenaAllocator.init(allocator);
         defer load_arena.deinit();
-        const component = component_loader.load(component_bytes, load_arena.allocator()) catch
-            return error.InvalidComponent;
+        const component = component_loader.load(component_bytes, load_arena.allocator()) catch |err|
+            return invalidComponent(err);
         const Walker = struct {
             fn walk(
                 comp: *const ctypes.Component,
@@ -1446,8 +1456,8 @@ pub fn precompileComponentInMemoryCached(
     {
         var load_arena = std.heap.ArenaAllocator.init(allocator);
         defer load_arena.deinit();
-        const component = component_loader.load(component_bytes, load_arena.allocator()) catch
-            return error.InvalidComponent;
+        const component = component_loader.load(component_bytes, load_arena.allocator()) catch |err|
+            return invalidComponent(err);
         const Walker = struct {
             fn walk(
                 comp: *const ctypes.Component,
