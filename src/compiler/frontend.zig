@@ -1235,7 +1235,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .f32_load,
             .f64_load,
             => {
-                const memarg = try frontend_index.readMemArg(code, &ip);
+                const memarg = frontend_index.readMemArg(code, &ip);
                 const base = safePop(&vreg_stack);
                 const addr = try indices.address(memarg.memory_idx, base, memarg.offset);
                 const dest = ir_func.newVReg();
@@ -1275,7 +1275,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .f32_store,
             .f64_store,
             => {
-                const memarg = try frontend_index.readMemArg(code, &ip);
+                const memarg = frontend_index.readMemArg(code, &ip);
                 const val = safePop(&vreg_stack);
                 const base = safePop(&vreg_stack);
                 const addr = try indices.address(memarg.memory_idx, base, memarg.offset);
@@ -1507,13 +1507,13 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 dead_code = true;
             },
             .memory_size => {
-                const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                const memory_idx = frontend_index.readMemoryIndex(code, &ip);
                 const dest = ir_func.newVReg();
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_size = memory_idx }, .dest = dest, .type = .i32 });
                 try vreg_stack.append(allocator, try indices.memorySize(memory_idx, dest));
             },
             .memory_grow => {
-                const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                const memory_idx = frontend_index.readMemoryIndex(code, &ip);
                 const pages = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
                 const dest = ir_func.newVReg();
                 try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_grow = .{ .pages = pages, .memory_idx = memory_idx } }, .dest = dest, .type = .i32 });
@@ -1812,8 +1812,8 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         try vreg_stack.append(allocator, dest);
                     },
                     .memory_copy => {
-                        const dst_memory_idx = try frontend_index.readMemoryIndex(code, &ip);
-                        const src_memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                        const dst_memory_idx = frontend_index.readMemoryIndex(code, &ip);
+                        const src_memory_idx = frontend_index.readMemoryIndex(code, &ip);
                         const len = try indices.memoryCopyLength(dst_memory_idx, src_memory_idx, safePop(&vreg_stack));
                         const src = try indices.memoryIndex(src_memory_idx, safePop(&vreg_stack));
                         const dst = try indices.memoryIndex(dst_memory_idx, safePop(&vreg_stack));
@@ -1826,7 +1826,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         } } });
                     },
                     .memory_fill => {
-                        const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                        const memory_idx = frontend_index.readMemoryIndex(code, &ip);
                         const len = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
                         const val = safePop(&vreg_stack);
                         const dst = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
@@ -1834,7 +1834,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
                     .memory_init => {
                         const seg_idx = readU32(code, &ip);
-                        const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                        const memory_idx = frontend_index.readMemoryIndex(code, &ip);
                         const len = safePop(&vreg_stack);
                         const src = safePop(&vreg_stack);
                         const dst = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
@@ -1899,7 +1899,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
 
                     .memory_atomic_notify => {
-                        const memarg = try frontend_index.readMemArg(code, &ip);
+                        const memarg = frontend_index.readMemArg(code, &ip);
                         const count = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
                         const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
@@ -1909,7 +1909,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
 
                     .memory_atomic_wait32, .memory_atomic_wait64 => {
-                        const memarg = try frontend_index.readMemArg(code, &ip);
+                        const memarg = frontend_index.readMemArg(code, &ip);
                         const timeout = safePop(&vreg_stack);
                         const expected = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
@@ -1932,7 +1932,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_load16_u,
                     .i64_atomic_load32_u,
                     => {
-                        const memarg = try frontend_index.readMemArg(code, &ip);
+                        const memarg = frontend_index.readMemArg(code, &ip);
                         const base = safePop(&vreg_stack);
                         const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
                         const dest = ir_func.newVReg();
@@ -1960,7 +1960,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_store16,
                     .i64_atomic_store32,
                     => {
-                        const memarg = try frontend_index.readMemArg(code, &ip);
+                        const memarg = frontend_index.readMemArg(code, &ip);
                         const val = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
                         const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
@@ -2018,7 +2018,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_rmw16_xchg_u,
                     .i64_atomic_rmw32_xchg_u,
                     => {
-                        const memarg = try frontend_index.readMemArg(code, &ip);
+                        const memarg = frontend_index.readMemArg(code, &ip);
                         const val = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
                         const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
@@ -2056,7 +2056,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_rmw16_cmpxchg_u,
                     .i64_atomic_rmw32_cmpxchg_u,
                     => {
-                        const memarg = try frontend_index.readMemArg(code, &ip);
+                        const memarg = frontend_index.readMemArg(code, &ip);
                         const replacement = safePop(&vreg_stack);
                         const expected = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
@@ -2927,7 +2927,7 @@ test "lower rejects out-of-range global indices" {
     try std.testing.expectError(error.InvalidBytecode, lowerModule(&wasm_module, allocator));
 }
 
-test "accesses to a second memory are refused" {
+test "accesses to a second memory carry its index into IR" {
     const func_type = types.FuncType{ .params = &.{}, .results = &.{} };
     const memory = types.MemoryType{ .limits = .{ .min = 1, .max = null } };
     const bodies = [_][]const u8{
@@ -2942,8 +2942,6 @@ test "accesses to a second memory are refused" {
         "\x41\x00\xFE\x10\x42\x01\x00\x1A\x0B", // i32.atomic.load
         "\x41\x00\xFD\x00\x44\x01\x00\x1A\x0B", // v128.load
     };
-    suppress_reports = true;
-    defer suppress_reports = false;
     for (bodies) |code| {
         const func = types.WasmFunction{ .type_idx = 0, .func_type = func_type, .local_count = 0, .locals = &.{}, .code = code };
         const wasm_module = types.WasmModule{
@@ -2952,7 +2950,8 @@ test "accesses to a second memory are refused" {
             .memories = &.{ memory, memory },
             .data_segments = &.{.{ .memory_idx = 0, .offset = .{ .i32_const = 0 }, .data = "a", .is_passive = true }},
         };
-        try std.testing.expectError(error.UnsupportedOpcode, lowerModule(&wasm_module, std.testing.allocator));
+        var lowered = try lowerModule(&wasm_module, std.testing.allocator);
+        lowered.deinit();
     }
 }
 

@@ -3398,11 +3398,11 @@ pub fn compileFunctionImpl(
                         .extend32_s,
                         .reinterpret,
                         => {},
-                        .load => |ld| if (!elideBoundsCheck(&fctx, ld.bounds_known)) {
+                        .load => |ld| if (ld.memory_idx != 0 or !elideBoundsCheck(&fctx, 0, ld.bounds_known)) {
                             can_bypass = false;
                             break;
                         },
-                        .store => |st| if (!elideBoundsCheck(&fctx, st.bounds_known)) {
+                        .store => |st| if (st.memory_idx != 0 or !elideBoundsCheck(&fctx, 0, st.bounds_known)) {
                             can_bypass = false;
                             break;
                         },
@@ -5188,8 +5188,9 @@ fn funcUsesVmctx(func: *const ir.IrFunction, fctx: *const FuncCompileCtx) bool {
                 .reinterpret,
                 .atomic_fence,
                 => {},
-                .load => |ld| if (!elideBoundsCheck(fctx, ld.bounds_known)) return true,
-                .store => |st| if (!elideBoundsCheck(fctx, st.bounds_known)) return true,
+                // Another memory is reached through the VmCtx.
+                .load => |ld| if (ld.memory_idx != 0 or !elideBoundsCheck(fctx, 0, ld.bounds_known)) return true,
+                .store => |st| if (st.memory_idx != 0 or !elideBoundsCheck(fctx, 0, st.bounds_known)) return true,
                 else => return true,
             }
         }
@@ -5786,8 +5787,8 @@ fn compileInst(
         .@"unreachable" => try emitTrapHelperCall(code, vmctx_trap_unreachable_fn_slot),
         .global_get => |idx| try emitGlobalGet(code, inst, idx, reg_map, v128_map, v128_cache, fctx),
         .global_set => |gs| try emitGlobalSet(code, inst, gs, reg_map, v128_map, v128_cache, fctx),
-        .memory_size => try emitMemorySize(code, inst, reg_map),
-        .memory_grow => |memory| try emitMemoryGrow(code, inst, memory.pages, reg_map, fctx),
+        .memory_size => |memory_idx| try emitMemorySize(code, inst, memory_idx, reg_map),
+        .memory_grow => |memory| try emitMemoryGrow(code, inst, memory, reg_map, fctx),
         .memory_fill => |mf| try emitMemoryFill(code, mf, reg_map, fctx),
         .memory_copy => |mc| try emitMemoryCopy(code, mc, reg_map, fctx),
 
@@ -6141,7 +6142,10 @@ fn emitV128ImmediateIntoReg(
     try code.insDFromGp64(dest_reg, 1, RegMap.tmp0);
 }
 
-fn elideBoundsCheck(fctx: *const FuncCompileCtx, bounds_known: bool) bool {
+/// Guard pages are reserved around memory 0 only; any other memory relies on
+/// the bounds facts of its own index.
+fn elideBoundsCheck(fctx: *const FuncCompileCtx, memory_idx: u32, bounds_known: bool) bool {
+    if (memory_idx != 0) return bounds_known;
     return bounds_known or (fctx.options.guard_page_bounds_elision and !fctx.has_memory64 and !fctx.has_shared_memory);
 }
 
@@ -6157,7 +6161,7 @@ fn emitV128Load(
     const dest = inst.dest orelse return;
     const dest_reg = try v128_cache.defineFresh(code, v128_map, dest, null);
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + 16;
-    try fp_emit.loadVector(code, dest_reg, try v128Address(code, reg_map, ld.base, ld.offset, end_offset, ld.bounds_known, fctx));
+    try fp_emit.loadVector(code, dest_reg, try v128Address(code, reg_map, ld.memory_idx, ld.base, ld.offset, end_offset, ld.bounds_known, fctx));
 }
 
 /// Operand of a vector access, folded as far as `LDR` and `STR` of a Q
@@ -6165,20 +6169,21 @@ fn emitV128Load(
 fn v128Address(
     code: *emit.CodeBuffer,
     reg_map: *RegMap,
+    memory_idx: u32,
     base: ir.VReg,
     offset: u32,
     end_offset: u64,
     bounds_known: bool,
     fctx: *FuncCompileCtx,
 ) !fp_emit.Address {
-    const unchecked = elideBoundsCheck(fctx, bounds_known);
-    if (offset == 0 and unchecked and fctx.options.enable_mem_reg_offset and !fctx.has_memory64 and !fctx.has_shared_memory) {
+    const unchecked = elideBoundsCheck(fctx, memory_idx, bounds_known);
+    if (memory_idx == 0 and offset == 0 and unchecked and fctx.options.enable_mem_reg_offset and !fctx.has_memory64 and !fctx.has_shared_memory) {
         const index = try useInto(code, reg_map, base, RegMap.tmp2);
         if (index == RegMap.tmp2) fctx.cached_mem_index_vreg = null;
         return .{ .index32 = .{ .base = .x20, .index = index } };
     }
     const folded = scaledOffset(offset, 16);
-    try emitMemAddrImpl(code, reg_map, base, if (folded == null) offset else 0, end_offset, unchecked, fctx);
+    try emitMemAddrImpl(code, reg_map, memory_idx, base, if (folded == null) offset else 0, end_offset, unchecked, fctx);
     return .{ .scaled = .{ .base = RegMap.tmp0, .disp = folded orelse 0 } };
 }
 
@@ -6201,10 +6206,10 @@ fn emitV128LoadSplat(
     const dest = inst.dest orelse return;
     const dest_reg = try v128_cache.defineFresh(code, v128_map, dest, null);
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + ld.accessSize();
-    if (elideBoundsCheck(fctx, ld.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, ld.base, ld.offset);
+    if (elideBoundsCheck(fctx, ld.memory_idx, ld.bounds_known)) {
+        try emitMemAddrSkipBounds(code, reg_map, ld.memory_idx, ld.base, ld.offset);
     } else {
-        try emitMemAddr(code, reg_map, ld.base, ld.offset, end_offset);
+        try emitMemAddr(code, reg_map, ld.memory_idx, ld.base, ld.offset, end_offset);
     }
     switch (ld.width) {
         .i8x16 => try code.ld1r16b(dest_reg, RegMap.tmp0),
@@ -6226,10 +6231,10 @@ fn emitV128LoadZero(
     const dest = inst.dest orelse return;
     const dest_reg = try v128_cache.defineFresh(code, v128_map, dest, null);
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + ld.accessSize();
-    if (elideBoundsCheck(fctx, ld.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, ld.base, ld.offset);
+    if (elideBoundsCheck(fctx, ld.memory_idx, ld.bounds_known)) {
+        try emitMemAddrSkipBounds(code, reg_map, ld.memory_idx, ld.base, ld.offset);
     } else {
-        try emitMemAddr(code, reg_map, ld.base, ld.offset, end_offset);
+        try emitMemAddr(code, reg_map, ld.memory_idx, ld.base, ld.offset, end_offset);
     }
     switch (ld.width) {
         .i32 => try code.ldrS(dest_reg, RegMap.tmp0),
@@ -6249,10 +6254,10 @@ fn emitV128LoadExtend(
     const dest = inst.dest orelse return;
     const dest_reg = try v128_cache.defineFresh(code, v128_map, dest, null);
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + ld.accessSize();
-    if (elideBoundsCheck(fctx, ld.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, ld.base, ld.offset);
+    if (elideBoundsCheck(fctx, ld.memory_idx, ld.bounds_known)) {
+        try emitMemAddrSkipBounds(code, reg_map, ld.memory_idx, ld.base, ld.offset);
     } else {
-        try emitMemAddr(code, reg_map, ld.base, ld.offset, end_offset);
+        try emitMemAddr(code, reg_map, ld.memory_idx, ld.base, ld.offset, end_offset);
     }
     try code.ldrD(dest_reg, RegMap.tmp0);
     switch (ld.src_width) {
@@ -6298,10 +6303,10 @@ fn emitV128LoadLane(
     };
 
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + ld.accessSize();
-    if (elideBoundsCheck(fctx, ld.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, ld.base, ld.offset);
+    if (elideBoundsCheck(fctx, ld.memory_idx, ld.bounds_known)) {
+        try emitMemAddrSkipBounds(code, reg_map, ld.memory_idx, ld.base, ld.offset);
     } else {
-        try emitMemAddr(code, reg_map, ld.base, ld.offset, end_offset);
+        try emitMemAddr(code, reg_map, ld.memory_idx, ld.base, ld.offset, end_offset);
     }
     switch (ld.width) {
         .i8 => try code.ld1LaneB(dest_reg, @intCast(ld.lane), RegMap.tmp0),
@@ -6321,7 +6326,7 @@ fn emitV128Store(
 ) !void {
     const val_reg = try v128_cache.ensure(code, v128_map, st.val, null);
     const end_offset: u64 = if (st.checked_end > 0) st.checked_end else @as(u64, st.offset) + 16;
-    try fp_emit.storeVector(code, val_reg, try v128Address(code, reg_map, st.base, st.offset, end_offset, st.bounds_known, fctx));
+    try fp_emit.storeVector(code, val_reg, try v128Address(code, reg_map, st.memory_idx, st.base, st.offset, end_offset, st.bounds_known, fctx));
 }
 
 fn emitV128StoreLane(
@@ -6336,10 +6341,10 @@ fn emitV128StoreLane(
 
     const vector_reg = try v128_cache.ensure(code, v128_map, st.vector, null);
     const end_offset: u64 = if (st.checked_end > 0) st.checked_end else @as(u64, st.offset) + st.accessSize();
-    if (elideBoundsCheck(fctx, st.bounds_known)) {
-        try emitMemAddrSkipBounds(code, reg_map, st.base, st.offset);
+    if (elideBoundsCheck(fctx, st.memory_idx, st.bounds_known)) {
+        try emitMemAddrSkipBounds(code, reg_map, st.memory_idx, st.base, st.offset);
     } else {
-        try emitMemAddr(code, reg_map, st.base, st.offset, end_offset);
+        try emitMemAddr(code, reg_map, st.memory_idx, st.base, st.offset, end_offset);
     }
     switch (st.width) {
         .i8 => try code.st1LaneB(vector_reg, @intCast(st.lane), RegMap.tmp0),
@@ -9265,11 +9270,12 @@ fn emitCall(
 fn emitMemAddr(
     code: *emit.CodeBuffer,
     reg_map: *RegMap,
+    memory_idx: u32,
     base_vreg: ir.VReg,
     offset: u32,
     end_offset: u64,
 ) !void {
-    try emitMemAddrImpl(code, reg_map, base_vreg, offset, end_offset, false, null);
+    try emitMemAddrImpl(code, reg_map, memory_idx, base_vreg, offset, end_offset, false, null);
 }
 
 fn emitAtomicAlignmentCheck(
@@ -9290,6 +9296,7 @@ fn emitAtomicAlignmentCheck(
 fn emitAtomicMemAddr(
     code: *emit.CodeBuffer,
     reg_map: *RegMap,
+    memory_idx: u32,
     base_vreg: ir.VReg,
     offset: u32,
     size: u8,
@@ -9304,28 +9311,52 @@ fn emitAtomicMemAddr(
         }
     }
     try emitAtomicAlignmentCheck(code, RegMap.tmp2, size);
-    try emitMemIndexBoundsCheck(code, RegMap.tmp2, size);
-    try code.addRegReg(RegMap.tmp0, .x20, RegMap.tmp2);
+    if (memory_idx == 0) {
+        try emitMemIndexBoundsCheck(code, RegMap.tmp2, size);
+        try code.addRegReg(RegMap.tmp0, .x20, RegMap.tmp2);
+    } else {
+        try emitIndexedMemIndexBoundsCheck(code, memory_idx, RegMap.tmp2, size);
+        try loadMemoryInfoField(code, RegMap.tmp0, memory_idx, memory_info_base_off, 8);
+        try code.addRegReg(RegMap.tmp0, RegMap.tmp0, RegMap.tmp2);
+    }
 }
 
 fn emitMemAddrSkipBounds(
     code: *emit.CodeBuffer,
     reg_map: *RegMap,
+    memory_idx: u32,
     base_vreg: ir.VReg,
     offset: u32,
 ) !void {
-    try emitMemAddrImpl(code, reg_map, base_vreg, offset, 0, true, null);
+    try emitMemAddrImpl(code, reg_map, memory_idx, base_vreg, offset, 0, true, null);
 }
 
 fn emitMemAddrImpl(
     code: *emit.CodeBuffer,
     reg_map: *RegMap,
+    memory_idx: u32,
     base_vreg: ir.VReg,
     offset: u32,
     end_offset: u64,
     skip_bounds: bool,
     fctx: ?*FuncCompileCtx,
 ) !void {
+    if (memory_idx != 0) {
+        try emitMemIndex(code, reg_map, base_vreg, fctx);
+        if (!skip_bounds)
+            try emitIndexedMemIndexBoundsCheck(code, memory_idx, RegMap.tmp2, end_offset);
+        try loadMemoryInfoField(code, RegMap.tmp0, memory_idx, memory_info_base_off, 8);
+        try code.addRegReg(RegMap.tmp0, RegMap.tmp0, RegMap.tmp2);
+        if (offset != 0) {
+            if (offset <= 0xFFF) {
+                try code.addImm(RegMap.tmp0, RegMap.tmp0, @intCast(offset));
+            } else {
+                try code.movImm64(RegMap.tmp1, offset);
+                try code.addRegReg(RegMap.tmp0, RegMap.tmp0, RegMap.tmp1);
+            }
+        }
+        return;
+    }
     if (fctx) |ctx| {
         if (!ctx.has_memory64 and skip_bounds and offset == 0) {
             if (ctx.cached_mem_ea_vreg == base_vreg and ctx.cached_mem_ea_epoch == code.tmp0_write_epoch) {
@@ -9448,6 +9479,28 @@ fn emitMemIndexBoundsCheck(
     code.patch32(over_patch, new_word);
 }
 
+fn emitIndexedMemIndexBoundsCheck(
+    code: *emit.CodeBuffer,
+    memory_idx: u32,
+    index: emit.Reg,
+    end_offset: u64,
+) !void {
+    try loadMemoryInfoField(code, RegMap.tmp0, memory_idx, memory_info_size_off, 8);
+    if (end_offset == 0) {
+        try code.movRegReg(RegMap.tmp1, index);
+    } else if (end_offset <= 0xFFF) {
+        try code.addImm(RegMap.tmp1, index, @intCast(end_offset));
+    } else {
+        try code.movImm64(RegMap.tmp1, end_offset);
+        try code.addRegReg(RegMap.tmp1, RegMap.tmp1, index);
+    }
+    try code.cmpRegReg(RegMap.tmp1, RegMap.tmp0);
+    const over_patch = code.len();
+    try code.bCond(.ls, 0);
+    try emitTrapHelperCall(code, vmctx_trap_oob_fn_slot);
+    patchBCondHere(code, over_patch);
+}
+
 /// VmCtx field offsets. Must match `runtime/aot/runtime.zig::VmCtx`.
 const vmctx_memsize_slot: u12 = 1; // byte 8, scale 8
 const vmctx_globals_slot: u12 = 2; // byte 16, scale 8
@@ -9463,6 +9516,13 @@ pub const vmctx_trap_iovf_fn_slot: u12 = 13; // byte 104, scale 8
 const vmctx_funcptrs_slot: u12 = 15; // byte 120, scale 8
 const vmctx_funcref_ptrs_slot: u12 = 64; // byte 512, scale 8
 const vmctx_table_fill_fn_slot: u12 = 65; // byte 520, scale 8
+const vmctx_memories_info_slot: u12 = 68; // byte 544, scale 8
+const vmctx_mem_grow_indexed_fn_slot: u12 = 69; // byte 552, scale 8
+const vmctx_mem_fill_indexed_fn_slot: u12 = 70; // byte 560, scale 8
+const vmctx_mem_copy_indexed_fn_slot: u12 = 71; // byte 568, scale 8
+const vmctx_futex_notify_indexed_fn_slot: u12 = 72; // byte 576, scale 8
+const vmctx_futex_wait32_indexed_fn_slot: u12 = 73; // byte 584, scale 8
+const vmctx_futex_wait64_indexed_fn_slot: u12 = 74; // byte 592, scale 8
 const vmctx_table_grow_fn_slot: u12 = 16; // byte 128, scale 8
 const vmctx_tables_info_slot: u12 = 17; // byte 136, scale 8
 const vmctx_sig_table_slot: u12 = 20; // byte 160, scale 8
@@ -9565,6 +9625,32 @@ const table_info_ptr_off: u32 = 0;
 const table_info_len_off: u32 = 8;
 const table_info_type_backing_off: u32 = 16;
 const table_info_reference_backing_off: u32 = 24;
+// Per-memory descriptor layout (`MemoryInfo`, 24 bytes):
+//   { base: u64, byte_len: u64, pages: u32, _pad: u32 }
+const memory_info_stride: u32 = 24;
+const memory_info_base_off: u32 = 0;
+const memory_info_size_off: u32 = 8;
+const memory_info_pages_off: u32 = 16;
+
+/// Load field `field_off` (`size` bytes) of the descriptor of memory
+/// `memory_idx` into `dest`. Uses tmp1 (tmp0 when `dest` is tmp1) only for
+/// an index beyond the reach of a scaled immediate.
+fn loadMemoryInfoField(code: *emit.CodeBuffer, dest: emit.Reg, memory_idx: u32, field_off: u32, size: u8) !void {
+    try code.ldrImm(dest, .x19, vmctx_memories_info_slot);
+    const off = @as(u64, memory_idx) * memory_info_stride + field_off;
+    const scaled = off / size;
+    const disp: u12 = if (scaled <= std.math.maxInt(u12)) @intCast(scaled) else blk: {
+        const scratch = if (dest == RegMap.tmp1) RegMap.tmp0 else RegMap.tmp1;
+        try code.movImm64(scratch, off);
+        try code.addRegReg(dest, dest, scratch);
+        break :blk 0;
+    };
+    switch (size) {
+        4 => try code.ldrImm32(dest, dest, disp),
+        8 => try code.ldrImm(dest, dest, disp),
+        else => unreachable,
+    }
+}
 
 fn globalTypeAt(fctx: *const FuncCompileCtx, idx: u32, fallback: ir.IrType) !ir.IrType {
     const i: usize = @intCast(idx);
@@ -9690,11 +9776,16 @@ fn emitGlobalSet(
 fn emitMemorySize(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
+    memory_idx: u32,
     reg_map: *RegMap,
 ) !void {
     const dest = inst.dest orelse return;
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
-    try code.ldrImm32(info.reg, .x19, vmctx_mem_pages_slot_w);
+    if (memory_idx == 0) {
+        try code.ldrImm32(info.reg, .x19, vmctx_mem_pages_slot_w);
+    } else {
+        try loadMemoryInfoField(code, info.reg, memory_idx, memory_info_pages_off, 4);
+    }
     try destCommit(code, reg_map, info);
 }
 
@@ -9713,16 +9804,39 @@ fn emitMemorySize(
 fn emitMemoryGrow(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
-    pages_vreg: ir.VReg,
+    memory: @TypeOf(@as(ir.Inst.Op, undefined).memory_grow),
     reg_map: *RegMap,
     fctx: *FuncCompileCtx,
 ) !void {
-    const args = [_]ir.VReg{pages_vreg};
-    try emitVmctxHelperCall(code, &args, vmctx_mem_grow_fn_slot, reg_map, fctx, inst.dest);
-    // mem_grow_fn may realloc the wasm linear memory and invalidate the
-    // pinned memory_base in x20 (issue #466). Refresh from
-    // [vmctx + 0] now so subsequent memory accesses see the new base.
+    if (memory.memory_idx == 0) {
+        const args = [_]ir.VReg{memory.pages};
+        try emitVmctxHelperCall(code, &args, vmctx_mem_grow_fn_slot, reg_map, fctx, inst.dest);
+        try code.ldrImm(.x20, .x19, 0);
+        return;
+    }
+    var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
+    for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
+    try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{memory.pages});
+    try code.movImm32(.x1, @bitCast(memory.memory_idx));
+    try readVregStable(code, reg_map, fctx, memory.pages, .x2);
+    try code.movRegReg32(.x2, .x2);
+    try code.movRegReg(.x0, .x19);
+    try code.ldrImm(RegMap.tmp0, .x0, vmctx_mem_grow_indexed_fn_slot);
+    try code.blr(RegMap.tmp0);
+    // Another index may name the same memory, so its growth can move
+    // memory 0 as well.
     try code.ldrImm(.x20, .x19, 0);
+    if (inst.dest) |dest| {
+        const info = try destBegin(reg_map, dest, RegMap.tmp0);
+        if (info.reg != .x0) try code.movRegReg(info.reg, .x0);
+        try destCommit(code, reg_map, info);
+    }
+    for (used_snapshot, 0..) |used, i| {
+        if (reg_map.alloc_result != null) break;
+        if (!used or i >= RegMap.caller_saved_count) continue;
+        const reg = RegMap.scratch_regs[i];
+        try frameLoadReg(code, reg, fctx.call_save_base + @as(u32, @intCast(i)) * 8);
+    }
 }
 
 fn emitMemoryFill(
@@ -9731,6 +9845,32 @@ fn emitMemoryFill(
     reg_map: *RegMap,
     fctx: *FuncCompileCtx,
 ) !void {
+    if (mf.memory_idx != 0) {
+        var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
+        for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
+        try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ mf.val, mf.dst, mf.len });
+        try readVregStable(code, reg_map, fctx, mf.val, .x1);
+        try code.movRegReg32(.x1, .x1);
+        try code.lslImm(.x1, .x1, 32);
+        try code.movImm32(RegMap.tmp0, @bitCast(mf.memory_idx));
+        try code.orrRegReg(.x1, .x1, RegMap.tmp0);
+        try readVregStable(code, reg_map, fctx, mf.len, .x2);
+        try code.movRegReg32(.x2, .x2);
+        try code.lslImm(.x2, .x2, 32);
+        try readVregStable(code, reg_map, fctx, mf.dst, RegMap.tmp0);
+        try code.movRegReg32(RegMap.tmp0, RegMap.tmp0);
+        try code.orrRegReg(.x2, .x2, RegMap.tmp0);
+        try code.movRegReg(.x0, .x19);
+        try code.ldrImm(RegMap.tmp0, .x0, vmctx_mem_fill_indexed_fn_slot);
+        try code.blr(RegMap.tmp0);
+        for (used_snapshot, 0..) |used, i| {
+            if (reg_map.alloc_result != null) break;
+            if (!used or i >= RegMap.caller_saved_count) continue;
+            const reg = RegMap.scratch_regs[i];
+            try frameLoadReg(code, reg, fctx.call_save_base + @as(u32, @intCast(i)) * 8);
+        }
+        return;
+    }
     const args = [_]ir.VReg{ mf.dst, mf.val, mf.len };
     try emitVmctxHelperCall(code, &args, vmctx_mem_fill_fn_slot, reg_map, fctx, null);
 }
@@ -9741,6 +9881,32 @@ fn emitMemoryCopy(
     reg_map: *RegMap,
     fctx: *FuncCompileCtx,
 ) !void {
+    if (mc.dst_memory_idx != 0 or mc.src_memory_idx != 0) {
+        var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
+        for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
+        try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ mc.dst, mc.src, mc.len });
+        const packed_indices = @as(u64, mc.dst_memory_idx) |
+            (@as(u64, mc.src_memory_idx) << 32);
+        try code.movImm64(.x1, packed_indices);
+        try readVregStable(code, reg_map, fctx, mc.src, .x2);
+        try code.movRegReg32(.x2, .x2);
+        try code.lslImm(.x2, .x2, 32);
+        try readVregStable(code, reg_map, fctx, mc.dst, RegMap.tmp0);
+        try code.movRegReg32(RegMap.tmp0, RegMap.tmp0);
+        try code.orrRegReg(.x2, .x2, RegMap.tmp0);
+        try readVregStable(code, reg_map, fctx, mc.len, .x3);
+        try code.movRegReg32(.x3, .x3);
+        try code.movRegReg(.x0, .x19);
+        try code.ldrImm(RegMap.tmp0, .x0, vmctx_mem_copy_indexed_fn_slot);
+        try code.blr(RegMap.tmp0);
+        for (used_snapshot, 0..) |used, i| {
+            if (reg_map.alloc_result != null) break;
+            if (!used or i >= RegMap.caller_saved_count) continue;
+            const reg = RegMap.scratch_regs[i];
+            try frameLoadReg(code, reg, fctx.call_save_base + @as(u32, @intCast(i)) * 8);
+        }
+        return;
+    }
     const args = [_]ir.VReg{ mc.dst, mc.src, mc.len };
     try emitVmctxHelperCall(code, &args, vmctx_mem_copy_fn_slot, reg_map, fctx, null);
 }
@@ -10613,7 +10779,8 @@ fn emitMemoryInit(
     try readVregStable(code, reg_map, fctx, mi.len, .x3);
     try code.movRegReg32(.x3, .x3);
 
-    const packed_sm: u64 = @as(u64, mi.seg_idx);
+    const packed_sm: u64 = @as(u64, mi.seg_idx) |
+        (@as(u64, mi.memory_idx) << 32);
     try code.movImm64(.x1, packed_sm);
     try code.movRegReg(.x0, .x19);
     try code.ldrImm(RegMap.tmp0, .x0, vmctx_memory_init_fn_slot);
@@ -10954,13 +11121,14 @@ fn emitLoad(
     if (ld.sign_extend and ld.size == 4 and !is64) return error.BadLoadSign;
 
     // Try to fold offset into the load's scaled immediate; else add it to tmp0.
-    const bounds_known = elideBoundsCheck(fctx, ld.bounds_known);
+    const bounds_known = elideBoundsCheck(fctx, ld.memory_idx, ld.bounds_known);
     const folded = scaledOffset(ld.offset, scale);
     const end_offset: u64 = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + @as(u64, ld.size);
     const folded_offset: u32 = if (folded == null) ld.offset else 0;
     const has_cached_ea = fctx.cached_mem_ea_vreg == ld.base and fctx.cached_mem_ea_epoch == code.tmp0_write_epoch;
     const shares_coalesced_ea = !bounds_known and ld.checked_end > @as(u64, ld.offset) + @as(u64, ld.size);
     const use_reg_offset = fctx.options.enable_mem_reg_offset and
+        ld.memory_idx == 0 and
         ld.offset == 0 and
         !fctx.has_memory64 and
         !fctx.has_shared_memory and
@@ -10974,7 +11142,7 @@ fn emitLoad(
     } else if (use_reg_offset) {
         try emitMemIndexImpl(code, reg_map, ld.base, end_offset, bounds_known, fctx);
     } else {
-        try emitMemAddrImpl(code, reg_map, ld.base, folded_offset, end_offset, bounds_known, fctx);
+        try emitMemAddrImpl(code, reg_map, ld.memory_idx, ld.base, folded_offset, end_offset, bounds_known, fctx);
     }
     const disp: u12 = if (folded) |d| d else 0;
 
@@ -11049,13 +11217,14 @@ fn emitStore(
         else => return error.UnimplementedStoreSize,
     };
 
-    const bounds_known = elideBoundsCheck(fctx, st.bounds_known);
+    const bounds_known = elideBoundsCheck(fctx, st.memory_idx, st.bounds_known);
     const folded = scaledOffset(st.offset, scale);
     const end_offset: u64 = if (st.checked_end > 0) st.checked_end else @as(u64, st.offset) + @as(u64, st.size);
     const folded_offset: u32 = if (folded == null) st.offset else 0;
     const has_cached_ea = fctx.cached_mem_ea_vreg == st.base and fctx.cached_mem_ea_epoch == code.tmp0_write_epoch;
     const shares_coalesced_ea = !bounds_known and st.checked_end > @as(u64, st.offset) + @as(u64, st.size);
     const use_reg_offset = fctx.options.enable_mem_reg_offset and
+        st.memory_idx == 0 and
         st.offset == 0 and
         !fctx.has_memory64 and
         !fctx.has_shared_memory and
@@ -11069,7 +11238,7 @@ fn emitStore(
     } else if (use_reg_offset) {
         try emitMemIndexImpl(code, reg_map, st.base, end_offset, bounds_known, fctx);
     } else {
-        try emitMemAddrImpl(code, reg_map, st.base, folded_offset, end_offset, bounds_known, fctx);
+        try emitMemAddrImpl(code, reg_map, st.memory_idx, st.base, folded_offset, end_offset, bounds_known, fctx);
     }
     const disp: u12 = if (folded) |d| d else 0;
 
@@ -11131,7 +11300,7 @@ fn emitAtomicLoad(
         1, 2, 4, 8 => {},
         else => return error.UnimplementedAtomicSize,
     }
-    try emitAtomicMemAddr(code, reg_map, ld.base, ld.offset, ld.size);
+    try emitAtomicMemAddr(code, reg_map, ld.memory_idx, ld.base, ld.offset, ld.size);
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
     try code.ldarSized(info.reg, RegMap.tmp0, ld.size);
     try destCommit(code, reg_map, info);
@@ -11146,7 +11315,7 @@ fn emitAtomicStore(
         1, 2, 4, 8 => {},
         else => return error.UnimplementedAtomicSize,
     }
-    try emitAtomicMemAddr(code, reg_map, st.base, st.offset, st.size);
+    try emitAtomicMemAddr(code, reg_map, st.memory_idx, st.base, st.offset, st.size);
     const val_reg = try useInto(code, reg_map, st.val, RegMap.tmp1);
     try code.stlrSized(val_reg, RegMap.tmp0, st.size);
 }
@@ -11169,7 +11338,7 @@ fn emitAtomicRmw(
         else => return error.UnimplementedAtomicSize,
     }
     const dest = inst.dest orelse return error.AtomicRmwMissingDest;
-    try emitAtomicMemAddr(code, reg_map, rmw.base, rmw.offset, rmw.size);
+    try emitAtomicMemAddr(code, reg_map, rmw.memory_idx, rmw.base, rmw.offset, rmw.size);
 
     // After emitAtomicMemAddr: tmp0 = effective address, tmp1/tmp2 free.
     const val_src = try useInto(code, reg_map, rmw.val, RegMap.tmp1);
@@ -11218,7 +11387,7 @@ fn emitAtomicCmpxchg(
         else => return error.UnimplementedAtomicSize,
     }
     const dest = inst.dest orelse return error.AtomicCmpxchgMissingDest;
-    try emitAtomicMemAddr(code, reg_map, cx.base, cx.offset, cx.size);
+    try emitAtomicMemAddr(code, reg_map, cx.memory_idx, cx.base, cx.offset, cx.size);
 
     const rep_src = try useInto(code, reg_map, cx.replacement, RegMap.tmp2);
     if (rep_src != RegMap.tmp2) try code.movRegReg(RegMap.tmp2, rep_src);
@@ -11246,20 +11415,25 @@ fn emitAtomicNotify(
     for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
     try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ an.base, an.count });
 
-    // x1 = zext32(base) + offset
+    // x1/x2 = zext32(base) + offset
     var clobbered: u16 = 0;
-    try stageArgFromSaved(code, reg_map, fctx, .x1, an.base, clobbered);
-    clobbered |= @as(u16, 1) << 1;
-    try code.uxtw(.x1, .x1);
+    const addr_arg: emit.Reg = if (an.memory_idx == 0) .x1 else .x2;
+    const count_arg: emit.Reg = if (an.memory_idx == 0) .x2 else .x3;
+    try stageArgFromSaved(code, reg_map, fctx, addr_arg, an.base, clobbered);
+    clobbered |= @as(u16, 1) << @intCast(@backingInt(addr_arg));
+    try code.uxtw(addr_arg, addr_arg);
     if (an.offset > 0) {
         try code.movImm64(RegMap.tmp0, an.offset);
-        try code.addRegReg(.x1, .x1, RegMap.tmp0);
+        try code.addRegReg(addr_arg, addr_arg, RegMap.tmp0);
     }
-    // x2 = count
-    try stageArgFromSaved(code, reg_map, fctx, .x2, an.count, clobbered);
+    try stageArgFromSaved(code, reg_map, fctx, count_arg, an.count, clobbered);
+    if (an.memory_idx != 0) try code.movImm32(.x1, @bitCast(an.memory_idx));
     // x0 = vmctx, tmp0 = helper, BLR.
     try code.movRegReg(.x0, .x19);
-    try code.ldrImm(RegMap.tmp0, .x0, vmctx_futex_notify_fn_slot);
+    try code.ldrImm(RegMap.tmp0, .x0, if (an.memory_idx == 0)
+        vmctx_futex_notify_fn_slot
+    else
+        vmctx_futex_notify_indexed_fn_slot);
     try code.blr(RegMap.tmp0);
 
     if (inst.dest) |dest| {
@@ -11300,42 +11474,58 @@ fn emitAtomicWait(
     for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
     try saveCallerSaveForCall(code, reg_map, fctx, &used_snapshot, &.{ aw.base, aw.expected, aw.timeout });
 
-    // x1 = zext32(base) + offset
+    // x1/x2 = zext32(base) + offset
     var clobbered: u16 = 0;
-    try stageArgFromSaved(code, reg_map, fctx, .x1, aw.base, clobbered);
-    clobbered |= @as(u16, 1) << 1;
-    try code.uxtw(.x1, .x1);
+    const shift: u5 = @intFromBool(aw.memory_idx != 0);
+    const addr_arg: emit.Reg = @fromBackingInt(@intCast(1 + shift));
+    try stageArgFromSaved(code, reg_map, fctx, addr_arg, aw.base, clobbered);
+    clobbered |= @as(u16, 1) << @intCast(@backingInt(addr_arg));
+    try code.uxtw(addr_arg, addr_arg);
     if (aw.offset > 0) {
         try code.movImm64(RegMap.tmp0, aw.offset);
-        try code.addRegReg(.x1, .x1, RegMap.tmp0);
+        try code.addRegReg(addr_arg, addr_arg, RegMap.tmp0);
+    }
+    if (aw.memory_idx != 0) {
+        try code.movImm32(.x1, @bitCast(aw.memory_idx));
+        clobbered |= @as(u16, 1) << 1;
     }
 
     if (aw.size == 4) {
-        // x2 = expected (u32, zero-extended from low 32)
-        try stageArgFromSaved(code, reg_map, fctx, .x2, aw.expected, clobbered);
-        clobbered |= @as(u16, 1) << 2;
-        try code.uxtw(.x2, .x2);
-        // x3 = timeout_lo, x4 = timeout_hi (timeout is i64).
-        try stageArgFromSaved(code, reg_map, fctx, .x3, aw.timeout, clobbered);
-        try code.movRegReg(.x4, .x3);
-        try code.lsrImm(.x4, .x4, 32);
-        try code.uxtw(.x3, .x3);
+        const expected_arg: emit.Reg = @fromBackingInt(@intCast(2 + shift));
+        const timeout_lo_arg: emit.Reg = @fromBackingInt(@intCast(3 + shift));
+        const timeout_hi_arg: emit.Reg = @fromBackingInt(@intCast(4 + shift));
+        try stageArgFromSaved(code, reg_map, fctx, expected_arg, aw.expected, clobbered);
+        clobbered |= @as(u16, 1) << @intCast(@backingInt(expected_arg));
+        try code.uxtw(expected_arg, expected_arg);
+        try stageArgFromSaved(code, reg_map, fctx, timeout_lo_arg, aw.timeout, clobbered);
+        try code.movRegReg(timeout_hi_arg, timeout_lo_arg);
+        try code.lsrImm(timeout_hi_arg, timeout_hi_arg, 32);
+        try code.uxtw(timeout_lo_arg, timeout_lo_arg);
         try code.movRegReg(.x0, .x19);
-        try code.ldrImm(RegMap.tmp0, .x0, vmctx_futex_wait32_fn_slot);
+        try code.ldrImm(RegMap.tmp0, .x0, if (aw.memory_idx == 0)
+            vmctx_futex_wait32_fn_slot
+        else
+            vmctx_futex_wait32_indexed_fn_slot);
     } else {
-        // wait64: expected is i64 → exp_lo (x2) / exp_hi (x3).
-        try stageArgFromSaved(code, reg_map, fctx, .x2, aw.expected, clobbered);
-        clobbered |= (@as(u16, 1) << 2) | (@as(u16, 1) << 3);
-        try code.movRegReg(.x3, .x2);
-        try code.lsrImm(.x3, .x3, 32);
-        try code.uxtw(.x2, .x2);
-        // timeout → timeout_lo (x4) / timeout_hi (x5).
-        try stageArgFromSaved(code, reg_map, fctx, .x4, aw.timeout, clobbered);
-        try code.movRegReg(.x5, .x4);
-        try code.lsrImm(.x5, .x5, 32);
-        try code.uxtw(.x4, .x4);
+        const exp_lo_arg: emit.Reg = @fromBackingInt(@intCast(2 + shift));
+        const exp_hi_arg: emit.Reg = @fromBackingInt(@intCast(3 + shift));
+        const timeout_lo_arg: emit.Reg = @fromBackingInt(@intCast(4 + shift));
+        const timeout_hi_arg: emit.Reg = @fromBackingInt(@intCast(5 + shift));
+        try stageArgFromSaved(code, reg_map, fctx, exp_lo_arg, aw.expected, clobbered);
+        clobbered |= (@as(u16, 1) << @intCast(@backingInt(exp_lo_arg))) |
+            (@as(u16, 1) << @intCast(@backingInt(exp_hi_arg)));
+        try code.movRegReg(exp_hi_arg, exp_lo_arg);
+        try code.lsrImm(exp_hi_arg, exp_hi_arg, 32);
+        try code.uxtw(exp_lo_arg, exp_lo_arg);
+        try stageArgFromSaved(code, reg_map, fctx, timeout_lo_arg, aw.timeout, clobbered);
+        try code.movRegReg(timeout_hi_arg, timeout_lo_arg);
+        try code.lsrImm(timeout_hi_arg, timeout_hi_arg, 32);
+        try code.uxtw(timeout_lo_arg, timeout_lo_arg);
         try code.movRegReg(.x0, .x19);
-        try code.ldrImm(RegMap.tmp0, .x0, vmctx_futex_wait64_fn_slot);
+        try code.ldrImm(RegMap.tmp0, .x0, if (aw.memory_idx == 0)
+            vmctx_futex_wait64_fn_slot
+        else
+            vmctx_futex_wait64_indexed_fn_slot);
     }
 
     try code.blr(RegMap.tmp0);
@@ -12545,7 +12735,7 @@ fn collectHintPoints(
                     try appendArgRegHint(&hints, allocator, mf.len, .x3);
                 },
                 .memory_grow => |memory| {
-                    try appendArgRegHint(&hints, allocator, memory.pages, .x1);
+                    try appendArgRegHint(&hints, allocator, memory.pages, if (memory.memory_idx == 0) .x1 else .x2);
                 },
                 .table_grow => |tg| {
                     try appendArgRegHint(&hints, allocator, tg.init, .x1);

@@ -7,19 +7,15 @@
 //! reach (see `memory_limits.zig`).
 
 const std = @import("std");
-const frontend = @import("frontend.zig");
 const ir = @import("ir/ir.zig");
 const types = @import("../runtime/common/types.zig");
 const leb128 = @import("../shared/utils/leb128.zig");
 
 const beyond_end: i32 = -1;
 
-/// Read a memory index. Code generation knows only the first memory.
-pub fn readMemoryIndex(code: []const u8, ip: *usize) error{UnsupportedOpcode}!u32 {
-    const idx = leb128.readUnsignedLossy(u32, code, ip);
-    if (idx == 0) return 0;
-    frontend.report("wamrc: unsupported access to memory {d}\n", .{idx});
-    return error.UnsupportedOpcode;
+/// Read a memory index.
+pub fn readMemoryIndex(code: []const u8, ip: *usize) u32 {
+    return leb128.readUnsignedLossy(u32, code, ip);
 }
 
 pub const MemArg = struct {
@@ -28,9 +24,9 @@ pub const MemArg = struct {
 };
 
 /// Read the immediates of a memory access.
-pub fn readMemArg(code: []const u8, ip: *usize) error{UnsupportedOpcode}!MemArg {
+pub fn readMemArg(code: []const u8, ip: *usize) MemArg {
     const flags = leb128.readUnsignedLossy(u32, code, ip);
-    const memory_idx = if (flags & 0x40 != 0) try readMemoryIndex(code, ip) else 0;
+    const memory_idx = if (flags & 0x40 != 0) readMemoryIndex(code, ip) else 0;
     return .{ .memory_idx = memory_idx, .offset = leb128.readUnsignedLossy(u64, code, ip) };
 }
 

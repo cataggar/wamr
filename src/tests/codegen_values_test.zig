@@ -403,3 +403,194 @@ test "AOT values: switches with more variables than a dispatch should copy" {
         \\(assert_return (invoke "self" (i32.const 5)) (i64.const 5881230249819384508))
     );
 }
+
+test "AOT values: only code that reaches a memory but the first uses AOT format 15" {
+    const aot_harness = @import("aot_harness.zig");
+    const wamr = @import("wamr");
+    const zabt = @import("zabt");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const versions = [_]struct { u32, []const u8 }{
+        .{ wamr.types.aot_version, "(module (memory 1) (memory 1) (func (export \"run\") (result i32) (i32.load (i32.const 0))))" },
+        .{ wamr.types.aot_indexed_memory_version, "(module (memory 1) (memory 1) (func (export \"run\") (result i32) (i32.load 1 (i32.const 0))))" },
+    };
+    for (versions) |case| {
+        var module = try zabt.text.Parser.parseModule(arena.allocator(), case[1]);
+        const wasm = try zabt.binary.writer.writeModule(arena.allocator(), &module);
+        const aot = try aot_harness.compileWasmToAot(std.testing.allocator, wasm);
+        defer std.testing.allocator.free(aot);
+        try std.testing.expectEqual(case[0], std.mem.readInt(u32, aot[4..8], .little));
+        // The baseline JIT leaves a function that reaches memory 1 to the optimizing compiler.
+        if (builtin.cpu.arch == .x86_64) {
+            const jit = try wamr.component_aot_compile.compileCoreWasm(std.testing.allocator, wasm, .{ .jit_tier = .baseline });
+            defer std.testing.allocator.free(jit);
+            try std.testing.expectEqual(case[0], std.mem.readInt(u32, jit[4..8], .little));
+        }
+    }
+}
+
+test "AOT values: a function that reaches only another memory sets up its VmCtx" {
+    const aot_harness = @import("aot_harness.zig");
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const wamr = @import("wamr");
+    const zabt = @import("zabt");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var module = try zabt.text.Parser.parseModule(arena.allocator(),
+        \\(module (memory 1) (memory $one 1) (data (memory $one) (i32.const 8) "\2a")
+        \\  (func (export "peek") (param i32) (result i32) (i32.load8_u $one (local.get 0))))
+    );
+    const wasm = try zabt.binary.writer.writeModule(arena.allocator(), &module);
+    // Compiled as for guard pages, as wamrc and the JIT do.
+    const harness = try aot_harness.Harness.initWithOptions(std.testing.allocator, wasm, null, .{ .guard_page_bounds_elision = true });
+    defer harness.deinit();
+    var results: [1]wamr.aot_runtime.ScalarResult = undefined;
+    const peeked = try harness.callScalar(harness.findFuncExport("peek").?, &.{.{ .i32 = 8 }}, &results);
+    try std.testing.expectEqual(@as(i32, 42), peeked[0].i32);
+}
+
+test "AOT values: every memory instruction reaches the memory it names" {
+    const script =
+        \\(module
+        \\  (memory $zero 1)
+        \\  (memory $one 1 4 shared)
+        \\  (memory $wide i64 1)
+        \\  (data $passive "ABCD")
+        \\  (data (memory $one) (i32.const 80) "WXYZ")
+        \\  (func (export "store") (result i32)
+        \\    (i32.store $one (i32.const 8) (i32.const 0x11223344))
+        \\    (i32.load $one (i32.const 8)))
+        \\  (func (export "fill") (result i32)
+        \\    (memory.fill $one (i32.const 16) (i32.const 0x5a) (i32.const 4))
+        \\    (i32.load $one (i32.const 16)))
+        \\  (func (export "copy") (result i32)
+        \\    (memory.copy $zero $one (i32.const 24) (i32.const 8) (i32.const 4))
+        \\    (i32.load $zero (i32.const 24)))
+        \\  (func (export "init") (result i32)
+        \\    (memory.init $one $passive (i32.const 32) (i32.const 0) (i32.const 4))
+        \\    (i32.load $one (i32.const 32)))
+        \\  (func (export "simd") (result i32)
+        \\    (v128.store $one (i32.const 48) (v128.const i32x4 7 8 9 10))
+        \\    (i32x4.extract_lane 2 (v128.load $one (i32.const 48))))
+        \\  (func (export "active") (result i32) (i32.load $one (i32.const 80)))
+        \\  (func (export "atomics") (result i32)
+        \\    (i32.atomic.store $one (i32.const 0) (i32.const 7))
+        \\    (drop (i32.atomic.rmw.add $one (i32.const 0) (i32.const 5)))
+        \\    (drop (i32.atomic.rmw.cmpxchg $one (i32.const 0) (i32.const 12) (i32.const 13)))
+        \\    (i32.atomic.load $one (i32.const 0)))
+        \\  (func (export "wait") (result i32) (memory.atomic.wait32 $one (i32.const 0) (i32.const 13) (i64.const 0)))
+        \\  (func (export "notify") (result i32) (memory.atomic.notify $one (i32.const 0) (i32.const 1)))
+        \\  (func (export "grow") (result i32)
+        \\    (drop (memory.grow $one (i32.const 1)))
+        \\    (memory.size $one))
+        \\  (func (export "load") (param i32) (result i32) (i32.load $one (local.get 0)))
+        \\  (func (export "atomic-load") (param i32) (result i32) (i32.atomic.load $one (local.get 0)))
+        \\  (func (export "wide-copy") (result i64)
+        \\    (i64.store $wide (i64.const 0) (i64.const 0x1122334455667788))
+        \\    (memory.copy $zero $wide (i32.const 8) (i64.const 0) (i32.const 8))
+        \\    (memory.copy $wide $zero (i64.const 16) (i32.const 8) (i32.const 8))
+        \\    (i64.load $wide (i64.const 16)))
+        \\  (func (export "wide-load") (param i64) (result i32) (i32.load $wide (local.get 0))))
+        \\(assert_return (invoke "store") (i32.const 0x11223344))
+        \\(assert_return (invoke "fill") (i32.const 0x5a5a5a5a))
+        \\(assert_return (invoke "copy") (i32.const 0x11223344))
+        \\(assert_return (invoke "init") (i32.const 0x44434241))
+        \\(assert_return (invoke "simd") (i32.const 9))
+        \\(assert_return (invoke "active") (i32.const 0x5a595857))
+        \\(assert_return (invoke "atomics") (i32.const 13))
+        \\(assert_return (invoke "wait") (i32.const 2))
+        \\(assert_return (invoke "notify") (i32.const 0))
+        \\(assert_return (invoke "grow") (i32.const 2))
+        \\(assert_return (invoke "load" (i32.const 131068)) (i32.const 0))
+        \\(assert_trap (invoke "load" (i32.const 131070)) "out of bounds memory access")
+        \\(assert_trap (invoke "atomic-load" (i32.const 131072)) "out of bounds memory access")
+        \\(assert_return (invoke "wide-copy") (i64.const 0x1122334455667788))
+        \\(assert_trap (invoke "wide-load" (i64.const 65533)) "out of bounds memory access")
+        \\(assert_trap (invoke "wide-load" (i64.const 0x100000000)) "out of bounds memory access")
+        \\(module binary
+        \\  "\00\61\73\6d\01\00\00\00\01\05\01\60\00\01\7f\03\02\01\00\05\05\02\00\01\00\01\07\07\01\03\72\75\6e"
+        \\  "\00\00\0a\3d\01\3b\00\41\c0\00\fd\0c\01\00\00\00\02\00\00\00\03\00\00\00\04\00\00\00\fd\5a\42\01\00"
+        \\  "\02\41\c0\00\fd\0c\0a\00\00\00\14\00\00\00\1e\00\00\00\28\00\00\00\fd\56\42\01\00\01\fd\1b\01\0b")
+        \\(assert_return (invoke "run") (i32.const 3))
+    ;
+    try expectScriptPasses("multi-memory-instructions", script);
+    if (comptime builtin.cpu.arch == .x86_64) {
+        // The baseline tier leaves these functions to the optimizing one.
+        const aot_harness = @import("aot_harness.zig");
+        const saved_tier = aot_harness.g_jit_tier;
+        defer aot_harness.g_jit_tier = saved_tier;
+        aot_harness.g_jit_tier = .baseline;
+        try expectModesPass(&.{.aot}, std.testing.allocator, "multi-memory-instructions-baseline", script);
+    }
+}
+
+test "AOT values: a constant length of memory.copy between memories is in a register" {
+    try expectScriptPasses("multi-memory-copy-length",
+        \\(module
+        \\  (memory $zero 1 3)
+        \\  (memory $one 3 4)
+        \\  (data (memory $zero) (i32.const 0) "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10\11\12\13\14\15\16\17\18\19\1a\1b\1c\1d\1e\1f\20")
+        \\  (func $g (param i64)
+        \\    (drop (memory.grow $zero (i32.const 0)))
+        \\    (i64.store $zero (i32.const 200) (local.get 0))
+        \\    (drop (memory.grow $one (i32.const 1)))
+        \\    (i64.store $one (i32.const 448) (local.get 0)))
+        \\  (func (export "copy") (param $a i32) (param $h i64) (result i64) (local $i i32)
+        \\    (local.set $h (i64.xor (local.get $h) (i64.extend_i32_s (memory.grow $zero (i32.const 2)))))
+        \\    (block $b (loop $l
+        \\      (call $g (local.get $h))
+        \\      (local.set $h (i64.xor (i64.rotl (local.get $h) (i64.const 19)) (i64.extend_i32_u (i32.load8_s $one (i32.add (local.get $a) (local.get $i))))))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $l (i32.lt_u (local.get $i) (i32.const 28)))))
+        \\    (memory.copy $one $zero (i32.add (local.get $a) (i32.const 30)) (i32.add (local.get $a) (i32.const 15)) (i32.const 2))
+        \\    (i64.xor (local.get $h) (i64.load $one (i32.add (local.get $a) (i32.const 24))))))
+        \\(assert_return (invoke "copy" (i32.const 4) (i64.const 77)) (i64.const 0x1514000004c00000))
+    );
+}
+
+test "AOT values: two imports of one memory see each other's stores and growth" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try expectModesPass(&.{ .interp, .aot }, arena.allocator(), "multi-memory-aliases",
+        \\(module $owner
+        \\  (memory (export "m") 1 3)
+        \\  (func (export "grow") (result i32) (memory.grow (i32.const 1))))
+        \\(register "owner" $owner)
+        \\(module
+        \\  (import "owner" "m" (memory $first 1 3))
+        \\  (import "owner" "m" (memory $alias 1 3))
+        \\  (memory $wide i64 1)
+        \\  (func (export "store-load") (result i32)
+        \\    (i32.store $first (i32.const 4) (i32.const 77))
+        \\    (i32.load $alias (i32.const 4)))
+        \\  (func (export "grow-alias") (result i32)
+        \\    (drop (memory.grow $alias (i32.const 1)))
+        \\    (i32.store $first (i32.const 196604) (i32.const 5))
+        \\    (i32.load $alias (i32.const 196604)))
+        \\  (func (export "size") (result i32) (memory.size $alias)))
+        \\(assert_return (invoke "store-load") (i32.const 77))
+        \\(assert_return (invoke $owner "grow") (i32.const 1))
+        \\(assert_return (invoke "size") (i32.const 2))
+        \\(assert_return (invoke "grow-alias") (i32.const 5))
+        \\(assert_return (invoke "size") (i32.const 3))
+    );
+}
+
+test "AOT values: the owner of a memory reaches pages that another module added" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try expectModesPass(&.{ .interp, .aot }, arena.allocator(), "memory-grown-by-importer",
+        \\(module $owner
+        \\  (memory (export "m") 1 2)
+        \\  (func (export "load") (param i32) (result i32) (i32.load (local.get 0))))
+        \\(register "owner" $owner)
+        \\(module
+        \\  (import "owner" "m" (memory 1 2))
+        \\  (import "owner" "load" (func $load (param i32) (result i32)))
+        \\  (func (export "run") (result i32)
+        \\    (drop (memory.grow (i32.const 1)))
+        \\    (i32.store (i32.const 65536) (i32.const 9))
+        \\    (call $load (i32.const 65536))))
+        \\(assert_return (invoke "run") (i32.const 9))
+    );
+}

@@ -414,7 +414,7 @@ pub fn loadWithOptions(
 
     // Validate version
     const version = try reader.readU32Le();
-    if (version != types.aot_version) return error.InvalidVersion;
+    if (!types.isSupportedAotVersion(version)) return error.InvalidVersion;
 
     var module = AotModule{};
     var arena: std.heap.ArenaAllocator = .init(allocator);

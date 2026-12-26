@@ -34,9 +34,14 @@ const task_cancellation = @import("../common/task_cancellation.zig");
 const tiering_mod = @import("tiering.zig");
 const table_subscribers = @import("table_subscribers.zig");
 const memories_mod = @import("memories.zig");
+pub const MemoryInfo = memories_mod.MemoryInfo;
+pub const refreshMemorySubscribers = memories_mod.refreshSubscribers;
 pub const memGrowHelper = memories_mod.growHelper;
+pub const memGrowIndexedHelper = memories_mod.growIndexedHelper;
 pub const memFillHelper = memories_mod.fillHelper;
+pub const memFillIndexedHelper = memories_mod.fillIndexedHelper;
 pub const memCopyHelper = memories_mod.copyHelper;
+pub const memCopyIndexedHelper = memories_mod.copyIndexedHelper;
 
 // ─── Windows crash handler (debug only) ─────────────────────────────────────
 const windows = std.os.windows;
@@ -828,6 +833,19 @@ pub const VmCtx = extern struct {
     funcref_ptrs_ptr: usize = 0,
     /// `fn (*VmCtx, packed_offset_table, value, len) void`.
     table_fill_fn: usize = 0,
+    /// Kept for the native stack limit and its trap helper.
+    _reserved_stack_limit: [2]usize = @splat(0),
+    /// `[*]MemoryInfo`, one descriptor per memory, read by compiled code
+    /// that accesses any memory but the first (AOT format 15). Appended so
+    /// format-14 code keeps every existing VmCtx offset.
+    memories_info_ptr: usize = 0,
+    /// The helpers below take the memory index after the VmCtx.
+    mem_grow_indexed_fn: usize = 0,
+    mem_fill_indexed_fn: usize = 0,
+    mem_copy_indexed_fn: usize = 0,
+    futex_notify_indexed_fn: usize = 0,
+    futex_wait32_indexed_fn: usize = 0,
+    futex_wait64_indexed_fn: usize = 0,
 };
 
 pub const vmctx_func_table_type_backing_ptr_offset: u32 = @offsetOf(VmCtx, "func_table_type_backing_ptr");
@@ -1602,10 +1620,14 @@ fn checkSandboxCancel(vmctx: *VmCtx) void {
 }
 
 pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u64, expected: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
+    return aotAtomicWait32Indexed(vmctx, 0, addr, expected, timeout_lo, timeout_hi);
+}
+
+pub fn aotAtomicWait32Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, expected: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
     const timeout_ns: i64 = @bitCast(@as(u64, timeout_hi) << 32 | @as(u64, timeout_lo));
     checkSandboxCancel(vmctx);
     if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
-    const mem = aotWaitMemory(vmctx, addr, 4);
+    const mem = aotWaitMemory(vmctx, memory_idx, addr, 4);
     const result = mem.wait32Cancellable(
         @intCast(addr),
         expected,
@@ -1652,11 +1674,15 @@ pub fn aotAtomicWait32(vmctx: *VmCtx, addr: u64, expected: u32, timeout_lo: u32,
 
 /// Host helper for `memory.atomic.wait64`.
 pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u64, exp_lo: u32, exp_hi: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
+    return aotAtomicWait64Indexed(vmctx, 0, addr, exp_lo, exp_hi, timeout_lo, timeout_hi);
+}
+
+pub fn aotAtomicWait64Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, exp_lo: u32, exp_hi: u32, timeout_lo: u32, timeout_hi: u32) callconv(.c) i32 {
     const expected: u64 = @as(u64, exp_hi) << 32 | @as(u64, exp_lo);
     const timeout_ns: i64 = @bitCast(@as(u64, timeout_hi) << 32 | @as(u64, timeout_lo));
     checkSandboxCancel(vmctx);
     if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
-    const mem = aotWaitMemory(vmctx, addr, 8);
+    const mem = aotWaitMemory(vmctx, memory_idx, addr, 8);
     const result = mem.wait64Cancellable(
         @intCast(addr),
         expected,
@@ -1705,7 +1731,11 @@ pub fn aotAtomicWait64(vmctx: *VmCtx, addr: u64, exp_lo: u32, exp_hi: u32, timeo
 /// Wakes up to `count` threads waiting on `mem[addr]`.
 /// Returns the number of threads actually woken.
 pub fn aotAtomicNotify(vmctx: *VmCtx, addr: u64, count: u32) callconv(.c) i32 {
-    const mem = aotWaitMemory(vmctx, addr, 4);
+    return aotAtomicNotifyIndexed(vmctx, 0, addr, count);
+}
+
+pub fn aotAtomicNotifyIndexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, count: u32) callconv(.c) i32 {
+    const mem = aotWaitMemory(vmctx, memory_idx, addr, 4);
     return @intCast(mem.notify(@intCast(addr), count) catch |err| switch (err) {
         error.NotShared => return 0,
         error.OutOfBounds => aotTrapOOBFromHost(vmctx),
@@ -1718,13 +1748,13 @@ pub fn aotAtomicNotify(vmctx: *VmCtx, addr: u64, count: u32) callconv(.c) i32 {
     });
 }
 
-fn aotWaitMemory(vmctx: *VmCtx, addr: u64, width: u32) *types.MemoryInstance {
+fn aotWaitMemory(vmctx: *VmCtx, memory_idx: u32, addr: u64, width: u32) *types.MemoryInstance {
     std.debug.assert(std.math.isPowerOfTwo(width));
     if (addr & (width - 1) != 0) aotTrapUnalignedFromHost(vmctx);
     if (vmctx.instance_ptr == 0) aotTrapOOBFromHost(vmctx);
     const inst: *AotInstance = @ptrFromInt(vmctx.instance_ptr);
-    if (inst.memories.len == 0) aotTrapOOBFromHost(vmctx);
-    const mem = inst.memories[0];
+    if (memory_idx >= inst.memories.len) aotTrapOOBFromHost(vmctx);
+    const mem = inst.memories[memory_idx];
     if (addr + width > mem.byteLen()) aotTrapOOBFromHost(vmctx);
     return mem;
 }
@@ -2170,6 +2200,8 @@ pub const AotInstance = struct {
     /// multi-table programs can do table.get/set/size/grow per-table without
     /// cross-table corruption.
     tables_info: []TableInfo = &.{},
+    /// Per-memory native descriptors. Slot 0 mirrors the legacy VmCtx fields.
+    memories_info: []MemoryInfo = &.{},
     /// Backing storage for each per-table `usize` array (excluding table 0,
     /// which shares `func_table`). Entry `i-1` holds the backing slice for
     /// wasm table index `i`.
@@ -2464,6 +2496,11 @@ pub fn instantiateWithOverridesAndLimits(
     inst.memories = mem_alloc.memories;
     inst.memories_owned = mem_alloc.owned;
     errdefer freeMemories(inst.memories, inst.memories_owned, allocator);
+    if (inst.memories.len > 0) {
+        inst.memories_info = allocator.alloc(MemoryInfo, inst.memories.len) catch return error.OutOfMemory;
+        @memset(inst.memories_info, .{});
+    }
+    errdefer if (inst.memories_info.len > 0) allocator.free(inst.memories_info);
 
     const table_alloc = try allocateTables(module, allocator, imported_table_overrides, limits.max_table_elements);
     inst.tables = table_alloc.tables;
@@ -2755,6 +2792,13 @@ pub fn cloneForThread(
         &.{};
     errdefer if (func_sig_ids.len > 0) allocator.free(func_sig_ids);
     const ptr_to_sig: []PtrSigEntry = &.{};
+    const memories_info: []MemoryInfo = if (parent.memories_info.len > 0)
+        allocator.alloc(MemoryInfo, parent.memories_info.len) catch
+            return error.OutOfMemory
+    else
+        &.{};
+    errdefer if (memories_info.len > 0) allocator.free(memories_info);
+    @memset(memories_info, .{});
     const tables_info: []TableInfo = if (parent.tables_info.len > 0)
         allocator.alloc(TableInfo, parent.tables_info.len) catch
             return error.OutOfMemory
@@ -2802,6 +2846,7 @@ pub fn cloneForThread(
         .func_table = &.{},
         .funcptrs = funcptrs,
         .funcref_ptrs = &.{},
+        .memories_info = memories_info,
         .tables_info = tables_info,
         .extra_tables_storage = extra_tables_storage,
         .elem_segments_dropped = elem_segments_dropped,
@@ -2871,6 +2916,7 @@ pub fn destroy(inst: *AotInstance) void {
     if (inst.sig_table.len > 0) allocator.free(inst.sig_table);
     if (inst.func_sig_ids.len > 0) allocator.free(inst.func_sig_ids);
     if (inst.ptr_to_sig.len > 0) allocator.free(inst.ptr_to_sig);
+    if (inst.memories_info.len > 0) allocator.free(inst.memories_info);
     if (inst.tables_info.len > 0) allocator.free(inst.tables_info);
     if (inst.extra_tables_storage.len > 0) allocator.free(inst.extra_tables_storage);
     inst.thread_context.deinit();
@@ -2906,6 +2952,7 @@ fn refreshVmCtxForInstance(inst: *AotInstance) void {
         vmctx.memory_max_size = 0;
         vmctx.memory_pages = 0;
     }
+    memories_mod.refreshInfos(inst);
 
     vmctx.globals_ptr = @intFromPtr(inst.globals_storage.ptr);
     vmctx.globals_count = @intCast(inst.globals.len);
@@ -2929,6 +2976,12 @@ fn refreshVmCtxForInstance(inst: *AotInstance) void {
     vmctx.mem_grow_fn = @intFromPtr(&memGrowHelper);
     vmctx.mem_fill_fn = @intFromPtr(&memFillHelper);
     vmctx.mem_copy_fn = @intFromPtr(&memCopyHelper);
+    vmctx.mem_grow_indexed_fn = @intFromPtr(&memGrowIndexedHelper);
+    vmctx.mem_fill_indexed_fn = @intFromPtr(&memFillIndexedHelper);
+    vmctx.mem_copy_indexed_fn = @intFromPtr(&memCopyIndexedHelper);
+    vmctx.futex_notify_indexed_fn = @intFromPtr(&aotAtomicNotifyIndexed);
+    vmctx.futex_wait32_indexed_fn = @intFromPtr(&aotAtomicWait32Indexed);
+    vmctx.futex_wait64_indexed_fn = @intFromPtr(&aotAtomicWait64Indexed);
     vmctx.trap_oob_fn = @intFromPtr(&aotTrapOOB);
     vmctx.trap_unreachable_fn = @intFromPtr(&aotTrapUnreachable);
     vmctx.trap_idivz_fn = @intFromPtr(&aotTrapIntDivZero);
@@ -3136,9 +3189,9 @@ test "AOT thread task cancellation targets only matching VmCtx subscribers" {
         second_context.cancellationGroupToken(),
         .release,
     );
-    try mem.subscribeVmCtx(@ptrCast(first_vmctx), allocator);
+    try mem.subscribeVmCtx(@ptrCast(first_vmctx), &memories_mod.refreshSubscribers, allocator);
     defer mem.unsubscribeVmCtx(@ptrCast(first_vmctx));
-    try mem.subscribeVmCtx(@ptrCast(second_vmctx), allocator);
+    try mem.subscribeVmCtx(@ptrCast(second_vmctx), &memories_mod.refreshSubscribers, allocator);
     defer mem.unsubscribeVmCtx(@ptrCast(second_vmctx));
 
     first_source.cancel();
@@ -3360,7 +3413,7 @@ test "AOT thread targeted cancellation publication serializes with scope transit
         .is_shared = true,
     }, allocator);
     defer mem.release(allocator);
-    try mem.subscribeVmCtx(@ptrCast(&inst.vmctx), allocator);
+    try mem.subscribeVmCtx(@ptrCast(&inst.vmctx), &memories_mod.refreshSubscribers, allocator);
     defer mem.unsubscribeVmCtx(@ptrCast(&inst.vmctx));
 
     var terminal = termination.State{};
@@ -3492,7 +3545,7 @@ test "AOT thread targeted cancellation is race-safe across task scope transition
         .is_shared = true,
     }, allocator);
     defer mem.release(allocator);
-    try mem.subscribeVmCtx(@ptrCast(&inst.vmctx), allocator);
+    try mem.subscribeVmCtx(@ptrCast(&inst.vmctx), &memories_mod.refreshSubscribers, allocator);
     defer mem.unsubscribeVmCtx(@ptrCast(&inst.vmctx));
 
     var terminal = termination.State{};
@@ -3638,8 +3691,9 @@ fn subscribeVmCtxToMemories(inst: *AotInstance) !void {
         for (inst.memories[0..subscribed]) |mem| mem.unsubscribeVmCtx(vmctx_opaque);
     }
     for (inst.memories) |mem| {
-        try mem.subscribeVmCtx(vmctx_opaque, inst.allocator);
+        try mem.subscribeVmCtx(vmctx_opaque, &memories_mod.refreshSubscribers, inst.allocator);
         subscribed += 1;
+        memories_mod.refreshNewSubscriber(&inst.vmctx, mem);
     }
 }
 
@@ -5941,7 +5995,14 @@ test "VmCtx layout: fields at expected offsets" {
     try std.testing.expectEqual(@as(usize, 504), @offsetOf(VmCtx, "osr_poll_fn"));
     try std.testing.expectEqual(@as(usize, 512), @offsetOf(VmCtx, "funcref_ptrs_ptr"));
     try std.testing.expectEqual(@as(usize, 520), @offsetOf(VmCtx, "table_fill_fn"));
-    try std.testing.expectEqual(@as(usize, 528), @sizeOf(VmCtx));
+    try std.testing.expectEqual(@as(usize, 544), @offsetOf(VmCtx, "memories_info_ptr"));
+    try std.testing.expectEqual(@as(usize, 552), @offsetOf(VmCtx, "mem_grow_indexed_fn"));
+    try std.testing.expectEqual(@as(usize, 560), @offsetOf(VmCtx, "mem_fill_indexed_fn"));
+    try std.testing.expectEqual(@as(usize, 568), @offsetOf(VmCtx, "mem_copy_indexed_fn"));
+    try std.testing.expectEqual(@as(usize, 576), @offsetOf(VmCtx, "futex_notify_indexed_fn"));
+    try std.testing.expectEqual(@as(usize, 584), @offsetOf(VmCtx, "futex_wait32_indexed_fn"));
+    try std.testing.expectEqual(@as(usize, 592), @offsetOf(VmCtx, "futex_wait64_indexed_fn"));
+    try std.testing.expectEqual(@as(usize, 600), @sizeOf(VmCtx));
 }
 
 test "VmCtx layout: AotInstance.vmctx is 4096-byte page-aligned" {

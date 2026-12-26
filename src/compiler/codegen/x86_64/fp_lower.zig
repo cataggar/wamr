@@ -505,7 +505,7 @@ pub fn tryLoad(code: *emit.CodeBuffer, inst: ir.Inst, ld: anytype, ctx: *const C
     const x = ctx.xmmOf(inst.dest orelse return false) orelse return false;
     const w = memWidth(ld.size) orelse return false;
     if (ld.sign_extend) return false;
-    const addr = try mem_lane.prepareMemAddr(code, &ctx.scalar, ld.base, ld.offset, ld.size, ld.bounds_known, ld.checked_end);
+    const addr = try mem_lane.prepareMemAddr(code, &ctx.scalar, ld.base, ld.offset, ld.size, ld.bounds_known, ld.checked_end, ld.memory_idx);
     try fe.load(code, w, x, .{ .mem = memOperand(addr) });
     return true;
 }
@@ -513,7 +513,7 @@ pub fn tryLoad(code: *emit.CodeBuffer, inst: ir.Inst, ld: anytype, ctx: *const C
 pub fn tryStore(code: *emit.CodeBuffer, st: anytype, ctx: *const Ctx) !bool {
     const x = ctx.xmmOf(st.val) orelse return false;
     const w = memWidth(st.size) orelse return false;
-    const addr = try mem_lane.prepareMemAddr(code, &ctx.scalar, st.base, st.offset, st.size, st.bounds_known, st.checked_end);
+    const addr = try mem_lane.prepareMemAddr(code, &ctx.scalar, st.base, st.offset, st.size, st.bounds_known, st.checked_end, st.memory_idx);
     try fe.store(code, w, memOperand(addr), x);
     return true;
 }
@@ -528,8 +528,8 @@ fn memWidth(size: u8) ?Width {
 
 fn memOperand(addr: mem_lane.MemAddr) fe.Mem {
     return switch (addr) {
-        .direct => |d| .{ .base = .r15, .disp = d },
-        .sib => |s| .{ .base = .r15, .index = s.index, .disp = s.disp },
+        .direct => |d| .{ .base = d.base, .disp = d.disp },
+        .sib => |s| .{ .base = s.base, .index = s.index, .disp = s.disp },
     };
 }
 

@@ -357,13 +357,14 @@ pub fn compileCoreWasmCached(
         !opts.frame_attribution.enabled and !jit_tiering.moduleHasMemory64OrShared(&module))
     {
         const target_abi = codegen_cache.TargetAbi.forHost(opts.target_arch);
+        const lazy_skip: []const bool = if (opts.jit_tier == .tiered and !jit_tiering.moduleHasSharedTable(&module)) opts.baseline_lazy_skip else &.{};
         var base_res = jit_tiering.compileModuleBaseline(allocator, &module, .{
             .jit_tier = opts.jit_tier,
             .verify_mode = opts.verify_mode,
             .guard_page_bounds_elision = jit_tiering.hostGuardPageBoundsElision(&module),
             .cancel_points = opts.cancel_points or jit_tiering.moduleUsesThreads(&module),
             .osr = opts.osr != .off,
-            .lazy_skip = if (opts.jit_tier == .tiered and !jit_tiering.moduleHasSharedTable(&module)) opts.baseline_lazy_skip else &.{},
+            .lazy_skip = lazy_skip,
             .lazy_entry_stubs = opts.baseline_lazy_entry_stubs,
             .jobs = opts.jobs,
         }) catch return error.CoreCompileFailed;
@@ -379,6 +380,10 @@ pub fn compileCoreWasmCached(
             target_abi,
             opts.fuel_points,
             opts.cancel_points or jit_tiering.moduleUsesThreads(&module),
+            // The baseline tier leaves a function that reaches another memory
+            // to the optimizing compiler, now or when it is deferred.
+            module.import_memory_count + module.memories.len > 1 and
+                (base_res.ssa_fallback_count != 0 or std.mem.indexOfScalar(bool, lazy_skip, true) != null),
         );
         errdefer allocator.free(cwasm);
         try finishPhase(opts, &phase_start, "emit_ns");
@@ -517,10 +522,14 @@ pub fn compileCoreWasmCached(
         .func_type_indices = ir_module.func_type_indices.items,
     };
     const module_epoch = codegen_cache.hashModuleEpoch(epoch_inputs);
+    const indexed_memory = ir_module.usesIndexedMemory();
 
     var frame_attribution_opts = opts.frame_attribution;
     if (frame_attribution_opts.enabled) {
-        frame_attribution_opts.cwasm_aot_version = emit_aot.aot_version;
+        frame_attribution_opts.cwasm_aot_version = if (indexed_memory)
+            emit_aot.aot_indexed_memory_version
+        else
+            emit_aot.aot_version;
         frame_attribution_opts.compiler_build_id = config.version;
     }
     const guard_page_bounds_elision = !config.unikraft_jit and
@@ -608,6 +617,7 @@ pub fn compileCoreWasmCached(
         target_abi,
         opts.fuel_points,
         opts.cancel_points or ir_module.spawns_threads,
+        indexed_memory,
     );
     errdefer allocator.free(cwasm);
     try finishPhase(opts, &phase_start, "emit_ns");
@@ -1585,6 +1595,7 @@ pub fn emitModuleToCwasm(
     target_abi: codegen_cache.TargetAbi,
     fuel_points: bool,
     cancel_points: bool,
+    indexed_memory: bool,
 ) PrecompileError![]u8 {
     var emit_arena = std.heap.ArenaAllocator.init(allocator);
     defer emit_arena.deinit();
@@ -1726,7 +1737,7 @@ pub fn emitModuleToCwasm(
         break :blk entries;
     };
 
-    const target_info_opts: emit_aot.AotEmitOptions = if (config.unikraft_jit)
+    var target_info_opts: emit_aot.AotEmitOptions = if (config.unikraft_jit)
         emit_aot.nativeFuelTargetInfoOptions()
     else blk: {
         var ti = emit_aot.targetInfoOptions(switch (target_abi) {
@@ -1738,6 +1749,7 @@ pub fn emitModuleToCwasm(
         if (cancel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_cancel_points;
         break :blk ti;
     };
+    if (indexed_memory) target_info_opts.version = emit_aot.aot_indexed_memory_version;
 
     const image = emit_aot.emit(
         allocator,

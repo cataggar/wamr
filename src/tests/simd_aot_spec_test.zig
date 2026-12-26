@@ -401,7 +401,7 @@ test "native AOT SIMD-128: 0x40 multi-memory SIMD memarg and lane index validati
     defer bad_arena.deinit();
     try testing.expectError(error.UnknownMemory, wamr.loader.load(&bad_memidx_wasm, bad_arena.allocator()));
 
-    // 2. Two-memory module with mem_idx = 1 -> loader accepts, AOT frontend rejects UnsupportedOpcode.
+    // 2. Two-memory module with mem_idx = 1 -> loader and AOT frontend retain the index.
     const two_mem_wasm = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
         0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
@@ -414,7 +414,18 @@ test "native AOT SIMD-128: 0x40 multi-memory SIMD memarg and lane index validati
     var two_arena = std.heap.ArenaAllocator.init(allocator);
     defer two_arena.deinit();
     var two_mem_mod = try wamr.loader.load(&two_mem_wasm, two_arena.allocator());
-    try testing.expectError(error.UnsupportedOpcode, wamr.frontend.lowerModule(&two_mem_mod, allocator));
+    var lowered = try wamr.frontend.lowerModule(&two_mem_mod, allocator);
+    defer lowered.deinit();
+    const insts = lowered.functions.items[0].blocks.items[0].instructions.items;
+    var found = false;
+    for (insts) |inst| switch (inst.op) {
+        .v128_load => |load| {
+            try testing.expectEqual(@as(u32, 1), load.memory_idx);
+            found = true;
+        },
+        else => {},
+    };
+    try testing.expect(found);
 
     // 3. v128.load8_lane with out-of-range lane index 16 -> loader MUST reject IllegalOpcode.
     const bad_lane_wasm = [_]u8{

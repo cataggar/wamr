@@ -1349,6 +1349,37 @@ pub const IrModule = struct {
         try self.functions.append(self.allocator, func);
         return idx;
     }
+
+    pub fn usesIndexedMemory(self: *const IrModule) bool {
+        for (self.functions.items) |func| {
+            for (func.blocks.items) |block| {
+                for (block.instructions.items) |inst| switch (inst.op) {
+                    .load => |op| if (op.memory_idx != 0) return true,
+                    .store => |op| if (op.memory_idx != 0) return true,
+                    .v128_load => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_splat => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_zero => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_extend => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_lane => |op| if (op.memory_idx != 0) return true,
+                    .v128_store => |op| if (op.memory_idx != 0) return true,
+                    .v128_store_lane => |op| if (op.memory_idx != 0) return true,
+                    .atomic_load => |op| if (op.memory_idx != 0) return true,
+                    .atomic_store => |op| if (op.memory_idx != 0) return true,
+                    .atomic_rmw => |op| if (op.memory_idx != 0) return true,
+                    .atomic_cmpxchg => |op| if (op.memory_idx != 0) return true,
+                    .atomic_notify => |op| if (op.memory_idx != 0) return true,
+                    .atomic_wait => |op| if (op.memory_idx != 0) return true,
+                    .memory_size => |memory_idx| if (memory_idx != 0) return true,
+                    .memory_grow => |op| if (op.memory_idx != 0) return true,
+                    .memory_fill => |op| if (op.memory_idx != 0) return true,
+                    .memory_copy => |op| if (op.dst_memory_idx != 0 or op.src_memory_idx != 0) return true,
+                    .memory_init => |op| if (op.memory_idx != 0) return true,
+                    else => {},
+                };
+            }
+        }
+        return false;
+    }
 };
 
 // ── Tests ──────────────────────────────────────────────────────────

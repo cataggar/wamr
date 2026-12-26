@@ -447,6 +447,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     // <path> after a successful emit so the next bisect cycle can
     // reuse it.
     const target_abi = codegen_cache.TargetAbi.forHost(target_arch);
+    const indexed_memory = ir_module.usesIndexedMemory();
     const epoch_inputs: codegen_cache.ModuleEpochInputs = .{
         .wamr_build_id = wamr.version.string,
         .target_arch = target_arch,
@@ -483,7 +484,10 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     const codegen_timing = passes.codegenTimingOptionsFromEnv(init.environ_map);
     var frame_attribution = passes.frameAttributionOptionsFromEnv(init.environ_map);
     if (frame_attribution.enabled) {
-        frame_attribution.cwasm_aot_version = emit_aot.aot_version;
+        frame_attribution.cwasm_aot_version = if (indexed_memory)
+            emit_aot.aot_indexed_memory_version
+        else
+            emit_aot.aot_version;
         frame_attribution.compiler_build_id = wamr.version.string;
     }
     const guard_page_bounds_elision = !native_profile and
@@ -759,21 +763,23 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     };
     defer if (fn_name_entries) |e| allocator.free(e);
 
+    var emit_options = if (native_profile) emit_aot.nativeTargetInfoOptions() else blk: {
+        var ti = emit_aot.targetInfoOptions(switch (target_abi) {
+            .x86_64_sysv => .x86_64_sysv,
+            .x86_64_win64 => .x86_64_win64,
+            .aarch64_aapcs => .aarch64_aapcs64,
+        });
+        if (fuel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_fuel_metered;
+        if (cancel_points or ir_module.spawns_threads) ti.e_flags |= emit_aot.native_abi.hosted_flag_cancel_points;
+        break :blk ti;
+    };
+    if (indexed_memory) emit_options.version = emit_aot.aot_indexed_memory_version;
     const aot_binary = try emit_aot.withTypeDigests(allocator, try emit_aot.emit(
         allocator,
         compiled.code,
         compiled.offsets,
         exports.items,
-        if (native_profile) emit_aot.nativeTargetInfoOptions() else blk: {
-            var ti = emit_aot.targetInfoOptions(switch (target_abi) {
-                .x86_64_sysv => .x86_64_sysv,
-                .x86_64_win64 => .x86_64_win64,
-                .aarch64_aapcs => .aarch64_aapcs64,
-            });
-            if (fuel_points) ti.e_flags |= emit_aot.native_abi.hosted_flag_fuel_metered;
-            if (cancel_points or ir_module.spawns_threads) ti.e_flags |= emit_aot.native_abi.hosted_flag_cancel_points;
-            break :blk ti;
-        },
+        emit_options,
         if (data_segs.items.len > 0) data_segs.items else null,
         if (import_entries.items.len > 0) import_entries.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,
@@ -1196,7 +1202,14 @@ fn compileAndSpawn(
                 std.debug.print("error: failed to write '{s}': {s}\n", .{ artifact_path, @errorName(err) });
                 std.process.exit(1);
             };
-            writeCoreSidecar(allocator, io, artifact_path, wasm_data, target_arch) catch |err| {
+            writeCoreSidecar(
+                allocator,
+                io,
+                artifact_path,
+                wasm_data,
+                target_arch,
+                std.mem.readInt(u32, cwasm[4..8], .little),
+            ) catch |err| {
                 std.debug.print("warning: failed to write fingerprint sidecar for '{s}': {s}\n", .{ artifact_path, @errorName(err) });
             };
             did_compile = true;
@@ -1517,12 +1530,13 @@ fn writeCoreSidecar(
     artifact_path: []const u8,
     wasm_data: []const u8,
     target_arch: TargetArch,
+    aot_version: u32,
 ) !void {
     var hex_hash: [64]u8 = undefined;
     hexSha256Into(wasm_data, &hex_hash);
 
     const sidecar: CoreSidecar = .{
-        .aot_version = emit_aot.aot_version,
+        .aot_version = aot_version,
         .wamr_build_id = wamr.version.string,
         .target_arch = targetArchName(target_arch),
         .wasm_sha256 = &hex_hash,
@@ -1590,7 +1604,7 @@ fn coreArtifactFresh(
     const magic = std.mem.readInt(u32, header[0..4], .little);
     const version = std.mem.readInt(u32, header[4..8], .little);
     if (magic != emit_aot.aot_magic) return false;
-    if (version != emit_aot.aot_version) return false;
+    if (!wamr.types.isSupportedAotVersion(version)) return false;
 
     // 2. Read + parse the sidecar.
     const sidecar_path = coreSidecarPathAlloc(allocator, artifact_path) catch return false;
@@ -1607,7 +1621,7 @@ fn coreArtifactFresh(
         .{ .ignore_unknown_fields = true },
     ) catch return false;
 
-    if (parsed.aot_version != emit_aot.aot_version) return false;
+    if (parsed.aot_version != version) return false;
     if (!std.mem.eql(u8, parsed.wamr_build_id, wamr.version.string)) return false;
     if (!std.mem.eql(u8, parsed.target_arch, targetArchName(target_arch))) return false;
 

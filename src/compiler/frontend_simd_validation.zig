@@ -41,7 +41,7 @@ pub fn readMemArg(code: []const u8, ip: *usize, sub: u32) LowerError!MemArg {
     const alignment = raw_align & 0x3F;
     if (alignment > (opcode.simdMemoryNaturalAlignment(sub) orelse return error.InvalidBytecode))
         return error.InvalidBytecode;
-    const memory_idx = if ((raw_align & 0x40) != 0) try frontend_index.readMemoryIndex(code, ip) else 0;
+    const memory_idx = if ((raw_align & 0x40) != 0) frontend_index.readMemoryIndex(code, ip) else 0;
     return .{ .alignment = alignment, .offset = try readU64(code, ip), .memory_idx = memory_idx };
 }
 
