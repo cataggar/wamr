@@ -53,7 +53,7 @@ a bigger binary (~25 MB) and per-invocation compile latency.
 | Build | `zig build -Doptimize=safe` | `zig build -Doptimize=safe -Djit=true` |
 | Core wasm | `wamrc compile foo.wasm` → `wamr run foo.cwasm` | `wamr run foo.wasm` |
 | Component | `wamrc compile-component foo.wasm` → `wamr run foo.wasm` (auto-detects the sidecar manifest) | `wamr run foo.wasm` (no manifest needed) |
-| One-shot testing | `wamrc run foo.wasm` (compiles, then spawns `wamr` as a subprocess) | `wamr run foo.wasm` (single process, no subprocess) |
+| One-shot testing | `wamrc run foo.wasm` (compiles, then runs `wamr` in its place) | `wamr run foo.wasm` (single process, no subprocess) |
 | Binary size / compiler | Small; no compiler linked in | Larger; compiler linked in |
 
 Both flows produce identical guest-observable behavior — the JIT path

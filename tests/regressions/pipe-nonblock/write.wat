@@ -14,6 +14,7 @@
     (local $errno i32)
     (local $n i32)
     (local $expected-ready i32)
+    (local $signaled i32)
 
     i32.const 0
     i32.const 65536
@@ -27,6 +28,15 @@
     i32.const 32
     i32.const 1
     i32.store
+    i32.const 48
+    i32.const 60
+    i32.store
+    i32.const 52
+    i32.const 1
+    i32.store
+    i32.const 60
+    i32.const 127
+    i32.store8
     i32.const 80
     i32.const 1
     i32.store
@@ -80,6 +90,29 @@
         if
           local.get $errno
           call $exit
+        end
+        local.get $signaled
+        i32.eqz
+        if
+          i32.const 2
+          i32.const 48
+          i32.const 1
+          i32.const 56
+          call $write
+          if
+            i32.const 96
+            call $exit
+          end
+          i32.const 56
+          i32.load
+          i32.const 1
+          i32.ne
+          if
+            i32.const 97
+            call $exit
+          end
+          i32.const 1
+          local.set $signaled
         end
         local.get $expected-ready
         if

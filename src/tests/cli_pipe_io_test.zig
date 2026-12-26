@@ -6,6 +6,7 @@ const testing = std.testing;
 const byte_count = 1024 * 1024;
 const chunk_size = 4096;
 const fixture_dir = "tests/regressions/pipe-nonblock/";
+const transfer_signal = 0x7f;
 
 const can_exec_aot = switch (builtin.cpu.arch) {
     .x86_64, .aarch64 => true,
@@ -30,7 +31,6 @@ const Transfer = struct {
 
     fn run(self: *Transfer) void {
         defer _ = std.os.linux.close(self.fd);
-        sleep(100 * std.time.ns_per_ms);
         var buffer: [chunk_size]u8 = @splat('x');
         while (self.total < byte_count) {
             const len = @min(buffer.len, byte_count - self.total);
@@ -87,6 +87,22 @@ fn duplicateFd(fd: std.posix.fd_t) !std.posix.fd_t {
     return @intCast(rc);
 }
 
+fn waitForTransferSignal(fd: std.posix.fd_t) !void {
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    try testing.expectEqual(@as(usize, 1), try std.posix.poll(&poll_fds, 10_000));
+    try testing.expect(poll_fds[0].revents & std.posix.POLL.IN != 0);
+
+    var signal: [1]u8 = undefined;
+    const rc = std.os.linux.read(fd, &signal, signal.len);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+    try testing.expectEqual(@as(usize, 1), rc);
+    try testing.expectEqual(@as(u8, transfer_signal), signal[0]);
+}
+
 fn runTransfer(
     io: std.Io,
     wamr_bin: []const u8,
@@ -96,19 +112,22 @@ fn runTransfer(
     var child = try std.process.spawn(io, .{
         .argv = &.{ wamr_bin, "run", target },
         .stdin = if (direction == .read) .pipe else .ignore,
-        .stdout = if (direction == .write) .pipe else .ignore,
-        .stderr = .inherit,
+        .stdout = .pipe,
+        .stderr = if (direction == .write) .pipe else .inherit,
     });
     errdefer child.kill(io);
 
     const file = if (direction == .read) child.stdin.? else child.stdout.?;
+    const signal_file = if (direction == .read) child.stdout.? else child.stderr.?;
+    try waitForTransferSignal(signal_file.handle);
     var transfer = Transfer{
         .fd = try duplicateFd(file.handle),
         .direction = if (direction == .read) .write else .read,
     };
     const thread = try std.Thread.spawn(.{}, Transfer.run, .{&transfer});
-    const term = try child.wait(io);
+    const wait_result = child.wait(io);
     thread.join();
+    const term = try wait_result;
 
     try testing.expectEqual(
         @as(std.process.Child.Term, .{ .exited = 0 }),

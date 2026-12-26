@@ -5472,6 +5472,9 @@ const InboundHttpResponseSession = struct {
     response_connection_reusable: bool = true,
     expected_content_length: ?usize = null,
     response_error_code: ?HttpErrorCode = null,
+    /// The request was HTTP/1.0, which has no chunked framing: a body of unknown length
+    /// ends with the connection, and its trailers are dropped.
+    http_10: bool = false,
 
     fn create(
         allocator: Allocator,
@@ -6073,26 +6076,25 @@ const InboundHttpResponseSession = struct {
             self.request_method,
             status,
         );
-        if (trailers.declaration) |declaration| {
-            if (semantics.wire_body_allowed) {
-                try head.appendSlice(self.allocator, declaration);
-            }
-        }
-
         const has_body = body_stream_handle != null;
-        const use_chunked = semantics.wire_body_allowed and
-            (trailers.has_entries or
-                trailers.state == .pending or
+        // Trailers need chunks. HTTP/1.0 has none and drops them, so there only a body
+        // without a length has an unknown one; its trailers future is settled all the same.
+        const unknown_length = semantics.wire_body_allowed and
+            ((!self.http_10 and (trailers.has_entries or trailers.state == .pending)) or
                 (has_body and content_length == null));
+        const use_chunked = unknown_length and !self.http_10;
+        if (trailers.declaration) |declaration| {
+            if (use_chunked) try head.appendSlice(self.allocator, declaration);
+        }
         const expected_content_length: ?usize =
-            if (!semantics.wire_body_allowed or use_chunked)
+            if (!semantics.wire_body_allowed or unknown_length)
                 null
             else if (has_body)
                 content_length orelse 0
             else
                 0;
         const wire_content_length: ?usize = switch (semantics.content_length) {
-            .framing => if (use_chunked)
+            .framing => if (unknown_length)
                 null
             else
                 expected_content_length,
@@ -6100,6 +6102,8 @@ const InboundHttpResponseSession = struct {
             .zero => 0,
             .forbidden => null,
         };
+        const connection_reusable = semantics.connection_reusable and
+            !(unknown_length and self.http_10);
 
         if (use_chunked) {
             try head.appendSlice(self.allocator, "Transfer-Encoding: chunked\r\n");
@@ -6112,7 +6116,7 @@ const InboundHttpResponseSession = struct {
         }
         try head.appendSlice(
             self.allocator,
-            if (self.keep_alive and semantics.connection_reusable)
+            if (self.keep_alive and connection_reusable)
                 "Connection: keep-alive\r\n\r\n"
             else
                 "Connection: close\r\n\r\n",
@@ -6148,7 +6152,7 @@ const InboundHttpResponseSession = struct {
         self.head_ready = true;
         self.use_chunked = use_chunked;
         self.suppress_body = !semantics.wire_body_allowed;
-        self.response_connection_reusable = semantics.connection_reusable;
+        self.response_connection_reusable = connection_reusable;
         self.expected_content_length = expected_content_length;
         // `pollP3Trailers` may already have snapshotted and stored the same
         // trailers future (a guest can close the body stream before
@@ -6239,17 +6243,18 @@ const InboundHttpResponseSession = struct {
             status,
         );
         const has_body = body_handle != null;
-        const use_chunked = semantics.wire_body_allowed and
+        const unknown_length = semantics.wire_body_allowed and
             has_body and content_length == null;
+        const use_chunked = unknown_length and !self.http_10;
         const expected_content_length: ?usize =
-            if (!semantics.wire_body_allowed or use_chunked)
+            if (!semantics.wire_body_allowed or unknown_length)
                 null
             else if (has_body)
                 content_length orelse 0
             else
                 0;
         const wire_content_length: ?usize = switch (semantics.content_length) {
-            .framing => if (use_chunked)
+            .framing => if (unknown_length)
                 null
             else
                 expected_content_length,
@@ -26040,7 +26045,8 @@ pub const WasiCliAdapter = struct {
 
     fn httpContentLengthFromHeaderBlock(header_block: []const u8) !usize {
         var lines = std.mem.splitSequence(u8, header_block, "\r\n");
-        _ = lines.next() orelse return error.HttpBadRequest;
+        const request_line = lines.next() orelse return error.HttpBadRequest;
+        const is_http_10 = std.mem.endsWith(u8, request_line, " HTTP/1.0");
         var content_length: ?usize = null;
         while (lines.next()) |line| {
             if (line.len == 0) break;
@@ -26049,10 +26055,11 @@ pub const WasiCliAdapter = struct {
             const name = std.mem.trim(u8, line[0..colon], " \t");
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (name.len == 0) return error.HttpBadRequest;
-            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding") and
-                !std.ascii.eqlIgnoreCase(value, "identity"))
-            {
-                return error.HttpUnsupportedTransferCoding;
+            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                // HTTP/1.0 has no transfer codings: the framing of such a request is faulty
+                // (RFC 9112 §6.1), and a proxy in front can read its body differently.
+                if (is_http_10) return error.HttpBadRequest;
+                if (!std.ascii.eqlIgnoreCase(value, "identity")) return error.HttpUnsupportedTransferCoding;
             }
             if (std.ascii.eqlIgnoreCase(name, "content-length")) {
                 const parsed = std.fmt.parseInt(usize, value, 10) catch return error.HttpBadRequest;
@@ -26113,6 +26120,8 @@ pub const WasiCliAdapter = struct {
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (name.len == 0) return error.HttpBadRequest;
             if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                // As in `httpContentLengthFromHeaderBlock`.
+                if (is_http_10) return error.HttpBadRequest;
                 var tokens = std.mem.tokenizeAny(u8, value, ", \t");
                 while (tokens.next()) |tok| {
                     if (std.ascii.eqlIgnoreCase(tok, "chunked")) {
@@ -26170,6 +26179,8 @@ pub const WasiCliAdapter = struct {
         /// "client closed cleanly before sending a new request" vs
         /// "client tore the connection mid-request".
         any_bytes_consumed: bool = false,
+        /// The last request was HTTP/1.0, whose client cannot read a chunked body.
+        http_10: bool = false,
 
         fn deinit(self: *BufferedLineReader) void {
             self.buf.deinit(self.allocator);
@@ -26377,11 +26388,12 @@ pub const WasiCliAdapter = struct {
             if (std.mem.indexOf(u8, bytes.items, "\r\n")) |line_end| {
                 if (parseHttpRequestLineSyntax(
                     bytes.items[0..line_end],
-                    false,
+                    true,
                 )) |parsed| {
                     request_method.* = HttpRequestMethod.fromDiscriminant(
                         parsed.method_disc,
                     );
+                    reader.http_10 = std.mem.eql(u8, parsed.version, "HTTP/1.0");
                 } else |_| {}
             }
         }
@@ -26399,11 +26411,12 @@ pub const WasiCliAdapter = struct {
                 if (std.mem.indexOf(u8, bytes.items, "\r\n")) |line_end| {
                     if (parseHttpRequestLineSyntax(
                         bytes.items[0..line_end],
-                        false,
+                        true,
                     )) |parsed| {
                         request_method.* = HttpRequestMethod.fromDiscriminant(
                             parsed.method_disc,
                         );
+                        reader.http_10 = std.mem.eql(u8, parsed.version, "HTTP/1.0");
                     } else |_| {}
                 }
             }
@@ -26444,7 +26457,7 @@ pub const WasiCliAdapter = struct {
 
         var lines = std.mem.splitSequence(u8, header_block[0 .. header_end - 4], "\r\n");
         const request_line = lines.next() orelse return error.HttpBadRequest;
-        const parsed_line = try parseHttpRequestLine(request_line, false);
+        const parsed_line = try parseHttpRequestLine(request_line, true);
         const method = parsed_line.method;
         const target = parsed_line.target;
 
@@ -29031,6 +29044,7 @@ pub const WasiCliAdapter = struct {
             ci,
             response_handle,
             keep_alive,
+            false,
             request_method,
             completion_timeout_ns,
             &cancellation_ticket,
@@ -29043,6 +29057,7 @@ pub const WasiCliAdapter = struct {
         ci: *ComponentInstance,
         response_handle: u32,
         keep_alive: bool,
+        http_10: bool,
         request_method: HttpRequestMethod,
         completion_timeout_ns: u64,
         cancellation_ticket: *const P3FallbackCancellationTicket,
@@ -29132,8 +29147,9 @@ pub const WasiCliAdapter = struct {
         // body length is unknown pre-write (no Content-Length) or
         // when guest-supplied trailers need to be carried in the
         // trailer block (RFC 7230 §4.1.2 forbids trailers on
-        // identity-framed responses). (#583 A5)
-        const use_chunked = semantics.wire_body_allowed and
+        // identity-framed responses). (#583 A5) An HTTP/1.0 client gets
+        // the buffered body with its length and no trailers.
+        const use_chunked = !http_10 and semantics.wire_body_allowed and
             (has_trailer_entries or
                 (has_body_stream and content_length == null));
 
@@ -29162,7 +29178,7 @@ pub const WasiCliAdapter = struct {
         // names that will appear after the body. Generate one
         // listing every trailer key so downstream caches can decide
         // whether they need to keep them.
-        if (semantics.wire_body_allowed) {
+        if (use_chunked) {
             if (trailer_fields) |tf| {
                 if (tf.entries.items.len > 0) {
                     var trailer_decl: std.ArrayListUnmanaged(u8) = .empty;
@@ -29399,6 +29415,7 @@ pub const WasiCliAdapter = struct {
         request_method.* = HttpRequestMethod.fromDiscriminant(
             parsed_line.method_disc,
         );
+        reader.http_10 = std.mem.eql(u8, parsed_line.version, "HTTP/1.0");
         try hdr_bytes.appendSlice(self.allocator, first_line);
         try hdr_bytes.appendSlice(self.allocator, "\r\n");
 
@@ -29535,6 +29552,7 @@ pub const WasiCliAdapter = struct {
                     interrupt,
                     null,
                 ) catch break :live null;
+                session.http_10 = reader.http_10;
                 session.start() catch {
                     session.destroy();
                     break :live null;
@@ -29643,6 +29661,7 @@ pub const WasiCliAdapter = struct {
                         ci,
                         outcome.payload,
                         parsed.keep_alive,
+                        reader.http_10,
                         parsed.request_method,
                         http_live_response_completion_timeout_ns,
                         &fallback_ticket,
@@ -31257,6 +31276,7 @@ pub const WasiCliAdapter = struct {
                 null,
             ) catch break :live null;
             session.p2_mode = true;
+            session.http_10 = reader.http_10;
             session.start() catch {
                 session.destroy();
                 break :live null;
@@ -57762,6 +57782,7 @@ test "wasi:http #970 review: fallback settlement observes task cancellation" {
             &ci,
             fixture.response_handle,
             true,
+            false,
             .head,
             5 * std.time.ns_per_s,
             &cancellation_ticket,

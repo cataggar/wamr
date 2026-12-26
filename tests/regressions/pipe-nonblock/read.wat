@@ -3,12 +3,12 @@
     (func $set-flags (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read"
     (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "poll_oneoff"
     (func $poll (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit"
     (func $exit (param i32)))
-  (import "wasi_snapshot_preview1" "clock_time_get"
-    (func $clock (param i32 i64 i32) (result i32)))
   (memory (export "memory") 2)
 
   (func (export "_start")
@@ -29,6 +29,15 @@
     i32.const 32
     i32.const 0
     i32.store
+    i32.const 48
+    i32.const 60
+    i32.store
+    i32.const 52
+    i32.const 1
+    i32.store
+    i32.const 60
+    i32.const 127
+    i32.store8
     i32.const 80
     i32.const 1
     i32.store
@@ -44,22 +53,12 @@
       call $exit
     end
 
-    i32.const 1
-    i64.const 0
-    i32.const 200
-    call $clock
-    drop
     i32.const 0
     i32.const 0
     i32.const 1
     i32.const 8
     call $read
     local.set $errno
-    i32.const 1
-    i64.const 0
-    i32.const 208
-    call $clock
-    drop
     local.get $errno
     i32.const 6
     i32.ne
@@ -67,17 +66,52 @@
       i32.const 94
       call $exit
     end
-    i32.const 208
-    i64.load
-    i32.const 200
-    i64.load
-    i64.sub
-    i64.const 50000000
-    i64.gt_u
+
+    i32.const 1
+    i32.const 48
+    i32.const 1
+    i32.const 56
+    call $write
     if
-      i32.const 95
+      i32.const 96
       call $exit
     end
+    i32.const 56
+    i32.load
+    i32.const 1
+    i32.ne
+    if
+      i32.const 97
+      call $exit
+    end
+
+    i32.const 16
+    i32.const 128
+    i32.const 1
+    i32.const 192
+    call $poll
+    if
+      i32.const 92
+      call $exit
+    end
+    i32.const 192
+    i32.load
+    i32.const 1
+    i32.ne
+    if
+      i32.const 93
+      call $exit
+    end
+    i32.const 138
+    i32.load8_u
+    i32.const 1
+    i32.ne
+    if
+      i32.const 98
+      call $exit
+    end
+    i32.const 1
+    local.set $expected-ready
 
     block $done
       loop $again
