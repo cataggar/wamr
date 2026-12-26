@@ -11,7 +11,7 @@ test {
 /// Dead Store Elimination — block-local.
 ///
 /// Removes a store iff a later store within the same basic block writes the
-/// same `(base, offset, size)` location and everything in between neither
+/// same `(memory, base, offset, size)` location and everything in between neither
 /// reads linear memory nor is observable (see `trap_order.isTransparent`).
 ///
 /// Loads end the search because, without alias info, any load may read the
@@ -45,7 +45,9 @@ pub fn deadStoreElimination(func: *ir.IrFunction, allocator: std.mem.Allocator) 
             switch (inst.op) {
                 .store => |*st| {
                     if (shadow) |later| {
-                        if (later.base == st.base and later.offset == st.offset and later.size == st.size) {
+                        if (later.base == st.base and later.offset == st.offset and later.size == st.size and
+                            later.memory_idx == st.memory_idx)
+                        {
                             // `later` now raises the trap for both stores.
                             later.bounds_known = later.bounds_known and st.bounds_known;
                             later.checked_end = @max(later.checked_end, st.checked_end);

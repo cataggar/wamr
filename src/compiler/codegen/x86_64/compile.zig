@@ -5908,7 +5908,7 @@ fn compileInstRA(
             // 32-bit load already zero-extends
             try writeDef(code, alloc_result, dest, dr);
         },
-        .memory_grow => |pages_vreg| {
+        .memory_grow => |memory| {
             const dest = inst.dest orelse return;
             // Call the host grow helper via vmctx.mem_grow_fn(vmctx, delta_pages).
             // ABI-portable: arg0 → param_regs[0] (rcx on Win64, rdi on SysV),
@@ -5917,7 +5917,7 @@ fn compileInstRA(
             // so no caller-saved vregs are live across this instruction.
             const arg_vmctx = param_regs[0];
             const arg_pages = param_regs[1];
-            const pages_reg = try useVReg(code, alloc_result, pages_vreg, arg_pages);
+            const pages_reg = try useVReg(code, alloc_result, memory.pages, arg_pages);
             try code.movRegReg32(arg_pages, pages_reg);
 
             // Load vmctx into param_regs[0].
@@ -7422,7 +7422,7 @@ test "compileFunctionRA: prologue pins vmctx in rbx (#465) and memory_base in r1
     const block_id = try func.newBlock();
     const block = func.getBlock(block_id);
     const v0 = func.newVReg();
-    try block.append(.{ .op = .memory_size, .dest = v0, .type = .i32 });
+    try block.append(.{ .op = .{ .memory_size = 0 }, .dest = v0, .type = .i32 });
     try block.append(.{ .op = .{ .ret = v0 } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);
@@ -7528,7 +7528,7 @@ test "compileFunctionRA: memory.grow refreshes pinned r15 (issue #466)" {
     const v0 = func.newVReg();
     const v1 = func.newVReg();
     try block.append(.{ .op = .{ .iconst_32 = 1 }, .dest = v0, .type = .i32 });
-    try block.append(.{ .op = .{ .memory_grow = v0 }, .dest = v1, .type = .i32 });
+    try block.append(.{ .op = .{ .memory_grow = .{ .pages = v0 } }, .dest = v1, .type = .i32 });
     try block.append(.{ .op = .{ .ret = v1 } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);
@@ -7988,7 +7988,7 @@ test "compileFunctionRA: memory_size loads into allocated dest register" {
     const block_id = try func.newBlock();
     const block = func.getBlock(block_id);
     const v0 = func.newVReg();
-    try block.append(.{ .op = .memory_size, .dest = v0, .type = .i32 });
+    try block.append(.{ .op = .{ .memory_size = 0 }, .dest = v0, .type = .i32 });
     try block.append(.{ .op = .{ .ret = v0 } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);

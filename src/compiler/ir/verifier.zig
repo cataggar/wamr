@@ -390,8 +390,8 @@ pub fn forEachOperand(
         .i16x8_splat,
         .i64x2_splat,
         .f64x2_splat,
-        .memory_grow,
         => |vreg| cb(ctx, vreg),
+        .memory_grow => |memory| cb(ctx, memory.pages),
 
         .local_set => |ls| cb(ctx, ls.val),
         .global_set => |gs| cb(ctx, gs.val),
@@ -1210,7 +1210,7 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
             try ctx.expect(mi.src, .i32, "src");
             try ctx.expect(mi.len, .i32, "len");
         },
-        .memory_grow => |v| try ctx.expect(v, .i32, "delta"),
+        .memory_grow => |memory| try ctx.expect(memory.pages, .i32, "delta"),
 
         // Tables. Index always i32; element-type-dependent operands skipped.
         .table_get => |tg| try ctx.expect(tg.idx, .i32, "idx"),

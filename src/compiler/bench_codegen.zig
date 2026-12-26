@@ -421,7 +421,7 @@ fn bodyChainedBrIfSameCond(func: *ir.IrFunction, block: *ir.BasicBlock) void {
     const inner_true = func.newBlock() catch unreachable;
     const inner_false = func.newBlock() catch unreachable;
 
-    block.append(.{ .op = .memory_size, .dest = cond, .type = .i32 }) catch unreachable;
+    block.append(.{ .op = .{ .memory_size = 0 }, .dest = cond, .type = .i32 }) catch unreachable;
     block.append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = mid, .else_block = source_else } } }) catch unreachable;
 
     func.getBlock(mid).append(.{ .op = .{ .br_if = .{ .cond = cond, .then_block = inner_true, .else_block = inner_false } } }) catch unreachable;

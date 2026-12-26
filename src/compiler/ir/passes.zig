@@ -818,8 +818,8 @@ pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
             list.append(mf.len);
         },
         .memory_size => {},
-        .memory_grow => |pages| {
-            list.append(pages);
+        .memory_grow => |memory| {
+            list.append(memory.pages);
         },
         .table_size => {},
         .table_get => |tg| list.append(tg.idx),
@@ -1496,8 +1496,8 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
             if (mf.len == old) mf.len = new;
         },
         .memory_size => {},
-        .memory_grow => |*pages| {
-            if (pages.* == old) pages.* = new;
+        .memory_grow => |*memory| {
+            if (memory.pages == old) memory.pages = new;
         },
         .table_size => {},
         .table_get => |*tg| {
@@ -4165,9 +4165,12 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
         }
     }
 
-    // Per-base max-end accumulator, reused across loops.
+    // Per-base max-end accumulators, reused across loops. Memory 0 keeps a
+    // table of its own, so its guards stay in the order they always had.
     var base_max = std.AutoHashMap(ir.VReg, u64).init(allocator);
     defer base_max.deinit();
+    var indexed_max = std.AutoHashMap(MemoryBase, u64).init(allocator);
+    defer indexed_max.deinit();
 
     // Reused per-loop entry-path scratch buffer.
     var entry_path: std.ArrayList(ir.BlockId) = .empty;
@@ -4211,48 +4214,46 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
         // is transparent, so stopping at the first opaque instruction (at the
         // latest, each block's terminator) keeps the scan in order.
         base_max.clearRetainingCapacity();
+        indexed_max.clearRetainingCapacity();
         try trap_order.loopEntryPath(func, loop, dom, allocator, &entry_path);
         for (entry_path.items) |bid| {
             for (func.blocks.items[bid].instructions.items) |*inst| {
                 if (trap_order.memAccess(inst)) |access| {
                     const db = def_block.get(access.base);
                     if (!access.bounds_known.* and db != null and !loop.containsBlock(db.?)) {
-                        const gop = try base_max.getOrPut(access.base);
-                        gop.value_ptr.* = if (gop.found_existing) @max(gop.value_ptr.*, access.end()) else access.end();
+                        const max_end = if (access.memory_idx == 0) blk: {
+                            const gop = try base_max.getOrPut(access.base);
+                            if (!gop.found_existing) gop.value_ptr.* = 0;
+                            break :blk gop.value_ptr;
+                        } else blk: {
+                            const gop = try indexed_max.getOrPut(.{ .memory_idx = access.memory_idx, .base = access.base });
+                            if (!gop.found_existing) gop.value_ptr.* = 0;
+                            break :blk gop.value_ptr;
+                        };
+                        max_end.* = @max(max_end.*, access.end());
                     }
                 }
                 if (!trap_order.isTransparent(inst.*)) break;
             }
         }
 
-        if (base_max.count() == 0) continue;
+        if (base_max.count() == 0 and indexed_max.count() == 0) continue;
 
         // ── Insert guard loads in preheader + mark loop accesses ──
         var bit = base_max.iterator();
-        while (bit.next()) |kv| {
-            const base = kv.key_ptr.*;
-            const max_end = kv.value_ptr.*;
-
-            // Insert guard load before the preheader's terminator.
-            const guard_dest = func.newVReg();
-            const guard_pos = ph_block.instructions.items.len - 1;
-            try ph_block.instructions.insert(ph_block.allocator, guard_pos, .{
-                .op = .{ .load = .{
-                    .base = base,
-                    .offset = 0,
-                    .size = 1,
-                    .checked_end = max_end,
-                } },
-                .dest = guard_dest,
-                .type = .i32,
-            });
-        }
+        while (bit.next()) |kv| try insertBoundsGuard(func, ph_block, 0, kv.key_ptr.*, kv.value_ptr.*);
+        var indexed_it = indexed_max.iterator();
+        while (indexed_it.next()) |kv|
+            try insertBoundsGuard(func, ph_block, kv.key_ptr.memory_idx, kv.key_ptr.base, kv.value_ptr.*);
 
         // Mark all loop-body accesses that the guards cover.
         for (loop.blocks) |bid| {
             for (func.blocks.items[bid].instructions.items) |*inst| {
                 const access = trap_order.memAccess(inst) orelse continue;
-                const guarded_end = base_max.get(access.base) orelse continue;
+                const guarded_end = if (access.memory_idx == 0)
+                    base_max.get(access.base) orelse continue
+                else
+                    indexed_max.get(.{ .memory_idx = access.memory_idx, .base = access.base }) orelse continue;
                 if (access.bounds_known.* or access.end() > guarded_end) continue;
                 access.bounds_known.* = true;
                 changed = true;
@@ -4260,6 +4261,66 @@ pub fn hoistLoopBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Allocator)
         }
     }
     return changed;
+}
+
+/// A guest address in one memory.
+const MemoryBase = struct { memory_idx: u32, base: ir.VReg };
+
+/// A table keyed by `MemoryBase`. Memory 0, by far the most common, gets a
+/// dense map.
+fn PerMemory(comptime V: type) type {
+    return struct {
+        const Self = @This();
+
+        zero: VRegMap(V),
+        other: std.AutoHashMap(MemoryBase, V),
+
+        fn init(allocator: std.mem.Allocator, key_hint: u32) Self {
+            return .{ .zero = .initHint(allocator, key_hint), .other = .init(allocator) };
+        }
+
+        fn deinit(self: *Self) void {
+            self.zero.deinit();
+            self.other.deinit();
+        }
+
+        fn get(self: *const Self, key: MemoryBase) ?V {
+            return if (key.memory_idx == 0) self.zero.get(key.base) else self.other.get(key);
+        }
+
+        fn put(self: *Self, key: MemoryBase, value: V) !void {
+            (try self.getOrPut(key)).value_ptr.* = value;
+        }
+
+        fn getOrPut(self: *Self, key: MemoryBase) !VRegMap(V).GetOrPutResult {
+            if (key.memory_idx == 0) return self.zero.getOrPut(key.base);
+            const gop = try self.other.getOrPut(key);
+            return .{ .value_ptr = gop.value_ptr, .found_existing = gop.found_existing };
+        }
+
+        fn clearRetainingCapacity(self: *Self) void {
+            self.zero.clearRetainingCapacity();
+            self.other.clearRetainingCapacity();
+        }
+    };
+}
+
+/// Insert, before the preheader's terminator, a load whose bounds check covers
+/// `[base, base + max_end)` in memory `memory_idx`.
+fn insertBoundsGuard(func: *ir.IrFunction, ph_block: *ir.BasicBlock, memory_idx: u32, base: ir.VReg, max_end: u64) !void {
+    const guard_dest = func.newVReg();
+    const guard_pos = ph_block.instructions.items.len - 1;
+    try ph_block.instructions.insert(ph_block.allocator, guard_pos, .{
+        .op = .{ .load = .{
+            .base = base,
+            .offset = 0,
+            .size = 1,
+            .checked_end = max_end,
+            .memory_idx = memory_idx,
+        } },
+        .dest = guard_dest,
+        .type = .i32,
+    });
 }
 
 /// Whether `inst` is a single cheap instruction with one register operand.
@@ -5284,7 +5345,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
 
     // Largest end proven for each base on the current dominator path, and the
     // values to restore when the walk leaves a block (0 = nothing proven).
-    var proven = VRegMap(u64).initHint(allocator, func.next_vreg);
+    var proven = PerMemory(u64).init(allocator, func.next_vreg);
     defer proven.deinit();
     var undo: std.ArrayList(BoundsEntry) = .empty;
     defer undo.deinit(allocator);
@@ -5299,7 +5360,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
     // The latest check emitted in this block for each base. It may be widened
     // while `epoch`, the count of opaque instructions so far, is unchanged.
     const Check = struct { checked_end: *u64, epoch: usize };
-    var checks = VRegMap(Check).initHint(allocator, func.next_vreg);
+    var checks = PerMemory(Check).init(allocator, func.next_vreg);
     defer checks.deinit();
 
     var changed = false;
@@ -5308,7 +5369,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
         if (top.phase == 1) {
             while (undo.items.len > top.undo_len) {
                 const entry = undo.pop().?;
-                try proven.put(entry.base, entry.max_end);
+                try proven.put(.{ .memory_idx = entry.memory_idx, .base = entry.base }, entry.max_end);
             }
             _ = stack.pop();
             continue;
@@ -5322,12 +5383,13 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
         for (func.blocks.items[bid].instructions.items) |*inst| {
             if (trap_order.memAccess(inst)) |access| {
                 const end = access.end();
-                const proven_end = proven.get(access.base) orelse 0;
+                const key: MemoryBase = .{ .memory_idx = access.memory_idx, .base = access.base };
+                const proven_end = proven.get(key) orelse 0;
                 var known = end <= proven_end;
                 if (!known) {
-                    try undo.append(allocator, .{ .base = access.base, .max_end = proven_end });
-                    try proven.put(access.base, end);
-                    const check = try checks.getOrPut(access.base);
+                    try undo.append(allocator, .{ .base = access.base, .max_end = proven_end, .memory_idx = access.memory_idx });
+                    try proven.put(key, end);
+                    const check = try checks.getOrPut(key);
                     if (check.found_existing and check.value_ptr.epoch == epoch) {
                         check.value_ptr.checked_end.* = end;
                         changed = true;
@@ -5355,7 +5417,7 @@ pub fn elideRedundantBoundsChecks(func: *ir.IrFunction, allocator: std.mem.Alloc
 }
 
 /// Dominator-table entry: records that `base` has been checked up to `max_end`.
-const BoundsEntry = struct { base: ir.VReg, max_end: u64 };
+const BoundsEntry = struct { base: ir.VReg, max_end: u64, memory_idx: u32 = 0 };
 
 /// Look up the maximum checked end for `base` in the visible portion
 /// of the dominator table (entries at indices >= valid_start).
@@ -6554,7 +6616,7 @@ fn shiftVRegsInInst(inst: *ir.Inst, offset: ir.VReg) void {
             mf.val += offset;
             mf.len += offset;
         },
-        .memory_grow => |*pages| pages.* += offset,
+        .memory_grow => |*memory| memory.pages += offset,
         .table_get => |*tg| tg.idx += offset,
         .table_set => |*ts| {
             ts.idx += offset;
@@ -12062,6 +12124,59 @@ test "hoistLoopBoundsChecks: header load hoisted to preheader" {
     // Both accesses are on the entry path → both marked bounds_known.
     try std.testing.expect(func.getBlock(b1).instructions.items[0].op.load.bounds_known);
     try std.testing.expect(func.getBlock(b2).instructions.items[0].op.load.bounds_known);
+}
+
+test "hoistLoopBoundsChecks: each memory gets a guard of its own" {
+    // b0 (preheader) → b1 (header, loop) → b2 (exit). The header reads one
+    // base in memory 1, then in memory 0, so each needs its own guard.
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 0);
+    defer func.deinit();
+
+    const b0 = try func.newBlock();
+    const b1 = try func.newBlock();
+    const b2 = try func.newBlock();
+    const v_base = func.newVReg();
+    const v_one = func.newVReg();
+    const v_zero = func.newVReg();
+
+    try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 100 }, .dest = v_base });
+    try func.getBlock(b0).append(.{ .op = .{ .br = b1 } });
+    try func.getBlock(b1).append(.{ .op = .{ .load = .{ .base = v_base, .offset = 64, .size = 8, .memory_idx = 1 } }, .dest = v_one, .type = .i64 });
+    try func.getBlock(b1).append(.{ .op = .{ .load = .{ .base = v_base, .offset = 0, .size = 4 } }, .dest = v_zero, .type = .i32 });
+    try func.getBlock(b1).append(.{ .op = .{ .br_if = .{ .cond = v_zero, .then_block = b1, .else_block = b2 } } });
+    try func.getBlock(b2).append(.{ .op = .{ .ret = v_zero } });
+
+    try std.testing.expect(try hoistLoopBoundsChecks(&func, allocator));
+    const ph = func.getBlock(b0).instructions.items;
+    try std.testing.expectEqual(@as(usize, 4), ph.len);
+    try std.testing.expectEqual(@as(u32, 0), ph[1].op.load.memory_idx);
+    try std.testing.expectEqual(@as(u64, 4), ph[1].op.load.checked_end);
+    try std.testing.expectEqual(@as(u32, 1), ph[2].op.load.memory_idx);
+    try std.testing.expectEqual(@as(u64, 72), ph[2].op.load.checked_end);
+}
+
+test "elideRedundantBoundsChecks: a check of one memory proves nothing about another" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 0);
+    defer func.deinit();
+    const b0 = try func.newBlock();
+    const block = func.getBlock(b0);
+    const v_base = func.newVReg();
+    const v_a = func.newVReg();
+    const v_b = func.newVReg();
+    const v_c = func.newVReg();
+    try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = v_base, .type = .i32 });
+    try block.append(.{ .op = .{ .load = .{ .base = v_base, .offset = 0, .size = 8, .memory_idx = 1 } }, .dest = v_a, .type = .i64 });
+    try block.append(.{ .op = .{ .load = .{ .base = v_base, .offset = 0, .size = 4 } }, .dest = v_b, .type = .i32 });
+    try block.append(.{ .op = .{ .load = .{ .base = v_base, .offset = 4, .size = 4, .memory_idx = 1 } }, .dest = v_c, .type = .i32 });
+    try block.append(.{ .op = .{ .ret = v_b } });
+
+    _ = try elideRedundantBoundsChecks(&func, allocator);
+    const insts = block.instructions.items;
+    try std.testing.expect(!insts[2].op.load.bounds_known);
+    try std.testing.expectEqual(@as(u64, 0), insts[2].op.load.checked_end);
+    try std.testing.expect(insts[3].op.load.bounds_known);
 }
 
 test "hoistLoopBoundsChecks: widens to cover multiple header accesses" {

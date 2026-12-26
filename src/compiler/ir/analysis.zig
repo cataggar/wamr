@@ -594,8 +594,8 @@ pub fn addInstUses(live: anytype, inst: ir.Inst) !void {
             try live.put(mf.len, {});
         },
         .memory_size => {},
-        .memory_grow => |pages| {
-            try live.put(pages, {});
+        .memory_grow => |memory| {
+            try live.put(memory.pages, {});
         },
         .table_size => {},
         .table_get => |tg| {
@@ -1244,8 +1244,8 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) !void {
             try last_use.put(mf.len, pos);
         },
         .memory_size => {},
-        .memory_grow => |pages| {
-            try last_use.put(pages, pos);
+        .memory_grow => |memory| {
+            try last_use.put(memory.pages, pos);
         },
         .table_size => {},
         .table_get => |tg| {

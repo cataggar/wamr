@@ -113,6 +113,25 @@ pub fn forwardRedundantLoads(func: *ir.IrFunction, allocator: std.mem.Allocator)
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
+test "forwardRedundantLoads: one address in two memories is two locations" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 0);
+    defer func.deinit();
+    const b = try func.newBlock();
+    const blk = &func.blocks.items[b];
+
+    const base = func.newVReg();
+    const first = func.newVReg();
+    const second = func.newVReg();
+    const sum = func.newVReg();
+    try blk.append(.{ .op = .{ .load = .{ .base = base, .offset = 8, .size = 4 } }, .dest = first, .type = .i32 });
+    try blk.append(.{ .op = .{ .load = .{ .base = base, .offset = 8, .size = 4, .memory_idx = 1 } }, .dest = second, .type = .i32 });
+    try blk.append(.{ .op = .{ .add = .{ .lhs = first, .rhs = second } }, .dest = sum, .type = .i32 });
+
+    try std.testing.expect(!try forwardRedundantLoads(&func, allocator));
+    try std.testing.expectEqual(second, blk.instructions.items[2].op.add.rhs);
+}
+
 test "forwardRedundantLoads: local_set then local_get rewrites use to set's val" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 0, 0);

@@ -525,7 +525,7 @@ const Generator = struct {
             },
             16 => _ = try self.emit(b, .{ .lt_s = bin }, .i64),
             17 => _ = try self.emit(b, .{ .global_get = 0 }, .i64),
-            18 => _ = try self.emit(b, .{ .memory_grow = bin.lhs }, .i32),
+            18 => _ = try self.emit(b, .{ .memory_grow = .{ .pages = bin.lhs } }, .i32),
             else => {
                 // A mid-block copy group with fan-out.
                 const pairs = try self.func.allocator.alloc(ir.Inst.ParallelCopy, self.random.intRangeAtMost(usize, 1, 4));
@@ -916,7 +916,7 @@ test "without preserved registers, a value is saved around the only call it cros
     const back = try a.dupe(ir.Inst.ParallelCopy, &.{.{ .dst = sum, .src = next, .ty = .f64 }});
     try func.getBlock(loop).append(.{ .op = .{ .parallel_copy = back }, .type = .void });
     try func.getBlock(loop).append(.{ .op = .{ .br_if = .{ .cond = init[0], .then_block = loop, .else_block = latch } }, .type = .void });
-    try func.getBlock(latch).append(.{ .op = .{ .memory_grow = init[0] }, .dest = func.newVReg(), .type = .i32 });
+    try func.getBlock(latch).append(.{ .op = .{ .memory_grow = .{ .pages = init[0] } }, .dest = func.newVReg(), .type = .i32 });
     try func.getBlock(latch).append(.{ .op = .{ .br_if = .{ .cond = init[0], .then_block = loop, .else_block = exit } }, .type = .void });
     try func.getBlock(exit).append(.{ .op = .{ .ret = sum }, .type = .f64 });
 

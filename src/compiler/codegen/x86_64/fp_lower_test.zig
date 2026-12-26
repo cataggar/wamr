@@ -780,7 +780,7 @@ fn vectorOp(comptime name: []const u8, comptime Payload: type, choice: usize) ?i
                     break :blk tag;
                 },
                 .bool => false,
-                .int => if (T == ir.VReg and !comptime std.mem.eql(u8, field, "alignment")) blk: {
+                .int => if (T == ir.VReg and !comptime (std.mem.eql(u8, field, "alignment") or std.mem.eql(u8, field, "memory_idx"))) blk: {
                     const v = next;
                     comptime next += 1;
                     break :blk v;

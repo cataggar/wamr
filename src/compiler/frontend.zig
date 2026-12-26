@@ -1235,9 +1235,9 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .f32_load,
             .f64_load,
             => {
-                const offset = try frontend_index.readMemArg(code, &ip);
+                const memarg = try frontend_index.readMemArg(code, &ip);
                 const base = safePop(&vreg_stack);
-                const addr = try indices.address(base, offset);
+                const addr = try indices.address(memarg.memory_idx, base, memarg.offset);
                 const dest = ir_func.newVReg();
                 const size: u8 = switch (op) {
                     .i32_load8_s, .i32_load8_u, .i64_load8_s, .i64_load8_u => 1,
@@ -1261,7 +1261,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .f64_load => .f64,
                     else => .i32,
                 };
-                try ir_func.getBlock(current_block).append(.{ .op = .{ .load = .{ .base = addr.base, .offset = addr.offset, .size = size, .sign_extend = sign_extend } }, .dest = dest, .type = ir_type });
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .load = .{ .base = addr.base, .offset = addr.offset, .size = size, .sign_extend = sign_extend, .memory_idx = memarg.memory_idx } }, .dest = dest, .type = ir_type });
                 try vreg_stack.append(allocator, dest);
             },
             // ── Store variants ───────────────────────────────────────────
@@ -1275,10 +1275,10 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             .f32_store,
             .f64_store,
             => {
-                const offset = try frontend_index.readMemArg(code, &ip);
+                const memarg = try frontend_index.readMemArg(code, &ip);
                 const val = safePop(&vreg_stack);
                 const base = safePop(&vreg_stack);
-                const addr = try indices.address(base, offset);
+                const addr = try indices.address(memarg.memory_idx, base, memarg.offset);
                 const size: u8 = switch (op) {
                     .i32_store8, .i64_store8 => 1,
                     .i32_store16, .i64_store16 => 2,
@@ -1286,7 +1286,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_store, .f64_store => 8,
                     else => unreachable,
                 };
-                try ir_func.getBlock(current_block).append(.{ .op = .{ .store = .{ .base = addr.base, .offset = addr.offset, .size = size, .val = val } } });
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .store = .{ .base = addr.base, .offset = addr.offset, .size = size, .val = val, .memory_idx = memarg.memory_idx } } });
             },
             .br_table => {
                 const count = readU32(code, &ip);
@@ -1507,17 +1507,17 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                 dead_code = true;
             },
             .memory_size => {
-                try frontend_index.readMemoryIndex(code, &ip);
+                const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
                 const dest = ir_func.newVReg();
-                try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_size = {} }, .dest = dest, .type = .i32 });
-                try vreg_stack.append(allocator, try indices.memorySize(dest));
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_size = memory_idx }, .dest = dest, .type = .i32 });
+                try vreg_stack.append(allocator, try indices.memorySize(memory_idx, dest));
             },
             .memory_grow => {
-                try frontend_index.readMemoryIndex(code, &ip);
-                const pages = try indices.memoryIndex(safePop(&vreg_stack));
+                const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                const pages = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
                 const dest = ir_func.newVReg();
-                try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_grow = pages }, .dest = dest, .type = .i32 });
-                try vreg_stack.append(allocator, try indices.memorySizeBefore(dest));
+                try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_grow = .{ .pages = pages, .memory_idx = memory_idx } }, .dest = dest, .type = .i32 });
+                try vreg_stack.append(allocator, try indices.memorySizeBefore(memory_idx, dest));
             },
 
             // ── i64 arithmetic ──────────────────────────────────────────
@@ -1812,27 +1812,33 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         try vreg_stack.append(allocator, dest);
                     },
                     .memory_copy => {
-                        try frontend_index.readMemoryIndex(code, &ip); // dst
-                        try frontend_index.readMemoryIndex(code, &ip); // src
-                        const len = try indices.memoryIndex(safePop(&vreg_stack));
-                        const src = try indices.memoryIndex(safePop(&vreg_stack));
-                        const dst = try indices.memoryIndex(safePop(&vreg_stack));
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_copy = .{ .dst = dst, .src = src, .len = len } } });
+                        const dst_memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                        const src_memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                        const len = try indices.memoryCopyLength(dst_memory_idx, src_memory_idx, safePop(&vreg_stack));
+                        const src = try indices.memoryIndex(src_memory_idx, safePop(&vreg_stack));
+                        const dst = try indices.memoryIndex(dst_memory_idx, safePop(&vreg_stack));
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_copy = .{
+                            .dst = dst,
+                            .src = src,
+                            .len = len,
+                            .dst_memory_idx = dst_memory_idx,
+                            .src_memory_idx = src_memory_idx,
+                        } } });
                     },
                     .memory_fill => {
-                        try frontend_index.readMemoryIndex(code, &ip);
-                        const len = try indices.memoryIndex(safePop(&vreg_stack));
+                        const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
+                        const len = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
                         const val = safePop(&vreg_stack);
-                        const dst = try indices.memoryIndex(safePop(&vreg_stack));
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_fill = .{ .dst = dst, .val = val, .len = len } } });
+                        const dst = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_fill = .{ .dst = dst, .val = val, .len = len, .memory_idx = memory_idx } } });
                     },
                     .memory_init => {
                         const seg_idx = readU32(code, &ip);
-                        try frontend_index.readMemoryIndex(code, &ip);
+                        const memory_idx = try frontend_index.readMemoryIndex(code, &ip);
                         const len = safePop(&vreg_stack);
                         const src = safePop(&vreg_stack);
-                        const dst = try indices.memoryIndex(safePop(&vreg_stack));
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_init = .{ .seg_idx = seg_idx, .dst = dst, .src = src, .len = len } } });
+                        const dst = try indices.memoryIndex(memory_idx, safePop(&vreg_stack));
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .memory_init = .{ .seg_idx = seg_idx, .dst = dst, .src = src, .len = len, .memory_idx = memory_idx } } });
                     },
                     .data_drop => {
                         const seg_idx = readU32(code, &ip);
@@ -1893,28 +1899,28 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
 
                     .memory_atomic_notify => {
-                        const offset = try frontend_index.readMemArg(code, &ip);
+                        const memarg = try frontend_index.readMemArg(code, &ip);
                         const count = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
-                        const addr = try indices.atomicAddress(base, offset);
+                        const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
                         const dest = ir_func.newVReg();
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_notify = .{ .base = addr.base, .offset = addr.offset, .count = count } }, .dest = dest, .type = .i32 });
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_notify = .{ .base = addr.base, .offset = addr.offset, .count = count, .memory_idx = memarg.memory_idx } }, .dest = dest, .type = .i32 });
                         try vreg_stack.append(allocator, dest);
                     },
 
                     .memory_atomic_wait32, .memory_atomic_wait64 => {
-                        const offset = try frontend_index.readMemArg(code, &ip);
+                        const memarg = try frontend_index.readMemArg(code, &ip);
                         const timeout = safePop(&vreg_stack);
                         const expected = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
-                        const addr = try indices.atomicAddress(base, offset);
+                        const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
                         const size: u8 = switch (sub_opcode) {
                             .memory_atomic_wait32 => 4,
                             .memory_atomic_wait64 => 8,
                             else => unreachable,
                         };
                         const dest = ir_func.newVReg();
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_wait = .{ .base = addr.base, .offset = addr.offset, .expected = expected, .timeout = timeout, .size = size } }, .dest = dest, .type = .i32 });
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_wait = .{ .base = addr.base, .offset = addr.offset, .expected = expected, .timeout = timeout, .size = size, .memory_idx = memarg.memory_idx } }, .dest = dest, .type = .i32 });
                         try vreg_stack.append(allocator, dest);
                     },
 
@@ -1926,9 +1932,9 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_load16_u,
                     .i64_atomic_load32_u,
                     => {
-                        const offset = try frontend_index.readMemArg(code, &ip);
+                        const memarg = try frontend_index.readMemArg(code, &ip);
                         const base = safePop(&vreg_stack);
-                        const addr = try indices.atomicAddress(base, offset);
+                        const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
                         const dest = ir_func.newVReg();
                         const size: u8 = switch (sub_opcode) {
                             .i32_atomic_load => 4,
@@ -1942,7 +1948,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                             .i32_atomic_load, .i32_atomic_load8_u, .i32_atomic_load16_u => .i32,
                             else => .i64,
                         };
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_load = .{ .base = addr.base, .offset = addr.offset, .size = size } }, .dest = dest, .type = ir_type });
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_load = .{ .base = addr.base, .offset = addr.offset, .size = size, .memory_idx = memarg.memory_idx } }, .dest = dest, .type = ir_type });
                         try vreg_stack.append(allocator, dest);
                     },
 
@@ -1954,10 +1960,10 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_store16,
                     .i64_atomic_store32,
                     => {
-                        const offset = try frontend_index.readMemArg(code, &ip);
+                        const memarg = try frontend_index.readMemArg(code, &ip);
                         const val = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
-                        const addr = try indices.atomicAddress(base, offset);
+                        const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
                         const size: u8 = switch (sub_opcode) {
                             .i32_atomic_store => 4,
                             .i64_atomic_store => 8,
@@ -1966,7 +1972,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                             .i64_atomic_store32 => 4,
                             else => unreachable,
                         };
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_store = .{ .base = addr.base, .offset = addr.offset, .size = size, .val = val } } });
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_store = .{ .base = addr.base, .offset = addr.offset, .size = size, .val = val, .memory_idx = memarg.memory_idx } } });
                     },
 
                     .i32_atomic_rmw_add,
@@ -2012,10 +2018,10 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_rmw16_xchg_u,
                     .i64_atomic_rmw32_xchg_u,
                     => {
-                        const offset = try frontend_index.readMemArg(code, &ip);
+                        const memarg = try frontend_index.readMemArg(code, &ip);
                         const val = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
-                        const addr = try indices.atomicAddress(base, offset);
+                        const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
                         const dest = ir_func.newVReg();
                         const rmw_op: ir.Inst.AtomicRmwOp = switch (sub_opcode) {
                             .i32_atomic_rmw_add, .i64_atomic_rmw_add, .i32_atomic_rmw8_add_u, .i32_atomic_rmw16_add_u, .i64_atomic_rmw8_add_u, .i64_atomic_rmw16_add_u, .i64_atomic_rmw32_add_u => .add,
@@ -2038,7 +2044,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                             .i32_atomic_rmw_add, .i32_atomic_rmw_sub, .i32_atomic_rmw_and, .i32_atomic_rmw_or, .i32_atomic_rmw_xor, .i32_atomic_rmw_xchg, .i32_atomic_rmw8_add_u, .i32_atomic_rmw8_sub_u, .i32_atomic_rmw8_and_u, .i32_atomic_rmw8_or_u, .i32_atomic_rmw8_xor_u, .i32_atomic_rmw8_xchg_u, .i32_atomic_rmw16_add_u, .i32_atomic_rmw16_sub_u, .i32_atomic_rmw16_and_u, .i32_atomic_rmw16_or_u, .i32_atomic_rmw16_xor_u, .i32_atomic_rmw16_xchg_u => .i32,
                             else => .i64,
                         };
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_rmw = .{ .base = addr.base, .offset = addr.offset, .size = size, .val = val, .op = rmw_op } }, .dest = dest, .type = ir_type });
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_rmw = .{ .base = addr.base, .offset = addr.offset, .size = size, .val = val, .op = rmw_op, .memory_idx = memarg.memory_idx } }, .dest = dest, .type = ir_type });
                         try vreg_stack.append(allocator, dest);
                     },
 
@@ -2050,11 +2056,11 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     .i64_atomic_rmw16_cmpxchg_u,
                     .i64_atomic_rmw32_cmpxchg_u,
                     => {
-                        const offset = try frontend_index.readMemArg(code, &ip);
+                        const memarg = try frontend_index.readMemArg(code, &ip);
                         const replacement = safePop(&vreg_stack);
                         const expected = safePop(&vreg_stack);
                         const base = safePop(&vreg_stack);
-                        const addr = try indices.atomicAddress(base, offset);
+                        const addr = try indices.atomicAddress(memarg.memory_idx, base, memarg.offset);
                         const dest = ir_func.newVReg();
                         const size: u8 = switch (sub_opcode) {
                             .i32_atomic_rmw_cmpxchg => 4,
@@ -2068,7 +2074,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                             .i32_atomic_rmw_cmpxchg, .i32_atomic_rmw8_cmpxchg_u, .i32_atomic_rmw16_cmpxchg_u => .i32,
                             else => .i64,
                         };
-                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_cmpxchg = .{ .base = addr.base, .offset = addr.offset, .size = size, .expected = expected, .replacement = replacement } }, .dest = dest, .type = ir_type });
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .atomic_cmpxchg = .{ .base = addr.base, .offset = addr.offset, .size = size, .expected = expected, .replacement = replacement, .memory_idx = memarg.memory_idx } }, .dest = dest, .type = ir_type });
                         try vreg_stack.append(allocator, dest);
                     },
 

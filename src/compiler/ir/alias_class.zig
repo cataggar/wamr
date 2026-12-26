@@ -17,6 +17,7 @@ pub const MemKey = struct {
     sign_extend: bool,
     /// A sign-extending load fills 32 or 64 bits depending on its type.
     type: ir.IrType,
+    memory_idx: u32 = 0,
 };
 
 /// Build a `MemKey` from an `Op.load` payload and its result type.
@@ -27,6 +28,7 @@ pub fn memKeyFromLoad(ld: anytype, ty: ir.IrType) MemKey {
         .size = ld.size,
         .sign_extend = ld.sign_extend,
         .type = ty,
+        .memory_idx = ld.memory_idx,
     };
 }
 
@@ -35,6 +37,7 @@ pub const StoreRange = struct {
     base: ir.VReg,
     offset: u32,
     size: u8,
+    memory_idx: u32 = 0,
 };
 
 /// Build a store range for a full 128-bit SIMD store.
@@ -43,6 +46,7 @@ pub fn storeRangeFromV128Store(st: anytype) StoreRange {
         .base = st.base,
         .offset = st.offset,
         .size = 16,
+        .memory_idx = st.memory_idx,
     };
 }
 
@@ -52,6 +56,7 @@ pub fn storeRangeFromV128StoreLane(st: anytype) StoreRange {
         .base = st.base,
         .offset = st.offset,
         .size = st.accessSize(),
+        .memory_idx = st.memory_idx,
     };
 }
 
@@ -69,10 +74,10 @@ pub fn storeAliases(key: MemKey, st: anytype) bool {
 ///
 /// `mem` and `local` are disjoint alias classes:
 ///   * A linear-memory `store` never invalidates `.local`.
-///   * For `.mem`, stores with the same base VReg use precise byte-range
-///     overlap; stores with a different base VReg invalidate conservatively
-///     because distinct guest-address VRegs can still evaluate to the same
-///     address.
+///   * For `.mem`, stores with the same base VReg and memory use precise
+///     byte-range overlap; other stores invalidate conservatively because
+///     distinct guest-address VRegs can still evaluate to the same address
+///     and two memory indices can import the same memory.
 ///   * A `local_set i, v` invalidates only `.local = i` — never `.mem`,
 ///     and never `.local = j` for `j != i` (wasm locals are not aliased
 ///     across distinct indices).
@@ -89,11 +94,11 @@ pub const LoadKey = union(enum) {
 /// True iff a memory store may invalidate a value held under `key`.
 /// `.local` entries are never invalidated by memory stores.
 /// `.mem` entries use precise byte-range overlap for the same base VReg and
-/// conservative invalidation for different base VRegs.
+/// memory, and conservative invalidation otherwise.
 pub fn storeAliasesLoad(key: LoadKey, st: anytype) bool {
     return switch (key) {
         .local => false,
-        .mem => |m| if (m.base == st.base) storeAliases(m, st) else true,
+        .mem => |m| if (m.base == st.base and m.memory_idx == st.memory_idx) storeAliases(m, st) else true,
     };
 }
 

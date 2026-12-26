@@ -15,18 +15,23 @@ const leb128 = @import("../shared/utils/leb128.zig");
 const beyond_end: i32 = -1;
 
 /// Read a memory index. Code generation knows only the first memory.
-pub fn readMemoryIndex(code: []const u8, ip: *usize) error{UnsupportedOpcode}!void {
+pub fn readMemoryIndex(code: []const u8, ip: *usize) error{UnsupportedOpcode}!u32 {
     const idx = leb128.readUnsignedLossy(u32, code, ip);
-    if (idx == 0) return;
+    if (idx == 0) return 0;
     frontend.report("wamrc: unsupported access to memory {d}\n", .{idx});
     return error.UnsupportedOpcode;
 }
 
-/// Read the immediates of a memory access and return its static offset.
-pub fn readMemArg(code: []const u8, ip: *usize) error{UnsupportedOpcode}!u64 {
+pub const MemArg = struct {
+    memory_idx: u32,
+    offset: u64,
+};
+
+/// Read the immediates of a memory access.
+pub fn readMemArg(code: []const u8, ip: *usize) error{UnsupportedOpcode}!MemArg {
     const flags = leb128.readUnsignedLossy(u32, code, ip);
-    if (flags & 0x40 != 0) try readMemoryIndex(code, ip);
-    return leb128.readUnsignedLossy(u64, code, ip);
+    const memory_idx = if (flags & 0x40 != 0) try readMemoryIndex(code, ip) else 0;
+    return .{ .memory_idx = memory_idx, .offset = leb128.readUnsignedLossy(u64, code, ip) };
 }
 
 pub const Address = struct { base: ir.VReg, offset: u32 };
@@ -35,24 +40,22 @@ pub const Lowering = struct {
     func: *ir.IrFunction,
     block: *const ir.BlockId,
     module: *const types.WasmModule,
-    /// Whether the first memory has 64-bit indices.
-    memory64: bool,
 
     pub fn init(func: *ir.IrFunction, block: *const ir.BlockId, module: *const types.WasmModule) Lowering {
-        return .{ .func = func, .block = block, .module = module, .memory64 = firstMemoryIs64(module) };
+        return .{ .func = func, .block = block, .module = module };
     }
 
-    /// The address `base + offset` in the first memory.
-    pub fn address(self: Lowering, base: ir.VReg, offset: u64) !Address {
+    /// The address `base + offset` in a selected memory.
+    pub fn address(self: Lowering, memory_idx: u32, base: ir.VReg, offset: u64) !Address {
         if (std.math.cast(u32, offset)) |small|
-            return .{ .base = try self.memoryIndex(base), .offset = small };
+            return .{ .base = try self.memoryIndex(memory_idx, base), .offset = small };
         return .{ .base = try self.emit(.{ .iconst_32 = beyond_end }, .i32), .offset = 0 };
     }
 
     /// Like `address`, but one out of reach stays as aligned as it was:
     /// atomics check that first.
-    pub fn atomicAddress(self: Lowering, base: ir.VReg, offset: u64) !Address {
-        if (!self.memory64) return self.address(base, offset);
+    pub fn atomicAddress(self: Lowering, memory_idx: u32, base: ir.VReg, offset: u64) !Address {
+        if (!self.isMemory64(memory_idx)) return self.address(memory_idx, base, offset);
         const upper_bits = try self.emit(.{ .iconst_64 = -8 }, .i64);
         if (std.math.cast(u32, offset)) |small| {
             const beyond = try self.emit(.{ .@"and" = .{ .lhs = try self.isBeyond(base), .rhs = upper_bits } }, .i64);
@@ -61,9 +64,9 @@ pub const Lowering = struct {
         return .{ .base = try self.wrappedOr(base, upper_bits), .offset = @intCast(offset % 8) };
     }
 
-    /// An address, length or page count for the first memory.
-    pub fn memoryIndex(self: Lowering, index: ir.VReg) !ir.VReg {
-        return if (self.memory64) self.narrow(index) else index;
+    /// An address, length or page count for a selected memory.
+    pub fn memoryIndex(self: Lowering, memory_idx: u32, index: ir.VReg) !ir.VReg {
+        return if (self.isMemory64(memory_idx)) self.narrow(index) else index;
     }
 
     pub fn tableIndex(self: Lowering, table: u32, index: ir.VReg) !ir.VReg {
@@ -71,13 +74,19 @@ pub const Lowering = struct {
     }
 
     /// What `memory.size` returns, from the 32 bits that code generation and the runtime use.
-    pub fn memorySize(self: Lowering, size: ir.VReg) !ir.VReg {
-        return if (self.memory64) self.emit(.{ .extend_i32_u = size }, .i64) else size;
+    pub fn memorySize(self: Lowering, memory_idx: u32, size: ir.VReg) !ir.VReg {
+        return if (self.isMemory64(memory_idx)) self.emit(.{ .extend_i32_u = size }, .i64) else size;
     }
 
     /// What `memory.grow` returns: the size before, or -1.
-    pub fn memorySizeBefore(self: Lowering, size: ir.VReg) !ir.VReg {
-        return if (self.memory64) self.widenSizeBefore(size) else size;
+    pub fn memorySizeBefore(self: Lowering, memory_idx: u32, size: ir.VReg) !ir.VReg {
+        return if (self.isMemory64(memory_idx)) self.widenSizeBefore(size) else size;
+    }
+
+    /// `memory.copy` takes the smaller of the source and destination index types.
+    pub fn memoryCopyLength(self: Lowering, dst_memory_idx: u32, src_memory_idx: u32, size: ir.VReg) !ir.VReg {
+        const memory_idx = if (self.isMemory64(src_memory_idx)) dst_memory_idx else src_memory_idx;
+        return self.memoryIndex(memory_idx, size);
     }
 
     pub fn tableSize(self: Lowering, table: u32, size: ir.VReg) !ir.VReg {
@@ -86,6 +95,10 @@ pub const Lowering = struct {
 
     pub fn tableSizeBefore(self: Lowering, table: u32, size: ir.VReg) !ir.VReg {
         return if (self.isTable64(table)) self.widenSizeBefore(size) else size;
+    }
+
+    pub fn isMemory64(self: Lowering, idx: u32) bool {
+        return memoryIs64(self.module, idx);
     }
 
     fn isTable64(self: Lowering, idx: u32) bool {
@@ -130,12 +143,14 @@ pub const Lowering = struct {
     }
 };
 
-fn firstMemoryIs64(module: *const types.WasmModule) bool {
-    if (module.import_memory_count > 0) {
-        const imp = importOf(module, .memory, 0) orelse return false;
+fn memoryIs64(module: *const types.WasmModule, idx: u32) bool {
+    const imported = module.import_memory_count;
+    if (idx < imported) {
+        const imp = importOf(module, .memory, idx) orelse return false;
         return if (imp.memory_type) |memory| memory.is_memory64 else false;
     }
-    return module.memories.len > 0 and module.memories[0].is_memory64;
+    const local = idx - imported;
+    return local < module.memories.len and module.memories[local].is_memory64;
 }
 
 /// The import that defines memory or table `idx`.

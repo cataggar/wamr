@@ -5787,7 +5787,7 @@ fn compileInst(
         .global_get => |idx| try emitGlobalGet(code, inst, idx, reg_map, v128_map, v128_cache, fctx),
         .global_set => |gs| try emitGlobalSet(code, inst, gs, reg_map, v128_map, v128_cache, fctx),
         .memory_size => try emitMemorySize(code, inst, reg_map),
-        .memory_grow => |pages_vreg| try emitMemoryGrow(code, inst, pages_vreg, reg_map, fctx),
+        .memory_grow => |memory| try emitMemoryGrow(code, inst, memory.pages, reg_map, fctx),
         .memory_fill => |mf| try emitMemoryFill(code, mf, reg_map, fctx),
         .memory_copy => |mc| try emitMemoryCopy(code, mc, reg_map, fctx),
 
@@ -12544,8 +12544,8 @@ fn collectHintPoints(
                     try appendArgRegHint(&hints, allocator, mf.val, .x2);
                     try appendArgRegHint(&hints, allocator, mf.len, .x3);
                 },
-                .memory_grow => |pages_vreg| {
-                    try appendArgRegHint(&hints, allocator, pages_vreg, .x1);
+                .memory_grow => |memory| {
+                    try appendArgRegHint(&hints, allocator, memory.pages, .x1);
                 },
                 .table_grow => |tg| {
                     try appendArgRegHint(&hints, allocator, tg.init, .x1);
@@ -14322,7 +14322,7 @@ test "compileFunction: memory.size compiles" {
     defer func.deinit();
     const b0 = try func.newBlock();
     const v0 = func.newVReg();
-    try func.getBlock(b0).append(.{ .op = .{ .memory_size = {} }, .dest = v0, .type = .i32 });
+    try func.getBlock(b0).append(.{ .op = .{ .memory_size = 0 }, .dest = v0, .type = .i32 });
     try func.getBlock(b0).append(.{ .op = .{ .ret = v0 } });
     const code = try compileFunction(&func, allocator);
     defer allocator.free(code);
@@ -14337,7 +14337,7 @@ test "compileFunction: memory.grow compiles" {
     const v0 = func.newVReg();
     const v1 = func.newVReg();
     try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 1 }, .dest = v0, .type = .i32 });
-    try func.getBlock(b0).append(.{ .op = .{ .memory_grow = v0 }, .dest = v1, .type = .i32 });
+    try func.getBlock(b0).append(.{ .op = .{ .memory_grow = .{ .pages = v0 } }, .dest = v1, .type = .i32 });
     try func.getBlock(b0).append(.{ .op = .{ .ret = v1 } });
     const code = try compileFunction(&func, allocator);
     defer allocator.free(code);
@@ -14355,7 +14355,7 @@ test "compileFunction: memory.grow refreshes pinned x20 (issue #466)" {
     const v0 = func.newVReg();
     const v1 = func.newVReg();
     try func.getBlock(b0).append(.{ .op = .{ .iconst_32 = 1 }, .dest = v0, .type = .i32 });
-    try func.getBlock(b0).append(.{ .op = .{ .memory_grow = v0 }, .dest = v1, .type = .i32 });
+    try func.getBlock(b0).append(.{ .op = .{ .memory_grow = .{ .pages = v0 } }, .dest = v1, .type = .i32 });
     try func.getBlock(b0).append(.{ .op = .{ .ret = v1 } });
     const code = try compileFunctionWithOptions(&func, allocator, .{ .enable_peephole = false });
     defer allocator.free(code);

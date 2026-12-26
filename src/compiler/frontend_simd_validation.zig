@@ -17,6 +17,7 @@ pub const LowerError = control.Error || error{
 pub const MemArg = struct {
     alignment: u32,
     offset: u64,
+    memory_idx: u32,
 };
 
 pub fn readU32(code: []const u8, ip: *usize) LowerError!u32 {
@@ -40,8 +41,8 @@ pub fn readMemArg(code: []const u8, ip: *usize, sub: u32) LowerError!MemArg {
     const alignment = raw_align & 0x3F;
     if (alignment > (opcode.simdMemoryNaturalAlignment(sub) orelse return error.InvalidBytecode))
         return error.InvalidBytecode;
-    if ((raw_align & 0x40) != 0) try frontend_index.readMemoryIndex(code, ip);
-    return .{ .alignment = alignment, .offset = try readU64(code, ip) };
+    const memory_idx = if ((raw_align & 0x40) != 0) try frontend_index.readMemoryIndex(code, ip) else 0;
+    return .{ .alignment = alignment, .offset = try readU64(code, ip), .memory_idx = memory_idx };
 }
 
 pub fn readByte(code: []const u8, ip: *usize) LowerError!u8 {
@@ -170,6 +171,6 @@ pub fn popAddress(
     memarg: MemArg,
 ) LowerError!frontend_index.Address {
     const indices: frontend_index.Lowering = .init(ir_func, &current_block, wasm_module);
-    const base = try popExpect(ir_func, current_block, stack, if (indices.memory64) .i64 else .i32);
-    return indices.address(base, memarg.offset);
+    const base = try popExpect(ir_func, current_block, stack, if (indices.isMemory64(memarg.memory_idx)) .i64 else .i32);
+    return indices.address(memarg.memory_idx, base, memarg.offset);
 }
