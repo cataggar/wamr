@@ -1,25 +1,24 @@
-name: 'Install cataggar/wabt CLI'
+name: 'Install wazig-dev/zabt CLI'
 description: |
-  Installs `wabt` from a pinned cataggar/wabt release into the job's
+  Installs `zabt` from a pinned wazig-dev/zabt release into the job's
   ghr-managed tool directory and prepends it to GITHUB_PATH. Uses an explicitly
-  pinned and verified ghr executable, and verifies the wabt release's minisign
-  signature with the public key published in the release notes. Forwards
-  `GH_TOKEN` so GitHub API calls use the workflow's authenticated 5000/hr quota
-  instead of the unauthenticated 60/hr-per-IP limit observed flaking on
-  Azure-hosted runners that share IPs across tenants.
+  pinned and verified ghr executable, which checks the zabt release's build
+  attestation. Forwards `GH_TOKEN` so GitHub API calls use the workflow's
+  authenticated 5000/hr quota instead of the unauthenticated 60/hr-per-IP limit
+  observed flaking on Azure-hosted runners that share IPs across tenants.
 
   Used by `.github/workflows/copilot-setup-steps.yml` and the
   `component-examples` / `component-examples-wasmtime` jobs in
-  `.github/workflows/ci.yml`. The `install-wasi-sdk-wabt` composite also
-  delegates here for its wabt half so the pin lives in one place.
+  `.github/workflows/ci.yml`. The `install-wasi-sdk-zabt` composite also
+  delegates here for its zabt half so the pin lives in one place.
 
 inputs:
   version:
     description: |
-      cataggar/wabt release tag (e.g. v3.0.0-dev.17). Bump the default here to
+      wazig-dev/zabt release tag (e.g. v1.0.0-beta.1). Bump the default here to
       roll the pinned version across every caller.
     required: false
-    default: 'v3.0.0-dev.17'
+    default: 'v1.0.0-beta.1'
 
 runs:
   using: composite
@@ -31,14 +30,13 @@ runs:
         ghr-version: v0.10.5
         token: ${{ github.token }}
 
-    - name: Install wabt via ghr (Linux + macOS)
+    - name: Install zabt via ghr (Linux + macOS)
       if: runner.os != 'Windows'
       shell: bash
       env:
         GHR: ${{ steps.setup-ghr.outputs.ghr-path }}
         GH_TOKEN: ${{ github.token }}
-        WABT_VERSION: ${{ inputs.version }}
-        WABT_MINISIGN_KEY: RWSBnHWjwk/kkqdYc74cGupHMNVobpmF3lPc7b8RIllYMmYBr5G2EyF0
+        ZABT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
         test "$("$GHR" version)" = "0.10.5"
@@ -49,26 +47,23 @@ runs:
         export GHR_TOOL_DIR="$tool_dir"
         export GHR_BIN_DIR="$bin_dir"
         export GHR_CACHE_DIR="$cache_dir"
-        "$GHR" install \
-          "cataggar/wabt@${WABT_VERSION}" \
-          "$WABT_MINISIGN_KEY"
+        "$GHR" install "wazig-dev/zabt@${ZABT_VERSION}"
         {
           echo "GHR_TOOL_DIR=$tool_dir"
           echo "GHR_BIN_DIR=$bin_dir"
           echo "GHR_CACHE_DIR=$cache_dir"
         } >> "$GITHUB_ENV"
         echo "$bin_dir" >> "$GITHUB_PATH"
-        "$bin_dir/wabt" version
-        echo "::notice::cataggar/wabt ${WABT_VERSION} installed"
+        "$bin_dir/zabt" version
+        echo "::notice::wazig-dev/zabt ${ZABT_VERSION} installed"
 
-    - name: Install wabt via ghr (Windows)
+    - name: Install zabt via ghr (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
       env:
         GHR: ${{ steps.setup-ghr.outputs.ghr-path }}
         GH_TOKEN: ${{ github.token }}
-        WABT_VERSION: ${{ inputs.version }}
-        WABT_MINISIGN_KEY: RWSBnHWjwk/kkqdYc74cGupHMNVobpmF3lPc7b8RIllYMmYBr5G2EyF0
+        ZABT_VERSION: ${{ inputs.version }}
       run: |
         $ErrorActionPreference = "Stop"
         $ghrVersion = (& $env:GHR version).Trim()
@@ -94,9 +89,9 @@ runs:
         $env:GHR_TOOL_DIR = $toolDir
         $env:GHR_BIN_DIR = $binDir
         $env:GHR_CACHE_DIR = $cacheDir
-        & $env:GHR install "cataggar/wabt@$env:WABT_VERSION" $env:WABT_MINISIGN_KEY
+        & $env:GHR install "wazig-dev/zabt@$env:ZABT_VERSION"
         if ($LASTEXITCODE -ne 0) {
-          throw "ghr failed to install cataggar/wabt@$env:WABT_VERSION"
+          throw "ghr failed to install wazig-dev/zabt@$env:ZABT_VERSION"
         }
         @(
           "GHR_TOOL_DIR=$toolDir"
@@ -104,8 +99,8 @@ runs:
           "GHR_CACHE_DIR=$cacheDir"
         ) | Add-Content -Path $env:GITHUB_ENV
         Add-Content -Path $env:GITHUB_PATH -Value $binDir
-        & (Join-Path $binDir "wabt.exe") version
+        & (Join-Path $binDir "zabt.exe") version
         if ($LASTEXITCODE -ne 0) {
-          throw "installed wabt failed its version check"
+          throw "installed zabt failed its version check"
         }
-        Write-Host "::notice::cataggar/wabt $env:WABT_VERSION installed"
+        Write-Host "::notice::wazig-dev/zabt $env:ZABT_VERSION installed"

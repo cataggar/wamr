@@ -1,5 +1,5 @@
 const std = @import("std");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 
 const AtomicMarkers = struct {
     loads: usize,
@@ -104,7 +104,7 @@ fn rewriteAtomicText(
 
 fn lowerAtomicMarkers(
     allocator: std.mem.Allocator,
-    module: *wabt.Module.Module,
+    module: *zabt.Module.Module,
     expected: AtomicMarkers,
 ) !void {
     var actual = AtomicMarkers{
@@ -212,19 +212,19 @@ pub fn main(init: std.process.Init) !u8 {
             init.io,
             args[i],
             allocator,
-            std.Io.Limit.limited(wabt.max_input_file_size),
+            std.Io.Limit.limited(zabt.max_input_file_size),
         );
         defer allocator.free(source);
 
         const rewritten = try rewriteAtomicText(allocator, source);
         defer allocator.free(rewritten.source);
-        var module = wabt.text.Parser.parseModule(allocator, rewritten.source) catch |err| {
+        var module = zabt.text.Parser.parseModule(allocator, rewritten.source) catch |err| {
             std.debug.print("{s}: parse failed: {s}\n", .{ args[i], @errorName(err) });
             return 1;
         };
         defer module.deinit();
 
-        // cataggar/wabt currently parses thread opcodes but does not accept
+        // wazig-dev/zabt currently parses thread opcodes but does not accept
         // the WAT `shared` limits keyword. Keep the checked-in source readable
         // and set the corresponding binary-format bit before validation.
         for (module.memories.items) |*memory| {
@@ -237,7 +237,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (!memory.limits.has_max) return error.SharedMemoryNeedsMaximum;
             }
         }
-        wabt.Validator.validate(&module, .{}) catch |err| {
+        zabt.Validator.validate(&module, .{}) catch |err| {
             const basename = std.fs.path.basename(args[i]);
             const passive_data_validator_gap =
                 (std.mem.eql(u8, basename, "passive-clobber.wat") and
@@ -257,19 +257,19 @@ pub fn main(init: std.process.Init) !u8 {
                 );
                 return 1;
             }
-            // The pinned WABT parser/writer supports passive data and
+            // The pinned Zabt parser/writer supports passive data and
             // return_call syntax, but its validator does not fully model
             // data-count indices or tail-call typing, and only accepts an
             // imported global in a segment offset. WAMR's loader validates
             // the emitted binary in both fixture suites, so narrowly bypass
             // only these known cases.
             std.debug.print(
-                "{s}: ignoring pinned WABT validator gap ({s})\n",
+                "{s}: ignoring pinned Zabt validator gap ({s})\n",
                 .{ args[i], @errorName(err) },
             );
         };
         try lowerAtomicMarkers(allocator, &module, rewritten.markers);
-        const wasm = wabt.binary.writer.writeModule(allocator, &module) catch |err| {
+        const wasm = zabt.binary.writer.writeModule(allocator, &module) catch |err| {
             std.debug.print("{s}: write failed: {s}\n", .{ args[i], @errorName(err) });
             return 1;
         };

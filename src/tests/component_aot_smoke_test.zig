@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 
 const instance = wamr.component_instance;
@@ -877,6 +877,6 @@ fn canLink(definitions: []const u8, exported: []const u8, imported: []const u8, 
 }
 
 fn assemble(allocator: std.mem.Allocator, parts: []const []const u8) ![]const u8 {
-    var module = try wabt.text.Parser.parseModule(allocator, try std.mem.concat(allocator, u8, parts));
-    return wabt.binary.writer.writeModule(allocator, &module);
+    var module = try zabt.text.Parser.parseModule(allocator, try std.mem.concat(allocator, u8, parts));
+    return zabt.binary.writer.writeModule(allocator, &module);
 }

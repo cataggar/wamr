@@ -692,41 +692,41 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&install_wamrc.step);
 
     // ── Spec test runner ─────────────────────────────────────────────
-    // wabt v3.0.0-dev.4 ships both a library and a CLI exe both named "wabt",
-    // so `wabt_dep.artifact("wabt")` panics with "artifact name 'wabt' is
+    // zabt ships both a library and a CLI exe both named "zabt",
+    // so `zabt_dep.artifact("zabt")` panics with "artifact name 'zabt' is
     // ambiguous", and the package no longer calls `b.addModule(...)` either.
-    // Build the wabt library module ourselves from the dep's `src/root.zig`,
+    // Build the zabt library module ourselves from the dep's `src/root.zig`,
     // wired with a synthetic `build_options.version` (the only build option
-    // wabt's root.zig consumes).
-    const wabt_dep = b.dependency("wabt", .{
+    // zabt's root.zig consumes).
+    const zabt_dep = b.dependency("zabt", .{
         .target = target,
         .optimize = .safe,
     });
 
-    const wabt_build_options = b.addOptions();
-    wabt_build_options.addOption([]const u8, "version", "v3.0.0-dev.4");
+    const zabt_build_options = b.addOptions();
+    zabt_build_options.addOption([]const u8, "version", "v1.0.0-beta.1");
 
-    const wabt_module = b.createModule(.{
-        .root_source_file = wabt_dep.path("src/root.zig"),
+    const zabt_module = b.createModule(.{
+        .root_source_file = zabt_dep.path("src/root.zig"),
         .target = target,
         .optimize = .safe,
     });
-    wabt_module.addImport("build_options", wabt_build_options.createModule());
+    zabt_module.addImport("build_options", zabt_build_options.createModule());
 
-    const wabt_host_module = b.createModule(.{
-        .root_source_file = wabt_dep.path("src/root.zig"),
+    const zabt_host_module = b.createModule(.{
+        .root_source_file = zabt_dep.path("src/root.zig"),
         .target = b.graph.host,
         .optimize = .safe,
     });
-    wabt_host_module.addImport("build_options", wabt_build_options.createModule());
-    @import("build/native_aot.zig").addTests(b, wamrc, lib_module, wabt_host_module);
-    @import("build/native_benchmark.zig").add(b, wamrc, optimize, wabt_host_module);
+    zabt_host_module.addImport("build_options", zabt_build_options.createModule());
+    @import("build/native_aot.zig").addTests(b, wamrc, lib_module, zabt_host_module);
+    @import("build/native_benchmark.zig").add(b, wamrc, optimize, zabt_host_module);
     const thread_fixture_generator_module = b.createModule(.{
         .root_source_file = b.path("tests/wasi-threads/generate.zig"),
         .target = b.graph.host,
         .optimize = .safe,
     });
-    thread_fixture_generator_module.addImport("wabt", wabt_host_module);
+    thread_fixture_generator_module.addImport("zabt", zabt_host_module);
     const thread_fixture_generator = b.addExecutable(.{
         .name = "generate-wasi-thread-fixtures",
         .root_module = thread_fixture_generator_module,
@@ -1090,7 +1090,7 @@ pub fn build(b: *std.Build) void {
     });
     spec_runner_module.addImport("config", config_module);
     spec_runner_module.addImport("wamr", lib_module);
-    spec_runner_module.addImport("wabt", wabt_module);
+    spec_runner_module.addImport("zabt", zabt_module);
 
     const spec_runner_exe = b.addExecutable(.{
         .name = "spec-test-runner",
@@ -2541,7 +2541,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     fp_differential_module.addImport("wamr", lib_module);
-    fp_differential_module.addImport("wabt", wabt_module);
+    fp_differential_module.addImport("zabt", zabt_module);
     const fp_differential_tests = b.addTest(.{ .root_module = fp_differential_module });
     const run_fp_differential_tests = b.addRunArtifact(fp_differential_tests);
     test_step.dependOn(&run_fp_differential_tests.step);
@@ -2555,7 +2555,7 @@ pub fn build(b: *std.Build) void {
     });
     simd_aot_spec_module.addImport("config", config_module);
     simd_aot_spec_module.addImport("wamr", lib_module);
-    simd_aot_spec_module.addImport("wabt", wabt_module);
+    simd_aot_spec_module.addImport("zabt", zabt_module);
     const simd_aot_spec_tests = b.addTest(.{ .root_module = simd_aot_spec_module });
     const simd_aot_spec_step = b.step("test-simd-aot-spec", "Run all 66 SIMD-128 & Relaxed-SIMD spec wast files in native AOT mode");
     simd_aot_spec_step.dependOn(&b.addRunArtifact(simd_aot_spec_tests).step);
@@ -2572,7 +2572,7 @@ pub fn build(b: *std.Build) void {
     });
     trap_order_module.addImport("config", config_module);
     trap_order_module.addImport("wamr", lib_module);
-    trap_order_module.addImport("wabt", wabt_module);
+    trap_order_module.addImport("zabt", zabt_module);
     const trap_order_tests = b.addTest(.{ .root_module = trap_order_module });
     const run_trap_order_tests = b.addRunArtifact(trap_order_tests);
     test_step.dependOn(&run_trap_order_tests.step);
@@ -2637,7 +2637,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     cli_sandbox_module.addImport("wamr", lib_module);
-    cli_sandbox_module.addImport("wabt", wabt_module);
+    cli_sandbox_module.addImport("zabt", zabt_module);
     const cli_sandbox_tests = b.addTest(.{
         .root_module = cli_sandbox_module,
     });
@@ -2679,7 +2679,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     cli_paths_module.addImport("wamr", lib_module);
-    cli_paths_module.addImport("wabt", wabt_module);
+    cli_paths_module.addImport("zabt", zabt_module);
     const run_cli_paths_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_paths_module }));
     @import("build/environment.zig").setPath(run_cli_paths_tests, "WAMR_BIN", exe.getEmittedBin());
     @import("build/environment.zig").setPath(run_cli_paths_tests, "WAMRC_BIN", wamrc.getEmittedBin());
@@ -2715,7 +2715,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     ssa_codegen_module.addImport("wamr", lib_module);
-    ssa_codegen_module.addImport("wabt", wabt_module);
+    ssa_codegen_module.addImport("zabt", zabt_module);
     const run_ssa_codegen_tests = b.addRunArtifact(b.addTest(.{ .root_module = ssa_codegen_module }));
     test_step.dependOn(&run_ssa_codegen_tests.step);
     test_jit_step.dependOn(&run_ssa_codegen_tests.step);
@@ -2744,7 +2744,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     osr_jit_module.addImport("wamr", lib_module);
-    osr_jit_module.addImport("wabt", wabt_module);
+    osr_jit_module.addImport("zabt", zabt_module);
     const run_osr_jit_tests = b.addRunArtifact(b.addTest(.{ .root_module = osr_jit_module }));
     test_step.dependOn(&run_osr_jit_tests.step);
     test_jit_step.dependOn(&run_osr_jit_tests.step);
@@ -2783,7 +2783,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     component_aot_smoke_module.addImport("wamr", lib_module);
-    component_aot_smoke_module.addImport("wabt", wabt_module);
+    component_aot_smoke_module.addImport("zabt", zabt_module);
     const component_aot_smoke_tests = b.addTest(.{
         .root_module = component_aot_smoke_module,
     });
@@ -2810,7 +2810,7 @@ pub fn build(b: *std.Build) void {
     test_lazy_jit_step.dependOn(&run_component_precompile_tests.step);
 
     // #676: wamrc compile-component must recurse into nested
-    // sub-components (the dominant shape of `wabt component
+    // sub-components (the dominant shape of `zabt component
     // compose -d` / `wasm-tools compose` output). Companion to the
     // single-core round-trip above.
     const component_precompile_nested_module = b.createModule(.{
@@ -3542,12 +3542,12 @@ fn compilerIrTestModule(
 /// is a strict superset of `examples-run`).
 ///
 /// Pinned versions:
-///   * `cataggar/wabt` ≥ v3.0.0-dev.13 on PATH. `component new` embeds the
+///   * `wazig-dev/zabt` ≥ v1.0.0-beta.1 on PATH. `component new` embeds the
 ///     WIT on the fly (`--wit <dir> --world <name>`) and wraps + validates
 ///     in one call, so no separate `component embed` step is needed.
 ///     Also provides `component compose`. The wasi-preview1 → component
-///     adapter is embedded in `wabt` and auto-attached by
-///     `wabt component new`; no external adapter fetch.
+///     adapter is embedded in `zabt` and auto-attached by
+///     `zabt component new`; no external adapter fetch.
 ///   * `cargo` with `wasm32-wasip1` target for the mixed example
 ///
 /// Configure-time probe for the `wasm32-wasip1` rustup target. Runs
@@ -3622,7 +3622,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     // Cross-runtime parity step (cataggar/wamr#457): the same four
     // fixtures + assertions, but run under `wasmtime run -S
     // cli-exit-with-code` (v44+ required for the `@unstable`
-    // `wasi:cli/exit.exit-with-code` feature gate the wabt-bundled
+    // `wasi:cli/exit.exit-with-code` feature gate the zabt-bundled
     // adapter lowers `proc_exit` through). Opt-in — failure mode
     // when `wasmtime` is missing from PATH is a clear systemcommand
     // error.
@@ -3673,7 +3673,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
         .exports = &.{"docs:adder/add@0.1.0#add"},
         .output = "zig-adder.core.wasm",
     });
-    // `wabt component compose` (like `wasm-tools compose`) requires
+    // `zabt component compose` (like `wasm-tools compose`) requires
     // kebab-case file basenames (no dots before the .wasm extension).
     const adder = makeComponent(b, .{
         .core = adder_core,
@@ -3698,14 +3698,14 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     });
 
     // Compose: link `docs:adder/add@0.1.0` import against the Zig adder.
-    const calc_compose = b.addSystemCommand(&.{ "wabt", "component", "compose", "-d" });
+    const calc_compose = b.addSystemCommand(&.{ "zabt", "component", "compose", "-d" });
     calc_compose.addFileArg(adder);
     calc_compose.addFileArg(calc_cmd);
     calc_compose.addArg("-o");
     const calc_final = calc_compose.addOutputFileArg("zig-calculator-cmd.composed.wasm");
     installAndValidate(b, examples_step, calc_final, "zig-calculator-cmd.wasm");
 
-    // Run the composed Zig calculator command. The wabt-bundled
+    // Run the composed Zig calculator command. The zabt-bundled
     // wasi-preview1 adapter lowers `fd_write(1, …)` through
     // `wasi:io/streams.blocking-write-and-flush`, which both runtimes
     // flush to the host's actual stdout. Issue #355 wired the alias
@@ -3736,7 +3736,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
         cargo_pickup.step.dependOn(&cargo.step);
         const rust_core = cargo_pickup.addOutputFileArg("mixed_zig_rust_command.core.wasm");
 
-        // Kebab-case basename for `wabt component compose`.
+        // Kebab-case basename for `zabt component compose`.
         const rust_cmd = makeComponent(b, .{
             .core = rust_core,
             .wit_dir = "examples/mixed-zig-rust-calc/command/wit",
@@ -3744,7 +3744,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
             .output = "mixed-rust-command.wasm",
         });
 
-        const mixed_compose = b.addSystemCommand(&.{ "wabt", "component", "compose", "-d" });
+        const mixed_compose = b.addSystemCommand(&.{ "zabt", "component", "compose", "-d" });
         mixed_compose.addFileArg(adder);
         mixed_compose.addFileArg(rust_cmd);
         mixed_compose.addArg("-o");
@@ -3753,7 +3753,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
 
         // Run the composed Rust-command + Zig-adder. Same alias-walking
         // path as `zig-calculator-cmd` (issue #355); produces the same
-        // two-line output. With the wabt-bundled adapter (#453) wamr +
+        // two-line output. With the zabt-bundled adapter (#453) wamr +
         // wasmtime both run the composed component end-to-end.
         wireComponentRun(b, runs, mixed_final, "40 + 2 = 42\n100 + 200 = 300\n", 0);
     }
@@ -3762,7 +3762,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     // Mirrors the bytecodealliance Rust HTTP-in-components tutorial:
     // `GET /` → `200 "Hello, world!\n"`, anything else → `404`.
     // Built `wasm32-freestanding` so no preview1 imports leak into
-    // the core wasm — wabt's plain (non-adapter) component_new
+    // the core wasm — zabt's plain (non-adapter) component_new
     // wraps it directly. `cabi_realloc` is exported alongside
     // `wasi:http/incoming-handler@0.2.6#handle` for the canonical
     // ABI lifts of `option<string>` / `list<u8>` payloads the host
@@ -4029,7 +4029,7 @@ const ZigWasmCompile = struct {
     /// Extra Zig modules made importable from the root source via
     /// `@import("<name>")`. The wasi:cli / wasi:http / wasi:keyvalue
     /// examples use this to pull in the guest-side helper modules from
-    /// the `cataggar/wabt` `wasip2` dependency (sourced via
+    /// the `wazig-dev/zabt` `wasip2` dependency (sourced via
     /// `wasip2.path("src/<module>.zig")`).
     /// Modules may declare their own `deps` (e.g. each `wasi_*` helper
     /// depends on the shared `abi` module), and the dependency graph is
@@ -4122,14 +4122,14 @@ const ReactorComponent = struct {
     output: []const u8,
 };
 
-/// One-step `wabt component new --world <world> --wit <dir>` (wabt
-/// ≥ v3.0.0-dev.13): embeds the `component-type:<world>` section from the
+/// One-step `zabt component new --world <world> --wit <dir>` (zabt
+/// ≥ v1.0.0-beta.1): embeds the `component-type:<world>` section from the
 /// WIT directory, wraps the core into a component, and validates — in a
 /// single call, collapsing the former `component embed` + `component new`
 /// two-step. Cores with `wasi_snapshot_preview1.*` imports still get the
 /// bundled adapter auto-attached.
 fn makeComponent(b: *std.Build, opts: ReactorComponent) std.Build.LazyPath {
-    const cmd = b.addSystemCommand(&.{ "wabt", "component", "new", "--world", opts.world, "--wit" });
+    const cmd = b.addSystemCommand(&.{ "zabt", "component", "new", "--world", opts.world, "--wit" });
     cmd.addDirectoryArg(b.path(opts.wit_dir));
     cmd.addFileArg(opts.core);
     cmd.addArg("-o");
@@ -4144,9 +4144,9 @@ fn installAndValidate(
     component: std.Build.LazyPath,
     install_basename: []const u8,
 ) void {
-    const validate = b.addSystemCommand(&.{ "wabt", "module", "validate" });
+    const validate = b.addSystemCommand(&.{ "zabt", "module", "validate" });
     validate.addFileArg(component);
-    validate.setName(b.fmt("wabt module validate {s}", .{install_basename}));
+    validate.setName(b.fmt("zabt module validate {s}", .{install_basename}));
 
     const install = b.addInstallFileWithDir(
         component,

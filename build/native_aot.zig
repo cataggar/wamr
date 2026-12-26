@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, hosted_module: *std.Build.Module, wabt: *std.Build.Module) void {
+pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, hosted_module: *std.Build.Module, zabt: *std.Build.Module) void {
     const abi_tests = b.addTest(.{
         .root_module = hosted_module,
         .filters = &.{
@@ -47,7 +47,7 @@ pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, hosted_module: *s
         .target = b.graph.host,
         .optimize = .safe,
     });
-    generator_module.addImport("wabt", wabt);
+    generator_module.addImport("zabt", zabt);
     const generator = b.addExecutable(.{ .name = "generate-native-aot-fixture", .root_module = generator_module });
     const generate = b.addRunArtifact(generator);
     generate.addFileArg(b.path("tests/unikraft-aot/tables.wat"));

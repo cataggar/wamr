@@ -90,7 +90,7 @@ test "memory64: vectors, sizes and bulk operations keep all bits" {
 }
 
 test "memory64: atomics keep all address bits" {
-    // The WABT text parser cannot spell atomics, so this is the binary of:
+    // The Zabt text parser cannot spell atomics, so this is the binary of:
     //   (module (memory i64 1 1 shared)
     //     (func (export "load") (param i64) (result i64) (i64.atomic.load offset=8 (local.get 0)))
     //     (func (export "store") (param i64) (i64.atomic.store (local.get 0) (i64.const 7)))

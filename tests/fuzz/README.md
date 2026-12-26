@@ -149,7 +149,7 @@ zig build fuzz-reduce -- <target> <crasher.wasm> --duration 2 --extra --fuel --e
 ```
 
 The reducer verifies the input still reproduces, optionally invokes
-`wabt module shrink` if it is on `PATH`, then runs
+`zabt module shrink` if it is on `PATH`, then runs
 a built-in byte-level delta-debug pass. The smallest reproducer is
 written next to the input as `<crasher>.reduced.wasm` (override with
 `--out`).

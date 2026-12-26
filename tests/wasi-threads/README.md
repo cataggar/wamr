@@ -63,9 +63,9 @@ zig build test-aot-threads -Dlib_wasi_threads=true -Dinterp=false \
   -Dtarget=aarch64-linux -fqemu
 ```
 
-The pinned `cataggar/wabt` parses atomic mnemonics but not the WAT `shared`
+The pinned `wazig-dev/zabt` parses atomic mnemonics but not the WAT `shared`
 limits keyword yet. `generate.zig` substitutes type-equivalent marker
-instructions, marks memories shared in WABT's IR, validates the ordinary WAT,
+instructions, marks memories shared in Zabt's IR, validates the ordinary WAT,
 then lowers the markers to atomic opcodes before writing the binaries.
 The wait32/wait64/notify markers use equivalent `drop` sequences and are
 lowered with their natural alignment and offset 0.

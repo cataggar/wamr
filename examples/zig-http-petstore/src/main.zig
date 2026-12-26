@@ -30,7 +30,7 @@
 //!
 //! The canonical-ABI plumbing lives in the shared guest helper modules
 //! (`@import("wasi_http")` + `@import("wasi_keyvalue")`, both over the
-//! `abi` module; from the `cataggar/wabt` `wasip2` dependency). This
+//! `abi` module; from the `wazig-dev/zabt` `wasip2` dependency). This
 //! file is just the petstore routing + JSON + storage logic.
 //!
 //! See `../README.md` for the WIT layout and build pipeline.

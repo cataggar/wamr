@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode, wabt: *std.Build.Module) void {
+pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode, zabt: *std.Build.Module) void {
     const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
     const wasi = b.createModule(.{
         .root_source_file = b.path("src/wasi/minimal.zig"),
@@ -82,7 +82,7 @@ pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.
         .target = b.graph.host,
         .optimize = .safe,
     });
-    generator_module.addImport("wabt", wabt);
+    generator_module.addImport("zabt", zabt);
     const generator = b.addExecutable(.{ .name = "generate-native-guest-fixture", .root_module = generator_module });
     const generate = b.addRunArtifact(generator);
     generate.addFileArg(b.path("tests/unikraft-aot/benchmark_guest.wat"));

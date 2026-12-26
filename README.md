@@ -2,7 +2,7 @@
 
 This compatibility branch preserves Unikraft's `a53205d` native AOT APIs and
 profile while requiring the signed `cataggar/zig` 0.17.1 compiler. Package
-versions are unchanged; WABT and TLS are pinned to immutable compatible sources.
+versions are unchanged; Zabt and TLS are pinned to immutable compatible sources.
 
 A fork of [bytecodealliance/wasm-micro-runtime](https://github.com/bytecodealliance/wasm-micro-runtime) ported from C to Zig and maintained with AI assistance. It passes the [WebAssembly/spec](https://github.com/WebAssembly/spec) test suite: 257 `.wast` files and 65,135 assertions, gated against `tests/spec-baseline.tsv` on every PR (`zig build spec-testsuite`). It supports the [Component Model](https://github.com/webassembly/component-model). It has a very fast cold start, small engine binary size with no dependencies, and is easy to build & fork.
 

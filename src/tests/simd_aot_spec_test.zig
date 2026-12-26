@@ -20,7 +20,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const wast_runner = @import("wast_runner.zig");
 const aot_harness = @import("aot_harness.zig");
 
@@ -97,9 +97,9 @@ const single_memory_simd_wast_files = [_][]const u8{
 };
 
 fn compileWat(allocator: std.mem.Allocator, wat: []const u8) ![]u8 {
-    var mod = try wabt.text.Parser.parseModule(allocator, wat);
+    var mod = try zabt.text.Parser.parseModule(allocator, wat);
     defer mod.deinit();
-    return try wabt.binary.writer.writeModule(allocator, &mod);
+    return try zabt.binary.writer.writeModule(allocator, &mod);
 }
 
 fn runAotAndCheck(wat: []const u8, export_name: []const u8, args: []const types.Value, expected: []const types.Value) !void {

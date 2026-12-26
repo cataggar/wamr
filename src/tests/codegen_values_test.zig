@@ -238,7 +238,7 @@ test "AOT values: v128 arguments that trade places" {
 }
 
 test "AOT values: cmpxchg whose replacement shares a register with the result" {
-    // The WABT text parser cannot spell atomics, so this is the binary of:
+    // The Zabt text parser cannot spell atomics, so this is the binary of:
     //   (module (memory 1 1 shared)
     //     (func (export "run") (param $x i64) (result i64)
     //       (drop (call $f (i32.const 0) (local.get $x))) (i64.load (i32.const 0)))
@@ -336,7 +336,7 @@ test "AOT values: tail calls with stack arguments" {
 }
 
 test "AOT atomic wait and notify keep the carry of address plus offset" {
-    // The WABT text parser cannot spell atomics, so this is the binary of:
+    // The Zabt text parser cannot spell atomics, so this is the binary of:
     //   (module (memory 1 1 shared)
     //     (func (export "notify") (param i32) (result i32)
     //       (memory.atomic.notify offset=8 (local.get 0) (i32.const 1)))

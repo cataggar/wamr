@@ -10,7 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 
 const can_exec_aot = switch (builtin.cpu.arch) {
     .x86_64, .aarch64 => true,
@@ -1557,8 +1557,8 @@ test "cli e2e: a module with an import that is not defined does not run" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const wasm = case.wasm orelse blk: {
-            var module = try wabt.text.Parser.parseModule(arena.allocator(), case.wat);
-            break :blk try wabt.binary.writer.writeModule(arena.allocator(), &module);
+            var module = try zabt.text.Parser.parseModule(arena.allocator(), case.wat);
+            break :blk try zabt.binary.writer.writeModule(arena.allocator(), &module);
         };
         try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm });
 

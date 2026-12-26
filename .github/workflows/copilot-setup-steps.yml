@@ -49,8 +49,8 @@ jobs:
       - name: Configure Zig caches
         uses: ./.github/actions/zig-cache
 
-      - name: Install cataggar/wabt (component CLI)
-        uses: ./.github/actions/wabt-install
+      - name: Install wazig-dev/zabt (component CLI)
+        uses: ./.github/actions/zabt-install
 
       - name: Cache Zig global cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

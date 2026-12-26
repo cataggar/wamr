@@ -10,7 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 const wast_runner = @import("wast_runner.zig");
 const spec_json_runner = @import("spec_json_runner.zig");
@@ -55,8 +55,8 @@ const Config = enum {
 fn compileText(wat: []const u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var module = try wabt.text.Parser.parseModule(arena.allocator(), wat);
-    return allocator.dupe(u8, try wabt.binary.writer.writeModule(arena.allocator(), &module));
+    var module = try zabt.text.Parser.parseModule(arena.allocator(), wat);
+    return allocator.dupe(u8, try zabt.binary.writer.writeModule(arena.allocator(), &module));
 }
 
 fn expectScriptPasses(script: []const u8, mode: spec_json_runner.Mode) !void {

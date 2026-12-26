@@ -9,7 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 
 const testing = std.testing;
@@ -41,9 +41,9 @@ fn runAot(allocator: std.mem.Allocator, wasm: []const u8, guard_pages: bool) !i6
 fn expectAgreement(wat: []const u8) !void {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var module = try wabt.text.Parser.parseModule(allocator, wat);
+    var module = try zabt.text.Parser.parseModule(allocator, wat);
     defer module.deinit();
-    const wasm = try wabt.binary.writer.writeModule(allocator, &module);
+    const wasm = try zabt.binary.writer.writeModule(allocator, &module);
     defer allocator.free(wasm);
 
     const expected = try runInterp(allocator, wasm);

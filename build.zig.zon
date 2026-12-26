@@ -4,21 +4,21 @@
     .fingerprint = 0xf0e1e3d4e985a2fc,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .wabt = .{
-            .url = "git+https://github.com/cataggar/wabt.git#18ecfceaf089653590ceeae2f0fe3adb5c627190",
-            .hash = "wabt-3.0.0-eK3F5gvyZwAlh0Zasv3GUtHpoCaRsXFqQyzcHNfi-Ul0",
-        },
         .tls = .{
             .url = "https://github.com/cataggar/tls.zig/archive/481b2a677244b994d216eb02a73bad89623610a9.tar.gz",
             .hash = "tls-0.1.0-ER2e0jFWBgCrVPpTRsqUiILFT0yFB4uykyvXg1Xbeqk3",
         },
         .wasip2 = .{
-            .url = "https://github.com/cataggar/wabt/archive/de1b26f7e721aba18f6472437d8d6cde14bfec16.tar.gz",
+            .url = "https://github.com/wazig-dev/zabt/archive/de1b26f7e721aba18f6472437d8d6cde14bfec16.tar.gz",
             .hash = "wasip2-0.1.0-jlr7LXS8AACl3LA77qOp3ckw6PNrPJ543Cl--WBtRKsg",
         },
         .toml = .{
             .url = "git+https://github.com/lepton9/zig-toml.git#b78808b5b6889e9abec901462ce0b5355d3255db",
             .hash = "toml-0.4.0-YDcxktD2AQA1JqOIBreG7fhcOWk9ngjlvJbeImpcJZGD",
+        },
+        .zabt = .{
+            .url = "git+https://github.com/wazig-dev/zabt.git#c325aa796cf64383c3c5adefd03d9a000e51b38a",
+            .hash = "zabt-1.0.0-beta.1-B7VTjB3iZwBnqWpat5IHrIMz0JHqjRC7pABUxNAdv8WX",
         },
     },
     .paths = .{

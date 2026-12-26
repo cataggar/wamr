@@ -2,8 +2,8 @@
 // **canonical** (full, unmodified) `wasi:http` / `wasi:io` /
 // `wasi:clocks` interfaces, so the component's types match exactly what
 // `wasmtime serve` provides — letting the same binary run on both wamr
-// and wasmtime. Those canonical interfaces resolve from cataggar/wabt's
-// embedded `wasi-canon` fallback (>= v3.0.0-dev.17, #256/#257), so only
+// and wasmtime. Those canonical interfaces resolve from wazig-dev/zabt's
+// embedded `wasi-canon` fallback (>= v1.0.0-beta.1, #256/#257), so only
 // the non-canonical `wasi:keyvalue` package still needs a vendored
 // `wit/deps/` copy.
 //
@@ -15,9 +15,9 @@
 // Export: `wasi:http/incoming-handler`.
 //
 // World-import order matters: `wasi:io/streams` is imported before
-// `wasi:http/types` (whose body `use`s it), matching cataggar/wabt's
+// `wasi:http/types` (whose body `use`s it), matching wazig-dev/zabt's
 // alias-emit ordering. Plain `//` comments before `package` per
-// cataggar/wabt#192.
+// wazig-dev/zabt#192.
 package example:zig-http-petstore;
 
 world petstore {

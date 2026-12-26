@@ -9,7 +9,7 @@
 // interfaces, and the `cursor` pagination — the handler maintains its
 // own comma-separated `ids` index instead.
 //
-// Plain `//` comments before `package` per cataggar/wabt#192.
+// Plain `//` comments before `package` per wazig-dev/zabt#192.
 package wasi:keyvalue@0.2.0-draft2;
 
 interface store {
