@@ -4395,7 +4395,8 @@ fn resolveAotImportedTagOverrides(
     if (imported_tags.len == 0) return &.{};
 
     const overrides = try allocator.alloc(?*core_types.TagInstance, imported_tags.len);
-    errdefer allocator.free(overrides);
+    var returned = false;
+    defer if (!returned) allocator.free(overrides);
 
     for (imported_tags, 0..) |imp_tag, i| {
         const source_inst_idx: u32 = arg_blk: {
@@ -4409,7 +4410,24 @@ fn resolveAotImportedTagOverrides(
         overrides[i] = resolveCoreInstanceTagExport(cis[source_inst_idx], imp_tag.name) orelse return null;
     }
 
+    returned = true;
     return overrides;
+}
+
+test "failed imported tag override resolution frees its slice" {
+    const imported = [_]aot_loader.ImportedTagDesc{.{
+        .module_name = "missing",
+        .name = "tag",
+        .type_idx = 0,
+    }};
+    const module: aot_loader.AotModule = .{ .imported_tags = &imported };
+    try std.testing.expect(try resolveAotImportedTagOverrides(
+        std.testing.allocator,
+        &.{},
+        0,
+        &.{},
+        &module,
+    ) == null);
 }
 
 /// Lazily allocate the component-instance trampoline pool used to hand
