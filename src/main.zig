@@ -451,19 +451,20 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             .exit_code => |code| return code,
         }
     }
-    const pending_for_preload = pending_component;
-    pending_component = null;
-    var preload = cli_precompiled_component.open(
-        io,
-        cwd,
-        allocator,
-        path,
-        precompiled_manifest,
-        pending_for_preload,
-    ) catch {
-        std.debug.print("Error: failed to load component: error.OutOfMemory\n", .{});
-        return 1;
-    };
+    var preload: cli_precompiled_component.Result = if (pending_component) |pending| blk: {
+        pending_component = null;
+        break :blk cli_precompiled_component.open(
+            io,
+            cwd,
+            allocator,
+            path,
+            precompiled_manifest,
+            pending,
+        ) catch {
+            std.debug.print("Error: failed to load component: error.OutOfMemory\n", .{});
+            return 1;
+        };
+    } else .none;
     defer preload.deinit(allocator);
     var preloaded_manifest: ?ComponentCoresSource = null;
     defer if (preloaded_manifest) |*source| source.deinit();

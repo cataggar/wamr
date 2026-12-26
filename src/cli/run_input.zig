@@ -1,6 +1,7 @@
 //! Opens a `wamr run` input once and preserves streaming inputs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const wamr = @import("wamr");
 const aot_file_loader = wamr.aot_file_loader;
 const anonymous_memory = wamr.anonymous_memory;
@@ -59,11 +60,15 @@ pub const Options = struct {
     worker_limit: usize = regular_file_workers,
 };
 
+/// The component at `path`, opened, or null if it is something else. Only a regular file is
+/// opened: opening and closing a pipe would take the input from the reader that comes after.
 pub fn openPendingComponent(
     io: std.Io,
     dir: std.Io.Dir,
     path: []const u8,
 ) !?PendingComponent {
+    const path_stat = dir.statFile(io, path, .{}) catch return null;
+    if (path_stat.kind != .file) return null;
     const file = dir.openFile(io, path, .{}) catch return null;
     var keep_file = false;
     defer if (!keep_file) file.close(io);
@@ -237,3 +242,18 @@ test "failed underreported reread leaves the original bytes owned" {
     );
     try std.testing.expectEqual(@as(u8, 0xa5), old.data[0]);
 }
+
+test "a pipe is not opened to look for a component" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        if (linux.errno(linux.mknodat(tmp.dir.handle, "input", linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
+            return error.SkipZigTest;
+    } else if (mkfifoat(tmp.dir.handle, "input", 0o600) != 0) return error.SkipZigTest;
+    // Nobody writes to it, so opening it would not return.
+    try std.testing.expectEqual(null, try openPendingComponent(std.testing.io, tmp.dir, "input"));
+}
+
+extern "c" fn mkfifoat(fd: c_int, path: [*:0]const u8, mode: std.c.mode_t) c_int;

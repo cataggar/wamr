@@ -256,14 +256,15 @@ pub const BatchExtraFile = struct {
         Sha256.hash(bytes, &self.digests.values[piece_index], .{});
         if (self.remaining.fetchSub(1, .acq_rel) != 1) return;
 
-        self.digest = self.digests.finish();
-        if (!std.mem.eql(u8, &self.digest, &self.expected_digest))
-            return error.HashMismatch;
+        // A change while reading explains a wrong digest, so it is looked for first.
         const final_stat = self.file.stat(self.io) catch
             return self.fail(error.ReadFailed);
         if (final_stat.size != self.initial_stat.size or
             final_stat.mtime.nanoseconds != self.initial_stat.mtime.nanoseconds)
             return self.fail(error.FileChanged);
+        self.digest = self.digests.finish();
+        if (!std.mem.eql(u8, &self.digest, &self.expected_digest))
+            return error.HashMismatch;
         if (self.after_read) |after_read|
             after_read(self.after_read_context.?, self.bytes);
     }
@@ -831,7 +832,8 @@ test "component batch extra remembers a final file change" {
     try tmp.dir.writeFile(io, .{ .sub_path = "component.wasm", .data = source });
     const file = try tmp.dir.openFile(io, "component.wasm", .{});
     const initial_stat = try file.stat(io);
-    const expected = try piece_digest.hashBytes(allocator, source);
+    // The digest does not match either; the change is the better explanation.
+    const expected = try piece_digest.hashBytes(allocator, "component older");
     const bytes = try allocator.alloc(u8, source.len);
     defer allocator.free(bytes);
     var extra = try BatchExtraFile.init(
