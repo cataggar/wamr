@@ -7,13 +7,14 @@
 //! list are read from memory again here, so each range and its alignment are checked
 //! where they are read. Text that is converted is checked while it is read; bytes that
 //! are copied are checked again only if the source can have changed since the lift
-//! (`Transfer.mayChange`).
+//! (`Transfer.changes`).
 
 const std = @import("std");
 const abi = @import("canonical_abi.zig");
 const core_types = @import("../runtime/common/types.zig");
 const ctypes = @import("types.zig");
 const lift = @import("lift.zig");
+const unicode = @import("unicode.zig");
 const ComponentInstance = @import("instance.zig").ComponentInstance;
 
 const Allocator = std.mem.Allocator;
@@ -31,21 +32,28 @@ pub const Side = struct {
     host: ?*HostMemory = null,
 
     /// Guest code can move the memory, so nobody keeps the result across `alloc`.
-    fn bytes(self: Side) error{MemoryNotAvailable}![]u8 {
+    fn bytes(self: *const Side) error{MemoryNotAvailable}![]u8 {
         if (self.host) |host| return host.memory.data;
         if (self.inst.test_mem) |memory| return memory.buffer;
         const memory = self.memory orelse self.inst.resolveTopLevelMemory(0) orelse return error.MemoryNotAvailable;
         return memory.bytes();
     }
 
-    fn alloc(self: Side, size: u32, alignment: u32) error{ MemoryNotAvailable, ReallocFailed }!u32 {
+    fn alloc(self: *const Side, size: u32, alignment: u32) error{ MemoryNotAvailable, ReallocFailed }!u32 {
         const ptr = (if (self.host) |memory| memory.alloc(size, alignment) else self.inst.allocGuest(self.realloc, size, alignment)) orelse
             return error.ReallocFailed;
         if (ptr % alignment != 0 or @as(u64, ptr) + size > (try self.bytes()).len) return error.ReallocFailed;
         return ptr;
     }
 
-    fn shared(self: Side) bool {
+    /// The memory that `bytes` reads. Unlike its address, it is known while it is empty.
+    fn identity(self: *const Side) ?*const anyopaque {
+        if (self.host) |host| return &host.memory;
+        if (self.inst.test_mem) |memory| return memory;
+        return self.memory orelse self.inst.resolveTopLevelMemory(0);
+    }
+
+    fn shared(self: *const Side) bool {
         if (self.host != null or self.inst.test_mem != null) return false;
         const memory = self.memory orelse self.inst.resolveTopLevelMemory(0) orelse return false;
         return memory.memory_type.is_shared;
@@ -73,11 +81,26 @@ pub const Transfer = struct {
     registry: TypeRegistry,
     /// An arena that lives as long as the values for the receiver.
     arena: Allocator,
+    same_memory: bool,
+    /// Whether the source can differ from what was lifted: another thread can write a
+    /// shared memory, and `realloc` the memory of its own component.
+    changes: bool,
     /// The lists of the source whose elements are being read.
     reading: ?*const Reading = null,
 
+    pub fn init(from: Side, to: Side, registry: TypeRegistry, arena: Allocator) Transfer {
+        // The results of a call are moved by a transfer that is made before the callee
+        // runs, whose memory can then still be empty.
+        const source = from.identity();
+        const target = to.identity();
+        const same_memory = source != null and target != null and source.? == target.?;
+        return .{ .from = from, .to = to, .registry = registry, .arena = arena, .same_memory = same_memory, .changes = same_memory or from.shared() };
+    }
+
     /// The same value for the receiver. It can share parts with `old`.
-    pub fn value(self: Transfer, t: ValType, old: InterfaceValue) anyerror!InterfaceValue {
+    pub fn value(self: *const Transfer, t: ValType, old: InterfaceValue) anyerror!InterfaceValue {
+        // Without a walk of the type.
+        if (t == .string) return .{ .string = try self.string(if (old == .string) old.string else return error.InvalidValue) };
         if (!hasPointers(self.registry, t)) return old;
         switch (try self.resolve(t)) {
             .string => return .{ .string = try self.string(if (old == .string) old.string else return error.InvalidValue) },
@@ -122,8 +145,8 @@ pub const Transfer = struct {
 
     /// Make `current` the same value for the receiver, in place: its parts stay where
     /// they are, and belong to whoever owns `current`.
-    pub fn update(self: Transfer, t: ValType, current: *InterfaceValue) anyerror!void {
-        if (!hasPointers(self.registry, t)) return;
+    pub fn update(self: *const Transfer, t: ValType, current: *InterfaceValue) anyerror!void {
+        if (t != .string and !hasPointers(self.registry, t)) return;
         switch (try self.resolve(t)) {
             .string, .list, .map => current.* = try self.value(t, current.*),
             .fields => |types| {
@@ -146,7 +169,7 @@ pub const Transfer = struct {
         }
     }
 
-    fn payload(self: Transfer, t: ?ValType, old: ?*const InterfaceValue) anyerror!?*const InterfaceValue {
+    fn payload(self: *const Transfer, t: ?ValType, old: ?*const InterfaceValue) anyerror!?*const InterfaceValue {
         const present = old orelse return null;
         const new = try self.arena.create(InterfaceValue);
         new.* = try self.value(t orelse return null, present.*);
@@ -174,7 +197,7 @@ pub const Transfer = struct {
     /// The shapes of types with pointers.
     const Shape = union(enum) { string, list: ValType, map: ctypes.MapType, fields: Fields, cases: ctypes.TypeDef };
 
-    fn resolve(self: Transfer, t: ValType) error{InvalidTypeIndex}!Shape {
+    fn resolve(self: *const Transfer, t: ValType) error{InvalidTypeIndex}!Shape {
         if (t == .string) return .string;
         const def = self.registry.resolve(t) orelse return error.InvalidTypeIndex;
         return switch (def) {
@@ -188,14 +211,14 @@ pub const Transfer = struct {
         };
     }
 
-    fn list(self: Transfer, old: PtrLen, element: ValType) anyerror!PtrLen {
+    fn list(self: *const Transfer, old: PtrLen, element: ValType) anyerror!PtrLen {
         const size = abi.sizeOfType(self.registry, element);
         const alignment = abi.alignOfType(self.registry, element);
         const total = std.math.mul(u32, old.len, size) catch return error.PointerOutOfBounds;
         _ = try range(try self.from.bytes(), old.ptr, total, alignment);
         const source: Reading = .{ .ptr = old.ptr, .len = total, .outer = self.reading };
         const ptr = try self.alloc(&source, total, alignment);
-        const recheck = try self.mayChange();
+        const recheck = self.changes;
         if (self.copiesAsBytes(element)) {
             @memcpy((try self.to.bytes())[ptr..][0..total], try range(try self.from.bytes(), old.ptr, total, alignment));
             if (recheck) {
@@ -203,7 +226,7 @@ pub const Transfer = struct {
                 for (0..old.len) |i| try check.check(element, @intCast(ptr + i * size));
             }
         } else {
-            var inner = self;
+            var inner = self.*;
             inner.reading = &source;
             for (0..old.len) |i| {
                 const at: u32 = @intCast(i * size);
@@ -213,14 +236,14 @@ pub const Transfer = struct {
         return .{ .ptr = ptr, .len = old.len };
     }
 
-    fn entries(self: Transfer, old: PtrLen, map: ctypes.MapType) anyerror!PtrLen {
+    fn entries(self: *const Transfer, old: PtrLen, map: ctypes.MapType) anyerror!PtrLen {
         const layout = abi.mapEntryLayout(self.registry, map);
         const total = std.math.mul(u32, old.len, layout.size) catch return error.PointerOutOfBounds;
         _ = try range(try self.from.bytes(), old.ptr, total, layout.alignment);
         const source: Reading = .{ .ptr = old.ptr, .len = total, .outer = self.reading };
         const ptr = try self.alloc(&source, total, layout.alignment);
-        const recheck = try self.mayChange();
-        var inner = self;
+        const recheck = self.changes;
+        var inner = self.*;
         inner.reading = &source;
         for (0..old.len) |i| {
             const at: u32 = @intCast(i * layout.size);
@@ -231,7 +254,7 @@ pub const Transfer = struct {
     }
 
     /// Move the value at `source` to `target`. `recheck` if the source can have changed.
-    fn stored(self: Transfer, t: ValType, source: u32, target: u32, recheck: bool) anyerror!void {
+    fn stored(self: *const Transfer, t: ValType, source: u32, target: u32, recheck: bool) anyerror!void {
         const old = try abi.loadValReg(try self.from.bytes(), source, t, self.registry, self.arena);
         if (recheck) try checkChars(old);
         const new = try self.value(t, old);
@@ -240,58 +263,76 @@ pub const Transfer = struct {
 
     /// Memory for the copy of `source`. If both sides have the same memory, it may not
     /// overlap a range of the source that is still read.
-    fn alloc(self: Transfer, source: *const Reading, size: u32, alignment: u32) anyerror!u32 {
+    fn alloc(self: *const Transfer, source: *const Reading, size: u32, alignment: u32) anyerror!u32 {
         const ptr = try self.to.alloc(size, alignment);
-        if (try self.sameMemory() and source.overlaps(ptr, size)) return error.ReallocFailed;
+        if (self.same_memory and source.overlaps(ptr, size)) return error.ReallocFailed;
         return ptr;
     }
 
-    fn sameMemory(self: Transfer) error{MemoryNotAvailable}!bool {
-        return (try self.from.bytes()).ptr == (try self.to.bytes()).ptr;
-    }
-
-    /// Whether the source can differ from what was lifted: another thread can write a
-    /// shared memory, and `realloc` the memory of its own component.
-    fn mayChange(self: Transfer) error{MemoryNotAvailable}!bool {
-        return self.from.shared() or try self.sameMemory();
-    }
-
     /// A check of values that the receiver has now.
-    fn lifted(self: Transfer) anyerror!lift.Lift {
+    fn lifted(self: *const Transfer) anyerror!lift.Lift {
         return .{ .registry = self.registry, .memory = try self.to.bytes(), .encoding = self.to.encoding, .allocator = self.arena };
     }
 
-    fn copiesAsBytes(self: Transfer, t: ValType) bool {
+    fn copiesAsBytes(self: *const Transfer, t: ValType) bool {
         return !hasPointers(self.registry, t) and !lift.hasUnusedBits(self.registry, t);
     }
 
-    fn string(self: Transfer, old: PtrLen) anyerror!PtrLen {
-        const target: Text.Form = switch (self.to.encoding) {
-            .utf8 => .utf8,
-            .utf16 => .utf16,
-            .latin1_utf16 => if (try (try self.text(old)).fitsLatin1()) .latin1 else .utf16,
-        };
-        const size = try (try self.text(old)).sizeIn(target);
-        if (size > std.math.maxInt(i32)) return error.TooMuchData;
-        const read: Reading = .{ .ptr = old.ptr, .len = (try self.text(old)).bytes.len, .outer = self.reading };
-        const ptr = try self.alloc(&read, @intCast(size), if (self.to.encoding == .utf8) 1 else 2);
+    fn string(self: *const Transfer, old: PtrLen) anyerror!PtrLen {
+        // UTF-16 in latin1+utf16 becomes Latin-1 where it fits, so it is converted.
+        if (self.from.encoding == self.to.encoding and (self.to.encoding != .latin1_utf16 or old.len & abi.LATIN1_UTF16_TAG == 0)) {
+            // The bytes as they are, with the same length and tag. The memory can only
+            // grow while `realloc` runs, so the range stays in it.
+            const size = try stringSize((try self.text(old)).bytes.len);
+            const read: Reading = .{ .ptr = old.ptr, .len = size, .outer = self.reading };
+            const ptr = try self.alloc(&read, size, if (self.to.encoding == .utf8) 1 else 2);
+            @memcpy((try self.to.bytes())[ptr..][0..size], (try self.from.bytes())[old.ptr..][0..size]);
+            const new: PtrLen = .{ .ptr = ptr, .len = old.len };
+            if (self.changes) {
+                var check = try self.lifted();
+                _ = try check.checkedString(new);
+            }
+            return new;
+        }
         const source = try self.text(old);
-        try source.write(target, (try self.to.bytes())[ptr..][0..@intCast(size)]);
-        const units: u32 = @intCast(if (target == .utf16) size / 2 else size);
+        // Only UTF-16 that stays UTF-16 needs no pass before the copy.
+        const target: unicode.Form, const measured: usize = if (self.to.encoding == .utf16 and source.form == .utf16)
+            .{ .utf16, source.bytes.len }
+        else measured: {
+            const sizes = try unicode.measure(source.bytes, source.form);
+            const form: unicode.Form = switch (self.to.encoding) {
+                .utf8 => .utf8,
+                .utf16 => .utf16,
+                .latin1_utf16 => if (sizes.latin1 != null) .latin1 else .utf16,
+            };
+            break :measured .{ form, sizes.in(form).? };
+        };
+        const size = try stringSize(measured);
+        const read: Reading = .{ .ptr = old.ptr, .len = source.bytes.len, .outer = self.reading };
+        const ptr = try self.alloc(&read, size, if (self.to.encoding == .utf8) 1 else 2);
+        // `realloc` can have moved the memory.
+        const moved = try self.text(old);
+        try unicode.convert(moved.bytes, moved.form, (try self.to.bytes())[ptr..][0..size], target);
+        const units: u32 = if (target == .utf16) size / 2 else size;
         const tag: u32 = if (self.to.encoding == .latin1_utf16 and target == .utf16) abi.LATIN1_UTF16_TAG else 0;
         const new: PtrLen = .{ .ptr = ptr, .len = units | tag };
         // A conversion checks the text while it reads it; a copy takes the bytes as they are.
-        if (target == source.form and try self.mayChange()) {
+        if (target == source.form and self.changes) {
             var check = try self.lifted();
             _ = try check.checkedString(new);
         }
         return new;
     }
 
-    fn text(self: Transfer, pair: PtrLen) error{ MemoryNotAvailable, PointerOutOfBounds, UnalignedPointer }!Text {
+    fn text(self: *const Transfer, pair: PtrLen) error{ MemoryNotAvailable, PointerOutOfBounds, UnalignedPointer }!Text {
         return Text.of(try self.from.bytes(), pair, self.from.encoding);
     }
 };
+
+/// The canonical ABI refuses a string of more than 2^31 - 1 bytes.
+fn stringSize(size: u64) error{TooMuchData}!u32 {
+    return if (size > std.math.maxInt(i32)) error.TooMuchData else @intCast(size);
+}
 
 /// The `size` bytes at `ptr`, if all of them are in `memory` and `ptr` is aligned.
 fn range(memory: []u8, ptr: u32, size: u64, alignment: u32) error{ PointerOutOfBounds, UnalignedPointer }![]u8 {
@@ -346,13 +387,11 @@ pub fn callMemory(inst: *const ComponentInstance) ?*core_types.MemoryInstance {
 /// A string in the memory of a component. Its range and alignment are checked when it is
 /// read, and its text while it is converted: the source can have changed since the lift.
 const Text = struct {
-    const Form = enum { utf8, utf16, latin1 };
-
     bytes: []const u8,
-    form: Form,
+    form: unicode.Form,
 
     fn of(memory: []u8, string: PtrLen, encoding: ctypes.StringEncoding) error{ PointerOutOfBounds, UnalignedPointer }!Text {
-        const form: Form = switch (encoding) {
+        const form: unicode.Form = switch (encoding) {
             .utf8 => .utf8,
             .utf16 => .utf16,
             .latin1_utf16 => if (string.len & abi.LATIN1_UTF16_TAG != 0) .utf16 else .latin1,
@@ -360,76 +399,6 @@ const Text = struct {
         const units: u64 = if (encoding == .latin1_utf16) string.len & ~abi.LATIN1_UTF16_TAG else string.len;
         const width: u32 = if (form == .utf16) 2 else 1;
         return .{ .bytes = try range(memory, string.ptr, units * width, if (encoding == .utf8) 1 else 2), .form = form };
-    }
-
-    fn next(self: Text, at: *usize) error{InvalidString}!?u21 {
-        const rest = self.bytes[at.*..];
-        if (rest.len == 0) return null;
-        switch (self.form) {
-            .latin1 => {
-                at.* += 1;
-                return rest[0];
-            },
-            .utf8 => {
-                const len = std.unicode.utf8ByteSequenceLength(rest[0]) catch return error.InvalidString;
-                if (len > rest.len) return error.InvalidString;
-                at.* += len;
-                return std.unicode.utf8Decode(rest[0..len]) catch error.InvalidString;
-            },
-            .utf16 => {
-                const high = std.mem.readInt(u16, rest[0..2], .little);
-                at.* += 2;
-                if (std.unicode.utf16IsLowSurrogate(high)) return error.InvalidString;
-                if (!std.unicode.utf16IsHighSurrogate(high)) return high;
-                if (rest.len < 4) return error.InvalidString;
-                at.* += 2;
-                return std.unicode.utf16DecodeSurrogatePair(&.{ high, std.mem.readInt(u16, rest[2..4], .little) }) catch error.InvalidString;
-            },
-        }
-    }
-
-    fn fitsLatin1(self: Text) error{InvalidString}!bool {
-        if (self.form == .latin1) return true;
-        var at: usize = 0;
-        while (try self.next(&at)) |c| if (c > 0xff) return false;
-        return true;
-    }
-
-    fn sizeIn(self: Text, form: Form) error{InvalidString}!usize {
-        if (form == self.form) return self.bytes.len;
-        var size: usize = 0;
-        var at: usize = 0;
-        while (try self.next(&at)) |c| size += try sizeOf(c, form);
-        return size;
-    }
-
-    fn sizeOf(c: u21, form: Form) error{InvalidString}!usize {
-        return switch (form) {
-            .latin1 => 1,
-            .utf8 => std.unicode.utf8CodepointSequenceLength(c) catch error.InvalidString,
-            .utf16 => if (c >= 0x10000) 4 else 2,
-        };
-    }
-
-    fn write(self: Text, form: Form, target: []u8) error{InvalidString}!void {
-        if (form == self.form) return @memcpy(target, self.bytes);
-        var used: usize = 0;
-        var at: usize = 0;
-        while (try self.next(&at)) |c| {
-            const size = try sizeOf(c, form);
-            if (size > target.len - used) return error.InvalidString;
-            const out = target[used..][0..size];
-            used += size;
-            switch (form) {
-                .latin1 => out[0] = std.math.cast(u8, c) orelse return error.InvalidString,
-                .utf8 => _ = std.unicode.utf8Encode(c, out) catch return error.InvalidString,
-                .utf16 => if (c >= 0x10000) {
-                    std.mem.writeInt(u16, out[0..2], @intCast(0xd800 + (c - 0x10000 >> 10)), .little);
-                    std.mem.writeInt(u16, out[2..4], @intCast(0xdc00 + (c & 0x3ff)), .little);
-                } else std.mem.writeInt(u16, out[0..2], @intCast(c), .little),
-            }
-        }
-        if (used != target.len) return error.InvalidString;
     }
 };
 
@@ -487,7 +456,7 @@ test "Transfer: a map with strings" {
         try abi.storeValReg(source.memory.data, at, .string, .{ .string = key }, registry);
         source.memory.data[at + 8] = @intCast(i + 5);
     }
-    const transfer: Transfer = .{ .from = from, .to = target.side(undefined), .registry = registry, .arena = arena.allocator() };
+    const transfer: Transfer = .init(from, target.side(undefined), registry, arena.allocator());
     // The memory of the receiver moves when the keys arrive.
     _ = target.alloc(1000 - 24, 1).?;
     const map = (try transfer.value(.{ .map = 0 }, .{ .map = .{ .ptr = entries, .len = 2 } })).map;
@@ -525,7 +494,7 @@ test "Transfer: results change in place, and their owner frees them" {
     fields[1] = .{ .u32 = 7 };
     var value: InterfaceValue = .{ .record_val = fields };
     defer value.deinit(gpa);
-    const transfer: Transfer = .{ .from = from, .to = target.side(undefined), .registry = registry, .arena = arena.allocator() };
+    const transfer: Transfer = .init(from, target.side(undefined), registry, arena.allocator());
     try transfer.update(.{ .record = 1 }, &value);
     try testing.expectEqual(fields.ptr, value.record_val.ptr);
     const moved = value.record_val[0].option_val.payload.?.string;
@@ -546,7 +515,7 @@ test "Transfer: a pointer in a list that leaves the memory is an error" {
     defer source.deinit();
     var target: HostMemory = .{ .allocator = testing.allocator };
     defer target.deinit();
-    const transfer: Transfer = .{ .from = source.side(undefined), .to = target.side(undefined), .registry = registry, .arena = arena.allocator() };
+    const transfer: Transfer = .init(source.side(undefined), target.side(undefined), registry, arena.allocator());
     const items = source.alloc(8, 4).?;
     const end: u32 = @intCast(source.memory.data.len);
     // Another thread can write any pointer into the list after it was lifted.
@@ -570,7 +539,7 @@ test "Transfer: a value of another kind than its type is an error" {
     defer source.deinit();
     var target: HostMemory = .{ .allocator = testing.allocator };
     defer target.deinit();
-    const transfer: Transfer = .{ .from = source.side(undefined), .to = target.side(undefined), .registry = registry, .arena = arena.allocator() };
+    const transfer: Transfer = .init(source.side(undefined), target.side(undefined), registry, arena.allocator());
     const empty: PtrLen = .{ .ptr = 0, .len = 0 };
     for ([_]struct { ValType, InterfaceValue }{
         .{ .string, .{ .list = empty } },
@@ -599,7 +568,7 @@ test "Transfer: text and pointers that changed since the lift are errors" {
     const outer: InterfaceValue = .{ .list = .{ .ptr = items, .len = 1 } };
     var utf16 = source.side(undefined);
     utf16.encoding = .utf16;
-    const convert: Transfer = .{ .from = utf16, .to = target.side(undefined), .registry = registry, .arena = arena.allocator() };
+    const convert: Transfer = .init(utf16, target.side(undefined), registry, arena.allocator());
 
     // A low surrogate without a high one before it.
     std.mem.writeInt(u16, source.memory.data[text..][0..2], 0xdc00, .little);
@@ -612,7 +581,7 @@ test "Transfer: text and pointers that changed since the lift are errors" {
     try testing.expectError(error.UnalignedPointer, convert.value(.{ .list = 1 }, outer));
 
     // Within one memory, a copy of bytes is checked again.
-    const same: Transfer = .{ .from = source.side(undefined), .to = source.side(undefined), .registry = registry, .arena = arena.allocator() };
+    const same: Transfer = .init(source.side(undefined), source.side(undefined), registry, arena.allocator());
     source.memory.data[text] = 0xff;
     try abi.storeValReg(source.memory.data, items, .string, .{ .string = .{ .ptr = text, .len = 1 } }, registry);
     try testing.expectError(error.InvalidUtf8, same.value(.{ .list = 0 }, outer));
@@ -655,10 +624,53 @@ test "Transfer: a list<u32> and a string for a component without a realloc optio
     const list = caller.hostAllocAndWrite(bytes, 4).?;
     const text = caller.hostAllocAndWrite("abc", 1).?;
     // Without `realloc`, the receiver allocates as it does for a host function.
-    const transfer: Transfer = .{ .from = .{ .inst = caller }, .to = .{ .inst = callee }, .registry = .init(&component), .arena = arena.allocator() };
+    const transfer: Transfer = .init(.{ .inst = caller }, .{ .inst = callee }, .init(&component), arena.allocator());
     const copied = (try transfer.value(.{ .list = 0 }, .{ .list = .{ .ptr = list, .len = values.len } })).list;
     try testing.expectEqual(values.len, copied.len);
     try testing.expectEqualSlices(u8, bytes, callee.readGuestBytes(copied.ptr, @intCast(bytes.len)).?);
     const string = (try transfer.value(.string, .{ .string = .{ .ptr = text, .len = 3 } })).string;
     try testing.expectEqualStrings("abc", callee.readGuestBytes(string.ptr, string.len).?);
+}
+
+test "Transfer: one memory is the same memory, also while it is still empty" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const registry = TypeRegistry.fromTypes(&.{});
+    var memory: HostMemory = .{ .allocator = testing.allocator };
+    defer memory.deinit();
+    // The transfer of the results of a call is made before the callee runs, and the callee
+    // can grow its memory from nothing.
+    const same: Transfer = .init(memory.side(undefined), memory.side(undefined), registry, arena.allocator());
+    const text = memory.alloc(8, 4).?;
+    // So a copy is checked again,
+    memory.memory.data[text] = 0xff;
+    try testing.expectError(error.InvalidUtf8, same.value(.string, .{ .string = .{ .ptr = text, .len = 1 } }));
+    // and may not overwrite what it reads.
+    memory.memory.data[text] = 'a';
+    memory.used = text;
+    try testing.expectError(error.ReallocFailed, same.value(.string, .{ .string = .{ .ptr = text, .len = 1 } }));
+}
+
+test "Transfer: a string of more than 2^31 - 1 bytes is refused" {
+    // 2 GiB of address space that is never written. Windows would commit it.
+    if (@sizeOf(usize) < 8 or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const registry = TypeRegistry.fromTypes(&.{});
+    var source: HostMemory = .{ .allocator = std.heap.page_allocator };
+    defer source.deinit();
+    source.memory.data = std.heap.page_allocator.alloc(u8, 1 << 31) catch return error.SkipZigTest;
+    var target: HostMemory = .{ .allocator = testing.allocator };
+    defer target.deinit();
+    for ([_]struct { ctypes.StringEncoding, u32 }{ .{ .utf8, 1 << 31 }, .{ .utf16, 1 << 30 } }) |case| {
+        var from = source.side(undefined);
+        from.encoding = case[0];
+        var to = target.side(undefined);
+        to.encoding = case[0];
+        const transfer: Transfer = .init(from, to, registry, arena.allocator());
+        try testing.expectError(error.TooMuchData, transfer.value(.string, .{ .string = .{ .ptr = 0, .len = case[1] } }));
+        try testing.expectEqual(0, target.memory.data.len);
+    }
 }

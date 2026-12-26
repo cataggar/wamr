@@ -11,6 +11,7 @@ const std = @import("std");
 const abi = @import("canonical_abi.zig");
 const ctypes = @import("types.zig");
 const handles = @import("handles.zig");
+const unicode = @import("unicode.zig");
 
 const Allocator = std.mem.Allocator;
 const InterfaceValue = abi.InterfaceValue;
@@ -343,7 +344,7 @@ pub const Lift = struct {
         try self.spend(len);
         const bytes = self.memory.?[string.ptr..][0..len];
         if (units != null) {
-            if (!validUtf16(bytes)) return error.InvalidUtf16;
+            if (!unicode.validUtf16(bytes)) return error.InvalidUtf16;
         } else if (self.encoding == .utf8) {
             if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         }
@@ -499,18 +500,6 @@ fn checkedCase(case: u32, count: usize) error{InvalidDiscriminant}!u32 {
 
 fn checkedChar(char: u32) error{InvalidChar}!u32 {
     return if (char < 0xD800 or (char > 0xDFFF and char < 0x110000)) char else error.InvalidChar;
-}
-
-fn validUtf16(bytes: []const u8) bool {
-    var i: usize = 0;
-    while (i < bytes.len) : (i += 2) {
-        const unit = std.mem.readInt(u16, bytes[i..][0..2], .little);
-        if (unit & 0xF800 != 0xD800) continue;
-        if (unit >= 0xDC00 or bytes.len - i < 4) return false;
-        i += 2;
-        if (std.mem.readInt(u16, bytes[i..][0..2], .little) & 0xFC00 != 0xDC00) return false;
-    }
-    return true;
 }
 
 test "Lift.flat: variant cases of different width share their lanes" {

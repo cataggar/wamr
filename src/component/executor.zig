@@ -386,8 +386,9 @@ pub fn forwardingHostFnCall(
     allocator: Allocator,
 ) anyerror!void {
     const ctx: *const ForwardingHostFnCtx = @ptrCast(@alignCast(ctx_opaque orelse return error.FunctionNotFound));
-    // `allocator` can be an arena, which takes back only its last allocation, and the
-    // callee allocates its results after this.
+    // Only compound values that contain pointers need the arena. `allocator` can be an
+    // arena too, which takes back only its last allocation, and the callee allocates its
+    // results after this.
     var buffer: [1024]u8 = undefined;
     var scratch: std.heap.BufferFirstAllocator = .init(&buffer, allocator);
     var arena = std.heap.ArenaAllocator.init(scratch.allocator());
@@ -398,14 +399,14 @@ pub fn forwardingHostFnCall(
     var moved_buffer: [8]InterfaceValue = undefined;
     const moved = if (args.len <= moved_buffer.len) moved_buffer[0..args.len] else try arena.allocator().alloc(InterfaceValue, args.len);
     if (ctx.param_types.len != args.len) return error.InvalidFuncType;
-    const arguments: transfer.Transfer = .{ .from = caller, .to = callee, .registry = ctx.registry, .arena = arena.allocator() };
+    const arguments: transfer.Transfer = .init(caller, callee, ctx.registry, arena.allocator());
     for (args, ctx.param_types, moved) |arg, t, *new| new.* = try arguments.value(t, arg);
     try callComponentFuncByLocalWithHostTaskContext(
         ctx.owner,
         ctx.local,
         moved,
         out_results,
-        .{ .transfer = .{ .from = callee, .to = caller, .registry = ctx.registry, .arena = arena.allocator() }, .types = ctx.result_types, .context = execution_context.current() },
+        .{ .transfer = .init(callee, caller, ctx.registry, arena.allocator()), .types = ctx.result_types, .context = execution_context.current() },
         null,
         allocator,
     );
@@ -432,9 +433,9 @@ fn liftMemory(side: transfer.Side, frame: *CallFrame) ?[]u8 {
     return if (side.memory) |memory| memory.bytes() else frame.memory(0);
 }
 
-/// Copies the results of a call for the component that it returns to. The copy has to
-/// exist before other guest code of the callee runs: its post-return function frees the
-/// results, and its other threads can change them after they were checked.
+/// Copies the results of a call for the component or the host that it returns to. The
+/// copy has to exist before other guest code of the callee runs: its post-return function
+/// frees the results, and its other threads can change them after they were checked.
 const ResultReceiver = struct {
     transfer: transfer.Transfer,
     types: []const ctypes.ValType,
@@ -443,7 +444,7 @@ const ResultReceiver = struct {
 
     /// In place: a copy of the parts and a free of the old ones would leave holes in an
     /// arena.
-    fn take(self: ResultReceiver, results: []InterfaceValue) anyerror!void {
+    fn take(self: *const ResultReceiver, results: []InterfaceValue) anyerror!void {
         var scope: ?execution_context.ActiveScope = if (self.context) |context| context.enter() else null;
         defer if (scope) |*active| active.deinit();
         for (results, self.types) |*result, t| try self.transfer.update(t, result);
@@ -467,6 +468,9 @@ const ResultReceiver = struct {
 // translated correctly. Pure-scalar element types still take the
 // existing opaque-bytes fast path.
 
+/// Call an export from the host. Strings, lists and maps in `out_results` are addresses in
+/// the memory of the callee, whose `post-return` function has run when this returns and
+/// can have freed them. `callComponentFuncInto` copies them for the host before that.
 pub fn callComponentFunc(
     comp_inst: *const ComponentInstance,
     func_name: []const u8,
@@ -502,6 +506,35 @@ pub fn callComponentFuncWithHostTaskContext(
         host_task_context,
         allocator,
     );
+}
+
+/// Call an export from the host, and copy the strings, lists and maps of its results to
+/// `memory` before other code of the callee runs: its post-return function can free
+/// them, and its other threads change them. They then point into `memory`, in UTF-8.
+/// Results without them are not copied.
+pub fn callComponentFuncInto(
+    comp_inst: *const ComponentInstance,
+    func_name: []const u8,
+    args: []const InterfaceValue,
+    out_results: []InterfaceValue,
+    memory: *transfer.HostMemory,
+    host_task_context: ?*anyopaque,
+    allocator: Allocator,
+) ExecutionError!void {
+    const flat = flattenForwardedChain(comp_inst, func_name) orelse return error.FunctionNotFound;
+    const owner: *ComponentInstance = @constCast(flat.owner);
+    const registry = TypeRegistry.init(owner.component);
+    const func_type = switch (registry.get(flat.local.func_type_idx) orelse return error.InvalidFuncType) {
+        .func => |ft| ft,
+        else => return error.InvalidFuncType,
+    };
+    const types = getResultValTypes(func_type, allocator) catch return error.OutOfMemory;
+    defer allocator.free(types);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const callee = calleeSide(owner, LiftOptions.fromOpts(flat.local.opts));
+    const receiver: ResultReceiver = .{ .transfer = .init(callee, memory.side(owner), registry, arena.allocator()), .types = types, .context = null };
+    return callComponentFuncByLocalWithHostTaskContext(flat.owner, flat.local, args, out_results, receiver, host_task_context, allocator);
 }
 
 /// Walk an `ExportedFunc.forwarded` chain starting from `(comp_inst,
@@ -713,16 +746,20 @@ fn callComponentFuncByLocalWithHostTaskContext(
     };
 
     // 2. Compute flat counts for params and results
-    const param_types = getParamValTypes(func_type, allocator) catch return error.OutOfMemory;
-    defer allocator.free(param_types);
-    const result_types = getResultValTypes(func_type, allocator) catch return error.OutOfMemory;
-    defer allocator.free(result_types);
+    var buffer: [512]u8 = undefined;
+    var stack: std.heap.FixedBufferAllocator = .init(&buffer);
+    const small = stack.allocator();
+    const param_types = getParamValTypes(func_type, small) catch getParamValTypes(func_type, allocator) catch return error.OutOfMemory;
+    defer if (!stack.ownsSlice(std.mem.sliceAsBytes(param_types))) allocator.free(param_types);
+    const result_types = getResultValTypes(func_type, small) catch getResultValTypes(func_type, allocator) catch return error.OutOfMemory;
+    defer if (!stack.ownsSlice(std.mem.sliceAsBytes(result_types))) allocator.free(result_types);
 
     const flat_param_count = countFlatTypes(registry, param_types);
     const flat_result_count = countFlatTypes(registry, result_types);
 
     const mut_owner: *ComponentInstance = @constCast(owner_inst);
-    const side = calleeSide(mut_owner, lift_opts);
+    // The receiver takes the results from the callee.
+    const side = if (receiver) |*to| to.transfer.from else calleeSide(mut_owner, lift_opts);
     const borrowed_before = mut_owner.handles.borrowedCount();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -817,7 +854,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
 
     // The caller gets the results as they were checked, before other threads of the
     // callee can change them.
-    if (receiver) |to| to.take(out_results) catch |err| return resultLiftFailed(exported.core_func_idx, err);
+    if (receiver) |*to| to.take(out_results) catch |err| return resultLiftFailed(exported.core_func_idx, err);
 
     // Drain any queued `.ready` explicit component threads before post-return.
     const active_thread_ctx = execution_context.current();
@@ -8983,8 +9020,12 @@ pub const ComponentTrampolineCtx = struct {
     }
 
     /// Whether the host function needs copies of the strings in UTF-8.
-    fn convertsStrings(self: *const ComponentTrampolineCtx) bool {
+    inline fn convertsStrings(self: *const ComponentTrampolineCtx) bool {
         if (self.lower_opts.string_encoding == .utf8 or self.host_func.call == &forwardingHostFnCall) return false;
+        return self.hostStrings();
+    }
+
+    fn hostStrings(self: *const ComponentTrampolineCtx) bool {
         const registry = self.typeRegistry();
         return transfer.hasStrings(registry, self.param_types) or transfer.hasStrings(registry, self.result_types);
     }
@@ -8993,7 +9034,7 @@ pub const ComponentTrampolineCtx = struct {
         return if (self.host_func.call != null and self.convertsStrings()) null else self.host_func.call_flat;
     }
 
-    fn callHost(
+    inline fn callHost(
         self: *const ComponentTrampolineCtx,
         options: ?ComponentInstance.CanonLowerCallCtx,
         args: []const InterfaceValue,
@@ -9001,13 +9042,24 @@ pub const ComponentTrampolineCtx = struct {
         allocator: Allocator,
     ) anyerror!void {
         const call = self.host_func.call orelse return error.HostFuncNotBound;
+        if (self.convertsStrings()) return self.callHostConverting(options, args, results, allocator);
+        var binding: ComponentInstance.CanonLowerCallBinding = undefined;
+        const scope = bindLowerCallContext(self.comp_inst, options, &binding);
+        defer if (scope) |bound| bound.deinit();
+        return call(self.host_func.context, self.comp_inst, args, results, allocator);
+    }
+
+    fn callHostConverting(
+        self: *const ComponentTrampolineCtx,
+        options: ?ComponentInstance.CanonLowerCallCtx,
+        args: []const InterfaceValue,
+        results: []InterfaceValue,
+        allocator: Allocator,
+    ) anyerror!void {
+        @branchHint(.cold);
+        const call = self.host_func.call.?;
         const inst = self.comp_inst;
         var binding: ComponentInstance.CanonLowerCallBinding = undefined;
-        if (!self.convertsStrings()) {
-            const scope = bindLowerCallContext(inst, options, &binding);
-            defer if (scope) |bound| bound.deinit();
-            return call(self.host_func.context, inst, args, results, allocator);
-        }
         const registry = self.typeRegistry();
         // The results of an asynchronous call can arrive after this call.
         if (self.lower_opts.is_async or self.is_async_func) for (self.result_types) |t| {
@@ -9030,7 +9082,7 @@ pub const ComponentTrampolineCtx = struct {
         };
         var moved_buffer: [8]InterfaceValue = undefined;
         const moved = if (args.len <= moved_buffer.len) moved_buffer[0..args.len] else try arena.allocator().alloc(InterfaceValue, args.len);
-        const to_host: transfer.Transfer = .{ .from = guest, .to = host, .registry = registry, .arena = arena.allocator() };
+        const to_host: transfer.Transfer = .init(guest, host, registry, arena.allocator());
         for (args, self.param_types, moved) |arg, t, *new| new.* = try to_host.value(t, arg);
         {
             const scope = bindLowerCallContext(inst, .{ .memory = host.memory, .host = host.host }, &binding);
@@ -9039,7 +9091,7 @@ pub const ComponentTrampolineCtx = struct {
         }
         errdefer for (results) |result| result.deinit(allocator);
         const receiver: ResultReceiver = .{
-            .transfer = .{ .from = host, .to = guest, .registry = registry, .arena = arena.allocator() },
+            .transfer = .init(host, guest, registry, arena.allocator()),
             .types = self.result_types,
             .context = null,
         };
@@ -9048,6 +9100,9 @@ pub const ComponentTrampolineCtx = struct {
 
     /// Give the handles in the results to the caller.
     fn receiveResults(self: *const ComponentTrampolineCtx, registry: TypeRegistry, results: []const InterfaceValue, arena: Allocator) ![]const InterfaceValue {
+        for (self.result_types) |t| {
+            if (handles_mod.hasHandles(registry, t)) break;
+        } else return results;
         const memory = self.comp_inst.resolveTopLevelMemory(self.lower_opts.memory_idx orelse 0);
         return (handles_mod.Give{
             .instance = self.comp_inst,

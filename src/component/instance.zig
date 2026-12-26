@@ -546,6 +546,44 @@ pub const TestGuestMem = struct {
     }
 };
 
+/// The first top-level memories and core functions that calls resolve. Resolving walks
+/// the index space and compares export names, and every call between components needs a
+/// few of them. A slot is claimed by the compare-and-swap of its key and published by the
+/// key's store; slots fill in order and are never reused. Only used once the instance is
+/// complete, because a core instance can still fall back to the interpreter before.
+const ResolveCache = struct {
+    const writing = std.math.maxInt(u64);
+    const Value = union { memory: *core_types.MemoryInstance, func: ComponentInstance.ReallocTarget };
+
+    ready: bool = false,
+    keys: [32]std.atomic.Value(u64) = @splat(.init(0)),
+    values: [32]Value = undefined,
+
+    fn key(kind: enum(u1) { memory, func }, idx: u32) u64 {
+        return ((@as(u64, @backingInt(kind)) << 32) | idx) + 1;
+    }
+
+    fn get(self: *const ResolveCache, wanted: u64) ?Value {
+        if (!self.ready) return null;
+        for (&self.keys, 0..) |*slot, i| {
+            const found = slot.load(.acquire);
+            if (found == 0) return null;
+            if (found == wanted) return self.values[i];
+        }
+        return null;
+    }
+
+    fn put(self: *ResolveCache, wanted: u64, value: Value) void {
+        if (!self.ready) return;
+        for (&self.keys, 0..) |*slot, i| {
+            if (slot.cmpxchgStrong(0, writing, .acquire, .monotonic) != null) continue;
+            self.values[i] = value;
+            slot.store(wanted, .release);
+            return;
+        }
+    }
+};
+
 /// A runtime component instance — the result of instantiating a Component.
 pub const ComponentInstance = struct {
     /// The parsed component this instance was created from.
@@ -827,6 +865,9 @@ pub const ComponentInstance = struct {
     /// instance. Used by zero-copy `stream<u8>` and comptime binding tests
     /// to verify zero `cabi_realloc` calls on the fast path (#1134).
     realloc_call_count: usize = 0,
+
+    /// Memories and core functions resolved from top-level indices.
+    resolved: ResolveCache = .{},
 
     /// Resolved canon-lower opts for an in-flight host import call.
     /// `memory` and `realloc` are pre-resolved from the canon-lower
@@ -1439,6 +1480,14 @@ pub const ComponentInstance = struct {
     ///      preserves behavior for hand-authored fixtures with a single
     ///      core module (where the local memory idx matches N).
     pub fn resolveTopLevelMemory(self: *const ComponentInstance, idx: u32) ?*core_types.MemoryInstance {
+        const key = ResolveCache.key(.memory, idx);
+        if (self.resolved.get(key)) |value| return value.memory;
+        const memory = self.findTopLevelMemory(idx) orelse return null;
+        @constCast(&self.resolved).put(key, .{ .memory = memory });
+        return memory;
+    }
+
+    fn findTopLevelMemory(self: *const ComponentInstance, idx: u32) ?*core_types.MemoryInstance {
         const ref = indexspace.resolveCoreMemory(self.component, idx) orelse {
             if (self.firstModuleInst()) |mi| return mi.getMemory(idx);
             // All-AOT components have no interp `module_inst` on any core
@@ -1543,6 +1592,14 @@ pub const ComponentInstance = struct {
         self: *const ComponentInstance,
         idx: u32,
     ) ?ReallocTarget {
+        const key = ResolveCache.key(.func, idx);
+        if (self.resolved.get(key)) |value| return value.func;
+        const func = self.findTopLevelCoreFunc(idx) orelse return null;
+        @constCast(&self.resolved).put(key, .{ .func = func });
+        return func;
+    }
+
+    fn findTopLevelCoreFunc(self: *const ComponentInstance, idx: u32) ?ReallocTarget {
         const ref = indexspace.resolveCoreFunc(self.component, idx) orelse return null;
         switch (ref) {
             .lowered,
@@ -3721,6 +3778,7 @@ pub fn instantiateWithOptions(
         }
     }
 
+    inst.resolved.ready = true;
     return inst;
 }
 
