@@ -697,10 +697,9 @@ pub fn jitWriteProtect(enable: bool) void {
 
 /// #858: map `size` bytes, copy `code` into them, flush the
 /// instruction cache, and leave the region executable-and-not-writable
-/// — the single primitive every "JIT compile → map → execute" call
-/// site (`runtime.zig:mapCodeExecutable`, and `host_trampolines.zig`'s
-/// pool, which pre-dates this and inlines the same dance) should use,
-/// so the W^X handling only has to be gotten right in one place.
+/// — the primitive for code that is complete when it is mapped
+/// (`runtime.zig:mapCodeExecutable`). Code that grows a page at a time,
+/// such as the host trampoline pool, uses `runtime/aot/stub_pages.zig`.
 ///
 /// Two genuinely different strategies, chosen at comptime per target:
 ///
@@ -715,10 +714,7 @@ pub fn jitWriteProtect(enable: bool) void {
 ///     write-vs-execute enforcement is a **per-thread** toggle via
 ///     `pthread_jit_write_protect_np` (`jitWriteProtect`). A MAP_JIT
 ///     page's protection cannot be changed after the fact with a
-///     second `mprotect` the way a normal page's can. This mirrors the
-///     pattern `host_trampolines.zig`'s `TrampolinePool.initWithCap`
-///     already established for the host-import trampoline pool; this
-///     function is the generalization for the JIT-compiled-code path.
+///     second `mprotect` the way a normal page's can.
 ///
 /// Returns `null` on any mmap/mprotect failure. The caller owns the
 /// returned region and must `munmap` it (via `platform.munmap`) when
