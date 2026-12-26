@@ -140,9 +140,15 @@ components may need recursive unbundling. Hash candidates with
 chosen WAMR manifest entry's `core_sha256`. Ambiguous or absent matches are a
 hard error, not a reason to use the core's ordinal.
 
+Manifest v4 keeps conventional hashes for tools: `component_sha256` is the
+plain SHA-256 of the component, while each module's `sha256` and
+`core_sha256` are the plain SHA-256 values of the `.cwasm` and source core
+Wasm. The runtime checks the separate piece-root fields `component_digest`
+and `digest`.
+
 Copy `hot-comparison.example.json`, pin its report and core hashes, and set:
 
-- `wamr.cwasm` to the exact artifact named by the version-2 WAMR manifest;
+- `wamr.cwasm` to the exact artifact named by the version-4 WAMR manifest;
 - `wamr.local_func` to the function classified in `perf.attribution`;
 - `function.wasm_index` to the full wasm index (imports first), or set it to
   `null` and provide a unique exact name-section value.

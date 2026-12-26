@@ -40,6 +40,7 @@ const control = @import("../compiler/control.zig");
 const native_profile = @import("../compiler/native_profile.zig");
 const jit_tiering = @import("jit_tiering.zig");
 const cwasm_cache = @import("cwasm_cache.zig");
+const piece_digest = @import("../shared/piece_digest.zig");
 
 // Re-export the on-disk JSON schema from `aot.zig` so `precompileComponent`
 // and `loadManifest` agree on layout without duplicating the schema.
@@ -978,9 +979,8 @@ pub fn setupLazyJit(
 }
 
 /// Hex-encode a sha256 digest into a fresh allocator-owned string.
-fn hexSha256(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+fn hexPieceDigest(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const digest = try piece_digest.hashBytes(allocator, bytes);
     const hex = try allocator.alloc(u8, digest.len * 2);
     const hex_chars = "0123456789abcdef";
     for (digest, 0..) |b, i| {
@@ -988,6 +988,11 @@ fn hexSha256(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
         hex[i * 2 + 1] = hex_chars[b & 0x0f];
     }
     return hex;
+}
+
+fn hexSha256(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const hex = aot.sha256Hex(bytes);
+    return allocator.dupe(u8, &hex);
 }
 
 /// Result of `precompileComponent`. The returned `Manifest`'s strings
@@ -1035,11 +1040,6 @@ pub fn precompileComponent(
     // cold start. (#676)
     const CoreRef = struct {
         data: []const u8,
-        /// Position within the `core_modules[]` of the (sub-)component
-        /// that directly contains this core. Persisted as
-        /// `ManifestModuleEntry.idx` for human debugging and for the
-        /// v1-fallback loader path.
-        local_idx: u32,
     };
     var core_data_list: std.ArrayList(CoreRef) = .empty;
     defer core_data_list.deinit(allocator);
@@ -1054,8 +1054,8 @@ pub fn precompileComponent(
                 list: *std.ArrayList(CoreRef),
                 alloc: std.mem.Allocator,
             ) PrecompileError!void {
-                for (comp.core_modules, 0..) |cm, mi| {
-                    list.append(alloc, .{ .data = cm.data, .local_idx = @intCast(mi) }) catch
+                for (comp.core_modules) |cm| {
+                    list.append(alloc, .{ .data = cm.data }) catch
                         return error.OutOfMemory;
                 }
                 for (comp.components) |child| {
@@ -1155,23 +1155,27 @@ pub fn precompileComponent(
             }
         };
 
-        const hex = hexSha256(ra, cwasm) catch return error.OutOfMemory;
-        const core_hex = hexSha256(ra, core_ref.data) catch return error.OutOfMemory;
+        const digest = hexPieceDigest(ra, cwasm) catch return error.OutOfMemory;
+        const cwasm_sha256 = hexSha256(ra, cwasm) catch return error.OutOfMemory;
+        const core_sha256 = hexSha256(ra, core_ref.data) catch return error.OutOfMemory;
         entries.append(ra, .{
-            .idx = core_ref.local_idx,
+            .idx = @intCast(idx),
             .path = rel_path,
-            .sha256 = hex,
-            .core_sha256 = core_hex,
+            .digest = digest,
+            .sha256 = cwasm_sha256,
+            .core_sha256 = core_sha256,
         }) catch return error.OutOfMemory;
     }
 
-    const component_hex = hexSha256(ra, component_bytes) catch return error.OutOfMemory;
+    const component_digest = hexPieceDigest(ra, component_bytes) catch return error.OutOfMemory;
+    const component_sha256 = hexSha256(ra, component_bytes) catch return error.OutOfMemory;
     const build_id = ra.dupe(u8, config.version) catch return error.OutOfMemory;
 
     const manifest = Manifest{
         .version = manifest_format_version,
         .wamr_build_id = build_id,
-        .component_sha256 = component_hex,
+        .component_digest = component_digest,
+        .component_sha256 = component_sha256,
         .modules = entries.items,
     };
 

@@ -36390,13 +36390,11 @@ pub fn serveHttpComponentBytes(
     options: ServeHttpOptions,
     opts: core_backend.Options,
 ) anyerror!void {
-    // #918: block SIGINT/SIGTERM *before* the component decode below (and
-    // the JIT compile that follows in `serveLoadedHttpComponent`), so a
-    // signal that races startup is held pending rather than lost. The real
-    // handler is installed and the signals unblocked later, right before
-    // the accept loop (`armHttpShutdown`). Only for the long-lived
-    // serve-forever path; the finite-`max_requests` unit-test path never
-    // signals.
+    // #918: the byte-loading path blocks SIGINT/SIGTERM before decoding the
+    // component. Manifest-backed callers enter `serveLoadedHttpComponent`
+    // with an already parsed component and block there instead. The real
+    // handler is installed and the signals are unblocked immediately before
+    // the accept loop (`armHttpShutdown`).
     if (options.max_requests == null) blockHttpShutdownSignals();
     const component_storage = allocator.create(ctypes_root.Component) catch return error.OutOfMemory;
     defer allocator.destroy(component_storage);
@@ -36411,13 +36409,11 @@ pub fn serveLoadedHttpComponent(
     options: ServeHttpOptions,
     opts: core_backend.Options,
 ) anyerror!void {
-    // #918: portable graceful-shutdown wiring. SIGINT/SIGTERM are blocked
-    // early (in `serveHttpComponentBytes`, before the component decode +
-    // JIT compile) so a signal that races startup is held pending. Block
-    // again here (idempotent) so direct callers of this entry point are
-    // covered too. The real async-signal-safe handler is installed and the
-    // signals unblocked *late* — right before the accept loop, once all of
-    // startup's own signal manipulation is done — by `armHttpShutdown`;
+    // #918: the byte-loading path already blocked SIGINT/SIGTERM before
+    // decoding. Manifest-backed and direct callers block for the first time
+    // here, before instance creation. The real async-signal-safe handler is
+    // installed and the signals are unblocked right before the accept loop by
+    // `armHttpShutdown`;
     // `disarmHttpShutdown` tears the waker down on the normal control-flow
     // path once the loop unwinds. The handler only sets an atomic flag and
     // writes one byte to the waker pipe; every teardown step (listener

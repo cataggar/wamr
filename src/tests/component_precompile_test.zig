@@ -56,14 +56,15 @@ fn buildMinimalComponent(allocator: std.mem.Allocator) ![]u8 {
     try writeLeb(&out, allocator, @intCast(core_wasm.len));
     try out.appendSlice(allocator, &core_wasm);
 
-    // Section 2 (core_instance): count=1, tag=0x00 (instantiate),
-    // module_idx=0, arg_count=0.
+    // Section 2 (core_instance): instantiate the same module twice.
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
-    try writeLeb(&body, allocator, 1); // count
-    try body.append(allocator, 0x00); // tag
-    try writeLeb(&body, allocator, 0); // module_idx
-    try writeLeb(&body, allocator, 0); // arg_count
+    try writeLeb(&body, allocator, 2); // count
+    for (0..2) |_| {
+        try body.append(allocator, 0x00); // tag
+        try writeLeb(&body, allocator, 0); // module_idx
+        try writeLeb(&body, allocator, 0); // arg_count
+    }
 
     try out.append(allocator, 2);
     try writeLeb(&out, allocator, @intCast(body.items.len));
@@ -102,7 +103,7 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     try std.testing.expectEqual(@as(u32, 0), pcs[0].module_idx);
     const shared_code = pcs[0].loaded_module.?.code.?;
     try std.testing.expectEqual(@as(usize, 1), shared_code.referenceCount());
-    // v2 manifests stamp `core_wasm` for slice-identity matching
+    // v4 manifests stamp `core_wasm` for slice-identity matching
     // across the runtime's separate parse of `component_bytes`.
     try std.testing.expect(pcs[0].core_wasm != null);
 
@@ -115,16 +116,32 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
     const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component_sha256 = component_aot.sha256Hex(component_bytes);
+    try std.testing.expectEqualStrings(&component_sha256, precomp.manifest.component_sha256);
+    const core_sha256 = component_aot.sha256Hex(component.core_modules[0].data);
+    try std.testing.expectEqualStrings(&core_sha256, precomp.manifest.modules[0].core_sha256);
+    const cwasm_bytes = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        precomp.manifest.modules[0].path,
+        allocator,
+        .unlimited,
+    );
+    defer allocator.free(cwasm_bytes);
+    const cwasm_sha256 = component_aot.sha256Hex(cwasm_bytes);
+    try std.testing.expectEqualStrings(&cwasm_sha256, precomp.manifest.modules[0].sha256);
 
     const inst = try instance.instantiateWithOptions(&component, allocator, .{
         .precompiled_cores = pcs,
     });
     defer inst.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), inst.core_instances.len);
+    try std.testing.expectEqual(@as(usize, 2), inst.core_instances.len);
     try std.testing.expect(inst.core_instances[0].module_inst == null);
     const ai = inst.core_instances[0].aot_inst orelse return error.TestFailed;
+    const sibling = inst.core_instances[1].aot_inst orelse return error.TestFailed;
     try std.testing.expectEqual(@as(usize, 2), shared_code.referenceCount());
+    try std.testing.expect(ai.module == sibling.module);
+    try std.testing.expect(ai.code_base != sibling.code_base);
 
     const inst2 = try instance.instantiateWithOptions(&component, allocator, .{
         .precompiled_cores = pcs,
@@ -156,14 +173,16 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     const manifest_module = precomp.manifest.modules[0];
     const bad_manifest = try std.fmt.allocPrint(
         allocator,
-        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"sha256\":\"00\",\"core_sha256\":\"{s}\"}}]}}",
+        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"digest\":\"00\",\"sha256\":\"{s}\",\"core_sha256\":\"{s}\"}}]}}",
         .{
             precomp.manifest.version,
             precomp.manifest.wamr_build_id,
+            precomp.manifest.component_digest,
             precomp.manifest.component_sha256,
             manifest_module.idx,
             manifest_module.path,
-            manifest_module.core_sha256.?,
+            manifest_module.sha256,
+            manifest_module.core_sha256,
         },
     );
     defer allocator.free(bad_manifest);
@@ -439,7 +458,16 @@ test "#625 phase 2: loadManifest rejects mismatched component bytes" {
     var precomp = try component_aot_compile.precompileComponent(allocator, component_bytes, manifest_path, .{});
     defer precomp.deinit();
 
-    // Hash should reject any other bytes.
+    // The component mismatch has diagnostic priority even when a referenced
+    // core is unreadable.
+    const parent = std.fs.path.dirname(manifest_path) orelse ".";
+    const core_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/{s}",
+        .{ parent, precomp.manifest.modules[0].path },
+    );
+    defer allocator.free(core_path);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, core_path);
     const other_bytes = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
     try std.testing.expectError(error.ManifestComponentMismatch, component_aot.loadManifest(allocator, manifest_path, &other_bytes));
 }

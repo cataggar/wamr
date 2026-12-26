@@ -87,6 +87,7 @@ pub fn generateEmbeddedComponentSource(
         \\pub const CoreArtifact = struct {
         \\    idx: u32 = 0,
         \\    cwasm_bytes: []const u8,
+        \\    digest: ?[]const u8 = null,
         \\    sha256: ?[]const u8 = null,
         \\    core_sha256: ?[]const u8 = null,
         \\};

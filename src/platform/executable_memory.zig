@@ -5,6 +5,8 @@
 //! protection, no page is writable and executable at the same time.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const anonymous_memory = @import("anonymous_memory.zig");
 const platform = @import("platform.zig");
 
 pub const Error = error{ OutOfMemory, ProtectionFailed };
@@ -12,6 +14,7 @@ pub const Error = error{ OutOfMemory, ProtectionFailed };
 pub const Writer = struct {
     memory: [*]u8,
     len: usize,
+    mapping_len: usize,
     owned: bool = true,
     sealed: bool = false,
     macos_write_enabled: bool = false,
@@ -31,13 +34,22 @@ pub const Writer = struct {
             return .{
                 .memory = mapped.ptr,
                 .len = len,
+                .mapping_len = mapped.len,
                 .macos_write_enabled = true,
+            };
+        }
+        if (try anonymous_memory.mapHugeWritable(len)) |mapped| {
+            return .{
+                .memory = mapped.memory,
+                .len = mapped.len,
+                .mapping_len = mapped.mapping_len,
             };
         }
         return .{
             .memory = platform.mmap(null, len, .{ .read = true, .write = true }, .{}) orelse
                 return error.OutOfMemory,
             .len = len,
+            .mapping_len = len,
         };
     }
 
@@ -71,13 +83,12 @@ pub const Writer = struct {
         if (comptime platform.macos_jit) {
             if (self.macos_write_enabled) platform.jitWriteProtect(true);
         }
-        platform.munmap(self.memory, self.len);
+        platform.munmap(self.memory, self.mapping_len);
         self.owned = false;
     }
 };
 
 test "executable writer seals native code" {
-    const builtin = @import("builtin");
     if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)
         return error.SkipZigTest;
     const body: []const u8 = switch (builtin.cpu.arch) {

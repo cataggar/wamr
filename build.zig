@@ -1704,6 +1704,20 @@ pub fn build(b: *std.Build) void {
         "check-architecture",
         "Verify src/ module layer imports and the file-size growth ratchet",
     );
+    const sha_baseline_debug = b.addTest(.{
+        .name = "sha256-baseline-debug",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/shared/sha256.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .x86_64,
+                .os_tag = .linux,
+                .cpu_model = .baseline,
+            }),
+            .optimize = .Debug,
+        }),
+    });
+    _ = sha_baseline_debug.getEmittedBin();
+    check_architecture_step.dependOn(&sha_baseline_debug.step);
     inline for (.{
         .{ "layer-check", "scripts/layer_check.zig", "check-layers", "Verify src/ module layer import policy" },
         .{ "file-size-ratchet", "scripts/file_size_ratchet.zig", "check-file-sizes", "Verify src/ Zig files stay within the file-size growth ratchet" },

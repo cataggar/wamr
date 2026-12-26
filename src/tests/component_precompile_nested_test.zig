@@ -12,7 +12,7 @@
 //! Validates that `precompileComponent` recurses into the
 //! sub-component (writing one `<stem>.<N>.cwasm` per leaf core) and
 //! that `loadManifest` resolves each entry to the live
-//! `core_modules[i].data` slice by `core_sha256`, stamping
+//! `core_modules[i].data` slice by authenticated recursive order, stamping
 //! `core_wasm` so `Options.findPrecompiled` matches by slice
 //! identity through the parent-options-propagation path at
 //! `instance.zig:2292`.
@@ -122,7 +122,7 @@ test "#676: precompile recurses into nested sub-components" {
     var precomp = try component_aot_compile.precompileComponent(allocator, component_bytes, manifest_path, .{});
     defer precomp.deinit();
     try std.testing.expectEqual(@as(usize, 1), precomp.manifest.modules.len);
-    try std.testing.expect(precomp.manifest.modules[0].core_sha256 != null);
+    try std.testing.expectEqual(component_aot.manifest_format_version, precomp.manifest.version);
     try std.testing.expectEqual(@as(u32, 0), precomp.manifest.modules[0].idx);
 
     var loaded = try component_aot.loadManifest(allocator, manifest_path, component_bytes);
