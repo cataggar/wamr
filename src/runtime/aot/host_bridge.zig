@@ -528,7 +528,10 @@ pub fn aotSockShutdown(vmctx: *VmCtx, fd: i32, sdflags: i32) callconv(.c) i32 {
 pub fn aotSockAccept(vmctx: *VmCtx, fd: i32, fdflags: i32, ro_fd_ptr: i32) callconv(.c) i32 {
     const ctx = getCtx(vmctx) orelse return wasi_core.WASI_ENOSYS;
     const mem = getMemoryFromCtx(vmctx) orelse return wasi_core.WASI_EINVAL;
-    return host_functions.ctxSockAcceptCore(ctx, mem, fd, fdflags, @bitCast(ro_fd_ptr));
+    const result = host_functions.ctxSockAcceptCore(ctx, mem, fd, fdflags, @bitCast(ro_fd_ptr));
+    if (result == host_functions.terminated_result)
+        aot_runtime.aotCancelPoint(vmctx);
+    return result;
 }
 
 pub fn aotSockRecv(
@@ -542,7 +545,7 @@ pub fn aotSockRecv(
 ) callconv(.c) i32 {
     const ctx = getCtx(vmctx) orelse return wasi_core.WASI_ENOSYS;
     const mem = getMemoryFromCtx(vmctx) orelse return wasi_core.WASI_EINVAL;
-    return host_functions.ctxSockRecvCore(
+    const result = host_functions.ctxSockRecvCore(
         ctx,
         mem,
         fd,
@@ -552,6 +555,9 @@ pub fn aotSockRecv(
         @bitCast(ro_datalen_ptr),
         @bitCast(ro_flags_ptr),
     );
+    if (result == host_functions.terminated_result)
+        aot_runtime.aotCancelPoint(vmctx);
+    return result;
 }
 
 pub fn aotSockSend(
@@ -564,7 +570,7 @@ pub fn aotSockSend(
 ) callconv(.c) i32 {
     const ctx = getCtx(vmctx) orelse return wasi_core.WASI_ENOSYS;
     const mem = getMemoryFromCtx(vmctx) orelse return wasi_core.WASI_EINVAL;
-    return host_functions.ctxSockSendCore(
+    const result = host_functions.ctxSockSendCore(
         ctx,
         mem,
         fd,
@@ -573,6 +579,9 @@ pub fn aotSockSend(
         si_flags,
         @bitCast(so_datalen_ptr),
     );
+    if (result == host_functions.terminated_result)
+        aot_runtime.aotCancelPoint(vmctx);
+    return result;
 }
 
 // ── Resolver ──────────────────────────────────────────────────────────
