@@ -9,6 +9,12 @@ const tls = @import("tls");
 const net_io = @import("../net_io.zig");
 const fd_io = @import("../fd_io.zig");
 const stdio_kind = @import("../stdio_kind.zig");
+const windows_poll = @import("../../platform/windows_poll.zig");
+
+fn cancelFlagSet(raw: *const anyopaque) bool {
+    const flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+    return flag.load(.acquire);
+}
 
 // ── wasi:io/streams — input-stream ──────────────────────────────────────────
 
@@ -99,8 +105,8 @@ pub const InputStream = struct {
         return self.readCancellable(buf, self.cancel_flag);
     }
 
-    /// Read up to `len` bytes, polling in <= 10 ms slices when `cancel_flag` is set
-    /// so blocking `.fd` / `.tcp_stream` reads abort promptly on timeout.
+    /// Read up to `len` bytes, checking `cancel_flag` in <= 10 ms slices so
+    /// blocking `.fd` / `.tcp_stream` reads abort promptly on timeout.
     ///
     /// A request of length 0 does not touch the source, whose answer would look
     /// like the end. As in Wasmtime, it fails only after the end or a failure was
@@ -144,6 +150,32 @@ pub const InputStream = struct {
                 return .{ .ok = n };
             },
             .fd => |fd| {
+                if (comptime builtin.os.tag == .windows) {
+                    if (active_cancel) |flag| {
+                        if (windows_poll.readNeedsWorker(fd)) {
+                            const n = windows_poll.readCancellableWithControl(
+                                std.heap.page_allocator,
+                                null,
+                                fd,
+                                buf,
+                                .{
+                                    .context = @ptrCast(flag),
+                                    .should_terminate = cancelFlagSet,
+                                },
+                            ) catch |err| return switch (err) {
+                                error.Cancelled => .{ .err = .cancelled },
+                                error.WouldBlock => .{ .err = .would_block },
+                                error.BadHandle,
+                                error.IoError,
+                                error.ThreadSpawnFailed,
+                                error.WaitFailed,
+                                => self.failed(error.InputOutput),
+                            };
+                            if (n == 0) return .{ .closed = {} };
+                            return .{ .ok = n };
+                        }
+                    }
+                }
                 if (active_cancel) |flag| {
                     if (!waitFdReadableOrCancelled(fd, flag)) return .{ .err = .cancelled };
                 }
@@ -1282,6 +1314,85 @@ test "InputStream.readCancellable: cancels blocking idle pipe" {
     var buf: [16]u8 = undefined;
     const res = stream.readCancellable(&buf, &cancel_flag);
     try std.testing.expectEqual(StreamResult{ .err = .cancelled }, res);
+}
+
+test "InputStream.readCancellable: cancels a Windows pipe read" {
+    if (comptime builtin.os.tag != .windows or builtin.single_threaded)
+        return error.SkipZigTest;
+
+    const windows = std.os.windows;
+    const TestApi = struct {
+        extern "kernel32" fn CreatePipe(
+            read: *windows.HANDLE,
+            write: *windows.HANDLE,
+            attributes: ?*windows.SECURITY_ATTRIBUTES,
+            size: windows.DWORD,
+        ) callconv(.winapi) windows.BOOL;
+        extern "kernel32" fn WriteFile(
+            file: windows.HANDLE,
+            buffer: *const anyopaque,
+            length: windows.DWORD,
+            written: ?*windows.DWORD,
+            overlapped: ?*anyopaque,
+        ) callconv(.winapi) windows.BOOL;
+        extern "kernel32" fn Sleep(milliseconds: windows.DWORD) callconv(.winapi) void;
+    };
+
+    var read = windows.INVALID_HANDLE_VALUE;
+    var write = windows.INVALID_HANDLE_VALUE;
+    try std.testing.expect(TestApi.CreatePipe(&read, &write, null, 0).toBool());
+    defer windows.CloseHandle(read);
+    defer windows.CloseHandle(write);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const Canceller = struct {
+        flag: *std.atomic.Value(bool),
+        fn run(self: *@This()) void {
+            TestApi.Sleep(40);
+            self.flag.store(true, .release);
+        }
+    };
+    const FallbackWriter = struct {
+        handle: windows.HANDLE,
+        fn run(self: *@This()) void {
+            TestApi.Sleep(500);
+            var written: windows.DWORD = 0;
+            const byte = "x";
+            _ = TestApi.WriteFile(
+                self.handle,
+                byte.ptr,
+                1,
+                &written,
+                null,
+            );
+        }
+    };
+    var canceller = Canceller{ .flag = &cancel_flag };
+    var fallback = FallbackWriter{ .handle = write };
+    const cancel_thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    defer cancel_thread.join();
+    const fallback_thread = try std.Thread.spawn(
+        .{},
+        FallbackWriter.run,
+        .{&fallback},
+    );
+    defer fallback_thread.join();
+
+    var stream = InputStream.fromFd(read);
+    var buf: [16]u8 = undefined;
+    const res = stream.readCancellable(&buf, &cancel_flag);
+    try std.testing.expectEqual(StreamResult{ .err = .cancelled }, res);
+}
+
+test "InputStream.readCancellable: Windows disk reads stay direct" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "input", .{ .read = true });
+    defer file.close(io);
+    try std.testing.expect(!windows_poll.readNeedsWorker(file.handle));
 }
 
 test "InputStream: a request of length 0 is not the end" {

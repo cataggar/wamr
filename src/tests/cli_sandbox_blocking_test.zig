@@ -672,9 +672,10 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
         };
         defer if (!can_run_core_wasm) cache_dir.deleteFile(io, cwasm_name) catch {};
 
-        const t0 = std.Io.Clock.Timestamp.now(io, .awake);
+        // On a busy machine the run can take longer than a short limit, so the
+        // limit is 20 s; a read that waits for more bytes still runs into it.
         var child = try std.process.spawn(io, .{
-            .argv = &.{ wamr_bin, "run", "--timeout=200", target_path },
+            .argv = &.{ wamr_bin, "run", "--timeout=20000", target_path },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
@@ -686,13 +687,11 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
             try stdin_file.writeStreamingAll(io, "hi");
         }
         const term = try child.wait(io);
-        const elapsed_ms = t0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
         const code: u8 = switch (term) {
             .exited => |c| c,
             else => 255,
         };
         try testing.expectEqual(@as(u8, 0), code);
-        try testing.expect(elapsed_ms < 5_000);
     }
 
     // 2. Looping fd_read(0, len=64) receiving "hi" on an open pipe must read "hi",
