@@ -985,6 +985,7 @@ fn decodeHttpTrailerPayload(payload: []const u8, allocator: Allocator) DecodedHt
 
 const streams = @import("../wasi/preview2/streams.zig");
 const http_close = @import("http_close.zig");
+const job_threads = @import("job_threads.zig");
 const fd_io = @import("../wasi/fd_io.zig");
 const stream_error = @import("stream_error.zig");
 const transfer = @import("transfer.zig");
@@ -5452,7 +5453,7 @@ const InboundHttpResponseSession = struct {
     tx_settled: std.atomic.Value(bool) = .init(false),
     guest_cancel_propagated: std.atomic.Value(bool) = .init(false),
 
-    writer_thread: ?std.Thread = null,
+    writer: ?job_threads.Ticket = null,
     p2_mode: bool = false,
     response_handle: ?u32 = null,
     selected_response_handle: ?u32 = null,
@@ -5490,7 +5491,7 @@ const InboundHttpResponseSession = struct {
     ) !*InboundHttpResponseSession {
         const self = try allocator.create(InboundHttpResponseSession);
         errdefer allocator.destroy(self);
-        const queue = try allocator.alloc(u8, http_live_response_buffer_bytes);
+        const queue = try adapter.response_queue_spare.take(adapter.allocator);
         self.* = .{
             .allocator = allocator,
             .adapter = adapter,
@@ -5509,16 +5510,18 @@ const InboundHttpResponseSession = struct {
     }
 
     fn start(self: *InboundHttpResponseSession) !void {
-        if (comptime builtin.single_threaded) return error.ThreadsUnavailable;
-        self.writer_thread = try std.Thread.spawn(
-            .{},
-            InboundHttpResponseSession.writerMain,
-            .{self},
-        );
+        self.writer = try self.adapter.response_writers.start(self.adapter.allocator, .{
+            .func = writerJob,
+            .ctx = self,
+        });
+    }
+
+    fn writerJob(ctx: *anyopaque) void {
+        writerMain(@ptrCast(@alignCast(ctx)));
     }
 
     fn destroy(self: *InboundHttpResponseSession) void {
-        if (self.writer_thread != null) {
+        if (self.writer != null) {
             _ = self.finishTerminal(.shutdown, true);
             self.waitAndJoin();
         }
@@ -5527,7 +5530,7 @@ const InboundHttpResponseSession = struct {
         if (self.head_bytes) |bytes| self.allocator.free(bytes);
         if (self.trailer_bytes) |bytes| self.allocator.free(bytes);
         self.staging.deinit(self.allocator);
-        self.allocator.free(self.queue);
+        self.adapter.response_queue_spare.put(self.adapter.allocator, self.queue);
         const allocator = self.allocator;
         allocator.destroy(self);
     }
@@ -7198,7 +7201,7 @@ const InboundHttpResponseSession = struct {
     }
 
     fn waitAndJoin(self: *InboundHttpResponseSession) void {
-        const thread = self.writer_thread orelse return;
+        const writer = self.writer orelse return;
         var progress = self.completionProgress();
         var deadline = httpLiveMonotonicNs() +| self.completion_timeout_ns;
         while (self.currentTerminal() == .running) {
@@ -7247,8 +7250,8 @@ const InboundHttpResponseSession = struct {
         // so make sure the escape has run before committing to it
         // (#967 review issue 3).
         self.ensureWriterUnblocked();
-        thread.join();
-        self.writer_thread = null;
+        writer.wait();
+        self.writer = null;
     }
 
     /// Run the connection interrupt (socket shutdown) if the response
@@ -8681,6 +8684,10 @@ pub const WasiCliAdapter = struct {
     /// global_single_threaded backend cannot race/cancel connect
     /// syscalls, which is required to enforce request deadlines.
     http_worker_io: std.Io.Threaded,
+    /// The threads that write inbound HTTP responses, kept from one response to the next.
+    response_writers: job_threads.Pool = .{},
+    /// The ring buffer of a finished inbound HTTP response, for the next one.
+    response_queue_spare: job_threads.SpareBuffer(http_live_response_buffer_bytes) = .{},
     stdout: streams.OutputStream,
     stderr: streams.OutputStream,
     /// Captured stdin buffer. Defaults to empty; callers populate via
@@ -9329,6 +9336,8 @@ pub const WasiCliAdapter = struct {
         self.pending_http_fetches_p3.deinit() catch
             @panic("WasiCliAdapter destroyed with outstanding P3 HTTP operation leases");
         self.http_worker_io.deinit();
+        self.response_writers.deinit(self.allocator);
+        self.response_queue_spare.deinit(self.allocator);
         self.sockets_p3_stream_ctxs.deinit() catch
             @panic("WasiCliAdapter destroyed with outstanding socket callback leases");
         self.fs_write_stream_ctxs.deinit() catch
@@ -45517,6 +45526,7 @@ test {
     _ = @import("http_method_test.zig");
     _ = @import("http_close.zig");
     _ = @import("transfer_codings.zig");
+    _ = @import("job_threads.zig");
 }
 
 test "filesystem #571: kernel-errno → 0.3 variant — absolute path is not-permitted" {
@@ -55700,7 +55710,14 @@ test "wasi:http #616 A8 live: empty body and multi-chunk trailers preserve wire 
         chunked_session,
         "abc",
     ));
-    while (chunked_session.transmitted_bytes < 3) platform.usleep(100);
+    // The writer thread counts under the session's mutex.
+    while (true) {
+        chunked_session.mutex.lock();
+        const transmitted = chunked_session.transmitted_bytes;
+        chunked_session.mutex.unlock();
+        if (transmitted >= 3) break;
+        platform.usleep(100);
+    }
     try testing.expect(InboundHttpResponseSession.onBodyWrite(
         chunked_session,
         "def",

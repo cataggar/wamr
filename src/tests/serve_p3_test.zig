@@ -39,6 +39,8 @@ test "a serve instance uses the memory of the requests that it answered again" {
     }
     // The first requests fill the memory that every later one uses again.
     try std.testing.expect(std.mem.max(usize, held[6..]) <= std.mem.max(usize, held[0..6]));
+    // One thread wrote all 600 responses.
+    try std.testing.expectEqual(1, adapter.response_writers.threadCount());
 }
 
 const Fixture = struct {
