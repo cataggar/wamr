@@ -37,13 +37,27 @@ pub const Method = struct {
     /// sent before `replace` ran, or null when `std.http.Client` writes
     /// the method itself. Percent-encoding can triple the target and the
     /// host, and basic authorization from the URL adds a base64 copy.
-    pub fn headBufferSize(m: Method, uri_bytes: usize, headers: []const std.http.Header) ?usize {
+    /// A head that could need more than `max_head_bytes` is refused.
+    pub fn headBufferSize(m: Method, uri_bytes: usize, headers: []const std.http.Header) HeadError!?usize {
         const token = m.other orelse return null;
-        var size: usize = token.len + 8 * uri_bytes + 1024;
-        for (headers) |h| size += h.name.len + h.value.len + 4;
+        const target = std.math.mul(usize, 8, uri_bytes) catch return error.HttpRequestUriTooLong;
+        var size = std.math.add(usize, token.len + 1024, target) catch return error.HttpRequestUriTooLong;
+        if (size > max_head_bytes) return error.HttpRequestUriTooLong;
+        for (headers) |h| {
+            size += h.name.len + h.value.len + 4;
+            if (size > max_head_bytes) return error.HttpRequestHeaderTooLarge;
+        }
         return size;
     }
 };
+
+/// The largest buffer for the head of a request with a method of its own.
+/// Wasmtime never sends a head near this size: its `set-path-with-query`
+/// refuses more than 65,534 bytes (the limit of the `http` crate) and its
+/// fields hold 128 KiB by default.
+pub const max_head_bytes: usize = 1 << 20;
+
+pub const HeadError = error{ HttpRequestUriTooLong, HttpRequestHeaderTooLarge };
 
 pub const ReplaceError = error{HttpHeadNotBuffered};
 pub const SendError = std.Io.Writer.Error || ReplaceError;

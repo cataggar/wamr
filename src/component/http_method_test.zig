@@ -199,5 +199,48 @@ test "http method: a long method before 100 headers of 1 KiB is never sent as GE
     const end = headEnd(request).?;
     try testing.expectStringStartsWith(request, token ++ " " ++ path ++ " HTTP/1.1\r\n");
     try testing.expectEqual(@as(usize, 100), std.mem.count(u8, request[0..end], ": " ++ value ++ "\r\n"));
-    try testing.expect(end <= method.headBufferSize(url.len, &headers).?);
+    try testing.expect(end <= (try method.headBufferSize(url.len, &headers)).?);
+}
+
+test "http method: a head that could need more than 1 MiB is refused before connecting" {
+    const value: [1024]u8 = @splat('v');
+    var headers: [1100]std.http.Header = undefined;
+    for (&headers) |*h| h.* = .{ .name = "x-h", .value = &value };
+    const token = "PROPFIND";
+    const other: Method = .{ .known = .GET, .other = token };
+    try testing.expectError(error.HttpRequestUriTooLong, other.headBufferSize(200 * 1024, &.{}));
+    try testing.expectError(error.HttpRequestUriTooLong, other.headBufferSize(std.math.maxInt(usize) / 4, &.{}));
+    try testing.expectError(error.HttpRequestHeaderTooLarge, other.headBufferSize(100, &headers));
+    // `std.http.Client` writes a known method through its own buffer.
+    try testing.expectEqual(@as(?usize, null), try Method.fromWit(2, null).headBufferSize(200 * 1024, &headers));
+
+    // Nothing listens on port 1: an attempt to connect would fail otherwise.
+    var buf: [300 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("http://127.0.0.1:1/");
+    _ = try w.splatByteAll('p', 200 * 1024);
+    try testing.expectError(error.HttpRequestUriTooLong, fetch(w.buffered(), other, &.{}, null, &.{}, false));
+    try testing.expectError(error.HttpRequestHeaderTooLarge, fetch("http://127.0.0.1:1/", other, &headers, null, &.{}, false));
+}
+
+test "http method: the largest head Wasmtime can send goes out with its own method" {
+    var server: Server = undefined;
+    try server.start(&.{"200 OK"});
+    defer server.deinit();
+
+    // Wasmtime's `set-path-with-query` takes at most 65,534 bytes.
+    const path_tail: [65533]u8 = @splat('p');
+    const path = "/" ++ path_tail;
+    const value: [1024]u8 = @splat('v');
+    var names: [100][6]u8 = undefined;
+    var headers: [100]std.http.Header = undefined;
+    for (&names, &headers, 0..) |*name, *h, i| {
+        _ = try std.fmt.bufPrint(name, "x-h{d:0>3}", .{i});
+        h.* = .{ .name = name, .value = &value };
+    }
+    var buf: [65600]u8 = undefined;
+    const url = try server.url(&buf, path);
+    try testing.expectEqual(@as(u16, 200), try fetch(url, .{ .known = .GET, .other = "REPORT" }, &headers, null, &.{}, false));
+    server.finish();
+    try testing.expectStringStartsWith(server.requests[0].items, "REPORT " ++ path ++ " HTTP/1.1\r\n");
 }

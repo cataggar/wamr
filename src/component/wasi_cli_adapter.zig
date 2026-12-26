@@ -3433,6 +3433,8 @@ fn mapHttpFetchError(err: anyerror) HttpErrorCode {
         error.InvalidFormat,
         error.InvalidPort,
         => .HTTP_request_URI_invalid,
+        error.HttpRequestUriTooLong => .HTTP_request_URI_too_long,
+        error.HttpRequestHeaderTooLarge => .HTTP_request_header_section_size,
 
         // ── HTTP/1.1 response framing (`Request.ReceiveHeadError`) ────────
         error.HttpHeadersInvalid,
@@ -4142,7 +4144,7 @@ pub fn httpClientLowLevelFetchWithTrailers(
         .io = io,
     };
     defer client.deinit();
-    if (method.headBufferSize(url.len + http_redirect_buffer_bytes, extra_headers)) |size|
+    if (try method.headBufferSize(url.len + http_redirect_buffer_bytes, extra_headers)) |size|
         client.write_buffer_size = @max(client.write_buffer_size, size);
 
     // Redirect scratch. `Uri.resolveInPlace` consumes `aux_buf`
@@ -52082,6 +52084,8 @@ test "wasi:http #583 A3: mapHttpFetchError classifies HTTP / URI / fallthrough" 
     try testing.expectEqual(HttpErrorCode.HTTP_protocol_error, mapHttpFetchError(error.HttpHeadersInvalid));
     try testing.expectEqual(HttpErrorCode.HTTP_protocol_error, mapHttpFetchError(error.HttpChunkInvalid));
     try testing.expectEqual(HttpErrorCode.HTTP_response_header_section_size, mapHttpFetchError(error.HttpHeadersOversize));
+    try testing.expectEqual(HttpErrorCode.HTTP_request_URI_too_long, mapHttpFetchError(error.HttpRequestUriTooLong));
+    try testing.expectEqual(HttpErrorCode.HTTP_request_header_section_size, mapHttpFetchError(error.HttpRequestHeaderTooLarge));
     try testing.expectEqual(HttpErrorCode.HTTP_response_body_size, mapHttpFetchError(error.StreamTooLong));
     try testing.expectEqual(HttpErrorCode.HTTP_response_content_coding, mapHttpFetchError(error.UnsupportedCompressionMethod));
     try testing.expectEqual(HttpErrorCode.loop_detected, mapHttpFetchError(error.TooManyHttpRedirects));
