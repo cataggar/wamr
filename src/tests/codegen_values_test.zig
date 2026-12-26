@@ -195,6 +195,23 @@ test "AOT values: SIMD multiply and add round separately" {
     );
 }
 
+test "relaxed SIMD multiply-add agrees between the interpreter and native code" {
+    const f32_bits = if (builtin.cpu.arch == .aarch64) "0x33800000" else "0";
+    const f64_bits = if (builtin.cpu.arch == .aarch64) "0x3c90000000000000" else "0";
+    try expectScriptPasses("relaxed-mul-add",
+        \\(module
+        \\  (func (export "f32") (result i32)
+        \\    (i32.reinterpret_f32 (f32x4.extract_lane 0 (f32x4.relaxed_madd
+        \\      (v128.const f32x4 0x1.001p0 0 0 0) (v128.const f32x4 0x1.001p0 0 0 0)
+        \\      (v128.const f32x4 -0x1.002p0 0 0 0)))))
+        \\  (func (export "f64") (result i64)
+        \\    (i64.reinterpret_f64 (f64x2.extract_lane 0 (f64x2.relaxed_madd
+        \\      (v128.const f64x2 0x1.0000002p0 0) (v128.const f64x2 0x1.0000002p0 0)
+        \\      (v128.const f64x2 -0x1.0000004p0 0))))))
+    ++ "\n(assert_return (invoke \"f32\") (i32.const " ++ f32_bits ++ "))" ++
+        "\n(assert_return (invoke \"f64\") (i64.const " ++ f64_bits ++ "))");
+}
+
 test "AOT values: v128 arguments that trade places" {
     try expectScriptPasses("v128-arguments",
         \\(module
