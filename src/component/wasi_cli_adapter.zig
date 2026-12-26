@@ -984,6 +984,7 @@ fn decodeHttpTrailerPayload(payload: []const u8, allocator: Allocator) DecodedHt
 }
 
 const streams = @import("../wasi/preview2/streams.zig");
+const http_close = @import("http_close.zig");
 const fd_io = @import("../wasi/fd_io.zig");
 const stream_error = @import("stream_error.zig");
 const transfer = @import("transfer.zig");
@@ -4503,10 +4504,11 @@ const max_http_p3_body_bytes: usize = max_http_body_bytes;
 
 /// Keep-alive idle timeout (#583 A5). When a connection is held open
 /// between requests, the next request must arrive within this window
-/// or the server closes the socket. Set just above the WASI testsuite's
-/// own 5s request timeout so a healthy round-trip is never starved by
-/// our own idle cap.
-const http_p3_keep_alive_idle_seconds: i64 = 5;
+/// or the server closes the socket, without an answer; a request that
+/// stops for as long in the middle gets 408. Set just above the WASI
+/// testsuite's own 5s request timeout so a healthy round-trip is never
+/// starved by our own idle cap. A variable for tests.
+pub var http_p3_keep_alive_idle_ms: u32 = 5 * std.time.ms_per_s;
 
 /// `wasi:http/types.fields`: a multi-map of header name -> value bytes.
 /// Each entry's name and value are owned host-allocated slices, freed
@@ -26043,35 +26045,7 @@ pub const WasiCliAdapter = struct {
         };
     }
 
-    fn httpContentLengthFromHeaderBlock(header_block: []const u8) !usize {
-        var lines = std.mem.splitSequence(u8, header_block, "\r\n");
-        const request_line = lines.next() orelse return error.HttpBadRequest;
-        const is_http_10 = std.mem.endsWith(u8, request_line, " HTTP/1.0");
-        var content_length: ?usize = null;
-        while (lines.next()) |line| {
-            if (line.len == 0) break;
-            if (line[0] == ' ' or line[0] == '\t') return error.HttpBadRequest;
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.HttpBadRequest;
-            const name = std.mem.trim(u8, line[0..colon], " \t");
-            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            if (name.len == 0) return error.HttpBadRequest;
-            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-                // HTTP/1.0 has no transfer codings: the framing of such a request is faulty
-                // (RFC 9112 §6.1), and a proxy in front can read its body differently.
-                if (is_http_10) return error.HttpBadRequest;
-                if (!std.ascii.eqlIgnoreCase(value, "identity")) return error.HttpUnsupportedTransferCoding;
-            }
-            if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-                const parsed = std.fmt.parseInt(usize, value, 10) catch return error.HttpBadRequest;
-                if (content_length) |prev| {
-                    if (prev != parsed) return error.HttpBadRequest;
-                } else {
-                    content_length = parsed;
-                }
-            }
-        }
-        return content_length orelse 0;
-    }
+    const TransferCodings = @import("transfer_codings.zig").TransferCodings;
 
     /// Framing info derived from a parsed HTTP/1.1 request header
     /// block — used by the 0.3 incoming-handler path (#583 A5) to
@@ -26097,19 +26071,15 @@ pub const WasiCliAdapter = struct {
     };
 
     /// Parse the request-line + headers for framing & keep-alive
-    /// info. Used by `readIncomingRequestP3FromStream` (#583 A5) to
-    /// honor chunked transfer-encoding requests and keep the TCP
-    /// connection alive across multiple round-trips. The mirror
-    /// `httpContentLengthFromHeaderBlock` stays for the 0.2 surface
-    /// where chunked is still unsupported.
+    /// info, for WASI 0.2 and 0.3 handlers (#583 A5): chunked
+    /// transfer-encoding and keep-alive across multiple round-trips.
     pub fn httpRequestHeaderInfoFromBlock(header_block: []const u8) !HttpRequestHeaderInfo {
         var lines = std.mem.splitSequence(u8, header_block, "\r\n");
         const request_line = lines.next() orelse return error.HttpBadRequest;
         const is_http_10 = std.mem.endsWith(u8, request_line, " HTTP/1.0");
 
         var content_length: ?usize = null;
-        var transfer_chunked = false;
-        var seen_other_transfer_coding = false;
+        var codings: TransferCodings = .{};
         var keep_alive_hint: ?bool = null;
 
         while (lines.next()) |line| {
@@ -26120,16 +26090,10 @@ pub const WasiCliAdapter = struct {
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (name.len == 0) return error.HttpBadRequest;
             if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-                // As in `httpContentLengthFromHeaderBlock`.
+                // HTTP/1.0 has no transfer codings: the framing of such a request is faulty
+                // (RFC 9112 §6.1), and a proxy in front can read its body differently.
                 if (is_http_10) return error.HttpBadRequest;
-                var tokens = std.mem.tokenizeAny(u8, value, ", \t");
-                while (tokens.next()) |tok| {
-                    if (std.ascii.eqlIgnoreCase(tok, "chunked")) {
-                        transfer_chunked = true;
-                    } else if (!std.ascii.eqlIgnoreCase(tok, "identity")) {
-                        seen_other_transfer_coding = true;
-                    }
-                }
+                codings.add(value);
             } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
                 const parsed = std.fmt.parseInt(usize, value, 10) catch return error.HttpBadRequest;
                 if (content_length) |prev| {
@@ -26148,19 +26112,20 @@ pub const WasiCliAdapter = struct {
                 }
             }
         }
-        if (seen_other_transfer_coding) return error.HttpUnsupportedTransferCoding;
+        try codings.check();
 
-        // RFC 7230 §3.3.3 rule 3: when both Transfer-Encoding and
-        // Content-Length are present, the latter is ignored (and the
-        // sender is treated as a smuggling attempt). We honor chunked.
-        const body_kind: HttpRequestBodyKind = if (transfer_chunked)
+        // RFC 9112 §6.3: with both Transfer-Encoding and Content-Length,
+        // the latter is ignored, and the connection ends after the answer:
+        // the request can be an attempt to smuggle another one past a proxy.
+        const body_kind: HttpRequestBodyKind = if (codings.present)
             .chunked
         else if (content_length) |n|
             .{ .content_length = n }
         else
             .none;
 
-        const keep_alive = if (keep_alive_hint) |h| h else !is_http_10;
+        const keep_alive = (keep_alive_hint orelse !is_http_10) and
+            !(codings.present and content_length != null);
         return .{ .body_kind = body_kind, .keep_alive = keep_alive };
     }
 
@@ -26179,11 +26144,19 @@ pub const WasiCliAdapter = struct {
         /// "client closed cleanly before sending a new request" vs
         /// "client tore the connection mid-request".
         any_bytes_consumed: bool = false,
+        /// The current request was read to its end, its body included.
+        request_read: bool = false,
         /// The last request was HTTP/1.0, whose client cannot read a chunked body.
         http_10: bool = false,
 
         fn deinit(self: *BufferedLineReader) void {
             self.buf.deinit(self.allocator);
+        }
+
+        /// Whether the client sent more than the server read: a request that is not
+        /// read to its end, or bytes after it.
+        fn unread(self: *const BufferedLineReader) bool {
+            return (self.any_bytes_consumed and !self.request_read) or self.buf.items.len > self.pos;
         }
 
         fn refill(self: *BufferedLineReader) !bool {
@@ -26195,8 +26168,13 @@ pub const WasiCliAdapter = struct {
                     return true;
                 },
                 .closed => return false,
-                .err => return error.IoError,
+                .err => return if (self.stream.cause == error.ConnectionTimedOut) error.HttpRequestTimeout else error.IoError,
             }
+        }
+
+        /// Whether a timeout before any byte of a request is an idle connection that ends.
+        fn idle(self: *const BufferedLineReader, err: anyerror, consumed: bool) bool {
+            return err == error.HttpRequestTimeout and !consumed and self.buf.items.len == self.pos;
         }
 
         /// Read a single CRLF-terminated line (excluding the CRLF).
@@ -26213,7 +26191,8 @@ pub const WasiCliAdapter = struct {
                     return line;
                 }
                 if (self.buf.items.len - self.pos > max_total) return error.HttpRequestHeaderTooLarge;
-                const got = try self.refill();
+                const got = self.refill() catch |err|
+                    return if (self.idle(err, start_consumed)) error.HttpConnectionIdleClose else err;
                 if (!got) {
                     if (!start_consumed and self.buf.items.len == self.pos) {
                         return error.HttpConnectionIdleClose;
@@ -26259,6 +26238,7 @@ pub const WasiCliAdapter = struct {
             self.buf.shrinkRetainingCapacity(tail);
             self.pos = 0;
             self.any_bytes_consumed = false;
+            self.request_read = false;
         }
 
         /// Peek initial connection bytes to detect the 24-byte HTTP/2 client
@@ -26275,7 +26255,8 @@ pub const WasiCliAdapter = struct {
                     }
                     return false;
                 }
-                const got = try self.refill();
+                const got = self.refill() catch |err|
+                    return if (self.idle(err, false)) error.HttpConnectionIdleClose else err;
                 if (!got) {
                     const tail = self.buf.items[self.pos..];
                     if (std.mem.startsWith(u8, tail, "PRI *")) {
@@ -26377,6 +26358,9 @@ pub const WasiCliAdapter = struct {
     ) !u32 {
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
         defer bytes.deinit(self.allocator);
+        defer if (bytes.items.len > 0) {
+            reader.any_bytes_consumed = true;
+        };
 
         if (reader.buf.items.len > reader.pos) {
             try bytes.appendSlice(self.allocator, reader.buf.items[reader.pos..]);
@@ -26425,7 +26409,22 @@ pub const WasiCliAdapter = struct {
         }
 
         const end = header_end.?;
-        const body_len = try httpContentLengthFromHeaderBlock(bytes.items[0..end]);
+        const body_len = switch ((try httpRequestHeaderInfoFromBlock(bytes.items[0..end])).body_kind) {
+            .none => 0,
+            .content_length => |n| n,
+            .chunked => {
+                // The decoder reads from `reader`, which gets back what was read after the head.
+                reader.buf.clearRetainingCapacity();
+                reader.pos = 0;
+                try reader.buf.appendSlice(reader.allocator, bytes.items[end..]);
+                reader.any_bytes_consumed = true;
+                var body: std.ArrayListUnmanaged(u8) = .empty;
+                defer body.deinit(self.allocator);
+                try self.readChunkedBody(reader, &body, max_http_body_bytes);
+                reader.request_read = true;
+                return self.createIncomingRequestFromParts(bytes.items[0..end], body.items, true);
+            },
+        };
         if (body_len > max_http_body_bytes) return error.HttpRequestBodyTooLarge;
         const total_len = std.math.add(usize, end, body_len) catch return error.HttpRequestBodyTooLarge;
         while (bytes.items.len < total_len) {
@@ -26438,6 +26437,11 @@ pub const WasiCliAdapter = struct {
             if (bytes.items.len > total_len) break;
         }
         if (bytes.items.len < total_len) return error.HttpBadRequest;
+        reader.request_read = true;
+        // What the client sent after the request stays with the reader.
+        reader.buf.clearRetainingCapacity();
+        reader.pos = 0;
+        try reader.buf.appendSlice(reader.allocator, bytes.items[total_len..]);
         return self.createIncomingRequestFromHttpBytes(bytes.items[0..total_len]);
     }
 
@@ -26450,11 +26454,35 @@ pub const WasiCliAdapter = struct {
         const header_end = httpHeaderEnd(request_bytes) orelse return error.HttpBadRequest;
         if (header_end > max_http_header_bytes) return error.HttpRequestHeaderTooLarge;
         const header_block = request_bytes[0..header_end];
-        const body_len = try httpContentLengthFromHeaderBlock(header_block);
-        if (body_len > max_http_body_bytes) return error.HttpRequestBodyTooLarge;
-        const total_len = std.math.add(usize, header_end, body_len) catch return error.HttpRequestBodyTooLarge;
-        if (request_bytes.len < total_len) return error.HttpBadRequest;
+        const rest = request_bytes[header_end..];
+        switch ((try httpRequestHeaderInfoFromBlock(header_block)).body_kind) {
+            .none => return self.createIncomingRequestFromParts(header_block, "", false),
+            .content_length => |n| {
+                if (n > max_http_body_bytes) return error.HttpRequestBodyTooLarge;
+                if (rest.len < n) return error.HttpBadRequest;
+                return self.createIncomingRequestFromParts(header_block, rest[0..n], false);
+            },
+            .chunked => {
+                var input = streams.InputStream.fromBuffer(rest);
+                var reader: BufferedLineReader = .{ .allocator = self.allocator, .stream = &input, .any_bytes_consumed = true };
+                defer reader.deinit();
+                var body: std.ArrayListUnmanaged(u8) = .empty;
+                defer body.deinit(self.allocator);
+                try self.readChunkedBody(&reader, &body, max_http_body_bytes);
+                return self.createIncomingRequestFromParts(header_block, body.items, true);
+            },
+        }
+    }
 
+    /// An `incoming-request` from a head that ends with its empty line, and its body,
+    /// decoded if it came in chunks (`chunked`).
+    fn createIncomingRequestFromParts(
+        self: *WasiCliAdapter,
+        header_block: []const u8,
+        body: []const u8,
+        chunked: bool,
+    ) !u32 {
+        const header_end = header_block.len;
         var lines = std.mem.splitSequence(u8, header_block[0 .. header_end - 4], "\r\n");
         const request_line = lines.next() orelse return error.HttpBadRequest;
         const parsed_line = try parseHttpRequestLine(request_line, true);
@@ -26479,6 +26507,10 @@ pub const WasiCliAdapter = struct {
             const name = std.mem.trim(u8, line[0..colon], " \t");
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (name.len == 0) return error.HttpBadRequest;
+            // A decoded body has no chunks, as for a WASI 0.3 handler, and a
+            // `content-length` next to them does not describe it (RFC 9112 §6.3).
+            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
+            if (chunked and std.ascii.eqlIgnoreCase(name, "content-length")) continue;
             const name_copy = try self.allocator.dupe(u8, name);
             const value_copy = self.allocator.dupe(u8, value) catch |err| {
                 self.allocator.free(name_copy);
@@ -26509,8 +26541,8 @@ pub const WasiCliAdapter = struct {
 
         var body_copy: ?[]u8 = null;
         errdefer if (body_copy) |s| self.allocator.free(s);
-        if (body_len > 0) {
-            body_copy = try self.allocator.dupe(u8, request_bytes[header_end..total_len]);
+        if (body.len > 0) {
+            body_copy = try self.allocator.dupe(u8, body);
         }
 
         const fields_handle = try self.pushHttpFields(fields);
@@ -26560,6 +26592,7 @@ pub const WasiCliAdapter = struct {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            408 => "Request Timeout",
             413 => "Payload Too Large",
             414 => "URI Too Long",
             431 => "Request Header Fields Too Large",
@@ -28800,7 +28833,10 @@ pub const WasiCliAdapter = struct {
             // Drop transport-managed framing headers from the guest's
             // view so chunked-decoded requests look identical to a
             // Content-Length-framed body of the same length (#583 A5).
+            // A `content-length` next to chunks does not describe the
+            // body (RFC 9112 §6.3); hyper removes it as well.
             if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
+            if (info.body_kind == .chunked and std.ascii.eqlIgnoreCase(name, "content-length")) continue;
             const name_copy = try self.allocator.dupe(u8, name);
             const value_copy = self.allocator.dupe(u8, value) catch |err| {
                 self.allocator.free(name_copy);
@@ -29442,6 +29478,7 @@ pub const WasiCliAdapter = struct {
                 try self.readChunkedBody(reader, &body_bytes, max_http_p3_body_bytes);
             },
         }
+        reader.request_read = true;
 
         return self.buildHttpRequestP3FromHeaderAndBody(ci, hdr_bytes.items, body_bytes.items);
     }
@@ -29488,9 +29525,11 @@ pub const WasiCliAdapter = struct {
             input,
             output,
             null,
+            null,
         );
     }
 
+    /// `unread` tells at the end whether the client sent more than was read.
     fn serveOneHttpConnectionP3StreamInterruptible(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
@@ -29498,11 +29537,16 @@ pub const WasiCliAdapter = struct {
         input: *streams.InputStream,
         output: *streams.OutputStream,
         interrupt: ?HttpConnectionInterrupt,
+        unread: ?*bool,
     ) void {
         var reader: BufferedLineReader = .{ .allocator = self.allocator, .stream = input };
         defer reader.deinit();
+        defer if (unread) |out| {
+            out.* = reader.unread();
+        };
 
         const is_h2 = reader.detectHttp2Preface() catch |err| {
+            if (err == error.HttpConnectionIdleClose) return;
             if (err == error.Http2PrefaceError) {
                 self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
                 return;
@@ -29720,6 +29764,8 @@ pub const WasiCliAdapter = struct {
         body: std.ArrayListUnmanaged(u8) = .empty,
         recv_window: i64 = http2.default_initial_window_size,
         send_window: i64 = http2.default_initial_window_size,
+        /// A header block on a stream that the server reset, which no handler gets.
+        discard: bool = false,
 
         pub fn deinit(self: *Http2ServerStream, allocator: Allocator) void {
             self.header_block.deinit(allocator);
@@ -29746,6 +29792,16 @@ pub const WasiCliAdapter = struct {
         ) catch return;
         defer self.allocator.free(frame);
         self.writeAllOutputStream(output, frame) catch {};
+    }
+
+    /// Reset a stream and forget it; the frames that the client already sent on it are ignored.
+    fn resetHttp2Stream(self: *WasiCliAdapter, output: *streams.OutputStream, streams_map: *std.AutoArrayHashMapUnmanaged(u31, Http2ServerStream), reset_streams: *http2.ResetStreams, stream_id: u31, error_code: http2.ErrorCode) void {
+        self.sendHttp2RstStream(output, stream_id, error_code);
+        if (streams_map.fetchOrderedRemove(stream_id)) |kv| {
+            var removed = kv.value;
+            removed.deinit(self.allocator);
+        }
+        reset_streams.add(stream_id);
     }
 
     fn sendHttp2RstStream(
@@ -30764,6 +30820,7 @@ pub const WasiCliAdapter = struct {
         // The highest stream whose request was complete and went to the component.
         var last_dispatched_stream_id: u31 = 0;
         var continuation_stream_id: ?u31 = null;
+        var reset_streams: http2.ResetStreams = .{};
 
         while (true) {
             // Only a request can trap the component.
@@ -30896,11 +30953,7 @@ pub const WasiCliAdapter = struct {
                         conn_send_window += @as(i64, inc);
                     } else if (streams_map.getPtr(hdr.stream_id)) |st| {
                         if (st.send_window + @as(i64, inc) > http2.max_flow_control_window) {
-                            self.sendHttp2RstStream(output, hdr.stream_id, .flow_control_error);
-                            if (streams_map.fetchOrderedRemove(hdr.stream_id)) |kv| {
-                                var removed = kv.value;
-                                removed.deinit(self.allocator);
-                            }
+                            self.resetHttp2Stream(output, &streams_map, &reset_streams, hdr.stream_id, .flow_control_error);
                         } else {
                             st.send_window += @as(i64, inc);
                         }
@@ -30960,7 +31013,11 @@ pub const WasiCliAdapter = struct {
                     };
 
                     const gop = streams_map.getOrPut(self.allocator, hdr.stream_id) catch return;
-                    if (!gop.found_existing) {
+                    if (!gop.found_existing and reset_streams.contains(hdr.stream_id)) {
+                        // Trailers, or any other header block, of a stream that the server reset:
+                        // decoded for the HPACK state of the connection, then dropped.
+                        gop.value_ptr.* = .{ .stream_id = hdr.stream_id, .headers_complete = true, .discard = true };
+                    } else if (!gop.found_existing) {
                         if (hdr.stream_id <= last_client_stream_id) {
                             _ = streams_map.orderedRemove(hdr.stream_id);
                             self.sendHttp2Goaway(
@@ -30984,7 +31041,7 @@ pub const WasiCliAdapter = struct {
                     }
                     if (st.headers_complete) {
                         // Trailing HEADERS frame: RFC 9113 §8.1 requires END_STREAM.
-                        if ((hdr.flags & http2.Flags.END_STREAM) == 0) {
+                        if ((hdr.flags & http2.Flags.END_STREAM) == 0 and !st.discard) {
                             self.sendHttp2Goaway(
                                 output,
                                 last_client_stream_id,
@@ -30999,7 +31056,7 @@ pub const WasiCliAdapter = struct {
                         st.header_block.appendSlice(self.allocator, fragment) catch return;
                     }
 
-                    if ((hdr.flags & http2.Flags.END_STREAM) != 0) {
+                    if ((hdr.flags & http2.Flags.END_STREAM) != 0 or st.discard) {
                         st.end_stream_received = true;
                     }
                     if ((hdr.flags & http2.Flags.END_HEADERS) != 0) {
@@ -31009,6 +31066,10 @@ pub const WasiCliAdapter = struct {
                             st.decoded_headers = hpack_decoder.decodeRequestHeaders(
                                 st.header_block.items,
                             ) catch |err| {
+                                if (err == error.MalformedMessage) {
+                                    self.resetHttp2Stream(output, &streams_map, &reset_streams, hdr.stream_id, .protocol_error);
+                                    continue;
+                                }
                                 const code: http2.ErrorCode = if (err == error.CompressionError)
                                     .compression_error
                                 else
@@ -31018,9 +31079,10 @@ pub const WasiCliAdapter = struct {
                             };
                             st.headers_complete = true;
                         } else {
-                            st.decoded_trailers = hpack_decoder.decodeTrailers(
-                                st.trailer_block.items,
-                            ) catch |err| {
+                            st.decoded_trailers = (if (st.discard)
+                                hpack_decoder.decodeHeaderList(st.trailer_block.items)
+                            else
+                                hpack_decoder.decodeTrailers(st.trailer_block.items)) catch |err| {
                                 const code: http2.ErrorCode = if (err == error.CompressionError)
                                     .compression_error
                                 else
@@ -31032,6 +31094,7 @@ pub const WasiCliAdapter = struct {
                         if (st.end_stream_received) {
                             var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                             defer completed.deinit(self.allocator);
+                            if (completed.discard) continue;
                             last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                             self.dispatchHttp2CompletedStream(
                                 ci,
@@ -31070,6 +31133,10 @@ pub const WasiCliAdapter = struct {
                             st.decoded_headers = hpack_decoder.decodeRequestHeaders(
                                 st.header_block.items,
                             ) catch |err| {
+                                if (err == error.MalformedMessage) {
+                                    self.resetHttp2Stream(output, &streams_map, &reset_streams, hdr.stream_id, .protocol_error);
+                                    continue;
+                                }
                                 const code: http2.ErrorCode = if (err == error.CompressionError)
                                     .compression_error
                                 else
@@ -31079,9 +31146,10 @@ pub const WasiCliAdapter = struct {
                             };
                             st.headers_complete = true;
                         } else {
-                            st.decoded_trailers = hpack_decoder.decodeTrailers(
-                                st.trailer_block.items,
-                            ) catch |err| {
+                            st.decoded_trailers = (if (st.discard)
+                                hpack_decoder.decodeHeaderList(st.trailer_block.items)
+                            else
+                                hpack_decoder.decodeTrailers(st.trailer_block.items)) catch |err| {
                                 const code: http2.ErrorCode = if (err == error.CompressionError)
                                     .compression_error
                                 else
@@ -31093,6 +31161,7 @@ pub const WasiCliAdapter = struct {
                         if (st.end_stream_received) {
                             var completed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
                             defer completed.deinit(self.allocator);
+                            if (completed.discard) continue;
                             last_dispatched_stream_id = @max(last_dispatched_stream_id, completed.stream_id);
                             self.dispatchHttp2CompletedStream(
                                 ci,
@@ -31113,8 +31182,17 @@ pub const WasiCliAdapter = struct {
                         return;
                     }
                     const st = streams_map.getPtr(hdr.stream_id) orelse {
-                        self.sendHttp2Goaway(output, last_client_stream_id, .stream_closed, "DATA on unknown stream");
-                        return;
+                        if (!reset_streams.contains(hdr.stream_id)) {
+                            self.sendHttp2Goaway(output, last_client_stream_id, .stream_closed, "DATA on unknown stream");
+                            return;
+                        }
+                        // Sent before the client saw the reset: dropped, but it counts for
+                        // the window of the connection (RFC 9113 §6.9), which gets it back.
+                        if (hdr.length > 0) {
+                            const conn_wu = http2.encodeWindowUpdate(0, @intCast(hdr.length));
+                            self.writeAllOutputStream(output, &conn_wu) catch return;
+                        }
+                        continue;
                     };
                     if (!st.headers_complete or st.end_stream_received) {
                         self.sendHttp2Goaway(output, last_client_stream_id, .stream_closed, "DATA in invalid stream state");
@@ -31125,9 +31203,9 @@ pub const WasiCliAdapter = struct {
                         return;
                     };
                     if (st.body.items.len + data_slice.len > max_http_p3_body_bytes) {
-                        self.sendHttp2RstStream(output, hdr.stream_id, .enhance_your_calm);
-                        var removed = streams_map.fetchOrderedRemove(hdr.stream_id).?.value;
-                        removed.deinit(self.allocator);
+                        self.resetHttp2Stream(output, &streams_map, &reset_streams, hdr.stream_id, .enhance_your_calm);
+                        const conn_wu = http2.encodeWindowUpdate(0, @intCast(hdr.length));
+                        self.writeAllOutputStream(output, &conn_wu) catch return;
                         continue;
                     }
                     st.body.appendSlice(self.allocator, data_slice) catch return;
@@ -31185,9 +31263,11 @@ pub const WasiCliAdapter = struct {
             input,
             output,
             null,
+            null,
         );
     }
 
+    /// `unread` tells at the end whether the client sent more than was read.
     pub fn serveOneHttpConnectionStreamInterruptible(
         self: *WasiCliAdapter,
         inst: *ComponentInstance,
@@ -31195,13 +31275,18 @@ pub const WasiCliAdapter = struct {
         input: *streams.InputStream,
         output: *streams.OutputStream,
         interrupt: ?HttpConnectionInterrupt,
+        unread: ?*bool,
     ) void {
         defer self.cleanupHttpResources();
 
         var reader: BufferedLineReader = .{ .allocator = self.allocator, .stream = input };
         defer reader.deinit();
+        defer if (unread) |out| {
+            out.* = reader.unread();
+        };
 
         const is_h2 = reader.detectHttp2Preface() catch |err| {
+            if (err == error.HttpConnectionIdleClose) return;
             if (err == error.Http2PrefaceError) {
                 self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
                 return;
@@ -36567,12 +36652,12 @@ pub fn serveLoadedHttpComponent(
         }
         const accepted = server.accept(io) catch return error.AcceptFailed;
         {
-            defer accepted.close(io);
-            if (dispatch_p3) {
-                serveOneHttpConnectionP3(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
-            } else {
+            var unread = true;
+            defer http_close.close(io, accepted, unread, .{});
+            unread = if (dispatch_p3)
+                serveOneHttpConnectionP3(adapter, served_instance.inst, handler_name, accepted, options.tls_config)
+            else
                 serveOneHttpConnectionWithTls(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
-            }
         }
         // Until there is a new instance, every request is answered with an error.
         if (served_instance.inst.hasTrapped()) {
@@ -36662,6 +36747,7 @@ fn statusForRequestReadError(err: anyerror) u16 {
         error.HttpRequestUriTooLong => 414,
         error.HttpRequestHeaderTooLarge => 431,
         error.HttpUnsupportedTransferCoding => 501,
+        error.HttpRequestTimeout => 408,
         else => 400,
     };
 }
@@ -36672,17 +36758,19 @@ pub fn serveOneHttpConnection(
     handler_name: []const u8,
     accepted: std.Io.net.Stream,
 ) void {
-    serveOneHttpConnectionWithTls(adapter, inst, handler_name, accepted, null);
+    _ = serveOneHttpConnectionWithTls(adapter, inst, handler_name, accepted, null);
 }
 
+/// Whether the client sent more than was read, see `http_close.close`.
 pub fn serveOneHttpConnectionWithTls(
     adapter: *WasiCliAdapter,
     inst: *ComponentInstance,
     handler_name: []const u8,
     accepted: std.Io.net.Stream,
     tls_config: ?*HttpsTlsConfig,
-) void {
+) bool {
     defer adapter.cleanupHttpResources();
+    var unread = true;
 
     const io = std.Io.Threaded.global_single_threaded.io();
     var interrupt_ctx = HttpAcceptedInterruptContext{
@@ -36696,7 +36784,7 @@ pub fn serveOneHttpConnectionWithTls(
 
     if (tls_config) |cfg| {
         var tconn: TlsServerConn = .{};
-        tconn.handshake(accepted, cfg) catch return;
+        tconn.handshake(accepted, cfg) catch return unread;
         defer tconn.conn.close() catch {};
         var input = streams.InputStream.fromTlsConn(&tconn.conn);
         var output = streams.OutputStream.toTlsConn(&tconn.conn);
@@ -36706,8 +36794,9 @@ pub fn serveOneHttpConnectionWithTls(
             &input,
             &output,
             interrupt,
+            &unread,
         );
-        return;
+        return unread;
     }
 
     var input = streams.InputStream.fromTcpStream(accepted.socket.handle);
@@ -36718,7 +36807,9 @@ pub fn serveOneHttpConnectionWithTls(
         &input,
         &output,
         interrupt,
+        &unread,
     );
+    return unread;
 }
 
 const HttpAcceptedInterruptContext = struct {
@@ -36746,14 +36837,14 @@ fn interruptAcceptedHttpConnection(ctx_opaque: ?*anyopaque) void {
 /// server-side TLS session (HTTPS termination, #609); the HTTP/1.1 parser
 /// then runs unchanged over the decrypted stream. A failed handshake closes
 /// the connection (the TLS library has already emitted an alert).
-fn serveOneHttpConnectionP3(
+pub fn serveOneHttpConnectionP3(
     adapter: *WasiCliAdapter,
     inst: *ComponentInstance,
     handler_name: []const u8,
     accepted: std.Io.net.Stream,
     tls_config: ?*HttpsTlsConfig,
-) void {
-    setKeepAliveIdleTimeout(accepted.socket.handle, http_p3_keep_alive_idle_seconds);
+) bool {
+    var unread = true;
     const io = std.Io.Threaded.global_single_threaded.io();
     var interrupt_ctx = HttpAcceptedInterruptContext{
         .stream = accepted,
@@ -36770,10 +36861,12 @@ fn serveOneHttpConnectionP3(
         // never move it. ~50 KiB of record buffers live here for the
         // duration of the connection.
         var tconn: TlsServerConn = .{};
-        tconn.handshake(accepted, cfg) catch return;
+        tconn.handshake(accepted, cfg) catch return unread;
         // Best-effort `close_notify` on the way out.
         defer tconn.conn.close() catch {};
         var input = streams.InputStream.fromTlsConn(&tconn.conn);
+        input.read_timeout_ms = http_p3_keep_alive_idle_ms;
+        input.tls_fd = accepted.socket.handle;
         var output = streams.OutputStream.toTlsConn(&tconn.conn);
         adapter.serveOneHttpConnectionP3StreamInterruptible(
             inst,
@@ -36781,11 +36874,13 @@ fn serveOneHttpConnectionP3(
             &input,
             &output,
             interrupt,
+            &unread,
         );
-        return;
+        return unread;
     }
 
     var input = streams.InputStream.fromTcpStream(accepted.socket.handle);
+    input.read_timeout_ms = http_p3_keep_alive_idle_ms;
     var output = streams.OutputStream.toTcpStream(accepted.socket.handle);
     adapter.serveOneHttpConnectionP3StreamInterruptible(
         inst,
@@ -36793,27 +36888,9 @@ fn serveOneHttpConnectionP3(
         &input,
         &output,
         interrupt,
+        &unread,
     );
-}
-
-/// Set a per-socket `SO_RCVTIMEO` so the keep-alive read between
-/// requests doesn't park forever (#583 A5). Linux/POSIX-only — on
-/// Windows the listener path is gated behind the same builtin
-/// check, and the conformance suite isn't run there.
-///
-/// Deliberately no `SO_SNDTIMEO`: with a send timeout set, `sendmsg`
-/// reports `EAGAIN` once the peer's window is full, and the `std.Io`
-/// socket writer classifies that errno as a programmer bug — panicking
-/// in Debug builds. A peer that stops reading would then abort the host
-/// instead of being bounded. The stall budget in
-/// `InboundHttpResponseSession.waitAndJoin`, re-armed by byte-granular
-/// `wire_progress_bytes` rather than by "the writer is in I/O", is what
-/// bounds that case (#967 review issue 1).
-fn setKeepAliveIdleTimeout(fd: std.posix.fd_t, seconds: i64) void {
-    if (builtin.target.os.tag == .windows) return;
-    const tv = std.posix.timeval{ .sec = seconds, .usec = 0 };
-    const bytes = std.mem.asBytes(&tv);
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
+    return unread;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -44622,20 +44699,38 @@ test "http: incoming request parser populates getters (#201)" {
     try testing.expect(!consume_again[0].result_val.is_ok);
 }
 
-test "http: incoming request parser rejects unsupported transfer coding (#201)" {
+test "http: a chunked request body is decoded for a WASI 0.2 handler" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
-
-    try testing.expectError(
-        error.HttpUnsupportedTransferCoding,
-        adapter.createIncomingRequestFromHttpBytes(
-            "GET / HTTP/1.1\r\n" ++
-                "Host: example.com\r\n" ++
-                "Transfer-Encoding: chunked\r\n" ++
-                "\r\n",
-        ),
-    );
+    const head = "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+    // A chunk extension, and trailers, which are dropped as for a WASI 0.3 handler; then a
+    // `Content-Length` next to the chunks, on either side of `Transfer-Encoding`.
+    for ([_][]const u8{
+        head ++ "5;x=y\r\nhello\r\n1\r\n!\r\n0\r\nX-Trailer: 1\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n6\r\nhello!\r\n0\r\n\r\n",
+    }) |wire| {
+        const handle = try adapter.createIncomingRequestFromHttpBytes(wire);
+        var lease = adapter.lookupIncomingRequest(handle).?;
+        defer lease.release();
+        const request = lease.value().*;
+        try testing.expectEqualStrings("hello!", request.body_data.?);
+        // The handler sees a body without chunks, and no length that contradicts it.
+        const headers = adapter.http_fields_table.unsafeGetPtrForTest(request.headers_handle).?.*;
+        for (headers.entries.items) |entry| {
+            try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "transfer-encoding"));
+            try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "content-length"));
+        }
+    }
+    // A body framed by its length keeps its `content-length`.
+    const sized = try adapter.createIncomingRequestFromHttpBytes("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 6\r\n\r\nhello!");
+    var sized_lease = adapter.lookupIncomingRequest(sized).?;
+    defer sized_lease.release();
+    const sized_headers = adapter.http_fields_table.unsafeGetPtrForTest(sized_lease.value().*.headers_handle).?.*;
+    var has_length = false;
+    for (sized_headers.entries.items) |entry| has_length = has_length or std.ascii.eqlIgnoreCase(entry.name, "content-length");
+    try testing.expect(has_length);
+    try testing.expectError(error.HttpBadRequest, adapter.createIncomingRequestFromHttpBytes(head ++ "5\r\nhello\r\n"));
 }
 
 test "http: response-outparam.set drives HTTP response writer (#201)" {
@@ -45420,6 +45515,8 @@ test {
     _ = @import("fs_paths_test.zig");
     _ = @import("fs_mutate_test.zig");
     _ = @import("http_method_test.zig");
+    _ = @import("http_close.zig");
+    _ = @import("transfer_codings.zig");
 }
 
 test "filesystem #571: kernel-errno → 0.3 variant — absolute path is not-permitted" {
@@ -54472,7 +54569,7 @@ test "wasi:http #970 review: P3 parse errors retain a recognized HEAD" {
         err: anyerror,
     }{
         .{
-            .wire = "HEAD / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            .wire = "HEAD / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
             .err = error.HttpUnsupportedTransferCoding,
         },
         .{
@@ -54562,7 +54659,7 @@ test "wasi:http #970 review: P2 parse errors retain a recognized HEAD" {
         err: anyerror,
     }{
         .{
-            .wire = "HEAD / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            .wire = "HEAD / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
             .err = error.HttpUnsupportedTransferCoding,
         },
         .{
@@ -59786,6 +59883,7 @@ test "wasi:http@0.3 (#583 A5): chunked request body lifts into a single contiguo
         "POST /upload HTTP/1.1\r\n" ++
         "Host: api.example\r\n" ++
         "Transfer-Encoding: chunked\r\n" ++
+        "Content-Length: 5\r\n" ++
         "\r\n" ++
         "5\r\nhello\r\n" ++
         "1\r\n \r\n" ++
@@ -59803,10 +59901,13 @@ test "wasi:http@0.3 (#583 A5): chunked request body lifts into a single contiguo
     // `Transfer-Encoding` header is transport-managed and must be
     // stripped from the guest-visible field set so the guest can't
     // tell whether the request was chunked-framed or
-    // Content-Length-framed.
+    // Content-Length-framed. A `Content-Length` next to the chunks
+    // goes too (RFC 9112 §6.3), and the connection ends after it.
+    try testing.expect(!parsed.keep_alive);
     const fields = adapter.http_fields_table.unsafeGetPtrForTest(r.headers_handle).?.*;
     for (fields.entries.items) |entry| {
         try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "transfer-encoding"));
+        try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "content-length"));
     }
 }
 
@@ -60090,6 +60191,29 @@ test "wasi:http@0.3 (#583 A5): httpRequestHeaderInfoFromBlock detects keep-alive
     const cl = "POST / HTTP/1.1\r\nContent-Length: 7\r\n\r\n";
     const info7 = try WasiCliAdapter.httpRequestHeaderInfoFromBlock(cl);
     try testing.expectEqual(@as(usize, 7), info7.body_kind.content_length);
+
+    // With both, the chunked body counts, and the connection ends after the answer.
+    const both = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 7\r\n\r\n";
+    const info8 = try WasiCliAdapter.httpRequestHeaderInfoFromBlock(both);
+    try testing.expect(info8.body_kind == .chunked and !info8.keep_alive);
+}
+
+test "wasi:http: a request whose last transfer coding is not chunked is refused" {
+    const testing = std.testing;
+    var adapter = WasiCliAdapter.init(testing.allocator);
+    defer adapter.deinit();
+    // Its body has no known end (RFC 9112 §6.3); Wasmtime answers 400 as well.
+    inline for (.{ "identity", "gzip", "chunked, identity", "chunked\r\nTransfer-Encoding: identity", "", "chunked\r\nTransfer-Encoding: ", "chunked," }) |codings| {
+        const wire = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " ++ codings ++ "\r\nContent-Length: 0\r\n\r\n";
+        errdefer std.debug.print("{s}\n", .{wire});
+        try testing.expectError(error.HttpBadRequest, WasiCliAdapter.httpRequestHeaderInfoFromBlock(wire));
+        try testing.expectError(error.HttpBadRequest, adapter.createIncomingRequestFromHttpBytes(wire));
+    }
+    try testing.expectEqual(400, statusForRequestReadError(error.HttpBadRequest));
+    // A coding that the server does not know, before `chunked`, is not implemented.
+    const gzip = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    try testing.expectError(error.HttpUnsupportedTransferCoding, WasiCliAdapter.httpRequestHeaderInfoFromBlock(gzip));
+    try testing.expectError(error.HttpUnsupportedTransferCoding, adapter.createIncomingRequestFromHttpBytes(gzip));
 }
 
 // ── wasi:logging@0.1.x (#583 B5) tests ────────────────────────────────

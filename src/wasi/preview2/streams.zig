@@ -15,6 +15,13 @@ const stdio_kind = @import("../stdio_kind.zig");
 /// An input stream resource — a readable byte source.
 pub const InputStream = struct {
     source: Source,
+    /// A TCP or TLS stream that gets no byte for this long fails with
+    /// `error.ConnectionTimedOut`; zero waits for ever. A receive timeout on the
+    /// socket would do the same, but `std.Io` takes its `EAGAIN` for a bug and
+    /// panics in Debug builds. Not on Windows.
+    read_timeout_ms: u32 = 0,
+    /// The socket under a `.tls` source, for `read_timeout_ms`.
+    tls_fd: ?std.posix.fd_t = null,
     /// Optional cooperative cancellation flag polled in <= 10 ms slices before
     /// blocking `.fd` / `.tcp_stream` reads (e.g. under `--timeout`).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
@@ -57,6 +64,14 @@ pub const InputStream = struct {
         file: std.Io.File,
         offset: u64 = 0,
     };
+
+    /// False if `fd` has nothing to read within `read_timeout_ms`.
+    fn readableInTime(self: *const InputStream, fd: std.posix.fd_t) bool {
+        if (comptime builtin.os.tag == .windows) return true;
+        if (self.read_timeout_ms == 0) return true;
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        return (std.posix.poll(&pfd, @intCast(self.read_timeout_ms)) catch return true) != 0;
+    }
 
     fn waitFdReadableOrCancelled(fd: std.posix.fd_t, cancel_flag: ?*const std.atomic.Value(bool)) bool {
         if (comptime builtin.os.tag == .windows) {
@@ -156,6 +171,7 @@ pub const InputStream = struct {
                 if (active_cancel) |flag| {
                     if (!waitFdReadableOrCancelled(fd, flag)) return .{ .err = .cancelled };
                 }
+                if (!self.readableInTime(fd)) return self.failed(error.ConnectionTimedOut);
                 const io = std.Io.Threaded.global_single_threaded.io();
                 var iovecs = [_][]u8{buf};
                 const n = net_io.read(io, fd, &iovecs) catch |err|
@@ -168,6 +184,9 @@ pub const InputStream = struct {
                 // (`close_notify`) or peer EOF; TLS / record errors surface
                 // as `.io_error` (the library has already emitted an alert
                 // on the wire for protocol-level failures).
+                // Only bytes that are not decrypted or buffered yet need the socket.
+                if (self.tls_fd) |fd| if (conn.cleartext_buf.len == 0 and conn.input.bufferedLen() == 0 and !self.readableInTime(fd))
+                    return self.failed(error.ConnectionTimedOut);
                 const n = conn.read(buf) catch |err| return self.failed(err);
                 if (n == 0) return .{ .closed = {} };
                 return .{ .ok = n };

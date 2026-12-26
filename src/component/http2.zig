@@ -73,6 +73,26 @@ pub const END_HEADERS: u8 = Flags.END_HEADERS;
 pub const PADDED: u8 = Flags.PADDED;
 pub const PRIORITY: u8 = Flags.PRIORITY;
 
+/// The streams that this endpoint reset. Frames that the client sent on them before it
+/// saw the reset are ignored (RFC 9113 §5.1). The list keeps the last ones; as in hyper's
+/// h2, an older stream that is not known any more counts as one that was reset.
+pub const ResetStreams = struct {
+    ids: [32]u31 = @splat(0),
+    next: u8 = 0,
+    /// The highest one that has left the list.
+    forgotten: u31 = 0,
+
+    pub fn add(self: *ResetStreams, id: u31) void {
+        self.forgotten = @max(self.forgotten, self.ids[self.next]);
+        self.ids[self.next] = id;
+        self.next = @intCast((self.next + 1) % self.ids.len);
+    }
+
+    pub fn contains(self: *const ResetStreams, id: u31) bool {
+        return id != 0 and (id <= self.forgotten or std.mem.indexOfScalar(u31, &self.ids, id) != null);
+    }
+};
+
 /// RFC 9113 §7 HTTP/2 error codes.
 pub const ErrorCode = enum(u32) {
     no_error = 0x0,
@@ -115,6 +135,9 @@ pub const CodecError = error{
     FlowControlError,
     CompressionError,
     OutOfMemory,
+    /// A request that breaks a rule of HTTP/2 semantics: an error of its stream, after
+    /// which the connection goes on (RFC 9113 §8.1.1).
+    MalformedMessage,
 };
 
 /// 9-byte HTTP/2 frame header (RFC 9113 §4.1).
@@ -1138,6 +1161,7 @@ pub const Decoder = struct {
         }
 
         var regular_started = false;
+        var connection_specific = false;
         for (raw_list.items) |item| {
             if (std.mem.startsWith(u8, item.name, ":")) {
                 if (regular_started) return error.ProtocolError;
@@ -1160,6 +1184,7 @@ pub const Decoder = struct {
             } else {
                 regular_started = true;
                 try validateHeaderNameLowercase(item.name);
+                if (connectionSpecific(item.name, item.value)) connection_specific = true;
                 const dup_name = try self.allocator.dupe(u8, item.name);
                 errdefer self.allocator.free(dup_name);
                 const dup_val = try self.allocator.dupe(u8, item.value);
@@ -1169,6 +1194,8 @@ pub const Decoder = struct {
         }
 
         if (method == null or path == null) return error.ProtocolError;
+        // The whole block is decoded first, so the table of the decoder stays in step.
+        if (connection_specific) return error.MalformedMessage;
         return .{
             .method = method.?,
             .scheme = scheme,
@@ -1195,6 +1222,16 @@ pub const Decoder = struct {
         return raw_list;
     }
 };
+
+/// A field that only HTTP/1.1 has, for one connection: HTTP/2 refuses a request with it
+/// (RFC 9113 §8.2.2), as Wasmtime does.
+fn connectionSpecific(name: []const u8, value: []const u8) bool {
+    if (std.mem.eql(u8, name, "te")) return !std.ascii.eqlIgnoreCase(value, "trailers");
+    for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" }) |field| {
+        if (std.mem.eql(u8, name, field)) return true;
+    }
+    return false;
+}
 
 /// Stateful RFC 7541 HPACK Encoder.
 pub const Encoder = struct {
@@ -1346,6 +1383,16 @@ pub const Encoder = struct {
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+test "a stream that was reset long ago still counts as reset" {
+    var streams: ResetStreams = .{};
+    var id: u31 = 1;
+    while (id < 101) : (id += 2) streams.add(id);
+    id = 1;
+    while (id < 101) : (id += 2) try std.testing.expect(streams.contains(id));
+    try std.testing.expect(!streams.contains(101));
+    try std.testing.expect(!streams.contains(0));
+}
 
 test "http2: frame header encode and decode masks reserved bit (#972)" {
     const testing = std.testing;
@@ -1552,4 +1599,25 @@ test "http2: HPACK static/dynamic table indexing, eviction, request decode, and 
     try testing.expectEqualStrings("application/json", decoded_resp.items[1].value);
     try testing.expectEqualStrings("x-stream-id", decoded_resp.items[2].name);
     try testing.expectEqualStrings("1", decoded_resp.items[2].value);
+}
+
+test "http2: a request with a field for one connection is malformed, and the next one decodes" {
+    const testing = std.testing;
+    var decoder = Decoder.init(testing.allocator);
+    defer decoder.deinit();
+    // GET http / with a literal field that is added to the table (0x40), then without (0x00).
+    const field = struct {
+        fn block(comptime prefix: u8, comptime name: []const u8, comptime value: []const u8) []const u8 {
+            return &([_]u8{ 0x82, 0x86, 0x84, prefix, name.len } ++ name[0..name.len].* ++ [_]u8{value.len} ++ value[0..value.len].*);
+        }
+    }.block;
+    inline for (.{ .{ "transfer-encoding", "chunked" }, .{ "connection", "keep-alive" }, .{ "keep-alive", "5" }, .{ "proxy-connection", "x" }, .{ "upgrade", "h2c" }, .{ "te", "gzip" } }) |bad| {
+        try testing.expectError(error.MalformedMessage, decoder.decodeRequestHeaders(field(0x40, bad[0], bad[1])));
+    }
+    // Each refused block added its field to the table, as the encoder of the client did.
+    try testing.expectEqual(6, decoder.dynamic_table.entries.items.len);
+    try testing.expectEqualStrings("gzip", decoder.dynamic_table.entries.items[0].value);
+    var ok = try decoder.decodeRequestHeaders(field(0x00, "te", "trailers"));
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqualStrings("trailers", ok.headers.items[0].value);
 }

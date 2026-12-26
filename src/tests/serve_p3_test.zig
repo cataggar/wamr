@@ -181,3 +181,141 @@ test "an HTTP/1.0 client gets a body of unknown length without chunks, and the c
     try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nhello\n" ++
         "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello\n", output.getBufferContents());
 }
+
+test "a request whose body has no known end gets 400, and the connection ends" {
+    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ @embedFile("serve_p3_body"), @embedFile("serve_p3_body-p2") }, [_]bool{ true, false }) |wasm, p3| {
+        errdefer std.debug.print("{s}\n", .{if (p3) "WASI 0.3" else "WASI 0.2"});
+        var fixture: Fixture = undefined;
+        try fixture.initWith(wasm);
+        defer fixture.deinit();
+        const serve = if (p3) &Fixture.serve else &Fixture.serveP2;
+        // `chunked` is not the last transfer coding, as Wasmtime refuses it.
+        var output = serve(&fixture, "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\nContent-Length: 5\r\n\r\nhello" ++
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        defer output.deinit(gpa);
+        const answer = output.getBufferContents();
+        try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, answer, "Connection: close\r\n") != null);
+        try std.testing.expectEqual(1, std.mem.count(u8, answer, "HTTP/1.1 "));
+        // A chunked body, which both handlers get decoded.
+        var chunked = serve(&fixture, "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+        defer chunked.deinit(gpa);
+        try std.testing.expect(std.mem.startsWith(u8, chunked.getBufferContents(), "HTTP/1.1 200 OK\r\n"));
+    }
+    // A chunked body with a `Content-Length` as well is answered, and nothing after it on the
+    // connection: the request can be an attempt to smuggle the next one past a proxy.
+    var fixture: Fixture = undefined;
+    try fixture.initWith(@embedFile("serve_p3_body"));
+    defer fixture.deinit();
+    var output = fixture.serve("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n" ++
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer output.deinit(gpa);
+    const answer = output.getBufferContents();
+    try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, answer, "Connection: close\r\n") != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, answer, "HTTP/1.1 "));
+}
+
+test "an HTTP/2 request with a field for one connection gets its stream reset, and the next one an answer" {
+    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    const Answer = struct { u31, []const u8 };
+    const bad: []const http2.HeaderField = &.{.{ .name = "transfer-encoding", .value = "chunked" }};
+    const check: []const http2.HeaderField = &.{.{ .name = "x-check", .value = "yes" }};
+    // As Wasmtime: RFC 9113 §8.2.2 makes such a request malformed. The DATA and the
+    // header blocks that the client sent before it saw the reset are ignored (§5.1); the
+    // blocks still change the HPACK table that the next request uses.
+    const cases = [_]struct { first_good: bool, late: enum { data, trailers, headers }, expected: []const Answer }{
+        .{ .first_good = false, .late = .data, .expected = &.{ .{ 1, "protocol_error" }, .{ 3, "200" } } },
+        // The handler answers the second request of an instance with 500.
+        .{ .first_good = true, .late = .data, .expected = &.{ .{ 1, "200" }, .{ 3, "protocol_error" }, .{ 5, "500" } } },
+        .{ .first_good = false, .late = .trailers, .expected = &.{ .{ 1, "protocol_error" }, .{ 3, "200" } } },
+        // Not trailers: pseudo-header fields, and the stream does not end.
+        .{ .first_good = false, .late = .headers, .expected = &.{ .{ 1, "protocol_error" }, .{ 3, "200" } } },
+    };
+    for (cases) |case| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const arena = fixture.arena.allocator();
+        var wire: std.ArrayList(u8) = .empty;
+        try wire.appendSlice(arena, http2.client_preface);
+        try wire.appendSlice(arena, try http2.encodeSettings(arena, &.{}));
+        var encoder = http2.Encoder.init(arena);
+        var id: u31 = 1;
+        if (case.first_good) {
+            try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, try encoder.encodeRequestHeaders("GET", "http", "localhost", "/", &.{}), true, true));
+            id += 2;
+        }
+        try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, try encoder.encodeRequestHeaders("POST", "http", "localhost", "/", bad), false, true));
+        try wire.appendSlice(arena, try http2.encodeDataFrame(arena, id, "hello", case.late == .data));
+        switch (case.late) {
+            .data => {},
+            .trailers => try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, try encoder.encodeTrailerHeaders(check), true, true)),
+            .headers => try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id, try encoder.encodeRequestHeaders("GET", "http", "localhost", "/", check), false, true)),
+        }
+        const next = try encoder.encodeRequestHeaders("GET", "http", "localhost", "/", if (case.late == .data) &.{} else check);
+        try wire.appendSlice(arena, try http2.encodeHeadersFrame(arena, id + 2, next, true, true));
+        var output = fixture.serve(wire.items);
+        defer output.deinit(std.testing.allocator);
+
+        var decoder = http2.Decoder.init(arena);
+        var frames: std.ArrayList(Answer) = .empty;
+        var rest = output.getBufferContents();
+        while (rest.len > 0) {
+            const header = http2.FrameHeader.decode(rest[0..http2.frame_header_len].*);
+            const payload = rest[http2.frame_header_len..][0..header.length];
+            rest = rest[http2.frame_header_len + payload.len ..];
+            switch (header.frame_type) {
+                .headers => try frames.append(arena, .{ header.stream_id, (try decoder.decodeHeaderList(payload)).items[0].value }),
+                .rst_stream => try frames.append(arena, .{ header.stream_id, @tagName(try http2.decodeRstStream(payload, header.stream_id)) }),
+                .goaway => try frames.append(arena, .{ 0, "goaway" }),
+                else => {},
+            }
+        }
+        try std.testing.expectEqualDeep(case.expected, frames.items);
+    }
+}
+
+test "a connection that stays idle ends without an answer, and a request that stops gets 408" {
+    if (comptime !wamr.config.interp or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = adapter_mod.http_p3_keep_alive_idle_ms;
+    adapter_mod.http_p3_keep_alive_idle_ms = 200;
+    defer adapter_mod.http_p3_keep_alive_idle_ms = saved;
+    var any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var listener = try std.Io.net.IpAddress.listen(&any, io, .{ .kernel_backlog = 2 });
+    defer listener.deinit(io);
+    // A keep-alive request and nothing after it, then half a request.
+    for ([_][]const u8{ "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", "GET / HTTP/1.1\r\nHost: loc" }, [_][]const u8{ "HTTP/1.1 200 ", "HTTP/1.1 408 Request Timeout\r\n" }) |request, status| {
+        errdefer std.debug.print("{s}\n", .{request});
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        const accepted = try listener.accept(io);
+        defer accepted.close(io);
+        var write_buffer: [256]u8 = undefined;
+        var writer = client.writer(io, &write_buffer);
+        try writer.interface.writeAll(request);
+        try writer.interface.flush();
+        const server = try std.Thread.spawn(.{}, serveAndEnd, .{ &fixture, accepted });
+        var read_buffer: [4096]u8 = undefined;
+        var reader = client.reader(io, &read_buffer);
+        const answer = reader.interface.allocRemaining(gpa, .unlimited);
+        server.join();
+        const bytes = try answer;
+        defer gpa.free(bytes);
+        try std.testing.expect(std.mem.startsWith(u8, bytes, status));
+        try std.testing.expectEqual(1, std.mem.count(u8, bytes, "HTTP/1.1 "));
+    }
+}
+
+/// Serve one connection as `wamr serve` does, and end it for the client.
+fn serveAndEnd(fixture: *Fixture, accepted: std.Io.net.Stream) void {
+    _ = adapter_mod.serveOneHttpConnectionP3(&fixture.adapter, fixture.inst, handler_name, accepted, null);
+    accepted.shutdown(std.testing.io, .send) catch {};
+}
