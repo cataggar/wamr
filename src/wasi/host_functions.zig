@@ -1815,10 +1815,6 @@ const PendingClock = struct {
     timeout_ns: u64,
     relative_start_ns: u64,
     absolute: bool,
-    /// `false` if the subscription was malformed (unknown clock id);
-    /// in that case `errno` is emitted as a synthetic event.
-    valid: bool,
-    errno: u16,
 };
 
 fn pendingClockRemainingNs(
@@ -1987,18 +1983,9 @@ fn ctxPollOneoffCoreWithHooks(
                 const flags = wasi_core.memReadU16(mem, off + 40) orelse return wasi_core.WASI_EINVAL;
                 const abstime = (flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0;
 
-                if (clock_id > wasi.CLOCKID_THREAD_CPUTIME_ID) {
-                    clocks.append(ctx.allocator, .{
-                        .userdata = userdata,
-                        .clock_id = clock_id,
-                        .timeout_ns = timeout_ns,
-                        .relative_start_ns = 0,
-                        .absolute = abstime,
-                        .valid = false,
-                        .errno = @backingInt(wasi.Errno.inval),
-                    }) catch return wasi_core.WASI_EINVAL;
-                    continue;
-                }
+                // Like Wasmtime, an unknown clock or subscription type fails
+                // the whole call.
+                if (clock_id > wasi.CLOCKID_THREAD_CPUTIME_ID) return wasi_core.WASI_EINVAL;
                 // Like Wasmtime, a CPU-time clock is refused unless it is
                 // the only subscription and relative: Wasmtime then just
                 // sleeps for the timeout, whatever the clock.
@@ -2015,8 +2002,6 @@ fn ctxPollOneoffCoreWithHooks(
                     else
                         pollClockNow(ctx, hooks, wait_clock),
                     .absolute = abstime,
-                    .valid = true,
-                    .errno = 0,
                 }) catch return wasi_core.WASI_EINVAL;
             },
             wasi.EVENTTYPE_FD_READ, wasi.EVENTTYPE_FD_WRITE => {
@@ -2144,19 +2129,7 @@ fn ctxPollOneoffCoreWithHooks(
                     return wasi_core.WASI_EINVAL;
                 };
             },
-            else => {
-                fd_subs.append(ctx.allocator, .{
-                    .userdata = userdata,
-                    .type_ = tag,
-                    .ready = false,
-                    .nbytes = 0,
-                    .hangup = false,
-                    .errno = @backingInt(wasi.Errno.inval),
-                    .pollfd_index = null,
-                    .windows_input_index = null,
-                    .lease = null,
-                }) catch return wasi_core.WASI_EINVAL;
-            },
+            else => return wasi_core.WASI_EINVAL,
         }
     }
 
@@ -2185,7 +2158,7 @@ fn ctxPollOneoffCoreWithHooks(
 
         var has_ready = false;
         for (clocks.items) |clock| {
-            if (!clock.valid or pendingClockRemainingNs(ctx, hooks, clock) == 0) {
+            if (pendingClockRemainingNs(ctx, hooks, clock) == 0) {
                 has_ready = true;
                 break;
             }
@@ -2214,15 +2187,17 @@ fn ctxPollOneoffCoreWithHooks(
         if (has_ready) {
             var event_count: u32 = 0;
             for (clocks.items) |clock| {
-                if (clock.valid and pendingClockRemainingNs(ctx, hooks, clock) != 0)
+                if (pendingClockRemainingNs(ctx, hooks, clock) != 0)
                     continue;
+                // Wasmtime answers a lone relative clock (its plain sleep)
+                // with `nbytes` 1, any other clock event with 0.
                 writeEvent(
                     mem,
                     u_out + event_count * @as(u32, @intCast(wasi.EVENT_SIZE)),
                     clock.userdata,
-                    if (clock.valid) 0 else clock.errno,
-                    wasi.EVENTTYPE_CLOCK,
                     0,
+                    wasi.EVENTTYPE_CLOCK,
+                    @intFromBool(n == 1 and !clock.absolute),
                     0,
                 );
                 event_count += 1;
@@ -2304,7 +2279,6 @@ fn ctxPollOneoffCoreWithHooks(
         var earliest_ns: ?u64 = null;
         var recheck_realtime = false;
         for (clocks.items) |clock| {
-            if (!clock.valid) continue;
             const remaining_ns = pendingClockRemainingNs(ctx, hooks, clock);
             if (remaining_ns == 0) continue;
             if (comptime builtin.os.tag == .windows) {
@@ -4944,23 +4918,19 @@ test "ctxPollOneoffCore: stdout fd_read → BADF event" {
     );
 }
 
-test "ctxPollOneoffCore: clock_id > 3 → einval event" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
+test "ctxPollOneoffCore: an unknown clock or subscription type fails the whole call" {
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [256]u8 = @splat(0);
     pollTestWriteClockSub(&mem, 0, 0x21, 99, 1, 0);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
 
-    try std.testing.expectEqual(
-        wasi_core.WASI_ESUCCESS,
-        ctxPollOneoffCore(ctx, &mem, 0, 64, 1, 200),
-    );
-    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 200).?);
-    try std.testing.expectEqual(
-        @backingInt(wasi.Errno.inval),
-        pollTestEventErrno(&mem, 64, 0),
-    );
-    try std.testing.expectEqual(wasi.EVENTTYPE_CLOCK, pollTestEventType(&mem, 64, 0));
+    // A valid subscription before it does not change that.
+    pollTestWriteClockSub(&mem, 0, 0x41, wasi.CLOCKID_MONOTONIC, std.time.ns_per_s, 0);
+    pollTestWriteFdSub(&mem, 1, 0x42, 7, 0);
+    _ = wasi_core.memWriteU32(&mem, 248, 0xaaaa_aaaa);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248));
+    try std.testing.expectEqual(@as(u32, 0xaaaa_aaaa), wasi_core.memReadU32(&mem, 248).?);
 }
 
 test "ctxPollOneoffCore: CPU-time clocks are refused unless they are a lone relative sleep" {
@@ -4979,24 +4949,27 @@ test "ctxPollOneoffCore: CPU-time clocks are refused unless they are a lone rela
     try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
     try std.testing.expectEqual(@as(u64, 4), pollTestEventUserdata(&mem, 128, 0));
     try std.testing.expectEqual(@as(u16, 0), pollTestEventErrno(&mem, 128, 0));
+    try std.testing.expectEqual(@as(u64, 1), pollTestEventNbytes(&mem, 128, 0));
 }
 
-test "ctxPollOneoffCore: subscription tag > 2 → einval event" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
+test "ctxPollOneoffCore: a lone relative clock reports nbytes 1 like Wasmtime, other clock events 0" {
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [256]u8 = @splat(0);
-    pollTestWriteFdSub(&mem, 0, 0x42, 7, 0);
+    pollTestWriteClockSub(&mem, 0, 1, wasi.CLOCKID_MONOTONIC, 1_000, 0);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+    try std.testing.expectEqual(@as(u64, 1), pollTestEventNbytes(&mem, 128, 0));
 
-    try std.testing.expectEqual(
-        wasi_core.WASI_ESUCCESS,
-        ctxPollOneoffCore(ctx, &mem, 0, 64, 1, 200),
-    );
-    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 200).?);
-    try std.testing.expectEqual(
-        @backingInt(wasi.Errno.inval),
-        pollTestEventErrno(&mem, 64, 0),
-    );
+    pollTestWriteClockSub(&mem, 0, 2, wasi.CLOCKID_MONOTONIC, 0, wasi.SUBSCRIPTION_CLOCK_ABSTIME);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+    try std.testing.expectEqual(@as(u64, 0), pollTestEventNbytes(&mem, 128, 0));
+
+    pollTestWriteClockSub(&mem, 0, 3, wasi.CLOCKID_MONOTONIC, 1_000, 0);
+    pollTestWriteClockSub(&mem, 1, 4, wasi.CLOCKID_MONOTONIC, std.time.ns_per_s, 0);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248));
+    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
+    try std.testing.expectEqual(@as(u64, 3), pollTestEventUserdata(&mem, 128, 0));
+    try std.testing.expectEqual(@as(u64, 0), pollTestEventNbytes(&mem, 128, 0));
 }
 
 test "ctxPollOneoffCore: clock + stdout fd_write → fd ready emitted" {
