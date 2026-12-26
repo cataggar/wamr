@@ -255,20 +255,28 @@ pub fn setTimes(h: Handle, times: Times) i32 {
 }
 
 fn setTimesWindows(h: Handle, times: Times) i32 {
-    var info = times.basicInformation();
+    const status = setInformationWindows(h, times.basicInformation());
+    return if (status == .SUCCESS) 0 else fromNtstatusMeta(status);
+}
+
+/// Windows: sets the times of the open file or directory `h`, like
+/// `setTimes`.
+pub fn setBasicInformationWindows(h: Handle, info: windows.FILE.BASIC_INFORMATION) PathError!void {
+    return pathStatus(setInformationWindows(h, info));
+}
+
+fn setInformationWindows(h: Handle, info: windows.FILE.BASIC_INFORMATION) windows.NTSTATUS {
+    var copy = info;
     var iosb: windows.IO_STATUS_BLOCK = undefined;
-    const status = windows.ntdll.NtSetInformationFile(h, &iosb, &info, @sizeOf(@TypeOf(info)), .Basic);
-    if (status != .ACCESS_DENIED) return if (status == .SUCCESS) 0 else fromNtstatusMeta(status);
+    const status = windows.ntdll.NtSetInformationFile(h, &iosb, &copy, @sizeOf(@TypeOf(copy)), .Basic);
+    if (status != .ACCESS_DENIED) return status;
     // A handle opened for reading lacks the right to change attributes,
     // which POSIX does not ask for; open the same file again with it.
     var again: Handle = undefined;
     const opened = openWindows(h, &.{}, write_attributes, .any, &again);
-    if (opened != .SUCCESS) return fromNtstatusMeta(opened);
+    if (opened != .SUCCESS) return opened;
     defer windows.CloseHandle(again);
-    return switch (windows.ntdll.NtSetInformationFile(again, &iosb, &info, @sizeOf(@TypeOf(info)), .Basic)) {
-        .SUCCESS => 0,
-        else => |s| fromNtstatusMeta(s),
-    };
+    return windows.ntdll.NtSetInformationFile(again, &iosb, &copy, @sizeOf(@TypeOf(copy)), .Basic);
 }
 
 pub const write_attributes: windows.ACCESS_MASK = .{

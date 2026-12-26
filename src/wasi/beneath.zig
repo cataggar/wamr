@@ -668,6 +668,20 @@ pub fn setTimestamps(r: *Resolver, options: Dir.SetTimestampsOptions) !void {
     try p.dir.setTimestamps(r.io, p.name, opts);
 }
 
+/// Sets the timestamps of the open file or directory `h`, also when it was
+/// opened only for reading.
+pub fn setTimestampsOf(io: Io, h: File.Handle, access: File.SetTimestamp, modify: File.SetTimestamp) !void {
+    if (is_windows) return file_ops.setBasicInformationWindows(h, .{
+        .CreationTime = 0,
+        .LastAccessTime = windowsTime(access),
+        .LastWriteTime = windowsTime(modify),
+        .ChangeTime = 0,
+        .FileAttributes = .{},
+    });
+    const file: File = .{ .handle = h, .flags = .{ .nonblocking = false } };
+    try file.setTimestamps(io, .{ .access_timestamp = access, .modify_timestamp = modify });
+}
+
 /// A Windows file time for `FILE_BASIC_INFORMATION`, where 0 leaves the
 /// time unchanged.
 fn windowsTime(t: File.SetTimestamp) i64 {

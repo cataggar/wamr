@@ -1063,6 +1063,11 @@ pub const FsDescriptor = union(enum) {
     pub const FsFile = struct {
         file: std.Io.File,
         flags: FsDescriptorFlags = .{},
+        /// Whether the directory the file was opened from may mutate. Like
+        /// Wasmtime's permissions of a preopen, it decides whether the
+        /// contents, size and timestamps may change; `flags` only says how
+        /// the host file is open. `open-at` sets it from its base.
+        may_mutate: bool = true,
     };
     pub const FsDir = struct {
         dir: std.Io.Dir,
@@ -1088,6 +1093,15 @@ pub const FsDescriptor = union(enum) {
         return switch (self) {
             .file => false,
             .dir, .preopen => |d| d.flags.mutate_directory or d.inherits_mutate,
+        };
+    }
+
+    /// Whether the descriptor itself may change (contents, size,
+    /// timestamps): it belongs to a tree that may mutate.
+    pub fn mayChange(self: FsDescriptor) bool {
+        return switch (self) {
+            .file => |f| f.may_mutate,
+            .dir, .preopen => self.mayMutate(),
         };
     }
 
@@ -15598,25 +15612,22 @@ pub const WasiCliAdapter = struct {
         defer d_lease.release();
         const d = d_lease.value();
 
-        const io = std.Io.Threaded.global_single_threaded.io();
-        switch (d.*) {
-            .file => |f| {
-                f.file.setTimestamps(io, .{
-                    .access_timestamp = ats,
-                    .modify_timestamp = mts,
-                }) catch |err| {
-                    results[0] = try fsResultErr(allocator, mapFsError(err));
-                    return;
-                };
-            },
-            .preopen, .dir => {
-                // The `Io.Dir` API has no whole-directory setTimestamps;
-                // only `setTimestamps(sub_path, ...)`. For a bare directory
-                // descriptor (no sub_path), we report `not_permitted`.
-                results[0] = try fsResultErr(allocator, .not_permitted);
-                return;
-            },
+        // Like Wasmtime, only a descriptor of a tree that may mutate gets
+        // new timestamps, whatever flags it was opened with; the error is
+        // the WIT's `read-only` (Wasmtime says `not-permitted`).
+        if (!d.mayChange()) {
+            results[0] = try fsResultErr(allocator, .read_only);
+            return;
         }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const host_handle = switch (d.*) {
+            .file => |f| f.file.handle,
+            .preopen, .dir => |dir| dir.dir.handle,
+        };
+        beneath.setTimestampsOf(io, host_handle, ats, mts) catch |err| {
+            results[0] = try fsResultErr(allocator, mapFsError(err));
+            return;
+        };
 
         const ok_payload = try allocator.create(InterfaceValue);
         ok_payload.* = .{ .tuple_val = &.{} };
@@ -15661,6 +15672,10 @@ pub const WasiCliAdapter = struct {
             results[0] = try fsResultErr(allocator, .not_directory);
             return;
         };
+        if (!d.mayMutate()) {
+            results[0] = try fsResultErr(allocator, .read_only);
+            return;
+        }
 
         var r: beneath.Resolver = undefined;
         if (!try fsInitPath(&r, base_dir, ci, path_pl.ptr, path_pl.len, results, allocator)) return;
@@ -15888,6 +15903,7 @@ pub const WasiCliAdapter = struct {
         const new_handle = self.pushFsDescriptor(.{ .file = .{
             .file = new_file,
             .flags = stored_flags,
+            .may_mutate = base_may_mutate,
         } }) catch {
             new_file.close(io);
             results[0] = try fsResultErr(allocator, .insufficient_memory);
@@ -16020,6 +16036,10 @@ pub const WasiCliAdapter = struct {
                 return null;
             },
         };
+        if (!fs_file.may_mutate) {
+            results[0] = try fsResultErr(allocator, .read_only);
+            return null;
+        }
         const stream = self.allocator.create(streams.OutputStream) catch {
             results[0] = try fsResultErr(allocator, .insufficient_memory);
             return null;
@@ -16165,6 +16185,10 @@ pub const WasiCliAdapter = struct {
                 return;
             },
         };
+        if (!fs_file.may_mutate) {
+            results[0] = try fsResultErr(allocator, .read_only);
+            return;
+        }
         if (!fs_file.flags.write) {
             results[0] = try fsResultErr(allocator, .access);
             return;
@@ -16296,6 +16320,10 @@ pub const WasiCliAdapter = struct {
                 return;
             },
         };
+        if (!fs_file.may_mutate) {
+            results[0] = try fsResultErr(allocator, .read_only);
+            return;
+        }
         if (!fs_file.flags.write) {
             results[0] = try fsResultErr(allocator, .access);
             return;
@@ -17831,6 +17859,7 @@ pub const WasiCliAdapter = struct {
                 .file => |f| f,
                 .dir, .preopen => break :blk try spawnReadyErrFsFuture(ci, .is_directory),
             };
+            if (!fs_file.may_mutate) break :blk try spawnReadyErrFsFuture(ci, .read_only);
             if (!fs_file.flags.write) break :blk try spawnReadyErrFsFuture(ci, .access);
 
             const ctx = try self.allocFsWriteStreamCtx(desc_handle, offset, append);
@@ -39158,7 +39187,7 @@ test "filesystem: set-times round-trips a known timestamp (#177)" {
     try testing.expectEqual(@as(u64, 1_700_000_000), mtime_dt[0].u64);
 }
 
-test "filesystem: set-times on dir descriptor returns not_permitted (#177)" {
+test "filesystem: set-times on a directory descriptor of a writable tree succeeds (#177)" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
@@ -39186,11 +39215,7 @@ test "filesystem: set-times on dir descriptor returns not_permitted (#177)" {
     _ = adapter.fs_descriptor_table.withdraw(reused);
 
     try testing.expect(results[0] == .result_val);
-    try testing.expect(!results[0].result_val.is_ok);
-    try testing.expectEqual(
-        @as(u32, @backingInt(FsErrorCode.not_permitted)),
-        results[0].result_val.payload.?.*.variant_val.discriminant,
-    );
+    try testing.expect(results[0].result_val.is_ok);
 }
 
 test "filesystem #571: set-times-at on missing path returns no-entry" {
