@@ -186,6 +186,7 @@ pub const component_loader = @import("component/loader.zig");
 pub const canonical_abi = @import("component/canonical_abi.zig");
 pub const component_handles = @import("component/handles.zig");
 pub const component_http_instance = @import("component/http_instance.zig");
+pub const component_instance_memory = @import("component/instance_memory.zig");
 pub const http_message_ends = @import("component/http_message_ends.zig");
 pub const http_test_support = @import("component/http_test_support.zig");
 pub const component_lift = @import("component/lift.zig");

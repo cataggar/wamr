@@ -1351,30 +1351,24 @@ fn runComponent(
         }
     }
 
-    // The component loader has no `Component.deinit` yet (#142 Phase 1B);
-    // its allocations (and the matching `ComponentInstance` machinery, whose
-    // `inst.deinit()` would otherwise have to mirror every loader-owned
-    // slice) are gathered into an arena that we tear down here. Mirrors the
-    // AOT path's `defer aot_loader.unload(...)` (PR #449) and matches the
-    // established pattern used by every component end-to-end test in the
-    // repo (see `wasi_cli_adapter.zig` test "stdio-echo: end-to-end real
-    // wasi-p2 component" and the explicit comment at `runLoadedComponent`
-    // about "hand-rolled callers ... which pass an arena"). Without this,
-    // DebugAllocator drowns the real component-path leak signal in
-    // hundreds of loader-allocated slices on every Debug-build run.
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const arena_alloc = arena.allocator();
+    // The component loader has no `Component.deinit` yet (#142 Phase 1B), so
+    // a component loaded here and its instance get memory that goes back to the
+    // system as a whole when the run ends, as an arena did (PR #449). Unlike an
+    // arena, it uses what the instance frees again: a program that calls for a
+    // long time does not grow, as `wamr serve` does not since #1233.
+    const memory = wamr.component_instance_memory.Memory.create(allocator) catch return 1;
+    defer memory.destroy();
 
     var instantiation_opts = component_core_opts;
     instantiation_opts.aot_only = true;
+    const instance_allocator = memory.allocator();
     const outcome = (if (parsed_component) |component|
         if (adapter_mod.hasWasiCliRunP3Export(component))
-            adapter_mod.runLoadedComponentP3(component, arena_alloc, &adapter, instantiation_opts)
+            adapter_mod.runLoadedComponentP3(component, instance_allocator, &adapter, instantiation_opts)
         else
-            adapter_mod.runLoadedComponent(component, arena_alloc, &adapter, instantiation_opts)
+            adapter_mod.runLoadedComponent(component, instance_allocator, &adapter, instantiation_opts)
     else
-        adapter_mod.runComponentBytes(data, arena_alloc, &adapter, instantiation_opts)) catch |err| {
+        adapter_mod.runComponentBytes(data, instance_allocator, &adapter, instantiation_opts)) catch |err| {
         switch (err) {
             error.NoRunExport => std.debug.print(
                 "Error: component does not expose a top-level `run` export. " ++

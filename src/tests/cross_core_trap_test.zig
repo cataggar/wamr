@@ -479,6 +479,10 @@ const StringHost = struct {
         const fields = try allocator.dupe(InterfaceValue, &.{ .{ .u64 = sum }, .{ .result_val = .{ .is_ok = true, .payload = strings } } });
         results[0] = .{ .tuple_val = fields };
     }
+    fn provide(host: *wamr.component_instance.HostInstance, gpa: std.mem.Allocator) !void {
+        try host.members.put(gpa, "see", .{ .func = wamr.component_canon_comptime.makeHostFunc(see) });
+        inline for (.{ "echo", "many", "nest" }) |name| try host.members.put(gpa, name, .{ .func = .{ .call = &@field(StringHost, name) } });
+    }
 };
 
 test "both sides of a call choose where strings go and their encoding" {
@@ -486,8 +490,7 @@ test "both sides of a call choose where strings go and their encoding" {
     const gpa = std.testing.allocator;
     var host: wamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
-    try host.members.put(gpa, "see", .{ .func = wamr.component_canon_comptime.makeHostFunc(StringHost.see) });
-    inline for (.{ "echo", "many", "nest" }) |name| try host.members.put(gpa, name, .{ .func = .{ .call = &@field(StringHost, name) } });
+    try StringHost.provide(&host, gpa);
     var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "h", .{ .host_instance = &host });
@@ -521,6 +524,168 @@ test "both sides of a call choose where strings go and their encoding" {
             }
         }
         try std.testing.expect(!failed);
+    }
+}
+
+test "calls leave nothing behind in the memory of `wamr run`" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var host: wamr.component_instance.HostInstance = .{};
+    defer host.deinit(gpa);
+    try StringHost.provide(&host, gpa);
+    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    defer providers.deinit(gpa);
+    try providers.put(gpa, "h", .{ .host_instance = &host });
+    for ([_]?Mode{ modes[0], modes[1] } ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        // The component and its instance live in it, as in `wamr run`.
+        const memory = try wamr.component_instance_memory.Memory.create(gpa);
+        defer memory.destroy();
+        const allocator = memory.allocator();
+        var instances: [2]*ComponentInstance = undefined;
+        var compiled: [2]?aot_compile.InMemoryPrecompiled = .{ null, null };
+        defer for (&compiled) |*code| if (code.*) |*c| c.deinit();
+        for ([_][]const u8{ @embedFile("cross_core_trap_strings"), @embedFile("cross_core_trap_memory") }, &instances, &compiled) |bytes, *inst, *code| {
+            if (mode) |m| code.* = try aot_compile.precompileComponentInMemory(gpa, bytes, m.options);
+            const component = try allocator.create(wamr.component_types.Component);
+            component.* = try wamr.component_loader.load(bytes, allocator);
+            var instantiation: wamr.component_core_backend.Options = .{};
+            if (code.*) |*c| {
+                instantiation = c.instantiationOptions();
+                instantiation.aot_only = true;
+            }
+            inst.* = try wamr.component_instance.instantiateWithOptions(component, allocator, instantiation);
+            try inst.*.linkImports(providers);
+        }
+        defer for (instances) |inst| inst.deinit();
+        var warm: usize = 0;
+        for (0..30) |round| {
+            if (round == 10) warm = memory.held();
+            // Every function of strings.wat from every encoding to every other and to the
+            // host: strings, lists of them, and tuples and results with strings, also
+            // from a host function that allocates a payload before its parent.
+            var lines = std.mem.tokenizeAny(u8, @embedFile("cross_core_trap_strings_table"), "\r\n");
+            while (lines.next()) |line| {
+                if (line[0] == '#') continue;
+                var words = std.mem.tokenizeScalar(u8, line, ' ');
+                var path: [32]u8 = undefined;
+                const name = try std.fmt.bufPrint(&path, "t:c/component/{s}", .{words.next().?});
+                const from = try std.fmt.parseInt(u32, words.next().?, 10);
+                const to = try std.fmt.parseInt(u32, words.next().?, 10);
+                const args: usize = if (std.mem.endsWith(u8, name, "e") or std.mem.endsWith(u8, name, "o")) 3 else 2;
+                var text: u32 = 0;
+                while (words.next()) |_| : (text += 1) for ([_]u32{ to, 3 }) |callee| {
+                    if (callee == 3 and to != 0) continue;
+                    var results: [1]InterfaceValue = undefined;
+                    try executor.callComponentFunc(instances[0], name, ([_]InterfaceValue{ .{ .u32 = from }, .{ .u32 = callee }, .{ .u32 = text } })[0..args], &results, allocator);
+                };
+            }
+            // Texts below and above the buffer on the stack and the largest bucket, to the
+            // host, to a component that returns them in a tuple, and with a handle.
+            for ([_]u32{ 100, 3000, 20000 }) |units| for (0..3) |callee| {
+                var results: [1]InterfaceValue = undefined;
+                try executor.callComponentFunc(instances[1], "t:c/c/run", &.{ .{ .u32 = units }, .{ .u32 = @intCast(callee) } }, &results, allocator);
+                try std.testing.expectEqual(units, results[0].u32);
+            };
+        }
+        // Not even one more chunk of buckets. In an arena, each call of a host function
+        // from a UTF-16 component kept the memory of its text, and each call with handles
+        // or with a host result that has a payload kept some too.
+        const grown = memory.held() -| warm;
+        errdefer std.debug.print("grew by {d} bytes\n", .{grown});
+        try std.testing.expect(grown < 256 * 1024);
+    }
+}
+
+/// Passes allocations on to `child` and knows which it made. A free of memory that it did
+/// not allocate is counted instead.
+const Owned = struct {
+    child: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    live: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    foreign: usize = 0,
+
+    fn allocator(self: *Owned) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn deinit(self: *Owned) void {
+        self.live.deinit(std.testing.allocator);
+    }
+
+    fn owns(self: *Owned, memory: []u8) bool {
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        return self.live.contains(@intFromPtr(memory.ptr));
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Owned = @ptrCast(@alignCast(context));
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        self.live.ensureUnusedCapacity(std.testing.allocator, 1) catch return null;
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.live.putAssumeCapacity(@intFromPtr(ptr), {});
+        return ptr;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *Owned = @ptrCast(@alignCast(context));
+        return self.owns(memory) and self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *Owned = @ptrCast(@alignCast(context));
+        if (!self.owns(memory)) return null;
+        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        _ = self.live.remove(@intFromPtr(memory.ptr));
+        self.live.putAssumeCapacity(@intFromPtr(ptr), {});
+        return ptr;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *Owned = @ptrCast(@alignCast(context));
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        if (self.live.remove(@intFromPtr(memory.ptr))) return self.child.rawFree(memory, alignment, ret_addr);
+        self.foreign += 1;
+    }
+};
+
+test "the host and the instance free only their own memory" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const bytes = @embedFile("cross_core_trap_stdio");
+    for ([_]?Mode{ modes[0], modes[1] } ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
+        // As in `wamr run`: the instance has its own memory, and the adapter has the
+        // allocator of the program.
+        const memory = try wamr.component_instance_memory.Memory.create(gpa);
+        defer memory.destroy();
+        var instance: Owned = .{ .child = memory.allocator() };
+        defer instance.deinit();
+        var host: Owned = .{ .child = gpa };
+        defer host.deinit();
+        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(host.allocator());
+        defer adapter.deinit();
+        adapter.setStdinBytes("input");
+        var code = if (mode) |m| try aot_compile.precompileComponentInMemory(gpa, bytes, m.options) else null;
+        defer if (code) |*c| c.deinit();
+        const component = try instance.allocator().create(wamr.component_types.Component);
+        component.* = try wamr.component_loader.load(bytes, instance.allocator());
+        var instantiation: wamr.component_core_backend.Options = .{};
+        if (code) |*c| {
+            instantiation = c.instantiationOptions();
+            instantiation.aot_only = true;
+        }
+        const outcome = try wamr.wasi_cli_adapter.runLoadedComponentP3(component, instance.allocator(), &adapter, instantiation);
+        try std.testing.expect(outcome.is_ok);
+        try std.testing.expectEqualStrings("early late\n", adapter.getStdoutBytes());
+        try std.testing.expectEqualStrings("early late\n", adapter.getStderrBytes());
+        try std.testing.expectEqual(0, host.foreign);
+        try std.testing.expectEqual(0, instance.foreign);
     }
 }
 
