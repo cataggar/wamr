@@ -7,7 +7,6 @@
 //! a time; other characters one at a time.
 
 const std = @import("std");
-const builtin = @import("builtin");
 
 pub const Form = enum { utf8, utf16, latin1 };
 
@@ -274,13 +273,13 @@ inline fn ascii(chunk: Bytes) bool {
     return @reduce(.Or, chunk) < 0x80;
 }
 
+/// A `@bitCast` between bytes and units reads the first byte as the low one on every target.
 inline fn loadUnits(bytes: []const u8, at: usize) Units {
-    const units: Units = @bitCast(bytes[at..][0..lanes].*);
-    return if (builtin.cpu.arch.endian() == .little) units else @byteSwap(units);
+    return @bitCast(bytes[at..][0..lanes].*);
 }
 
 inline fn storeUnits(target: *[2 * lanes]u8, units: @Vector(lanes, u16)) void {
-    target.* = @bitCast(if (builtin.cpu.arch.endian() == .little) units else @byteSwap(units));
+    target.* = @bitCast(units);
 }
 
 inline fn readUnit(bytes: []const u8, at: usize) u32 {
