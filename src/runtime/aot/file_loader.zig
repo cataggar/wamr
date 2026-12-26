@@ -179,6 +179,12 @@ pub const BatchEntry = struct {
 };
 
 pub const BatchExtraFile = struct {
+    const Failure = enum(u8) {
+        none,
+        file_changed,
+        read_failed,
+    };
+
     io: std.Io,
     file: std.Io.File,
     initial_stat: std.Io.File.Stat,
@@ -189,6 +195,7 @@ pub const BatchExtraFile = struct {
     digest: [Sha256.digest_length]u8 = undefined,
     digests: piece_digest.PieceDigests,
     remaining: std.atomic.Value(usize),
+    own_failure: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(Failure.none)),
 
     pub fn init(
         io: std.Io,
@@ -217,23 +224,46 @@ pub const BatchExtraFile = struct {
         self.* = undefined;
     }
 
+    pub fn failure(self: *const BatchExtraFile) ?Error {
+        return switch (@as(Failure, @fromBackingInt(self.own_failure.load(.acquire)))) {
+            .none => null,
+            .file_changed => error.FileChanged,
+            .read_failed => error.ReadFailed,
+        };
+    }
+
+    fn fail(self: *BatchExtraFile, err: Error) Error {
+        const recorded: Failure = switch (err) {
+            error.FileChanged => .file_changed,
+            else => .read_failed,
+        };
+        _ = self.own_failure.cmpxchgStrong(
+            @backingInt(Failure.none),
+            @backingInt(recorded),
+            .release,
+            .monotonic,
+        );
+        return err;
+    }
+
     fn readPiece(self: *BatchExtraFile, piece_index: usize) Error!void {
         const offset = @as(u64, @intCast(piece_index)) * piece_digest.piece_size;
         const len: usize = @intCast(@min(piece_digest.piece_size, self.initial_stat.size - offset));
         const bytes = self.bytes[@intCast(offset)..][0..len];
         const got = self.file.readPositionalAll(self.io, bytes, offset) catch
-            return error.ReadFailed;
-        if (got != len) return error.FileChanged;
+            return self.fail(error.ReadFailed);
+        if (got != len) return self.fail(error.FileChanged);
         Sha256.hash(bytes, &self.digests.values[piece_index], .{});
         if (self.remaining.fetchSub(1, .acq_rel) != 1) return;
 
         self.digest = self.digests.finish();
         if (!std.mem.eql(u8, &self.digest, &self.expected_digest))
             return error.HashMismatch;
-        const final_stat = self.file.stat(self.io) catch return error.ReadFailed;
+        const final_stat = self.file.stat(self.io) catch
+            return self.fail(error.ReadFailed);
         if (final_stat.size != self.initial_stat.size or
             final_stat.mtime.nanoseconds != self.initial_stat.mtime.nanoseconds)
-            return error.FileChanged;
+            return self.fail(error.FileChanged);
         if (self.after_read) |after_read|
             after_read(self.after_read_context.?, self.bytes);
     }
@@ -580,16 +610,23 @@ pub fn loadManyFromDirWithExtra(
     var group_start: usize = 0;
     var first_group = true;
     while (group_start < entries.len or (first_group and extra != null)) {
-        const group_end = @min(group_start + max_open_files, entries.len);
+        const wanted_end = @min(group_start + max_open_files, entries.len);
+        var group_end = group_start;
         {
             var prepared: std.ArrayList(BatchPrepared) = .empty;
             defer {
                 for (prepared.items) |*item| item.deinit();
                 prepared.deinit(allocator);
             }
-            try prepared.ensureTotalCapacity(allocator, group_end - group_start);
-            for (entries[group_start..group_end]) |entry| {
-                const file = dir.openFile(io, entry.path, .{}) catch return error.FileNotFound;
+            try prepared.ensureTotalCapacity(allocator, wanted_end - group_start);
+            open_files: for (entries[group_start..wanted_end]) |entry| {
+                const file = dir.openFile(io, entry.path, .{}) catch |err| switch (err) {
+                    error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                        if (prepared.items.len == 0) return error.FileNotFound;
+                        break :open_files;
+                    },
+                    else => return error.FileNotFound,
+                };
                 const initial_stat = file.stat(io) catch {
                     file.close(io);
                     return error.ReadFailed;
@@ -602,6 +639,7 @@ pub fn loadManyFromDirWithExtra(
                     allocator,
                     null,
                 ));
+                group_end += 1;
             }
             try loadPreparedGroup(
                 prepared.items,
@@ -781,6 +819,45 @@ fn loadOpenFile(
         .metadata = owned_metadata,
         .allocator = allocator,
     };
+}
+
+test "component batch extra remembers a final file change" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = "component bytes";
+    try tmp.dir.writeFile(io, .{ .sub_path = "component.wasm", .data = source });
+    const file = try tmp.dir.openFile(io, "component.wasm", .{});
+    const initial_stat = try file.stat(io);
+    const expected = try piece_digest.hashBytes(allocator, source);
+    const bytes = try allocator.alloc(u8, source.len);
+    defer allocator.free(bytes);
+    var extra = try BatchExtraFile.init(
+        io,
+        file,
+        initial_stat,
+        bytes,
+        expected,
+        allocator,
+    );
+    defer {
+        file.close(io);
+        extra.deinit();
+    }
+
+    const changed_ns = initial_stat.mtime.nanoseconds + 2 * std.time.ns_per_s;
+    const changed = std.posix.timespec{
+        .sec = @intCast(@divFloor(changed_ns, std.time.ns_per_s)),
+        .nsec = @intCast(@mod(changed_ns, std.time.ns_per_s)),
+    };
+    const times = [2]std.posix.timespec{ changed, changed };
+    if (std.posix.errno(std.posix.system.futimens(file.handle, &times)) != .SUCCESS)
+        return error.SkipZigTest;
+
+    try std.testing.expectError(error.FileChanged, extra.readPiece(0));
+    try std.testing.expect(extra.failure().? == error.FileChanged);
 }
 
 test "on-disk loader rejects a section beyond the fixed file size" {

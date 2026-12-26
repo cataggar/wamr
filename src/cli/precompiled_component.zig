@@ -125,7 +125,10 @@ pub fn open(
     allocator: std.mem.Allocator,
     component_path: []const u8,
     explicit_manifest: ?[]const u8,
+    pending_component: ?run_input.PendingComponent,
 ) !Result {
+    var supplied_pending = pending_component;
+    defer if (supplied_pending) |*pending| pending.deinit();
     const manifest_path = if (explicit_manifest) |path|
         try allocator.dupe(u8, path)
     else
@@ -139,11 +142,10 @@ pub fn open(
         };
         manifest_file.close(io);
     }
-    var pending = (try run_input.openPendingComponent(
-        io,
-        dir,
-        component_path,
-    )) orelse {
+    var pending = if (supplied_pending) |value| blk: {
+        supplied_pending = null;
+        break :blk value;
+    } else (try run_input.openPendingComponent(io, dir, component_path)) orelse {
         allocator.free(manifest_path);
         return .none;
     };

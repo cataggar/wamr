@@ -577,6 +577,10 @@ fn loadManifestImpl(
             alloc: std.mem.Allocator,
             parse: *ParseContext,
         ) LoadError!void {
+            if (file.failure()) |err| return switch (err) {
+                error.FileChanged => error.ComponentChanged,
+                else => error.ComponentReadFailed,
+            };
             if (file.remaining.load(.acquire) != 0) {
                 const actual = piece_digest.readFileInto(
                     alloc,

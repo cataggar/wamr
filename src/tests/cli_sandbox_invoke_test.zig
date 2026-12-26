@@ -844,6 +844,68 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         defer component_compile.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), component_compile.exit_code);
 
+        const missing_manifest = ".zig-cache/cli-stream-manifest-missing.json";
+        const invoke_before_manifest = try runBin(testing.allocator, io, wamr_bin, &.{
+            "run",
+            "--invoke",
+            "foo",
+            "--precompiled-manifest",
+            missing_manifest,
+            component,
+        });
+        defer invoke_before_manifest.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), invoke_before_manifest.exit_code);
+        try testing.expectEqualStrings(
+            "error: --invoke is only supported for core WebAssembly modules and .cwasm files, not components\n",
+            invoke_before_manifest.stderr,
+        );
+
+        const fuel_before_manifest = try runBin(testing.allocator, io, wamr_bin, &.{
+            "run",
+            "--fuel=4294967296",
+            "--precompiled-manifest",
+            missing_manifest,
+            component,
+        });
+        defer fuel_before_manifest.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), fuel_before_manifest.exit_code);
+        try testing.expectEqualStrings(
+            "error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n",
+            fuel_before_manifest.stderr,
+        );
+
+        const missing_config = ".zig-cache/cli-stream-config-missing.json";
+        const config_before_manifest = try runBin(testing.allocator, io, wamr_bin, &.{
+            "run",
+            "--config-store",
+            missing_config,
+            "--precompiled-manifest",
+            missing_manifest,
+            component,
+        });
+        defer config_before_manifest.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 2), config_before_manifest.exit_code);
+        try testing.expectEqualStrings(
+            "Error: --config-store '.zig-cache/cli-stream-config-missing.json': error.ConfigStoreNotFound\n",
+            config_before_manifest.stderr,
+        );
+
+        var bad_log_env = try testing.environ.createMap(testing.allocator);
+        defer bad_log_env.deinit();
+        try bad_log_env.put("WAMR_LOG_FORMAT", "bad");
+        const log_before_manifest = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+            "run",
+            "--precompiled-manifest",
+            missing_manifest,
+            component,
+        }, &bad_log_env);
+        defer log_before_manifest.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), log_before_manifest.exit_code);
+        try testing.expectEqualStrings(
+            "error: WAMR_LOG_FORMAT='bad' is not one of text|json\n",
+            log_before_manifest.stderr,
+        );
+
         const missing_component = ".zig-cache/cli-stream-component-missing.wasm";
         const missing_component_result = try runBin(testing.allocator, io, wamr_bin, &.{
             "run",
@@ -886,7 +948,6 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
             empty_result.stderr,
         );
 
-        const missing_manifest = ".zig-cache/cli-stream-manifest-missing.json";
         const missing_manifest_result = try runBin(testing.allocator, io, wamr_bin, &.{
             "serve",
             "--precompiled-manifest",

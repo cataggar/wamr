@@ -5,10 +5,13 @@ const cli_sandbox = @import("cli/sandbox.zig");
 const cli_invoke = @import("cli/invoke.zig");
 const cli_cache = @import("cli/cache.zig");
 const cli_bind_addr = @import("cli/bind_addr.zig");
+const cli_component_options = @import("cli/component_options.zig");
 const cli_guest_env = @import("cli/guest_env.zig");
 const cli_imports = @import("cli/imports.zig");
 const cli_precompiled_component = @import("cli/precompiled_component.zig");
 const cli_run_input = @import("cli/run_input.zig");
+const loadComponentConfigStore = cli_component_options.loadConfigStore;
+const resolveLogFormat = cli_component_options.resolveLogFormat;
 
 // Compiler debug logs are runtime diagnostics, not guest stderr. Keeping the
 // CLI threshold at info prevents in-process JIT optimization messages from
@@ -429,12 +432,34 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
+    var pending_component = try cli_run_input.openPendingComponent(io, cwd, path);
+    defer if (pending_component) |*pending| pending.deinit();
+    var component_config_arena = std.heap.ArenaAllocator.init(allocator);
+    defer component_config_arena.deinit();
+    var component_run_options: ?cli_component_options.RunOptions = null;
+    if (pending_component != null) {
+        switch (cli_component_options.validate(
+            component_config_arena.allocator(),
+            init.environ_map,
+            invoke_spec != null,
+            log_level,
+            log_format,
+            config_store_path,
+            sandbox,
+        )) {
+            .options => |options| component_run_options = options,
+            .exit_code => |code| return code,
+        }
+    }
+    const pending_for_preload = pending_component;
+    pending_component = null;
     var preload = cli_precompiled_component.open(
         io,
         cwd,
         allocator,
         path,
         precompiled_manifest,
+        pending_for_preload,
     ) catch {
         std.debug.print("Error: failed to load component: error.OutOfMemory\n", .{});
         return 1;
@@ -529,52 +554,22 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     if (wasm_data.len >= 8 and std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.wasm_magic) {
         const version = std.mem.readInt(u32, wasm_data[4..8], .little);
         if (version == wamr.types.component_version) {
-            if (invoke_spec != null) {
-                std.debug.print("error: --invoke is only supported for core WebAssembly modules and .cwasm files, not components\n", .{});
-                return 2;
-            }
-            const comp_fuel = sandbox.aotFuelBudget() catch {
-                std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
-                return 2;
+            const run_options = component_run_options orelse blk: {
+                break :blk switch (cli_component_options.validate(
+                    component_config_arena.allocator(),
+                    init.environ_map,
+                    invoke_spec != null,
+                    log_level,
+                    log_format,
+                    config_store_path,
+                    sandbox,
+                )) {
+                    .options => |options| options,
+                    .exit_code => |code| return code,
+                };
             };
             const env_list = try guest_environment.allocEntries(wamr.wasi_cli_adapter.EnvVar, allocator);
             defer allocator.free(env_list);
-            // `WAMR_LOG_LEVEL` is consulted only when `--log-level` was
-            // not passed on the command line; the CLI flag wins. Mirrors
-            // RUST_LOG / similar conventions. (#583 B5)
-            const effective_log_level: ?wamr.wasi_cli_adapter.WasiLogLevel = log_level orelse blk: {
-                const raw = init.environ_map.get("WAMR_LOG_LEVEL") orelse break :blk null;
-                if (raw.len == 0) break :blk null;
-                const parsed = wamr.wasi_cli_adapter.WasiLogLevel.fromString(raw) orelse {
-                    std.debug.print(
-                        "warning: WAMR_LOG_LEVEL='{s}' is not one of trace|debug|info|warn|error|critical; ignoring\n",
-                        .{raw},
-                    );
-                    break :blk null;
-                };
-                break :blk parsed;
-            };
-            const effective_log_format = resolveLogFormat(log_format, init.environ_map) catch {
-                std.debug.print(
-                    "error: WAMR_LOG_FORMAT='{s}' is not one of text|json\n",
-                    .{init.environ_map.get("WAMR_LOG_FORMAT") orelse ""},
-                );
-                return 1;
-            };
-            // #583 B6: assemble `wasi:config/store` from layered sources.
-            // The arena owns the JSON-parsed strings and lower-cased env
-            // keys; the resulting slice's lifetime equals the arena's
-            // (we hand it to runComponent and tear down on return).
-            var cfg_arena = std.heap.ArenaAllocator.init(allocator);
-            defer cfg_arena.deinit();
-            const cfg_entries = loadComponentConfigStore(
-                cfg_arena.allocator(),
-                init.environ_map,
-                config_store_path,
-            ) catch |err| {
-                std.debug.print("Error: --config-store '{s}': {}\n", .{ config_store_path orelse "", err });
-                return 2;
-            };
             // #644 / #680 / #854: resolve the AOT precompiled-cores
             // manifest (shared with `wamr serve`). The `ComponentCoresSource`'s
             // lifetime must outlive `runComponent` because its parsed modules,
@@ -590,10 +585,10 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             var component_core_opts = loaded_manifest.?.instantiationOptions();
             component_core_opts.max_memory_pages = sandbox.maxMemoryPages();
             component_core_opts.max_table_elements = sandbox.max_table_elements;
-            component_core_opts.fuel = comp_fuel;
+            component_core_opts.fuel = run_options.fuel;
             component_core_opts.timeout_ms = sandbox.timeout_ms;
 
-            return runComponent(wasm_data, loaded_manifest.?.parsedComponent(), allocator, path, wasm_args.items, env_list, map_dirs.items, allow_net.items, effective_log_level, effective_log_format, cfg_entries, keyvalue_store_path, component_core_opts);
+            return runComponent(wasm_data, loaded_manifest.?.parsedComponent(), allocator, path, wasm_args.items, env_list, map_dirs.items, allow_net.items, run_options.log_level, run_options.log_format, run_options.config_entries, keyvalue_store_path, component_core_opts);
         }
     }
 
@@ -1164,108 +1159,6 @@ fn loadComponentManifestOrPrint(
         precompiled_manifest,
         out_source.*.?.precompiledCores().len,
     );
-}
-
-/// Assemble the merged `wasi:config/store@0.2.0-rc.1` backing slice
-/// from two layered sources (#583 B6):
-///
-///   1. **Env-var layer** — every host process env var whose name
-///      begins with `WAMR_CONFIG_`. The prefix is stripped and the
-///      remainder is **lower-cased ASCII-only** (so
-///      `WAMR_CONFIG_API_KEY=secret` becomes
-///      `ConfigEntry{ name = "api_key", value = "secret" }`). The
-///      value is taken verbatim. Empty keys (`WAMR_CONFIG_=`) are
-///      skipped.
-///   2. **File layer** — if `config_path` is non-null, the JSON file
-///      at that path is parsed as a flat `{ "key": "value", ... }`
-///      object. Non-string values are rejected with
-///      `error.ConfigStoreInvalidValueType`. Nested objects / arrays
-///      are also rejected — the wasi:config WIT only models flat
-///      `string → string` pairs.
-///
-/// Precedence: **file overrides env**. Env entries whose lower-cased
-/// key matches a file-layer key are dropped before concatenation, so
-/// `configStoreGet`'s first-match walk in the adapter returns the
-/// file value. The file entries are listed first in the returned
-/// slice and the surviving env entries are appended afterwards;
-/// `lookupConfig`'s walk semantics preserve the precedence regardless.
-///
-/// Lifetimes: all string storage is allocated through `arena`. Caller
-/// owns the arena and is responsible for tearing it down after the
-/// adapter has finished its run.
-fn loadComponentConfigStore(
-    arena: std.mem.Allocator,
-    environ_map: *const std.process.Environ.Map,
-    config_path: ?[]const u8,
-) ![]wamr.wasi_cli_adapter.ConfigEntry {
-    const prefix = "WAMR_CONFIG_";
-
-    // ── Layer 2 (file) — parsed first so we know which env entries
-    //    to drop. Build a small key-set keyed by file entries.
-    var file_entries: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.ConfigEntry) = .empty;
-    var file_keys: std.StringHashMapUnmanaged(void) = .empty;
-    if (config_path) |p| {
-        const cwd = std.Io.Dir.cwd();
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const bytes = cwd.readFileAlloc(io, p, arena, @fromBackingInt(@intCast(8 * 1024 * 1024))) catch |err| switch (err) {
-            error.FileNotFound => return error.ConfigStoreNotFound,
-            else => return err,
-        };
-        var parsed = std.json.parseFromSlice(std.json.Value, arena, bytes, .{}) catch {
-            return error.ConfigStoreInvalidJson;
-        };
-        defer parsed.deinit();
-        switch (parsed.value) {
-            .object => |obj| {
-                var it = obj.iterator();
-                while (it.next()) |kv| {
-                    const value_str = switch (kv.value_ptr.*) {
-                        .string => |s| s,
-                        else => return error.ConfigStoreInvalidValueType,
-                    };
-                    const name_dup = try arena.dupe(u8, kv.key_ptr.*);
-                    const value_dup = try arena.dupe(u8, value_str);
-                    try file_entries.append(arena, .{ .name = name_dup, .value = value_dup });
-                    try file_keys.put(arena, name_dup, {});
-                }
-            },
-            else => return error.ConfigStoreInvalidRoot,
-        }
-    }
-
-    // ── Layer 1 (env) — scan host env, lowercase keys, drop entries
-    //    whose key collides with the file layer.
-    var env_entries: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.ConfigEntry) = .empty;
-    var it = environ_map.array_hash_map.iterator();
-    while (it.next()) |kv| {
-        const name = kv.key_ptr.*;
-        const value = kv.value_ptr.*;
-        if (!std.mem.startsWith(u8, name, prefix)) continue;
-        const tail = name[prefix.len..];
-        if (tail.len == 0) continue;
-        const lowered = try std.ascii.allocLowerString(arena, tail);
-        if (file_keys.contains(lowered)) continue;
-        const value_dup = try arena.dupe(u8, value);
-        try env_entries.append(arena, .{ .name = lowered, .value = value_dup });
-    }
-
-    // ── Merge: file entries first (so first-match wins matches the
-    //    documented precedence), env-only leftovers second.
-    var merged: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.ConfigEntry) = .empty;
-    try merged.ensureTotalCapacity(arena, file_entries.items.len + env_entries.items.len);
-    try merged.appendSlice(arena, file_entries.items);
-    try merged.appendSlice(arena, env_entries.items);
-    return merged.items;
-}
-
-fn resolveLogFormat(
-    cli_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
-    env: *const std.process.Environ.Map,
-) error{InvalidLogFormat}!?wamr.wasi_cli_adapter.WasiLogFormat {
-    if (cli_format) |fmt| return fmt;
-    const raw = env.get("WAMR_LOG_FORMAT") orelse return null;
-    if (raw.len == 0) return null;
-    return wamr.wasi_cli_adapter.WasiLogFormat.fromName(raw) orelse error.InvalidLogFormat;
 }
 
 fn runComponent(
