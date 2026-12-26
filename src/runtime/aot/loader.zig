@@ -318,6 +318,12 @@ pub const LoadError = error{
     InvalidSection,
     UnexpectedEnd,
     UnsupportedTarget,
+    /// A function starts outside the code of the file.
+    InvalidFunctionOffset,
+    /// A function, import or tag refers to a type that the file does not have.
+    InvalidTypeIndex,
+    /// A function reference in a global or among the `ref.func` targets names a function that the file does not have.
+    InvalidFunctionIndex,
     OutOfMemory,
 };
 
@@ -390,6 +396,9 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!AotModule 
 
 pub const LoadOptions = struct {
     borrow_data_segment_bytes: bool = false,
+    /// The length of the code when it was read elsewhere and the text section
+    /// of `data` is empty, as `file_loader` does; null if the code is in `data`.
+    code_len: ?usize = null,
 };
 
 pub fn loadWithOptions(
@@ -441,9 +450,31 @@ pub fn loadWithOptions(
             else => {}, // Skip unknown/unhandled sections
         }
     }
+    try checkReferences(&module, options.code_len orelse if (module.text_section) |text| text.len else 0);
 
     module.arena = arena.state;
     return module;
+}
+
+/// The runtime takes function offsets, type indices and function references from the file as they
+/// are, once per module, after all sections, which may come in any order. A function without code,
+/// which lazy compilation leaves, may start at the end of the code. A module without types is an
+/// older form in which every type index is 0 and none is used.
+fn checkReferences(module: *const AotModule, code_len: usize) LoadError!void {
+    for (module.func_offsets) |offset| if (offset > code_len) return error.InvalidFunctionOffset;
+    const type_count = @max(module.func_types.len, 1);
+    for (module.local_func_type_indices) |index| if (index >= type_count) return error.InvalidTypeIndex;
+    for (module.imports) |import| if (import.kind == .function and import.func_type_idx >= type_count) return error.InvalidTypeIndex;
+    for (module.imported_tags) |tag| if (tag.type_idx >= module.func_types.len) return error.InvalidTypeIndex;
+    for (module.tag_types) |index| if (index >= module.func_types.len) return error.InvalidTypeIndex;
+    const function_count = @as(u64, module.import_function_count) + module.func_count;
+    for (module.funcref_targets) |index| if (index >= function_count) return error.InvalidFunctionIndex;
+    // A function reference in a global is stored as its index plus 1, and 0 is null.
+    for (module.global_inits) |global| {
+        const val_type: types.ValType = @fromBackingInt(global.val_type);
+        if (global.source != null or !val_type.isFuncRef() or global.init_i64 == 0) continue;
+        if (@as(u64, @bitCast(global.init_i64)) - 1 >= function_count) return error.InvalidFunctionIndex;
+    }
 }
 
 /// Free everything that `load` allocated.
@@ -524,11 +555,7 @@ fn parseTypeDigestSection(reader: *BinaryReader, module: *AotModule, allocator: 
 
 fn parseFuncrefTargetsSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
     const targets = try reader.allocate(u32, allocator, try reader.readU32Le(), 4);
-    const function_count = module.import_function_count + module.func_count;
-    for (targets) |*target| {
-        target.* = try reader.readU32Le();
-        if (target.* >= function_count) return error.InvalidSection;
-    }
+    for (targets) |*target| target.* = try reader.readU32Le();
     module.funcref_targets = targets;
 }
 
@@ -848,29 +875,103 @@ test "unload: frees without leaks on empty module" {
     unload(&module, std.testing.allocator);
 }
 
-test "load: function section with offsets" {
-    // v7 layout: header(8) + section header(8) + count(4) + 3 pairs (3*8=24) = 44
-    var data = @as([44]u8, @splat(0));
-    writeU32Le(&data, 0, types.aot_magic);
-    writeU32Le(&data, 4, types.aot_version);
-    writeU32Le(&data, 8, 3); // section type = function
-    writeU32Le(&data, 12, 28); // section size: count(4) + 3*pair(24) = 28
-    writeU32Le(&data, 16, 3); // count
-    writeU32Le(&data, 20, 0); // offset 0
-    writeU32Le(&data, 24, 0); // type_idx 0
-    writeU32Le(&data, 28, 64); // offset 1
-    writeU32Le(&data, 32, 0); // type_idx 1
-    writeU32Le(&data, 36, 128); // offset 2
-    writeU32Le(&data, 40, 0); // type_idx 2
+/// Header, a text section of `code_len` bytes and a function section with `entries` of offset and type.
+fn buildFunctionAot(allocator: std.mem.Allocator, code_len: u32, entries: []const [2]u32) ![]u8 {
+    const len = 8 + 8 + @as(usize, code_len) + 8 + 4 + 8 * entries.len;
+    const data = try allocator.alloc(u8, len);
+    @memset(data, 0xc3);
+    writeU32Le(data, 0, types.aot_magic);
+    writeU32Le(data, 4, types.aot_version);
+    writeU32Le(data, 8, @backingInt(AotSectionType.text));
+    writeU32Le(data, 12, code_len);
+    var at: usize = 16 + code_len;
+    writeU32Le(data, at, @backingInt(AotSectionType.function));
+    writeU32Le(data, at + 4, @intCast(4 + 8 * entries.len));
+    writeU32Le(data, at + 8, @intCast(entries.len));
+    at += 12;
+    for (entries) |entry| {
+        writeU32Le(data, at, entry[0]);
+        writeU32Le(data, at + 4, entry[1]);
+        at += 8;
+    }
+    return data;
+}
 
+test "load: function section with offsets" {
     const allocator = std.testing.allocator;
-    const module = try load(&data, allocator);
+    const data = try buildFunctionAot(allocator, 192, &.{ .{ 0, 0 }, .{ 64, 0 }, .{ 128, 0 } });
+    defer allocator.free(data);
+    const module = try load(data, allocator);
     defer unload(&module, allocator);
 
     try std.testing.expectEqual(@as(u32, 3), module.func_count);
     try std.testing.expectEqual(@as(u32, 0), module.func_offsets[0]);
     try std.testing.expectEqual(@as(u32, 64), module.func_offsets[1]);
     try std.testing.expectEqual(@as(u32, 128), module.func_offsets[2]);
+}
+
+test "load: refuses a function outside the code or with a missing type" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { code_len: u32, entries: []const [2]u32, err: LoadError }{
+        .{ .code_len = 64, .entries = &.{ .{ 0, 0 }, .{ 65, 0 } }, .err = error.InvalidFunctionOffset },
+        .{ .code_len = 0, .entries = &.{.{ 1, 0 }}, .err = error.InvalidFunctionOffset },
+        .{ .code_len = 64, .entries = &.{.{ 0xffff_fff0, 0 }}, .err = error.InvalidFunctionOffset },
+        .{ .code_len = 64, .entries = &.{.{ 0, 1 }}, .err = error.InvalidTypeIndex },
+    };
+    for (cases) |case| {
+        const data = try buildFunctionAot(allocator, case.code_len, case.entries);
+        defer allocator.free(data);
+        try std.testing.expectError(case.err, load(data, allocator));
+    }
+    // The text that `file_loader` read elsewhere counts instead of the empty section,
+    // and a function without code may start at its end.
+    const data = try buildFunctionAot(allocator, 0, &.{ .{ 0, 0 }, .{ 32, 0 } });
+    defer allocator.free(data);
+    try std.testing.expectError(error.InvalidFunctionOffset, loadWithOptions(data, allocator, .{ .code_len = 31 }));
+    const module = try loadWithOptions(data, allocator, .{ .code_len = 32 });
+    unload(&module, allocator);
+}
+
+fn appendAotSection(data: *std.ArrayList(u8), allocator: std.mem.Allocator, id: AotSectionType, body: []const u8) !void {
+    var header: [8]u8 = undefined;
+    writeU32Le(&header, 0, @backingInt(id));
+    writeU32Le(&header, 4, @intCast(body.len));
+    try data.appendSlice(allocator, &header);
+    try data.appendSlice(allocator, body);
+}
+
+test "load: refuses a function reference to a function that the file does not have" {
+    const allocator = std.testing.allocator;
+    const function = try buildFunctionAot(allocator, 64, &.{.{ 0, 0 }});
+    defer allocator.free(function);
+    // A `funcref` global stores the function index plus 1. The `ref.func` targets come before
+    // the function section, so they can only be checked once all sections are read.
+    const cases = [_]struct { init: u64, target: u32, ok: bool }{
+        .{ .init = 1, .target = 0, .ok = true },
+        .{ .init = 2, .target = 0, .ok = false },
+        .{ .init = 0x1_0000_0001, .target = 0, .ok = false },
+        .{ .init = 1, .target = 1, .ok = false },
+    };
+    for (cases) |case| {
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(allocator);
+        try data.appendSlice(allocator, function[0..8]);
+        var targets: [8]u8 = undefined;
+        writeU32Le(&targets, 0, 1);
+        writeU32Le(&targets, 4, case.target);
+        try appendAotSection(&data, allocator, .funcref_targets, &targets);
+        try data.appendSlice(allocator, function[8..]);
+        var global: [14]u8 = undefined;
+        writeU32Le(&global, 0, 1);
+        global[4] = @backingInt(types.ValType.funcref);
+        global[5] = 0;
+        std.mem.writeInt(u64, global[6..14], case.init, .little);
+        try appendAotSection(&data, allocator, .global, &global);
+        if (case.ok) {
+            const module = try load(data.items, allocator);
+            unload(&module, allocator);
+        } else try std.testing.expectError(error.InvalidFunctionIndex, load(data.items, allocator));
+    }
 }
 
 test "load: export section round-trip" {

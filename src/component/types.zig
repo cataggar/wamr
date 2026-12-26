@@ -94,6 +94,17 @@ pub const StreamFutureInner = union(enum) {
     typeidx: u32,
 };
 
+/// The type index of the payload of a stream or future, unless it has none or a primitive one.
+pub fn payloadTypeIndex(vt: ValType) ?u32 {
+    return switch (vt) {
+        .stream, .future => |payload| switch (decodeStreamFutureInner(payload)) {
+            .typeidx => |index| index,
+            else => null,
+        },
+        else => null,
+    };
+}
+
 /// Decode a `ValType.stream` / `ValType.future` `u32` payload back to
 /// its semantic form.
 pub fn decodeStreamFutureInner(payload: u32) StreamFutureInner {
