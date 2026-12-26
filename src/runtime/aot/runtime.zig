@@ -4163,8 +4163,9 @@ pub fn mapCode(inst: *AotInstance) RuntimeError!void {
             }
         }
         if (inst.code_base) |code_base| {
+            // A function without code at the end gets its address when it is compiled.
             const offset = module.func_offsets[i];
-            func_addrs[import_count + i] = @intFromPtr(code_base) + offset;
+            if (offset < inst.code_size) func_addrs[import_count + i] = @intFromPtr(code_base) + offset;
         }
     }
 

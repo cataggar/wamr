@@ -739,7 +739,8 @@ test "emit: import section round-trip" {
         .{ .module_name = "wasi_snapshot_preview1", .field_name = "clock_time_get", .kind = .function, .func_type_idx = 1 },
         .{ .module_name = "env", .field_name = "shared_mem", .kind = .memory, .memory_min = 1, .memory_max = 8, .memory_shared = true },
     };
-    const data = try emit(allocator, &.{}, &.{}, &.{}, .{}, null, &import_entries, null, null, null, null, null, null, null, null, null);
+    const func_types = [_]FuncTypeEntry{ .{ .params = &.{}, .results = &.{} }, .{ .params = &.{}, .results = &.{} } };
+    const data = try emit(allocator, &.{}, &.{}, &.{}, .{}, null, &import_entries, null, null, null, null, &func_types, null, null, null, null);
     defer allocator.free(data);
 
     const module = try aot_loader.load(data, allocator);
@@ -910,6 +911,10 @@ test "#672: tag imports and declared tags round-trip" {
         .{ .type_idx = 0 },
         .{ .type_idx = 1 },
     };
+    const func_types = [_]FuncTypeEntry{
+        .{ .params = &.{@backingInt(types.ValType.i32)}, .results = &.{} },
+        .{ .params = &.{}, .results = &.{} },
+    };
 
     const data = try emit(
         allocator,
@@ -923,7 +928,7 @@ test "#672: tag imports and declared tags round-trip" {
         null,
         null,
         null,
-        null,
+        &func_types,
         null,
         &tag_entries,
         null,

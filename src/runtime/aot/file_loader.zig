@@ -438,6 +438,7 @@ fn loadOpenFile(
         return error.FileChanged;
     var module = try aot_loader.loadWithOptions(metadata.items, allocator, .{
         .borrow_data_segment_bytes = true,
+        .code_len = if (text_builder) |*builder| builder.bytes().len else 0,
     });
     errdefer aot_loader.unload(&module, allocator);
     module.text_section = null;
@@ -725,4 +726,20 @@ test "large authenticated and unauthenticated mappings execute" {
         defer loaded.deinit();
         try std.testing.expectEqual(@as(i32, 42), callTestCode(loaded.code.?));
     }
+}
+
+test "on-disk loader refuses a function that starts after the code" {
+    const allocator = std.testing.allocator;
+    const bytes = try testAot(allocator, 42);
+    defer allocator.free(bytes);
+    // The function section comes last: its only entry is the offset, then the type.
+    std.mem.writeInt(u32, bytes[bytes.len - 8 ..][0..4], 0x10_0000, .little);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "damaged.cwasm", .data = bytes });
+    try std.testing.expectError(
+        error.InvalidFunctionOffset,
+        loadFromDir(std.testing.io, tmp.dir, "damaged.cwasm", allocator, .{}),
+    );
+    try std.testing.expectError(error.InvalidFunctionOffset, aot_loader.load(bytes, allocator));
 }
