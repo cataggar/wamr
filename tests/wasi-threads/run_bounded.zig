@@ -61,11 +61,11 @@ fn sleepNs(ns: u64) void {
         const delay: std.os.windows.LARGE_INTEGER = -@as(i64, @intCast(hundred_ns));
         _ = std.os.windows.ntdll.NtDelayExecution(.FALSE, &delay);
     } else {
-        // macOS and other POSIX hosts: busy-yield in coarse steps. The
-        // watchdog is idle bookkeeping, so precision does not matter.
-        var spins: usize = 0;
-        while (spins < ns / (100 * std.time.ns_per_us)) : (spins += 1)
-            std.Thread.yield() catch {};
+        const ts: std.c.timespec = .{
+            .sec = @intCast(ns / std.time.ns_per_s),
+            .nsec = @intCast(ns % std.time.ns_per_s),
+        };
+        _ = std.c.nanosleep(&ts, null);
     }
 }
 
