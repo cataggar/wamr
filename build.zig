@@ -1019,6 +1019,16 @@ pub fn build(b: *std.Build) void {
             addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "parent-trap-spinning-child", 1, false, null);
             addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "trap-beats-late-exit", 1, false, null);
             addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "exit-beats-late-trap", 6, true, null);
+            // Cooperative threads of a component that do not end in the order in which
+            // they entered their core module.
+            const cooperative = b.addRunArtifact(wamrc);
+            cooperative.addArgs(&.{ "run", "-o" });
+            _ = cooperative.addOutputFileArg("thread-context.cwasm");
+            cooperative.addFileArg(b.path("tests/regressions/thread-context/run.wasm"));
+            @import("build/environment.zig").setPath(cooperative, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+            cooperative.step.dependOn(b.getInstallStep());
+            cooperative.expectExitCode(0);
+            aot_thread_spawn_step.dependOn(&cooperative.step);
             addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "missing-thread-start", 0, null, null);
             addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "wrong-thread-start-signature", 0, null, null);
             inline for (.{
