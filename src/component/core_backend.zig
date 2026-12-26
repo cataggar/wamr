@@ -235,6 +235,28 @@ pub fn trapCrossMemoryEnabled() bool {
     return trap_cross_memory_enabled;
 }
 
+/// The core instances, memories and tables that a component and its nested components make. As
+/// with Wasmtime's default limits for a store, each may be at most 10,000: a small component that
+/// instantiates a nested component several times on each of many levels would otherwise make
+/// exponentially many of them.
+pub const Counts = struct {
+    pub const limit = 10_000;
+
+    instances: usize = 0,
+    memories: usize = 0,
+    tables: usize = 0,
+
+    /// Count a core instance with the memories and tables it defines, before it is made.
+    pub fn add(counts: *Counts, memories: usize, tables: usize) error{InstanceLimitExceeded}!void {
+        counts.instances += 1;
+        counts.memories += memories;
+        counts.tables += tables;
+        const kind = if (counts.instances > limit) "instances" else if (counts.memories > limit) "memories" else if (counts.tables > limit) "tables" else return;
+        std.log.warn("[component] more than {d} core {s} in one component", .{ limit, kind });
+        return error.InstanceLimitExceeded;
+    }
+};
+
 /// Caller-supplied instantiation options.
 pub const Options = struct {
     precompiled_cores: []const PrecompiledCore = &.{},

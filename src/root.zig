@@ -293,6 +293,7 @@ test {
     _ = @import("compiler/ir/loop_exit_values.zig");
     _ = @import("compiler/ir/switch_copies.zig");
     _ = @import("compiler/ir/unused_locals.zig");
+    _ = @import("component/type_nesting.zig");
 }
 
 test "version string comes from build config" {
