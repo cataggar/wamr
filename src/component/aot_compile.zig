@@ -618,11 +618,13 @@ pub fn compileCoreWasmCached(
                 needs_trampoline.append(allocator, needs_tramp) catch return error.CoreCompileFailed;
             }
         }
+        const lazy_local_indices = indices.toOwnedSlice(allocator) catch return error.CoreCompileFailed;
+        errdefer allocator.free(lazy_local_indices);
         const out = cache_ctx.lazy_jit_out orelse unreachable; // checked above
         out.* = .{
             .ir_module = ir_module,
             .compile_allocator = allocator,
-            .lazy_local_indices = indices.toOwnedSlice(allocator) catch return error.CoreCompileFailed,
+            .lazy_local_indices = lazy_local_indices,
             .needs_trampoline = needs_trampoline.toOwnedSlice(allocator) catch return error.CoreCompileFailed,
             .target_arch = opts.target_arch,
             .optimize = opts.optimize,
@@ -1405,10 +1407,6 @@ pub fn precompileComponentInMemory(
     return precompileComponentInMemoryCached(allocator, component_bytes, opts, null);
 }
 
-/// `precompileComponentInMemory` with an optional on-disk `.cwasm` cache
-/// (#1141): each core is looked up by content key before compiling and
-/// published after a miss. Lazy-JIT cores bypass the cache because their
-/// retained IR sidecar cannot be persisted.
 /// `opts` without what may not outlive the call and what does not change the code.
 fn sidecarOptions(opts: PrecompileOptions) PrecompileOptions {
     var copy = opts;
@@ -1426,6 +1424,10 @@ fn sidecarOptions(opts: PrecompileOptions) PrecompileOptions {
     return copy;
 }
 
+/// `precompileComponentInMemory` with an optional on-disk `.cwasm` cache
+/// (#1141): each core is looked up by content key before compiling and
+/// published after a miss. Lazy-JIT cores bypass the cache because their
+/// retained IR sidecar cannot be persisted.
 pub fn precompileComponentInMemoryCached(
     allocator: std.mem.Allocator,
     component_bytes: []const u8,
