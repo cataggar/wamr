@@ -176,9 +176,6 @@ test "compiled immutable funcref globals retain the exporting core instance" {
 test "two instances of one precompiled core retain distinct function owners" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     for (modes) |mode| {
-        // Reusing one lazy sidecar for repeated instances is covered by the
-        // separate lazy-JIT table/sidecar change.
-        if (std.mem.eql(u8, mode.name, "lazy")) continue;
         errdefer std.debug.print("mode {s}\n", .{mode.name});
         var fixture = try component_fixture.Fixture.init(
             @embedFile("shared_tables_repeated_core"),

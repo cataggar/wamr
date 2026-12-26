@@ -388,8 +388,6 @@ test "a component cannot pass on an invalid value" {
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
         const options = if (mode) |m| m.options else null;
-        // A lazily compiled module can only have one instance, and this one has two.
-        if (options != null and options.?.lazy_jit) continue;
         var fixture = try Fixture.load(@embedFile("cross_core_trap_values"), options);
         defer fixture.deinit();
         try fixture.inst.linkImports(providers);
@@ -761,8 +759,6 @@ test "numbers of every width keep their value" {
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         const mode_name = if (mode) |m| m.name else "interpreter";
         const options = if (mode) |m| m.options else null;
-        // A lazily compiled module can only have one instance, and $C has two.
-        if (options != null and options.?.lazy_jit) continue;
         var fixture = try Fixture.load(@embedFile("cross_core_trap_numbers"), options);
         defer fixture.deinit();
         try fixture.inst.linkImports(providers);
@@ -839,8 +835,6 @@ test "a host function whose result has another kind than its type traps" {
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
         const options = if (mode) |m| m.options else null;
-        // A lazily compiled module can only have one instance, and $C has two.
-        if (options != null and options.?.lazy_jit) continue;
         // A `u32` for a `u64`, and an `f32` in a `tuple<f64>`.
         for ([_][]const u8{ "t:c/host/mix-word", "t:c/host/boxed" }) |name| {
             errdefer std.debug.print("{s}\n", .{name});
@@ -963,8 +957,6 @@ test "a component can only pass on the handles that it has" {
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         const mode_name = if (mode) |m| m.name else "interpreter";
         const options = if (mode) |m| m.options else null;
-        // A lazily compiled module can only have one instance, and this one has several.
-        if (options != null and options.?.lazy_jit) continue;
         for ([_][]const u8{ "t:c/host", "t:c/component" }) |provider| {
             var lines = std.mem.tokenizeAny(u8, @embedFile("cross_core_trap_resources_table"), "\r\n");
             while (lines.next()) |line| {
@@ -1097,8 +1089,6 @@ test "a component gets results before their post-return function frees them" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
-        // A lazily compiled module can only have one instance, and this one has two.
-        if (mode != null and mode.?.options.lazy_jit) continue;
         // The second three went through a component in between.
         for ([_][]const u8{ "text", "texts", "maybe", "t:c/relayed/text", "t:c/relayed/texts", "t:c/relayed/maybe" }) |name| {
             errdefer std.debug.print("export {s}\n", .{name});

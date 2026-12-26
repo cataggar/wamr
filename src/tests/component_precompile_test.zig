@@ -374,6 +374,33 @@ test "#889: precompileComponentInMemory lazy-JIT attaches for a single-core comp
     try std.testing.expectEqual(@intFromPtr(compiled_addr), @intFromPtr(ai.lazy_jit.compiled[0].?.addr));
 }
 
+test "tables and references reach deferred functions, also of a second instance" {
+    if (comptime !config.lazy_jit) return error.SkipZigTest;
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const bytes = @embedFile("lazy_jit_tables");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const component = try wamr.component_loader.load(bytes, arena.allocator());
+
+    // A new instance for each export, so that its call is the first one.
+    for (component.exports) |exported| {
+        errdefer std.debug.print("export {s}\n", .{exported.name});
+        var in_mem = try component_aot_compile.precompileComponentInMemory(allocator, bytes, .{ .pass_preset = .fast, .lazy_jit = true });
+        defer in_mem.deinit();
+        var options = in_mem.instantiationOptions();
+        options.aot_only = true;
+        const inst = try instance.instantiateWithOptions(&component, allocator, options);
+        defer inst.deinit();
+        try inst.linkImports(.empty);
+        for (0..2) |_| {
+            var results: [1]wamr.canonical_abi.InterfaceValue = undefined;
+            try wamr.component_executor.callComponentFunc(inst, exported.name, &.{}, &results, allocator);
+            try std.testing.expectEqual(7, results[0].u32);
+        }
+    }
+}
+
 test "regression: a failing setupLazyJit still consumes the sidecar exactly once (no double free/leak)" {
     if (comptime !config.lazy_jit) return error.SkipZigTest;
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;

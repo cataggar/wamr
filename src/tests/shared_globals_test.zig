@@ -40,10 +40,8 @@ test "core modules, the interpreter and the host share the value of a global" {
             errdefer std.debug.print("export {s}\n", .{name});
             try std.testing.expectEqual(0, try fixture.call(name));
         }
-        // The interpreter does not record which instance a function in a global belongs to. The
-        // lazy JIT does not compile a function that only the initial value of a global refers to.
-        const has_functions = if (mode.options) |options| !options.lazy_jit else false;
-        if (has_functions) try std.testing.expectEqual(0, try fixture.call("function"));
+        // The interpreter does not record which instance a function in a global belongs to.
+        if (mode.options != null) try std.testing.expectEqual(0, try fixture.call("function"));
         // A trap does not take back what was stored before it.
         try std.testing.expectEqual(-20, word(fixture.inst).*);
         try std.testing.expect(std.meta.isError(fixture.call("trap")));
