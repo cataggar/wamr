@@ -4174,7 +4174,8 @@ fn resolveAotImportedTableOverrides(
     if (imported_tables.len == 0) return &.{};
 
     const overrides = try allocator.alloc(?*core_types.TableInstance, imported_tables.len);
-    errdefer allocator.free(overrides);
+    var returned = false;
+    defer if (!returned) allocator.free(overrides);
 
     for (imported_tables, 0..) |imp_tbl, i| {
         const source_inst_idx: u32 = arg_blk: {
@@ -4206,6 +4207,7 @@ fn resolveAotImportedTableOverrides(
         };
     }
 
+    returned = true;
     return overrides;
 }
 
@@ -4247,7 +4249,8 @@ fn resolveAotImportedMemoryOverrides(
     if (imported_memories.len == 0) return &.{};
 
     const overrides = try allocator.alloc(?*core_types.MemoryInstance, imported_memories.len);
-    errdefer allocator.free(overrides);
+    var returned = false;
+    defer if (!returned) allocator.free(overrides);
 
     for (imported_memories, 0..) |imp_mem, i| {
         const source_inst_idx: u32 = arg_blk: {
@@ -4279,6 +4282,7 @@ fn resolveAotImportedMemoryOverrides(
         };
     }
 
+    returned = true;
     return overrides;
 }
 
@@ -4320,7 +4324,8 @@ fn resolveAotImportedGlobalOverrides(
     if (imported_globals.len == 0) return &.{};
 
     const overrides = try allocator.alloc(?*core_types.GlobalInstance, imported_globals.len);
-    errdefer allocator.free(overrides);
+    var returned = false;
+    defer if (!returned) allocator.free(overrides);
 
     for (imported_globals, 0..) |imp_global, i| {
         const source_inst_idx: u32 = arg_blk: {
@@ -4353,6 +4358,7 @@ fn resolveAotImportedGlobalOverrides(
         overrides[i] = global;
     }
 
+    returned = true;
     return overrides;
 }
 
@@ -4395,7 +4401,8 @@ fn resolveAotImportedTagOverrides(
     if (imported_tags.len == 0) return &.{};
 
     const overrides = try allocator.alloc(?*core_types.TagInstance, imported_tags.len);
-    errdefer allocator.free(overrides);
+    var returned = false;
+    defer if (!returned) allocator.free(overrides);
 
     for (imported_tags, 0..) |imp_tag, i| {
         const source_inst_idx: u32 = arg_blk: {
@@ -4409,7 +4416,24 @@ fn resolveAotImportedTagOverrides(
         overrides[i] = resolveCoreInstanceTagExport(cis[source_inst_idx], imp_tag.name) orelse return null;
     }
 
+    returned = true;
     return overrides;
+}
+
+test "failed resolution of imported overrides frees its slice" {
+    const a = std.testing.allocator;
+    const module: aot_loader.AotModule = .{
+        .imported_tables = &.{.{ .module_name = "missing", .name = "x", .elem_type = .funcref, .min = 0, .max = null }},
+        .imported_memories = &.{.{ .module_name = "missing", .name = "x", .min = 0, .max = null }},
+        .imported_globals = &.{.{ .module_name = "missing", .name = "x", .val_type = .i32, .mutable = false }},
+        .imported_tags = &.{.{ .module_name = "missing", .name = "x", .type_idx = 0 }},
+    };
+    const component = std.mem.zeroInit(ctypes.Component, .{});
+    var inst: ComponentInstance = undefined;
+    try std.testing.expect(try resolveAotImportedTableOverrides(a, &inst, &component, &.{}, 0, &.{}, 0, &module) == null);
+    try std.testing.expect(try resolveAotImportedMemoryOverrides(a, &inst, &component, &.{}, 0, &.{}, 0, &module) == null);
+    try std.testing.expect(try resolveAotImportedGlobalOverrides(a, &inst, &component, &.{}, 0, &.{}, 0, &module) == null);
+    try std.testing.expect(try resolveAotImportedTagOverrides(a, &.{}, 0, &.{}, &module) == null);
 }
 
 /// Lazily allocate the component-instance trampoline pool used to hand

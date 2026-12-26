@@ -5,6 +5,7 @@
 //! lane vectors via @bitCast for operations.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../common/types.zig");
 const ExecEnv = @import("../common/exec_env.zig").ExecEnv;
 const leb128 = @import("../../shared/utils/leb128.zig");
@@ -1151,7 +1152,9 @@ fn f32x4Ternary(env: *ExecEnv, comptime negate: bool) SimdError!void {
     const a: F32x4 = @bitCast(try popV128(env));
     var result: F32x4 = undefined;
     inline for (0..4) |i| {
-        if (negate)
+        if (builtin.cpu.arch == .aarch64)
+            result[i] = canonF32(@mulAdd(f32, if (negate) -a[i] else a[i], b[i], c[i]))
+        else if (negate)
             result[i] = canonF32(-a[i] * b[i] + c[i])
         else
             result[i] = canonF32(a[i] * b[i] + c[i]);
@@ -1165,7 +1168,9 @@ fn f64x2Ternary(env: *ExecEnv, comptime negate: bool) SimdError!void {
     const a: F64x2 = @bitCast(try popV128(env));
     var result: F64x2 = undefined;
     inline for (0..2) |i| {
-        if (negate)
+        if (builtin.cpu.arch == .aarch64)
+            result[i] = canonF64(@mulAdd(f64, if (negate) -a[i] else a[i], b[i], c[i]))
+        else if (negate)
             result[i] = canonF64(-a[i] * b[i] + c[i])
         else
             result[i] = canonF64(a[i] * b[i] + c[i]);

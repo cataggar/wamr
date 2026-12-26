@@ -226,6 +226,18 @@ const ActionOutcome = union(enum) {
     skipped: []const u8,
 };
 
+/// The module that a command names, or the current one if it names none. A
+/// named module that could not be loaded gives null, so the command is skipped.
+fn resolveActionModule(
+    comptime T: type,
+    module_name: ?[]const u8,
+    named: *const std.StringHashMap(T),
+    current: ?T,
+) ?T {
+    if (module_name) |name| return named.get(name);
+    return current;
+}
+
 /// Execute a bare `action` command (invoke without expected results).
 /// Returns a pass on successful invocation, fail on a call error, and a
 /// tagged skip when the shape is outside the current AOT envelope.
@@ -236,10 +248,7 @@ fn handleBareAction(
     allocator: std.mem.Allocator,
 ) ActionOutcome {
     const action = cmd.action orelse return .{ .skipped = "no_action" };
-    const resolved: ?*aot_harness.Harness = if (action.module) |mod_name|
-        (named.get(mod_name) orelse current)
-    else
-        current;
+    const resolved = resolveActionModule(*aot_harness.Harness, action.module, named, current);
     const h = resolved orelse return .{ .skipped = "no_module" };
 
     if (std.mem.eql(u8, action.type, "get")) {
@@ -1196,9 +1205,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             };
             // If a named module is specified in the register command, look it up
-            const target_inst = if (cmd.name) |mod_name| blk: {
-                break :blk named_instances.get(mod_name) orelse current_instance;
-            } else current_instance;
+            const target_inst = resolveActionModule(wamr.Instance, cmd.name, &named_instances, current_instance);
             if (target_inst) |inst| {
                 const name_copy = allocator.dupe(u8, reg_name) catch {
                     result.skipped += 1;
@@ -1259,10 +1266,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
 
             // Handle "get" actions (global.get by export name)
             if (std.mem.eql(u8, action.type, "get")) {
-                const resolved_get_inst = if (action.module) |mod_name|
-                    named_instances.get(mod_name) orelse current_instance
-                else
-                    current_instance;
+                const resolved_get_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
                 const get_inst = resolved_get_inst orelse {
                     result.skipped += 1;
                     continue;
@@ -1299,10 +1303,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
             }
 
             // Resolve instance: use action.module if specified, else current
-            const resolved_inst = if (action.module) |mod_name|
-                named_instances.get(mod_name) orelse current_instance
-            else
-                current_instance;
+            const resolved_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -1397,10 +1398,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
             }
 
             // Resolve instance: use action.module if specified, else current
-            const resolved_trap_inst = if (action.module) |mod_name|
-                named_instances.get(mod_name) orelse current_instance
-            else
-                current_instance;
+            const resolved_trap_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_trap_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -1645,7 +1643,8 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             }
 
-            var inst = current_instance orelse {
+            const resolved_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
+            var inst = resolved_inst orelse {
                 result.skipped += 1;
                 continue;
             };
@@ -1678,10 +1677,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             }
             // Resolve instance: use action.module if specified, else current
-            const resolved_action_inst = if (action.module) |mod_name|
-                named_instances.get(mod_name) orelse current_instance
-            else
-                current_instance;
+            const resolved_action_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_action_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -2006,10 +2002,12 @@ fn runSpecTestFileAot(
                 result.skipped += 1;
                 continue;
             };
-            const resolved_h: ?*aot_harness.Harness = if (action.module) |mod_name|
-                (named_harnesses.get(mod_name) orelse current)
-            else
-                current;
+            const resolved_h = resolveActionModule(
+                *aot_harness.Harness,
+                action.module,
+                &named_harnesses,
+                current,
+            );
             const h = resolved_h orelse {
                 recordSkip("no_module");
                 result.skipped += 1;
@@ -2217,10 +2215,12 @@ fn runSpecTestFileAot(
                 result.skipped += 1;
                 continue;
             };
-            const resolved_trap_h: ?*aot_harness.Harness = if (action_pre.module) |mod_name|
-                (named_harnesses.get(mod_name) orelse current)
-            else
-                current;
+            const resolved_trap_h = resolveActionModule(
+                *aot_harness.Harness,
+                action_pre.module,
+                &named_harnesses,
+                current,
+            );
             const h = resolved_trap_h orelse {
                 recordSkip("no_module");
                 result.skipped += 1;

@@ -269,7 +269,7 @@ fn convertScript(allocator: std.mem.Allocator, source: []const u8, base_name: []
                         const fn2 = try std.fmt.allocPrint(allocator, "{s}.{d}.wasm", .{ base_name, module_idx });
                         defer allocator.free(fn2);
                         if (inst_name) |iname| {
-                            try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\",\"name\":\"{s}\"}}", .{ line_num, fn2, iname });
+                            try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\",\"name\":\"{s}\"}}", .{ line_num, fn2, std.mem.trimStart(u8, iname, "$") });
                         } else {
                             try w.print("{{\"type\":\"module\",\"line\":{d},\"filename\":\"{s}\"}}", .{ line_num, fn2 });
                         }
@@ -585,7 +585,7 @@ fn writeRegister(w: anytype, text: []const u8, line: u32) !void {
     }
     // Check for $name after the quoted string
     if (findDollarName(text)) |mod_name| {
-        try w.print(",\"name\":\"{s}\"", .{mod_name});
+        try w.print(",\"name\":\"{s}\"", .{std.mem.trimStart(u8, mod_name, "$")});
     }
     try w.writeByte('}');
 }
@@ -1494,4 +1494,39 @@ test "parseWatNanF32" {
     try testing.expectEqual(@as(u32, 0xFFC00000), parseWatNanF32("-nan").?);
     try testing.expect(parseWatNanF32("42") == null);
     try testing.expect(parseWatNanF32("0x7fc00000") == null);
+}
+
+test "AOT actions do not fall back from a named module to the current module" {
+    if (!@import("aot_harness.zig").can_exec_aot) return error.SkipZigTest;
+    const script =
+        \\(module $unsupported
+        \\  (type $a (array i32))
+        \\  (func (export "value") (result i32)
+        \\    (array.len (array.new_default $a (i32.const 1)))))
+        \\(module $current
+        \\  (func (export "value") (result i32) (i32.const 2)))
+        \\(assert_return (invoke $unsupported "value") (i32.const 1))
+    ;
+    const result = runMode(testing.allocator, script, "named-compile-failure", testing.io, .aot);
+    try testing.expectEqual(@as(u32, 0), result.failed);
+    try testing.expectEqual(@as(u32, 2), result.skipped);
+}
+
+test "interpreter actions do not fall back from a named module to the current module" {
+    const script =
+        \\(module $broken
+        \\  (func (export "value") (result i32) (i32.const 1))
+        \\  (func $start unreachable)
+        \\  (start $start))
+        \\(module $current
+        \\  (func (export "value") (result i32) (i32.const 2))
+        \\  (func $loop (export "loop") (call $loop)))
+        \\(assert_return (invoke $broken "value") (i32.const 1))
+        \\(assert_exhaustion (invoke $broken "loop") "call stack exhausted")
+        \\(assert_return (invoke $current "value") (i32.const 2))
+    ;
+    const result = runMode(testing.allocator, script, "named-start-trap", testing.io, .interp);
+    try testing.expectEqual(@as(u32, 0), result.failed);
+    try testing.expectEqual(@as(u32, 3), result.skipped);
+    try testing.expectEqual(@as(u32, 2), result.passed);
 }
