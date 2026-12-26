@@ -324,11 +324,104 @@ pub const ComponentTypeDecl = struct {
     }
 };
 
+/// A type index space that outer aliases can reach: a component, or an instance type that a
+/// scope declares.
+pub const TypeScope = struct {
+    parent: ?*const TypeScope,
+    body: union(enum) { component: *const Component, instance: InstanceTypeDecl },
+
+    pub const Found = struct { def: TypeDef, scope: *const TypeScope };
+
+    /// The definition of type `idx` and the scope that declares it, following outer aliases.
+    /// Null when that cannot be proved, as for an imported type or an alias of an export, or when
+    /// `budget` (declarations and aliases to look at) runs out.
+    pub fn typeAt(self: *const TypeScope, idx: u32, budget: *u32) ?Found {
+        switch (self.body) {
+            .component => |c| {
+                if (c.type_indexspace.len == 0)
+                    return if (idx < c.types.len) .{ .def = c.types[idx], .scope = self } else null;
+                if (idx >= c.type_indexspace.len) return null;
+                if (c.type_indexspace[idx]) |local|
+                    return if (local < c.types.len) .{ .def = c.types[local], .scope = self } else null;
+                for (c.alias_type_slot, 0..) |slot, ai| {
+                    if (!spend(budget)) return null;
+                    if ((slot orelse continue) == idx and ai < c.aliases.len) return self.outer(c.aliases[ai], idx, budget);
+                }
+                return null;
+            },
+            .instance => |it| {
+                var n: u32 = 0;
+                for (it.decls) |decl| {
+                    if (!spend(budget)) return null;
+                    switch (decl) {
+                        .type => |def| if (n == idx) return .{ .def = def, .scope = self },
+                        .alias => |alias| switch (alias) {
+                            inline else => |a| if (a.sort != .type) continue else if (n == idx) return self.outer(alias, idx, budget),
+                        },
+                        .@"export" => |e| if (e.desc != .type) continue else if (n == idx) return null,
+                        else => continue,
+                    }
+                    n += 1;
+                }
+                return null;
+            },
+        }
+    }
+
+    fn outer(self: *const TypeScope, alias: Alias, slot: u32, budget: *u32) ?Found {
+        const o = switch (alias) {
+            .outer => |o| o,
+            .instance_export => return null,
+        };
+        // An alias of its own scope can only name an earlier slot.
+        if (o.outer_count == 0 and o.idx >= slot) return null;
+        var scope = self;
+        for (0..o.outer_count) |_| scope = scope.parent orelse return null;
+        return scope.typeAt(o.idx, budget);
+    }
+};
+
+fn spend(budget: *u32) bool {
+    if (budget.* == 0) return false;
+    budget.* -= 1;
+    return true;
+}
+
 /// Declares the shape of an instance type.
 ///
 /// Like `ComponentTypeDecl` but without import decls.
 pub const InstanceTypeDecl = struct {
     decls: []const Decl,
+
+    /// Whether the instance has nothing that exists at run time. A function or a resource of its
+    /// own does, also in an exported instance. `parent` is the scope that declares the type.
+    /// False also when `budget` runs out: types can refer to each other very many times.
+    pub fn hasOnlyTypes(self: InstanceTypeDecl, parent: ?*const TypeScope, budget: *u32) bool {
+        return self.onlyTypes(parent, budget, 0);
+    }
+
+    fn onlyTypes(self: InstanceTypeDecl, parent: ?*const TypeScope, budget: *u32, depth: u32) bool {
+        // An invalid component can name a type inside its own declaration.
+        if (depth == 100) return false;
+        const scope: TypeScope = .{ .parent = parent, .body = .{ .instance = self } };
+        for (self.decls) |decl| {
+            if (!spend(budget)) return false;
+            switch (decl) {
+                // Only an invalid component defines a resource in an instance type.
+                .type => |def| if (def == .resource) return false,
+                .@"export" => |e| switch (e.desc) {
+                    .type => |bound| if (bound == .sub_resource) return false,
+                    .instance => |idx| {
+                        const found = scope.typeAt(idx, budget) orelse return false;
+                        if (found.def != .instance or !found.def.instance.onlyTypes(found.scope, budget, depth + 1)) return false;
+                    },
+                    else => return false,
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
 
     pub fn exportCount(self: InstanceTypeDecl) usize {
         var n: usize = 0;

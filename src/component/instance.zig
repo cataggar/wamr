@@ -1918,14 +1918,30 @@ pub const ComponentInstance = struct {
         }
     }
 
-    /// Kind-classify a top-level component import. Pure-type imports (those
-    /// whose sole purpose is to introduce a type index) do not need a runtime
-    /// binding; every other kind must be satisfied by `linkImports`.
-    fn importIsRuntime(imp: ctypes.ImportDecl) bool {
-        return switch (imp.desc) {
-            .type => false,
-            .module, .func, .value, .component, .instance => true,
-        };
+    /// Types and interfaces that have only types (`hasOnlyTypes`) need no binding. `inst` is the
+    /// instance whose component declares `imp`.
+    fn importIsRuntime(inst: *const ComponentInstance, imp: ctypes.ImportDecl) bool {
+        if (imp.desc != .instance) return imp.desc != .type;
+        // Outer aliases reach the types of the components that define this one. Those are the
+        // parents as long as each parent defines the component of its child. An alias that
+        // reaches further than `scopes` needs a binding.
+        var scopes: [101]ctypes.TypeScope = undefined;
+        var n: usize = 0;
+        var it: ?*const ComponentInstance = inst;
+        while (it) |scope_inst| : (it = scope_inst.parent) {
+            scopes[n] = .{ .parent = null, .body = .{ .component = scope_inst.component } };
+            if (n > 0) scopes[n - 1].parent = &scopes[n];
+            n += 1;
+            const parent = scope_inst.parent orelse break;
+            if (n == scopes.len) break;
+            for (parent.component.components) |defined| {
+                if (defined == scope_inst.component) break;
+            } else break;
+        }
+        // Types can refer to each other very many times; past this, the import needs a binding.
+        var budget: u32 = 10_000;
+        const found = scopes[0].typeAt(imp.desc.instance, &budget) orelse return true;
+        return found.def != .instance or !found.def.instance.hasOnlyTypes(found.scope, &budget);
     }
 
     /// Validate that `binding` is compatible with `imp.desc`'s kind. Returns
@@ -1942,11 +1958,10 @@ pub const ComponentInstance = struct {
 
     /// Link imports against a set of provided bindings.
     ///
-    /// Every runtime (non-type-only) top-level import must have a provider;
-    /// missing ones fail with `error.MissingImport`. Kind mismatches (e.g.
-    /// binding a `host_func` to an instance-typed import) fail with
-    /// `error.ImportKindMismatch`. Pure `.type` imports are satisfied by the
-    /// type system and require no runtime binding.
+    /// Every runtime top-level import must have a provider; missing ones fail
+    /// with `error.MissingImport`. Kind mismatches fail with
+    /// `error.ImportKindMismatch`. Types and type-only interfaces need no
+    /// runtime binding.
     ///
     /// Side effect: after binding, this drains `pending_core_starts` and
     /// runs each deferred core-module `(start ...)` directive in original
@@ -1999,7 +2014,7 @@ pub const ComponentInstance = struct {
                 if (!importKindMatches(imp, binding)) return error.ImportKindMismatch;
                 self.imports.put(self.allocator, imp.name, binding) catch
                     return error.OutOfMemory;
-            } else if (importIsRuntime(imp)) {
+            } else if (importIsRuntime(self, imp)) {
                 return error.MissingImport;
             }
         }
@@ -2081,14 +2096,16 @@ pub const ComponentInstance = struct {
         defer providers.deinit(self.allocator);
 
         for (subcomp.imports) |child_imp| {
-            const arg = findInstantiateArg(ie.args, child_imp.name);
-            if (arg == null) {
-                // No matching `with` arg. Type imports are non-runtime
-                // and need no binding; everything else is required.
-                if (importIsRuntime(child_imp)) return error.SubComponentLinkFailed;
+            const arg = findInstantiateArg(ie.args, child_imp.name) orelse {
+                if (child_imp.desc != .type) return error.SubComponentLinkFailed;
+                continue;
+            };
+            // A type-only interface needs no binding, so none is looked for.
+            if (child_imp.desc == .instance and !importIsRuntime(child, child_imp)) {
+                if (arg.sort_idx.sort != .instance) return error.SubComponentLinkFailed;
                 continue;
             }
-            const binding = self.resolveSubComponentArg(child, child_imp, arg.?) catch |e| {
+            const binding = self.resolveSubComponentArg(child, child_imp, arg) catch |e| {
                 return e;
             };
             providers.put(self.allocator, child_imp.name, binding) catch
@@ -5833,11 +5850,13 @@ test "linkImports: host_instance binding satisfies instance import" {
     try std.testing.expectEqual(&host, resolved.host_instance);
 }
 
-test "linkImports: type import needs no binding" {
+test "linkImports: type-only instance import needs no binding" {
     const allocator = std.testing.allocator;
 
-    const imports = [_]ctypes.ImportDecl{
-        .{ .name = "T", .desc = .{ .type = .sub_resource } },
+    const fields = [_]ctypes.Field{.{ .name = "value", .type = .u32 }};
+    const decls = [_]ctypes.Decl{
+        .{ .type = .{ .record = .{ .fields = &fields } } },
+        .{ .@"export" = .{ .name = "record", .desc = .{ .type = .{ .eq = 0 } } } },
     };
     const component = ctypes.Component{
         .core_modules = &.{},
@@ -5846,18 +5865,21 @@ test "linkImports: type import needs no binding" {
         .components = &.{},
         .instances = &.{},
         .aliases = &.{},
-        .types = &.{},
+        .types = &.{.{ .instance = .{ .decls = &decls } }},
         .canons = &.{},
-        .imports = &imports,
+        .imports = &.{
+            .{ .name = "type", .desc = .{ .type = .sub_resource } },
+            .{ .name = "types", .desc = .{ .instance = 0 } },
+        },
         .exports = &.{},
     };
-
     const inst = try instantiate(&component, allocator);
     defer inst.deinit();
+    try inst.linkImports(.empty);
+}
 
-    var providers: std.StringHashMapUnmanaged(ImportBinding) = .{};
-    defer providers.deinit(allocator);
-    try inst.linkImports(providers); // no error despite empty providers
+test {
+    _ = @import("type_only_imports_test.zig");
 }
 
 test "ComponentInstance: resource tables are lazy and keyed by typeidx" {

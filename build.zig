@@ -2305,6 +2305,18 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // Imports of interfaces that have only types need no provider.
+    if (aot_trampoline_pool_target) {
+        const run = b.addRunArtifact(wamrc);
+        run.addArgs(&.{ "run", "-o" });
+        _ = run.addOutputFileArg("type-only-import.cwasm");
+        run.addFileArg(b.path("tests/regressions/type-only-import/run.wasm"));
+        @import("build/environment.zig").setPath(run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+        run.step.dependOn(b.getInstallStep());
+        run.expectExitCode(0);
+        test_step.dependOn(&run.step);
+    }
+
     // #1008 regression: a bad unsigned /10 reciprocal made wasi-libc's
     // decimal formatter emit invalid bytes for large values.
     const aot_magic_u32_step = b.step(
