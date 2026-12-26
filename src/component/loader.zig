@@ -27,6 +27,7 @@ pub const LoadError = error{
     Overflow,
     InvalidUtf8,
     TypeNestingTooDeep,
+    TypeTooLarge,
     ComponentNestingTooDeep,
 };
 
@@ -120,19 +121,29 @@ const max_component_nesting = 100; // each level is a frame of `loadNested`, whi
 
 /// Load a WebAssembly Component from binary data.
 pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Component {
+    var checks: type_nesting.Checks = .init(allocator);
+    defer checks.deinit();
     var component: ctypes.Component = undefined;
-    try loadNested(&component, data, allocator, 0);
+    _ = try loadNested(&component, data, allocator, 0, &checks);
     return component;
 }
 
-fn loadNested(component: *ctypes.Component, data: []const u8, allocator: std.mem.Allocator, nesting: u32) LoadError!void {
+/// The types of a component are checked after its nested components, whose exports they can use.
+fn loadNested(component: *ctypes.Component, data: []const u8, allocator: std.mem.Allocator, nesting: u32, checks: *type_nesting.Checks) LoadError!type_nesting.Checked {
     var nested: std.ArrayListUnmanaged([]const u8) = .empty;
     defer nested.deinit(allocator);
-    component.* = try loadOne(data, allocator, nesting, &nested);
-    for (component.components, nested.items) |child, child_data| try loadNested(child, child_data, allocator, nesting + 1);
+    var sources: type_nesting.Sources = .{};
+    defer sources.deinit(allocator);
+    component.* = try loadOne(data, allocator, nesting, &nested, &sources);
+    const children = try allocator.alloc(type_nesting.Checked, nested.items.len);
+    defer allocator.free(children);
+    for (component.components, nested.items, children) |child, child_data, *checked| checked.* = try loadNested(child, child_data, allocator, nesting + 1, checks);
+    const checked = try type_nesting.check(checks, component, sources.types.items, sources.marks.items, children);
+    component.resource_ids = try resource_types.collect(allocator, sources.types.items, component);
+    return checked;
 }
 
-fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested: *std.ArrayListUnmanaged([]const u8)) LoadError!ctypes.Component {
+fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested: *std.ArrayListUnmanaged([]const u8), sources: *type_nesting.Sources) LoadError!ctypes.Component {
     var reader = BinaryReader{ .data = data };
 
     // Validate preamble
@@ -159,7 +170,6 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
     // target type def we don't materialize. Required to resolve real
     // wasm32-wasip2 components where types and aliases interleave.
     var type_indexspace: std.ArrayListUnmanaged(?u32) = .empty;
-    var type_sources: std.ArrayListUnmanaged(resource_types.Source) = .empty;
     // Core-func index space contributors in binary declaration order.
     // Each canon that produces a core func and each `core(.func)` alias
     // appends one entry as it is parsed.
@@ -235,7 +245,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     if (sort == .type) {
                         try alias_type_slot.append(allocator, @intCast(type_indexspace.items.len));
                         try type_indexspace.append(allocator, null);
-                        try type_sources.append(allocator, .{ .alias = local_idx });
+                        try sources.types.append(allocator, .{ .alias = local_idx });
                     } else {
                         try alias_type_slot.append(allocator, null);
                     }
@@ -260,7 +270,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const local_idx: u32 = @intCast(type_defs.items.len);
                     try type_defs.append(allocator, try parseTypeDef(&reader, allocator));
                     try type_indexspace.append(allocator, local_idx);
-                    try type_sources.append(allocator, .{ .type = local_idx });
+                    try sources.types.append(allocator, .{ .type = local_idx });
                 }
             },
             .canon => {
@@ -300,7 +310,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     try imports.append(allocator, imp);
                     if (imp.desc == .type) {
                         try type_indexspace.append(allocator, null);
-                        try type_sources.append(allocator, .{ .import = local_idx });
+                        try sources.types.append(allocator, .{ .import = local_idx });
                     }
                     // Instance-typed imports contribute to the
                     // component-instance index space (issue #355).
@@ -324,7 +334,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                         .type => {
                             if (si.idx >= type_indexspace.items.len) return error.InvalidEncoding;
                             try type_indexspace.append(allocator, null); // see below
-                            try type_sources.append(allocator, .{ .@"export" = local_idx });
+                            try sources.types.append(allocator, .{ .@"export" = local_idx });
                         },
                         else => {},
                     };
@@ -333,6 +343,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
         }
         // Every parser above must consume exactly `section_size` bytes, or the next header is misread.
         if (reader.pos != section_start + section_size) return error.InvalidSectionSize;
+        try sources.marks.append(allocator, .{ .types = type_defs.items.len, .imports = imports.items.len, .aliases = aliases.items.len, .canons = canons.items.len, .instances = instances.items.len, .core_instances = core_instances.items.len, .exports = exports.items.len, .components = components.items.len });
     }
 
     // Resolve type aliases against the types of imported instances. A component
@@ -348,12 +359,12 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
         &type_indexspace,
     );
 
-    for (type_sources.items, 0..) |source, slot| if (source == .@"export") {
+    for (sources.types.items, 0..) |source, slot| if (source == .@"export") {
         type_indexspace.items[slot] = type_indexspace.items[exports.items[source.@"export"].sort_idx.?.idx];
     };
     try validateMapTypeDefs(type_defs.items, type_indexspace.items, allocator, 0);
 
-    var component: ctypes.Component = .{
+    return .{
         .core_modules = try core_modules.toOwnedSlice(allocator),
         .core_instances = try core_instances.toOwnedSlice(allocator),
         .core_types = try core_type_defs.toOwnedSlice(allocator),
@@ -370,9 +381,6 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
         .comp_instance_indexspace = try comp_instance_indexspace.toOwnedSlice(allocator),
         .alias_type_slot = try alias_type_slot.toOwnedSlice(allocator),
     };
-    try type_nesting.check(allocator, &component, type_sources.items);
-    component.resource_ids = try resource_types.collect(allocator, type_sources.items, &component);
-    return component;
 }
 
 // ── Top-level type-alias resolution (#534) ─────────────────────────────────
@@ -455,14 +463,10 @@ fn resolveTopLevelTypeAliases(
             // instance boundary and the canonical-ABI layout collapses
             // to align-4 (issue #814).
             switch (resolved) {
-                .val => {
-                    const new_idx: u32 = @intCast(type_defs.items.len);
-                    try type_defs.append(allocator, resolved);
-                    type_indexspace.items[slot] = new_idx;
-                    any_change = true;
-                },
-                .record, .variant, .tuple, .flags, .enum_, .option, .result, .list, .map => {
-                    if (typeDefHasOnlyPrimitiveRefs(resolved)) {
+                .val, .record, .variant, .tuple, .flags, .enum_, .option, .result, .list, .map => {
+                    // A stream or future of a type refers into the instance type like a compound type.
+                    const copy = if (resolved == .val) ctypes.payloadTypeIndex(resolved.val) == null else typeDefHasOnlyPrimitiveRefs(resolved);
+                    if (copy) {
                         const new_idx: u32 = @intCast(type_defs.items.len);
                         try type_defs.append(allocator, resolved);
                         type_indexspace.items[slot] = new_idx;
@@ -788,7 +792,8 @@ fn remapInstanceBodyValType(
         // The index is local to the source body, so mark the resource type as unknown.
         .own => .{ .own = std.math.maxInt(u32) },
         .borrow => .{ .borrow = std.math.maxInt(u32) },
-        // `.future`, `.stream` and `.error_context` are i32-shaped.
+        .future => |p| if (ctypes.payloadTypeIndex(vt) != null) .{ .future = (try mapIdx(allocator, slots, p, type_defs, type_indexspace, memo, depth)) orelse return null } else vt,
+        .stream => |p| if (ctypes.payloadTypeIndex(vt) != null) .{ .stream = (try mapIdx(allocator, slots, p, type_defs, type_indexspace, memo, depth)) orelse return null } else vt,
         else => vt,
     };
 }

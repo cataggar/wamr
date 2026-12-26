@@ -52,6 +52,7 @@ pub const JitTier = jit_tiering.JitTier;
 pub const PrecompileError = control.Error || error{
     InvalidComponent,
     TypeNestingTooDeep,
+    TypeTooLarge,
     ComponentNestingTooDeep,
     CoreCompileFailed,
     WriteFailed,
@@ -67,10 +68,10 @@ pub const PrecompileError = control.Error || error{
     UnsupportedOptions,
 };
 
-/// Keep the reason when the loader refuses a component that nests too deeply.
+/// Keep the reason when the loader refuses a component that nests too deeply or is too large.
 fn invalidComponent(err: component_loader.LoadError) PrecompileError {
     return switch (err) {
-        error.TypeNestingTooDeep, error.ComponentNestingTooDeep, error.OutOfMemory => |e| e,
+        error.TypeNestingTooDeep, error.TypeTooLarge, error.ComponentNestingTooDeep, error.OutOfMemory => |e| e,
         else => error.InvalidComponent,
     };
 }
