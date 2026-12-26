@@ -985,6 +985,15 @@ fn decodeHttpTrailerPayload(payload: []const u8, allocator: Allocator) DecodedHt
 
 const streams = @import("../wasi/preview2/streams.zig");
 const http_close = @import("http_close.zig");
+const http_shutdown = @import("http_shutdown.zig");
+const http_serve = @import("http_serve.zig");
+pub const Waker = @import("waker.zig").Waker;
+pub const blockHttpShutdownSignals = http_shutdown.blockSignals;
+pub const serveHttpComponentBytes = http_serve.serveHttpComponentBytes;
+pub const serveLoadedHttpComponent = http_serve.serveLoadedHttpComponent;
+pub const serveOneHttpConnection = http_serve.serveOneHttpConnection;
+pub const serveOneHttpConnectionWithTls = http_serve.serveOneHttpConnectionWithTls;
+pub const serveOneHttpConnectionP3 = http_serve.serveOneHttpConnectionP3;
 const job_threads = @import("job_threads.zig");
 const fd_io = @import("../wasi/fd_io.zig");
 const stream_error = @import("stream_error.zig");
@@ -1821,161 +1830,6 @@ pub const PendingHttpFetchShared = struct {
     /// wasmtime's "sleep on the socket" CPU profile. `null` for direct
     /// unit-test constructions / Windows (where the poll path is disabled).
     waker: ?Waker = null,
-};
-
-/// `wamr serve` graceful-shutdown state (#918). Set by the async-signal-safe
-/// SIGINT/SIGTERM handler and observed by the accept loop in
-/// `serveLoadedHttpComponent`. `http_shutdown_requested` is the source of
-/// truth; `http_shutdown_wake_fd` is the write end of a self-pipe the
-/// handler pokes to wake a `poll()` parked on the listener. Process-global
-/// because a process serves at most one long-lived listener at a time; the
-/// finite-`max_requests` unit-test path never installs the handler, so it
-/// leaves these untouched.
-var http_shutdown_requested: std.atomic.Value(bool) = .init(false);
-var http_shutdown_wake_fd: std.atomic.Value(i32) = .init(-1);
-
-/// The self-pipe waker the accept loop parks on and the signal handler
-/// pokes. Owned by the arm/disarm pair below; the loop borrows its
-/// `read_fd`. Process-global for the same single-listener reason as the
-/// flag above. Only touched on the main (control-flow) path — never
-/// inside the signal handler, which reads `http_shutdown_wake_fd` instead.
-var http_shutdown_waker: ?Waker = null;
-var http_shutdown_armed: bool = false;
-
-/// Block SIGINT/SIGTERM on the calling (main) thread. Call this as early
-/// as possible — *before* the multi-second component decode + JIT compile
-/// — so a signal that races startup is held **pending** instead of being
-/// lost. A blocked signal becomes pending even when its disposition is
-/// `SIG_IGN` (the accept loop's process inherits `SIG_IGN` for SIGINT from
-/// a background shell, and Zig's startup momentarily resets the
-/// disposition via a `system(3)`-style helper); `armHttpShutdown` later
-/// installs the real handler and unblocks, at which point the pending
-/// signal is delivered to it. This is what makes the task's
-/// `sleep 1; kill -INT` startup-race reproduction exit cleanly (#918).
-/// A no-op on Windows (the `switch` keeps the POSIX arm out of the
-/// Windows build).
-pub fn blockHttpShutdownSignals() void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        else => setHttpShutdownSignalMask(std.posix.SIG.BLOCK),
-    }
-}
-
-/// Unblock SIGINT/SIGTERM on the calling thread, delivering any instance
-/// that went pending while blocked. Called by `armHttpShutdown` *after*
-/// the handler is installed so a startup-race signal fires into the
-/// handler rather than the (possibly `SIG_IGN`) startup disposition.
-fn unblockHttpShutdownSignals() void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        else => setHttpShutdownSignalMask(std.posix.SIG.UNBLOCK),
-    }
-}
-
-fn setHttpShutdownSignalMask(how: u32) void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        else => {
-            var set = std.posix.sigemptyset();
-            std.posix.sigaddset(&set, std.posix.SIG.INT);
-            std.posix.sigaddset(&set, std.posix.SIG.TERM);
-            std.posix.sigprocmask(how, &set, null);
-        },
-    }
-}
-
-/// Arm the portable `wamr serve` SIGINT/SIGTERM graceful-shutdown path.
-/// Creates the self-pipe waker, publishes its write end for the handler,
-/// installs the async-signal-safe handler, and finally unblocks the
-/// signals (see `blockHttpShutdownSignals`). Call this *late* — right
-/// before entering the accept loop, once all of startup's signal
-/// manipulation is done — so the handler installed here survives to
-/// service the shutdown. Idempotent and a no-op on Windows; pair with
-/// `disarmHttpShutdown` on teardown.
-pub fn armHttpShutdown() void {
-    if (comptime builtin.os.tag == .windows) return;
-    if (http_shutdown_armed) return;
-    http_shutdown_armed = true;
-    http_shutdown_requested.store(false, .release);
-    http_shutdown_waker = Waker.init() catch null;
-    if (http_shutdown_waker) |w| http_shutdown_wake_fd.store(w.write_fd, .release);
-    installHttpShutdownHandler();
-    // Deliver any SIGINT/SIGTERM that went pending during startup now that
-    // the real handler is in place.
-    unblockHttpShutdownSignals();
-}
-
-/// Tear down the shutdown waker installed by `armHttpShutdown`. Stops
-/// publishing the write fd before closing it so a late signal can't write
-/// into a closed / reused descriptor. Idempotent; no-op on Windows.
-pub fn disarmHttpShutdown() void {
-    if (comptime builtin.os.tag == .windows) return;
-    http_shutdown_wake_fd.store(-1, .release);
-    if (http_shutdown_waker) |*w| w.deinit();
-    http_shutdown_waker = null;
-    http_shutdown_armed = false;
-}
-
-/// Cross-platform self-pipe waker (#833). A worker thread that settles a
-/// future without owning a pollable fd (outbound HTTP, future-trailers)
-/// uses this so the host's `std.posix.poll`-based block/poll loop has a
-/// real fd to sleep on: `signal()` writes one byte from the worker and
-/// `poll()` on `read_fd` then returns. Exactly one byte is written per
-/// fetch (one worker per pipe), and the host never reads the byte — it
-/// closes both ends via `deinit()` once the settled future is observed —
-/// so the pipe buffer never fills and the blocking `write` never stalls.
-///
-/// Unsupported on Windows — the host poll path (`waitForBackendEvents`) is
-/// already a no-op there, so the pre-existing Windows busy-wait is out of
-/// scope for this fix.
-pub const Waker = struct {
-    read_fd: std.posix.fd_t,
-    write_fd: std.posix.fd_t,
-
-    pub fn init() !Waker {
-        if (comptime builtin.os.tag == .windows) return error.Unsupported;
-        var fds: [2]std.posix.fd_t = undefined;
-        switch (std.posix.errno(std.posix.system.pipe(&fds))) {
-            .SUCCESS => {},
-            else => return error.Unsupported,
-        }
-        // Best-effort close-on-exec so the pipe ends don't leak into any
-        // child the host process spawns (mirrors the socket-create path).
-        setCloexec(fds[0]);
-        setCloexec(fds[1]);
-        return .{ .read_fd = fds[0], .write_fd = fds[1] };
-    }
-
-    fn setCloexec(fd: std.posix.fd_t) void {
-        if (comptime builtin.os.tag == .windows) return;
-        while (true) switch (std.posix.errno(std.posix.system.fcntl(
-            fd,
-            std.posix.F.SETFD,
-            @as(usize, std.posix.FD_CLOEXEC),
-        ))) {
-            .INTR => continue,
-            else => break,
-        };
-    }
-
-    /// Wake any `poll()` parked on `read_fd`. Called from the worker
-    /// thread after `done.store(.release)`.
-    pub fn signal(self: Waker) void {
-        if (comptime builtin.os.tag == .windows) return;
-        const byte = [_]u8{1};
-        while (true) switch (std.posix.errno(std.posix.system.write(self.write_fd, &byte, 1))) {
-            .INTR => continue,
-            else => break,
-        };
-    }
-
-    pub fn deinit(self: *Waker) void {
-        if (comptime builtin.os.tag == .windows) return;
-        _ = std.posix.system.close(self.read_fd);
-        _ = std.posix.system.close(self.write_fd);
-        self.read_fd = -1;
-        self.write_fd = -1;
-    }
 };
 
 /// One in-flight outbound HTTP fetch driven by a dedicated worker
@@ -5208,7 +5062,7 @@ const HttpTrailerState = enum {
     failed,
 };
 
-const HttpConnectionInterrupt = struct {
+pub const HttpConnectionInterrupt = struct {
     context: ?*anyopaque,
     callback: *const fn (?*anyopaque) void,
 
@@ -5730,7 +5584,7 @@ const InboundHttpResponseSession = struct {
     ) bool {
         var offset: usize = 0;
         while (offset < bytes.len) {
-            if (http_shutdown_requested.load(.acquire)) {
+            if (http_shutdown.requested.load(.acquire)) {
                 self.cancelForShutdown();
                 self.propagateTerminalToGuest();
                 return false;
@@ -7205,7 +7059,7 @@ const InboundHttpResponseSession = struct {
         var progress = self.completionProgress();
         var deadline = httpLiveMonotonicNs() +| self.completion_timeout_ns;
         while (self.currentTerminal() == .running) {
-            if (http_shutdown_requested.load(.acquire) or
+            if (http_shutdown.requested.load(.acquire) or
                 self.adapter.isSandboxCancelled() or
                 self.ci.isSandboxCancelled())
             {
@@ -7310,7 +7164,7 @@ const InboundHttpResponseSession = struct {
     }
 
     fn driveGuestEvents(self: *InboundHttpResponseSession) bool {
-        if (http_shutdown_requested.load(.acquire)) {
+        if (http_shutdown.requested.load(.acquire)) {
             self.cancelForShutdown();
         }
         if (!self.p2_mode) {
@@ -23435,7 +23289,7 @@ pub const WasiCliAdapter = struct {
         for (handles) |handle| _ = table.remove(handle);
     }
 
-    fn cleanupHttpResources(self: *WasiCliAdapter) void {
+    pub fn cleanupHttpResources(self: *WasiCliAdapter) void {
         const outgoing_body_handles = self.http_outgoing_bodies.snapshotHandles(self.allocator) catch
             @panic("failed to snapshot outgoing-body handles");
         defer self.allocator.free(outgoing_body_handles);
@@ -27154,7 +27008,7 @@ pub const WasiCliAdapter = struct {
     fn p3FallbackSettlementCancelled(
         cancellation_ticket: *const P3FallbackCancellationTicket,
     ) bool {
-        if (http_shutdown_requested.load(.acquire)) return true;
+        if (http_shutdown.requested.load(.acquire)) return true;
         return cancellation_ticket.isCancelled();
     }
 
@@ -29361,7 +29215,7 @@ pub const WasiCliAdapter = struct {
                 self.allocator,
             )) {
                 .pending => {
-                    if (http_shutdown_requested.load(.acquire) or
+                    if (http_shutdown.requested.load(.acquire) or
                         cancellation_ticket.isCancelled() or
                         self.isSandboxCancelled() or
                         ci.isSandboxCancelled())
@@ -29539,7 +29393,7 @@ pub const WasiCliAdapter = struct {
     }
 
     /// `unread` tells at the end whether the client sent more than was read.
-    fn serveOneHttpConnectionP3StreamInterruptible(
+    pub fn serveOneHttpConnectionP3StreamInterruptible(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         handler_name: []const u8,
@@ -36521,238 +36375,6 @@ fn extractPrivateKeyBlock(
     return error.TlsKeyEmpty;
 }
 
-pub fn serveHttpComponentBytes(
-    data: []const u8,
-    allocator: Allocator,
-    adapter: *WasiCliAdapter,
-    options: ServeHttpOptions,
-    opts: core_backend.Options,
-) anyerror!void {
-    // #918: the byte-loading path blocks SIGINT/SIGTERM before decoding the
-    // component. Manifest-backed callers enter `serveLoadedHttpComponent`
-    // with an already parsed component and block there instead. The real
-    // handler is installed and the signals are unblocked immediately before
-    // the accept loop (`armHttpShutdown`).
-    if (options.max_requests == null) blockHttpShutdownSignals();
-    const component_storage = allocator.create(ctypes_root.Component) catch return error.OutOfMemory;
-    defer allocator.destroy(component_storage);
-    component_storage.* = component_loader.load(data, allocator) catch return error.LoadFailed;
-    return serveLoadedHttpComponent(component_storage, allocator, adapter, options, opts);
-}
-
-pub fn serveLoadedHttpComponent(
-    component: *const ctypes_root.Component,
-    allocator: Allocator,
-    adapter: *WasiCliAdapter,
-    options: ServeHttpOptions,
-    opts: core_backend.Options,
-) anyerror!void {
-    // #918: the byte-loading path already blocked SIGINT/SIGTERM before
-    // decoding. Manifest-backed and direct callers block for the first time
-    // here, before instance creation. The real async-signal-safe handler is
-    // installed and the signals are unblocked right before the accept loop by
-    // `armHttpShutdown`;
-    // `disarmHttpShutdown` tears the waker down on the normal control-flow
-    // path once the loop unwinds. The handler only sets an atomic flag and
-    // writes one byte to the waker pipe; every teardown step (listener
-    // close, `inst.deinit`, arena / allocator cleanup) runs here, never
-    // inside the handler. Skipped for the finite-`max_requests` unit-test
-    // mode (no signals) and on Windows (no POSIX signal APIs).
-    const serve_forever = options.max_requests == null;
-    if (serve_forever) blockHttpShutdownSignals();
-    defer if (serve_forever) disarmHttpShutdown();
-
-    adapter.http_request_fuel = options.request_fuel;
-    adapter.http_request_timeout_ms = options.request_timeout_ms;
-    var served_instance = try HttpInstance.init(component, adapter, options, opts);
-    defer served_instance.deinit(adapter);
-
-    // Prefer the P3 (`@0.3.x`) export when present; fall back to the
-    // legacy 0.2 dispatch otherwise. The P3 path goes through
-    // `serveOneHttpConnectionP3` → `dispatchHttpHandlerP3` (async-lifted
-    // `result<response, error-code>`); the 0.2 path uses the
-    // `response-outparam`-based ABI. (#570)
-    const handler_name_p3 = (try findHttpIncomingHandlerExportNameP3(component, served_instance.inst, allocator));
-    const handler_name = handler_name_p3 orelse
-        ((try findHttpIncomingHandlerExportName(component, served_instance.inst, allocator)) orelse
-            return error.NoIncomingHandlerExport);
-    defer allocator.free(handler_name);
-    const dispatch_p3 = handler_name_p3 != null;
-
-    const io = std.Io.Threaded.global_single_threaded.io();
-    // Exclusive bind: leave `reuse_address` at its `false` default so a
-    // second wamr started on the same port fails with `AddressInUse`
-    // rather than silently joining a SO_REUSEPORT pool (stdlib's
-    // `reuse_address` flag sets both SO_REUSEADDR *and* SO_REUSEPORT on
-    // POSIX). The kernel briefly holds the port in TIME_WAIT for a few
-    // seconds after a clean shutdown; that's the intended trade-off.
-    var server = std.Io.net.IpAddress.listen(&options.listen_address, io, .{
-        .kernel_backlog = 128,
-    }) catch |err| switch (err) {
-        error.AddressInUse => return error.AddressInUse,
-        else => return error.ListenFailed,
-    };
-    defer server.deinit(io);
-
-    // HTTPS termination (#583 follow-up / #609). When the caller supplied a
-    // parsed `HttpsTlsConfig`, each accepted connection is wrapped in a
-    // server-side TLS handshake (via the `cataggar/tls.zig` dependency)
-    // before HTTP/1.1 is served over the encrypted stream — see
-    // `serveOneHttpConnectionP3`. When null, the listener serves plaintext
-    // HTTP/1.1 (the PR #580 + #595 path).
-    const url_scheme: []const u8 = if (options.tls_config != null) "https" else "http";
-
-    if (options.announce_listening) {
-        // `server.socket.address` carries the kernel-resolved port
-        // (matches what `getsockname(2)` would report). Emit two
-        // distinct lines:
-        //   - stdout: `Listening on <ip:port>` (legacy CLI feedback,
-        //     used by non-suite drivers / humans).
-        //   - stderr: `<scheme>://<host>:<port>` (wasi-testsuite
-        //     `TestCaseRunner.get_http_server` scans stderr's first
-        //     line for the `http://` prefix; without this the
-        //     `http-service` fixture fails on `do_request`). (#570)
-        var buf: [192]u8 = undefined;
-        const stdout_line = std.fmt.bufPrint(&buf, "Listening on {f}\n", .{server.socket.address}) catch buf[0..0];
-        var stdout_file = std.Io.File.stdout();
-        stdout_file.writeStreamingAll(io, stdout_line) catch {};
-
-        var stderr_buf: [192]u8 = undefined;
-        const stderr_line = std.fmt.bufPrint(&stderr_buf, "{s}://{f}\n", .{ url_scheme, server.socket.address }) catch stderr_buf[0..0];
-        var stderr_file = std.Io.File.stderr();
-        stderr_file.writeStreamingAll(io, stderr_line) catch {};
-    }
-
-    // Install the SIGINT/SIGTERM handler and unblock the signals now, once
-    // the listener is up and all of startup's signal manipulation is done
-    // — the wasi-testsuite `http-service` fixture issues
-    // `{ "type": "kill", "signal": "SIGINT" }` followed by
-    // `{ "type": "wait" }` (default exit_code 0). Without a portable
-    // handler the default disposition is process-terminate with a
-    // non-zero signal status (observed as `Popen` `-2` on macOS, #918),
-    // which the runner reports as a failure. `armHttpShutdown` also
-    // unblocks the signals blocked at startup, so a SIGINT that raced the
-    // JIT compile is delivered to the handler right here; the accept loop
-    // below then observes the flag / self-pipe and shuts down cleanly.
-    if (serve_forever) armHttpShutdown();
-
-    var served: usize = 0;
-    while (options.max_requests == null or served < options.max_requests.?) {
-        // Portable graceful shutdown: block on the listener *and* the
-        // shutdown self-pipe so a SIGINT/SIGTERM wakes `accept` promptly
-        // instead of waiting for the next connection. `std.posix.poll`
-        // retries `EINTR` internally, so a signal delivered to this
-        // thread simply re-enters `poll` and then observes the readable
-        // pipe / atomic flag. Guarded to non-Windows because
-        // `std.posix.poll` is a compile error on Windows (and the waker
-        // is always null there). (#918)
-        if (comptime builtin.os.tag != .windows) {
-            if (http_shutdown_waker) |w| {
-                if (http_shutdown_requested.load(.acquire)) break;
-                var pfds = [_]std.posix.pollfd{
-                    .{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
-                    .{ .fd = w.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
-                };
-                _ = std.posix.poll(&pfds, -1) catch break;
-                if (http_shutdown_requested.load(.acquire)) break;
-                if (pfds[1].revents != 0) break;
-                if (pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
-                    return error.AcceptFailed;
-                }
-                if (pfds[0].revents & std.posix.POLL.IN == 0) continue;
-            }
-        }
-        const accepted = server.accept(io) catch return error.AcceptFailed;
-        {
-            var unread = true;
-            defer http_close.close(io, accepted, unread, .{});
-            unread = if (dispatch_p3)
-                serveOneHttpConnectionP3(adapter, served_instance.inst, handler_name, accepted, options.tls_config)
-            else
-                serveOneHttpConnectionWithTls(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
-        }
-        // Until there is a new instance, every request is answered with an error.
-        if (served_instance.inst.hasTrapped()) {
-            if (HttpInstance.init(component, adapter, options, opts)) |fresh| {
-                served_instance.deinit(adapter);
-                served_instance = fresh;
-            } else |err| std.log.warn("cannot replace the trapped component instance: {s}", .{@errorName(err)});
-        }
-        served += 1;
-    }
-}
-
-/// SIGINT/SIGTERM handler: request an orderly shutdown of the
-/// `wasi:http/service` accept loop. Async-signal-safe — it only stores
-/// an atomic flag and writes one byte to the shutdown self-pipe so a
-/// `poll()` parked on the accept path wakes immediately. All teardown
-/// (listener close, component `deinit`, allocator cleanup) then runs on
-/// the normal control-flow path once the loop unwinds; nothing unsafe
-/// (allocation, `deinit`, buffered I/O) happens inside the handler.
-/// (#918)
-fn httpShutdownRequest() void {
-    http_shutdown_requested.store(true, .release);
-    const fd = http_shutdown_wake_fd.load(.acquire);
-    if (fd >= 0) {
-        const byte = [_]u8{1};
-        // Best-effort, async-signal-safe wake. Errors (EINTR / EAGAIN /
-        // EPIPE) are ignored — the atomic flag is the source of truth;
-        // the byte only unblocks a `poll()` on the read end.
-        _ = std.posix.system.write(fd, &byte, 1);
-    }
-}
-
-/// Per-platform `callconv(.c)` trampolines into `httpShutdownRequest`.
-/// The signal-handler function-pointer type is `fn (SIG)` where `SIG`
-/// is the platform's signal enum, which differs between the raw Linux
-/// (`std.os.linux.SIG`) and the libc/BSD (`std.posix.SIG`) ABIs — hence
-/// two thin wrappers. Only the one referenced by the active target is
-/// analyzed (lazy analysis), so neither is compiled on Windows. (#918)
-fn httpShutdownSignalHandlerLinux(_: std.os.linux.SIG) callconv(.c) void {
-    httpShutdownRequest();
-}
-
-fn httpShutdownSignalHandlerPosix(_: std.posix.SIG) callconv(.c) void {
-    httpShutdownRequest();
-}
-
-fn installHttpShutdownHandler() void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        .linux => {
-            // Use the raw linux sigaction syscall: when libc is linked
-            // (musl) the std.posix wrapper expects `c.common_linux_Sigaction`
-            // which has a different layout than `std.os.linux.Sigaction`
-            // and rejects this struct. The raw syscall takes
-            // `linux.Sigaction` directly on every linux target.
-            const linux = std.os.linux;
-            var act: linux.Sigaction = .{
-                .handler = .{ .handler = httpShutdownSignalHandlerLinux },
-                .mask = linux.sigemptyset(),
-                // SA_RESETHAND: a *second* SIGINT (impatient Ctrl-C)
-                // falls through to the default disposition and terminates
-                // the process, so shutdown can never wedge.
-                .flags = linux.SA.RESETHAND,
-            };
-            _ = linux.sigaction(linux.SIG.INT, &act, null);
-            _ = linux.sigaction(linux.SIG.TERM, &act, null);
-        },
-        else => {
-            // macOS / BSD: the libc `sigaction` wrapper matches
-            // `std.posix.Sigaction`'s layout, so use it directly. This is
-            // what fixes the macOS `Popen(-2)` shutdown failure (#918):
-            // previously no handler was installed off-Linux.
-            var act: std.posix.Sigaction = .{
-                .handler = .{ .handler = httpShutdownSignalHandlerPosix },
-                .mask = std.posix.sigemptyset(),
-                .flags = std.posix.SA.RESETHAND,
-            };
-            std.posix.sigaction(std.posix.SIG.INT, &act, null);
-            std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-        },
-    }
-}
-
 fn statusForRequestReadError(err: anyerror) u16 {
     return switch (err) {
         error.HttpRequestBodyTooLarge => 413,
@@ -36762,147 +36384,6 @@ fn statusForRequestReadError(err: anyerror) u16 {
         error.HttpRequestTimeout => 408,
         else => 400,
     };
-}
-
-pub fn serveOneHttpConnection(
-    adapter: *WasiCliAdapter,
-    inst: *ComponentInstance,
-    handler_name: []const u8,
-    accepted: std.Io.net.Stream,
-) void {
-    _ = serveOneHttpConnectionWithTls(adapter, inst, handler_name, accepted, null);
-}
-
-/// Whether the client sent more than was read, see `http_close.close`.
-pub fn serveOneHttpConnectionWithTls(
-    adapter: *WasiCliAdapter,
-    inst: *ComponentInstance,
-    handler_name: []const u8,
-    accepted: std.Io.net.Stream,
-    tls_config: ?*HttpsTlsConfig,
-) bool {
-    defer adapter.cleanupHttpResources();
-    var unread = true;
-
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var interrupt_ctx = HttpAcceptedInterruptContext{
-        .stream = accepted,
-        .io = io,
-    };
-    const interrupt = HttpConnectionInterrupt{
-        .context = &interrupt_ctx,
-        .callback = &interruptAcceptedHttpConnection,
-    };
-
-    if (tls_config) |cfg| {
-        var tconn: TlsServerConn = .{};
-        tconn.handshake(accepted, cfg) catch return unread;
-        defer tconn.conn.close() catch {};
-        var input = streams.InputStream.fromTlsConn(&tconn.conn);
-        var output = streams.OutputStream.toTlsConn(&tconn.conn);
-        adapter.serveOneHttpConnectionStreamInterruptible(
-            inst,
-            handler_name,
-            &input,
-            &output,
-            interrupt,
-            &unread,
-        );
-        return unread;
-    }
-
-    var input = streams.InputStream.fromTcpStream(accepted.socket.handle);
-    var output = streams.OutputStream.toTcpStream(accepted.socket.handle);
-    adapter.serveOneHttpConnectionStreamInterruptible(
-        inst,
-        handler_name,
-        &input,
-        &output,
-        interrupt,
-        &unread,
-    );
-    return unread;
-}
-
-const HttpAcceptedInterruptContext = struct {
-    stream: std.Io.net.Stream,
-    io: std.Io,
-};
-
-fn interruptAcceptedHttpConnection(ctx_opaque: ?*anyopaque) void {
-    const ctx: *HttpAcceptedInterruptContext =
-        @ptrCast(@alignCast(ctx_opaque.?));
-    ctx.stream.shutdown(ctx.io, .both) catch {};
-}
-
-/// P3 (`@0.3.x`) variant of `serveOneHttpConnection`. Dispatches
-/// `wasi:http/incoming-handler@0.3.0.handle` through the async-lifted
-/// canonical ABI and writes the resulting `result<response,
-/// error-code>` back to the socket. Connection is closed by the
-/// caller (`defer accepted.close(io)` in `serveLoadedHttpComponent`)
-/// once this function returns. Honors HTTP/1.1 keep-alive — the
-/// inner `serveOneHttpConnectionP3Stream` loops over multiple
-/// requests until a `Connection: close` is negotiated, the client
-/// closes cleanly, or `SO_RCVTIMEO` fires. (#570 / #583 A5)
-///
-/// When `tls_config` is non-null, the connection is first upgraded to a
-/// server-side TLS session (HTTPS termination, #609); the HTTP/1.1 parser
-/// then runs unchanged over the decrypted stream. A failed handshake closes
-/// the connection (the TLS library has already emitted an alert).
-pub fn serveOneHttpConnectionP3(
-    adapter: *WasiCliAdapter,
-    inst: *ComponentInstance,
-    handler_name: []const u8,
-    accepted: std.Io.net.Stream,
-    tls_config: ?*HttpsTlsConfig,
-) bool {
-    var unread = true;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var interrupt_ctx = HttpAcceptedInterruptContext{
-        .stream = accepted,
-        .io = io,
-    };
-    const interrupt = HttpConnectionInterrupt{
-        .context = &interrupt_ctx,
-        .callback = &interruptAcceptedHttpConnection,
-    };
-
-    if (tls_config) |cfg| {
-        // `TlsServerConn` must be pinned (the TLS connection holds pointers
-        // into its reader/writer), so build it in place on this frame and
-        // never move it. ~50 KiB of record buffers live here for the
-        // duration of the connection.
-        var tconn: TlsServerConn = .{};
-        tconn.handshake(accepted, cfg) catch return unread;
-        // Best-effort `close_notify` on the way out.
-        defer tconn.conn.close() catch {};
-        var input = streams.InputStream.fromTlsConn(&tconn.conn);
-        input.read_timeout_ms = http_p3_keep_alive_idle_ms;
-        input.tls_fd = accepted.socket.handle;
-        var output = streams.OutputStream.toTlsConn(&tconn.conn);
-        adapter.serveOneHttpConnectionP3StreamInterruptible(
-            inst,
-            handler_name,
-            &input,
-            &output,
-            interrupt,
-            &unread,
-        );
-        return unread;
-    }
-
-    var input = streams.InputStream.fromTcpStream(accepted.socket.handle);
-    input.read_timeout_ms = http_p3_keep_alive_idle_ms;
-    var output = streams.OutputStream.toTcpStream(accepted.socket.handle);
-    adapter.serveOneHttpConnectionP3StreamInterruptible(
-        inst,
-        handler_name,
-        &input,
-        &output,
-        interrupt,
-        &unread,
-    );
-    return unread;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -53659,7 +53140,7 @@ const P3FallbackShutdownTrigger = struct {
 
     fn run(self: P3FallbackShutdownTrigger) void {
         platform.usleep(self.delay_us);
-        http_shutdown_requested.store(true, .release);
+        http_shutdown.requested.store(true, .release);
     }
 };
 
@@ -53675,7 +53156,7 @@ const P3FallbackCloseShutdownRace = struct {
             stream_lease.value().write_closed = true;
             stream_lease.release();
         }
-        http_shutdown_requested.store(true, .release);
+        http_shutdown.requested.store(true, .release);
     }
 };
 
@@ -57740,8 +57221,8 @@ test "wasi:http #970 review: fallback shutdown interrupts progressing producer" 
     };
     try watchdog.start();
     defer watchdog.stop();
-    const previous_shutdown = http_shutdown_requested.swap(false, .acq_rel);
-    defer http_shutdown_requested.store(previous_shutdown, .release);
+    const previous_shutdown = http_shutdown.requested.swap(false, .acq_rel);
+    defer http_shutdown.requested.store(previous_shutdown, .release);
 
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
@@ -57816,8 +57297,8 @@ test "wasi:http #970 review: silent fallback producer observes shutdown" {
     };
     try watchdog.start();
     defer watchdog.stop();
-    const previous_shutdown = http_shutdown_requested.swap(false, .acq_rel);
-    defer http_shutdown_requested.store(previous_shutdown, .release);
+    const previous_shutdown = http_shutdown.requested.swap(false, .acq_rel);
+    defer http_shutdown.requested.store(previous_shutdown, .release);
 
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
@@ -57924,8 +57405,8 @@ test "wasi:http #970 review: fallback close and shutdown race settles once" {
     };
     try watchdog.start();
     defer watchdog.stop();
-    const previous_shutdown = http_shutdown_requested.swap(false, .acq_rel);
-    defer http_shutdown_requested.store(previous_shutdown, .release);
+    const previous_shutdown = http_shutdown.requested.swap(false, .acq_rel);
+    defer http_shutdown.requested.store(previous_shutdown, .release);
 
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
