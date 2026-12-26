@@ -84,8 +84,7 @@ different main core).
 
 ## zig-http.component.wasm
 
-Not separately runnable today (the smoke-driver gate is currently
-behind `aot_broken_components`); shape mirrors zig-hello with an
+Run by the serve smoke of `zig build examples-run`; shape mirrors zig-hello with an
 extra `wasi:http@0.2.6` canon.lower surface on the adapter.
 
 ## cli-stdio.wasm (one representative p3 fixture)

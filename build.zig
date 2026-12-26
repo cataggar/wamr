@@ -445,11 +445,6 @@ pub fn build(b: *std.Build) void {
         else => true,
     };
     options.addOption(bool, "wamr_strict_canon", wamr_strict_canon);
-    const aot_broken_components = b.option(
-        bool,
-        "aot-broken-components",
-        "Run `examples-run` / `wasi-p2-testsuite` fixtures that currently fail under AOT-only `wamr run` (#662). Defaults true so local `zig build examples-run` still exercises them; CI sets to false to keep the gate green.",
-    ) orelse true;
 
     const config_module = options.createModule();
 
@@ -2248,7 +2243,7 @@ pub fn build(b: *std.Build) void {
     // hand-rolled WAT fixtures (`tests/regressions/760-aot-cli-exit/`)
     // import `wasi:cli/exit@0.2.0` directly (no preview1 → preview2
     // adapter, so unrelated to the cross-instance #662 blocker that
-    // gates the adapter-based command examples) and exit with the ok / err
+    // gated the adapter-based command examples) and exit with the ok / err
     // discriminants. Before the fix both crashed the host with SIGSEGV
     // (exit 139) after the wit-bindgen adapter's "host exit
     // implementation didn't exit!" assertion fired on the sentinel
@@ -3449,7 +3444,7 @@ pub fn build(b: *std.Build) void {
         "rust-examples",
         "Build the mixed Zig+Rust component example (needs cargo + the wasm32-wasip1 rustup target). Defaults to auto-detecting the target.",
     ) orelse rustWasip1TargetAvailable(b);
-    const component_runs = addComponentExamples(b, exe, aot_broken_components, rust_examples);
+    const component_runs = addComponentExamples(b, rust_examples);
 
     // ── WASI Preview 2 conformance gate (#479) ───────────────────────
     // Curated set of Preview-2 component fixtures (sources under
@@ -3586,7 +3581,7 @@ fn compilerSourceDigest(b: *std.Build) []const u8 {
     return b.fmt("{x}", .{&hasher.finalResult()});
 }
 
-fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_broken_components: bool, rust_examples: bool) ComponentRunSteps {
+fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     const wasip2 = b.dependency("wasip2", .{});
     const examples_step = b.step(
         "examples",
@@ -3640,7 +3635,7 @@ fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_br
 
     // wamr's `populateWasiCliRun` binds `get-stdout` + the output-stream
     // write; both wamr and wasmtime flush to the host's actual stdout.
-    wireComponentRun(b, runs, wamr_exe, hello, "hello from zig component\n", 0, .{ .skip_wamr = !aot_broken_components });
+    wireComponentRun(b, runs, hello, "hello from zig component\n", 0);
 
     // ── zig-adder ──────────────────────────────────────────────────
     // Library component (no `run`): exports `docs:adder/add@0.1.0`.
@@ -3688,7 +3683,7 @@ fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_br
     // flush to the host's actual stdout. Issue #355 wired the alias
     // chain + sub-component instantiation that this composed command
     // needs to reach its `wasi:cli/run` export.
-    wireComponentRun(b, runs, wamr_exe, calc_final, "40 + 2 = 42\n100 + 200 = 300\n", 0, .{ .skip_wamr = !aot_broken_components });
+    wireComponentRun(b, runs, calc_final, "40 + 2 = 42\n100 + 200 = 300\n", 0);
 
     // ── mixed-zig-rust-calc (Zig adder + Rust command, composed) ───
     // Rust command builds via cargo on `wasm32-wasip1`; we then wrap it
@@ -3732,7 +3727,7 @@ fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_br
         // path as `zig-calculator-cmd` (issue #355); produces the same
         // two-line output. With the wabt-bundled adapter (#453) wamr +
         // wasmtime both run the composed component end-to-end.
-        wireComponentRun(b, runs, wamr_exe, mixed_final, "40 + 2 = 42\n100 + 200 = 300\n", 0, .{ .skip_wamr = !aot_broken_components });
+        wireComponentRun(b, runs, mixed_final, "40 + 2 = 42\n100 + 200 = 300\n", 0);
     }
 
     // ── zig-http (Zig wasi:http/incoming-handler component) ────────
@@ -3765,34 +3760,22 @@ fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_br
     // End-to-end serve smoke: a small driver (tests/component-http-smoke/
     // driver.zig) spawns `wamr serve --addr=127.0.0.1:<port>` against the
     // built component, then hits `/` and `/missing` over TCP and asserts
-    // the expected `200 "Hello, world!\n"` / `404` shapes. Mirrors the
-    // wasi-sock driver pattern (#437).
+    // the expected `200 "Hello, world!\n"` / `404` shapes, reading the
+    // chunked bodies that `wamr serve` and `wasmtime serve` send.
     //
     // Wamr-only for now — `wireComponentRun` registers both arms on a
     // single stdout/exit-code assertion, which doesn't fit a serve loop.
     // Cross-runtime parity through `wasmtime serve -Scli -Shttp` is a
     // future follow-up.
-    const http_smoke_driver = b.addExecutable(.{
-        .name = "component-http-smoke-driver",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/component-http-smoke/driver.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
+    const http_client = b.createModule(.{
+        .root_source_file = b.path("tests/component-http-smoke/client.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
     });
-    const run_http_smoke = b.addRunArtifact(http_smoke_driver);
-    run_http_smoke.addFileArg(wamr_exe.getEmittedBin());
-    run_http_smoke.addFileArg(http_component);
+    runs.wamr.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = http_client })).step);
     // Fixed port; CI is single-tenant so collisions are unlikely. Override
     // by editing this literal if it ever conflicts.
-    run_http_smoke.addArg("18080");
-    run_http_smoke.expectExitCode(0);
-    if (aot_broken_components) {
-        // Gated off CI under `-Daot-broken-components=false` (#662). The
-        // wasi:http/incoming-handler core imports cross-instance functions
-        // the AOT host bridge does not yet wire.
-        runs.wamr.dependOn(&run_http_smoke.step);
-    }
+    wireServeSmoke(b, runs, "component-http-smoke-driver", "tests/component-http-smoke/driver.zig", http_client, http_component, "18080");
 
     // ── zig-http-petstore (Zig wasi:http handler, TypeSpec petstore) ──
     // Implements the Microsoft TypeSpec petstore sample API
@@ -3823,26 +3806,8 @@ fn addComponentExamples(b: *std.Build, wamr_exe: *std.Build.Step.Compile, aot_br
     // End-to-end serve smoke: the driver spawns `wamr serve --addr=…`
     // against the built component, then exercises the petstore routes
     // (GET/POST/DELETE on /pets, /pets/{id}, /pets/{id}/toys) over TCP.
-    // Wamr-only, same rationale as the zig-http smoke above.
-    const petstore_smoke_driver = b.addExecutable(.{
-        .name = "component-http-petstore-smoke-driver",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/component-http-petstore-smoke/driver.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-    const run_petstore_smoke = b.addRunArtifact(petstore_smoke_driver);
-    run_petstore_smoke.addFileArg(wamr_exe.getEmittedBin());
-    run_petstore_smoke.addFileArg(petstore_component);
     // Fixed port; distinct from the zig-http smoke's 18080.
-    run_petstore_smoke.addArg("18081");
-    run_petstore_smoke.expectExitCode(0);
-    if (aot_broken_components) {
-        // Gated off CI under `-Daot-broken-components=false` (#662),
-        // same as the zig-http smoke.
-        runs.wamr.dependOn(&run_petstore_smoke.step);
-    }
+    wireServeSmoke(b, runs, "component-http-petstore-smoke-driver", "tests/component-http-petstore-smoke/driver.zig", http_client, petstore_component, "18081");
 
     return runs;
 }
@@ -3958,14 +3923,11 @@ fn addAotThreadFixtureExpected(
 fn wireComponentRun(
     b: *std.Build,
     runs: ComponentRunSteps,
-    wamr_exe: *std.Build.Step.Compile,
     component: std.Build.LazyPath,
     expected_stdout: []const u8,
     expected_exit: u8,
-    opts: WireRunOptions,
 ) void {
-    _ = wamr_exe;
-    if (!opts.skip_wamr) {
+    {
         const run = b.addSystemCommand(&.{"wamrc"});
         run.argv.clearRetainingCapacity();
         run.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
@@ -3986,14 +3948,46 @@ fn wireComponentRun(
     }
 }
 
-/// Options for `wireComponentRun`. `skip_wamr` is set when the fixture is
-/// known to fail under the AOT-only `wamr run` policy introduced in #644 /
-/// #661 and the build is being run with `-Daot-broken-components=false`
-/// (the default in CI). Tracked in #662; the wasmtime arm always runs so
-/// the host-side fixture itself is still exercised.
-const WireRunOptions = struct {
-    skip_wamr: bool = false,
-};
+/// Compile `component` with the installed `wamrc`, serve it with the installed `wamr
+/// serve`, and check its answers with the driver at `source`. The driver starts `wamr`
+/// itself: `wamrc serve` would leave `wamr` running when the driver stops it. Wamr only:
+/// `wireComponentRun` asserts on stdout and exit code, which does not fit a serve loop.
+fn wireServeSmoke(
+    b: *std.Build,
+    runs: ComponentRunSteps,
+    name: []const u8,
+    source: []const u8,
+    client: *std.Build.Module,
+    component: std.Build.LazyPath,
+    port: []const u8,
+) void {
+    const driver = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(source),
+            .target = b.graph.host,
+            .optimize = .debug,
+            .imports = &.{.{ .name = "client", .module = client }},
+        }),
+    });
+    const exe = b.graph.host.result.exeFileExt();
+    const compile = b.addSystemCommand(&.{"wamrc"});
+    compile.argv.clearRetainingCapacity();
+    compile.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = b.fmt("wamrc{s}", .{exe}) } });
+    compile.addArg("compile-component");
+    compile.addFileArg(component);
+    compile.addArg("-o");
+    const manifest = compile.addOutputFileArg(b.fmt("{s}.cwasm.json", .{name}));
+    compile.step.dependOn(b.getInstallStep());
+    const run = b.addRunArtifact(driver);
+    run.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = b.fmt("wamr{s}", .{exe}) } });
+    run.addFileArg(manifest);
+    run.addFileArg(component);
+    run.addArg(port);
+    run.step.dependOn(b.getInstallStep());
+    run.expectExitCode(0);
+    runs.wamr.dependOn(&run.step);
+}
 
 const ZigWasmCompile = struct {
     source: []const u8,

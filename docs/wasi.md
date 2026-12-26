@@ -26,8 +26,8 @@ seam where each interface name is version-multiplexed onto the matching
   threading `0x26..0x2d`, `wasi:http/filter@0.3.3`, and
   `wasi:clocks/timezone@0.3.x`) are gated by `zig build test-wasi-0-3-3`.
 * Curated component gate: `zig build wasi-p2-testsuite` — 5 / 5 passing
-  (`zig-hello`, `zig-exit`, `zig-calculator-cmd`, `mixed-zig-rust-calc`,
-  `zig-http`).
+  (`zig-hello`, `zig-calculator-cmd`, `mixed-zig-rust-calc`, `zig-http`,
+  `zig-http-petstore`).
 
 ## Table of contents
 
