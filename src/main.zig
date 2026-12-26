@@ -1287,11 +1287,7 @@ fn runComponent(
                     "Real wasi:cli/run instance exports are not yet wired (issue #142).\n",
                 .{},
             ),
-            error.LinkFailed => std.debug.print(
-                "Error: component imports something other than wasi:cli/stdout + wasi:io/streams " ++
-                    "(only those are wired in this build).\n",
-                .{},
-            ),
+            error.LinkFailed => adapter_mod.LinkFailure.print(adapter.link_failure),
             error.LoadFailed => std.debug.print("Error: failed to load component\n", .{}),
             error.AotImportUnresolvable => std.debug.print(
                 "Error: AOT cannot run this component yet. The `wamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). " ++
@@ -1399,10 +1395,7 @@ fn runHttpComponent(
                 "Error: component does not export `wasi:http/incoming-handler.handle`.\n",
                 .{},
             ),
-            error.LinkFailed => std.debug.print(
-                "Error: component imports an unsupported WASI interface for HTTP server mode.\n",
-                .{},
-            ),
+            error.LinkFailed => adapter_mod.LinkFailure.print(adapter.link_failure),
             error.StartTrapped => std.debug.print(
                 "Error: component trapped during initialization (see [component init trap] line above)\n",
                 .{},

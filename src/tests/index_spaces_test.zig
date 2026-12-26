@@ -96,3 +96,44 @@ test "an alias or export of an index that does not exist is refused" {
         try std.testing.expectError(error.InvalidEncoding, wamr.component_loader.load(bytes, arena.allocator()));
     }
 }
+
+test "functions of the host are passed to nested components" {
+    const instance_mod = wamr.component_instance;
+    const Host = struct {
+        fn get(_: ?*anyopaque, _: *instance_mod.ComponentInstance, _: []const wamr.canonical_abi.InterfaceValue, results: []wamr.canonical_abi.InterfaceValue, _: std.mem.Allocator) anyerror!void {
+            results[0] = .{ .u32 = 41 };
+        }
+    };
+    const allocator = std.testing.allocator;
+    const get: instance_mod.HostFunc = .{ .call = Host.get };
+    var host: instance_mod.HostInstance = .{};
+    defer host.deinit(allocator);
+    try host.members.put(allocator, "get", .{ .func = get });
+    var providers: std.StringHashMapUnmanaged(instance_mod.ImportBinding) = .empty;
+    defer providers.deinit(allocator);
+    try providers.put(allocator, "host", .{ .host_instance = &host });
+    try providers.put(allocator, "get", .{ .host_func = get });
+    for (component_fixture.all_modes) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{mode.name});
+        var fixture = try component_fixture.Fixture.load(@embedFile("index_spaces_host-func-args"), mode);
+        defer fixture.deinit();
+        try fixture.inst.linkImports(providers);
+        for ([_][]const u8{ "member/f", "import/f", "two-levels/f" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            try std.testing.expectEqual(42, try fixture.call(name));
+        }
+    }
+}
+
+test "linkImports names the import that it cannot bind" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // (component (import "missing" (instance (export "f" (func)))))
+    const bytes = "\x00asm\x0d\x00\x01\x00" ++ "\x07\x0e\x01\x42\x02\x01\x40\x00\x01\x00\x04\x00\x01f\x01\x00" ++ "\x0a\x0c\x01\x00\x07missing\x05\x00";
+    const component = try wamr.component_loader.load(bytes, arena.allocator());
+    const inst = try wamr.component_instance.instantiate(&component, std.testing.allocator);
+    defer inst.deinit();
+    try std.testing.expectError(error.MissingImport, inst.linkImports(.empty));
+    try std.testing.expectEqualStrings("missing", inst.link_failure.?.name);
+    try std.testing.expect(!inst.link_failure.?.nested);
+}

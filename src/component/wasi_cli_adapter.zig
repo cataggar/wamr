@@ -40,6 +40,7 @@ const HostInstance = instance_mod.HostInstance;
 const HostInstanceMember = instance_mod.HostInstanceMember;
 const ImportBinding = instance_mod.ImportBinding;
 const InterfaceValue = instance_mod.InterfaceValue;
+pub const LinkFailure = @import("link_failure.zig").LinkFailure;
 const ctypes = @import("types.zig");
 const abi = @import("canonical_abi.zig");
 const async_mod = @import("async.zig");
@@ -8580,10 +8581,11 @@ pub const WasiCliAdapter = struct {
     stderr_operation_claim: stable_resource.ConditionalOperationClaim = .init,
     stdin_operation_claim: stable_resource.ConditionalOperationClaim = .init,
 
-    /// `wasi:cli/exit.exit` (or `exit-with-code`). The host fn
-    /// also returns `error.Trap`; `runLoadedComponent` checks this
-    /// field to translate the trap into a normal `RunOutcome`.
+    /// `wasi:cli/exit.exit` (or `exit-with-code`). The host fn also returns `error.Trap`;
+    /// `runLoadedComponent` checks this field to translate the trap into a normal `RunOutcome`.
     exit_code: ?u32 = null,
+    /// The import that an instance could not link, for the message of `wamr run` and `wamr serve`.
+    link_failure: ?LinkFailure = null,
     exit_state_claim: stable_resource.ConditionalOperationClaim = .init,
     /// Per-request sandbox fuel budget for `wamr serve` (null = unmetered).
     http_request_fuel: ?u32 = null,
@@ -34947,9 +34949,8 @@ pub const RunComponentError = error{
     /// interp fallback in `wamr run`. See issue #644.
     AotImportUnresolvable,
     LinkFailed,
-    /// A deferred core-module `(start ...)` directive trapped while
-    /// `linkImports` was draining the pending starts — typically a
-    /// `_initialize`-style fixup that reaches an import wamr does not
+    /// A deferred core-module `(start ...)` directive trapped while `linkImports` was draining the
+    /// pending starts — typically a `_initialize`-style fixup that reaches an import wamr does not
     /// fully support (issue #308 surfaces this distinct from `LinkFailed`).
     StartTrapped,
     NoRunExport,
@@ -35887,7 +35888,7 @@ pub fn runLoadedComponent(
             if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
             return error.StartTrapped;
         },
-        else => return error.LinkFailed,
+        else => return LinkFailure.failed(adapter, inst),
     };
 
     if (inst.getExport("run") == null) {
@@ -35923,9 +35924,8 @@ pub fn runLoadedComponent(
 ///     map requires the indexspace work tracked under `142-1b-indexspaces`
 ///     and is deferred. Until then, real Rust components are rejected
 ///     with `error.NoRunExport` rather than silently mis-exiting.
-///   - Binds WASI imports against `adapter`'s `wasi:cli/stdout` +
-///     `wasi:io/streams` interfaces; any other instance import will
-///     surface as `error.LinkFailed` from `linkImports`.
+///   - Binds the imports to the WASI interfaces of `adapter`; one that cannot be linked fails
+///     with `error.LinkFailed` and is kept in `adapter.link_failure`.
 ///   - The `run` export must return `result<_,_>`. Trapping inside `run`
 ///     surfaces as `error.Trap` from this function.
 pub fn runComponentBytes(
@@ -36061,13 +36061,12 @@ pub fn runLoadedComponentP3(
             if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
             return error.StartTrapped;
         },
-        else => return error.LinkFailed,
+        else => return LinkFailure.failed(adapter, inst),
     };
 
-    // Install the adapter's async-event driver so `waitable-set.wait`
-    // can advance time / drain `wasi:clocks` timers (#551). Same for the
-    // task.cancel propagation hook used by `multi-clock-wait`. Cleared
-    // implicitly when `inst.deinit()` runs at function exit.
+    // Install the adapter's async-event driver so `waitable-set.wait` can advance time / drain
+    // `wasi:clocks` timers (#551). Same for the task.cancel propagation hook used by
+    // `multi-clock-wait`. Cleared implicitly when `inst.deinit()` runs at function exit.
     inst.async_event_driver = &WasiCliAdapter.driveAsyncEvents;
     inst.async_event_driver_ctx = adapter;
     inst.async_cancel_driver = &WasiCliAdapter.cancelAllPendingTimers;

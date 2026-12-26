@@ -11,6 +11,7 @@ const guestText = @import("../runtime/common/guest_text.zig").guestText;
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const executor_mod = @import("executor.zig");
 const indexspace = @import("indexspace.zig");
+const LinkFailure = @import("link_failure.zig").LinkFailure;
 const resource_types = @import("resource_types.zig");
 const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
@@ -708,6 +709,8 @@ pub const ComponentInstance = struct {
     /// The instance of the component that defines this one's component, which outer aliases
     /// reach; not always the instance that instantiated this one.
     parent: ?*ComponentInstance = null,
+    /// On the outermost instance: the first import that `linkImports` could not bind.
+    link_failure: ?LinkFailure = null,
     /// Set on the outermost component, see `markTrapped`.
     trapped: std.atomic.Value(bool) = .init(false),
     /// Forwarding-`HostFunc` contexts owned by THIS instance — i.e. the
@@ -2068,6 +2071,7 @@ pub const ComponentInstance = struct {
         providers: std.StringHashMapUnmanaged(ImportBinding),
     ) !void {
         for (self.component.imports) |imp| {
+            errdefer LinkFailure.note(self, imp.name);
             const maybe_binding = providers.get(imp.name);
             if (maybe_binding) |binding| {
                 if (!importKindMatches(imp, binding)) return error.ImportKindMismatch;
@@ -2153,6 +2157,7 @@ pub const ComponentInstance = struct {
         defer providers.deinit(self.allocator);
 
         for (subcomp.imports) |child_imp| {
+            errdefer LinkFailure.note(child, child_imp.name);
             const arg = findInstantiateArg(ie.args, child_imp.name) orelse {
                 if (child_imp.desc != .type) return error.SubComponentLinkFailed;
                 continue;
@@ -2162,9 +2167,7 @@ pub const ComponentInstance = struct {
                 if (arg.sort_idx.sort != .instance) return error.SubComponentLinkFailed;
                 continue;
             }
-            const binding = self.resolveSubComponentArg(child, child_imp, arg) catch |e| {
-                return e;
-            };
+            const binding = try self.resolveSubComponentArg(child, child_imp, arg);
             providers.put(self.allocator, child_imp.name, binding) catch
                 return error.OutOfMemory;
         }
@@ -2187,6 +2190,8 @@ pub const ComponentInstance = struct {
             .type => return .{ .host_func = .{} }, // never inspected; satisfies importKindMatches loosely
             .func => {
                 if (arg.sort_idx.sort != .func) return error.SubComponentLinkFailed;
+                // A host function, also one that this component imports, is passed on as it is.
+                if (resolveComponentFuncToHostFunc(self, self.component, arg.sort_idx.idx)) |hf| return .{ .host_func = hf };
                 const flat = self.flattenComponentFunc(arg.sort_idx.idx) catch
                     return error.SubComponentLinkFailed;
                 const child_type_idx: u32 = switch (child_imp.desc) {
@@ -2237,56 +2242,11 @@ pub const ComponentInstance = struct {
                 switch (target) {
                     .host_instance => |hi| return .{ .host_instance = hi },
                     .runtime_instance => |target_inst| {
-                        // Synthesize a HostInstance whose members
-                        // forward to `target_inst` named exports.
-                        // The member name in the runtime export map
-                        // is `<arg-name-on-target>/<member>` for
-                        // exports of an instance member, but here
-                        // the target instance is the runtime
-                        // ComponentInstance whose `exported_funcs`
-                        // is keyed by the names we already publish.
-                        // For each member func in the child's
-                        // expected instance type, we look up
-                        // `target_inst.exported_funcs.get(<member-name-as-published-on-target>)`.
-                        // Per current registration, the parent
-                        // instance publishes instance-typed exports
-                        // dotted under `<instance-name>/<member>`.
-                        // The arg's `sort_idx.idx` references that
-                        // instance in the parent's index space —
-                        // the canonical published name for its
-                        // members on the parent equals the export
-                        // name under which the parent is *exporting*
-                        // that instance, but we don't have that name
-                        // here. So instead we register names directly
-                        // off of `target_inst.exported_funcs` keyed
-                        // by member name alone, which matches what
-                        // the issue's compose-shaped components emit
-                        // (see registerInstanceExport: it publishes
-                        // bare member names for a specific subset).
-                        //
-                        // For the wasm-tools-compose pattern at hand
-                        // — parent passes `(with "docs:adder/add@…"
-                        // (instance 9))` to the child — the
-                        // resolution lands on a parent sub_instance
-                        // whose own `<instance-name>/<member>` keys
-                        // are derivable from the parent instance's
-                        // export decl that backs that arg. We
-                        // recover the instance-name-on-target by
-                        // walking the parent instance expression to
-                        // find the export name.
-                        //
-                        // Concretely, for the arg referencing parent
-                        // index `idx` resolving to a
-                        // sub_instance N, we look at how that
-                        // sub_instance was registered on the parent
-                        // (i.e. find the parent's export with
-                        // `sort_idx.idx == idx and sort == .instance`)
-                        // — but that doesn't always exist, e.g. when
-                        // an alias produces an intermediate instance.
-                        // Implement a focused walk that handles the
-                        // case where `idx` resolves to an alias-export
-                        // off another runtime instance: the alias
-                        // name IS the prefix we need.
+                        // Synthesize a HostInstance whose members forward to the functions that
+                        // `target_inst` publishes: under `<prefix>/<member>`, where the prefix
+                        // is the name under which this component exports the instance or, for
+                        // an alias of an instance export (as wasm-tools compose passes them),
+                        // the name of that export; else under the bare member name.
                         const member_prefix = self.lookupInstancePublishedPrefix(arg.sort_idx.idx);
 
                         const hi = try child.allocator.create(HostInstance);

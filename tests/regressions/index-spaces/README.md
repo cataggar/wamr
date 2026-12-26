@@ -6,6 +6,7 @@ A component names what it instantiates, calls or exports by an index into the in
 - `outer-alias-start.wat` instantiates a component whose start function traps, only through an outer alias.
 - `outer-alias-types.wat` instantiates, through an outer alias, a component whose import has a type of the component that defines it, not of the one that instantiates it.
 - `func-exports.wat` names functions whose index comes after an export of a function, or after an alias that follows a lift, also through the shim component that wit-component makes for `wasi:cli/run`. Each returns 7 for the right function and 9 for the wrong one.
+- `host-func-args.wat` passes functions of the host to nested components: a function of an imported instance, an imported function, and one that a nested component passes on. The test binds them to a host function.
 
 `src/tests/index_spaces_test.zig` and `zig build test-index-spaces` run them in every mode. Wasmtime gives the same results:
 
