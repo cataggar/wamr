@@ -10228,13 +10228,13 @@ pub const WasiCliAdapter = struct {
         // 2. Allocate a `future<result<_,error-code>>` already settled
         //    to ok. Lowered ABI for `result<_,error-code>` is a single
         //    discriminant byte (0 = ok). The payload is owned by the
-        //    Future and freed when it transitions to .closed.
+        //    Future, which the instance frees with its allocator.
         const future_handle = ci.allocAsyncHandle();
-        const ok_payload = self.allocator.alloc(u8, 1) catch return error.OutOfMemory;
+        const ok_payload = ci.allocator.alloc(u8, 1) catch return error.OutOfMemory;
         ok_payload[0] = 0;
         const fut_entry = async_mod.Future{ .state = .ready, .payload = ok_payload };
-        ci.futures.put(self.allocator, future_handle, fut_entry) catch {
-            self.allocator.free(ok_payload);
+        ci.futures.put(ci.allocator, future_handle, fut_entry) catch {
+            ci.allocator.free(ok_payload);
             return error.OutOfMemory;
         };
         errdefer _ = ci.futures.remove(future_handle);
@@ -10362,10 +10362,11 @@ pub const WasiCliAdapter = struct {
             var stream_lease = initial_lease;
             const s = stream_lease.value();
             if (s.buffer.items.len > 0) {
+                // The instance buffered these bytes with its allocator.
                 var detached = s.buffer;
                 s.buffer = .empty;
                 stream_lease.release();
-                defer detached.deinit(self.allocator);
+                defer detached.deinit(ci.allocator);
                 switch (try self.writeStream(target, detached.items)) {
                     .ok => {},
                     .err, .closed => {
@@ -10469,8 +10470,9 @@ pub const WasiCliAdapter = struct {
                     fut.pending_read = null;
                 } else if (fut.payload == null) {
                     // No parked reader yet — buffer the discriminant so
-                    // a subsequent `future.read` can copy it out.
-                    if (c.adapter.allocator.alloc(u8, 1)) |buf| {
+                    // a subsequent `future.read` can copy it out, and free
+                    // it with the allocator of the instance.
+                    if (c.ci.allocator.alloc(u8, 1)) |buf| {
                         buf[0] = 0;
                         fut.payload = buf;
                     } else |_| {
@@ -28449,30 +28451,14 @@ pub const WasiCliAdapter = struct {
     /// Synchronous deny path for `httpClientSendP3`: mint a settled
     /// P3 future whose payload is the canonical-ABI-lowered err
     /// envelope, return `.handle` so the trampoline observes the
-    /// same shape as the deferred path. On lowering failure falls
-    /// through to a `.result_val` so the host caller's path still
-    /// completes (the trampoline degrades to `STATUS_RETURNED`
-    /// with handle=0 and the guest reads zeroed memory — better
-    /// than a trap on a default-deny rejection). (#589)
+    /// same shape as the deferred path. (#589)
     fn httpClientSendP3DenyDeferred(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         results: []InterfaceValue,
         code: HttpErrorCode,
     ) anyerror!void {
-        const fh = self.spawnReadyHttpP3ClientSendErrFuture(ci, code) catch {
-            // Lowering / allocation failure — fall back to the legacy
-            // `.result_val` shape so non-trampoline callers (the unit
-            // tests pre-#589) still see a usable shape. The trampoline
-            // collapses this to `STATUS_RETURNED` handle=0, which is
-            // observably a denied request — acceptable for an
-            // exceptional code path. The deferred-completion
-            // trampoline-shape requirement still holds for the
-            // happy-deny path above.
-            results[0] = try httpP3BuildClientSendErrIv(self.allocator, code);
-            return;
-        };
-        results[0] = .{ .handle = fh };
+        results[0] = .{ .handle = try self.spawnReadyHttpP3ClientSendErrFuture(ci, code) };
     }
 
     /// Result of dispatching a guest-exported `incoming-handler.handle`.

@@ -386,12 +386,17 @@ pub fn forwardingHostFnCall(
     allocator: Allocator,
 ) anyerror!void {
     const ctx: *const ForwardingHostFnCtx = @ptrCast(@alignCast(ctx_opaque orelse return error.FunctionNotFound));
-    var arena = std.heap.ArenaAllocator.init(allocator);
+    // `allocator` can be an arena, which takes back only its last allocation, and the
+    // callee allocates its results after this.
+    var buffer: [1024]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buffer, allocator);
+    var arena = std.heap.ArenaAllocator.init(scratch.allocator());
     defer arena.deinit();
     const caller = callerSide(ci);
     const callee = calleeSide(@constCast(ctx.owner), LiftOptions.fromOpts(ctx.local.opts));
     // Strings and lists have to be in the memory of the callee. (#719)
-    const moved = try arena.allocator().alloc(InterfaceValue, args.len);
+    var moved_buffer: [8]InterfaceValue = undefined;
+    const moved = if (args.len <= moved_buffer.len) moved_buffer[0..args.len] else try arena.allocator().alloc(InterfaceValue, args.len);
     if (ctx.param_types.len != args.len) return error.InvalidFuncType;
     const arguments: transfer.Transfer = .{ .from = caller, .to = callee, .registry = ctx.registry, .arena = arena.allocator() };
     for (args, ctx.param_types, moved) |arg, t, *new| new.* = try arguments.value(t, arg);
@@ -436,15 +441,12 @@ const ResultReceiver = struct {
     /// The one of the caller, in which its `realloc` runs.
     context: ?*execution_context.ThreadExecutionContext,
 
-    fn take(self: ResultReceiver, results: []InterfaceValue, allocator: Allocator) anyerror!void {
+    /// In place: a copy of the parts and a free of the old ones would leave holes in an
+    /// arena.
+    fn take(self: ResultReceiver, results: []InterfaceValue) anyerror!void {
         var scope: ?execution_context.ActiveScope = if (self.context) |context| context.enter() else null;
         defer if (scope) |*active| active.deinit();
-        for (results, self.types) |*result, t| {
-            if (!transfer.hasPointers(self.transfer.registry, t)) continue;
-            const new = try transfer.copy(try self.transfer.value(t, result.*), allocator);
-            result.deinit(allocator);
-            result.* = new;
-        }
+        for (results, self.types) |*result, t| try self.transfer.update(t, result);
     }
 };
 
@@ -815,7 +817,7 @@ fn callComponentFuncByLocalWithHostTaskContext(
 
     // The caller gets the results as they were checked, before other threads of the
     // callee can change them.
-    if (receiver) |to| to.take(out_results, allocator) catch |err| return resultLiftFailed(exported.core_func_idx, err);
+    if (receiver) |to| to.take(out_results) catch |err| return resultLiftFailed(exported.core_func_idx, err);
 
     // Drain any queued `.ready` explicit component threads before post-return.
     const active_thread_ctx = execution_context.current();
@@ -9011,9 +9013,13 @@ pub const ComponentTrampolineCtx = struct {
         if (self.lower_opts.is_async or self.is_async_func) for (self.result_types) |t| {
             if (transfer.hasPointers(registry, t)) return error.UnsupportedStringEncoding;
         };
-        var arena = std.heap.ArenaAllocator.init(allocator);
+        // `allocator` can be an arena, which takes back only its last allocation, and the
+        // host function allocates its results after this.
+        var buffer: [2048]u8 = undefined;
+        var scratch: std.heap.BufferFirstAllocator = .init(&buffer, allocator);
+        var arena = std.heap.ArenaAllocator.init(scratch.allocator());
         defer arena.deinit();
-        var memory: transfer.HostMemory = .{ .allocator = allocator };
+        var memory: transfer.HostMemory = .{ .allocator = scratch.allocator() };
         defer memory.deinit();
         const host = memory.side(inst);
         const guest: transfer.Side = .{
@@ -9022,7 +9028,8 @@ pub const ComponentTrampolineCtx = struct {
             .realloc = if (options) |o| o.realloc else null,
             .encoding = self.lower_opts.string_encoding,
         };
-        const moved = try arena.allocator().alloc(InterfaceValue, args.len);
+        var moved_buffer: [8]InterfaceValue = undefined;
+        const moved = if (args.len <= moved_buffer.len) moved_buffer[0..args.len] else try arena.allocator().alloc(InterfaceValue, args.len);
         const to_host: transfer.Transfer = .{ .from = guest, .to = host, .registry = registry, .arena = arena.allocator() };
         for (args, self.param_types, moved) |arg, t, *new| new.* = try to_host.value(t, arg);
         {
@@ -9036,7 +9043,7 @@ pub const ComponentTrampolineCtx = struct {
             .types = self.result_types,
             .context = null,
         };
-        if (self.result_types.len == results.len) try receiver.take(results, allocator);
+        if (self.result_types.len == results.len) try receiver.take(results);
     }
 
     /// Give the handles in the results to the caller.
