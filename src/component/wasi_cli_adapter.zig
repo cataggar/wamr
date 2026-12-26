@@ -35036,6 +35036,7 @@ pub const RunComponentError = error{
     UnsupportedTimeoutArtifact,
     MemoryLimitExceeded,
     TableLimitExceeded,
+    InstanceLimitExceeded,
     OutOfMemory,
 };
 
@@ -35922,6 +35923,7 @@ pub fn runLoadedComponent(
         error.AotImportUnresolvable => return error.AotImportUnresolvable,
         error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
         error.TableLimitExceeded => return error.TableLimitExceeded,
+        error.InstanceLimitExceeded => return error.InstanceLimitExceeded,
         else => return error.InstantiateFailed,
     };
     defer {
@@ -36096,6 +36098,7 @@ pub fn runLoadedComponentP3(
         error.AotImportUnresolvable => return error.AotImportUnresolvable,
         error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
         error.TableLimitExceeded => return error.TableLimitExceeded,
+        error.InstanceLimitExceeded => return error.InstanceLimitExceeded,
         else => return error.InstantiateFailed,
     };
     defer {

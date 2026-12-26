@@ -2826,6 +2826,19 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_component_precompile_nested_tests.step);
     test_lazy_jit_step.dependOn(&run_component_precompile_nested_tests.step);
 
+    const component_instance_limit_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/component_instance_limit_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    component_instance_limit_module.addImport("wamr", lib_module);
+    const component_instance_limit_tests = b.addTest(.{
+        .root_module = component_instance_limit_module,
+    });
+    const run_component_instance_limit_tests = b.addRunArtifact(component_instance_limit_tests);
+    test_step.dependOn(&run_component_instance_limit_tests.step);
+    test_lazy_jit_step.dependOn(&run_component_instance_limit_tests.step);
+
     // #1141: content-keyed `.cwasm` compile cache (key derivation,
     // integrity checks, atomic publish, clear, cache-aware compiles).
     const cwasm_cache_module = b.createModule(.{

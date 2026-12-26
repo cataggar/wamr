@@ -34,6 +34,7 @@ pub const HttpInstance = struct {
             error.AotImportUnresolvable => return error.AotImportUnresolvable,
             error.MemoryLimitExceeded => return error.MemoryLimitExceeded,
             error.TableLimitExceeded => return error.TableLimitExceeded,
+            error.InstanceLimitExceeded => return error.InstanceLimitExceeded,
             else => return error.InstantiateFailed,
         };
         errdefer releaseInstance(inst, adapter);

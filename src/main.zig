@@ -1406,6 +1406,7 @@ fn runComponent(
             },
             error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
             error.TableLimitExceeded => std.debug.print("error: table element limit exceeded\n", .{}),
+            error.InstanceLimitExceeded => std.debug.print("error: resource limit exceeded: more than 10000 core instances, memories or tables in one component\n", .{}),
             error.Trap => std.debug.print("Error: component trapped during run\n", .{}),
             else => std.debug.print("Error: component run failed: {}\n", .{err}),
         }
@@ -1518,6 +1519,7 @@ fn runHttpComponent(
             error.ExecutionTimedOut => std.debug.print("error: execution timed out\n", .{}),
             error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
             error.TableLimitExceeded => std.debug.print("error: table element limit exceeded\n", .{}),
+            error.InstanceLimitExceeded => std.debug.print("error: resource limit exceeded: more than 10000 core instances, memories or tables in one component\n", .{}),
             error.InstantiateFailed => std.debug.print("Error: failed to instantiate component\n", .{}),
             else => std.debug.print("Error: HTTP server failed: {}\n", .{err}),
         }

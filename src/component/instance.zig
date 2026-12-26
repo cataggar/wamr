@@ -2760,6 +2760,9 @@ pub const InstantiationError = error{
     /// during AOT instantiation (#889), but the sidecar was missing or
     /// otherwise could not be attached.
     LazyJitAttachFailed,
+    /// The component and its nested components would make more than 10,000 core instances,
+    /// memories or tables (see `core_backend.Counts`).
+    InstanceLimitExceeded,
     /// The platform could not create the interruption primitive required by
     /// the component's Preview-1 thread manager.
     ThreadCancellationUnavailable,
@@ -2778,8 +2781,8 @@ pub const InstantiationError = error{
 ///     a `componentTrampoline` + per-slot `ComponentTrampolineCtx` on that
 ///     import slot so future core calls bridge back to the host `HostFunc`.
 ///
-/// For legacy callers with `core_instances.len == 0`, falls back to the
-/// pre-2A behaviour of instantiating each `core_module` exactly once.
+/// A core module that no `.instantiate` expression names is not
+/// instantiated, as in Wasmtime.
 pub fn instantiate(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
@@ -2830,6 +2833,17 @@ pub fn instantiateWithOptions(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     options: Options,
+) InstantiationError!*ComponentInstance {
+    var counts: core_backend.Counts = .{};
+    return instantiateCounted(component, allocator, options, &counts);
+}
+
+/// `counts` holds what the outermost component and its nested components have made so far.
+fn instantiateCounted(
+    component: *const ctypes.Component,
+    allocator: std.mem.Allocator,
+    options: Options,
+    counts: *core_backend.Counts,
 ) InstantiationError!*ComponentInstance {
     const inst = allocator.create(ComponentInstance) catch return error.OutOfMemory;
     const async_tables = blk: {
@@ -2991,6 +3005,8 @@ pub fn instantiateWithOptions(
                 .instantiate => |ie| {
                     if (ie.module_idx >= component.core_modules.len) continue;
                     const core_mod = component.core_modules[ie.module_idx];
+                    // Counted once, also when AOT falls back to the interpreter.
+                    var counted = false;
 
                     // #644: AOT fast-path — only viable when every
                     // import this core declares can be satisfied by
@@ -3148,6 +3164,8 @@ pub fn instantiateWithOptions(
                             };
                             defer if (imported_tag_overrides.len > 0) allocator.free(imported_tag_overrides);
 
+                            try counts.add(aot_module_ptr.memories.len, aot_module_ptr.tables.len);
+                            counted = true;
                             const aot_inst_ptr = aot_runtime.instantiateWithOverridesAndLimits(aot_module_ptr, inst.allocator, imported_table_overrides, imported_memory_overrides, imported_global_overrides, imported_function_overrides, imported_tag_overrides, .{
                                 .max_memory_pages = inst.options.max_memory_pages,
                                 .max_table_elements = inst.options.max_table_elements,
@@ -3608,6 +3626,7 @@ pub fn instantiateWithOptions(
                     // cross-instance wiring. A slot that stays null has a
                     // `host_func_entries[i]` (canon.lower) or is unresolved
                     // and traps when called.
+                    if (!counted) try counts.add(module_ptr.memories.len, module_ptr.tables.len);
                     const mi = inst_mod.instantiateWithOptions(module_ptr, allocator, .{
                         .import_ctx = if (has_imports_resolved) .{
                             .functions = imps_buf,
@@ -3639,19 +3658,6 @@ pub fn instantiateWithOptions(
                 },
             }
         }
-    } else if (component.core_modules.len > 0) {
-        // Legacy path: one core instance per core module.
-        const cis = allocator.alloc(ComponentInstance.CoreInstanceEntry, component.core_modules.len) catch return error.OutOfMemory;
-        for (component.core_modules, 0..) |core_mod, i| {
-            cis[i] = .{};
-            const mod_alloc = inst.module_arena.allocator();
-            const module = loader.load(core_mod.data, mod_alloc) catch continue;
-            const module_ptr = mod_alloc.create(core_types.WasmModule) catch continue;
-            module_ptr.* = module;
-            const module_inst = inst_mod.instantiate(module_ptr, allocator) catch continue;
-            cis[i].module_inst = module_inst;
-        }
-        inst.core_instances = cis;
     }
 
     if (comptime config.lib_wasi_threads) {
@@ -3750,8 +3756,8 @@ pub fn instantiateWithOptions(
                     // `PrecompiledCore.component` scopes the entries of
                     // `precompiled_cores` to one (sub-)component each, so
                     // siblings do not collide on `module_idx`. (#662 phase D)
-                    subs[i] = instantiateWithOptions(subcomp, allocator, inst.options) catch
-                        return error.SubComponentInstantiateFailed;
+                    subs[i] = instantiateCounted(subcomp, allocator, inst.options, counts) catch |err|
+                        return if (err == error.InstanceLimitExceeded) err else error.SubComponentInstantiateFailed;
                     subs[i].?.parent = inst;
                 },
             }
