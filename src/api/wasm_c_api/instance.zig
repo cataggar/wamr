@@ -193,15 +193,6 @@ fn clampTableSandbox(tbl: *core_types.TableInstance, max_elems_cap: u32) void {
     );
 }
 
-fn globalHasNonNullFuncRef(g: *const externs.GlobalObj) bool {
-    if (g.ref_value != null) return true;
-    return switch (g.core_global.value) {
-        .funcref => |v| v != null,
-        .nonfuncref => |v| v != null,
-        else => false,
-    };
-}
-
 // ---------------------------------------------------------------------------
 // Instantiation core (Interpreter & AOT/JIT)
 // ---------------------------------------------------------------------------
@@ -400,7 +391,7 @@ fn instantiateInterpImpl(
                 {
                     return failWithTrap(trap_out, "incompatible table import type or limits");
                 }
-                if (store.findAotTableOwner(tbl_obj.core_table) != null) {
+                if (store.aotTableBindingInfo(tbl_obj.core_table).count != 0) {
                     return failWithTrap(trap_out, "sharing a table between interpreter and AOT/JIT instances is unsupported");
                 }
                 if (req.elem_tidx != 0xFFFF_FFFF) {
@@ -763,12 +754,6 @@ fn instantiateAotImpl(
                 {
                     return failWithTrap(trap_out, "incompatible table import type or limits");
                 }
-                // Fail closed on multi-instance shared AOT tables (protects
-                // against cross-instance raw elem-segment VmCtx confusion and
-                // unsubscribed guest `table.grow` UAF).
-                if (store.findAotTableOwner(tbl_obj.core_table) != null) {
-                    return failWithTrap(trap_out, "sharing a table across multiple AOT/JIT instances is unsupported");
-                }
                 if (store.hasInterpTableBinding(tbl_obj.core_table)) {
                     return failWithTrap(trap_out, "sharing a table between interpreter and AOT/JIT instances is unsupported");
                 }
@@ -815,13 +800,16 @@ fn instantiateAotImpl(
                 {
                     return failWithTrap(trap_out, "incompatible global import type");
                 }
-                if (req.val_type.isFuncRef()) {
-                    if (globalHasNonNullFuncRef(glb_obj)) {
-                        return failWithTrap(trap_out, "non-null cross-instance funcref global import is unsupported in AOT");
-                    }
-                    if (req.mutable and store.hasAnyAotGlobalBinding(glb_obj.core_global)) {
-                        return failWithTrap(trap_out, "sharing a mutable funcref global across multiple AOT instances is unsupported");
-                    }
+                // An instance that imports or exports a function global has its thunks before its
+                // code runs. Only a function that the host stored still needs its owner's.
+                const host_owner = glb_obj.hostFunctionOwner() catch
+                    return failWithTrap(trap_out, "non-null cross-instance funcref global import is unsupported in AOT");
+                if (host_owner) |owner| {
+                    aot_runtime.ensureContextThunks(owner) catch
+                        return failWithTrap(trap_out, "cannot create a cross-instance funcref global");
+                    glb_obj.core_global.source_aot = @ptrCast(owner);
+                    glb_obj.core_global.native.valid = false;
+                    aot_runtime.globals_mod.toNative(owner, glb_obj.core_global);
                 }
                 try retainImport(&retained, ext);
                 glb_overrides[glb_idx] = glb_obj.core_global;
@@ -919,7 +907,7 @@ fn instantiateAotImpl(
     store.retainInstanceWithBindings(obj, true, aot_inst.tables, aot_inst.globals) catch |err| switch (err) {
         error.TableAlreadyBound => return failWithTrap(
             trap_out,
-            "sharing a table across multiple AOT/JIT instances is unsupported",
+            "sharing a table between interpreter and AOT/JIT instances is unsupported",
         ),
         error.OutOfMemory => return error.OutOfMemory,
     };

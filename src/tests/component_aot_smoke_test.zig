@@ -831,10 +831,10 @@ test "an import between core instances has the type that is supplied" {
             try std.testing.expect(!try canLink(definitions, case.exported, case.other, aot_only));
         }
     }
-    // Compiled code would call the function with the memory and globals of the importing module.
+    // Compiled references enter the function with the exporting instance's context.
     const function = "(global (export \"x\") (ref $a) (ref.func $f))";
     try std.testing.expect(try canLink(definitions, function, "(global funcref)", false));
-    try std.testing.expect(!try canLink(definitions, function, "(global funcref)", true));
+    try std.testing.expect(try canLink(definitions, function, "(global funcref)", true));
 }
 
 /// Instantiates a component of a core module that exports `x` and one that imports it.

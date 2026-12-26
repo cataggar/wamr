@@ -117,12 +117,6 @@ test "an immutable global is imported as a supertype of its type" {
     try std.testing.expectError(error.IncompatibleImport, refused.link(
         \\(module (type $other (sub (func (result i64)))) (import "a" "g" (global (ref null $other))))
     , exporter.inst.globals));
-
-    // A function runs only with the memory and globals of its own instance.
-    var exporter_of_function: Instance = undefined;
-    try exporter_of_function.init(types_of_exporter ++ "(global (export \"g\") (ref null $sub) (ref.func $f)))", null);
-    defer exporter_of_function.deinit();
-    try std.testing.expectError(error.IncompatibleImport, refused.link(importing, exporter_of_function.inst.globals));
 }
 
 test "declarative segments keep the numbers of later ones" {

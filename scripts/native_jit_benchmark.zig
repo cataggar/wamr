@@ -784,7 +784,7 @@ fn validateNativeTarget(value: Value) !void {
     const obj = try requireKeys(value, &.{ "triple", "abi", "contract_version", "aot_profile", "jit_profile" });
     try requireExactString(obj.get("triple").?, "x86_64-freestanding-none");
     try requireExactString(obj.get("abi").?, "sysv");
-    try requireExactInt(obj.get("contract_version").?, 1);
+    try requireExactInt(obj.get("contract_version").?, 2);
     try requireExactString(obj.get("aot_profile").?, "0x554b0001");
     try requireExactString(obj.get("jit_profile").?, "0x554b0002");
 }
@@ -1486,7 +1486,7 @@ fn makeNativeFixtureReceipt(allocator: Allocator, executables: Value, images: Va
         \\  "lifecycle": "same-instance-workload-initializes-memory-in-timed-call",
         \\  "allocator": "unit-test-allocator",
         \\  "page_policy": "unit-test-page-policy",
-        \\  "target": {"triple": "x86_64-freestanding-none", "abi": "sysv", "contract_version": 1, "aot_profile": "0x554b0001", "jit_profile": "0x554b0002"},
+        \\  "target": {"triple": "x86_64-freestanding-none", "abi": "sysv", "contract_version": 2, "aot_profile": "0x554b0001", "jit_profile": "0x554b0002"},
         \\  "options": {
         \\    "presets": ["fast", "full"],
         \\    "verify": "after_each_pass",

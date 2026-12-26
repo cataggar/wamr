@@ -309,6 +309,7 @@ pub const Instance = struct {
         self.vmctx.host_functions_ptr = @intFromPtr(self.host_pointers.ptr);
         self.vmctx.host_functions_count = @intCast(self.hosts.len);
         self.vmctx.funcptrs_ptr = @intFromPtr(self.functions.ptr);
+        self.vmctx.funcref_ptrs_ptr = @intFromPtr(self.functions.ptr);
         self.vmctx.sig_table_ptr = @intFromPtr(self.signatures.ptr);
         self.vmctx.func_sig_ids_ptr = @intFromPtr(self.function_signatures.ptr);
         self.refreshTables();
@@ -319,6 +320,7 @@ pub const Instance = struct {
         self.vmctx.data_drop_fn = @intFromPtr(&dataDrop);
         self.vmctx.table_grow_fn = @intFromPtr(&tableGrow);
         self.vmctx.table_set_fn = @intFromPtr(&tableSet);
+        self.vmctx.table_fill_fn = @intFromPtr(&tableFill);
         self.vmctx.table_init_fn = @intFromPtr(&tableInit);
         self.vmctx.elem_drop_fn = @intFromPtr(&elementDrop);
         self.vmctx.trap_oob_fn = @intFromPtr(&trapOutOfBounds);
@@ -472,7 +474,12 @@ pub const Instance = struct {
     }
 
     fn refreshTables(self: *Instance) void {
-        for (self.tables, self.table_descriptors) |t, *d| d.* = .{ .ptr = @intFromPtr(t.pointers.ptr), .len = t.size, .type_backing_ptr = @intFromPtr(t.signatures.ptr) };
+        for (self.tables, self.table_descriptors) |t, *d| d.* = .{
+            .ptr = @intFromPtr(t.pointers.ptr),
+            .len = t.size,
+            .type_backing_ptr = @intFromPtr(t.signatures.ptr),
+            .reference_backing_ptr = @intFromPtr(t.pointers.ptr),
+        };
         self.vmctx.tables_info_ptr = @intFromPtr(self.table_descriptors.ptr);
         if (self.tables.len != 0) {
             self.vmctx.func_table_ptr = self.table_descriptors[0].ptr;
@@ -555,6 +562,14 @@ fn tableGrow(ctx: *abi.VmCtx, value: i64, delta: i32, table: u32) callconv(.c) i
     t.size = next;
     self.refreshTables();
     return @bitCast(old);
+}
+fn tableFill(ctx: *abi.VmCtx, offset_table: u64, value: usize, len: u32) callconv(.c) void {
+    const self = owner(ctx);
+    const offset: u32 = @truncate(offset_table);
+    const table: u32 = @truncate(offset_table >> 32);
+    if (table >= self.tables.len or !inBounds(offset, len, self.tables[table].size))
+        self.stop(.{ .trap = .out_of_bounds_table });
+    for (offset..offset + len) |i| self.setTableEntry(table, @intCast(i), value);
 }
 fn tableInit(ctx: *abi.VmCtx, segment_table: u64, dst_src: u64, len: u32) callconv(.c) void {
     const self = owner(ctx);

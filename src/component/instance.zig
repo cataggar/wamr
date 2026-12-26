@@ -18,6 +18,7 @@ const core_backend = @import("core_backend.zig");
 const aot_loader = @import("../runtime/aot/loader.zig");
 const aot_runtime = @import("../runtime/aot/runtime.zig");
 const shared_code = @import("../runtime/aot/shared_code.zig");
+const aot_function_refs = @import("../runtime/aot/function_refs.zig");
 const host_trampolines = @import("../runtime/aot/host_trampolines.zig");
 const call_frame_mod = @import("call_frame.zig");
 const execution_context = @import("../runtime/common/execution_context.zig");
@@ -3031,6 +3032,9 @@ pub fn instantiateWithOptions(
                             };
                             defer if (imported_global_overrides.len > 0) allocator.free(imported_global_overrides);
 
+                            const imported_funcref_overrides = try allocator.alloc(?usize, aot_module_ptr.import_function_count);
+                            @memset(imported_funcref_overrides, null);
+                            defer if (imported_funcref_overrides.len > 0) allocator.free(imported_funcref_overrides);
                             const imported_function_overrides = resolveAotImportedFunctionOverrides(
                                 allocator,
                                 inst,
@@ -3040,6 +3044,7 @@ pub fn instantiateWithOptions(
                                 ie.args,
                                 ie.module_idx,
                                 aot_module_ptr,
+                                imported_funcref_overrides,
                             ) catch |err| {
                                 std.log.warn("[aot reject] core module {d}: imported function override resolution failed: {s}", .{ ie.module_idx, @errorName(err) });
                                 if (aot_only) return error.AotImportUnresolvable;
@@ -3091,12 +3096,7 @@ pub fn instantiateWithOptions(
                                     break :aot_blk;
                                 };
                             }
-                            aot_runtime.mapCode(aot_inst_ptr) catch |err| {
-                                std.log.warn("aot core code-map failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
-                                if (aot_only) return error.AotImportUnresolvable;
-                                break :aot_blk;
-                            };
-                            core.lazy_driver = inst.options.attachLazyJit(precompiled_entry, aot_inst_ptr, allocator) catch |err| switch (err) {
+                            core.lazy_driver = inst.options.mapCode(precompiled_entry, aot_inst_ptr, allocator) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 error.LazyJitSidecarUnavailable => {
                                     std.log.warn(
@@ -3106,6 +3106,17 @@ pub fn instantiateWithOptions(
                                     if (aot_only) return error.LazyJitAttachFailed;
                                     break :aot_blk;
                                 },
+                                else => {
+                                    std.log.warn("aot core code-map failed for module {d}: {s}", .{ ie.module_idx, @errorName(err) });
+                                    if (aot_only) return error.AotImportUnresolvable;
+                                    break :aot_blk;
+                                },
+                            };
+                            aot_runtime.overrideImportedFuncrefs(aot_inst_ptr, imported_funcref_overrides) catch |err| {
+                                std.log.warn("aot core {d}: imported funcref publication failed: {s}", .{ ie.module_idx, @errorName(err) });
+                                if (err == error.OutOfMemory) return error.OutOfMemory;
+                                if (aot_only) return error.AotImportUnresolvable;
+                                break :aot_blk;
                             };
                             try inst.failed_core_instances.ensureUnusedCapacity(inst.allocator, 1);
                             try inst.pending_aot_starts.ensureUnusedCapacity(allocator, 1);
@@ -4287,7 +4298,7 @@ fn resolveAotImportedGlobalOverrides(
     args: []const ctypes.CoreInstantiateArg,
     module_idx: u32,
     module: *const aot_loader.AotModule,
-) error{OutOfMemory}!?[]?*core_types.GlobalInstance {
+) aot_runtime.RuntimeError!?[]?*core_types.GlobalInstance {
     const imported_globals = module.importedGlobals();
     if (imported_globals.len == 0) return &.{};
 
@@ -4315,13 +4326,14 @@ fn resolveAotImportedGlobalOverrides(
             );
             return null;
         }
-        overrides[i] = resolveCoreInstanceGlobalExport(inst, component, cis[source_inst_idx], imp_global.name) orelse {
+        const global = resolveCoreInstanceGlobalExport(inst, component, cis[source_inst_idx], imp_global.name) orelse {
             std.log.warn(
                 "[aot reject] core module {d}: imported global '{f}.{f}' — source core_instance idx={d} does not export a global named '{f}'",
                 .{ module_idx, guestText(imp_global.module_name), guestText(imp_global.name), source_inst_idx, guestText(imp_global.name) },
             );
             return null;
         };
+        overrides[i] = global;
     }
 
     return overrides;
@@ -4410,6 +4422,7 @@ fn resolveAotImportedFunctionOverrides(
     args: []const ctypes.CoreInstantiateArg,
     module_idx: u32,
     module: *const aot_loader.AotModule,
+    funcref_overrides: []?usize,
 ) ![]const ?*const anyopaque {
     if (module.import_function_count == 0) return &.{};
 
@@ -4547,7 +4560,7 @@ fn resolveAotImportedFunctionOverrides(
             }
 
             if (thunk == null) {
-                thunk = installCrossInstanceThunk(allocator, inst, component, src_entry, imp, module) catch |err| blk: {
+                thunk = installCrossInstanceThunk(allocator, inst, component, src_entry, imp, module, @intCast(func_idx), &funcref_overrides[func_idx]) catch |err| blk: {
                     // `reserveSlot` has reported an exhausted pool already (#756).
                     if (err == error.IncompatibleImport) return err;
                     if (err != error.OutOfTrampolineSlots) {
@@ -4611,6 +4624,8 @@ fn installCrossInstanceThunk(
     source_entry: ComponentInstance.CoreInstanceEntry,
     imp: aot_loader.AotImportDesc,
     module: *const aot_loader.AotModule,
+    importer_func_idx: u32,
+    funcref_override: *?usize,
 ) !*const anyopaque {
     // Only support sibling AOT cores today. Sibling interp cores fall
     // through to a trap stub (calling across backends without a richer
@@ -4619,6 +4634,11 @@ fn installCrossInstanceThunk(
     const resolved = resolveCoreInstanceFuncToAi(inst, component, source_entry, imp.field_name) orelse return error.UnsupportedCrossInstanceSource;
     const target_ai = resolved.ai;
     const target_func_idx = resolved.func_idx;
+    if (aot_function_refs.escapes(module, importer_func_idx)) {
+        try aot_runtime.ensureContextThunks(target_ai);
+        if (target_func_idx < target_ai.funcref_ptrs.len and target_ai.funcref_ptrs[target_func_idx] != 0)
+            funcref_override.* = target_ai.funcref_ptrs[target_func_idx];
+    }
 
     if (imp.func_type_idx >= module.func_types.len) return error.InvalidFuncType;
     const ft = module.func_types[imp.func_type_idx];

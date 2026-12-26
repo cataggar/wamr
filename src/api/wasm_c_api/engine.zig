@@ -96,6 +96,11 @@ pub const AotTableBinding = struct {
     instance: *instance_mod.InstanceObj,
 };
 
+pub const AotTableBindingInfo = struct {
+    count: usize = 0,
+    sole_owner: ?*instance_mod.InstanceObj = null,
+};
+
 pub const AotGlobalBinding = struct {
     global: *core_types.GlobalInstance,
     instance: *instance_mod.InstanceObj,
@@ -127,8 +132,7 @@ pub const StoreObj = struct {
     /// Non-owning subset of `retained_instances` backed by AOT/JIT, used by
     /// `wasm_table_grow` and `wasm_global_set` to refresh live AOT VmCtx state.
     live_aot_instances: std.ArrayListUnmanaged(*instance_mod.InstanceObj) = .empty,
-    /// Tracks which AOT instance owns each AOT-bound `TableInstance` (at most
-    /// one AOT instance per table until multi-instance AOT tables land).
+    /// Tracks every AOT instance bound to each `TableInstance`.
     aot_table_bindings: std.ArrayListUnmanaged(AotTableBinding) = .empty,
     /// Tracks every AOT instance bound to each `GlobalInstance` (for strict
     /// funcref global provenance enforcement).
@@ -245,9 +249,6 @@ pub const StoreObj = struct {
 
         for (tables) |table| {
             if (is_aot) {
-                for (self.aot_table_bindings.items) |binding| {
-                    if (binding.table == table) return error.TableAlreadyBound;
-                }
                 if (comptime config.interp) {
                     for (self.interp_table_bindings.items) |binding| {
                         if (binding.table == table) return error.TableAlreadyBound;
@@ -329,13 +330,16 @@ pub const StoreObj = struct {
         return self.interp_instance_map.get(@constCast(mod_inst));
     }
 
-    pub fn findAotTableOwner(self: *StoreObj, core_table: *const core_types.TableInstance) ?*instance_mod.InstanceObj {
+    pub fn aotTableBindingInfo(self: *StoreObj, core_table: *const core_types.TableInstance) AotTableBindingInfo {
         self.state_mutex.lock();
         defer self.state_mutex.unlock();
-        for (self.aot_table_bindings.items) |b| {
-            if (b.table == core_table) return b.instance;
+        var result: AotTableBindingInfo = .{};
+        for (self.aot_table_bindings.items) |binding| {
+            if (binding.table != core_table) continue;
+            result.count += 1;
+            result.sole_owner = if (result.count == 1) binding.instance else null;
         }
-        return null;
+        return result;
     }
 
     pub fn findAotInstance(self: *StoreObj, aot_inst: *const aot_runtime.AotInstance) ?*instance_mod.InstanceObj {

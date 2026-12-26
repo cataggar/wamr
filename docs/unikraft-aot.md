@@ -111,8 +111,8 @@ sha256sum tests/unikraft-aot/fixture.zig \
   zig-out/lib/libwamr-aot.a
 ```
 
-The native loader requires format version 13, the ELF64LE/x86_64/SysV target
-tuple, profile flag `0x554b0001`, runtime contract 1, and the exact known feature
+The native loader requires format version 14, the ELF64LE/x86_64/SysV target
+tuple, profile flag `0x554b0001`, runtime contract 2, and the exact known feature
 mask. Ordinary hosted containers have no native contract and are rejected.
 CPUID checks SSE2, SSE4.1, POPCNT, BMI1 and LZCNT before executable mapping.
 The embedder must enable/preserve SSE state. Native text remains **trusted

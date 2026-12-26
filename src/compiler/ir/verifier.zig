@@ -495,6 +495,7 @@ pub fn forEachOperand(
             cb(ctx, tg.init);
             cb(ctx, tg.delta);
         },
+        .table_fill => |tf| @import("verifier_tables.zig").forEachFillOperand(tf, ctx, cb),
         .table_init => |ti| {
             cb(ctx, ti.dst);
             cb(ctx, ti.src);
@@ -970,7 +971,7 @@ const OperandCheckCtx = struct {
         return self.types[@intCast(v)];
     }
 
-    fn expect(
+    pub fn expect(
         self: OperandCheckCtx,
         v: ir.VReg,
         expected: ir.IrType,
@@ -1215,6 +1216,7 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
         .table_get => |tg| try ctx.expect(tg.idx, .i32, "idx"),
         .table_set => |ts| try ctx.expect(ts.idx, .i32, "idx"),
         .table_grow => |tg| try ctx.expect(tg.delta, .i32, "delta"),
+        .table_fill => |tf| try @import("verifier_tables.zig").checkFill(ctx, tf),
         .table_init => |ti| {
             try ctx.expect(ti.dst, .i32, "dst");
             try ctx.expect(ti.src, .i32, "src");

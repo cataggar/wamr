@@ -29,6 +29,7 @@ comptime {
 
 test {
     _ = @import("security_tests.zig");
+    _ = @import("shared_table_tests.zig");
 }
 
 // ---------------------------------------------------------------------------
@@ -750,6 +751,13 @@ test "wasm-c-api: AOT host table_grow + memory_grow refresh vmctx without UAF" {
     try testing.expectEqual(@as(u32, 3), externs.wasm_table_size(tbl));
     try testing.expect(externs.wasm_table_set(tbl, 1, refs.wasm_func_as_ref(triple_fn)));
     try testing.expect(externs.wasm_table_set(tbl, 2, refs.wasm_func_as_ref(double_fn)));
+    const aot_runtime = @import("../../runtime/aot/runtime.zig");
+    const aot_inst = instance.InstanceObj.fromC(inst).?.aot_inst.?;
+    const core_table = externs.TableObj.fromC(tbl).?.core_table;
+    const double_idx = aot_runtime.findExportFunc(aot_inst, "double").?;
+    try testing.expect(core_table.referenceCount() > 1);
+    try testing.expect(!core_table.hasOtherVmCtx(&aot_inst.vmctx));
+    try testing.expectEqual(aot_inst.funcptrs[double_idx], core_table.native_backing[2]);
 
     // Invoke newly grown slots via AOT call_indirect.
     var a1 = [_]c_types.WasmVal{
@@ -1328,7 +1336,7 @@ test "wasm-c-api: store-scoped trampolines survive transient export table handle
     try testing.expectEqual(@as(i32, 12345), res[0].of.i32);
 }
 
-test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT table rejection, funcref globals, and cross-store policy" {
+test "wasm-c-api: shared table lifetime, multi-AOT tables, funcref globals, and cross-store policy" {
     // 1. Caller-first, exporter-second interpreter shared-table lifetime (zero UAF after deleting T & exporter).
     if (config.interp) {
         const cfg = engine.wasm_config_new().?;
@@ -1431,7 +1439,7 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
     if (comptime (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return;
     const aot_compile = @import("../../component/aot_compile.zig");
 
-    // 2. Reject multi-instance shared AOT funcref table & foreign funcref wasm_global_set on AOT-bound global.
+    // 2. Share a funcref table between AOT instances & enforce funcref global provenance.
     {
         const cwasm_exp = try aot_compile.compileCoreWasm(testing.allocator, &test_shared_tbl_exporter_wasm, .{});
         defer testing.allocator.free(cwasm_exp);
@@ -1469,11 +1477,21 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
         // First AOT instance importing fresh standalone table succeeds.
         const inst1 = instance.wasm_instance_new(store, mod1, &tiv, &trap).?;
         defer refs.wasm_instance_delete(inst1);
-        // Second AOT instance importing the same funcref table MUST fail closed.
-        try testing.expect(instance.wasm_instance_new(store, mod2, &tiv, &trap) == null);
-        try testing.expect(trap != null);
-        refs.wasm_trap_delete(trap);
-        trap = null;
+        const inst2 = instance.wasm_instance_new(store, mod2, &tiv, &trap).?;
+        defer refs.wasm_instance_delete(inst2);
+        try testing.expect(trap == null);
+        var caller_exports: c_types.WasmExternVec = .{};
+        instance.wasm_instance_exports(inst2, &caller_exports);
+        defer vec.wasm_extern_vec_delete(&caller_exports);
+        var caller_args: c_types.WasmValVec = .{};
+        var call_result = [_]c_types.WasmVal{.{}};
+        var call_results = c_types.WasmValVec{ .size = 1, .data = &call_result };
+        try testing.expect(func.wasm_func_call(
+            externs.wasm_extern_as_func(caller_exports.data.?[0]).?,
+            &caller_args,
+            &call_results,
+        ) == null);
+        try testing.expectEqual(@as(i32, 777), call_result[0].of.i32);
 
         // Standalone mutable funcref global bound to an AOT instance rejects host/foreign funcref on wasm_global_set.
         var vgf: c_types.WasmByteVec = .{};
@@ -1517,6 +1535,16 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
         const set = externs.wasm_extern_as_func(gf_exports.data.?[1]).?;
         var no_args: c_types.WasmValVec = .{};
         try testing.expect(func.wasm_func_call(set, &no_args, &no_args) == null);
+        const inst_gf2 = instance.wasm_instance_new(store, mod_gf, &giv, &trap).?;
+        defer refs.wasm_instance_delete(inst_gf2);
+        var gf_exports2: c_types.WasmExternVec = .{};
+        instance.wasm_instance_exports(inst_gf2, &gf_exports2);
+        defer vec.wasm_extern_vec_delete(&gf_exports2);
+        const is_null2 = externs.wasm_extern_as_func(gf_exports2.data.?[0]).?;
+        var null_result = [_]c_types.WasmVal{.{}};
+        var null_results = c_types.WasmValVec{ .size = 1, .data = &null_result };
+        try testing.expect(func.wasm_func_call(is_null2, &no_args, &null_results) == null);
+        try testing.expectEqual(@as(i32, 0), null_result[0].of.i32);
         externs.wasm_global_get(gf, &out_fr);
         try testing.expectEqual(@backingInt(c_types.WasmValKind.funcref), out_fr.kind);
         const stored = refs.wasm_ref_as_func(out_fr.of.ref) orelse return error.TestUnexpectedResult;
@@ -1527,6 +1555,8 @@ test "wasm-c-api: caller-first exporter-second shared table lifetime, multi-AOT 
         externs.wasm_global_set(gf, &null_fr);
         try testing.expect(func.wasm_func_call(stored, &no_args, &gf_results) == null);
         try testing.expectEqual(@as(i32, 1), result[0].of.i32);
+        try testing.expect(func.wasm_func_call(is_null2, &no_args, &null_results) == null);
+        try testing.expectEqual(@as(i32, 1), null_result[0].of.i32);
 
         // 3. Cross-store engine policy enforced in wasm_module_obtain AND wasm_instance_new.
         const shared_aot = module.wasm_module_share(mod1).?;
@@ -1703,7 +1733,7 @@ test "wasm-c-api: trapping (start) retains elem owner, (start) table_grow refres
     const store = engine.wasm_store_new(eng).?;
     defer engine.wasm_store_delete(store);
 
-    // 2. AOT: active elem + trapping (start) keeps table bound so a second AOT instance cannot share it.
+    // 2. AOT: active elem + trapping (start) remains callable from a second instance.
     {
         const cwasm_trap = try aot_compile.compileCoreWasm(testing.allocator, &test_elem_start_trap_wasm, .{});
         defer testing.allocator.free(cwasm_trap);
@@ -1735,10 +1765,21 @@ test "wasm-c-api: trapping (start) retains elem owner, (start) table_grow refres
         try testing.expect(trap != null);
         refs.wasm_trap_delete(trap);
         trap = null;
-        // Table is already bound by the trapped AOT instance; second AOT instance must fail closed.
-        try testing.expect(instance.wasm_instance_new(store, mod_cal, &tiv, &trap) == null);
-        try testing.expect(trap != null);
-        refs.wasm_trap_delete(trap);
+        const caller = instance.wasm_instance_new(store, mod_cal, &tiv, &trap).?;
+        defer refs.wasm_instance_delete(caller);
+        try testing.expect(trap == null);
+        var caller_exports: c_types.WasmExternVec = .{};
+        instance.wasm_instance_exports(caller, &caller_exports);
+        defer vec.wasm_extern_vec_delete(&caller_exports);
+        var no_args: c_types.WasmValVec = .{};
+        var call_result = [_]c_types.WasmVal{.{}};
+        var call_results = c_types.WasmValVec{ .size = 1, .data = &call_result };
+        try testing.expect(func.wasm_func_call(
+            externs.wasm_extern_as_func(caller_exports.data.?[0]).?,
+            &no_args,
+            &call_results,
+        ) == null);
+        try testing.expectEqual(@as(i32, 777), call_result[0].of.i32);
     }
 
     // 3. AOT: host wasm_table_grow called during `(start)` refreshes AOT vmctx live.

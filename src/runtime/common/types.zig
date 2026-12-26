@@ -226,7 +226,7 @@ pub const component_version: u32 = 0x0001_000d;
 pub const aot_magic: u32 = 0x746f6100; // "\0aot"
 
 /// AOT format version
-pub const aot_version: u32 = 13;
+pub const aot_version: u32 = 14;
 
 test "ValType: numeric classification" {
     try std.testing.expect(ValType.i32.isNumeric());
@@ -894,115 +894,8 @@ pub const TableElement = struct {
     }
 };
 
-const StableAotTableBacking = if (config.lib_wasi_threads) struct {
-    const pointer_alignment = std.heap.page_size_min;
-    // 64 KiB is a multiple of supported host page sizes (including 64 KiB
-    // AArch64 Linux kernels), so every incremental mprotect/commit range is
-    // valid without querying a process-global runtime page size.
-    const commit_granularity: usize = 64 * 1024;
-
-    native_base: ?[*]align(pointer_alignment) u8 = null,
-    native_reserved_bytes: usize = 0,
-    native_committed_bytes: usize = 0,
-    type_base: ?[*]align(pointer_alignment) u8 = null,
-    type_reserved_bytes: usize = 0,
-    type_committed_bytes: usize = 0,
-    capacity: usize = 0,
-    retired_native_backing: []usize = &.{},
-    retired_type_backing: []u32 = &.{},
-    thread_stable: bool = false,
-
-    fn roundedBytes(element_count: usize, element_size: usize) !usize {
-        const bytes = std.math.mul(usize, element_count, element_size) catch
-            return error.OutOfMemory;
-        if (bytes == 0) return 0;
-        const with_slack = std.math.add(
-            usize,
-            bytes,
-            commit_granularity - 1,
-        ) catch
-            return error.OutOfMemory;
-        return with_slack & ~(commit_granularity - 1);
-    }
-
-    fn reserve(self: *@This(), capacity: usize) !void {
-        std.debug.assert(self.native_base == null);
-        std.debug.assert(self.type_base == null);
-        if (!platform.supports_reserved_memory) return error.OutOfMemory;
-
-        const native_bytes = try roundedBytes(capacity, @sizeOf(usize));
-        const type_bytes = try roundedBytes(capacity, @sizeOf(u32));
-        if (native_bytes == 0 or type_bytes == 0) {
-            self.capacity = capacity;
-            return;
-        }
-
-        const native_base = platform.reserveAddressSpace(native_bytes) orelse
-            return error.OutOfMemory;
-        errdefer platform.releaseAddressSpace(native_base, native_bytes);
-        const type_base = platform.reserveAddressSpace(type_bytes) orelse
-            return error.OutOfMemory;
-
-        self.native_base = native_base;
-        self.native_reserved_bytes = native_bytes;
-        self.type_base = type_base;
-        self.type_reserved_bytes = type_bytes;
-        self.capacity = capacity;
-    }
-
-    fn commitThrough(self: *@This(), element_count: usize) !void {
-        if (element_count > self.capacity) return error.OutOfMemory;
-        const native_target = try roundedBytes(element_count, @sizeOf(usize));
-        const type_target = try roundedBytes(element_count, @sizeOf(u32));
-
-        if (native_target > self.native_committed_bytes) {
-            const base = self.native_base orelse return error.OutOfMemory;
-            const start: [*]align(pointer_alignment) u8 =
-                @alignCast(base + self.native_committed_bytes);
-            platform.commitPages(
-                start,
-                native_target - self.native_committed_bytes,
-            ) catch return error.OutOfMemory;
-            self.native_committed_bytes = native_target;
-        }
-        if (type_target > self.type_committed_bytes) {
-            const base = self.type_base orelse return error.OutOfMemory;
-            const start: [*]align(pointer_alignment) u8 =
-                @alignCast(base + self.type_committed_bytes);
-            platform.commitPages(
-                start,
-                type_target - self.type_committed_bytes,
-            ) catch return error.OutOfMemory;
-            self.type_committed_bytes = type_target;
-        }
-    }
-
-    fn nativeSlice(self: *const @This(), len: usize) []usize {
-        if (len == 0) return &.{};
-        const base = self.native_base orelse unreachable;
-        const ptr: [*]usize = @ptrCast(base);
-        return ptr[0..len];
-    }
-
-    fn typeSlice(self: *const @This(), len: usize) []u32 {
-        if (len == 0) return &.{};
-        const base = self.type_base orelse unreachable;
-        const ptr: [*]u32 = @ptrCast(base);
-        return ptr[0..len];
-    }
-
-    fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-        if (self.native_base) |base|
-            platform.releaseAddressSpace(base, self.native_reserved_bytes);
-        if (self.type_base) |base|
-            platform.releaseAddressSpace(base, self.type_reserved_bytes);
-        if (self.retired_native_backing.len > 0)
-            allocator.free(self.retired_native_backing);
-        if (self.retired_type_backing.len > 0)
-            allocator.free(self.retired_type_backing);
-        self.* = .{};
-    }
-} else void;
+const StableAotTableBacking =
+    @import("stable_aot_table.zig").StableAotTableBacking;
 
 pub const table_mutex_enabled = config.lib_wasi_threads or (!@import("builtin").single_threaded and (config.jit or @import("builtin").is_test));
 pub const TableInitialization = struct { context: *anyopaque, token: *const anyopaque, before: *const fn (*anyopaque, *TableInstance, usize) error{OutOfMemory}!void };
@@ -1020,20 +913,19 @@ pub const TableInstance = struct {
     initialization: ?TableInitialization = null,
     /// AOT-only: native code-pointer backing (owned; aliased by importers).
     native_backing: []usize = &.{},
+    /// AOT-only: context-safe funcrefs returned by table.get.
+    reference_backing: []usize = &.{},
     /// AOT-only: parallel signature IDs; 0 is null/uninitialized.
     type_backing: []u32 = &.{},
     /// Thread clones move native backing into bounded reserved ranges.
     stable_aot_backing: StableAotTableBacking =
         if (config.lib_wasi_threads) .{} else {},
     /// AOT VmCtx mirrors, refreshed after growth.
-    vmctx_subscribers: if (config.lib_wasi_threads)
-        std.ArrayListUnmanaged(*anyopaque)
-    else
-        void = if (config.lib_wasi_threads) .empty else {},
-    subscriber_mutex: if (config.lib_wasi_threads)
-        platform.Mutex
-    else
-        void = if (config.lib_wasi_threads) .init else {},
+    vmctx_subscribers: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    subscriber_allocator: ?std.mem.Allocator = null,
+    subscriber_mutex: platform.Mutex = .init,
+    subscriber_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    only_subscriber: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     /// Effective upper bound, combining the Wasm max and host sandbox cap.
     pub fn effectiveMaxElements(self: *const TableInstance) u64 {
@@ -1048,18 +940,20 @@ pub const TableInstance = struct {
 
     pub fn release(self: *TableInstance, allocator: std.mem.Allocator) void {
         if (!self.ref_count.release()) return;
-        if (comptime config.lib_wasi_threads)
-            self.vmctx_subscribers.deinit(allocator);
+        if (self.subscriber_allocator) |subscriber_allocator|
+            self.vmctx_subscribers.deinit(subscriber_allocator);
         if (self.elements.len > 0) allocator.free(self.elements);
         if (comptime config.lib_wasi_threads) {
             if (self.stable_aot_backing.thread_stable) {
                 self.stable_aot_backing.deinit(allocator);
             } else {
                 if (self.native_backing.len > 0) allocator.free(self.native_backing);
+                if (self.reference_backing.len > 0) allocator.free(self.reference_backing);
                 if (self.type_backing.len > 0) allocator.free(self.type_backing);
             }
         } else {
             if (self.native_backing.len > 0) allocator.free(self.native_backing);
+            if (self.reference_backing.len > 0) allocator.free(self.reference_backing);
             if (self.type_backing.len > 0) allocator.free(self.type_backing);
         }
         allocator.destroy(self);
@@ -1090,25 +984,32 @@ pub const TableInstance = struct {
         const capacity = std.math.cast(usize, capacity_u64) orelse
             return error.OutOfMemory;
         if (self.native_backing.len > capacity or
+            self.reference_backing.len != self.native_backing.len or
             self.type_backing.len != self.native_backing.len)
             return error.OutOfMemory;
 
         const old_native = self.native_backing;
+        const old_references = self.reference_backing;
         const old_types = self.type_backing;
         try self.stable_aot_backing.reserve(capacity);
         errdefer self.stable_aot_backing.deinit(allocator);
         try self.stable_aot_backing.commitThrough(old_native.len);
 
         const native = self.stable_aot_backing.nativeSlice(old_native.len);
+        const references = self.stable_aot_backing.referenceSlice(old_references.len);
         const sig_ids = self.stable_aot_backing.typeSlice(old_types.len);
         @memset(native, 0);
+        @memset(references, 0);
         @memset(sig_ids, 0);
         @memcpy(native, old_native);
+        @memcpy(references, old_references);
         @memcpy(sig_ids, old_types);
 
         self.native_backing = native;
+        self.reference_backing = references;
         self.type_backing = sig_ids;
         self.stable_aot_backing.retired_native_backing = old_native;
+        self.stable_aot_backing.retired_reference_backing = old_references;
         self.stable_aot_backing.retired_type_backing = old_types;
         self.stable_aot_backing.thread_stable = true;
     }
@@ -1121,6 +1022,7 @@ pub const TableInstance = struct {
     pub fn aotBackingReservedBytes(self: *const TableInstance) usize {
         if (comptime !config.lib_wasi_threads) return 0;
         return self.stable_aot_backing.native_reserved_bytes +
+            self.stable_aot_backing.reference_reserved_bytes +
             self.stable_aot_backing.type_reserved_bytes;
     }
 
@@ -1135,9 +1037,11 @@ pub const TableInstance = struct {
                 const old_len = self.native_backing.len;
                 try self.stable_aot_backing.commitThrough(new_len);
                 self.native_backing = self.stable_aot_backing.nativeSlice(new_len);
+                self.reference_backing = self.stable_aot_backing.referenceSlice(new_len);
                 self.type_backing = self.stable_aot_backing.typeSlice(new_len);
                 if (new_len > old_len) {
                     @memset(self.native_backing[old_len..], 0);
+                    @memset(self.reference_backing[old_len..], 0);
                     @memset(self.type_backing[old_len..], 0);
                 }
                 return;
@@ -1145,23 +1049,33 @@ pub const TableInstance = struct {
         }
 
         if (self.native_backing.len == new_len and
+            self.reference_backing.len == new_len and
             self.type_backing.len == new_len) return;
         const native = try allocator.alloc(usize, new_len);
         errdefer if (native.len > 0) allocator.free(native);
+        const references = try allocator.alloc(usize, new_len);
+        errdefer if (references.len > 0) allocator.free(references);
         const sig_ids = try allocator.alloc(u32, new_len);
         @memset(native, 0);
+        @memset(references, 0);
         @memset(sig_ids, 0);
         @memcpy(
             native[0..@min(native.len, self.native_backing.len)],
             self.native_backing[0..@min(native.len, self.native_backing.len)],
         );
         @memcpy(
+            references[0..@min(references.len, self.reference_backing.len)],
+            self.reference_backing[0..@min(references.len, self.reference_backing.len)],
+        );
+        @memcpy(
             sig_ids[0..@min(sig_ids.len, self.type_backing.len)],
             self.type_backing[0..@min(sig_ids.len, self.type_backing.len)],
         );
         if (self.native_backing.len > 0) allocator.free(self.native_backing);
+        if (self.reference_backing.len > 0) allocator.free(self.reference_backing);
         if (self.type_backing.len > 0) allocator.free(self.type_backing);
         self.native_backing = native;
+        self.reference_backing = references;
         self.type_backing = sig_ids;
     }
 
@@ -1182,25 +1096,45 @@ pub const TableInstance = struct {
         vmctx: *anyopaque,
         allocator: std.mem.Allocator,
     ) !void {
-        if (comptime !config.lib_wasi_threads) return;
         self.subscriber_mutex.lock();
         defer self.subscriber_mutex.unlock();
         for (self.vmctx_subscribers.items) |subscriber| {
             if (subscriber == vmctx) return;
         }
-        try self.vmctx_subscribers.append(allocator, vmctx);
+        const subscriber_allocator = self.subscriber_allocator orelse allocator;
+        self.subscriber_allocator = subscriber_allocator;
+        try self.vmctx_subscribers.append(subscriber_allocator, vmctx);
+        self.only_subscriber.store(
+            if (self.vmctx_subscribers.items.len == 1) @intFromPtr(vmctx) else 0,
+            .release,
+        );
+        self.subscriber_count.store(@intCast(self.vmctx_subscribers.items.len), .release);
     }
 
     pub fn unsubscribeVmCtx(self: *TableInstance, vmctx: *anyopaque) void {
-        if (comptime !config.lib_wasi_threads) return;
         self.subscriber_mutex.lock();
         defer self.subscriber_mutex.unlock();
         for (self.vmctx_subscribers.items, 0..) |subscriber, i| {
             if (subscriber == vmctx) {
                 _ = self.vmctx_subscribers.swapRemove(i);
+                self.only_subscriber.store(
+                    if (self.vmctx_subscribers.items.len == 1)
+                        @intFromPtr(self.vmctx_subscribers.items[0])
+                    else
+                        0,
+                    .release,
+                );
+                self.subscriber_count.store(@intCast(self.vmctx_subscribers.items.len), .release);
                 return;
             }
         }
+    }
+
+    pub fn hasOtherVmCtx(self: *const TableInstance, vmctx: *const anyopaque) bool {
+        const count = self.subscriber_count.load(.acquire);
+        if (count == 0) return false;
+        if (count > 1) return true;
+        return self.only_subscriber.load(.acquire) != @intFromPtr(vmctx);
     }
 
     pub inline fn elementCount(self: *TableInstance) usize {
@@ -1289,6 +1223,7 @@ pub const HostFnError = error{
 pub const GcObject = struct {
     type_idx: u32,
     fields: []Value,
+    function_owners: []?*ModuleInstance = &.{},
 };
 
 pub const ModuleInstance = struct {
@@ -1528,7 +1463,10 @@ pub const ModuleInstance = struct {
             if (maybe_values) |values| allocator.free(values);
         }
         if (self.cached_elem_values.len > 0) allocator.free(self.cached_elem_values);
-        for (self.gc_objects.items) |object| allocator.free(object.fields);
+        for (self.gc_objects.items) |object| {
+            allocator.free(object.fields);
+            if (object.function_owners.len > 0) allocator.free(object.function_owners);
+        }
         self.gc_objects.deinit(allocator);
         if (self.process_state) |state| state.release();
         allocator.destroy(self);

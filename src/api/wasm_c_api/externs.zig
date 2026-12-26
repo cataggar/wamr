@@ -7,6 +7,7 @@ const config = @import("../../config.zig");
 const core_types = @import("../../runtime/common/types.zig");
 const sig_registry = @import("../../runtime/common/sig_registry.zig");
 const aot_runtime = @import("../../runtime/aot/runtime.zig");
+const aot_function_refs = @import("../../runtime/aot/function_refs.zig");
 const c = @import("c_types.zig");
 const refs = @import("refs.zig");
 const ty = @import("types.zig");
@@ -169,9 +170,9 @@ pub fn rawU64ToWasmVal(
                 .of = .{ .ref = null },
             };
             if (source_aot) |aot_inst| {
-                if (aot_runtime.findFuncIndex(aot_inst, raw)) |fidx| {
-                    const inst = store.findAotInstance(aot_inst) orelse break :blk null;
-                    const fn_obj = inst.createExportedFunc(fidx) orelse break :blk null;
+                if (aot_runtime.resolveFuncref(aot_inst, raw)) |resolved| {
+                    const inst = store.findAotInstance(resolved.inst) orelse break :blk null;
+                    const fn_obj = inst.createExportedFunc(resolved.func_idx) orelse break :blk null;
                     break :blk .{
                         .kind = @backingInt(c.WasmValKind.funcref),
                         .of = .{ .ref = @ptrCast(fn_obj) },
@@ -254,6 +255,21 @@ pub const GlobalObj = struct {
         update(inst, self.core_global);
     }
 
+    /// The compiled instance whose function the host stored into this global, or null when
+    /// compiled code has the value already. A function without a compiled instance is refused.
+    pub fn hostFunctionOwner(self: *const GlobalObj) error{Unsupported}!?*aot_runtime.AotInstance {
+        if (comptime !config.aot) return null;
+        if (self.core_global.source_aot != null) return null;
+        const value = switch (self.core_global.value) {
+            .funcref, .nonfuncref => |number| number,
+            else => return null,
+        };
+        if (value == null and self.ref_value == null) return null;
+        const function = func_mod.FuncObj.fromRef(self.ref_value) orelse return error.Unsupported;
+        if (function.store != self.store) return error.Unsupported;
+        return function.ownerAotInst() orelse return error.Unsupported;
+    }
+
     /// An instance with compiled code that uses the global. The one that runs, or else
     /// the one that defines the global, knows best which function it refers to.
     fn compiledUser(self: *const GlobalObj) ?*const aot_runtime.AotInstance {
@@ -280,6 +296,10 @@ fn refreshSingleAotInstanceTable(
         @intFromPtr(table.type_backing.ptr)
     else
         0;
+    const reference_backing_ptr: u64 = if (table.reference_backing.len > 0)
+        @intFromPtr(table.reference_backing.ptr)
+    else
+        0;
     if (table_idx == 0) {
         aot_inst.func_table = backing;
         aot_inst.vmctx.func_table_ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0;
@@ -291,6 +311,7 @@ fn refreshSingleAotInstanceTable(
         const info = &aot_inst.tables_info[table_idx];
         info.ptr = if (backing.len > 0) @intFromPtr(backing.ptr) else 0;
         info.type_backing_ptr = type_backing_ptr;
+        info.reference_backing_ptr = reference_backing_ptr;
         @atomicStore(u32, &info.len, @intCast(backing.len), .release);
     }
     if (table_idx == 0) {
@@ -359,6 +380,8 @@ fn internFuncTypeSigId(ft: *const ty.ExternTypeObj) ?u32 {
 
 const ResolvedAotFuncEntry = struct {
     addr: usize,
+    /// What `table.get` returns, the same as `ref.func` in the owner.
+    reference: usize,
     sig_id: u32,
 };
 
@@ -427,10 +450,25 @@ pub const TableObj = struct {
 
         // Direct native code pointer is sound ONLY when `fn_obj` is an AOT
         // export belonging to the sole AOT instance bound to this table.
-        const bound_aot = self.store.findAotTableOwner(self.core_table) orelse self.owner_instance;
-        if (bound_aot != null and fn_obj.variant == .aot_export and fn_obj.ownerInstance() == bound_aot.?) {
+        const binding = self.store.aotTableBindingInfo(self.core_table);
+        const bound_aot = if (binding.count == 1)
+            binding.sole_owner
+        else if (binding.count == 0)
+            self.owner_instance
+        else
+            null;
+        if (bound_aot != null and fn_obj.variant == .aot_export and fn_obj.ownerInstance() == bound_aot.?) direct: {
+            const owner = fn_obj.ownerAotInst() orelse return null;
+            const func_idx = fn_obj.variant.aot_export.func_idx;
+            if (func_idx >= owner.funcref_ptrs.len) return null;
+            const reference = owner.funcref_ptrs[func_idx];
+            // Another instance has subscribed to the table without a store binding yet.
+            if (aot_function_refs.sharedTable(self.core_table, owner)) {
+                if (!aot_function_refs.contextSafe(owner, func_idx)) break :direct;
+                return .{ .addr = reference, .reference = reference, .sig_id = sig_id };
+            }
             const addr = fn_obj.aotNativeAddr() orelse return null;
-            return .{ .addr = addr, .sig_id = sig_id };
+            return .{ .addr = addr, .reference = if (reference != 0) reference else addr, .sig_id = sig_id };
         }
 
         // Wrap host, interpreter, or cross-instance AOT functions in a
@@ -451,12 +489,12 @@ pub const TableObj = struct {
             "<table_set>",
             "<funcref>",
         ) catch return null;
-        return .{ .addr = @intFromPtr(stub), .sig_id = sig_id };
+        return .{ .addr = @intFromPtr(stub), .reference = @intFromPtr(stub), .sig_id = sig_id };
     }
 
     fn needsAotBackingLocked(self: *const TableObj) bool {
         // Backing capacity can outlive a failed attempt to bind the table.
-        return config.aot and (self.core_table.initialization != null or self.store.findAotTableOwner(self.core_table) != null);
+        return config.aot and (self.core_table.initialization != null or self.store.aotTableBindingInfo(self.core_table).count != 0);
     }
 
     fn setSlotLocked(self: *TableObj, index: usize, ref: ?*c.WasmRef, has_aot_backing: bool) bool {
@@ -520,6 +558,9 @@ pub const TableObj = struct {
                         if (index < self.core_table.native_backing.len) {
                             self.core_table.native_backing[index] = ae.addr;
                         }
+                        if (index < self.core_table.reference_backing.len) {
+                            self.core_table.reference_backing[index] = ae.reference;
+                        }
                         if (index < self.core_table.type_backing.len) {
                             self.core_table.type_backing[index] = ae.sig_id;
                         }
@@ -529,6 +570,7 @@ pub const TableObj = struct {
                 self.core_table.elements[index] = core_types.TableElement.nullForType(elem_vt);
                 if (comptime config.aot) {
                     if (index < self.core_table.native_backing.len) self.core_table.native_backing[index] = 0;
+                    if (index < self.core_table.reference_backing.len) self.core_table.reference_backing[index] = 0;
                     if (index < self.core_table.type_backing.len) self.core_table.type_backing[index] = 0;
                 }
             }
@@ -537,6 +579,7 @@ pub const TableObj = struct {
             if (comptime config.aot) {
                 const encoded: usize = if (extern_handle) |h| @as(usize, h) + 1 else 0;
                 if (index < self.core_table.native_backing.len) self.core_table.native_backing[index] = encoded;
+                if (index < self.core_table.reference_backing.len) self.core_table.reference_backing[index] = encoded;
                 if (index < self.core_table.type_backing.len) self.core_table.type_backing[index] = 0;
             }
         }
@@ -573,6 +616,7 @@ pub const TableObj = struct {
                 if (next < resolved.items.len and resolved.items[next].index == i) {
                     const ae = resolved.items[next].entry;
                     self.core_table.native_backing[i] = ae.addr;
+                    self.core_table.reference_backing[i] = ae.reference;
                     self.core_table.type_backing[i] = ae.sig_id;
                     next += 1;
                 } else {
@@ -583,6 +627,7 @@ pub const TableObj = struct {
                         continue;
                     }
                     self.core_table.native_backing[i] = 0;
+                    self.core_table.reference_backing[i] = 0;
                     self.core_table.type_backing[i] = 0;
                 }
             } else {
@@ -591,6 +636,7 @@ pub const TableObj = struct {
                     else => null,
                 };
                 self.core_table.native_backing[i] = if (handle) |h| @as(usize, h) + 1 else 0;
+                self.core_table.reference_backing[i] = self.core_table.native_backing[i];
                 self.core_table.type_backing[i] = 0;
             }
         }
@@ -1017,12 +1063,15 @@ pub export fn wasm_table_grow(
             if (has_aot) {
                 if (aot_entry) |ae| {
                     obj.core_table.native_backing[i] = ae.addr;
+                    obj.core_table.reference_backing[i] = ae.reference;
                     obj.core_table.type_backing[i] = ae.sig_id;
                 } else if (extern_handle) |h| {
                     obj.core_table.native_backing[i] = @as(usize, h) + 1;
+                    obj.core_table.reference_backing[i] = @as(usize, h) + 1;
                     obj.core_table.type_backing[i] = 0;
                 } else {
                     obj.core_table.native_backing[i] = 0;
+                    obj.core_table.reference_backing[i] = 0;
                     obj.core_table.type_backing[i] = 0;
                 }
             }

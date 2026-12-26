@@ -1239,6 +1239,10 @@ pub fn compileFunction(
                         const tidx = try readU32(bytes, &ip);
                         try ops.emitTableGrow(&code, &stack, tidx, try tableElemKindByIdx(module, tidx));
                     },
+                    .table_fill => {
+                        const tidx = try readU32(bytes, &ip);
+                        try ops.emitTableFill(&code, &stack, tidx, try tableElemKindByIdx(module, tidx));
+                    },
                     .table_size => try ops.emitTableSize(&code, &stack, try readU32(bytes, &ip)),
                     else => return error.BaselineUnsupported,
                 }

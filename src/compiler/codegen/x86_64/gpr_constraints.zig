@@ -343,6 +343,7 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         // of every register the marshalling sequence may overwrite.
         .memory_grow,
         .table_grow,
+        .table_fill,
         .table_set,
         .table_init,
         .elem_drop,
@@ -376,6 +377,7 @@ fn xmmTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         .data_drop,
         .table_set,
         .table_grow,
+        .table_fill,
         .table_init,
         .elem_drop,
         .atomic_notify,

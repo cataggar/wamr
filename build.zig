@@ -1370,6 +1370,45 @@ pub fn build(b: *std.Build) void {
     });
     test_module.addImport("config", config_module);
     test_module.addImport("tls", tls_module);
+    test_module.addAnonymousImport("table_fill_reuse", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/table-fill-reuse.wasm"),
+    });
+    test_module.addAnonymousImport("table_fill_reuse_importer", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/table-fill-reuse-importer.wasm"),
+    });
+    test_module.addAnonymousImport("capi_global_owner", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-global-owner.wasm"),
+    });
+    test_module.addAnonymousImport("capi_global_importer", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-global-importer.wasm"),
+    });
+    test_module.addAnonymousImport("capi_table_owner", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-table-owner.wasm"),
+    });
+    test_module.addAnonymousImport("capi_table_importer", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-table-importer.wasm"),
+    });
+    test_module.addAnonymousImport("capi_late_global_owner", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-late-global-owner.wasm"),
+    });
+    test_module.addAnonymousImport("capi_late_global_importer", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-late-global-importer.wasm"),
+    });
+    test_module.addAnonymousImport("capi_late_table_owner", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-late-table-owner.wasm"),
+    });
+    test_module.addAnonymousImport("capi_late_table_importer", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-late-table-importer.wasm"),
+    });
+    test_module.addAnonymousImport("capi_null_owner", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-null-owner.wasm"),
+    });
+    test_module.addAnonymousImport("capi_global_caller", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-global-caller.wasm"),
+    });
+    test_module.addAnonymousImport("capi_host_global_user", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/capi-host-global-user.wasm"),
+    });
 
     const lib_unit_tests = b.addTest(.{
         .root_module = test_module,
@@ -1915,6 +1954,10 @@ pub fn build(b: *std.Build) void {
     const shared_globals_step = b.step(
         "test-shared-globals",
         "Run core modules that share mutable globals",
+    );
+    const shared_tables_step = b.step(
+        "test-shared-tables",
+        "Run core modules that share function tables",
     );
     const cross_core_trap_step = b.step(
         "test-cross-core-trap",
@@ -2796,6 +2839,52 @@ pub fn build(b: *std.Build) void {
     test_jit_step.dependOn(&run_shared_globals_tests.step);
     test_lazy_jit_step.dependOn(&run_shared_globals_tests.step);
     shared_globals_step.dependOn(&run_shared_globals_tests.step);
+
+    // Function references in tables and globals retain their owning core instance.
+    const shared_tables_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/shared_tables_test.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    shared_tables_module.addImport("wamr", lib_module);
+    shared_tables_module.addAnonymousImport("shared_tables_cores", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/cores.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_failed_start", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/failed-start.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_failed_segments", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/failed-segments.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_immutable_global", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/immutable-global.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_immutable_global_aot", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/immutable-global-aot.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_repeated_core", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/repeated-core.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_late_table", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/late-table.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_late_table_ops", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/late-table-ops.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_globals_overrun", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/globals-overrun.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_late_global", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/late-global.wasm"),
+    });
+    shared_tables_module.addAnonymousImport("shared_tables_reexported_table", .{
+        .root_source_file = b.path("tests/regressions/shared-tables/reexported-table.wasm"),
+    });
+    const run_shared_tables_tests = b.addRunArtifact(b.addTest(.{ .root_module = shared_tables_module }));
+    test_step.dependOn(&run_shared_tables_tests.step);
+    test_jit_step.dependOn(&run_shared_tables_tests.step);
+    test_lazy_jit_step.dependOn(&run_shared_tables_tests.step);
+    shared_tables_step.dependOn(&run_shared_tables_tests.step);
 
     // A trap behind an import of another core module or component.
     const cross_core_trap_module = b.createModule(.{

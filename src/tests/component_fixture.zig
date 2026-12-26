@@ -42,6 +42,17 @@ pub const Fixture = struct {
 
     /// The caller has to link the imports.
     pub fn load(bytes: []const u8, mode: Mode) !Fixture {
+        return loadWithAotOnly(bytes, mode, true);
+    }
+
+    /// Keep interpreter fallback enabled after an AOT core has already
+    /// published active-segment state. Tests use this to inspect the retained
+    /// failed AOT instance.
+    pub fn loadAllowAotFallback(bytes: []const u8, mode: Mode) !Fixture {
+        return loadWithAotOnly(bytes, mode, false);
+    }
+
+    fn loadWithAotOnly(bytes: []const u8, mode: Mode, aot_only: bool) !Fixture {
         const gpa = std.testing.allocator;
         const arena = try gpa.create(std.heap.ArenaAllocator);
         errdefer gpa.destroy(arena);
@@ -58,7 +69,7 @@ pub const Fixture = struct {
         var options: wamr.component_core_backend.Options = .{};
         if (self.precompiled) |*p| {
             options = p.instantiationOptions();
-            options.aot_only = true;
+            options.aot_only = aot_only;
         }
         self.inst = try wamr.component_instance.instantiateWithOptions(component, gpa, options);
         return self;

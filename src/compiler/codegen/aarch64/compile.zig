@@ -5677,6 +5677,7 @@ fn compileInst(
         .table_get => |tg| try emitTableGet(code, inst, tg, reg_map, fctx.has_shared_memory),
         .table_set => |ts| try emitTableSet(code, ts, reg_map, fctx),
         .table_grow => |tg| try emitTableGrow(code, inst, tg, reg_map, fctx),
+        .table_fill => |tf| try emitTableFill(code, tf, reg_map, fctx),
         .ref_func => |fidx| try emitRefFunc(code, inst, fidx, reg_map),
 
         // ── Locals (FP-relative frame slots) ─────────────────────────
@@ -9460,6 +9461,8 @@ const vmctx_trap_unreachable_fn_slot: u12 = 11; // byte 88, scale 8
 const vmctx_trap_idivz_fn_slot: u12 = 12; // byte 96, scale 8
 pub const vmctx_trap_iovf_fn_slot: u12 = 13; // byte 104, scale 8
 const vmctx_funcptrs_slot: u12 = 15; // byte 120, scale 8
+const vmctx_funcref_ptrs_slot: u12 = 64; // byte 512, scale 8
+const vmctx_table_fill_fn_slot: u12 = 65; // byte 520, scale 8
 const vmctx_table_grow_fn_slot: u12 = 16; // byte 128, scale 8
 const vmctx_tables_info_slot: u12 = 17; // byte 136, scale 8
 const vmctx_sig_table_slot: u12 = 20; // byte 160, scale 8
@@ -9554,12 +9557,14 @@ const vmctx_exception_params_byte_off: u32 = 264; // [16]u64 buffer base
 const vmctx_exception_param_count_slot_w: u12 = 98; // byte 392 (u32), scale 4
 const vmctx_trap_unaligned_fn_slot: u12 = 53; // byte 424, scale 8
 
-// Per-table descriptor layout (`TableInfo`, 24 bytes):
-//   { ptr: u64, len: u32, _pad: u32, type_backing_ptr: u64 }
-const table_info_stride: u32 = 24;
+// Per-table descriptor layout (`TableInfo`, 32 bytes):
+//   { ptr: u64, len: u32, _pad: u32, type_backing_ptr: u64,
+//     reference_backing_ptr: u64 }
+const table_info_stride: u32 = 32;
 const table_info_ptr_off: u32 = 0;
 const table_info_len_off: u32 = 8;
 const table_info_type_backing_off: u32 = 16;
+const table_info_reference_backing_off: u32 = 24;
 
 fn globalTypeAt(fctx: *const FuncCompileCtx, idx: u32, fallback: ir.IrType) !ir.IrType {
     const i: usize = @intCast(idx);
@@ -9826,9 +9831,9 @@ fn emitTableGet(
     try emitTrapHelperCall(code, vmctx_trap_unreachable_fn_slot);
     patchBCondHere(code, skip_patch);
 
-    // tmp0 = table_info_ptr; load table.ptr (at offset 0) into tmp0.
-    try code.ldrImm(RegMap.tmp0, RegMap.tmp0, @intCast(table_info_ptr_off / 8));
-    // tmp0 = table.ptr + (idx * 8)
+    // tmp0 = table_info_ptr; load reference_backing_ptr into tmp0.
+    try code.ldrImm(RegMap.tmp0, RegMap.tmp0, @intCast(table_info_reference_backing_off / 8));
+    // tmp0 = table.reference_backing + (idx * 8)
     try code.addExtUxtw3(RegMap.tmp0, RegMap.tmp0, idx_reg);
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
     try code.ldrImm(info.reg, RegMap.tmp0, 0);
@@ -10051,8 +10056,49 @@ fn emitTableGrow(
     }
 }
 
-/// `.ref_func` — returns `vmctx.funcptrs_ptr[func_idx]` (a native function
-/// pointer for `func_idx`, used as a host-side reference value).
+fn emitTableFill(
+    code: *emit.CodeBuffer,
+    tf: @TypeOf(@as(ir.Inst.Op, undefined).table_fill),
+    reg_map: *RegMap,
+    fctx: *FuncCompileCtx,
+) !void {
+    var used_snapshot: [RegMap.scratch_regs.len]bool = undefined;
+    for (&used_snapshot, reg_map.reg_used) |*dst, src| dst.* = src;
+    try saveCallerSaveForCall(
+        code,
+        reg_map,
+        fctx,
+        &used_snapshot,
+        &.{ tf.offset, tf.val, tf.len },
+    );
+
+    var clobbered: u16 = 0;
+    try stageArgFromSaved(code, reg_map, fctx, .x1, tf.offset, clobbered);
+    try code.lslImm32(.x1, .x1, 0);
+    clobbered |= @as(u16, 1) << 1;
+    try stageArgFromSaved(code, reg_map, fctx, .x2, tf.val, clobbered);
+    clobbered |= @as(u16, 1) << 2;
+    try stageArgFromSaved(code, reg_map, fctx, .x3, tf.len, clobbered);
+    try code.lslImm32(.x3, .x3, 0);
+    try code.movImm32(RegMap.tmp0, @intCast(tf.table_idx));
+    try code.orrRegShifted64(.x1, .x1, RegMap.tmp0, .lsl, 32);
+    try code.movRegReg(.x0, .x19);
+    try code.ldrImm(RegMap.tmp0, .x0, vmctx_table_fill_fn_slot);
+    try code.blr(RegMap.tmp0);
+
+    for (used_snapshot, 0..) |used, i| {
+        if (reg_map.alloc_result != null) break;
+        if (!used or i >= RegMap.caller_saved_count) continue;
+        const reg = RegMap.scratch_regs[i];
+        try frameLoadReg(
+            code,
+            reg,
+            fctx.call_save_base + @as(u32, @intCast(i)) * 8,
+        );
+    }
+}
+
+/// `.ref_func` — returns the context-safe native reference for `func_idx`.
 fn emitRefFunc(
     code: *emit.CodeBuffer,
     inst: ir.Inst,
@@ -10060,7 +10106,7 @@ fn emitRefFunc(
     reg_map: *RegMap,
 ) !void {
     const dest = inst.dest orelse return;
-    try code.ldrImm(RegMap.tmp0, .x19, vmctx_funcptrs_slot);
+    try code.ldrImm(RegMap.tmp0, .x19, vmctx_funcref_ptrs_slot);
     const info = try destBegin(reg_map, dest, RegMap.tmp1);
     try loadIndexed(code, info.reg, RegMap.tmp0, func_idx, 8);
     try destCommit(code, reg_map, info);
@@ -12338,6 +12384,7 @@ pub fn collectClobberPoints(
                 .data_drop,
                 .table_set,
                 .table_grow,
+                .table_fill,
                 .table_init,
                 .elem_drop,
                 .atomic_wait,
@@ -12503,6 +12550,11 @@ fn collectHintPoints(
                 .table_grow => |tg| {
                     try appendArgRegHint(&hints, allocator, tg.init, .x1);
                     try appendArgRegHint(&hints, allocator, tg.delta, .x2);
+                },
+                .table_fill => |tf| {
+                    try appendArgRegHint(&hints, allocator, tf.offset, .x1);
+                    try appendArgRegHint(&hints, allocator, tf.val, .x2);
+                    try appendArgRegHint(&hints, allocator, tf.len, .x3);
                 },
                 .table_set => |ts| {
                     try appendArgRegHint(&hints, allocator, ts.idx, .x2);

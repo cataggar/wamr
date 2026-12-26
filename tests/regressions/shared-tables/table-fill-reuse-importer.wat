@@ -1,0 +1,11 @@
+(module
+  (type $t (func (result i32)))
+  (import "env" "table" (table 3 4 funcref))
+  (func $f (type $t) (result i32) (i32.const 9))
+  (elem declare func $f)
+  (func (export "set")
+    (table.set (i32.const 0) (ref.func $f)))
+  (func (export "grow") (result i32)
+    (table.grow (ref.func $f) (i32.const 1)))
+  (func (export "fill")
+    (table.fill (i32.const 0) (ref.func $f) (i32.const 2))))

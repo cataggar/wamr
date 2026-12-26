@@ -831,6 +831,11 @@ pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
             list.append(tg.init);
             list.append(tg.delta);
         },
+        .table_fill => |tf| {
+            list.append(tf.offset);
+            list.append(tf.val);
+            list.append(tf.len);
+        },
         .ref_func => {},
         .memory_init => |mi| {
             list.append(mi.dst);
@@ -1505,6 +1510,11 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
         .table_grow => |*tg| {
             if (tg.init == old) tg.init = new;
             if (tg.delta == old) tg.delta = new;
+        },
+        .table_fill => |*tf| {
+            if (tf.offset == old) tf.offset = new;
+            if (tf.val == old) tf.val = new;
+            if (tf.len == old) tf.len = new;
         },
         .ref_func => {},
         .memory_init => |*mi| {
@@ -2785,6 +2795,7 @@ pub fn hasSideEffect(inst: ir.Inst) bool {
         .elem_drop,
         .table_set,
         .table_grow,
+        .table_fill,
         .throw,
         .throw_ref,
         .try_table_begin,
@@ -5530,6 +5541,7 @@ pub fn foldLoadStoreOffset(func: *ir.IrFunction, allocator: std.mem.Allocator) !
                 .memory_fill,
                 .memory_init,
                 .table_grow,
+                .table_fill,
                 .table_init,
                 .atomic_notify,
                 .atomic_wait,
@@ -6552,6 +6564,11 @@ fn shiftVRegsInInst(inst: *ir.Inst, offset: ir.VReg) void {
             tg.init += offset;
             tg.delta += offset;
         },
+        .table_fill => |*tf| {
+            tf.offset += offset;
+            tf.val += offset;
+            tf.len += offset;
+        },
         .memory_init => |*mi| {
             mi.dst += offset;
             mi.src += offset;
@@ -6686,6 +6703,7 @@ fn isInlinable(callee: *const ir.IrFunction, max_insts: u32, max_blocks: u32) bo
                 .memory_init,
                 .table_init,
                 .table_grow,
+                .table_fill,
                 .data_drop,
                 .elem_drop,
                 .ret_multi,

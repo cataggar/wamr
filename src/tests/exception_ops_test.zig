@@ -164,6 +164,35 @@ test "exception ops: uncaught throws end the call" {
     }
 }
 
+test "the interpreter's caller catches an exception thrown through call_ref" {
+    const script =
+        \\(module
+        \\  (type $f (func))
+        \\  (tag $e (export "e"))
+        \\  (func $throws (type $f) (throw $e))
+        \\  (table (export "t") 1 (ref null $f))
+        \\  (elem (table 0) (i32.const 0) (ref null $f) (ref.func $throws))
+        \\  (func (export "run") (result i32)
+        \\    (block $caught
+        \\      (try_table (catch_all $caught)
+        \\        (call_ref $f (ref.func $throws))))
+        \\    (i32.const 7)))
+        \\(assert_return (invoke "run") (i32.const 7))
+        \\(register "owner")
+        \\(module
+        \\  (type $f (func))
+        \\  (tag $e (import "owner" "e"))
+        \\  (table $t (import "owner" "t") 1 (ref null $f))
+        \\  (func (export "foreign") (result i32)
+        \\    (block $caught
+        \\      (try_table (catch $e $caught)
+        \\        (call_ref $f (table.get $t (i32.const 0)))))
+        \\    (i32.const 8)))
+        \\(assert_return (invoke "foreign") (i32.const 8))
+    ;
+    try expectScriptPasses(script, .interp);
+}
+
 test "exception ops: trap reason and payload" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     // `$product` is computed first and thrown first: its register must survive

@@ -36,6 +36,7 @@ pub const AotSectionType = enum(u32) {
     tag = 14,
     table = 15,
     type_digest = 16,
+    funcref_targets = 17,
     _,
 };
 
@@ -215,6 +216,11 @@ pub const AotModule = struct {
     data_segments: []const AotDataSegment = &.{},
     global_inits: []const AotGlobalInit = &.{},
     elem_segments: []const AotElemSegment = &.{},
+    /// Functions whose addresses can be produced by `ref.func`. Declarative
+    /// element segments carry this declaration in wasm but are otherwise
+    /// dropped before instantiation, so the compiler records the targets
+    /// separately for context-safe reference construction.
+    funcref_targets: []const u32 = &.{},
     start_function: ?u32 = null,
     /// Round-tripped wasm function-name custom section (subsection 1).
     /// Optional, purely diagnostic — empty when the source wasm had no
@@ -418,6 +424,7 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!AotModule 
             .table => try parseTableSection(&section, &module, arena.allocator()),
             .name => try parseNameSection(&section, &module, arena.allocator()),
             .type_digest => try parseTypeDigestSection(&section, &module, arena.allocator()),
+            .funcref_targets => try parseFuncrefTargetsSection(&section, &module, arena.allocator()),
             else => {}, // Skip unknown/unhandled sections
         }
     }
@@ -498,7 +505,18 @@ fn parseTypeDigestSection(reader: *BinaryReader, module: *AotModule, allocator: 
             .gt => return error.InvalidSection,
         };
     }
+
     module.references = references;
+}
+
+fn parseFuncrefTargetsSection(reader: *BinaryReader, module: *AotModule, allocator: std.mem.Allocator) LoadError!void {
+    const targets = try reader.allocate(u32, allocator, try reader.readU32Le(), 4);
+    const function_count = module.import_function_count + module.func_count;
+    for (targets) |*target| {
+        target.* = try reader.readU32Le();
+        if (target.* >= function_count) return error.InvalidSection;
+    }
+    module.funcref_targets = targets;
 }
 
 /// Parse the AOT tag section (#672): a u32 count followed by `count` u32

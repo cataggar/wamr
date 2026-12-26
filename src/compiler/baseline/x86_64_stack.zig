@@ -61,6 +61,8 @@ pub const vmctx_trap_idivz_fn_field: i32 = 96;
 pub const vmctx_trap_iovf_fn_field: i32 = 104;
 pub const vmctx_trap_ivc_fn_field: i32 = 112;
 pub const vmctx_funcptrs_field: i32 = 120;
+pub const vmctx_funcref_ptrs_field: i32 = 512;
+pub const vmctx_table_fill_fn_field: i32 = 520;
 pub const vmctx_table_grow_fn_field: i32 = 128;
 pub const vmctx_tables_info_field: i32 = 136;
 pub const vmctx_table_init_fn_field: i32 = 144;
@@ -84,7 +86,8 @@ pub const vmctx_osr_poll_fn_field: i32 = 504;
 pub const table_info_ptr_off: i32 = 0;
 pub const table_info_len_off: i32 = 8;
 pub const table_info_type_backing_off: i32 = 16;
-pub const table_info_stride: i32 = 24;
+pub const table_info_reference_backing_off: i32 = 24;
+pub const table_info_stride: i32 = 32;
 
 pub const max_multi_results: u32 = 16;
 /// Matches `loader.zig`'s validated local-type buffer limit so Tier-0 never

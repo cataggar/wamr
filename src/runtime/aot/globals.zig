@@ -34,19 +34,26 @@ pub fn create(slot: GlobalSlot, storage: *types.GlobalStorage, allocator: std.me
 /// again when an entry of `inst.globals` is replaced.
 pub fn publish(inst: *AotInstance) void {
     inst.shares_references = false;
-    for (inst.globals, inst.global_offsets, 0..) |global, slot, i| switch (slot.kind) {
-        .private => store(address(inst, i), native(inst, global.value)),
-        .exported => std.debug.assert(sharedAddress(global) == slotBytes(inst, i)),
-        .address => {
-            publishAddress(inst, i);
-            if (reference(global.value) == null) continue;
-            inst.shares_references = true;
-            // Only the instance that defines the global knows the functions in its first value.
-            if (i < inst.module.importedGlobals().len) continue;
+    for (inst.globals, inst.global_offsets, 0..) |global, slot, i| {
+        const is_reference = reference(global.value) != null;
+        // Only the instance that defines the global knows the functions in its first value.
+        const is_defined_here = i >= inst.module.importedGlobals().len;
+        if (functionReference(global.value) != null and is_defined_here and
+            global.source_aot == null)
+            global.source_aot = @ptrCast(inst);
+        if (is_reference and is_defined_here) {
             global.native.valid = false;
             toNative(inst, global);
-        },
-    };
+        }
+        switch (slot.kind) {
+            .private => store(address(inst, i), if (is_reference and global.native.valid) .{ .scalar = global.native.bits } else native(inst, global.value)),
+            .exported => std.debug.assert(sharedAddress(global) == slotBytes(inst, i)),
+            .address => {
+                publishAddress(inst, i);
+                if (is_reference) inst.shares_references = true;
+            },
+        }
+    }
 }
 
 fn publishAddress(inst: *AotInstance, i: usize) void {
@@ -105,6 +112,7 @@ pub fn get(inst: *const AotInstance, i: usize) Value {
 pub fn set(inst: *AotInstance, i: usize, value: Value) void {
     const global = inst.globals[i];
     global.value = value;
+    global.source_aot = if (functionReference(value) != null) @ptrCast(inst) else null;
     if (inst.global_offsets[i].kind == .private)
         store(address(inst, i), native(inst, value))
     else
@@ -119,18 +127,64 @@ fn reference(value: Value) ??u32 {
     };
 }
 
+fn functionReference(value: Value) ??u32 {
+    return switch (value) {
+        .funcref, .nonfuncref => |number| @as(?u32, number),
+        else => null,
+    };
+}
+
 /// Take over a reference that the host or the interpreter stored in `global.value`.
 pub fn toNative(inst: *const AotInstance, global: *GlobalInstance) void {
     const number = reference(global.value) orelse return;
-    if (global.native.valid and global.native.number == number) return;
-    global.native = .{ .bits = @bitCast(runtime.globalValueToI64(inst, global.value)), .number = number, .valid = true };
+    const is_function = functionReference(global.value) != null;
+    const owner = if (is_function) owner: {
+        const owner_ptr = global.source_aot orelse break :owner inst;
+        break :owner @as(*const AotInstance, @ptrCast(@alignCast(owner_ptr)));
+    } else inst;
+    const owner_opaque: ?*anyopaque = if (is_function)
+        @ptrCast(@constCast(owner))
+    else
+        null;
+    if (global.native.valid and
+        global.native.number == number and
+        global.native.owner == owner_opaque)
+        return;
+    global.native = .{
+        .bits = @bitCast(runtime.globalValueToI64(owner, global.value)),
+        .number = number,
+        .owner = owner_opaque,
+        .valid = true,
+    };
 }
 
 /// Show the host the reference that compiled code stored. It is null if `inst` does not
 /// know the function.
 pub fn fromNative(inst: *const AotInstance, global: *GlobalInstance) void {
     if (!global.native.valid) return;
-    global.value = runtime.globalValueFromI64(inst, global.value, @bitCast(global.native.bits));
+    const is_function = functionReference(global.value) != null;
+    if (is_function) {
+        if (runtime.resolveFuncref(inst, global.native.bits)) |resolved| {
+            global.source_aot = @ptrCast(resolved.inst);
+            global.native.owner = @ptrCast(resolved.inst);
+            global.value = switch (global.value) {
+                .funcref => .{ .funcref = resolved.func_idx },
+                .nonfuncref => .{ .nonfuncref = resolved.func_idx },
+                else => unreachable,
+            };
+        } else {
+            global.value = runtime.globalValueFromI64(inst, global.value, @bitCast(global.native.bits));
+            switch (global.value) {
+                .funcref, .nonfuncref => |value| if (value == null) {
+                    global.source_aot = null;
+                    global.native.owner = null;
+                },
+                else => unreachable,
+            }
+        }
+    } else {
+        global.value = runtime.globalValueFromI64(inst, global.value, @bitCast(global.native.bits));
+    }
     global.native.number = reference(global.value) orelse null;
 }
 

@@ -14,6 +14,8 @@ pub const GlobalInstance = struct {
         stable_resource.ConditionalLifetimeRefCount.init(1),
     /// For funcref globals: the module instance that owns the referenced function
     source_module: ?*types.ModuleInstance = null,
+    /// For compiled funcref globals: the AOT instance that owns the reference.
+    source_aot: ?*anyopaque = null,
     /// The reference in a mutable global that compiled code uses.
     native: NativeReference = .{},
     /// What the value refers to, see `type_digest.ofReference`.
@@ -28,6 +30,8 @@ pub const GlobalInstance = struct {
         bits: u64 = 0,
         /// The reference in `value` that `bits` belongs to.
         number: ?u32 = null,
+        /// AOT owner of a function reference.
+        owner: ?*anyopaque = null,
         valid: bool = false,
     };
 

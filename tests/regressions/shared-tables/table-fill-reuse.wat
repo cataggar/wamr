@@ -1,0 +1,11 @@
+(module
+  (type $t (func (result i32)))
+  (table (export "table") 2 4 funcref)
+  (func $f (export "f") (type $t) (result i32) (i32.const 7))
+  (elem declare func $f)
+  (func (export "fill-oob")
+    (table.fill (i32.const 1) (ref.func $f) (i32.const 2)))
+  (func (export "fill-good")
+    (table.fill (i32.const 0) (ref.func $f) (i32.const 2)))
+  (func (export "call") (param i32) (result i32)
+    (call_indirect (type $t) (local.get 0))))

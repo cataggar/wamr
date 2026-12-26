@@ -802,7 +802,7 @@ pub fn emitTableGet(code: *CodeBuffer, stack: *ValueStack, table_idx: u32, elem_
     const ok_j = try code.jccRel32(.b);
     try emitTrapHelperCall(code, stk.vmctx_trap_unreachable_fn_field);
     code.patchRel32(ok_j, code.len());
-    const ptr_off: i32 = @as(i32, @intCast(table_idx)) * stk.table_info_stride + stk.table_info_ptr_off;
+    const ptr_off: i32 = @as(i32, @intCast(table_idx)) * stk.table_info_stride + stk.table_info_reference_backing_off;
     try code.movRegMem64(.r10, .r10, ptr_off);
     try code.shiftRegImm8(4, .rax, 3, true);
     try code.addRegReg(.r10, .rax, true);
@@ -850,8 +850,28 @@ pub fn emitTableGrow(code: *CodeBuffer, stack: *ValueStack, table_idx: u32, elem
     try stack.pushReg(dst, .i32);
 }
 
+pub fn emitTableFill(code: *CodeBuffer, stack: *ValueStack, table_idx: u32, elem_kind: ValKind) BaselineError!void {
+    const len = try stack.popKind(.i32);
+    const val = try stack.popKind(elem_kind);
+    const offset = try stack.popKind(.i32);
+    try stack.spillCallerSavedBelow(code, stack.depth());
+    const entries = [_]StackEntry{ offset, val, len };
+    try emitParallelArgMoves(code, stack, &entries, 3);
+    try code.movRegReg32(stk.param_regs[1], stk.param_regs[1]);
+    try code.movRegReg32(stk.param_regs[3], stk.param_regs[3]);
+    try code.movRegImm32Zero(.r10, table_idx);
+    try code.shiftRegImm8(4, .r10, 32, true);
+    try code.orRegReg(stk.param_regs[1], .r10, true);
+    try code.movRegReg(stk.param_regs[0], .rbx);
+    try code.movRegMem64(.rax, .rbx, stk.vmctx_table_fill_fn_field);
+    const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
+    if (shadow > 0) try code.subRegImm32(.rsp, @intCast(shadow), true);
+    try code.callReg(.rax);
+    if (shadow > 0) try code.addRegImm32(.rsp, @intCast(shadow), true);
+}
+
 pub fn emitRefFunc(code: *CodeBuffer, stack: *ValueStack, func_idx: u32) BaselineError!void {
-    try code.movRegMem64(.r10, .rbx, stk.vmctx_funcptrs_field);
+    try code.movRegMem64(.r10, .rbx, stk.vmctx_funcref_ptrs_field);
     const dst = try stack.allocReg(code);
     try code.movRegMem64(dst, .r10, @intCast(@as(u64, func_idx) * 8));
     try stack.pushReg(dst, .funcref);

@@ -1852,6 +1852,18 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         try ir_func.getBlock(current_block).append(.{ .op = .{ .table_grow = .{ .table_idx = table_idx, .init = init, .delta = delta } }, .dest = dest, .type = .i32 });
                         try vreg_stack.append(allocator, try indices.tableSizeBefore(table_idx, dest));
                     },
+                    .table_fill => {
+                        const table_idx = readU32(code, &ip);
+                        const len = try indices.tableIndex(table_idx, safePop(&vreg_stack));
+                        const val = safePop(&vreg_stack);
+                        const offset = try indices.tableIndex(table_idx, safePop(&vreg_stack));
+                        try ir_func.getBlock(current_block).append(.{ .op = .{ .table_fill = .{
+                            .table_idx = table_idx,
+                            .offset = offset,
+                            .val = val,
+                            .len = len,
+                        } } });
+                    },
                     .table_init => {
                         const seg_idx = readU32(code, &ip);
                         const table_idx = readU32(code, &ip);
