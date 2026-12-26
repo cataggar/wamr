@@ -618,11 +618,13 @@ pub fn compileCoreWasmCached(
                 needs_trampoline.append(allocator, needs_tramp) catch return error.CoreCompileFailed;
             }
         }
+        const lazy_local_indices = indices.toOwnedSlice(allocator) catch return error.CoreCompileFailed;
+        errdefer allocator.free(lazy_local_indices);
         const out = cache_ctx.lazy_jit_out orelse unreachable; // checked above
         out.* = .{
             .ir_module = ir_module,
             .compile_allocator = allocator,
-            .lazy_local_indices = indices.toOwnedSlice(allocator) catch return error.CoreCompileFailed,
+            .lazy_local_indices = lazy_local_indices,
             .needs_trampoline = needs_trampoline.toOwnedSlice(allocator) catch return error.CoreCompileFailed,
             .target_arch = opts.target_arch,
             .optimize = opts.optimize,
@@ -1224,6 +1226,8 @@ pub const InMemoryPrecompiled = struct {
     /// interpreter fallback) are freed by `deinit`.
     lazy_sidecars: []?LazyJitOut = &.{},
     lazy_jit_enabled: bool = false,
+    /// Compiles a sidecar for each further instance of a core.
+    lazy_options: PrecompileOptions = .{},
     tiered_enabled: bool = false,
     tiered_lazy_indices: [][]u32 = &.{},
     tier1_threshold: i32 = 64,
@@ -1285,6 +1289,29 @@ pub const InMemoryPrecompiled = struct {
         return null;
     }
 
+    /// Compiles the core of `precompiled` again. The sidecar fits the code that the instance
+    /// runs only if the compiler produces the same code, which is checked.
+    fn compileSidecar(
+        self: *InMemoryPrecompiled,
+        precompiled: *const core_backend.PrecompiledCore,
+        idx: usize,
+    ) core_backend.LazyJitAttachError!LazyJitOut {
+        const core_wasm = precompiled.core_wasm orelse return error.LazyJitSidecarUnavailable;
+        var options = self.lazy_options;
+        options.module_idx = @intCast(idx);
+        var lazy_out: LazyJitOut = .{};
+        const cwasm = compileCoreWasmCached(self.allocator, core_wasm, options, .{ .lazy_jit_out = &lazy_out }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.LazyJitSidecarUnavailable,
+        };
+        defer self.allocator.free(cwasm);
+        if (!std.mem.eql(u8, cwasm, precompiled.cwasm_bytes)) {
+            deinitLazyJitOut(lazy_out);
+            return error.LazyJitSidecarUnavailable;
+        }
+        return lazy_out;
+    }
+
     fn attachLazyJit(
         self: *InMemoryPrecompiled,
         precompiled: *const core_backend.PrecompiledCore,
@@ -1293,7 +1320,8 @@ pub const InMemoryPrecompiled = struct {
     ) core_backend.LazyJitAttachError!?core_backend.LazyJitHandle {
         if (!self.lazy_jit_enabled) return null;
         const idx = self.indexOfPrecompiled(precompiled) orelse return error.LazyJitSidecarUnavailable;
-        const lazy_out = self.lazy_sidecars[idx] orelse return error.LazyJitSidecarUnavailable;
+        // A sidecar serves one instance. A core that is instantiated again needs a new one.
+        const lazy_out = self.lazy_sidecars[idx] orelse try self.compileSidecar(precompiled, idx);
         // Consume the sidecar *before* calling `setupLazyJit`, not
         // after: `setupLazyJit` takes ownership of `lazy_out` on every
         // return path, success or error (see its doc comment). On
@@ -1377,6 +1405,23 @@ pub fn precompileComponentInMemory(
     opts: PrecompileOptions,
 ) PrecompileError!InMemoryPrecompiled {
     return precompileComponentInMemoryCached(allocator, component_bytes, opts, null);
+}
+
+/// `opts` without what may not outlive the call and what does not change the code.
+fn sidecarOptions(opts: PrecompileOptions) PrecompileOptions {
+    var copy = opts;
+    copy.control = null;
+    copy.metrics = null;
+    copy.cache_dir = null;
+    copy.pass_timing = .{};
+    copy.analysis_timing = .{};
+    copy.codegen_timing = .{};
+    copy.spill_metric = .{};
+    copy.frame_attribution = .{};
+    copy.tail_duplication.log = false;
+    copy.baseline_lazy_skip = &.{};
+    copy.baseline_lazy_entry_stubs = &.{};
+    return copy;
 }
 
 /// `precompileComponentInMemory` with an optional on-disk `.cwasm` cache
@@ -1509,6 +1554,7 @@ pub fn precompileComponentInMemoryCached(
         .cwasm_buffers = cwasm_buffers,
         .lazy_sidecars = lazy_sidecars,
         .lazy_jit_enabled = opts.lazy_jit,
+        .lazy_options = if (opts.lazy_jit) sidecarOptions(opts) else .{},
         .tiered_enabled = want_tiered,
         .tiered_lazy_indices = tiered_lazy_indices,
         .tier1_threshold = opts.tier1_threshold,

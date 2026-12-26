@@ -2788,6 +2788,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     component_precompile_module.addImport("wamr", lib_module);
+    component_precompile_module.addAnonymousImport("lazy_jit_tables", .{
+        .root_source_file = b.path("tests/regressions/lazy-jit-tables/tables.wasm"),
+    });
     const component_precompile_tests = b.addTest(.{
         .root_module = component_precompile_module,
     });
