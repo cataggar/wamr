@@ -15,6 +15,7 @@
 //!    shared across instantiation of multiple modules in the same process.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 const type_digest = @import("type_digest.zig");
 
@@ -73,17 +74,19 @@ pub const SigRegistry = struct {
     /// Intern a FuncType and return its canonical id (≥ 1).
     /// On a cache hit no allocation occurs; on miss the FuncType is deep-copied.
     pub fn intern(self: *SigRegistry, ft: *const FuncType) !u32 {
-        var key_buf: std.ArrayList(u8) = .empty;
-        defer key_buf.deinit(self.allocator);
-        try encodeKey(self.allocator, &key_buf, ft);
+        var stack: [256]u8 = undefined;
+        const length = keyLength(ft);
+        const key = if (length <= stack.len) stack[0..length] else try self.allocator.alloc(u8, length);
+        defer if (key.ptr != &stack) self.allocator.free(key);
+        encodeKey(key, ft);
 
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.index.get(key_buf.items)) |id| return id;
+        if (self.index.get(key)) |id| return id;
 
         // Miss — deep-copy entry and key into registry-owned storage.
-        const owned_key = try self.allocator.dupe(u8, key_buf.items);
+        const owned_key = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned_key);
 
         const owned_ft = try copyFuncType(self.allocator, ft);
@@ -118,8 +121,15 @@ pub const SigRegistry = struct {
 //
 // A single registry is shared by all AOT instances so that canonical ids are
 // stable across modules and can be compared directly at call_indirect sites.
-// Lazily initialised on first `global()` call using the page allocator so it
-// is available before `main` (e.g. during test setup).
+// Lazily initialised on first `global()` call so it is available before
+// `main` (e.g. during test setup). A module can add an entry for each of its
+// up to 1,000,000 types, so these small blocks do not get a page each.
+const global_allocator = if (builtin.link_libc)
+    std.heap.c_allocator
+else if (builtin.single_threaded or builtin.os.tag == .freestanding)
+    std.heap.page_allocator
+else
+    std.heap.smp_allocator;
 
 var g_registry_storage: SigRegistry = undefined;
 var g_registry_inited: bool = false;
@@ -130,7 +140,7 @@ pub fn global() *SigRegistry {
     g_registry_mutex.lock();
     defer g_registry_mutex.unlock();
     if (!g_registry_inited) {
-        g_registry_storage = SigRegistry.init(std.heap.page_allocator);
+        g_registry_storage = SigRegistry.init(global_allocator);
         g_registry_inited = true;
     }
     return &g_registry_storage;
@@ -196,7 +206,7 @@ fn freeFuncType(allocator: std.mem.Allocator, ft: FuncType) void {
     if (ft.field_muts.len != 0) allocator.free(ft.field_muts);
 }
 
-/// Encode a FuncType into its canonical structural key.
+/// Encode a FuncType into its canonical structural key, `keyLength` bytes.
 /// Layout (all little-endian):
 ///   u8   kind
 ///   u16  params_len   u8*   params  (ValType bytes)
@@ -206,21 +216,21 @@ fn freeFuncType(allocator: std.mem.Allocator, ft: FuncType) void {
 ///
 /// `param_tidxs` / `result_tidxs` / `field_tidxs` are NOT part of the key: they
 /// are indices in one module. The digest stands for the types they refer to.
-fn encodeKey(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), ft: *const FuncType) !void {
-    try buf.append(allocator, @backingInt(ft.kind));
-    try appendU16(allocator, buf, @intCast(ft.params.len));
-    for (ft.params) |v| try buf.append(allocator, @backingInt(v));
-    try appendU16(allocator, buf, @intCast(ft.results.len));
-    for (ft.results) |v| try buf.append(allocator, @backingInt(v));
-    try appendU16(allocator, buf, @intCast(ft.field_types.len));
-    for (ft.field_types) |v| try buf.append(allocator, @backingInt(v));
-    for (ft.field_muts) |m| try buf.append(allocator, m);
-    if (!type_digest.eql(ft.digest, type_digest.none)) try buf.appendSlice(allocator, &ft.digest);
+fn encodeKey(key: []u8, ft: *const FuncType) void {
+    var writer: std.Io.Writer = .fixed(key);
+    writer.writeByte(@backingInt(ft.kind)) catch unreachable;
+    for ([_][]const ValType{ ft.params, ft.results, ft.field_types }) |list| {
+        writer.writeInt(u16, @intCast(list.len), .little) catch unreachable;
+        for (list) |v| writer.writeByte(@backingInt(v)) catch unreachable;
+    }
+    writer.writeAll(ft.field_muts) catch unreachable;
+    if (!type_digest.eql(ft.digest, type_digest.none)) writer.writeAll(&ft.digest) catch unreachable;
+    std.debug.assert(writer.end == key.len);
 }
 
-fn appendU16(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), v: u16) !void {
-    try buf.append(allocator, @intCast(v & 0xFF));
-    try buf.append(allocator, @intCast((v >> 8) & 0xFF));
+fn keyLength(ft: *const FuncType) usize {
+    const digest_length: usize = if (type_digest.eql(ft.digest, type_digest.none)) 0 else ft.digest.len;
+    return 7 + ft.params.len + ft.results.len + ft.field_types.len + ft.field_muts.len + digest_length;
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -324,4 +334,27 @@ test "SigRegistry: many types stay distinct and re-intern is stable" {
     }
     // 4 distinct shapes (2 param variants * 2 result variants).
     try std.testing.expectEqual(@as(u32, 4), reg.len());
+}
+
+test "SigRegistry: a known type is found without allocating" {
+    var reg = SigRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    const ft: FuncType = .{ .params = &.{ .i32, .f64 }, .results = &.{.i64}, .digest = @splat(7) };
+    const id = try reg.intern(&ft);
+
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    reg.allocator = failing.allocator();
+    defer reg.allocator = std.testing.allocator;
+    try std.testing.expectEqual(id, try reg.intern(&ft));
+}
+
+test "SigRegistry: types with long keys" {
+    var reg = SigRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    const params: [300]ValType = @splat(.i64);
+    const a: FuncType = .{ .params = &params, .results = &.{} };
+    const b: FuncType = .{ .params = params[1..], .results = &.{} };
+    const id = try reg.intern(&a);
+    try std.testing.expect(id != try reg.intern(&b));
+    try std.testing.expectEqual(id, try reg.intern(&a));
 }

@@ -389,6 +389,22 @@ test "a module has at most 1,000,000 types" {
     }
 }
 
+test "the loader keeps one copy of the types of a large recursion group" {
+    const count = 100_000;
+    // (rec (type (struct)) ...): a type section of 0x30D45 bytes with one entry.
+    const start = "\x00asm\x01\x00\x00\x00\x01\xC5\x9A\x0C\x01\x4E\xA0\x8D\x06";
+    const module = try std.testing.allocator.alloc(u8, start.len + 2 * count);
+    defer std.testing.allocator.free(module);
+    @memcpy(module[0..start.len], start);
+    for (0..count) |i| module[start.len + 2 * i ..][0..2].* = .{ 0x5F, 0x00 };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var counter: std.testing.FailingAllocator = .init(arena.allocator(), .{});
+    const loaded = try wamr.loader.load(module, counter.allocator());
+    try std.testing.expectEqual(count, loaded.types.len);
+    try std.testing.expect(counter.allocated_bytes < 2 * count * @sizeOf(wamr.types.FuncType));
+}
+
 test "imported functions are linked by their place among the imports" {
     try @import("trap_order_test.zig").expectScriptPasses("import-places",
         \\(module (func (export "one") (result i32) (i32.const 1)) (func (export "two") (param i64) (result i32) (i32.const 2)))
