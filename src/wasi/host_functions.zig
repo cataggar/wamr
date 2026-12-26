@@ -1027,7 +1027,9 @@ pub fn wasiSockAccept(env_opaque: *anyopaque) types.HostFnError!void {
         return;
     };
 
-    env.pushI32(ctxSockAcceptCore(ctx, mem, fd, fdflags, ro_fd_ptr)) catch return error.StackOverflow;
+    const result = ctxSockAcceptCore(ctx, mem, fd, fdflags, ro_fd_ptr);
+    if (result == terminated_result) return interruptedHostError(env);
+    env.pushI32(result) catch return error.StackOverflow;
 }
 
 /// `wasi_snapshot_preview1.sock_recv` — receive a message from a connected
@@ -1054,7 +1056,7 @@ pub fn wasiSockRecv(env_opaque: *anyopaque) types.HostFnError!void {
         return;
     };
 
-    env.pushI32(ctxSockRecvCore(
+    const result = ctxSockRecvCore(
         ctx,
         mem,
         fd,
@@ -1063,7 +1065,9 @@ pub fn wasiSockRecv(env_opaque: *anyopaque) types.HostFnError!void {
         ri_flags,
         ro_datalen_ptr,
         ro_flags_ptr,
-    )) catch return error.StackOverflow;
+    );
+    if (result == terminated_result) return interruptedHostError(env);
+    env.pushI32(result) catch return error.StackOverflow;
 }
 
 /// `wasi_snapshot_preview1.sock_send` — send a message on a connected socket.
@@ -1086,7 +1090,7 @@ pub fn wasiSockSend(env_opaque: *anyopaque) types.HostFnError!void {
         return;
     };
 
-    env.pushI32(ctxSockSendCore(
+    const result = ctxSockSendCore(
         ctx,
         mem,
         fd,
@@ -1094,7 +1098,9 @@ pub fn wasiSockSend(env_opaque: *anyopaque) types.HostFnError!void {
         si_data_len,
         si_flags,
         so_datalen_ptr,
-    )) catch return error.StackOverflow;
+    );
+    if (result == terminated_result) return interruptedHostError(env);
+    env.pushI32(result) catch return error.StackOverflow;
 }
 
 // ── ctx-aware core implementations ────────────────────────────────────
@@ -1809,10 +1815,6 @@ const PendingClock = struct {
     timeout_ns: u64,
     relative_start_ns: u64,
     absolute: bool,
-    /// `false` if the subscription was malformed (unknown clock id);
-    /// in that case `errno` is emitted as a synthetic event.
-    valid: bool,
-    errno: u16,
 };
 
 fn pendingClockRemainingNs(
@@ -1981,44 +1983,25 @@ fn ctxPollOneoffCoreWithHooks(
                 const flags = wasi_core.memReadU16(mem, off + 40) orelse return wasi_core.WASI_EINVAL;
                 const abstime = (flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0;
 
-                if (clock_id > wasi.CLOCKID_THREAD_CPUTIME_ID) {
-                    clocks.append(ctx.allocator, .{
-                        .userdata = userdata,
-                        .clock_id = clock_id,
-                        .timeout_ns = timeout_ns,
-                        .relative_start_ns = 0,
-                        .absolute = abstime,
-                        .valid = false,
-                        .errno = @backingInt(wasi.Errno.inval),
-                    }) catch return wasi_core.WASI_EINVAL;
-                    continue;
-                }
-                if (comptime builtin.os.tag == .windows) {
-                    if (clock_id > wasi.CLOCKID_MONOTONIC) {
-                        clocks.append(ctx.allocator, .{
-                            .userdata = userdata,
-                            .clock_id = clock_id,
-                            .timeout_ns = timeout_ns,
-                            .relative_start_ns = 0,
-                            .absolute = abstime,
-                            .valid = false,
-                            .errno = @backingInt(wasi.Errno.notsup),
-                        }) catch return wasi_core.WASI_EINVAL;
-                        continue;
-                    }
-                }
+                // Like Wasmtime, an unknown clock or subscription type fails
+                // the whole call.
+                if (clock_id > wasi.CLOCKID_THREAD_CPUTIME_ID) return wasi_core.WASI_EINVAL;
+                // Like Wasmtime, a CPU-time clock is refused unless it is
+                // the only subscription and relative: Wasmtime then just
+                // sleeps for the timeout, whatever the clock.
+                const cpu_clock = clock_id >= wasi.CLOCKID_PROCESS_CPUTIME_ID;
+                if (cpu_clock and (n != 1 or abstime)) return wasi_core.WASI_EINVAL;
+                const wait_clock = if (cpu_clock) wasi.CLOCKID_MONOTONIC else clock_id;
 
                 clocks.append(ctx.allocator, .{
                     .userdata = userdata,
-                    .clock_id = clock_id,
+                    .clock_id = wait_clock,
                     .timeout_ns = timeout_ns,
                     .relative_start_ns = if (abstime)
                         0
                     else
-                        pollClockNow(ctx, hooks, clock_id),
+                        pollClockNow(ctx, hooks, wait_clock),
                     .absolute = abstime,
-                    .valid = true,
-                    .errno = 0,
                 }) catch return wasi_core.WASI_EINVAL;
             },
             wasi.EVENTTYPE_FD_READ, wasi.EVENTTYPE_FD_WRITE => {
@@ -2146,19 +2129,7 @@ fn ctxPollOneoffCoreWithHooks(
                     return wasi_core.WASI_EINVAL;
                 };
             },
-            else => {
-                fd_subs.append(ctx.allocator, .{
-                    .userdata = userdata,
-                    .type_ = tag,
-                    .ready = false,
-                    .nbytes = 0,
-                    .hangup = false,
-                    .errno = @backingInt(wasi.Errno.inval),
-                    .pollfd_index = null,
-                    .windows_input_index = null,
-                    .lease = null,
-                }) catch return wasi_core.WASI_EINVAL;
-            },
+            else => return wasi_core.WASI_EINVAL,
         }
     }
 
@@ -2187,7 +2158,7 @@ fn ctxPollOneoffCoreWithHooks(
 
         var has_ready = false;
         for (clocks.items) |clock| {
-            if (!clock.valid or pendingClockRemainingNs(ctx, hooks, clock) == 0) {
+            if (pendingClockRemainingNs(ctx, hooks, clock) == 0) {
                 has_ready = true;
                 break;
             }
@@ -2216,15 +2187,17 @@ fn ctxPollOneoffCoreWithHooks(
         if (has_ready) {
             var event_count: u32 = 0;
             for (clocks.items) |clock| {
-                if (clock.valid and pendingClockRemainingNs(ctx, hooks, clock) != 0)
+                if (pendingClockRemainingNs(ctx, hooks, clock) != 0)
                     continue;
+                // Wasmtime answers a lone relative clock (its plain sleep)
+                // with `nbytes` 1, any other clock event with 0.
                 writeEvent(
                     mem,
                     u_out + event_count * @as(u32, @intCast(wasi.EVENT_SIZE)),
                     clock.userdata,
-                    if (clock.valid) 0 else clock.errno,
-                    wasi.EVENTTYPE_CLOCK,
                     0,
+                    wasi.EVENTTYPE_CLOCK,
+                    @intFromBool(n == 1 and !clock.absolute),
                     0,
                 );
                 event_count += 1;
@@ -2306,7 +2279,6 @@ fn ctxPollOneoffCoreWithHooks(
         var earliest_ns: ?u64 = null;
         var recheck_realtime = false;
         for (clocks.items) |clock| {
-            if (!clock.valid) continue;
             const remaining_ns = pendingClockRemainingNs(ctx, hooks, clock);
             if (remaining_ns == 0) continue;
             if (comptime builtin.os.tag == .windows) {
@@ -2406,6 +2378,25 @@ fn noSigpipe(host_fd: std.posix.fd_t) void {
     }
 }
 
+/// A blocking socket call can only be ended between system calls. With a
+/// deadline or a thread group armed, it waits for readiness in slices that
+/// check for the end, and a send does not wait in the kernel.
+fn socketCallInterruptible(ctx: *wasi.WasiCtx, entry: wasi.FdEntrySnapshot) bool {
+    if (comptime builtin.os.tag != .linux and !posix_sockets) return false;
+    return (config.lib_wasi_threads or ctx.sandbox_cancel_flag != null) and
+        (entry.fdflags & wasi.FDFLAGS_NONBLOCK) == 0;
+}
+
+/// Null once `fd` is ready for `events`, else the result of the call.
+fn waitSocket(ctx: *wasi.WasiCtx, fd: std.posix.fd_t, events: i16) ?i32 {
+    var fds = [_]PosixPollFd{.{ .fd = fd, .events = events, .revents = 0 }};
+    return switch (waitForReadiness(ctx, &fds, -1)) {
+        .ready => null,
+        .terminated => terminated_result,
+        .timed_out, .failed => @intCast(@backingInt(wasi.Errno.io)),
+    };
+}
+
 // ── sock_accept / sock_recv / sock_send (#437) ────────────────────────
 
 /// Max number of iovecs accepted in a single sock_recv/sock_send call.
@@ -2484,6 +2475,11 @@ pub fn ctxSockAcceptCore(
 
     const host_listen_fd = entry.host_fd orelse return wasi_core.WASI_EBADF;
     const nonblock = (u_fdflags & wasi.FDFLAGS_NONBLOCK) != 0;
+    if (comptime builtin.os.tag == .linux or posix_sockets) {
+        if (socketCallInterruptible(ctx, entry)) {
+            if (waitSocket(ctx, host_listen_fd, std.posix.POLL.IN)) |result| return result;
+        }
+    }
 
     const new_host_fd: std.posix.fd_t = if (comptime builtin.os.tag == .linux) blk: {
         const linux = std.os.linux;
@@ -2576,6 +2572,9 @@ pub fn ctxSockRecvCore(
             .controllen = 0,
             .flags = 0,
         };
+        if (socketCallInterruptible(ctx, entry)) {
+            if (waitSocket(ctx, host_fd, std.posix.POLL.IN)) |result| return result;
+        }
         const rc = linux.recvmsg(host_fd, &mh, msg_flags);
         const wasi_err = mapLinuxErrno(rc);
         if (wasi_err != wasi_core.WASI_ESUCCESS) return wasi_err;
@@ -2595,6 +2594,9 @@ pub fn ctxSockRecvCore(
             if ((u_riflags & wasi.RIFLAGS_RECV_PEEK) != 0) msg_flags |= std.c.MSG.PEEK;
             if ((u_riflags & wasi.RIFLAGS_RECV_WAITALL) != 0) msg_flags |= std.c.MSG.WAITALL;
             var mh: std.c.msghdr = .{ .name = null, .namelen = 0, .iov = &iovs, .iovlen = n, .control = null, .controllen = 0, .flags = 0 };
+            if (socketCallInterruptible(ctx, entry)) {
+                if (waitSocket(ctx, host_fd, std.posix.POLL.IN)) |result| return result;
+            }
             const rc = std.c.recvmsg(host_fd, &mh, msg_flags);
             if (rc < 0) return file_ops.fromPosix(std.posix.errno(rc));
             got = @intCast(rc);
@@ -2654,7 +2656,12 @@ pub fn ctxSockSendCore(
             .controllen = 0,
             .flags = 0,
         };
-        const rc = linux.sendmsg(host_fd, &mh, linux.MSG.NOSIGNAL);
+        const interruptible = socketCallInterruptible(ctx, entry);
+        const flags: u32 = linux.MSG.NOSIGNAL | @as(u32, if (interruptible) linux.MSG.DONTWAIT else 0);
+        var rc = linux.sendmsg(host_fd, &mh, flags);
+        while (interruptible and linux.errno(rc) == .AGAIN) : (rc = linux.sendmsg(host_fd, &mh, flags)) {
+            if (waitSocket(ctx, host_fd, std.posix.POLL.OUT)) |result| return result;
+        }
         const wasi_err = mapLinuxErrno(rc);
         if (wasi_err != wasi_core.WASI_ESUCCESS) return wasi_err;
         const sent: u32 = @intCast(@as(isize, @bitCast(rc)));
@@ -2669,7 +2676,12 @@ pub fn ctxSockSendCore(
         if (n != 0) {
             noSigpipe(host_fd);
             const mh: std.c.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iovs, .iovlen = n, .control = null, .controllen = 0, .flags = 0 };
-            const rc = std.c.sendmsg(host_fd, &mh, 0);
+            const interruptible = socketCallInterruptible(ctx, entry);
+            const flags: u32 = if (interruptible) std.c.MSG.DONTWAIT else 0;
+            var rc = std.c.sendmsg(host_fd, &mh, flags);
+            while (interruptible and std.posix.errno(rc) == .AGAIN) : (rc = std.c.sendmsg(host_fd, &mh, flags)) {
+                if (waitSocket(ctx, host_fd, std.posix.POLL.OUT)) |result| return result;
+            }
             if (rc < 0) return file_ops.fromPosix(std.posix.errno(rc));
             sent = @intCast(rc);
         }
@@ -4906,41 +4918,58 @@ test "ctxPollOneoffCore: stdout fd_read → BADF event" {
     );
 }
 
-test "ctxPollOneoffCore: clock_id > 3 → einval event" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
+test "ctxPollOneoffCore: an unknown clock or subscription type fails the whole call" {
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [256]u8 = @splat(0);
     pollTestWriteClockSub(&mem, 0, 0x21, 99, 1, 0);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
 
-    try std.testing.expectEqual(
-        wasi_core.WASI_ESUCCESS,
-        ctxPollOneoffCore(ctx, &mem, 0, 64, 1, 200),
-    );
-    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 200).?);
-    try std.testing.expectEqual(
-        @backingInt(wasi.Errno.inval),
-        pollTestEventErrno(&mem, 64, 0),
-    );
-    try std.testing.expectEqual(wasi.EVENTTYPE_CLOCK, pollTestEventType(&mem, 64, 0));
+    // A valid subscription before it does not change that.
+    pollTestWriteClockSub(&mem, 0, 0x41, wasi.CLOCKID_MONOTONIC, std.time.ns_per_s, 0);
+    pollTestWriteFdSub(&mem, 1, 0x42, 7, 0);
+    _ = wasi_core.memWriteU32(&mem, 248, 0xaaaa_aaaa);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248));
+    try std.testing.expectEqual(@as(u32, 0xaaaa_aaaa), wasi_core.memReadU32(&mem, 248).?);
 }
 
-test "ctxPollOneoffCore: subscription tag > 2 → einval event" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
+test "ctxPollOneoffCore: CPU-time clocks are refused unless they are a lone relative sleep" {
     const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
     defer ctx.deinit();
     var mem: [256]u8 = @splat(0);
-    pollTestWriteFdSub(&mem, 0, 0x42, 7, 0);
+    pollTestWriteClockSub(&mem, 0, 1, wasi.CLOCKID_PROCESS_CPUTIME_ID, 1_000, 0);
+    pollTestWriteClockSub(&mem, 1, 2, wasi.CLOCKID_MONOTONIC, 1_000, 0);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248));
 
-    try std.testing.expectEqual(
-        wasi_core.WASI_ESUCCESS,
-        ctxPollOneoffCore(ctx, &mem, 0, 64, 1, 200),
-    );
-    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 200).?);
-    try std.testing.expectEqual(
-        @backingInt(wasi.Errno.inval),
-        pollTestEventErrno(&mem, 64, 0),
-    );
+    pollTestWriteClockSub(&mem, 0, 3, wasi.CLOCKID_THREAD_CPUTIME_ID, 1, wasi.SUBSCRIPTION_CLOCK_ABSTIME);
+    try std.testing.expectEqual(wasi_core.WASI_EINVAL, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+
+    pollTestWriteClockSub(&mem, 0, 4, wasi.CLOCKID_THREAD_CPUTIME_ID, 1_000, 0);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
+    try std.testing.expectEqual(@as(u64, 4), pollTestEventUserdata(&mem, 128, 0));
+    try std.testing.expectEqual(@as(u16, 0), pollTestEventErrno(&mem, 128, 0));
+    try std.testing.expectEqual(@as(u64, 1), pollTestEventNbytes(&mem, 128, 0));
+}
+
+test "ctxPollOneoffCore: a lone relative clock reports nbytes 1 like Wasmtime, other clock events 0" {
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
+    defer ctx.deinit();
+    var mem: [256]u8 = @splat(0);
+    pollTestWriteClockSub(&mem, 0, 1, wasi.CLOCKID_MONOTONIC, 1_000, 0);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+    try std.testing.expectEqual(@as(u64, 1), pollTestEventNbytes(&mem, 128, 0));
+
+    pollTestWriteClockSub(&mem, 0, 2, wasi.CLOCKID_MONOTONIC, 0, wasi.SUBSCRIPTION_CLOCK_ABSTIME);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 1, 248));
+    try std.testing.expectEqual(@as(u64, 0), pollTestEventNbytes(&mem, 128, 0));
+
+    pollTestWriteClockSub(&mem, 0, 3, wasi.CLOCKID_MONOTONIC, 1_000, 0);
+    pollTestWriteClockSub(&mem, 1, 4, wasi.CLOCKID_MONOTONIC, std.time.ns_per_s, 0);
+    try std.testing.expectEqual(wasi_core.WASI_ESUCCESS, ctxPollOneoffCore(ctx, &mem, 0, 128, 2, 248));
+    try std.testing.expectEqual(@as(u32, 1), wasi_core.memReadU32(&mem, 248).?);
+    try std.testing.expectEqual(@as(u64, 3), pollTestEventUserdata(&mem, 128, 0));
+    try std.testing.expectEqual(@as(u64, 0), pollTestEventNbytes(&mem, 128, 0));
 }
 
 test "ctxPollOneoffCore: clock + stdout fd_write → fd ready emitted" {
@@ -5738,6 +5767,84 @@ test "ctxSockSendCore + ctxSockRecvCore: UNIX socketpair round-trip" {
     const recvd = std.mem.readInt(u32, mem[8..12], .little);
     try std.testing.expectEqual(@as(u32, 5), recvd);
     try std.testing.expectEqualSlices(u8, "world", mem[32..37]);
+}
+
+test "sock_send, sock_recv and sock_accept end when the sandbox is cancelled" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const ctx = try wasi.WasiCtx.init(std.testing.allocator, testing_io);
+    defer ctx.deinit();
+    var cancelled = std.atomic.Value(u32).init(0);
+    ctx.setSandboxCancelFlag(&cancelled);
+    const len: u32 = 16 << 20;
+    const mem = try std.testing.allocator.alloc(u8, 16 + len);
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 'x');
+    std.mem.writeInt(u32, mem[0..4], 16, .little);
+    std.mem.writeInt(u32, mem[4..8], len, .little);
+
+    const Call = enum { send, recv, accept };
+    const Releaser = struct {
+        cancelled: *std.atomic.Value(u32),
+        call: Call,
+        fd: std.posix.fd_t,
+        done: std.atomic.Value(bool) = .init(false),
+        forced: bool = false,
+
+        fn run(self: *@This()) void {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+            self.cancelled.store(1, .release);
+            var waited: usize = 0;
+            while (!self.done.load(.acquire) and waited < 500) : (waited += 1)
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+            // A call that still waits is released by closing the peer or
+            // shutting the listener down.
+            self.forced = !self.done.load(.acquire);
+            _ = if (self.call == .accept) linux.shutdown(self.fd, 2) else linux.close(self.fd);
+        }
+    };
+    for ([_]Call{ .send, .recv, .accept }, [_]u32{ 300, 301, 302 }) |call, guest_fd| {
+        cancelled.store(0, .release);
+        var host_fd: std.posix.fd_t = undefined;
+        var release_fd: std.posix.fd_t = undefined;
+        if (call == .accept) {
+            const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+            host_fd = @intCast(@as(isize, @bitCast(rc)));
+            release_fd = host_fd;
+            var sa: linux.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(host_fd, @ptrCast(&sa), @sizeOf(@TypeOf(sa)))));
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(host_fd, 1)));
+        } else {
+            var pair: [2]std.posix.fd_t = undefined;
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &pair)));
+            host_fd = pair[0];
+            release_fd = pair[1];
+        }
+        try ctx.fd_table.insert(guest_fd, .{
+            .kind = .socket,
+            .host_fd = host_fd,
+            .rights_base = if (call == .accept) wasi.SOCKET_LISTEN_RIGHTS else wasi.SOCKET_BASE_RIGHTS,
+            .rights_inheriting = wasi.SOCKET_BASE_RIGHTS,
+        });
+        var releaser = Releaser{ .cancelled = &cancelled, .call = call, .fd = release_fd };
+        const thread = try std.Thread.spawn(.{}, Releaser.run, .{&releaser});
+        // A send may take part of the data at once; the next one has to wait.
+        var result: i32 = wasi_core.WASI_ESUCCESS;
+        var calls: usize = 0;
+        while (result == wasi_core.WASI_ESUCCESS and calls < 1000) : (calls += 1) {
+            result = switch (call) {
+                .send => ctxSockSendCore(ctx, mem, @intCast(guest_fd), 0, 1, 0, 8),
+                .recv => ctxSockRecvCore(ctx, mem, @intCast(guest_fd), 0, 1, 0, 8, 12),
+                .accept => ctxSockAcceptCore(ctx, mem, @intCast(guest_fd), 0, 8),
+            };
+        }
+        releaser.done.store(true, .release);
+        thread.join();
+        errdefer std.debug.print("call: {t}\n", .{call});
+        try std.testing.expect(!releaser.forced);
+        try std.testing.expectEqual(terminated_result, result);
+    }
 }
 
 test "ctxSockAcceptCore: TCP listener accepts a host-side connection" {

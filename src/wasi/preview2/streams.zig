@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const tls = @import("tls");
 const net_io = @import("../net_io.zig");
 const fd_io = @import("../fd_io.zig");
+const stdio_kind = @import("../stdio_kind.zig");
 
 // ── wasi:io/streams — input-stream ──────────────────────────────────────────
 
@@ -312,6 +313,8 @@ pub const OutputStream = struct {
     pub const FdSink = struct {
         fd: std.posix.fd_t,
         suppress_sigpipe: bool,
+        /// A pipe, socket or terminal, where a blocking write can wait.
+        may_block: bool = true,
     };
 
     pub const CallbackSink = struct {
@@ -378,6 +381,20 @@ pub const OutputStream = struct {
         };
     }
 
+    /// Wait until `fd` takes a write, in 10 ms slices while `cancel_flag` can
+    /// stop the wait. Null once it does, else the result of the write.
+    fn waitWritable(self: *OutputStream, fd: std.posix.fd_t, cancel_flag: ?*const std.atomic.Value(bool)) ?StreamResult {
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        while (true) {
+            if (cancel_flag) |flag| {
+                if (flag.load(.acquire)) return .{ .err = .cancelled };
+            }
+            const ready = std.posix.poll(&pfd, if (cancel_flag == null) -1 else 10) catch
+                return self.failed(error.InputOutput);
+            if (ready > 0) return null;
+        }
+    }
+
     fn writeSink(
         self: *OutputStream,
         data: []const u8,
@@ -391,35 +408,35 @@ pub const OutputStream = struct {
             },
             .fd => |sink| {
                 const io = std.Io.Threaded.global_single_threaded.io();
+                // Only a write that does not wait in write(2) can be
+                // cancelled: with a flag, take what fits now, or wait for
+                // room and then offer no more than a pipe takes at once.
+                const cancellable = cancel_flag != null and sink.may_block;
+                var no_wait = true;
                 var written: usize = 0;
                 while (written < data.len) {
                     if (cancel_flag) |flag| {
                         if (flag.load(.acquire)) return .{ .err = .cancelled };
                     }
-                    const n = fd_io.writeHost(
-                        io,
-                        sink.fd,
-                        data[written..],
-                        sink.suppress_sigpipe,
-                    ) catch |err| switch (err) {
+                    const rest = data[written..];
+                    const result: fd_io.IoError!usize = attempt: {
+                        if (comptime builtin.os.tag != .windows) {
+                            if (cancellable) {
+                                if (no_wait) {
+                                    if (fd_io.writeHostNoWait(sink.fd, rest, sink.suppress_sigpipe)) |r| break :attempt r;
+                                    no_wait = false;
+                                }
+                                if (self.waitWritable(sink.fd, cancel_flag)) |stop| return stop;
+                                break :attempt fd_io.writeHost(io, sink.fd, rest[0..@min(rest.len, fd_io.max_nonblocking_write)], sink.suppress_sigpipe);
+                            }
+                        }
+                        break :attempt fd_io.writeHost(io, sink.fd, rest, sink.suppress_sigpipe);
+                    };
+                    const n = result catch |err| switch (err) {
                         error.WouldBlock => {
                             if (comptime builtin.os.tag == .windows)
                                 return .{ .err = .would_block };
-                            var pfd = [_]std.posix.pollfd{.{
-                                .fd = sink.fd,
-                                .events = std.posix.POLL.OUT,
-                                .revents = 0,
-                            }};
-                            while (true) {
-                                if (cancel_flag) |flag| {
-                                    if (flag.load(.acquire)) return .{ .err = .cancelled };
-                                }
-                                const ready = std.posix.poll(
-                                    &pfd,
-                                    if (cancel_flag == null) -1 else 10,
-                                ) catch return self.failed(error.InputOutput);
-                                if (ready > 0) break;
-                            }
+                            if (self.waitWritable(sink.fd, cancel_flag)) |stop| return stop;
                             continue;
                         },
                         error.BrokenPipe => return .{ .closed = {} },
@@ -455,9 +472,37 @@ pub const OutputStream = struct {
                 // short send silently drops response body bytes and
                 // desynchronises HTTP framing, so loop until the whole
                 // slice has been handed to the kernel.
+                var no_wait = true;
                 var sent: usize = 0;
                 while (sent < data.len) {
-                    const slices = [_][]const u8{data[sent..]};
+                    var offered = data[sent..];
+                    // As for a pipe: a send that waits for the peer cannot
+                    // be cancelled, so with a flag it takes what fits now or
+                    // waits for room in slices.
+                    if (comptime builtin.os.tag != .windows) {
+                        if (cancel_flag) |flag| {
+                            if (flag.load(.acquire)) return .{ .err = .cancelled };
+                            if (no_wait) {
+                                if (fd_io.writeHostNoWait(fd, offered, fd_io.sigpipeHasDefaultAction())) |result| {
+                                    const n = result catch |err| switch (err) {
+                                        error.WouldBlock => {
+                                            if (self.waitWritable(fd, cancel_flag)) |stop| return stop;
+                                            continue;
+                                        },
+                                        error.BrokenPipe => return .{ .closed = {} },
+                                        else => return self.failed(err),
+                                    };
+                                    if (n == 0) return self.failed(error.InputOutput);
+                                    sent += n;
+                                    continue;
+                                }
+                                no_wait = false;
+                            }
+                            if (self.waitWritable(fd, cancel_flag)) |stop| return stop;
+                            offered = offered[0..@min(offered.len, fd_io.max_nonblocking_write)];
+                        }
+                    }
+                    const slices = [_][]const u8{offered};
                     const n = net_io.write(io, fd, &.{}, &slices, 1) catch |err| return switch (err) {
                         // The peer has closed the connection. `netWrite` maps
                         // both EPIPE and ENOTCONN to `SocketUnconnected`. A
@@ -510,9 +555,11 @@ pub const OutputStream = struct {
     /// (e.g. real stdout/stderr). The fd is borrowed; the stream does
     /// not close it on `deinit`.
     pub fn toFd(fd: std.posix.fd_t) OutputStream {
+        const io = std.Io.Threaded.global_single_threaded.io();
         return .{ .sink = .{ .fd = .{
             .fd = fd,
             .suppress_sigpipe = fd_io.sigpipeHasDefaultAction(),
+            .may_block = stdio_kind.needsPoll(io, .{ .handle = fd, .flags = .{ .nonblocking = false } }),
         } } };
     }
 
@@ -926,6 +973,55 @@ test "OutputStream: cancellation ends a nonblocking pipe wait" {
         StreamResult{ .err = .cancelled },
         stream.writeCancellable("x", std.testing.allocator, &cancelled),
     );
+}
+
+test "OutputStream: a blocking write into a pipe or socket nobody reads ends when cancelled" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    sigpipe_test_state.mutex.lock();
+    defer sigpipe_test_state.mutex.unlock();
+    fd_io.resetSigpipeDispositionForTesting();
+
+    const Canceller = struct {
+        cancelled: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        forced: bool = false,
+        reader: i32,
+
+        fn run(self: *@This()) void {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+            self.cancelled.store(true, .release);
+            var waited: usize = 0;
+            while (!self.done.load(.acquire) and waited < 500) : (waited += 1)
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+            // A write that still waits is released by closing the reader.
+            self.forced = !self.done.load(.acquire);
+            _ = linux.close(self.reader);
+        }
+    };
+    const data = try std.testing.allocator.alloc(u8, 16 << 20);
+    defer std.testing.allocator.free(data);
+    @memset(data, 'x');
+
+    for ([_]bool{ false, true }) |socket| {
+        var fds: [2]i32 = undefined;
+        const rc = if (socket)
+            linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &fds)
+        else
+            linux.pipe2(&fds, .{});
+        if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+        const writer = if (socket) fds[0] else fds[1];
+        defer _ = linux.close(writer);
+        var canceller = Canceller{ .reader = if (socket) fds[1] else fds[0] };
+        var stream: OutputStream = if (socket) .toTcpStream(writer) else .toFd(writer);
+        const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+        const result = stream.writeCancellable(data, std.testing.allocator, &canceller.cancelled);
+        canceller.done.store(true, .release);
+        thread.join();
+        errdefer std.debug.print("socket: {}\n", .{socket});
+        try std.testing.expect(!canceller.forced);
+        try std.testing.expectEqual(StreamResult{ .err = .cancelled }, result);
+    }
 }
 
 test "OutputStream: write to fd returns closed when peer closed (#474)" {
