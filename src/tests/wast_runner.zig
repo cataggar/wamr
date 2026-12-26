@@ -1495,3 +1495,19 @@ test "parseWatNanF32" {
     try testing.expect(parseWatNanF32("42") == null);
     try testing.expect(parseWatNanF32("0x7fc00000") == null);
 }
+
+test "AOT actions do not fall back from a named module to the current module" {
+    if (!@import("aot_harness.zig").can_exec_aot) return error.SkipZigTest;
+    const script =
+        \\(module $unsupported
+        \\  (type $a (array i32))
+        \\  (func (export "value") (result i32)
+        \\    (array.len (array.new_default $a (i32.const 1)))))
+        \\(module $current
+        \\  (func (export "value") (result i32) (i32.const 2)))
+        \\(assert_return (invoke $unsupported "value") (i32.const 1))
+    ;
+    const result = runMode(testing.allocator, script, "named-compile-failure", testing.io, .aot);
+    try testing.expectEqual(@as(u32, 0), result.failed);
+    try testing.expectEqual(@as(u32, 2), result.skipped);
+}

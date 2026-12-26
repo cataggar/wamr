@@ -226,6 +226,16 @@ const ActionOutcome = union(enum) {
     skipped: []const u8,
 };
 
+fn resolveActionModule(
+    comptime T: type,
+    module_name: ?[]const u8,
+    named: *const std.StringHashMap(T),
+    current: ?T,
+) ?T {
+    if (module_name) |name| return named.get(name);
+    return current;
+}
+
 /// Execute a bare `action` command (invoke without expected results).
 /// Returns a pass on successful invocation, fail on a call error, and a
 /// tagged skip when the shape is outside the current AOT envelope.
@@ -236,10 +246,7 @@ fn handleBareAction(
     allocator: std.mem.Allocator,
 ) ActionOutcome {
     const action = cmd.action orelse return .{ .skipped = "no_action" };
-    const resolved: ?*aot_harness.Harness = if (action.module) |mod_name|
-        (named.get(mod_name) orelse current)
-    else
-        current;
+    const resolved = resolveActionModule(*aot_harness.Harness, action.module, named, current);
     const h = resolved orelse return .{ .skipped = "no_module" };
 
     if (std.mem.eql(u8, action.type, "get")) {
@@ -2006,10 +2013,12 @@ fn runSpecTestFileAot(
                 result.skipped += 1;
                 continue;
             };
-            const resolved_h: ?*aot_harness.Harness = if (action.module) |mod_name|
-                (named_harnesses.get(mod_name) orelse current)
-            else
-                current;
+            const resolved_h = resolveActionModule(
+                *aot_harness.Harness,
+                action.module,
+                &named_harnesses,
+                current,
+            );
             const h = resolved_h orelse {
                 recordSkip("no_module");
                 result.skipped += 1;
@@ -2217,10 +2226,12 @@ fn runSpecTestFileAot(
                 result.skipped += 1;
                 continue;
             };
-            const resolved_trap_h: ?*aot_harness.Harness = if (action_pre.module) |mod_name|
-                (named_harnesses.get(mod_name) orelse current)
-            else
-                current;
+            const resolved_trap_h = resolveActionModule(
+                *aot_harness.Harness,
+                action_pre.module,
+                &named_harnesses,
+                current,
+            );
             const h = resolved_trap_h orelse {
                 recordSkip("no_module");
                 result.skipped += 1;
