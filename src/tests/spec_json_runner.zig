@@ -226,6 +226,8 @@ const ActionOutcome = union(enum) {
     skipped: []const u8,
 };
 
+/// The module that a command names, or the current one if it names none. A
+/// named module that could not be loaded gives null, so the command is skipped.
 fn resolveActionModule(
     comptime T: type,
     module_name: ?[]const u8,
@@ -1203,9 +1205,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             };
             // If a named module is specified in the register command, look it up
-            const target_inst = if (cmd.name) |mod_name| blk: {
-                break :blk named_instances.get(mod_name) orelse current_instance;
-            } else current_instance;
+            const target_inst = resolveActionModule(wamr.Instance, cmd.name, &named_instances, current_instance);
             if (target_inst) |inst| {
                 const name_copy = allocator.dupe(u8, reg_name) catch {
                     result.skipped += 1;
@@ -1266,10 +1266,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
 
             // Handle "get" actions (global.get by export name)
             if (std.mem.eql(u8, action.type, "get")) {
-                const resolved_get_inst = if (action.module) |mod_name|
-                    named_instances.get(mod_name) orelse current_instance
-                else
-                    current_instance;
+                const resolved_get_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
                 const get_inst = resolved_get_inst orelse {
                     result.skipped += 1;
                     continue;
@@ -1306,10 +1303,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
             }
 
             // Resolve instance: use action.module if specified, else current
-            const resolved_inst = if (action.module) |mod_name|
-                named_instances.get(mod_name) orelse current_instance
-            else
-                current_instance;
+            const resolved_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -1404,10 +1398,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
             }
 
             // Resolve instance: use action.module if specified, else current
-            const resolved_trap_inst = if (action.module) |mod_name|
-                named_instances.get(mod_name) orelse current_instance
-            else
-                current_instance;
+            const resolved_trap_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_trap_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -1652,7 +1643,8 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             }
 
-            var inst = current_instance orelse {
+            const resolved_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
+            var inst = resolved_inst orelse {
                 result.skipped += 1;
                 continue;
             };
@@ -1685,10 +1677,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             }
             // Resolve instance: use action.module if specified, else current
-            const resolved_action_inst = if (action.module) |mod_name|
-                named_instances.get(mod_name) orelse current_instance
-            else
-                current_instance;
+            const resolved_action_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_action_inst orelse {
                 result.skipped += 1;
                 continue;
