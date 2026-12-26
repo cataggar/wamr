@@ -18,7 +18,7 @@ world adder {
 ```
 
 The Zig source is a single function whose name uses the canonical-ABI
-mangled form `"docs:adder/add@0.1.0#add"`, which `wabt component
+mangled form `"docs:adder/add@0.1.0#add"`, which `zabt component
 embed --world adder` recognises as the lift target for the `add` function
 in the `docs:adder/add@0.1.0` interface. The component has no imports.
 
@@ -30,8 +30,8 @@ zig build-exe -target wasm32-freestanding -O ReleaseSmall \
     -femit-bin=zig-adder.core.wasm src/main.zig
 
 # Embed the WIT (from wit/) and wrap into a component in one step
-# (wabt ≥ v3.0.0-dev.13); a <name>.core.wasm input yields <name>.wasm.
-wabt component new --world adder --wit wit zig-adder.core.wasm
+# (zabt ≥ v1.0.0-beta.1); a <name>.core.wasm input yields <name>.wasm.
+zabt component new --world adder --wit wit zig-adder.core.wasm
 # -> zig-adder.wasm
 ```
 

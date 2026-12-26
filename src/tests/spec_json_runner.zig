@@ -35,7 +35,7 @@ const root = @import("wamr");
 const wamr = root.wamr;
 const types = root.types;
 const instance_mod = root.instance;
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 const aot_runtime = root.aot_runtime;
 const Io = std.Io;
@@ -126,10 +126,10 @@ fn validateShouldReject(
             defer allocator.free(wat_path);
             const wat_data = cwd.readFileAlloc(io, wat_path, allocator, @fromBackingInt(@intCast(10 * 1024 * 1024))) catch return .passed;
             defer allocator.free(wat_data);
-            var wat_module = wabt.text.Parser.parseModule(allocator, wat_data) catch return .passed;
+            var wat_module = zabt.text.Parser.parseModule(allocator, wat_data) catch return .passed;
             defer wat_module.deinit();
-            wabt.Validator.validate(&wat_module, .{}) catch return .passed;
-            const wasm_bytes = wabt.binary.writer.writeModule(allocator, &wat_module) catch return .passed;
+            zabt.Validator.validate(&wat_module, .{}) catch return .passed;
+            const wasm_bytes = zabt.binary.writer.writeModule(allocator, &wat_module) catch return .passed;
             defer allocator.free(wasm_bytes);
             var runtime = wamr.Runtime.init(allocator);
             defer runtime.deinit();
@@ -1434,7 +1434,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             };
 
-            // For WAT-format modules, parse with wabt text parser and validate
+            // For WAT-format modules, parse with zabt text parser and validate
             if (cmd.module_type) |mt| {
                 if (std.mem.eql(u8, mt, "text")) {
                     const wat_path = try std.fs.path.join(allocator, &.{ json_dir, filename });
@@ -1444,16 +1444,16 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                         continue;
                     };
                     defer allocator.free(wat_data);
-                    var wat_module = wabt.text.Parser.parseModule(allocator, wat_data) catch {
+                    var wat_module = zabt.text.Parser.parseModule(allocator, wat_data) catch {
                         result.passed += 1;
                         continue;
                     };
                     defer wat_module.deinit();
-                    wabt.Validator.validate(&wat_module, .{}) catch {
+                    zabt.Validator.validate(&wat_module, .{}) catch {
                         result.passed += 1;
                         continue;
                     };
-                    const wasm_bytes = wabt.binary.writer.writeModule(allocator, &wat_module) catch {
+                    const wasm_bytes = zabt.binary.writer.writeModule(allocator, &wat_module) catch {
                         result.passed += 1;
                         continue;
                     };

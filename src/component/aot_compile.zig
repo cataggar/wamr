@@ -1046,7 +1046,7 @@ pub fn precompileComponent(
     // they remain valid after `load_arena.deinit()`.
     //
     // Recurses into `component.components` so cores inside nested
-    // sub-components (the dominant shape of `wabt component compose -d`
+    // sub-components (the dominant shape of `zabt component compose -d`
     // / `wasm-tools compose` output) are precompiled too — without
     // this the manifest is always empty for composed components and
     // `--precompiled-manifest` falls back to in-memory AOT on every

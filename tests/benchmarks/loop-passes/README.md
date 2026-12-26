@@ -9,12 +9,12 @@ These core-wasm fixtures isolate the two loop transforms discussed in #385:
 
 Each `_start` traps if its result is wrong, so a timed sample is accepted only
 when the AOT process exits successfully. The tracked `.wasm` files are generated
-from the adjacent `.wat` sources with the repository-pinned `wabt` dependency:
+from the adjacent `.wat` sources with the repository-pinned `zabt` dependency:
 
 ```sh
-wabt text parse tests/benchmarks/loop-passes/iv_store.wat \
+zabt text parse tests/benchmarks/loop-passes/iv_store.wat \
   -o tests/benchmarks/loop-passes/iv_store.wasm
-wabt text parse tests/benchmarks/loop-passes/unroll4.wat \
+zabt text parse tests/benchmarks/loop-passes/unroll4.wat \
   -o tests/benchmarks/loop-passes/unroll4.wasm
 ```
 

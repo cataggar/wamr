@@ -9,7 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 
 const aot_runtime = wamr.aot_runtime;
@@ -97,8 +97,8 @@ const second_module =
 ;
 
 fn assemble(arena: std.mem.Allocator, wat: []const u8) ![]const u8 {
-    var module = try wabt.text.Parser.parseModule(arena, wat);
-    return wabt.binary.writer.writeModule(arena, &module);
+    var module = try zabt.text.Parser.parseModule(arena, wat);
+    return zabt.binary.writer.writeModule(arena, &module);
 }
 
 const CompiledConfig = struct {

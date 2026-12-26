@@ -7,7 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 
 const testing = std.testing;
 const io = testing.io;
@@ -110,9 +110,9 @@ fn buildModule(allocator: std.mem.Allocator) ![]u8 {
     try wat.appendSlice(allocator, "  (data (i32.const 0) \"");
     for (strings) |s| try wat.appendSlice(allocator, s);
     try wat.appendSlice(allocator, "\"))\n");
-    var module = try wabt.text.Parser.parseModule(allocator, wat.items);
+    var module = try zabt.text.Parser.parseModule(allocator, wat.items);
     defer module.deinit();
-    return wabt.binary.writer.writeModule(allocator, &module);
+    return zabt.binary.writer.writeModule(allocator, &module);
 }
 
 const Case = struct { invoke: []const u8, want: []const u8 };

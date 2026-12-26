@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const types = wamr.types;
 const aot_harness = @import("aot_harness.zig");
 const compile = wamr.component_aot_compile;
@@ -13,8 +13,8 @@ const allocator = std.testing.allocator;
 fn assemble(wat: []const u8) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    var module = try wabt.text.Parser.parseModule(arena.allocator(), wat);
-    return allocator.dupe(u8, try wabt.binary.writer.writeModule(arena.allocator(), &module));
+    var module = try zabt.text.Parser.parseModule(arena.allocator(), wat);
+    return allocator.dupe(u8, try zabt.binary.writer.writeModule(arena.allocator(), &module));
 }
 
 const Instance = struct {
@@ -122,7 +122,7 @@ test "an immutable global is imported as a supertype of its type" {
 test "declarative segments keep the numbers of later ones" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     var instance: Instance = undefined;
-    // WABT writes passive segments of function indices as declarative ones; expressions are fine.
+    // Zabt writes passive segments of function indices as declarative ones; expressions are fine.
     try instance.init(
         \\(module (type $f (func (result i32)))
         \\  (table $t 2 funcref)
@@ -252,8 +252,8 @@ fn instantiateCores(
     const instances = try arena.alloc(component_types.CoreInstanceExpr, sources.len);
     var compiled: std.ArrayList(wamr.component_instance.PrecompiledCore) = .empty;
     for (sources, modules, instances, 0..) |source, *module, *instance, i| {
-        var parsed = try wabt.text.Parser.parseModule(arena, source.wat);
-        module.* = .{ .data = try wabt.binary.writer.writeModule(arena, &parsed) };
+        var parsed = try zabt.text.Parser.parseModule(arena, source.wat);
+        module.* = .{ .data = try zabt.binary.writer.writeModule(arena, &parsed) };
         instance.* = .{ .instantiate = .{
             .module_idx = @intCast(i),
             .args = if (i == 0) &.{} else &.{.{ .name = "m", .instance_idx = 0 }},

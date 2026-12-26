@@ -306,8 +306,8 @@ jobs:
       - name: Configure Zig caches
         uses: ./.github/actions/zig-cache
 
-      - name: Install cataggar/wabt (component CLI)
-        uses: ./.github/actions/wabt-install
+      - name: Install wazig-dev/zabt (component CLI)
+        uses: ./.github/actions/zabt-install
 
       - name: Install Rust wasm32-wasip1 target
         run: rustup target add wasm32-wasip1
@@ -318,7 +318,7 @@ jobs:
   wasi-p2-testsuite:
     name: Build & Test (wasi-p2-testsuite)
     runs-on: ubuntu-26.04
-    # Mirrors `component-examples` (same toolchain prereqs: cataggar/wabt
+    # Mirrors `component-examples` (same toolchain prereqs: wazig-dev/zabt
     # for the component-new/embed/compose pipeline + Rust wasm32-wasip1
     # for the mixed-zig-rust-calc fixture); runs the curated WASI
     # Preview 2 conformance gate (#479) — a strict superset of
@@ -342,8 +342,8 @@ jobs:
       - name: Configure Zig caches
         uses: ./.github/actions/zig-cache
 
-      - name: Install cataggar/wabt (component CLI)
-        uses: ./.github/actions/wabt-install
+      - name: Install wazig-dev/zabt (component CLI)
+        uses: ./.github/actions/zabt-install
 
       - name: Install Rust wasm32-wasip1 target
         run: rustup target add wasm32-wasip1
@@ -632,8 +632,8 @@ jobs:
       - name: Configure Zig caches
         uses: ./.github/actions/zig-cache
 
-      - name: Install cataggar/wabt (component CLI)
-        uses: ./.github/actions/wabt-install
+      - name: Install wazig-dev/zabt (component CLI)
+        uses: ./.github/actions/zabt-install
 
       - name: Install Rust wasm32-wasip1 target
         run: rustup target add wasm32-wasip1

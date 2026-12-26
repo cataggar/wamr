@@ -4715,7 +4715,7 @@ test "differential: memory.grow then store+load in the new page (issue #466)" {
     // refresh the pinned memory_base register after memory.grow
     // (issue #466), the store/load would use the *old* (potentially
     // freed) base — either crashing or returning the wrong value.
-    // Encoded by `wabt text parse` (5-byte LEB128 padded section
+    // Encoded by `zabt text parse` (5-byte LEB128 padded section
     // headers; functionally identical to the compact form used by
     // the surrounding tests).
     const wasm = &[_]u8{

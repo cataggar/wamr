@@ -3,11 +3,11 @@
 //! `command` half of the bytecodealliance `component-docs` adder /
 //! calculator / command tutorial (simplified to skip the calculator
 //! intermediary), and is composed with `../zig-adder` (or the equivalent
-//! Rust adder, in `../mixed-zig-rust-calc`) via `wabt component compose`.
+//! Rust adder, in `../mixed-zig-rust-calc`) via `zabt component compose`.
 //!
 //! The `extern "docs:adder/add@0.1.0" fn add(...)` declaration becomes a
 //! component-level import of `docs:adder/add@0.1.0::add`, which
-//! `wabt component compose` later wires to the Zig adder's matching
+//! `zabt component compose` later wires to the Zig adder's matching
 //! export. We deliberately keep a hand-rolled `_start` (instead of
 //! `pub fn main`) for the same reason as the `zig-hello` example — it
 //! avoids `proc_exit` so the run unwinds cleanly through the adapter.

@@ -3,14 +3,14 @@
 
 # Get URLs from:
 #   - https://github.com/WebAssembly/wasi-sdk/releases
-#   - https://github.com/cataggar/wabt/releases
+#   - https://github.com/wazig-dev/zabt/releases
 
-# Install WASI-SDK at /opt and wabt via ghr (cataggar/wabt v3.0.0-dev.17).
+# Install WASI-SDK at /opt and zabt via ghr (wazig-dev/zabt v1.0.0-beta.1).
 # /opt is the assumed location widely used in the project for wasi-sdk;
-# wabt lands in ghr's job-scoped bin directory (added to GITHUB_PATH).
-name: Install WASI-SDK and wabt
+# zabt lands in ghr's job-scoped bin directory (added to GITHUB_PATH).
+name: Install WASI-SDK and zabt
 
-description: A composite action to download and install wasi-sdk and cataggar/wabt on Ubuntu, macOS, and Windows.
+description: A composite action to download and install wasi-sdk and wazig-dev/zabt on Ubuntu, macOS, and Windows.
 
 inputs:
   os:
@@ -93,5 +93,5 @@ runs:
 
         echo "::notice::wasi-sdk-25 installed on Windows"
 
-    - name: Install wabt via ghr
-      uses: ./.github/actions/wabt-install
+    - name: Install zabt via ghr
+      uses: ./.github/actions/zabt-install

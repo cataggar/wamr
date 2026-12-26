@@ -302,7 +302,7 @@ test "AOT trap order: loop bounds checks" {
 
 test "AOT trap order: shared memory and atomics" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
-    // The WABT text parser cannot spell shared memories, so this is the binary of:
+    // The Zabt text parser cannot spell shared memories, so this is the binary of:
     //   (module
     //     (memory 1 1 shared)
     //     (func (export "scalar") (param $p i32) (param $q i32)

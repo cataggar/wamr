@@ -202,7 +202,7 @@ fn externalShrink(init: std.process.Init, predicate: Predicate, input: []const u
     try environment.put(predicate_environment, try std.json.Stringify.valueAlloc(allocator, predicate, .{}));
     const executable = try std.process.executablePathAlloc(io, allocator);
     var child = std.process.spawn(io, .{
-        .argv = &.{ "wabt", "module", "shrink", executable, input, "--output", output },
+        .argv = &.{ "zabt", "module", "shrink", executable, input, "--output", output },
         .environ_map = &environment,
     }) catch |err| switch (err) {
         error.FileNotFound => return false,
@@ -211,7 +211,7 @@ fn externalShrink(init: std.process.Init, predicate: Predicate, input: []const u
     defer child.kill(io);
     const term = try child.wait(io);
     if (term != .exited or term.exited != 0)
-        std.debug.print("wabt module shrink exited with status {f}\n", .{term});
+        std.debug.print("zabt module shrink exited with status {f}\n", .{term});
     cwd.access(io, output, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,

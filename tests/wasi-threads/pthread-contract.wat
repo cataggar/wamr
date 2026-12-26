@@ -1,6 +1,6 @@
 ;; Deterministic Preview-1 pthread-style contract fixture.
 ;; `zig build update-wasi-thread-fixtures` marks the memory shared before
-;; validating and emitting the adjacent wasm; cataggar/wabt does not yet parse
+;; validating and emitting the adjacent wasm; wazig-dev/zabt does not yet parse
 ;; the text-format `shared` limits keyword.
 (module
   (import "wasi" "thread-spawn" (func $thread_spawn (param i32) (result i32)))

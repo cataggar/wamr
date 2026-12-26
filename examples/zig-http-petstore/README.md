@@ -9,7 +9,7 @@ It is the REST counterpart to the sibling [`zig-http`](../zig-http/)
 "hello world" example — it reads the request **method** and **body**,
 routes on the path, returns JSON, and **persists pets in a host-backed
 `wasi:keyvalue` store**. Like `zig-http`, it targets the **canonical**
-`wasi:http` / `wasi:io` / `wasi:clocks` WIT — resolved from wabt's
+`wasi:http` / `wasi:io` / `wasi:clocks` WIT — resolved from zabt's
 embedded `wasi-canon` fallback rather than a vendored `wit/deps/` copy —
 so the same binary is intended to run on both wamr and `wasmtime serve`
 (see [Runtime status](#runtime-status)). Only the non-canonical
@@ -86,7 +86,7 @@ zig build examples-run   # build + spin-up + smoke (Linux)
 | --- | --- |
 | wamr (Linux) | HTTP + keyvalue work (CI serve-smoke). |
 | wamr (Windows, AOT) | HTTP works; **keyvalue is not bridged under the Windows AOT host path** — pets read back empty. |
-| `wasmtime serve` | **Currently blocked** by a cataggar/wabt encoder discrepancy: wabt flattens the `wasi:http` `error-code` variant with an `i64` (from `HTTP-request-body-size(option<u64>)`) at one `response-outparam.set` result slot, where wasmtime expects `i32`. The component otherwise targets the canonical world wasmtime provides. |
+| `wasmtime serve` | **Currently blocked** by a wazig-dev/zabt encoder discrepancy: zabt flattens the `wasi:http` `error-code` variant with an `i64` (from `HTTP-request-body-size(option<u64>)`) at one `response-outparam.set` result slot, where wasmtime expects `i32`. The component otherwise targets the canonical world wasmtime provides. |
 
 The keyvalue ABI and canonical world are validated structurally (the
 component links past keyvalue under wasmtime and runs the HTTP path on
@@ -114,19 +114,19 @@ wamr-only, minimal-import build. The keyvalue dep is trimmed to the
 World-import order matters: `wasi:io/streams` is imported **before**
 `wasi:http/types` because the latter's `use wasi:io/streams.{…}` clause
 must see those resources already in the world's type-indexspace. Per
-cataggar/wabt, exactly one file per `deps/<pkg>/` directory may carry the
+wazig-dev/zabt, exactly one file per `deps/<pkg>/` directory may carry the
 `package` declaration (the alphabetically-first one).
 
 ## Source walkthrough
 
 The canonical-ABI bridge lives in the shared guest helper modules from
-the [`cataggar/wabt` `wasip2`](https://github.com/cataggar/wabt/tree/wasip2/src)
+the [`wazig-dev/zabt` `wasip2`](https://github.com/wazig-dev/zabt/tree/wasip2/src)
 dependency (pinned in `build.zig.zon`):
-[`wasi_http`](https://github.com/cataggar/wabt/blob/wasip2/src/wasi_http.zig)
+[`wasi_http`](https://github.com/wazig-dev/zabt/blob/wasip2/src/wasi_http.zig)
 (`@import("wasi_http")`, the same one `zig-http` uses) and
-[`wasi_keyvalue`](https://github.com/cataggar/wabt/blob/wasip2/src/wasi_keyvalue.zig)
+[`wasi_keyvalue`](https://github.com/wazig-dev/zabt/blob/wasip2/src/wasi_keyvalue.zig)
 (`@import("wasi_keyvalue")`), both built on the shared
-[`abi`](https://github.com/cataggar/wabt/blob/wasip2/src/abi.zig) module (the single `cabi_realloc`
+[`abi`](https://github.com/wazig-dev/zabt/blob/wasip2/src/abi.zig) module (the single `cabi_realloc`
 arena + ret-area). There is no Zig `wit-bindgen` backend, so these
 hand-write the host imports + ret-area decoding once, behind typed APIs
 (`http.Request` / `http.Responder` / `http.Method`; `kv.Bucket`). This
@@ -165,8 +165,8 @@ zig build-exe -target wasm32-freestanding -O ReleaseSmall -fno-entry \
     -femit-bin=zig-http-petstore.core.wasm src/main.zig
 
 # 2. Embed the WIT (from wit/) and wrap into a component in one step
-#    (wabt ≥ v3.0.0-dev.13); a `<name>.core.wasm` input yields `<name>.wasm`.
-wabt component new --world petstore --wit wit zig-http-petstore.core.wasm
+#    (zabt ≥ v1.0.0-beta.1); a `<name>.core.wasm` input yields `<name>.wasm`.
+zabt component new --world petstore --wit wit zig-http-petstore.core.wasm
 # -> zig-http-petstore.wasm
 ```
 

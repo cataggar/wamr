@@ -9,7 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 const program_gen = @import("osr_program_gen.zig");
 
 const aot_loader = wamr.aot_loader;
@@ -26,9 +26,9 @@ fn assemble(wat: []const u8) ![]u8 {
 }
 
 fn assembleIn(allocator: std.mem.Allocator, wat: []const u8) ![]u8 {
-    var module = try wabt.text.Parser.parseModule(allocator, wat);
+    var module = try zabt.text.Parser.parseModule(allocator, wat);
     defer module.deinit();
-    return wabt.binary.writer.writeModule(allocator, &module);
+    return zabt.binary.writer.writeModule(allocator, &module);
 }
 
 const Run = struct {

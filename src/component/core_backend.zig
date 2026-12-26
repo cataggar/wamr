@@ -144,7 +144,7 @@ pub const PrecompiledCore = struct {
     /// manifests + test fixtures that only have top-level cores).
     ///
     /// `wamr run`'s auto-precompile walks composed-component trees
-    /// (`wabt component compose -d` output) and stamps `core_wasm`
+    /// (`zabt component compose -d` output) and stamps `core_wasm`
     /// on every emitted entry so cores nested inside sub-components
     /// can be found during recursive `instantiateWithOptions` of
     /// those sub-components without their inner local `module_idx`

@@ -92,7 +92,7 @@ change the element index space during emission. Active and passive funcref
 segments support both function indices and null entries.
 The same target also compiles the existing 36-byte `tests/coldstart/noop.wasm`
 as `native-noop.cwasm`, exercising the production C API without any imports.
-`tables.wat` uses the existing pinned WABT assembler and matching wamrc to
+`tables.wat` uses the existing pinned Zabt assembler and matching wamrc to
 produce `native-tables.wasm`/`.cwasm` for reference-table regressions.
 
 Retain the source revision, `zig version`, host compiler hash/build options,

@@ -1,6 +1,6 @@
 //! #676 — precompile + loadManifest + instantiate round-trip for a
 //! composed component whose core module lives inside a nested
-//! sub-component (the dominant shape of `wabt component compose -d`
+//! sub-component (the dominant shape of `zabt component compose -d`
 //! / `wasm-tools compose` output).
 //!
 //! Builds a 2-level component in-process: the top-level component

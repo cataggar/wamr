@@ -2,13 +2,13 @@
 
 Source-only Zig (and one mixed Zig+Rust) examples that exercise the
 [bytecodealliance Component-Model][bca] story end-to-end through
-[`cataggar/wabt`][cw] and wamr. The examples mirror the structure of the
+[`wazig-dev/zabt`][cw] and wamr. The examples mirror the structure of the
 [component-docs][cd] adder/calculator/command tutorial — Zig is the
 language column the upstream docs do not yet cover.
 
 [bca]: https://component-model.bytecodealliance.org/
 [cd]: https://github.com/bytecodealliance/component-docs/tree/main/component-model/examples/tutorial
-[cw]: https://github.com/cataggar/wabt
+[cw]: https://github.com/wazig-dev/zabt
 
 No `.wasm` artifacts are checked in; everything is built reproducibly
 from the sources in this directory via the repo's root `build.zig`.
@@ -59,7 +59,7 @@ zig-out/examples/
 | Tool                                  | Version    | Notes                                                    |
 |---------------------------------------|-----------:|----------------------------------------------------------|
 | Zig                                   | 0.16.x     | Toolchain already required by the rest of the repo.       |
-| `wabt` (cataggar/wabt)                | v3.0.0-dev.13 | `component new` embeds the WIT on the fly (`--wit <dir> --world <name>`) and wraps + validates in one call, so no separate `component embed` step is needed. Also provides `component compose`. The wasi-preview1 → component adapter is bundled inside `wabt` and auto-attached by `wabt component new`. |
+| `zabt` (wazig-dev/zabt)                | v1.0.0-beta.1 | `component new` embeds the WIT on the fly (`--wit <dir> --world <name>`) and wraps + validates in one call, so no separate `component embed` step is needed. Also provides `component compose`. The wasi-preview1 → component adapter is bundled inside `zabt` and auto-attached by `zabt component new`. |
 | Rust toolchain (`cargo`, `rustup`)    | recent stable | Mixed example only.                                  |
 | `wasm32-wasip1` Rust target           | —          | `rustup target add wasm32-wasip1`. Mixed example only.    |
 
@@ -69,12 +69,12 @@ zig-out/examples/
 |---------------------------|:------:|:---------:|:------------------:|------------------------------------------------------------|
 | `zig-hello`               |   ✓    |     ✓     |         ✓          | End-to-end (greeting written via the captured-stdout flush); returns an explicit exit code via `wasi:cli/exit`. |
 | `zig-adder`               |   ✓    |     ✓     |        n/a         | Library component — no `wasi:cli/run`.                     |
-| `zig-calculator-cmd` (composed) | ✓ |     ✓     |         ✓          | Composed end-to-end through `wabt component compose`.       |
-| `mixed-zig-rust-calc`     |   ✓    |     ✓     |         ✓          | Composed end-to-end through `wabt component compose`.       |
+| `zig-calculator-cmd` (composed) | ✓ |     ✓     |         ✓          | Composed end-to-end through `zabt component compose`.       |
+| `mixed-zig-rust-calc`     |   ✓    |     ✓     |         ✓          | Composed end-to-end through `zabt component compose`.       |
 | `zig-http`                |   ✓    |     ✓     |         ✓          | Hand-rolled canonical-ABI handler; first real-world end-to-end exercise of wamr's `runHttpComponent`. |
 
 All composed examples produce valid components that run in
-[Wasmtime][wasmtime] and on wamr today. `wabt component compose` emits
+[Wasmtime][wasmtime] and on wamr today. `zabt component compose` emits
 the cross-component plumbing in the inline-export form (rather than the
 aliased-instance form `wasm-tools compose` historically used); both
 shapes are spec-valid, and wamr's component loader handles both.
@@ -90,8 +90,8 @@ greeting on host stdout (fd 1).
   may shift between releases. Each example's README pins its
   expectations to the current state of the runtime.
 - The wasi-preview1 → Component adapter is bundled inside the
-  `cataggar/wabt` CLI (see `cataggar/wabt#145`/#156) and is
-  auto-attached by `wabt component new` for command-style embeds
+  `wazig-dev/zabt` CLI (see `wazig-dev/zabt#145`/#156) and is
+  auto-attached by `zabt component new` for command-style embeds
   whose `wasi_snapshot_preview1.*` imports are otherwise unresolved.
   Languages (Zig, Rust, …) whose toolchains target `wasm32-wasip1`
   natively but do not yet emit Component-Model artifacts directly

@@ -2667,14 +2667,14 @@ test "parseTypeDef: sync functype 0x40 has is_async=false (#520)" {
 }
 
 test "parseInstance: inline-export form expects exportname' (0x00 prefix) on each name" {
-    // Regression test for `wabt component compose` interop:
+    // Regression test for `zabt component compose` interop:
     //
     // Component-model spec:
     //   instance       ::= 0x00 c arg* | 0x01 ie*
     //   inlineexport   ::= n:<exportname'> si:<sortidx>
     //   exportname'    ::= 0x00 en:<exportname>          ; tagged form
     //
-    // wabt's `component compose` emits the inline-export form (tag 0x01)
+    // zabt's `component compose` emits the inline-export form (tag 0x01)
     // for sub-component instantiation, while wasm-tools always uses the
     // `instantiate` form (tag 0x00). The bug fixed alongside this test
     // had `parseInstance` reading the inline-export name with bare

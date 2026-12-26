@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const wamr = @import("wamr");
-const wabt = @import("wabt");
+const zabt = @import("zabt");
 
 const aot_loader = wamr.aot_loader;
 const aot_runtime = wamr.aot_runtime;
@@ -19,9 +19,9 @@ const supported = switch (@import("builtin").cpu.arch) {
 fn expectRun(comptime wat: []const u8, args: []const i64, expected: []const i64) !void {
     if (comptime !supported) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    var parsed = try wabt.text.Parser.parseModule(gpa, wat);
+    var parsed = try zabt.text.Parser.parseModule(gpa, wat);
     defer parsed.deinit();
-    const wasm = try wabt.binary.writer.writeModule(gpa, &parsed);
+    const wasm = try zabt.binary.writer.writeModule(gpa, &parsed);
     defer gpa.free(wasm);
     const cwasm = try wamr.component_aot_compile.compileCoreWasm(gpa, wasm, .{ .jit_tier = .ssa, .pass_preset = .full });
     defer gpa.free(cwasm);
