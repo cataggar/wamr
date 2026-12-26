@@ -199,6 +199,10 @@ test "a request whose body has no known end gets 400, and the connection ends" {
         try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 400 Bad Request\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, answer, "Connection: close\r\n") != null);
         try std.testing.expectEqual(1, std.mem.count(u8, answer, "HTTP/1.1 "));
+        // A chunked body, which both handlers get decoded.
+        var chunked = serve(&fixture, "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+        defer chunked.deinit(gpa);
+        try std.testing.expect(std.mem.startsWith(u8, chunked.getBufferContents(), "HTTP/1.1 200 OK\r\n"));
     }
     // A chunked body with a `Content-Length` as well is answered, and nothing after it on the
     // connection: the request can be an attempt to smuggle the next one past a proxy.

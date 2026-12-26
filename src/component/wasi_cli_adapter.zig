@@ -26045,40 +26045,6 @@ pub const WasiCliAdapter = struct {
         };
     }
 
-    fn httpContentLengthFromHeaderBlock(header_block: []const u8) !usize {
-        var lines = std.mem.splitSequence(u8, header_block, "\r\n");
-        const request_line = lines.next() orelse return error.HttpBadRequest;
-        const is_http_10 = std.mem.endsWith(u8, request_line, " HTTP/1.0");
-        var content_length: ?usize = null;
-        var codings: TransferCodings = .{};
-        while (lines.next()) |line| {
-            if (line.len == 0) break;
-            if (line[0] == ' ' or line[0] == '\t') return error.HttpBadRequest;
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.HttpBadRequest;
-            const name = std.mem.trim(u8, line[0..colon], " \t");
-            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            if (name.len == 0) return error.HttpBadRequest;
-            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-                // HTTP/1.0 has no transfer codings: the framing of such a request is faulty
-                // (RFC 9112 §6.1), and a proxy in front can read its body differently.
-                if (is_http_10) return error.HttpBadRequest;
-                codings.add(value);
-            }
-            if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-                const parsed = std.fmt.parseInt(usize, value, 10) catch return error.HttpBadRequest;
-                if (content_length) |prev| {
-                    if (prev != parsed) return error.HttpBadRequest;
-                } else {
-                    content_length = parsed;
-                }
-            }
-        }
-        try codings.check();
-        // This path does not decode chunked bodies.
-        if (codings.present) return error.HttpUnsupportedTransferCoding;
-        return content_length orelse 0;
-    }
-
     const TransferCodings = @import("transfer_codings.zig").TransferCodings;
 
     /// Framing info derived from a parsed HTTP/1.1 request header
@@ -26105,11 +26071,8 @@ pub const WasiCliAdapter = struct {
     };
 
     /// Parse the request-line + headers for framing & keep-alive
-    /// info. Used by `readIncomingRequestP3FromStream` (#583 A5) to
-    /// honor chunked transfer-encoding requests and keep the TCP
-    /// connection alive across multiple round-trips. The mirror
-    /// `httpContentLengthFromHeaderBlock` stays for the 0.2 surface
-    /// where chunked is still unsupported.
+    /// info, for WASI 0.2 and 0.3 handlers (#583 A5): chunked
+    /// transfer-encoding and keep-alive across multiple round-trips.
     pub fn httpRequestHeaderInfoFromBlock(header_block: []const u8) !HttpRequestHeaderInfo {
         var lines = std.mem.splitSequence(u8, header_block, "\r\n");
         const request_line = lines.next() orelse return error.HttpBadRequest;
@@ -26127,7 +26090,8 @@ pub const WasiCliAdapter = struct {
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (name.len == 0) return error.HttpBadRequest;
             if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-                // As in `httpContentLengthFromHeaderBlock`.
+                // HTTP/1.0 has no transfer codings: the framing of such a request is faulty
+                // (RFC 9112 §6.1), and a proxy in front can read its body differently.
                 if (is_http_10) return error.HttpBadRequest;
                 codings.add(value);
             } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
@@ -26445,7 +26409,22 @@ pub const WasiCliAdapter = struct {
         }
 
         const end = header_end.?;
-        const body_len = try httpContentLengthFromHeaderBlock(bytes.items[0..end]);
+        const body_len = switch ((try httpRequestHeaderInfoFromBlock(bytes.items[0..end])).body_kind) {
+            .none => 0,
+            .content_length => |n| n,
+            .chunked => {
+                // The decoder reads from `reader`, which gets back what was read after the head.
+                reader.buf.clearRetainingCapacity();
+                reader.pos = 0;
+                try reader.buf.appendSlice(reader.allocator, bytes.items[end..]);
+                reader.any_bytes_consumed = true;
+                var body: std.ArrayListUnmanaged(u8) = .empty;
+                defer body.deinit(self.allocator);
+                try self.readChunkedBody(reader, &body, max_http_body_bytes);
+                reader.request_read = true;
+                return self.createIncomingRequestFromParts(bytes.items[0..end], body.items, true);
+            },
+        };
         if (body_len > max_http_body_bytes) return error.HttpRequestBodyTooLarge;
         const total_len = std.math.add(usize, end, body_len) catch return error.HttpRequestBodyTooLarge;
         while (bytes.items.len < total_len) {
@@ -26475,11 +26454,35 @@ pub const WasiCliAdapter = struct {
         const header_end = httpHeaderEnd(request_bytes) orelse return error.HttpBadRequest;
         if (header_end > max_http_header_bytes) return error.HttpRequestHeaderTooLarge;
         const header_block = request_bytes[0..header_end];
-        const body_len = try httpContentLengthFromHeaderBlock(header_block);
-        if (body_len > max_http_body_bytes) return error.HttpRequestBodyTooLarge;
-        const total_len = std.math.add(usize, header_end, body_len) catch return error.HttpRequestBodyTooLarge;
-        if (request_bytes.len < total_len) return error.HttpBadRequest;
+        const rest = request_bytes[header_end..];
+        switch ((try httpRequestHeaderInfoFromBlock(header_block)).body_kind) {
+            .none => return self.createIncomingRequestFromParts(header_block, "", false),
+            .content_length => |n| {
+                if (n > max_http_body_bytes) return error.HttpRequestBodyTooLarge;
+                if (rest.len < n) return error.HttpBadRequest;
+                return self.createIncomingRequestFromParts(header_block, rest[0..n], false);
+            },
+            .chunked => {
+                var input = streams.InputStream.fromBuffer(rest);
+                var reader: BufferedLineReader = .{ .allocator = self.allocator, .stream = &input, .any_bytes_consumed = true };
+                defer reader.deinit();
+                var body: std.ArrayListUnmanaged(u8) = .empty;
+                defer body.deinit(self.allocator);
+                try self.readChunkedBody(&reader, &body, max_http_body_bytes);
+                return self.createIncomingRequestFromParts(header_block, body.items, true);
+            },
+        }
+    }
 
+    /// An `incoming-request` from a head that ends with its empty line, and its body,
+    /// decoded if it came in chunks (`chunked`).
+    fn createIncomingRequestFromParts(
+        self: *WasiCliAdapter,
+        header_block: []const u8,
+        body: []const u8,
+        chunked: bool,
+    ) !u32 {
+        const header_end = header_block.len;
         var lines = std.mem.splitSequence(u8, header_block[0 .. header_end - 4], "\r\n");
         const request_line = lines.next() orelse return error.HttpBadRequest;
         const parsed_line = try parseHttpRequestLine(request_line, true);
@@ -26504,6 +26507,10 @@ pub const WasiCliAdapter = struct {
             const name = std.mem.trim(u8, line[0..colon], " \t");
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (name.len == 0) return error.HttpBadRequest;
+            // A decoded body has no chunks, as for a WASI 0.3 handler, and a
+            // `content-length` next to them does not describe it (RFC 9112 §6.3).
+            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
+            if (chunked and std.ascii.eqlIgnoreCase(name, "content-length")) continue;
             const name_copy = try self.allocator.dupe(u8, name);
             const value_copy = self.allocator.dupe(u8, value) catch |err| {
                 self.allocator.free(name_copy);
@@ -26534,8 +26541,8 @@ pub const WasiCliAdapter = struct {
 
         var body_copy: ?[]u8 = null;
         errdefer if (body_copy) |s| self.allocator.free(s);
-        if (body_len > 0) {
-            body_copy = try self.allocator.dupe(u8, request_bytes[header_end..total_len]);
+        if (body.len > 0) {
+            body_copy = try self.allocator.dupe(u8, body);
         }
 
         const fields_handle = try self.pushHttpFields(fields);
@@ -28826,7 +28833,10 @@ pub const WasiCliAdapter = struct {
             // Drop transport-managed framing headers from the guest's
             // view so chunked-decoded requests look identical to a
             // Content-Length-framed body of the same length (#583 A5).
+            // A `content-length` next to chunks does not describe the
+            // body (RFC 9112 §6.3); hyper removes it as well.
             if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
+            if (info.body_kind == .chunked and std.ascii.eqlIgnoreCase(name, "content-length")) continue;
             const name_copy = try self.allocator.dupe(u8, name);
             const value_copy = self.allocator.dupe(u8, value) catch |err| {
                 self.allocator.free(name_copy);
@@ -44689,20 +44699,38 @@ test "http: incoming request parser populates getters (#201)" {
     try testing.expect(!consume_again[0].result_val.is_ok);
 }
 
-test "http: incoming request parser rejects unsupported transfer coding (#201)" {
+test "http: a chunked request body is decoded for a WASI 0.2 handler" {
     const testing = std.testing;
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
-
-    try testing.expectError(
-        error.HttpUnsupportedTransferCoding,
-        adapter.createIncomingRequestFromHttpBytes(
-            "GET / HTTP/1.1\r\n" ++
-                "Host: example.com\r\n" ++
-                "Transfer-Encoding: chunked\r\n" ++
-                "\r\n",
-        ),
-    );
+    const head = "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+    // A chunk extension, and trailers, which are dropped as for a WASI 0.3 handler; then a
+    // `Content-Length` next to the chunks, on either side of `Transfer-Encoding`.
+    for ([_][]const u8{
+        head ++ "5;x=y\r\nhello\r\n1\r\n!\r\n0\r\nX-Trailer: 1\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n6\r\nhello!\r\n0\r\n\r\n",
+    }) |wire| {
+        const handle = try adapter.createIncomingRequestFromHttpBytes(wire);
+        var lease = adapter.lookupIncomingRequest(handle).?;
+        defer lease.release();
+        const request = lease.value().*;
+        try testing.expectEqualStrings("hello!", request.body_data.?);
+        // The handler sees a body without chunks, and no length that contradicts it.
+        const headers = adapter.http_fields_table.unsafeGetPtrForTest(request.headers_handle).?.*;
+        for (headers.entries.items) |entry| {
+            try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "transfer-encoding"));
+            try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "content-length"));
+        }
+    }
+    // A body framed by its length keeps its `content-length`.
+    const sized = try adapter.createIncomingRequestFromHttpBytes("POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 6\r\n\r\nhello!");
+    var sized_lease = adapter.lookupIncomingRequest(sized).?;
+    defer sized_lease.release();
+    const sized_headers = adapter.http_fields_table.unsafeGetPtrForTest(sized_lease.value().*.headers_handle).?.*;
+    var has_length = false;
+    for (sized_headers.entries.items) |entry| has_length = has_length or std.ascii.eqlIgnoreCase(entry.name, "content-length");
+    try testing.expect(has_length);
+    try testing.expectError(error.HttpBadRequest, adapter.createIncomingRequestFromHttpBytes(head ++ "5\r\nhello\r\n"));
 }
 
 test "http: response-outparam.set drives HTTP response writer (#201)" {
@@ -59855,6 +59883,7 @@ test "wasi:http@0.3 (#583 A5): chunked request body lifts into a single contiguo
         "POST /upload HTTP/1.1\r\n" ++
         "Host: api.example\r\n" ++
         "Transfer-Encoding: chunked\r\n" ++
+        "Content-Length: 5\r\n" ++
         "\r\n" ++
         "5\r\nhello\r\n" ++
         "1\r\n \r\n" ++
@@ -59872,10 +59901,13 @@ test "wasi:http@0.3 (#583 A5): chunked request body lifts into a single contiguo
     // `Transfer-Encoding` header is transport-managed and must be
     // stripped from the guest-visible field set so the guest can't
     // tell whether the request was chunked-framed or
-    // Content-Length-framed.
+    // Content-Length-framed. A `Content-Length` next to the chunks
+    // goes too (RFC 9112 §6.3), and the connection ends after it.
+    try testing.expect(!parsed.keep_alive);
     const fields = adapter.http_fields_table.unsafeGetPtrForTest(r.headers_handle).?.*;
     for (fields.entries.items) |entry| {
         try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "transfer-encoding"));
+        try testing.expect(!std.ascii.eqlIgnoreCase(entry.name, "content-length"));
     }
 }
 
