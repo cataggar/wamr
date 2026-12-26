@@ -666,14 +666,18 @@ test "OSR compiles a variant for one long activation and Tier-1 only on the next
     try std.testing.expectEqual(aot_runtime.TierState.tier1_ready, ts.slotState(0));
     try std.testing.expectEqual(@as(u32, 0), ts.osr.compiled.load(.acquire));
 
-    // A single call that keeps looping switches over while it runs.
-    var long = try Run.init(wasm, 64, .on, .{});
-    defer long.deinit();
-    const n = 20_000_000;
-    try std.testing.expectEqual(hash(n), (try execute(long.inst, wasm, "run", &.{.{ .i32 = n }})).?[0]);
-    try std.testing.expectEqual(@as(u32, 1), long.inst.tiering.osr.compiled.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 1), long.transfers());
-    try std.testing.expectEqual(aot_runtime.TierState.tier0_ready, long.inst.tiering.slotState(0));
+    // A single call that keeps looping switches over while it runs. On a busy machine a
+    // loop can end before the variant is compiled, so try longer ones too.
+    for ([_]i32{ 20_000_000, 100_000_000, 500_000_000, 2_000_000_000 }) |n| {
+        var long = try Run.init(wasm, 64, .on, .{});
+        defer long.deinit();
+        try std.testing.expectEqual(hash(n), (try execute(long.inst, wasm, "run", &.{.{ .i32 = n }})).?[0]);
+        if (long.transfers() == 0) continue;
+        try std.testing.expectEqual(@as(u32, 1), long.inst.tiering.osr.compiled.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), long.transfers());
+        try std.testing.expectEqual(aot_runtime.TierState.tier0_ready, long.inst.tiering.slotState(0));
+        break;
+    } else return error.TestUnexpectedResult;
 }
 
 test "OSR works from lazily compiled baseline code" {

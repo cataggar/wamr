@@ -84,8 +84,8 @@ zig build examples-run   # build + spin-up + smoke (Linux)
 
 | Runtime | Status |
 | --- | --- |
-| wamr (Linux) | HTTP + keyvalue expected to work (CI serve-smoke). |
-| wamr (Windows, AOT) | HTTP works; **keyvalue is not bridged under the Windows AOT host path** (`aot-broken-components` class) — pets read back empty. |
+| wamr (Linux) | HTTP + keyvalue work (CI serve-smoke). |
+| wamr (Windows, AOT) | HTTP works; **keyvalue is not bridged under the Windows AOT host path** — pets read back empty. |
 | `wasmtime serve` | **Currently blocked** by a cataggar/wabt encoder discrepancy: wabt flattens the `wasi:http` `error-code` variant with an `i64` (from `HTTP-request-body-size(option<u64>)`) at one `response-outparam.set` result slot, where wasmtime expects `i32`. The component otherwise targets the canonical world wasmtime provides. |
 
 The keyvalue ABI and canonical world are validated structurally (the
