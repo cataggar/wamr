@@ -120,6 +120,32 @@ pub const Transfer = struct {
         }
     }
 
+    /// Make `current` the same value for the receiver, in place: its parts stay where
+    /// they are, and belong to whoever owns `current`.
+    pub fn update(self: Transfer, t: ValType, current: *InterfaceValue) anyerror!void {
+        if (!hasPointers(self.registry, t)) return;
+        switch (try self.resolve(t)) {
+            .string, .list, .map => current.* = try self.value(t, current.*),
+            .fields => |types| {
+                const values = switch (current.*) {
+                    .record_val, .tuple_val => |values| values,
+                    else => return error.InvalidValue,
+                };
+                if (values.len != types.len()) return error.InvalidValue;
+                for (values, 0..) |*field, i| try self.update(types.at(i), @constCast(field));
+            },
+            .cases => |def| {
+                const case: ?ValType, const present = switch (current.*) {
+                    .variant_val => |v| .{ if (def == .variant and v.discriminant < def.variant.cases.len) def.variant.cases[v.discriminant].type else return error.InvalidValue, v.payload },
+                    .option_val => |o| .{ if (def == .option) (if (o.is_some) def.option.inner else null) else return error.InvalidValue, o.payload },
+                    .result_val => |r| .{ if (def == .result) (if (r.is_ok) def.result.ok else def.result.err) else return error.InvalidValue, r.payload },
+                    else => return,
+                };
+                if (case) |inner| if (present) |part| try self.update(inner, @constCast(part));
+            },
+        }
+    }
+
     fn payload(self: Transfer, t: ?ValType, old: ?*const InterfaceValue) anyerror!?*const InterfaceValue {
         const present = old orelse return null;
         const new = try self.arena.create(InterfaceValue);
@@ -407,38 +433,6 @@ const Text = struct {
     }
 };
 
-/// A copy of a value whose parts `allocator` owns. Pointers stay the same.
-pub fn copy(old: InterfaceValue, allocator: Allocator) error{OutOfMemory}!InterfaceValue {
-    switch (old) {
-        .record_val, .tuple_val => |values| {
-            const new = try allocator.alloc(InterfaceValue, values.len);
-            var done: usize = 0;
-            errdefer {
-                for (new[0..done]) |part| part.deinit(allocator);
-                allocator.free(new);
-            }
-            for (values, new) |part, *out| {
-                out.* = try copy(part, allocator);
-                done += 1;
-            }
-            return if (old == .record_val) .{ .record_val = new } else .{ .tuple_val = new };
-        },
-        .flags_val => |words| return .{ .flags_val = try allocator.dupe(u32, words) },
-        .variant_val => |v| return .{ .variant_val = .{ .discriminant = v.discriminant, .payload = try copyPayload(v.payload, allocator) } },
-        .option_val => |o| return .{ .option_val = .{ .is_some = o.is_some, .payload = try copyPayload(o.payload, allocator) } },
-        .result_val => |r| return .{ .result_val = .{ .is_ok = r.is_ok, .payload = try copyPayload(r.payload, allocator) } },
-        else => return old,
-    }
-}
-
-fn copyPayload(old: ?*const InterfaceValue, allocator: Allocator) error{OutOfMemory}!?*const InterfaceValue {
-    const present = old orelse return null;
-    const new = try allocator.create(InterfaceValue);
-    errdefer allocator.destroy(new);
-    new.* = try copy(present.*, allocator);
-    return new;
-}
-
 /// Whether values of type `t` contain a string, list or map.
 pub fn hasPointers(registry: TypeRegistry, t: ValType) bool {
     return contains(registry, t, .pointers);
@@ -504,6 +498,39 @@ test "Transfer: a map with strings" {
         try testing.expectEqualStrings(key, target.memory.data[found.ptr..][0..found.len]);
         try testing.expectEqual(i + 5, target.memory.data[at + 8]);
     }
+}
+
+test "Transfer: results change in place, and their owner frees them" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const registry = TypeRegistry.fromTypes(&.{
+        .{ .option = .{ .inner = .string } },
+        .{ .record = .{ .fields = &.{ .{ .name = "a", .type = .{ .option = 0 } }, .{ .name = "b", .type = .u32 } } } },
+    });
+    var source: HostMemory = .{ .allocator = testing.allocator };
+    defer source.deinit();
+    var target: HostMemory = .{ .allocator = testing.allocator };
+    defer target.deinit();
+    var from = source.side(undefined);
+    from.encoding = .utf16;
+    const text = source.alloc(4, 2).?;
+    @memcpy(source.memory.data[text..][0..4], "h\x00i\x00");
+    // As a host function or a lift makes it: every part from `allocator`.
+    const gpa = testing.allocator;
+    const inner = try gpa.create(InterfaceValue);
+    inner.* = .{ .string = .{ .ptr = text, .len = 2 } };
+    const fields = try gpa.alloc(InterfaceValue, 2);
+    fields[0] = .{ .option_val = .{ .is_some = true, .payload = inner } };
+    fields[1] = .{ .u32 = 7 };
+    var value: InterfaceValue = .{ .record_val = fields };
+    defer value.deinit(gpa);
+    const transfer: Transfer = .{ .from = from, .to = target.side(undefined), .registry = registry, .arena = arena.allocator() };
+    try transfer.update(.{ .record = 1 }, &value);
+    try testing.expectEqual(fields.ptr, value.record_val.ptr);
+    const moved = value.record_val[0].option_val.payload.?.string;
+    try testing.expectEqualStrings("hi", target.memory.data[moved.ptr..][0..moved.len]);
+    try testing.expectEqual(7, value.record_val[1].u32);
 }
 
 test "Transfer: a pointer in a list that leaves the memory is an error" {
