@@ -150,10 +150,33 @@ pub fn loadFromDir(
     options: Options,
 ) Error!LoadedModule {
     const file = dir.openFile(io, path, .{}) catch return error.FileNotFound;
+    if (options.expected_digest) |expected_digest| {
+        const initial_stat = file.stat(io) catch {
+            file.close(io);
+            return error.ReadFailed;
+        };
+        var prepared = [1]BatchPrepared{try .init(
+            io,
+            file,
+            initial_stat,
+            expected_digest,
+            allocator,
+            options.test_hook,
+        )};
+        defer prepared[0].deinit();
+        var loaded: [1]LoadedModule = undefined;
+        try loadPreparedGroup(&prepared, allocator, options.worker_limit, &loaded);
+        return loaded[0];
+    }
     defer file.close(io);
     const initial_stat = file.stat(io) catch return error.ReadFailed;
     return loadOpenFile(io, file, initial_stat, allocator, options, null);
 }
+
+pub const BatchEntry = struct {
+    path: []const u8,
+    expected_digest: [Sha256.digest_length]u8,
+};
 
 fn readExact(io: std.Io, file: std.Io.File, dest: []u8, offset: u64) Error!void {
     const got = file.readPositionalAll(io, dest, offset) catch return error.ReadFailed;
@@ -267,6 +290,7 @@ const CanonicalRead = struct {
                 try readExact(self.io, self.file, dest, cursor);
                 break :part .{ .end = end, .bytes = dest };
             };
+
             if (digest != null) hasher.update(part.bytes);
             cursor = part.end;
         }
@@ -292,6 +316,225 @@ const CanonicalRead = struct {
         try self.loadPiece(index, offset, len, digest);
     }
 };
+
+const BatchPrepared = struct {
+    io: std.Io,
+    file: std.Io.File,
+    initial_stat: std.Io.File.Stat,
+    file_len: u64,
+    text_len: u64,
+    metadata: std.ArrayList(u8),
+    text_builder: ?shared_code.Builder,
+    digests: piece_digest.PieceDigests,
+    expected_digest: [Sha256.digest_length]u8,
+    allocator: std.mem.Allocator,
+    hook: ?TestHook,
+
+    fn init(
+        io: std.Io,
+        file: std.Io.File,
+        initial_stat: std.Io.File.Stat,
+        expected_digest: [Sha256.digest_length]u8,
+        allocator: std.mem.Allocator,
+        hook: ?TestHook,
+    ) Error!BatchPrepared {
+        errdefer file.close(io);
+        const file_len = initial_stat.size;
+        if (file_len > max_file_bytes) return error.FileTooLarge;
+        if (file_len < 64) return error.InvalidSection;
+        var front: [64]u8 = undefined;
+        try readExact(io, file, &front, 0);
+        if (std.mem.readInt(u32, front[0..4], .little) != types.aot_magic) return error.InvalidMagic;
+        if (std.mem.readInt(u32, front[4..8], .little) != types.aot_version) return error.InvalidVersion;
+        const canonical =
+            std.mem.readInt(u32, front[8..12], .little) == @backingInt(aot_loader.AotSectionType.target_info) and
+            std.mem.readInt(u32, front[12..16], .little) == 40 and
+            std.mem.readInt(u32, front[56..60], .little) == @backingInt(aot_loader.AotSectionType.text);
+        if (!canonical) return error.InvalidSection;
+        const text_len: u64 = std.mem.readInt(u32, front[60..64], .little);
+        if (text_len > file_len - 64) return error.UnexpectedEnd;
+        if (hook) |test_hook| {
+            if (test_hook.after_section_header) |after_section_header| {
+                after_section_header(test_hook.context, @backingInt(aot_loader.AotSectionType.target_info));
+                after_section_header(test_hook.context, @backingInt(aot_loader.AotSectionType.text));
+            }
+        }
+        const suffix_len: usize = @intCast(file_len - 64 - text_len);
+        var metadata: std.ArrayList(u8) = .empty;
+        errdefer metadata.deinit(allocator);
+        metadata.resize(allocator, 64 + suffix_len) catch return error.OutOfMemory;
+        @memcpy(metadata.items[0..64], &front);
+        var text_builder: ?shared_code.Builder = null;
+        errdefer if (text_builder) |*builder| builder.deinit();
+        if (text_len > 0) text_builder = try shared_code.Builder.init(@intCast(text_len));
+        var digests = try piece_digest.PieceDigests.init(allocator, file_len);
+        errdefer digests.deinit();
+        return .{
+            .io = io,
+            .file = file,
+            .initial_stat = initial_stat,
+            .file_len = file_len,
+            .text_len = text_len,
+            .metadata = metadata,
+            .text_builder = text_builder,
+            .digests = digests,
+            .expected_digest = expected_digest,
+            .allocator = allocator,
+            .hook = hook,
+        };
+    }
+
+    fn deinit(self: *BatchPrepared) void {
+        self.file.close(self.io);
+        if (self.text_builder) |*builder| builder.deinit();
+        self.metadata.deinit(self.allocator);
+        self.digests.deinit();
+        self.* = undefined;
+    }
+
+    fn readPiece(self: *BatchPrepared, piece_index: usize) Error!void {
+        var context: CanonicalRead = .{
+            .io = self.io,
+            .file = self.file,
+            .file_len = self.file_len,
+            .text_len = self.text_len,
+            .metadata = self.metadata.items,
+            .code = if (self.text_builder) |*builder| builder.bytes() else self.metadata.items[0..0],
+            .hook = self.hook,
+        };
+        const offset = @as(u64, @intCast(piece_index)) * piece_digest.piece_size;
+        const len: usize = @intCast(@min(piece_digest.piece_size, self.file_len - offset));
+        try context.loadPiece(piece_index, offset, len, &self.digests.values[piece_index]);
+    }
+
+    fn finish(self: *BatchPrepared) Error!LoadedModule {
+        const actual = self.digests.finish();
+        if (!std.mem.eql(u8, &actual, &self.expected_digest)) return error.HashMismatch;
+        const final_stat = self.file.stat(self.io) catch return error.ReadFailed;
+        if (final_stat.size != self.file_len or
+            final_stat.mtime.nanoseconds != self.initial_stat.mtime.nanoseconds)
+            return error.FileChanged;
+        std.mem.writeInt(u32, self.metadata.items[60..64], 0, .little);
+        var module = try aot_loader.loadWithOptions(self.metadata.items, self.allocator, .{
+            .borrow_data_segment_bytes = true,
+            .code_len = if (self.text_builder) |*builder| builder.bytes().len else 0,
+        });
+        errdefer aot_loader.unload(&module, self.allocator);
+        module.text_section = null;
+        const code = if (self.text_builder) |*builder| built: {
+            const mapping = try builder.finish(self.allocator);
+            self.text_builder = null;
+            break :built mapping;
+        } else null;
+        const owned_metadata = self.metadata;
+        self.metadata = .empty;
+        return .{
+            .module = module,
+            .code = code,
+            .digest = actual,
+            .metadata = owned_metadata,
+            .allocator = self.allocator,
+        };
+    }
+};
+
+fn loadPreparedGroup(
+    prepared: []BatchPrepared,
+    allocator: std.mem.Allocator,
+    worker_limit: usize,
+    loaded: []LoadedModule,
+) Error!void {
+    std.debug.assert(prepared.len == loaded.len);
+    const Job = struct { module: usize, piece: usize };
+    var jobs: std.ArrayList(Job) = .empty;
+    defer jobs.deinit(allocator);
+    var total_pieces: usize = 0;
+    for (prepared) |*item| total_pieces += item.digests.values.len;
+    try jobs.ensureTotalCapacity(allocator, total_pieces);
+    for (prepared, 0..) |*item, module_index| {
+        for (0..item.digests.values.len) |piece_index|
+            jobs.appendAssumeCapacity(.{ .module = module_index, .piece = piece_index });
+    }
+    const Context = struct {
+        prepared: []BatchPrepared,
+        jobs: []const Job,
+
+        fn run(self: *@This(), index: usize) Error!void {
+            const job = self.jobs[index];
+            try self.prepared[job.module].readPiece(job.piece);
+        }
+    };
+    var context: Context = .{ .prepared = prepared, .jobs = jobs.items };
+    piece_workers.run(&context, jobs.items.len, worker_limit, Context.run) catch |err|
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FileChanged => error.FileChanged,
+            error.ReadFailed => error.ReadFailed,
+            else => error.ReadFailed,
+        };
+
+    var finished: usize = 0;
+    errdefer {
+        for (loaded[0..finished]) |*module| module.deinit();
+    }
+    for (prepared, loaded) |*item, *module| {
+        module.* = try item.finish();
+        finished += 1;
+    }
+}
+
+pub fn loadManyFromDir(
+    io: std.Io,
+    dir: std.Io.Dir,
+    entries: []const BatchEntry,
+    allocator: std.mem.Allocator,
+    worker_limit: usize,
+) Error![]LoadedModule {
+    const loaded = allocator.alloc(LoadedModule, entries.len) catch return error.OutOfMemory;
+    var loaded_count: usize = 0;
+    errdefer {
+        for (loaded[0..loaded_count]) |*module| module.deinit();
+        allocator.free(loaded);
+    }
+
+    const max_open_files: usize = 64;
+    var group_start: usize = 0;
+    while (group_start < entries.len) {
+        const group_end = @min(group_start + max_open_files, entries.len);
+        {
+            var prepared: std.ArrayList(BatchPrepared) = .empty;
+            defer {
+                for (prepared.items) |*item| item.deinit();
+                prepared.deinit(allocator);
+            }
+            try prepared.ensureTotalCapacity(allocator, group_end - group_start);
+            for (entries[group_start..group_end]) |entry| {
+                const file = dir.openFile(io, entry.path, .{}) catch return error.FileNotFound;
+                const initial_stat = file.stat(io) catch {
+                    file.close(io);
+                    return error.ReadFailed;
+                };
+                prepared.appendAssumeCapacity(try BatchPrepared.init(
+                    io,
+                    file,
+                    initial_stat,
+                    entry.expected_digest,
+                    allocator,
+                    null,
+                ));
+            }
+            try loadPreparedGroup(
+                prepared.items,
+                allocator,
+                worker_limit,
+                loaded[group_start..group_end],
+            );
+        }
+        loaded_count = group_end;
+        group_start = group_end;
+    }
+    return loaded;
+}
 
 fn appendSlice(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) Error!void {
     list.appendSlice(allocator, bytes) catch return error.OutOfMemory;
@@ -742,4 +985,138 @@ test "on-disk loader refuses a function that starts after the code" {
         loadFromDir(std.testing.io, tmp.dir, "damaged.cwasm", allocator, .{}),
     );
     try std.testing.expectError(error.InvalidFunctionOffset, aot_loader.load(bytes, allocator));
+}
+
+test "batch loader authenticates and executes multiple cores" {
+    const allocator = std.testing.allocator;
+    const first = try testAotWithTextLen(allocator, 17, piece_digest.piece_size * 2);
+    defer allocator.free(first);
+    const second = try testAotWithTextLen(allocator, 42, piece_digest.piece_size * 2);
+    defer allocator.free(second);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.cwasm", .data = first });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "second.cwasm", .data = second });
+    const entries = [_]BatchEntry{
+        .{ .path = "first.cwasm", .expected_digest = try piece_digest.hashBytes(allocator, first) },
+        .{ .path = "second.cwasm", .expected_digest = try piece_digest.hashBytes(allocator, second) },
+    };
+    const loaded = try loadManyFromDir(
+        std.testing.io,
+        tmp.dir,
+        &entries,
+        allocator,
+        4,
+    );
+    defer {
+        for (loaded) |*module| module.deinit();
+        allocator.free(loaded);
+    }
+    try std.testing.expectEqual(@as(i32, 17), callTestCode(loaded[0].code.?));
+    try std.testing.expectEqual(@as(i32, 42), callTestCode(loaded[1].code.?));
+}
+
+test "batch loader bounds open files across many cores" {
+    const allocator = std.testing.allocator;
+    const bytes = try testAot(allocator, 42);
+    defer allocator.free(bytes);
+    const digest = try piece_digest.hashBytes(allocator, bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const count = 300;
+    const entries = try allocator.alloc(BatchEntry, count);
+    defer allocator.free(entries);
+    var names: [count][24]u8 = undefined;
+    for (entries, 0..) |*entry, index| {
+        const name = try std.fmt.bufPrint(&names[index], "core-{d}.cwasm", .{index});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
+        entry.* = .{ .path = name, .expected_digest = digest };
+    }
+
+    const loaded = try loadManyFromDir(std.testing.io, tmp.dir, entries, allocator, 4);
+    defer {
+        for (loaded) |*module| module.deinit();
+        allocator.free(loaded);
+    }
+    try std.testing.expectEqual(@as(usize, count), loaded.len);
+}
+
+test "batch loader releases earlier mappings on later errors" {
+    const allocator = std.testing.allocator;
+    const first = try testAot(allocator, 17);
+    defer allocator.free(first);
+    const second = try testAotWithTextLen(allocator, 42, piece_digest.piece_size * 2);
+    defer allocator.free(second);
+    const first_digest = try piece_digest.hashBytes(allocator, first);
+    const second_digest = try piece_digest.hashBytes(allocator, second);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.cwasm", .data = first });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "second.cwasm", .data = second });
+    const before = aot_runtime.JitCodeCache.residentBytes();
+
+    const wrong = [_]BatchEntry{
+        .{ .path = "first.cwasm", .expected_digest = first_digest },
+        .{ .path = "second.cwasm", .expected_digest = @splat(0) },
+    };
+    try std.testing.expectError(
+        error.HashMismatch,
+        loadManyFromDir(std.testing.io, tmp.dir, &wrong, allocator, 1),
+    );
+    try std.testing.expectEqual(before, aot_runtime.JitCodeCache.residentBytes());
+
+    const missing = [_]BatchEntry{
+        .{ .path = "first.cwasm", .expected_digest = first_digest },
+        .{ .path = "missing.cwasm", .expected_digest = second_digest },
+    };
+    try std.testing.expectError(
+        error.FileNotFound,
+        loadManyFromDir(std.testing.io, tmp.dir, &missing, allocator, 1),
+    );
+    try std.testing.expectEqual(before, aot_runtime.JitCodeCache.residentBytes());
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "second.cwasm",
+        .data = second[0 .. second.len - 1],
+    });
+    const truncated = [_]BatchEntry{
+        .{ .path = "first.cwasm", .expected_digest = first_digest },
+        .{ .path = "second.cwasm", .expected_digest = second_digest },
+    };
+    try std.testing.expectError(
+        error.HashMismatch,
+        loadManyFromDir(std.testing.io, tmp.dir, &truncated, allocator, 1),
+    );
+    try std.testing.expectEqual(before, aot_runtime.JitCodeCache.residentBytes());
+}
+
+test "batch loader rejects a noncanonical later core for fallback" {
+    const allocator = std.testing.allocator;
+    const canonical = try testAot(allocator, 42);
+    defer allocator.free(canonical);
+    const text_len = std.mem.readInt(u32, canonical[60..64], .little);
+    const text_end = 64 + text_len;
+    var noncanonical: std.ArrayList(u8) = .empty;
+    defer noncanonical.deinit(allocator);
+    try noncanonical.appendSlice(allocator, canonical[0..56]);
+    try noncanonical.appendSlice(allocator, canonical[text_end..]);
+    try noncanonical.appendSlice(allocator, canonical[56..text_end]);
+    const canonical_digest = try piece_digest.hashBytes(allocator, canonical);
+    const noncanonical_digest = try piece_digest.hashBytes(allocator, noncanonical.items);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.cwasm", .data = canonical });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "second.cwasm", .data = noncanonical.items });
+    const entries = [_]BatchEntry{
+        .{ .path = "first.cwasm", .expected_digest = canonical_digest },
+        .{ .path = "second.cwasm", .expected_digest = noncanonical_digest },
+    };
+    try std.testing.expectError(
+        error.InvalidSection,
+        loadManyFromDir(std.testing.io, tmp.dir, &entries, allocator, 1),
+    );
+    var parsed = try aot_loader.load(noncanonical.items, allocator);
+    defer aot_loader.unload(&parsed, allocator);
+    try std.testing.expectEqual(@as(usize, 1), parsed.func_offsets.len);
 }

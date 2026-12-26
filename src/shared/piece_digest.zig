@@ -17,6 +17,28 @@ pub fn pieceCount(size: u64) error{OutOfMemory}!usize {
     return std.math.cast(usize, (size - 1) / piece_size + 1) orelse error.OutOfMemory;
 }
 
+pub const PieceDigests = struct {
+    values: [][digest_length]u8,
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator, size: u64) error{OutOfMemory}!PieceDigests {
+        const count = try pieceCount(size);
+        return .{
+            .values = allocator.alloc([digest_length]u8, count) catch return error.OutOfMemory,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *PieceDigests) void {
+        self.allocator.free(self.values);
+        self.* = undefined;
+    }
+
+    pub fn finish(self: *const PieceDigests) [digest_length]u8 {
+        return rootDigest(self.values);
+    }
+};
+
 pub fn hashWith(
     allocator: std.mem.Allocator,
     size: u64,
@@ -24,10 +46,9 @@ pub fn hashWith(
     context: anytype,
     comptime process: anytype,
 ) anyerror![digest_length]u8 {
-    const count = try pieceCount(size);
-    const digests = allocator.alloc([digest_length]u8, count) catch return error.OutOfMemory;
-    defer allocator.free(digests);
-    if (count == 0) return rootDigest(digests);
+    var digests = try PieceDigests.init(allocator, size);
+    defer digests.deinit();
+    if (digests.values.len == 0) return digests.finish();
 
     const Context = struct {
         user: @TypeOf(context),
@@ -40,9 +61,9 @@ pub fn hashWith(
             try process(self.user, index, offset, len, &self.digests[index]);
         }
     };
-    var wrapped: Context = .{ .user = context, .size = size, .digests = digests };
-    try piece_workers.run(&wrapped, count, worker_limit, Context.run);
-    return rootDigest(digests);
+    var wrapped: Context = .{ .user = context, .size = size, .digests = digests.values };
+    try piece_workers.run(&wrapped, digests.values.len, worker_limit, Context.run);
+    return digests.finish();
 }
 
 pub fn hashBytesWithWorkers(

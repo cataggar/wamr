@@ -73,6 +73,29 @@ fn buildMinimalComponent(allocator: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+fn buildTwoCoreComponent(allocator: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 });
+    for (0..2) |_| {
+        try out.append(allocator, 1);
+        try writeLeb(&out, allocator, @intCast(core_wasm.len));
+        try out.appendSlice(allocator, &core_wasm);
+    }
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try writeLeb(&body, allocator, 2);
+    for (0..2) |module_index| {
+        try body.append(allocator, 0x00);
+        try writeLeb(&body, allocator, @intCast(module_index));
+        try writeLeb(&body, allocator, 0);
+    }
+    try out.append(allocator, 2);
+    try writeLeb(&out, allocator, @intCast(body.items.len));
+    try out.appendSlice(allocator, body.items);
+    return out.toOwnedSlice(allocator);
+}
+
 test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
 
@@ -194,6 +217,90 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
         error.CwasmHashInvalid,
         component_aot.loadManifest(allocator, manifest_path, component_bytes),
     );
+}
+
+test "manifest falls back when a later core is noncanonical" {
+    if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const component_bytes = try buildTwoCoreComponent(allocator);
+    defer allocator.free(component_bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const manifest_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/component.cwasm.json",
+        .{tmp.sub_path},
+    );
+    defer allocator.free(manifest_path);
+    var precomp = try component_aot_compile.precompileComponent(
+        allocator,
+        component_bytes,
+        manifest_path,
+        .{},
+    );
+    defer precomp.deinit();
+    try std.testing.expectEqual(@as(usize, 2), precomp.manifest.modules.len);
+
+    const second = precomp.manifest.modules[1];
+    const canonical = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        second.path,
+        allocator,
+        .unlimited,
+    );
+    defer allocator.free(canonical);
+    const text_len: usize = std.mem.readInt(u32, canonical[60..64], .little);
+    const text_end = 64 + text_len;
+    var noncanonical: std.ArrayList(u8) = .empty;
+    defer noncanonical.deinit(allocator);
+    try noncanonical.appendSlice(allocator, canonical[0..56]);
+    try noncanonical.appendSlice(allocator, canonical[text_end..]);
+    try noncanonical.appendSlice(allocator, canonical[56..text_end]);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = second.path,
+        .data = noncanonical.items,
+    });
+
+    const entries = try allocator.dupe(
+        component_aot.ManifestModuleEntry,
+        precomp.manifest.modules,
+    );
+    defer allocator.free(entries);
+    const second_digest = try component_aot.manifestDigestHex(
+        allocator,
+        noncanonical.items,
+    );
+    const second_sha256 = component_aot.sha256Hex(noncanonical.items);
+    entries[1].digest = &second_digest;
+    entries[1].sha256 = &second_sha256;
+    const manifest: component_aot.Manifest = .{
+        .version = precomp.manifest.version,
+        .wamr_build_id = precomp.manifest.wamr_build_id,
+        .component_digest = precomp.manifest.component_digest,
+        .component_sha256 = precomp.manifest.component_sha256,
+        .modules = entries,
+    };
+    var json: std.Io.Writer.Allocating = .init(allocator);
+    defer json.deinit();
+    var stringify: std.json.Stringify = .{
+        .writer = &json.writer,
+        .options = .{ .whitespace = .indent_2 },
+    };
+    try stringify.write(manifest);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "component.cwasm.json",
+        .data = json.written(),
+    });
+
+    var loaded = try component_aot.loadManifest(
+        allocator,
+        manifest_path,
+        component_bytes,
+    );
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2), loaded.precompiledCores().len);
+    try std.testing.expect(loaded.loaded_modules[0] != null);
+    try std.testing.expect(loaded.loaded_modules[1] == null);
 }
 
 fn call(ai: *aot_runtime_mod.AotInstance, name: []const u8, args: []const i32, comptime returns: bool) !i32 {

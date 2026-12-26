@@ -483,8 +483,35 @@ pub fn loadManifestWithDigest(
         allocator.free(fallback_buffers);
     }
 
-    for (parsed.modules, 0..) |mod, i| {
-        const digest = parseSha256(mod.digest) orelse return error.CwasmHashInvalid;
+    const batch_entries = allocator.alloc(aot_file_loader.BatchEntry, parsed.modules.len) catch
+        return error.OutOfMemory;
+    defer allocator.free(batch_entries);
+    for (parsed.modules, batch_entries) |mod, *entry| {
+        entry.* = .{
+            .path = mod.path,
+            .expected_digest = parseSha256(mod.digest) orelse return error.CwasmHashInvalid,
+        };
+    }
+    const batch = aot_file_loader.loadManyFromDir(
+        io,
+        dir,
+        batch_entries,
+        allocator,
+        8,
+    ) catch |err| switch (err) {
+        error.HashMismatch => return error.CwasmHashMismatch,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.FileTooLarge, error.FileChanged, error.ReadFailed => return error.CwasmReadFailed,
+        else => null,
+    };
+    if (batch) |modules| {
+        defer allocator.free(modules);
+        for (modules, 0..) |module, i| {
+            loaded_modules[i] = module;
+            loaded += 1;
+        }
+    } else for (parsed.modules, 0..) |mod, i| {
+        const digest = batch_entries[i].expected_digest;
         loaded_modules[i] = aot_file_loader.loadFromDir(io, dir, mod.path, allocator, .{
             .expected_digest = digest,
         }) catch |err| switch (err) {
