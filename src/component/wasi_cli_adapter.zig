@@ -1730,7 +1730,7 @@ pub const HttpFetchOutcome = union(enum) {
 /// helper exists so the lifetime contract is centralised — anywhere
 /// that owns a `HttpFetchOutcome.success.headers` slice can free it
 /// without re-deriving the layout. (#583 A4)
-fn freeOwnedHttpHeaders(allocator: Allocator, headers: []HttpFieldEntry) void {
+pub fn freeOwnedHttpHeaders(allocator: Allocator, headers: []HttpFieldEntry) void {
     for (headers) |e| {
         allocator.free(e.name);
         allocator.free(e.value);
@@ -2111,7 +2111,7 @@ const HttpFetchRequest = struct {
 /// implemented by the transport. Keeping this separate from
 /// `RequestOptions` makes it impossible for a worker to borrow a guest
 /// resource-table entry across adapter/worker lifetimes.
-const HttpFetchOptions = struct {
+pub const HttpFetchOptions = struct {
     connect_timeout_ns: ?u64 = null,
     first_byte_timeout_ns: ?u64 = null,
     between_bytes_timeout_ns: ?u64 = null,
@@ -3450,7 +3450,7 @@ fn mapHttpFetchError(err: anyerror) HttpErrorCode {
 /// owned host-allocated slices: the caller takes ownership and is
 /// responsible for freeing them (`freeOwnedHttpHeaders` for `headers`,
 /// `allocator.free` for `body`). (#583 A4)
-const HttpLowLevelFetchResult = struct {
+pub const HttpLowLevelFetchResult = struct {
     status: u16,
     headers: []HttpFieldEntry,
     trailers: []HttpFieldEntry = &.{},
@@ -4104,7 +4104,7 @@ fn httpClientLowLevelFetch(
     return httpClientLowLevelFetchWithTrailers(allocator, io, url, .{ .known = method }, extra_headers, payload, &.{}, false, null, null, null, options, cancelled);
 }
 
-fn httpClientLowLevelFetchWithTrailers(
+pub fn httpClientLowLevelFetchWithTrailers(
     allocator: Allocator,
     io: std.Io,
     url: []const u8,
@@ -45386,6 +45386,7 @@ test "filesystem #571: intermediate symlink rejected by create-directory-at" {
 test {
     _ = @import("fs_paths_test.zig");
     _ = @import("fs_mutate_test.zig");
+    _ = @import("http_method_test.zig");
 }
 
 test "filesystem #571: kernel-errno → 0.3 variant — absolute path is not-permitted" {
