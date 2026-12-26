@@ -7,6 +7,7 @@ const core_backend = @import("core_backend.zig");
 const ctypes_root = @import("types.zig");
 const component_loader = @import("loader.zig");
 const http_close = @import("http_close.zig");
+const http_poller = @import("http_poller.zig");
 const http_shutdown = @import("http_shutdown.zig");
 const HttpInstance = @import("http_instance.zig").HttpInstance;
 const streams = @import("../wasi/preview2/streams.zig");
@@ -136,41 +137,24 @@ pub fn serveLoadedHttpComponent(
     // below then observes the flag / self-pipe and shuts down cleanly.
     if (serve_forever) http_shutdown.arm();
 
+    // Connections that wait for a request are the poller's; this thread serves
+    // their requests one at a time.
+    var poller: http_poller.Poller = .init(adapter.allocator, &server, .{
+        .mode = options.connection_mode orelse http_poller.Options.default_mode,
+        .whole_connections = options.tls_config != null,
+        .idle_ms = adapter_mod.http_p3_keep_alive_idle_ms,
+        .stop_fd = if (http_shutdown.waker) |w| w.read_fd else null,
+    });
+    poller.start() catch return error.AcceptFailed;
+    defer poller.deinit();
+    defer poller.stop();
+
+    // The reader's buffer of this thread; a connection's own belongs to the poller.
+    var scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer scratch.deinit(adapter.allocator);
     var served: usize = 0;
-    while (options.max_requests == null or served < options.max_requests.?) {
-        // Portable graceful shutdown: block on the listener *and* the
-        // shutdown self-pipe so a SIGINT/SIGTERM wakes `accept` promptly
-        // instead of waiting for the next connection. `std.posix.poll`
-        // retries `EINTR` internally, so a signal delivered to this
-        // thread simply re-enters `poll` and then observes the readable
-        // pipe / atomic flag. Guarded to non-Windows because
-        // `std.posix.poll` is a compile error on Windows (and the waker
-        // is always null there). (#918)
-        if (comptime builtin.os.tag != .windows) {
-            if (http_shutdown.waker) |w| {
-                if (http_shutdown.requested.load(.acquire)) break;
-                var pfds = [_]std.posix.pollfd{
-                    .{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
-                    .{ .fd = w.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
-                };
-                _ = std.posix.poll(&pfds, -1) catch break;
-                if (http_shutdown.requested.load(.acquire)) break;
-                if (pfds[1].revents != 0) break;
-                if (pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
-                    return error.AcceptFailed;
-                }
-                if (pfds[0].revents & std.posix.POLL.IN == 0) continue;
-            }
-        }
-        const accepted = server.accept(io) catch return error.AcceptFailed;
-        {
-            var unread = true;
-            defer http_close.close(io, accepted, unread, .{});
-            unread = if (dispatch_p3)
-                serveOneHttpConnectionP3(adapter, served_instance.inst, handler_name, accepted, options.tls_config)
-            else
-                serveOneHttpConnectionWithTls(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
-        }
+    while (poller.next()) |conn| {
+        poller.finish(conn, serveTurn(adapter, served_instance.inst, handler_name, dispatch_p3, conn, &scratch, options.tls_config));
         // Until there is a new instance, every request is answered with an error.
         if (served_instance.inst.hasTrapped()) {
             if (HttpInstance.init(component, adapter, options, opts)) |fresh| {
@@ -179,7 +163,52 @@ pub fn serveLoadedHttpComponent(
             } else |err| std.log.warn("cannot replace the trapped component instance: {s}", .{@errorName(err)});
         }
         served += 1;
+        if (options.max_requests) |max| if (served >= max) break;
     }
+}
+
+/// Serve the next request of `conn`, or with TLS the whole connection.
+/// `scratch` holds what the reader reads, so that this thread allocates and
+/// frees its blocks itself.
+fn serveTurn(
+    adapter: *WasiCliAdapter,
+    inst: *ComponentInstance,
+    handler_name: []const u8,
+    p3: bool,
+    conn: *http_poller.Conn,
+    scratch: *std.ArrayListUnmanaged(u8),
+    tls_config: ?*HttpsTlsConfig,
+) http_poller.End {
+    if (tls_config != null) {
+        const unread = if (p3)
+            serveOneHttpConnectionP3(adapter, inst, handler_name, conn.stream, tls_config)
+        else
+            serveOneHttpConnectionWithTls(adapter, inst, handler_name, conn.stream, tls_config);
+        return if (unread) .close_unread else .close;
+    }
+    var interrupt_ctx = HttpAcceptedInterruptContext{ .stream = conn.stream, .io = std.Io.Threaded.global_single_threaded.io() };
+    const interrupt = HttpConnectionInterrupt{ .context = &interrupt_ctx, .callback = &interruptAcceptedHttpConnection };
+    var input = streams.InputStream.fromTcpStream(conn.stream.socket.handle);
+    input.read_timeout_ms = adapter_mod.http_p3_keep_alive_idle_ms;
+    var output = streams.OutputStream.toTcpStream(conn.stream.socket.handle);
+    scratch.clearRetainingCapacity();
+    scratch.appendSlice(adapter.allocator, conn.pending()) catch return .close_unread;
+    conn.buf.clearRetainingCapacity();
+    conn.pos = 0;
+    var reader: WasiCliAdapter.BufferedLineReader = .{
+        .allocator = adapter.allocator,
+        .stream = &input,
+        .buf = scratch.*,
+        .preface_checked = conn.requests != 0,
+    };
+    const keep = adapter.serveHttpTurn(inst, handler_name, p3, &reader, &output, interrupt);
+    scratch.* = reader.buf;
+    conn.requests += 1;
+    const end: http_poller.End = if (keep) .keep else if (reader.unread()) .close_unread else .close;
+    // Bytes of the next requests go back to the connection.
+    if (keep) conn.buf.appendSlice(adapter.allocator, reader.buf.items[reader.pos..]) catch return .close_unread;
+    if (scratch.capacity > 256 * 1024) scratch.clearAndFree(adapter.allocator);
+    return end;
 }
 
 pub fn serveOneHttpConnection(
@@ -217,6 +246,8 @@ pub fn serveOneHttpConnectionWithTls(
         tconn.handshake(accepted, cfg) catch return unread;
         defer tconn.conn.close() catch {};
         var input = streams.InputStream.fromTlsConn(&tconn.conn);
+        input.read_timeout_ms = adapter_mod.http_p3_keep_alive_idle_ms;
+        input.tls_fd = accepted.socket.handle;
         var output = streams.OutputStream.toTlsConn(&tconn.conn);
         adapter.serveOneHttpConnectionStreamInterruptible(
             inst,
@@ -230,6 +261,7 @@ pub fn serveOneHttpConnectionWithTls(
     }
 
     var input = streams.InputStream.fromTcpStream(accepted.socket.handle);
+    input.read_timeout_ms = adapter_mod.http_p3_keep_alive_idle_ms;
     var output = streams.OutputStream.toTcpStream(accepted.socket.handle);
     adapter.serveOneHttpConnectionStreamInterruptible(
         inst,

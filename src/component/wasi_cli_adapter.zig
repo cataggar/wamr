@@ -5007,7 +5007,7 @@ const http_live_response_wait_ns: i64 = 10 * std.time.ns_per_ms;
 ///
 /// `waitAndJoin`'s stall budget needs a *byte-granular* liveness signal
 /// for the socket. `transmitted_bytes` only advances once a whole
-/// `writeBodyChunk` (up to `http_live_response_buffer_bytes`) has been
+/// body chunk (up to `http_live_response_buffer_bytes`) has been
 /// accepted, so a client that reads slower than one 64 KiB chunk per
 /// budget would be truncated even though it is making steady progress.
 /// Splitting each wire write into slices this size and counting every
@@ -6121,6 +6121,8 @@ const InboundHttpResponseSession = struct {
             .zero => 0,
             .forbidden => null,
         };
+        const connection_reusable = semantics.connection_reusable and
+            !(unknown_length and self.http_10);
         if (use_chunked) {
             try head.appendSlice(
                 self.allocator,
@@ -6135,7 +6137,10 @@ const InboundHttpResponseSession = struct {
         }
         try head.appendSlice(
             self.allocator,
-            "Connection: close\r\n\r\n",
+            if (self.keep_alive and connection_reusable)
+                "Connection: keep-alive\r\n\r\n"
+            else
+                "Connection: close\r\n\r\n",
         );
 
         const owned_head = try head.toOwnedSlice(self.allocator);
@@ -6153,6 +6158,7 @@ const InboundHttpResponseSession = struct {
             return error.ResponseBodySize;
         }
         self.p2_mode = true;
+        self.response_connection_reusable = connection_reusable;
         self.response_handle = response_handle;
         self.p2_body_handle = body_handle;
         self.head_bytes = owned_head;
@@ -6886,19 +6892,29 @@ const InboundHttpResponseSession = struct {
         }
     }
 
-    fn writeBodyChunk(
-        self: *InboundHttpResponseSession,
-        bytes: []const u8,
-    ) !void {
-        if (!self.use_chunked) {
-            try self.writeWire(bytes);
-            return;
+    /// Room in front of the body bytes of a `writerMain` frame, for the head
+    /// and the size line of a chunk.
+    const frame_room = 4096;
+
+    /// The `count` body bytes at `frame[frame_room..]`, framed as a chunk if
+    /// the body is chunked, and after `head` if it fits: what leaves in one
+    /// write, so that a small response does not wait for Nagle's algorithm.
+    fn framed(self: *InboundHttpResponseSession, frame: []u8, count: usize, head: ?[]const u8) []const u8 {
+        var from: usize = frame_room;
+        var to = frame_room + count;
+        if (self.use_chunked) {
+            var size_buf: [16]u8 = undefined;
+            const size_line = std.fmt.bufPrint(&size_buf, "{x}\r\n", .{count}) catch unreachable;
+            from -= size_line.len;
+            @memcpy(frame[from..][0..size_line.len], size_line);
+            @memcpy(frame[to..][0..2], "\r\n");
+            to += 2;
         }
-        var size_buf: [32]u8 = undefined;
-        const size_line = try std.fmt.bufPrint(&size_buf, "{x}\r\n", .{bytes.len});
-        try self.writeWire(size_line);
-        try self.writeWire(bytes);
-        try self.writeWire("\r\n");
+        if (head) |bytes| {
+            from -= bytes.len;
+            @memcpy(frame[from..][0..bytes.len], bytes);
+        }
+        return frame[from..to];
     }
 
     fn failWrite(
@@ -6914,7 +6930,8 @@ const InboundHttpResponseSession = struct {
     }
 
     fn writerMain(self: *InboundHttpResponseSession) void {
-        var chunk: [http_live_response_buffer_bytes]u8 = undefined;
+        var frame: [frame_room + http_live_response_buffer_bytes + 2]u8 = undefined;
+        const chunk = frame[frame_room..][0..http_live_response_buffer_bytes];
         var head_written = false;
 
         while (self.currentTerminal() == .running) {
@@ -6932,10 +6949,21 @@ const InboundHttpResponseSession = struct {
                 const observed = self.data_epoch.load(.acquire);
                 self.mutex.unlock();
                 if (head) |bytes| {
-                    self.writeWire(bytes) catch |err| {
-                        self.failWrite(err);
-                        return;
-                    };
+                    const count = if (bytes.len + 16 <= frame_room) self.dequeue(chunk) else 0;
+                    if (count == 0) {
+                        self.writeWire(bytes) catch |err| {
+                            self.failWrite(err);
+                            return;
+                        };
+                    } else {
+                        self.writeWire(self.framed(&frame, count, bytes)) catch |err| {
+                            self.failWrite(err);
+                            return;
+                        };
+                        self.mutex.lock();
+                        self.transmitted_bytes += count;
+                        self.mutex.unlock();
+                    }
                     self.output_started.store(true, .release);
                     head_written = true;
                     continue;
@@ -6944,9 +6972,9 @@ const InboundHttpResponseSession = struct {
                 continue;
             }
 
-            const count = self.dequeue(&chunk);
+            const count = self.dequeue(chunk);
             if (count > 0) {
-                self.writeBodyChunk(chunk[0..count]) catch |err| {
+                self.writeWire(self.framed(&frame, count, null)) catch |err| {
                     self.failWrite(err);
                     return;
                 };
@@ -6965,17 +6993,17 @@ const InboundHttpResponseSession = struct {
             self.mutex.unlock();
             if (finished and trailers_ready) {
                 if (self.use_chunked) {
-                    self.writeWire("0\r\n") catch |err| {
+                    const trailer_bytes = trailers orelse "";
+                    const last = if (trailer_bytes.len + 5 <= frame.len) last: {
+                        @memcpy(frame[0..3], "0\r\n");
+                        @memcpy(frame[3..][0..trailer_bytes.len], trailer_bytes);
+                        @memcpy(frame[3 + trailer_bytes.len ..][0..2], "\r\n");
+                        break :last frame[0 .. trailer_bytes.len + 5];
+                    } else null;
+                    if (last) |bytes| self.writeWire(bytes) catch |err| {
                         self.failWrite(err);
                         return;
-                    };
-                    if (trailers) |bytes| {
-                        self.writeWire(bytes) catch |err| {
-                            self.failWrite(err);
-                            return;
-                        };
-                    }
-                    self.writeWire("\r\n") catch |err| {
+                    } else for ([_][]const u8{ "0\r\n", trailer_bytes, "\r\n" }) |bytes| self.writeWire(bytes) catch |err| {
                         self.failWrite(err);
                         return;
                     };
@@ -26011,6 +26039,10 @@ pub const WasiCliAdapter = struct {
         request_read: bool = false,
         /// The last request was HTTP/1.0, whose client cannot read a chunked body.
         http_10: bool = false,
+        /// The last request lets the connection carry another one.
+        keep_alive: bool = false,
+        /// The start of the connection was checked for the HTTP/2 preface.
+        preface_checked: bool = false,
 
         fn deinit(self: *BufferedLineReader) void {
             self.buf.deinit(self.allocator);
@@ -26018,7 +26050,7 @@ pub const WasiCliAdapter = struct {
 
         /// Whether the client sent more than the server read: a request that is not
         /// read to its end, or bytes after it.
-        fn unread(self: *const BufferedLineReader) bool {
+        pub fn unread(self: *const BufferedLineReader) bool {
             return (self.any_bytes_consumed and !self.request_read) or self.buf.items.len > self.pos;
         }
 
@@ -26248,10 +26280,16 @@ pub const WasiCliAdapter = struct {
 
         var tmp: [4096]u8 = undefined;
         while (header_end == null) {
+            // Before the first byte of a request, an end or a timeout ends an idle connection.
             const n = switch (reader.stream.read(&tmp)) {
                 .ok => |count| count,
-                .closed => return error.HttpBadRequest,
-                .err => return error.IoError,
+                .closed => return if (bytes.items.len == 0) error.HttpConnectionIdleClose else error.HttpBadRequest,
+                .err => return if (reader.stream.cause != error.ConnectionTimedOut)
+                    error.IoError
+                else if (bytes.items.len == 0)
+                    error.HttpConnectionIdleClose
+                else
+                    error.HttpRequestTimeout,
             };
             try bytes.appendSlice(self.allocator, tmp[0..n]);
             if (request_method.* == null) {
@@ -26272,7 +26310,9 @@ pub const WasiCliAdapter = struct {
         }
 
         const end = header_end.?;
-        const body_len = switch ((try httpRequestHeaderInfoFromBlock(bytes.items[0..end])).body_kind) {
+        const info = try httpRequestHeaderInfoFromBlock(bytes.items[0..end]);
+        reader.keep_alive = info.keep_alive;
+        const body_len = switch (info.body_kind) {
             .none => 0,
             .content_length => |n| n,
             .chunked => {
@@ -26294,7 +26334,7 @@ pub const WasiCliAdapter = struct {
             const n = switch (reader.stream.read(&tmp)) {
                 .ok => |count| count,
                 .closed => return error.HttpBadRequest,
-                .err => return error.IoError,
+                .err => return if (reader.stream.cause == error.ConnectionTimedOut) error.HttpRequestTimeout else error.IoError,
             };
             try bytes.appendSlice(self.allocator, tmp[0..n]);
             if (bytes.items.len > total_len) break;
@@ -29407,211 +29447,239 @@ pub const WasiCliAdapter = struct {
         defer if (unread) |out| {
             out.* = reader.unread();
         };
+        while (self.serveHttpTurn(ci, handler_name, true, &reader, output, interrupt)) reader.compact();
+    }
 
-        const is_h2 = reader.detectHttp2Preface() catch |err| {
-            if (err == error.HttpConnectionIdleClose) return;
-            if (err == error.Http2PrefaceError) {
-                self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
-                return;
-            }
-            self.writeHttpSimpleResponseForMethod(
-                output,
-                statusForRequestReadError(err),
-                "bad request\n",
-                .other,
-            ) catch {};
-            return;
-        };
-        if (is_h2) {
-            self.serveHttp2Connection(ci, handler_name, &reader, output, true, interrupt);
-            return;
-        }
-
-        while (true) {
-            var request_method: ?HttpRequestMethod = null;
-            const parsed = self.readIncomingRequestP3FromBufferedReaderWithMethod(
-                ci,
-                &reader,
-                &request_method,
-            ) catch |err| {
-                if (err == error.HttpConnectionIdleClose) {
-                    // Client closed cleanly between requests — no
-                    // response, just exit.
-                    return;
+    /// Serve the next request from `reader`, with a WASI 0.3 handler if `p3`; or the
+    /// whole connection when it starts with the HTTP/2 preface. Whether the connection
+    /// may carry another request.
+    pub fn serveHttpTurn(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        handler_name: []const u8,
+        p3: bool,
+        reader: *BufferedLineReader,
+        output: *streams.OutputStream,
+        interrupt: ?HttpConnectionInterrupt,
+    ) bool {
+        defer if (!p3) self.cleanupHttpResources();
+        if (!reader.preface_checked) {
+            reader.preface_checked = true;
+            const is_h2 = reader.detectHttp2Preface() catch |err| {
+                if (err == error.HttpConnectionIdleClose) return false;
+                if (err == error.Http2PrefaceError) {
+                    self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
+                    return false;
                 }
                 self.writeHttpSimpleResponseForMethod(
                     output,
                     statusForRequestReadError(err),
                     "bad request\n",
-                    request_method orelse .other,
+                    .other,
                 ) catch {};
-                return;
+                return false;
             };
-
-            const live_response: ?*InboundHttpResponseSession = live: {
-                const session = InboundHttpResponseSession.create(
-                    self.allocator,
-                    self,
-                    ci,
-                    output,
-                    parsed.keep_alive,
-                    parsed.request_method,
-                    interrupt,
-                    null,
-                ) catch break :live null;
-                session.http_10 = reader.http_10;
-                session.start() catch {
-                    session.destroy();
-                    break :live null;
-                };
-                break :live session;
-            };
-            var fallback_ticket = P3FallbackCancellationTicket.inert(
-                ci.allocAsyncHandle(),
-            );
-            defer fallback_ticket.release(ci);
-
-            var sb_scope: HttpRequestSandboxScope = undefined;
-            sb_scope.enter(self, ci) catch {
-                if (live_response) |session| {
-                    session.handlerFailed();
-                    session.waitAndJoin();
-                    session.destroy();
-                }
-                self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", parsed.request_method) catch {};
-                self.cleanupHttpResourcesAllVersions();
-                return;
-            };
-            defer sb_scope.finish();
-            const outcome = self.dispatchHttpHandlerP3WithLiveResponse(
-                ci,
-                handler_name,
-                parsed.request_handle,
-                live_response,
-                &fallback_ticket,
-                self.allocator,
-            ) catch {
-                const trap_resp = sb_scope.classifyTrap(503, "service unavailable\n");
-                var output_started = false;
-                var terminal: HttpLiveTerminal = .handler_error;
-                if (live_response) |session| {
-                    session.handlerFailed();
-                    session.waitAndJoin();
-                    session.propagateTerminalToGuest();
-                    output_started = session.hasOutputStarted();
-                    terminal = session.currentTerminal();
-                    session.destroy();
-                }
-                if (!output_started and terminal != .client_disconnected and
-                    terminal != .shutdown)
-                {
-                    self.writeHttpSimpleResponseForMethod(
-                        output,
-                        trap_resp.status,
-                        trap_resp.body,
-                        parsed.request_method,
-                    ) catch {};
-                }
-                cancelAllPendingAsyncOps(self, ci, null, self.allocator);
-                self.cleanupHttpResourcesAllVersions();
-                return;
-            };
-
-            if (!outcome.is_ok) {
-                const code: u16 = httpStatusFromError(outcome.payload);
-                // Errored responses always close — the error code
-                // semantics imply the connection state is suspect.
-                var output_started = false;
-                var terminal: HttpLiveTerminal = .handler_error;
-                if (live_response) |session| {
-                    session.handlerFailed();
-                    session.waitAndJoin();
-                    session.propagateTerminalToGuest();
-                    output_started = session.hasOutputStarted();
-                    terminal = session.currentTerminal();
-                    session.destroy();
-                }
-                if (!output_started and terminal != .client_disconnected and
-                    terminal != .shutdown)
-                {
-                    self.writeHttpSimpleResponseForMethod(
-                        output,
-                        code,
-                        "handler returned error\n",
-                        parsed.request_method,
-                    ) catch {};
-                }
-                cancelAllPendingAsyncOps(self, ci, null, self.allocator);
-                self.cleanupHttpResourcesAllVersions();
-                return;
+            if (is_h2) {
+                self.serveHttp2Connection(ci, handler_name, reader, output, p3, interrupt);
+                return false;
             }
+        }
+        return if (p3)
+            self.serveNextHttpRequestP3(ci, handler_name, reader, output, interrupt)
+        else
+            self.serveNextHttpRequestP2(ci, handler_name, reader, output, interrupt);
+    }
 
-            var live_terminal: HttpLiveTerminal = .fallback;
-            var live_output_started = false;
-            var live_error_status: u16 = 500;
-            var connection_reusable = parsed.keep_alive;
+    fn serveNextHttpRequestP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        handler_name: []const u8,
+        reader: *BufferedLineReader,
+        output: *streams.OutputStream,
+        interrupt: ?HttpConnectionInterrupt,
+    ) bool {
+        var request_method: ?HttpRequestMethod = null;
+        const parsed = self.readIncomingRequestP3FromBufferedReaderWithMethod(
+            ci,
+            reader,
+            &request_method,
+        ) catch |err| {
+            if (err == error.HttpConnectionIdleClose) {
+                // Client closed cleanly between requests — no
+                // response, just exit.
+                return false;
+            }
+            self.writeHttpSimpleResponseForMethod(
+                output,
+                statusForRequestReadError(err),
+                "bad request\n",
+                request_method orelse .other,
+            ) catch {};
+            return false;
+        };
+
+        const live_response: ?*InboundHttpResponseSession = live: {
+            const session = InboundHttpResponseSession.create(
+                self.allocator,
+                self,
+                ci,
+                output,
+                parsed.keep_alive,
+                parsed.request_method,
+                interrupt,
+                null,
+            ) catch break :live null;
+            session.http_10 = reader.http_10;
+            session.start() catch {
+                session.destroy();
+                break :live null;
+            };
+            break :live session;
+        };
+        var fallback_ticket = P3FallbackCancellationTicket.inert(
+            ci.allocAsyncHandle(),
+        );
+        defer fallback_ticket.release(ci);
+
+        var sb_scope: HttpRequestSandboxScope = undefined;
+        sb_scope.enter(self, ci) catch {
             if (live_response) |session| {
-                session.handlerReturned(outcome.payload);
+                session.handlerFailed();
                 session.waitAndJoin();
-                session.propagateTerminalToGuest();
-                live_terminal = session.currentTerminal();
-                live_output_started = session.hasOutputStarted();
-                live_error_status = session.responseErrorStatus();
-                connection_reusable = session.canReuseConnection();
                 session.destroy();
             }
-
-            if (live_terminal == .fallback) {
-                connection_reusable =
-                    self.writeHttpResponseP3FromHandleForMethodWithTicket(
-                        output,
-                        ci,
-                        outcome.payload,
-                        parsed.keep_alive,
-                        reader.http_10,
-                        parsed.request_method,
-                        http_live_response_completion_timeout_ns,
-                        &fallback_ticket,
-                    ) catch {
-                        self.failHttpResponseTransmission(ci, outcome.payload);
-                        cancelAllPendingAsyncOps(
-                            self,
-                            ci,
-                            null,
-                            self.allocator,
-                        );
-                        self.cleanupHttpResourcesAllVersions();
-                        return;
-                    };
-                self.succeedHttpResponseTransmission(ci, outcome.payload);
-                live_terminal = .succeeded;
-            }
-
-            if (live_terminal != .succeeded) {
-                if (live_terminal == .response_error and
-                    !live_output_started)
-                {
-                    self.writeHttpSimpleResponseForMethod(
-                        output,
-                        live_error_status,
-                        "invalid response\n",
-                        parsed.request_method,
-                    ) catch {};
-                }
-                cancelAllPendingAsyncOps(self, ci, null, self.allocator);
-                self.cleanupHttpResourcesAllVersions();
-                return;
-            }
-
-            // Per-request resource tables are owned by the handler
-            // dispatch — reset them so the next round-trip starts
-            // from clean handle tables. Streams/futures registered
-            // on the component instance persist for the connection;
-            // each request allocates fresh ones.
+            self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", parsed.request_method) catch {};
             self.cleanupHttpResourcesAllVersions();
-            if (!connection_reusable) return;
-            reader.compact();
+            return false;
+        };
+        defer sb_scope.finish();
+        const outcome = self.dispatchHttpHandlerP3WithLiveResponse(
+            ci,
+            handler_name,
+            parsed.request_handle,
+            live_response,
+            &fallback_ticket,
+            self.allocator,
+        ) catch {
+            const trap_resp = sb_scope.classifyTrap(503, "service unavailable\n");
+            var output_started = false;
+            var terminal: HttpLiveTerminal = .handler_error;
+            if (live_response) |session| {
+                session.handlerFailed();
+                session.waitAndJoin();
+                session.propagateTerminalToGuest();
+                output_started = session.hasOutputStarted();
+                terminal = session.currentTerminal();
+                session.destroy();
+            }
+            if (!output_started and terminal != .client_disconnected and
+                terminal != .shutdown)
+            {
+                self.writeHttpSimpleResponseForMethod(
+                    output,
+                    trap_resp.status,
+                    trap_resp.body,
+                    parsed.request_method,
+                ) catch {};
+            }
+            cancelAllPendingAsyncOps(self, ci, null, self.allocator);
+            self.cleanupHttpResourcesAllVersions();
+            return false;
+        };
+
+        if (!outcome.is_ok) {
+            const code: u16 = httpStatusFromError(outcome.payload);
+            // Errored responses always close — the error code
+            // semantics imply the connection state is suspect.
+            var output_started = false;
+            var terminal: HttpLiveTerminal = .handler_error;
+            if (live_response) |session| {
+                session.handlerFailed();
+                session.waitAndJoin();
+                session.propagateTerminalToGuest();
+                output_started = session.hasOutputStarted();
+                terminal = session.currentTerminal();
+                session.destroy();
+            }
+            if (!output_started and terminal != .client_disconnected and
+                terminal != .shutdown)
+            {
+                self.writeHttpSimpleResponseForMethod(
+                    output,
+                    code,
+                    "handler returned error\n",
+                    parsed.request_method,
+                ) catch {};
+            }
+            cancelAllPendingAsyncOps(self, ci, null, self.allocator);
+            self.cleanupHttpResourcesAllVersions();
+            return false;
         }
+
+        var live_terminal: HttpLiveTerminal = .fallback;
+        var live_output_started = false;
+        var live_error_status: u16 = 500;
+        var connection_reusable = parsed.keep_alive;
+        if (live_response) |session| {
+            session.handlerReturned(outcome.payload);
+            session.waitAndJoin();
+            session.propagateTerminalToGuest();
+            live_terminal = session.currentTerminal();
+            live_output_started = session.hasOutputStarted();
+            live_error_status = session.responseErrorStatus();
+            connection_reusable = session.canReuseConnection();
+            session.destroy();
+        }
+
+        if (live_terminal == .fallback) {
+            connection_reusable =
+                self.writeHttpResponseP3FromHandleForMethodWithTicket(
+                    output,
+                    ci,
+                    outcome.payload,
+                    parsed.keep_alive,
+                    reader.http_10,
+                    parsed.request_method,
+                    http_live_response_completion_timeout_ns,
+                    &fallback_ticket,
+                ) catch {
+                    self.failHttpResponseTransmission(ci, outcome.payload);
+                    cancelAllPendingAsyncOps(
+                        self,
+                        ci,
+                        null,
+                        self.allocator,
+                    );
+                    self.cleanupHttpResourcesAllVersions();
+                    return false;
+                };
+            self.succeedHttpResponseTransmission(ci, outcome.payload);
+            live_terminal = .succeeded;
+        }
+
+        if (live_terminal != .succeeded) {
+            if (live_terminal == .response_error and
+                !live_output_started)
+            {
+                self.writeHttpSimpleResponseForMethod(
+                    output,
+                    live_error_status,
+                    "invalid response\n",
+                    parsed.request_method,
+                ) catch {};
+            }
+            cancelAllPendingAsyncOps(self, ci, null, self.allocator);
+            self.cleanupHttpResourcesAllVersions();
+            return false;
+        }
+
+        // Per-request resource tables are owned by the handler
+        // dispatch — reset them so the next round-trip starts
+        // from clean handle tables. Streams/futures registered
+        // on the component instance persist for the connection;
+        // each request allocates fresh ones.
+        self.cleanupHttpResourcesAllVersions();
+        return connection_reusable;
     }
 
     pub const Http2ServerStream = struct {
@@ -31140,45 +31208,35 @@ pub const WasiCliAdapter = struct {
         interrupt: ?HttpConnectionInterrupt,
         unread: ?*bool,
     ) void {
-        defer self.cleanupHttpResources();
-
         var reader: BufferedLineReader = .{ .allocator = self.allocator, .stream = input };
         defer reader.deinit();
         defer if (unread) |out| {
             out.* = reader.unread();
         };
+        while (self.serveHttpTurn(inst, handler_name, false, &reader, output, interrupt)) reader.compact();
+    }
 
-        const is_h2 = reader.detectHttp2Preface() catch |err| {
-            if (err == error.HttpConnectionIdleClose) return;
-            if (err == error.Http2PrefaceError) {
-                self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
-                return;
-            }
-            self.writeHttpSimpleResponseForMethod(
-                output,
-                statusForRequestReadError(err),
-                "bad request\n",
-                .other,
-            ) catch {};
-            return;
-        };
-        if (is_h2) {
-            self.serveHttp2Connection(inst, handler_name, &reader, output, false, interrupt);
-            return;
-        }
-
+    fn serveNextHttpRequestP2(
+        self: *WasiCliAdapter,
+        inst: *ComponentInstance,
+        handler_name: []const u8,
+        reader: *BufferedLineReader,
+        output: *streams.OutputStream,
+        interrupt: ?HttpConnectionInterrupt,
+    ) bool {
         var parsed_method: ?HttpRequestMethod = null;
         const request_handle = self.readIncomingRequestFromBufferedReaderWithMethod(
-            &reader,
+            reader,
             &parsed_method,
         ) catch |err| {
+            if (err == error.HttpConnectionIdleClose) return false;
             self.writeHttpSimpleResponseForMethod(
                 output,
                 statusForRequestReadError(err),
                 "bad request\n",
                 parsed_method orelse .other,
             ) catch {};
-            return;
+            return false;
         };
         const request_method = parsed_method orelse .other;
         var request_method_scope = InboundHttpRequestMethodScope.bind(
@@ -31193,7 +31251,7 @@ pub const WasiCliAdapter = struct {
                 "out of memory\n",
                 request_method,
             ) catch {};
-            return;
+            return false;
         };
         outparam.* = .{};
         const outparam_handle = self.pushResponseOutparam(outparam) catch {
@@ -31204,7 +31262,7 @@ pub const WasiCliAdapter = struct {
                 "out of memory\n",
                 request_method,
             ) catch {};
-            return;
+            return false;
         };
 
         const args = [_]abi_root.InterfaceValue{
@@ -31218,7 +31276,7 @@ pub const WasiCliAdapter = struct {
                 self,
                 inst,
                 output,
-                false,
+                reader.keep_alive,
                 request_method,
                 interrupt,
                 null,
@@ -31240,7 +31298,7 @@ pub const WasiCliAdapter = struct {
                 session.destroy();
             }
             self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", request_method) catch {};
-            return;
+            return false;
         };
         defer sb_scope.finish();
         executor_root.callComponentFuncWithHostTaskContext(
@@ -31278,12 +31336,13 @@ pub const WasiCliAdapter = struct {
                 null,
                 self.allocator,
             );
-            return;
+            return false;
         };
 
         var live_terminal: HttpLiveTerminal = .fallback;
         var live_output_started = false;
         var live_error_status: u16 = 500;
+        var connection_reusable = false;
         if (live_response) |session| {
             _ = session.handlerReturnedP2(outparam_handle);
             session.waitAndJoin();
@@ -31291,9 +31350,10 @@ pub const WasiCliAdapter = struct {
             live_terminal = session.currentTerminal();
             live_output_started = session.hasOutputStarted();
             live_error_status = session.responseErrorStatus();
+            connection_reusable = session.canReuseConnection();
             session.destroy();
         }
-        if (live_terminal == .succeeded) return;
+        if (live_terminal == .succeeded) return connection_reusable;
         if (live_terminal != .fallback) {
             if (live_terminal == .response_error and !live_output_started) {
                 self.writeHttpSimpleResponseForMethod(
@@ -31309,7 +31369,7 @@ pub const WasiCliAdapter = struct {
                 null,
                 self.allocator,
             );
-            return;
+            return false;
         }
 
         self.writeHttpResponseFromOutparamForMethod(
@@ -31321,6 +31381,7 @@ pub const WasiCliAdapter = struct {
                 cancelAllPendingAsyncOps(self, inst, null, self.allocator);
             }
         };
+        return false;
     }
 
     /// Register `wasi:http/types@0.3.0-*` (#487).
@@ -36066,7 +36127,8 @@ pub fn runComponentBytesP3(
 
 pub const ServeHttpOptions = struct {
     listen_address: std.Io.net.IpAddress,
-    /// Null means serve forever. Tests can set a finite count.
+    /// Null means serve forever. Tests can set a finite count of turns: a
+    /// request, or a whole TLS or HTTP/2 connection.
     max_requests: ?usize = null,
     /// If true, write a `Listening on <ip:port>\n` line to stdout after
     /// the socket is bound — useful for ephemeral-port (`:0`) flows where
@@ -36085,6 +36147,8 @@ pub const ServeHttpOptions = struct {
     request_fuel: ?u32 = null,
     /// Per-request cooperative timeout in milliseconds (null = none).
     request_timeout_ms: ?u64 = null,
+    /// How connections wait for their requests; null is the platform's choice.
+    connection_mode: ?@import("http_poller.zig").Mode = null,
 };
 
 /// HTTPS termination configuration for the `wasi:http/handler@0.3.0`
@@ -45011,6 +45075,8 @@ test {
     _ = @import("http_close.zig");
     _ = @import("transfer_codings.zig");
     _ = @import("job_threads.zig");
+    _ = @import("run_queue.zig");
+    _ = @import("http_poller.zig");
 }
 
 test "filesystem #571: kernel-errno → 0.3 variant — absolute path is not-permitted" {
@@ -52972,33 +53038,46 @@ const LiveHttpTestSink = struct {
 
     fn write(ctx_opaque: ?*anyopaque, data: []const u8) streams.StreamResult {
         const self: *LiveHttpTestSink = @ptrCast(@alignCast(ctx_opaque.?));
-        const is_head = std.mem.startsWith(u8, data, "HTTP/1.1 ");
-        if (is_head) self.head_seen.store(true, .release);
-        const is_body = self.head_seen.load(.acquire) and !is_head;
+        if (std.mem.startsWith(u8, data, "HTTP/1.1 ")) {
+            self.head_seen.store(true, .release);
+            // The first body bytes can come in the same write as the head.
+            const end = if (std.mem.indexOf(u8, data, "\r\n\r\n")) |at| at + 4 else data.len;
+            const head = self.record(data[0..end]);
+            if (head != .ok or end == data.len) return head;
+            return switch (self.writeBody(data[end..])) {
+                .ok => .{ .ok = data.len },
+                else => |failed| failed,
+            };
+        }
+        if (!self.head_seen.load(.acquire)) return self.record(data);
+        return self.writeBody(data);
+    }
 
-        if (is_body) {
-            switch (self.failure) {
-                .none => {},
-                .closed => return .{ .closed = {} },
-                .io_error => return .{ .err = .io_error },
-            }
-            if (self.block_body) {
-                self.blocked.store(true, .release);
-                while (!self.release.load(.acquire)) platform.usleep(100);
-            }
-            if (self.slow_body_us != 0) platform.usleep(self.slow_body_us);
-            if (std.mem.indexOf(u8, data, "first") != null) {
-                self.first_seen.store(true, .release);
-                const returned = if (self.handler_returned) |flag|
-                    flag.load(.acquire)
-                else
-                    false;
-                if (!returned) {
-                    self.first_before_handler_return.store(true, .release);
-                }
+    fn writeBody(self: *LiveHttpTestSink, data: []const u8) streams.StreamResult {
+        switch (self.failure) {
+            .none => {},
+            .closed => return .{ .closed = {} },
+            .io_error => return .{ .err = .io_error },
+        }
+        if (self.block_body) {
+            self.blocked.store(true, .release);
+            while (!self.release.load(.acquire)) platform.usleep(100);
+        }
+        if (self.slow_body_us != 0) platform.usleep(self.slow_body_us);
+        if (std.mem.indexOf(u8, data, "first") != null) {
+            self.first_seen.store(true, .release);
+            const returned = if (self.handler_returned) |flag|
+                flag.load(.acquire)
+            else
+                false;
+            if (!returned) {
+                self.first_before_handler_return.store(true, .release);
             }
         }
+        return self.record(data);
+    }
 
+    fn record(self: *LiveHttpTestSink, data: []const u8) streams.StreamResult {
         if (!self.discard) {
             self.mutex.lock();
             defer self.mutex.unlock();

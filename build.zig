@@ -2987,7 +2987,17 @@ pub fn build(b: *std.Build) void {
     }
     const run_serve_p3_tests = b.addRunArtifact(b.addTest(.{ .root_module = serve_p3_module }));
     test_step.dependOn(&run_serve_p3_tests.step);
-    b.step("test-serve-p3", "Run `wamr serve` tests with WASI P3 and 0.2 handlers").dependOn(&run_serve_p3_tests.step);
+    const serve_poller_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/serve_poller_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    serve_poller_module.addImport("wamr", lib_module);
+    const run_serve_poller_tests = b.addRunArtifact(b.addTest(.{ .root_module = serve_poller_module }));
+    test_step.dependOn(&run_serve_poller_tests.step);
+    const test_serve_p3_step = b.step("test-serve-p3", "Run `wamr serve` tests with WASI P3 and 0.2 handlers, and of its connections");
+    test_serve_p3_step.dependOn(&run_serve_p3_tests.step);
+    test_serve_p3_step.dependOn(&run_serve_poller_tests.step);
 
     // WASI v0.3.3 cumulative component conformance suite (map<K, V>,
     // implements/@external-id, wasi:http/filter@0.3.3, wasi:clocks/timezone@0.3.3,

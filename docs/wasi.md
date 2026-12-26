@@ -364,6 +364,34 @@ component `http-service.wasm` of wasi-testsuite, `serve` listens after 32 ms and
 sends its first response 1 ms later (x86_64, EPYC 7763). With lazy JIT it took
 72 ms and another 58 ms. `--cache` shortens later starts to 13 ms.
 
+#### Connections on the serve path
+
+A connection that waits for its next request does not hold the server. One thread
+accepts connections and reads request heads without blocking; a connection whose
+head is complete goes into a queue, and the thread that runs the component serves
+its request and gives the connection back. So a client that is idle, slow, or sends
+half a request holds only its own connection. Connections stay open for further
+requests (keep-alive) with WASI 0.2 and WASI 0.3 handlers, as with `wasmtime serve`.
+
+- A connection without a new byte for 5 s ends; if it had sent part of a request,
+  it gets `408 Request Timeout` first. A request head must be complete 30 s after its
+  first byte, however slowly it comes.
+- At most 1000 connections are open (as `wasmtime serve`); further clients wait in
+  the kernel's backlog, as they do while the process has no file descriptor left
+  (the server then tries again after 100 ms). Half-read heads take at most 16 MiB
+  together; above that the head that has taken longest loses its connection.
+- HTTPS and HTTP/2 connections are served from start to end by the thread that runs
+  the component, as before: one slow client of these kinds still makes the others
+  wait, within the time limits of its reads. The same holds for a request body that
+  comes slowly, since that thread reads it.
+- On Windows the standard library offers no `poll` for its sockets, so every
+  connection has a thread of its own that reads its heads, up to the same limit of
+  1000. There is no time limit for a head on Windows: an idle client, or one that
+  sends half a request, keeps its connection and its thread until it closes them,
+  and a request body that stops holds the thread that runs the component.
+  The 16 MiB for half-read heads hold there as well; the connection whose bytes go
+  above it ends.
+
 #### Client-disconnect handling on the serve path (A8)
 
 `wamr serve` now distinguishes a client hanging up from a server-side
