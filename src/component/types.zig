@@ -954,6 +954,10 @@ pub const Component = struct {
     component_indexspace: []const ?ComponentRef = &.{},
     /// The core module index space, built the same way.
     core_module_indexspace: []const ?CoreModule = &.{},
+    /// Contributors to the component function index space in binary order.
+    /// Empty if the component was constructed without a loader; then
+    /// `indexspace.resolveCompFunc` counts imports, aliases and lifts in turn.
+    comp_func_indexspace: []const CompFuncContributor = &.{},
 
     /// The component that `instantiate` of index `idx` instantiates.
     pub fn componentAt(self: *const Component, idx: u32) ?ComponentRef {
@@ -983,6 +987,16 @@ pub const CoreFuncContributor = union(enum) {
     canon: u32,
     /// Index into `component.aliases`.
     alias: u32,
+};
+
+/// A single contributor to the component function index space.
+pub const CompFuncContributor = union(enum) {
+    /// Index into `component.imports` (a `.func` import).
+    import: u32,
+    /// Index into `component.aliases` (an instance export of sort `.func`).
+    alias: u32,
+    /// Index into `component.canons` (a `.lift`).
+    lift: u32,
 };
 
 /// A single contributor to the component-instance index space, in the

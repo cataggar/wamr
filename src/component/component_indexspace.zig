@@ -1,4 +1,5 @@
-//! The component and core module index spaces of a component.
+//! The component, core module and component function index spaces of a
+//! component.
 //!
 //! Definitions, imports, aliases and exports add to them in binary order. An
 //! outer alias names a component or core module of an enclosing component; it
@@ -34,13 +35,15 @@ pub const Nested = struct {
     }
 };
 
-/// Collects both index spaces of one component during loading. An import, or an
-/// alias of an instance export, is null: there is nothing here to instantiate.
+/// Collects the index spaces of one component during loading. An import of a
+/// component or core module, or an alias of an instance export, is null: there
+/// is nothing here to instantiate.
 pub const Builder = struct {
     components: std.ArrayListUnmanaged(*ctypes.Component) = .empty,
     core_modules: std.ArrayListUnmanaged(ctypes.CoreModule) = .empty,
     component_indexspace: std.ArrayListUnmanaged(?ctypes.ComponentRef) = .empty,
     core_module_indexspace: std.ArrayListUnmanaged(?ctypes.CoreModule) = .empty,
+    comp_funcs: std.ArrayListUnmanaged(ctypes.CompFuncContributor) = .empty,
 
     pub fn defineComponent(self: *Builder, allocator: std.mem.Allocator, child: *ctypes.Component) Error!void {
         try self.components.append(allocator, child);
@@ -66,9 +69,13 @@ pub const Builder = struct {
         };
     }
 
-    pub fn alias(self: *Builder, allocator: std.mem.Allocator, a: ctypes.Alias, outer: ?*const Scope) Error!void {
+    /// `index` is the place of `a` in the aliases of the component.
+    pub fn alias(self: *Builder, allocator: std.mem.Allocator, a: ctypes.Alias, index: u32, outer: ?*const Scope) Error!void {
         switch (a) {
-            .instance_export => |ie| try self.addUnknown(allocator, ie.sort),
+            .instance_export => |ie| {
+                if (ie.sort == .func) try self.comp_funcs.append(allocator, .{ .alias = index });
+                try self.addUnknown(allocator, ie.sort);
+            },
             .outer => |o| {
                 if (o.sort != .component and !isCoreModule(o.sort)) return;
                 var target = self.scope(outer);
@@ -87,19 +94,29 @@ pub const Builder = struct {
         }
     }
 
-    pub fn import(self: *Builder, allocator: std.mem.Allocator, desc: ctypes.ExternDesc) Error!void {
+    pub fn import(self: *Builder, allocator: std.mem.Allocator, desc: ctypes.ExternDesc, index: u32) Error!void {
         switch (desc) {
+            .func => try self.comp_funcs.append(allocator, .{ .import = index }),
             .component => try self.addUnknown(allocator, .component),
             .module => try self.addUnknown(allocator, .{ .core = .module }),
             else => {},
         }
     }
 
+    /// `canon` is the place of a `canon lift` in the canons of the component.
+    pub fn lift(self: *Builder, allocator: std.mem.Allocator, canon: u32) Error!void {
+        try self.comp_funcs.append(allocator, .{ .lift = canon });
+    }
+
     /// A top-level export adds an index for what it exports.
     pub fn exportItem(self: *Builder, allocator: std.mem.Allocator, sort_idx: ?ctypes.SortIdx) Error!void {
         const si = sort_idx orelse return;
         // Copy before `append` moves the items.
-        if (si.sort == .component) {
+        if (si.sort == .func) {
+            if (si.idx >= self.comp_funcs.items.len) return error.InvalidEncoding;
+            const exported = self.comp_funcs.items[si.idx];
+            try self.comp_funcs.append(allocator, exported);
+        } else if (si.sort == .component) {
             if (si.idx >= self.component_indexspace.items.len) return error.InvalidEncoding;
             const exported = self.component_indexspace.items[si.idx];
             try self.component_indexspace.append(allocator, exported);

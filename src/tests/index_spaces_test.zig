@@ -24,6 +24,18 @@ test "a component that only an outer alias instantiates runs its start function"
     }
 }
 
+test "exports of functions add indices, and lifts and aliases count in binary order" {
+    for (component_fixture.all_modes) |mode| {
+        errdefer std.debug.print("mode {s}\n", .{mode.name});
+        var fixture = try component_fixture.Fixture.init(@embedFile("index_spaces_func-exports"), mode);
+        defer fixture.deinit();
+        for ([_][]const u8{ "lift-before-alias/f", "after-export/f", "export-of-export/f", "shim/f", "direct", "exported", "exported-again" }) |name| {
+            errdefer std.debug.print("export {s}\n", .{name});
+            try std.testing.expectEqual(7, try fixture.call(name));
+        }
+    }
+}
+
 test "the index spaces of components and core modules" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -77,6 +89,7 @@ test "an alias or export of an index that does not exist is refused" {
         &.{ 0x06, 0x06, 0x01, 0x00, 0x11, 0x02, 0x00, 0x00 }, // (alias outer 0 0 (core module))
         &.{ 0x0b, 0x07, 0x01, 0x00, 0x01, 'a', 0x04, 0x00, 0x00 }, // (export "a" (component 0))
         &.{ 0x0b, 0x08, 0x01, 0x00, 0x01, 'a', 0x00, 0x11, 0x00, 0x00 }, // (export "a" (core module 0))
+        &.{ 0x0b, 0x07, 0x01, 0x00, 0x01, 'a', 0x01, 0x00, 0x00 }, // (export "a" (func 0))
     };
     for (sections) |section| {
         const bytes = try std.mem.concat(arena.allocator(), u8, &.{ &.{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 }, section });

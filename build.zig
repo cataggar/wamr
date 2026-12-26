@@ -2951,7 +2951,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     index_spaces_module.addImport("wamr", lib_module);
-    for ([_][]const u8{ "outer-alias", "outer-alias-start", "outer-alias-types" }) |name| {
+    for ([_][]const u8{ "outer-alias", "outer-alias-start", "outer-alias-types", "func-exports" }) |name| {
         index_spaces_module.addAnonymousImport(b.fmt("index_spaces_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/index-spaces/{s}.wasm", .{name})),
         });

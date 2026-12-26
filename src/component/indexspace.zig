@@ -5,17 +5,15 @@
 //! contributed to by a specific subset of declaration kinds, and entries
 //! are appended in declaration order as the binary is walked.
 //!
-//! Phase 1A's loader stores declarations in *separate per-section arrays*
-//! (`component.imports`, `component.aliases`, `component.canons`, …)
-//! rather than the original mixed-section ordering. We assume the canonical
-//! section order produced by both `wasm-tools` and `wit-bindgen`:
+//! The loader stores declarations in *separate per-section arrays*
+//! (`component.imports`, `component.aliases`, `component.canons`, …), and
+//! records the binary order of the contributors for the core-func,
+//! component-instance and component-func index spaces, where sections
+//! interleave in real components. For the other index spaces, and for
+//! components built without the loader, we assume the canonical section
+//! order produced by both `wasm-tools` and `wit-bindgen`:
 //!
 //!   imports → instances → aliases → canons (… → exports)
-//!
-//! That assumption is sufficient for every component we currently care
-//! about (hand-authored Phase 2B fixtures *and* `stdio-echo.wasm` from
-//! `cargo build --target wasm32-wasip2`). A future slice can replace this
-//! with binary-decl-order tagging if non-canonical layouts ever appear.
 //!
 //! The resolvers in this module are pure functions over the parsed
 //! `Component` AST — they don't touch a `ComponentInstance`, allowing them
@@ -26,14 +24,17 @@ const ctypes = @import("types.zig");
 
 // ── Component-func index space ────────────────────────────────────────────
 //
-// Contributors, in section order:
-//   1. `import` decls of kind `.func` (top-level component func imports —
-//      rare in real components but used by hand-authored fixtures).
-//   2. `alias` decls with `sort = .func` (member aliases of imported or
-//      local component instances — every wit-bindgen-generated component
-//      uses this to surface WASI member funcs).
-//   3. `canon.lift` entries (the only contributor that produces *callable*
-//      component funcs from core funcs).
+// Contributors, in binary order (`Component.comp_func_indexspace`):
+//   - `import` decls of kind `.func`.
+//   - `alias` decls with `sort = .func` (member aliases of imported or
+//     local component instances — every wit-bindgen-generated component
+//     uses this to surface WASI member funcs).
+//   - `canon.lift` entries (the only contributor that produces *callable*
+//     component funcs from core funcs).
+//   - top-level `export` decls of sort `.func`, which copy the entry of the
+//     index they export.
+// Without that list (hand-authored fixtures), imports, aliases and lifts are
+// counted in turn.
 
 pub const CompFuncRef = union(enum) {
     /// Top-level `import (… (func type_idx))` — index into `component.imports`.
@@ -48,6 +49,14 @@ pub const CompFuncRef = union(enum) {
 };
 
 pub fn resolveCompFunc(component: *const ctypes.Component, idx: u32) ?CompFuncRef {
+    if (component.comp_func_indexspace.len > 0) {
+        if (idx >= component.comp_func_indexspace.len) return null;
+        return switch (component.comp_func_indexspace[idx]) {
+            .import => |i| .{ .imported = i },
+            .alias => |i| .{ .aliased = i },
+            .lift => |i| .{ .lifted = i },
+        };
+    }
     var n: u32 = 0;
     for (component.imports, 0..) |imp, i| {
         if (imp.desc != .func) continue;

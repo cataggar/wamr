@@ -229,7 +229,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const a = try parseAlias(&reader);
                     const local_idx: u32 = @intCast(aliases.items.len);
                     try aliases.append(allocator, a);
-                    try spaces.alias(allocator, a, outer);
+                    try spaces.alias(allocator, a, local_idx, outer);
                     // Aliases of sort .type contribute a slot to the
                     // type indexspace (target unresolved here → null).
                     const sort: ctypes.Sort = switch (a) {
@@ -274,8 +274,8 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const local_idx: u32 = @intCast(canons.items.len);
                     const c = try parseCanon(&reader, allocator);
                     try canons.append(allocator, c);
-                    // Every canon kind except `.lift` contributes a slot
-                    // to the core-func indexspace.
+                    // `.lift` adds a component function, every other kind
+                    // a core function.
                     const contributes = switch (c) {
                         .lower,
                         .resource_drop,
@@ -289,7 +289,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                         => true,
                         .lift => false,
                     };
-                    if (contributes) try core_func_indexspace.append(allocator, .{ .canon = local_idx });
+                    if (contributes) try core_func_indexspace.append(allocator, .{ .canon = local_idx }) else try spaces.lift(allocator, local_idx);
                 }
             },
             .start => {
@@ -302,7 +302,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const local_idx: u32 = @intCast(imports.items.len);
                     const imp = try parseImport(&reader, allocator);
                     try imports.append(allocator, imp);
-                    try spaces.import(allocator, imp.desc);
+                    try spaces.import(allocator, imp.desc, local_idx);
                     if (imp.desc == .type) {
                         try type_indexspace.append(allocator, null);
                         try sources.types.append(allocator, .{ .import = local_idx });
@@ -367,6 +367,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
         .components = try spaces.components.toOwnedSlice(allocator),
         .component_indexspace = try spaces.component_indexspace.toOwnedSlice(allocator),
         .core_module_indexspace = try spaces.core_module_indexspace.toOwnedSlice(allocator),
+        .comp_func_indexspace = try spaces.comp_funcs.toOwnedSlice(allocator),
         .instances = try instances.toOwnedSlice(allocator),
         .aliases = try aliases.toOwnedSlice(allocator),
         .types = try type_defs.toOwnedSlice(allocator),
