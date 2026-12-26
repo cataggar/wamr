@@ -1,6 +1,7 @@
 //! Opens a `wamr run` input once and preserves streaming inputs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const wamr = @import("wamr");
 const aot_file_loader = wamr.aot_file_loader;
 const anonymous_memory = wamr.anonymous_memory;
@@ -15,17 +16,28 @@ pub const Bytes = struct {
     digest: ?[piece_digest.digest_length]u8 = null,
     mapping: ?anonymous_memory.Mapping = null,
 
-    fn init(allocator: std.mem.Allocator, len: usize) error{OutOfMemory}!Bytes {
+    pub fn init(allocator: std.mem.Allocator, len: usize) error{OutOfMemory}!Bytes {
         if (try anonymous_memory.mapHugeWritable(len)) |mapping|
             return .{ .data = mapping.bytes(), .mapping = mapping };
         return .{ .data = allocator.alloc(u8, len) catch return error.OutOfMemory };
     }
 
-    fn deinit(self: *Bytes, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Bytes, allocator: std.mem.Allocator) void {
         if (self.mapping) |mapping|
             mapping.deinit()
         else
             allocator.free(self.data);
+        self.* = undefined;
+    }
+};
+
+pub const PendingComponent = struct {
+    io: std.Io,
+    file: std.Io.File,
+    stat: std.Io.File.Stat,
+
+    pub fn deinit(self: *PendingComponent) void {
+        self.file.close(self.io);
         self.* = undefined;
     }
 };
@@ -47,6 +59,31 @@ pub const Options = struct {
     hash_regular: bool = false,
     worker_limit: usize = regular_file_workers,
 };
+
+/// The component at `path`, opened, or null if it is something else. Only a regular file is
+/// opened: opening and closing a pipe would take the input from the reader that comes after.
+pub fn openPendingComponent(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) !?PendingComponent {
+    const path_stat = dir.statFile(io, path, .{}) catch return null;
+    if (path_stat.kind != .file) return null;
+    const file = dir.openFile(io, path, .{}) catch return null;
+    var keep_file = false;
+    defer if (!keep_file) file.close(io);
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file or stat.size < 8 or stat.size > max_input_bytes)
+        return null;
+    var prefix: [8]u8 = undefined;
+    const got = file.readPositionalAll(io, &prefix, 0) catch return null;
+    if (got != prefix.len or
+        std.mem.readInt(u32, prefix[0..4], .little) != wamr.types.wasm_magic or
+        std.mem.readInt(u32, prefix[4..8], .little) != wamr.types.component_version)
+        return null;
+    keep_file = true;
+    return .{ .io = io, .file = file, .stat = stat };
+}
 
 fn readToEnd(
     io: std.Io,
@@ -205,3 +242,18 @@ test "failed underreported reread leaves the original bytes owned" {
     );
     try std.testing.expectEqual(@as(u8, 0xa5), old.data[0]);
 }
+
+test "a pipe is not opened to look for a component" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        if (linux.errno(linux.mknodat(tmp.dir.handle, "input", linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
+            return error.SkipZigTest;
+    } else if (mkfifoat(tmp.dir.handle, "input", 0o600) != 0) return error.SkipZigTest;
+    // Nobody writes to it, so opening it would not return.
+    try std.testing.expectEqual(null, try openPendingComponent(std.testing.io, tmp.dir, "input"));
+}
+
+extern "c" fn mkfifoat(fd: c_int, path: [*:0]const u8, mode: std.c.mode_t) c_int;
