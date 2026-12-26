@@ -32,13 +32,26 @@
   (core module $N
     (import "m" "exported" (func $exported (result i32)))
     (func (export "sibling") (result i32) (call $exported)))
+  ;; $P stores a function of $O into the table of $O.
+  (core module $O
+    (table (export "table") 1 funcref)
+    (func (export "seven") (result i32) (i32.const 7)))
+  (core module $P
+    (import "o" "seven" (func $seven (result i32)))
+    (import "o" "table" (table 1 funcref))
+    (type $i32 (func (result i32)))
+    (elem (i32.const 0) func $seven)
+    (func (export "shared table") (result i32) (call_indirect (type $i32) (i32.const 0))))
   (core instance $m (instantiate $M))
   (core instance $n (instantiate $N (with "m" (instance $m))))
   (core instance $second (instantiate $M))
+  (core instance $o (instantiate $O))
+  (core instance $p (instantiate $P (with "o" (instance $o))))
   (func (export "table") (result u32) (canon lift (core func $m "table")))
   (func (export "second-table") (result u32) (canon lift (core func $m "second table")))
   (func (export "segment") (result u32) (canon lift (core func $m "segment")))
   (func (export "code") (result u32) (canon lift (core func $m "code")))
   (func (export "global") (result u32) (canon lift (core func $m "global")))
   (func (export "sibling") (result u32) (canon lift (core func $n "sibling")))
+  (func (export "shared-table") (result u32) (canon lift (core func $p "shared table")))
   (func (export "second-instance") (result u32) (canon lift (core func $second "table"))))

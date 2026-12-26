@@ -4055,6 +4055,7 @@ pub fn getFuncAddr(inst: *const AotInstance, func_idx: u32) ?[*]const u8 {
 }
 
 pub fn ensureContextThunks(inst: *AotInstance) RuntimeError!void {
+    if (comptime config.lazy_jit) try function_refs.compileDeferredEscaping(inst, resolveDynamicLocalAddr);
     function_refs.ensureContextThunks(
         inst,
         buildPtrToSig,

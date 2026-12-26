@@ -113,6 +113,23 @@ pub fn buildPtrToSig(inst: anytype) error{OutOfMemory}!void {
     inst.ptr_to_sig = entries;
 }
 
+/// A context thunk jumps to the function pointer. The lazy JIT gives a deferred function that only
+/// calls from outside reach (no stub, no trampoline) no code, so it is compiled before its thunk.
+pub fn compileDeferredEscaping(inst: anytype, comptime compile: anytype) !void {
+    if (inst.context_thunk_pool != null or inst.lazy_jit.slot_states.len == 0) return;
+    const module = inst.module;
+    const indices = try escapingLocalFunctions(module, inst.allocator);
+    defer if (indices.len > 0) inst.allocator.free(indices);
+    for (indices) |func_idx| {
+        const local = func_idx - module.import_function_count;
+        if (inst.lazy_jit.slotState(local) != .pending) continue;
+        if (local < inst.lazy_jit.trampolines.len and inst.lazy_jit.trampolines[local] != 0) continue;
+        // A stub has code; a function without code starts where the next one does.
+        if (local + 1 < module.func_count and module.func_offsets[local] != module.func_offsets[local + 1]) continue;
+        _ = try compile(inst, func_idx);
+    }
+}
+
 pub fn ensureContextThunks(
     inst: anytype,
     comptime build_ptr_to_sig: anytype,
