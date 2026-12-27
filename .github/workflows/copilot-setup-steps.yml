@@ -66,10 +66,11 @@ jobs:
           zig build
           zig build -Doptimize=safe
 
+      # The whole test suite takes too long for the limit of this job; ci.yml runs it.
       - name: Smoke test
         continue-on-error: true
         run: |
-          zig build test
+          zig build test-cli-sandbox
           if [ -d tests/spec-json ]; then
             ./zig-out/bin/spec-test-runner tests/spec-json 2>&1 | tail -6 || true
           fi
