@@ -793,8 +793,8 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     try testing.expectEqual(@as(u8, 1), old_result.exit_code);
     const expected_old = try std.fmt.allocPrint(
         testing.allocator,
-        "Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n",
-        .{wamr.types.aot_version},
+        "Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of wamrc\n",
+        .{ wamr.types.aot_version, wamr.types.aot_indexed_memory_version },
     );
     defer testing.allocator.free(expected_old);
     try testing.expectEqualStrings(expected_old, old_result.stderr);

@@ -25,6 +25,25 @@ test "deadStoreElimination: same-key store followed by store removes earlier" {
     try std.testing.expectEqual(before - 1, block.instructions.items.len);
 }
 
+test "deadStoreElimination: a store to another memory keeps the earlier store" {
+    const allocator = std.testing.allocator;
+    var func = ir.IrFunction.init(allocator, 0, 0, 0);
+    defer func.deinit();
+    const b0 = try func.newBlock();
+    const block = func.getBlock(b0);
+
+    const v_base = func.newVReg();
+    const v1 = func.newVReg();
+    try block.append(.{ .op = .{ .iconst_32 = 0 }, .dest = v_base, .type = .i32 });
+    try block.append(.{ .op = .{ .iconst_32 = 11 }, .dest = v1, .type = .i32 });
+    try block.append(.{ .op = .{ .store = .{ .base = v_base, .offset = 0, .size = 4, .val = v1 } } });
+    try block.append(.{ .op = .{ .store = .{ .base = v_base, .offset = 0, .size = 4, .val = v1, .memory_idx = 1 } } });
+    try block.append(.{ .op = .{ .ret = null } });
+
+    try std.testing.expect(!try deadStoreElimination(&func, allocator));
+    try std.testing.expectEqual(@as(usize, 5), block.instructions.items.len);
+}
+
 test "deadStoreElimination: store followed by load preserves the store" {
     const allocator = std.testing.allocator;
     var func = ir.IrFunction.init(allocator, 0, 0, 0);

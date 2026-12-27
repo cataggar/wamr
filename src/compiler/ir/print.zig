@@ -183,8 +183,11 @@ fn formatPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
         .trunc_sat_f32_u,
         .trunc_sat_f64_s,
         .trunc_sat_f64_u,
-        .memory_grow,
         => |v| try w.print(" v{d}", .{v}),
+        .memory_grow => |m| {
+            try w.print(" v{d}", .{m.pages});
+            if (m.memory_idx != 0) try w.print(", memory[{d}]", .{m.memory_idx});
+        },
 
         // Locals / globals
         .local_get => |idx| try w.print(" local[{d}]", .{idx}),
@@ -195,12 +198,14 @@ fn formatPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
         // Memory
         .load => |ld| {
             try w.print(" base=v{d}, offset={d}, size={d}", .{ ld.base, ld.offset, ld.size });
+            if (ld.memory_idx != 0) try w.print(", memory[{d}]", .{ld.memory_idx});
             if (ld.sign_extend) try w.writeAll(", sext");
             if (ld.bounds_known) try w.writeAll(", bounds_known");
             if (ld.checked_end != 0) try w.print(", checked_end={d}", .{ld.checked_end});
         },
         .store => |st| {
             try w.print(" base=v{d}, offset={d}, size={d}, val=v{d}", .{ st.base, st.offset, st.size, st.val });
+            if (st.memory_idx != 0) try w.print(", memory[{d}]", .{st.memory_idx});
             if (st.bounds_known) try w.writeAll(", bounds_known");
             if (st.checked_end != 0) try w.print(", checked_end={d}", .{st.checked_end});
         },
@@ -292,11 +297,11 @@ fn formatPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
         .atomic_wait => |a| try w.print(" base=v{d}, offset={d}, expected=v{d}, timeout=v{d}, size={d}", .{ a.base, a.offset, a.expected, a.timeout, a.size }),
 
         // Bulk memory / tables
-        .memory_copy => |m| try w.print(" dst=v{d}, src=v{d}, len=v{d}", .{ m.dst, m.src, m.len }),
-        .memory_fill => |m| try w.print(" dst=v{d}, val=v{d}, len=v{d}", .{ m.dst, m.val, m.len }),
-        .memory_init => |m| try w.print(" seg={d}, dst=v{d}, src=v{d}, len=v{d}", .{ m.seg_idx, m.dst, m.src, m.len }),
+        .memory_copy => |m| try w.print(" memory[{d}] dst=v{d}, memory[{d}] src=v{d}, len=v{d}", .{ m.dst_memory_idx, m.dst, m.src_memory_idx, m.src, m.len }),
+        .memory_fill => |m| try w.print(" memory[{d}], dst=v{d}, val=v{d}, len=v{d}", .{ m.memory_idx, m.dst, m.val, m.len }),
+        .memory_init => |m| try w.print(" seg={d}, memory[{d}], dst=v{d}, src=v{d}, len=v{d}", .{ m.seg_idx, m.memory_idx, m.dst, m.src, m.len }),
         .data_drop => |idx| try w.print(" #{d}", .{idx}),
-        .memory_size => {},
+        .memory_size => |idx| if (idx != 0) try w.print(" memory[{d}]", .{idx}),
         .table_size => |idx| try w.print(" table[{d}]", .{idx}),
         .table_get => |t| try w.print(" table[{d}], idx=v{d}", .{ t.table_idx, t.idx }),
         .table_set => |t| try w.print(" table[{d}], idx=v{d}, val=v{d}", .{ t.table_idx, t.idx, t.val }),

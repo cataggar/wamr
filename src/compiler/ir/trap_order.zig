@@ -42,6 +42,7 @@ pub fn isTransparent(inst: ir.Inst) bool {
 /// The bounds-check state of a memory access the bounds passes understand.
 /// The pointers alias the instruction and are invalidated by list edits.
 pub const MemAccess = struct {
+    memory_idx: u32,
     base: ir.VReg,
     bounds_known: *bool,
     checked_end: *u64,
@@ -56,12 +57,14 @@ pub const MemAccess = struct {
 pub fn memAccess(inst: *ir.Inst) ?MemAccess {
     return switch (inst.op) {
         inline .load, .store => |*m| .{
+            .memory_idx = m.memory_idx,
             .base = m.base,
             .bounds_known = &m.bounds_known,
             .checked_end = &m.checked_end,
             .own_end = @as(u64, m.offset) + m.size,
         },
         .v128_load_extend => |*m| .{
+            .memory_idx = m.memory_idx,
             .base = m.base,
             .bounds_known = &m.bounds_known,
             .checked_end = &m.checked_end,

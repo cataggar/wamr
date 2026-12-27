@@ -1181,19 +1181,8 @@ pub export fn wasm_memory_grow(m_ptr: ?*c.WasmMemory, delta: u32) callconv(.c) b
     const next = std.math.add(u32, cur, delta) catch return false;
     const cap_limit = obj.store.engine.cfg.max_memory_pages;
     if (cap_limit > 0 and next > cap_limit) return false;
+    // `grow` refreshes the compiled instances that use the memory.
     _ = mem.grow(delta, alloc()) catch return false;
-
-    if (comptime config.aot) {
-        mem.subscriber_mutex.lock();
-        defer mem.subscriber_mutex.unlock();
-        for (mem.vmctx_subscribers.items) |sub_opaque| {
-            const vmctx: *aot_runtime.VmCtx = @ptrCast(@alignCast(sub_opaque));
-            vmctx.memory_base = @intFromPtr(mem.data.ptr);
-            vmctx.memory_size = mem.byteLen();
-            vmctx.memory_max_size = if (mem.shared_control) |ctrl| ctrl.reserved_bytes else mem.data.len;
-            vmctx.memory_pages = mem.pageCount();
-        }
-    }
     return true;
 }
 

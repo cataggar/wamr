@@ -186,6 +186,28 @@ fn simdKind(op: ir.Inst.Op) SimdKind {
     };
 }
 
+fn simdMemoryIndex(op: ir.Inst.Op) u32 {
+    return switch (op) {
+        inline .v128_load,
+        .v128_load_splat,
+        .v128_load_zero,
+        .v128_load_extend,
+        .v128_load_lane,
+        .v128_store,
+        .v128_store_lane,
+        => |memory| memory.memory_idx,
+        else => 0,
+    };
+}
+
+/// Traits of a load or store without an inline bounds check, or null when it
+/// has one. Another memory than 0 takes its base from the VmCtx through r10.
+fn uncheckedAccess(env: *const Env, memory_idx: u32, bounds_known: bool, offset: u32) ?Traits {
+    if (!(bounds_known or (memory_idx == 0 and env.guard_page_bounds_elision))) return null;
+    if (offset > std.math.maxInt(i32)) return null;
+    return if (memory_idx == 0) .{} else .{ .scratch = env.mask(&.{.r10}) };
+}
+
 /// Operands of the vector ops that are computed in place, as
 /// `dest = first op second`. A result in the register of the second is correct,
 /// but takes an extra copy.
@@ -246,7 +268,7 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
     switch (simdKind(inst.op)) {
         .none => {},
         .compute => return .{},
-        .memory => |bounds_known| return if (bounds_known or env.guard_page_bounds_elision) .{} else opaque_op,
+        .memory => |bounds_known| return uncheckedAccess(env, simdMemoryIndex(inst.op), bounds_known, 0) orelse opaque_op,
     }
     return switch (inst.op) {
         .iconst_32,
@@ -313,14 +335,8 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         .select => .{ .reuse = .any },
         .global_get, .global_set, .table_size, .ref_func => .{ .scratch = env.mask(&.{.r10}) },
 
-        .load => |ld| if ((ld.bounds_known or env.guard_page_bounds_elision) and ld.offset <= std.math.maxInt(i32))
-            .{}
-        else
-            opaque_op,
-        .store => |st| if ((st.bounds_known or env.guard_page_bounds_elision) and st.offset <= std.math.maxInt(i32))
-            .{}
-        else
-            opaque_op,
+        .load => |ld| uncheckedAccess(env, ld.memory_idx, ld.bounds_known, ld.offset) orelse opaque_op,
+        .store => |st| uncheckedAccess(env, st.memory_idx, st.bounds_known, st.offset) orelse opaque_op,
 
         // rdx:rax is the implicit dividend; r11 stages INT64_MIN.
         .div_s, .div_u, .rem_s, .rem_u => if (float)
@@ -333,11 +349,14 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         // Arguments are moved by a parallel copy before anything is
         // clobbered, so they may sit in call-clobbered registers.
         .call, .call_indirect, .call_ref => .{ .scratch = tmp, .clobber = env.call_clobbered },
-        .memory_copy => |mc| if (inlineCopyLen(env, consts, mc.len) != null)
+        .memory_copy => |mc| if (mc.dst_memory_idx == 0 and mc.src_memory_idx == 0 and inlineCopyLen(env, consts, mc.len) != null)
             opaque_op
         else
             .{ .scratch = tmp, .clobber = env.call_clobbered },
-        .memory_fill => opaque_op,
+        .memory_fill => |mf| if (mf.memory_idx == 0)
+            opaque_op
+        else
+            .{ .scratch = tmp | env.call_clobbered, .late = .all },
 
         // Host helpers that marshal operands one at a time: keep operands out
         // of every register the marshalling sequence may overwrite.
@@ -364,13 +383,15 @@ fn xmmTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
     return switch (inst.op) {
         // Arguments are moved out before the call destroys anything.
         .call, .call_indirect, .call_ref => .{ .clobber = env.call_clobbered },
-        .memory_copy => |mc| if (inlineCopyLen(env, consts, mc.len)) |len| blk: {
+        .memory_copy => |mc| if (mc.dst_memory_idx == 0 and mc.src_memory_idx == 0 and inlineCopyLen(env, consts, mc.len) != null) blk: {
+            const len = inlineCopyLen(env, consts, mc.len).?;
             var t: Traits = .{ .late = .all };
             for (env.regs, 0..) |r, i| if (bulk_mem.copyUsesXmm(len, r)) {
                 t.scratch |= bit(@intCast(i));
             };
             break :blk t;
         } else .{ .clobber = env.call_clobbered },
+        .memory_fill => |mf| if (mf.memory_idx != 0) .{ .clobber = env.call_clobbered } else .{},
         // Host helpers without operands in this bank.
         .memory_grow,
         .memory_init,
@@ -419,7 +440,6 @@ fn xmmTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         .load,
         .store,
         .memory_size,
-        .memory_fill,
         .lea,
         .div_u,
         .rem_s,
@@ -570,10 +590,10 @@ pub fn foldsConst(env: *const Env, inst: ir.Inst, v: ir.VReg, val: i64) bool {
         .ge_u,
         => |b| return int and imm32 and b.rhs == v and b.lhs != v,
         .shl, .shr_s, .shr_u, .rotl, .rotr => |b| return b.rhs == v and b.lhs != v,
-        .memory_copy => |mc| return mc.len == v and mc.dst != v and mc.src != v and val >= 0 and val <= env.max_inline_copy,
-        .memory_fill => |mf| return mf.dst != v and (mf.len != v or (val >= 0 and val <= std.math.maxInt(u32))),
-        .load => |ld| return (ld.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, ld.offset),
-        .store => |st| return st.val != v and (st.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, st.offset),
+        .memory_copy => |mc| return mc.dst_memory_idx == 0 and mc.src_memory_idx == 0 and mc.len == v and mc.dst != v and mc.src != v and val >= 0 and val <= env.max_inline_copy,
+        .memory_fill => |mf| return mf.memory_idx == 0 and mf.dst != v and (mf.len != v or (val >= 0 and val <= std.math.maxInt(u32))),
+        .load => |ld| return ld.memory_idx == 0 and (ld.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, ld.offset),
+        .store => |st| return st.memory_idx == 0 and st.val != v and (st.bounds_known or env.guard_page_bounds_elision) and foldsAddress(val, st.offset),
         .parallel_copy => return movImm(val),
         else => return false,
     }

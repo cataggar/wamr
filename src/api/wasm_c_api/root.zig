@@ -30,6 +30,7 @@ comptime {
 test {
     _ = @import("security_tests.zig");
     _ = @import("shared_table_tests.zig");
+    _ = @import("memory_grow_tests.zig");
 }
 
 // ---------------------------------------------------------------------------

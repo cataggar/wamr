@@ -19,6 +19,7 @@ pub const aot_magic: u32 = 0x746f6100;
 
 /// AOT format version.
 pub const aot_version: u32 = 14;
+pub const aot_indexed_memory_version: u32 = 15;
 
 /// Export kinds (matches WebAssembly spec §2.5 and runtime ExternalKind).
 pub const ExternalKind = enum(u8) {
@@ -30,6 +31,7 @@ pub const ExternalKind = enum(u8) {
 };
 
 pub const AotEmitOptions = struct {
+    version: u32 = aot_version,
     arch: [16]u8 = std.mem.zeroes([16]u8),
     bin_type: u16 = 1,
     abi_type: u16 = 0,
@@ -200,7 +202,7 @@ pub fn emit(
 
     // Header: magic + version
     try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, aot_magic)));
-    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, aot_version)));
+    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, options.version)));
 
     // Section 0: target_info (40 bytes)
     try emitSection(allocator, &buf, 0, &buildTargetInfo(options));

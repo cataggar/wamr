@@ -236,8 +236,8 @@ pub const Inst = struct {
         // checked_end: when non-zero, codegen uses this (instead of offset+size)
         // for the bounds check, enabling a single widened check to cover multiple
         // accesses sharing the same base within a basic block segment.
-        load: struct { base: VReg, offset: u32, size: u8, sign_extend: bool = false, bounds_known: bool = false, checked_end: u64 = 0 },
-        store: struct { base: VReg, offset: u32, size: u8, val: VReg, bounds_known: bool = false, checked_end: u64 = 0 },
+        load: struct { base: VReg, offset: u32, size: u8, sign_extend: bool = false, bounds_known: bool = false, checked_end: u64 = 0, memory_idx: u32 = 0 },
+        store: struct { base: VReg, offset: u32, size: u8, val: VReg, bounds_known: bool = false, checked_end: u64 = 0, memory_idx: u32 = 0 },
 
         // Control flow
         br: BlockId,
@@ -326,23 +326,23 @@ pub const Inst = struct {
         trunc_sat_f64_u: VReg,
 
         // Atomic operations
-        atomic_load: struct { base: VReg, offset: u32, size: u8 },
-        atomic_store: struct { base: VReg, offset: u32, size: u8, val: VReg },
-        atomic_rmw: struct { base: VReg, offset: u32, size: u8, val: VReg, op: AtomicRmwOp },
-        atomic_cmpxchg: struct { base: VReg, offset: u32, size: u8, expected: VReg, replacement: VReg },
+        atomic_load: struct { base: VReg, offset: u32, size: u8, memory_idx: u32 = 0 },
+        atomic_store: struct { base: VReg, offset: u32, size: u8, val: VReg, memory_idx: u32 = 0 },
+        atomic_rmw: struct { base: VReg, offset: u32, size: u8, val: VReg, op: AtomicRmwOp, memory_idx: u32 = 0 },
+        atomic_cmpxchg: struct { base: VReg, offset: u32, size: u8, expected: VReg, replacement: VReg, memory_idx: u32 = 0 },
         atomic_fence: void,
-        atomic_notify: struct { base: VReg, offset: u32, count: VReg },
-        atomic_wait: struct { base: VReg, offset: u32, expected: VReg, timeout: VReg, size: u8 },
+        atomic_notify: struct { base: VReg, offset: u32, count: VReg, memory_idx: u32 = 0 },
+        atomic_wait: struct { base: VReg, offset: u32, expected: VReg, timeout: VReg, size: u8, memory_idx: u32 = 0 },
 
         // Bulk memory operations
-        memory_copy: struct { dst: VReg, src: VReg, len: VReg },
-        memory_fill: struct { dst: VReg, val: VReg, len: VReg },
-        memory_init: struct { seg_idx: u32, dst: VReg, src: VReg, len: VReg },
+        memory_copy: struct { dst: VReg, src: VReg, len: VReg, dst_memory_idx: u32 = 0, src_memory_idx: u32 = 0 },
+        memory_fill: struct { dst: VReg, val: VReg, len: VReg, memory_idx: u32 = 0 },
+        memory_init: struct { seg_idx: u32, dst: VReg, src: VReg, len: VReg, memory_idx: u32 = 0 },
         data_drop: u32, // data segment index
 
         // Memory management
-        memory_size: void,
-        memory_grow: VReg,
+        memory_size: u32,
+        memory_grow: struct { pages: VReg, memory_idx: u32 = 0 },
 
         // Table operations
         table_size: u32, // table_idx
@@ -636,6 +636,7 @@ pub const Inst = struct {
         alignment: u32,
         bounds_known: bool = false,
         checked_end: u64 = 0,
+        memory_idx: u32 = 0,
     };
 
     pub const V128LoadSplatWidth = enum {
@@ -661,6 +662,7 @@ pub const Inst = struct {
         alignment: u32,
         bounds_known: bool = false,
         checked_end: u64 = 0,
+        memory_idx: u32 = 0,
 
         pub fn accessSize(self: V128LoadSplat) u8 {
             return self.width.accessSize();
@@ -686,6 +688,7 @@ pub const Inst = struct {
         alignment: u32,
         bounds_known: bool = false,
         checked_end: u64 = 0,
+        memory_idx: u32 = 0,
 
         pub fn accessSize(self: V128LoadZero) u8 {
             return self.width.accessSize();
@@ -710,6 +713,7 @@ pub const Inst = struct {
         alignment: u32,
         bounds_known: bool = false,
         checked_end: u64 = 0,
+        memory_idx: u32 = 0,
 
         pub fn accessSize(self: V128LoadExtend) u8 {
             return self.src_width.accessSize();
@@ -750,6 +754,7 @@ pub const Inst = struct {
         lane: u8,
         bounds_known: bool = false,
         checked_end: u64 = 0,
+        memory_idx: u32 = 0,
 
         pub fn accessSize(self: V128LoadLane) u8 {
             return self.width.accessSize();
@@ -763,6 +768,7 @@ pub const Inst = struct {
         val: VReg,
         bounds_known: bool = false,
         checked_end: u64 = 0,
+        memory_idx: u32 = 0,
     };
 
     pub const V128StoreLane = struct {
@@ -774,6 +780,7 @@ pub const Inst = struct {
         lane: u8,
         bounds_known: bool = false,
         checked_end: u64 = 0,
+        memory_idx: u32 = 0,
 
         pub fn accessSize(self: V128StoreLane) u8 {
             return self.width.accessSize();
@@ -1341,6 +1348,37 @@ pub const IrModule = struct {
         const idx: u32 = @intCast(self.functions.items.len);
         try self.functions.append(self.allocator, func);
         return idx;
+    }
+
+    pub fn usesIndexedMemory(self: *const IrModule) bool {
+        for (self.functions.items) |func| {
+            for (func.blocks.items) |block| {
+                for (block.instructions.items) |inst| switch (inst.op) {
+                    .load => |op| if (op.memory_idx != 0) return true,
+                    .store => |op| if (op.memory_idx != 0) return true,
+                    .v128_load => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_splat => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_zero => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_extend => |op| if (op.memory_idx != 0) return true,
+                    .v128_load_lane => |op| if (op.memory_idx != 0) return true,
+                    .v128_store => |op| if (op.memory_idx != 0) return true,
+                    .v128_store_lane => |op| if (op.memory_idx != 0) return true,
+                    .atomic_load => |op| if (op.memory_idx != 0) return true,
+                    .atomic_store => |op| if (op.memory_idx != 0) return true,
+                    .atomic_rmw => |op| if (op.memory_idx != 0) return true,
+                    .atomic_cmpxchg => |op| if (op.memory_idx != 0) return true,
+                    .atomic_notify => |op| if (op.memory_idx != 0) return true,
+                    .atomic_wait => |op| if (op.memory_idx != 0) return true,
+                    .memory_size => |memory_idx| if (memory_idx != 0) return true,
+                    .memory_grow => |op| if (op.memory_idx != 0) return true,
+                    .memory_fill => |op| if (op.memory_idx != 0) return true,
+                    .memory_copy => |op| if (op.dst_memory_idx != 0 or op.src_memory_idx != 0) return true,
+                    .memory_init => |op| if (op.memory_idx != 0) return true,
+                    else => {},
+                };
+            }
+        }
+        return false;
     }
 };
 

@@ -71,6 +71,7 @@ const aot_bisect = @import("../compiler/aot_bisect.zig");
 const codegen_cache = @import("../compiler/codegen_cache.zig");
 const emit_aot = @import("../compiler/emit_aot.zig");
 const passes = @import("../compiler/ir/passes.zig");
+const types = @import("../runtime/common/types.zig");
 const config = @import("../config.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -291,7 +292,7 @@ fn isLowerHex(s: []const u8) bool {
 fn looksLikeCwasm(bytes: []const u8) bool {
     return bytes.len >= 8 and
         std.mem.readInt(u32, bytes[0..4], .little) == emit_aot.aot_magic and
-        std.mem.readInt(u32, bytes[4..8], .little) == emit_aot.aot_version;
+        types.isSupportedAotVersion(std.mem.readInt(u32, bytes[4..8], .little));
 }
 
 fn encodeHeader(key: Key, payload: []const u8) [header_len]u8 {

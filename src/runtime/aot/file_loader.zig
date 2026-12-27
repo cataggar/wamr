@@ -437,7 +437,7 @@ const BatchPrepared = struct {
         var front: [64]u8 = undefined;
         try readExact(io, file, &front, 0);
         if (std.mem.readInt(u32, front[0..4], .little) != types.aot_magic) return error.InvalidMagic;
-        if (std.mem.readInt(u32, front[4..8], .little) != types.aot_version) return error.InvalidVersion;
+        if (!types.isSupportedAotVersion(std.mem.readInt(u32, front[4..8], .little))) return error.InvalidVersion;
         const canonical =
             std.mem.readInt(u32, front[8..12], .little) == @backingInt(aot_loader.AotSectionType.target_info) and
             std.mem.readInt(u32, front[12..16], .little) == 40 and
@@ -691,7 +691,7 @@ fn loadOpenFile(
             break :blk bytes;
         };
         if (std.mem.readInt(u32, front[0..4], .little) != types.aot_magic) return error.InvalidMagic;
-        if (std.mem.readInt(u32, front[4..8], .little) != types.aot_version) return error.InvalidVersion;
+        if (!types.isSupportedAotVersion(std.mem.readInt(u32, front[4..8], .little))) return error.InvalidVersion;
         const canonical =
             std.mem.readInt(u32, front[8..12], .little) == @backingInt(aot_loader.AotSectionType.target_info) and
             std.mem.readInt(u32, front[12..16], .little) == 40 and
@@ -759,7 +759,7 @@ fn loadOpenFile(
         var header: [8]u8 = undefined;
         try readExact(io, file, &header, 0);
         if (std.mem.readInt(u32, header[0..4], .little) != types.aot_magic) return error.InvalidMagic;
-        if (std.mem.readInt(u32, header[4..8], .little) != types.aot_version) return error.InvalidVersion;
+        if (!types.isSupportedAotVersion(std.mem.readInt(u32, header[4..8], .little))) return error.InvalidVersion;
         try appendSlice(&metadata, allocator, &header);
         offset = header.len;
     }
@@ -1154,6 +1154,8 @@ test "batch loader authenticates and executes multiple cores" {
     defer allocator.free(first);
     const second = try testAotWithTextLen(allocator, 42, piece_digest.piece_size * 2);
     defer allocator.free(second);
+    // A core that uses a memory other than the first has the higher version.
+    std.mem.writeInt(u32, second[4..8], types.aot_indexed_memory_version, .little);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.cwasm", .data = first });

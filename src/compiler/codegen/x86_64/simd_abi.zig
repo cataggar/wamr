@@ -22,6 +22,8 @@ pub const Xmm = se.Xmm;
 pub const Reg = emit.Reg;
 
 pub const BoundsCheckFn = *const fn (*emit.CodeBuffer, u64) anyerror!void;
+pub const IndexedBoundsCheckFn = *const fn (*emit.CodeBuffer, u32, u64) anyerror!void;
+pub const LoadMemoryBaseFn = *const fn (*emit.CodeBuffer, u32, Reg) anyerror!void;
 
 /// What lowering needs to read and write scalar vregs and to address linear memory.
 pub const ScalarCtx = struct {
@@ -30,6 +32,8 @@ pub const ScalarCtx = struct {
     clean_u32_vregs: *const std.AutoHashMap(ir.VReg, void),
     guard_page_bounds_elision: bool,
     emit_bounds_check: BoundsCheckFn,
+    emit_indexed_bounds_check: ?IndexedBoundsCheckFn = null,
+    load_memory_base: ?LoadMemoryBaseFn = null,
     literals: *fp_emit.LiteralPool,
 };
 

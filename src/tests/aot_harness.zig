@@ -374,9 +374,13 @@ pub const Harness = struct {
                 if (mem_import_idx >= h.inst.memories.len) break;
                 const shared = reg.getMemory(imp.module_name, imp.field_name) orelse continue;
                 const mem_mut = @as([]*types.MemoryInstance, @constCast(h.inst.memories));
+                // Growth through any instance refreshes the subscribers of the memory.
+                mem_mut[mem_import_idx].unsubscribeVmCtx(@ptrCast(&h.inst.vmctx));
                 mem_mut[mem_import_idx].release(allocator);
                 shared.retain();
                 mem_mut[mem_import_idx] = shared;
+                shared.subscribeVmCtx(@ptrCast(&h.inst.vmctx), &aot_runtime.refreshMemorySubscribers, allocator) catch
+                    return error.OutOfMemory;
             }
         }
 
@@ -500,7 +504,10 @@ pub const Harness = struct {
         if (self.trampoline_pages) |pages| {
             platform.munmap(pages, self.trampoline_size);
         }
-        if (self.persistent_vmctx) |v| allocator.destroy(v);
+        if (self.persistent_vmctx) |v| {
+            for (self.inst.memories) |mem| mem.unsubscribeVmCtx(@ptrCast(v));
+            allocator.destroy(v);
+        }
         g_osr_transfers += self.inst.tiering.osr.transfers.load(.acquire);
         g_osr_failed += self.inst.tiering.osr.failed.load(.acquire);
         aot_runtime.destroy(self.inst);
@@ -526,6 +533,13 @@ pub const Harness = struct {
             vmctx.memory_max_size = if (inst.memories[0].shared_control) |control| control.reserved_bytes else inst.memories[0].data.len;
             vmctx.memory_pages = inst.memories[0].pageCount();
         }
+        vmctx.memories_info_ptr = inst.vmctx.memories_info_ptr;
+        vmctx.mem_grow_indexed_fn = inst.vmctx.mem_grow_indexed_fn;
+        vmctx.mem_fill_indexed_fn = inst.vmctx.mem_fill_indexed_fn;
+        vmctx.mem_copy_indexed_fn = inst.vmctx.mem_copy_indexed_fn;
+        vmctx.futex_notify_indexed_fn = inst.vmctx.futex_notify_indexed_fn;
+        vmctx.futex_wait32_indexed_fn = inst.vmctx.futex_wait32_indexed_fn;
+        vmctx.futex_wait64_indexed_fn = inst.vmctx.futex_wait64_indexed_fn;
         vmctx.globals_ptr = @intFromPtr(inst.globals_storage.ptr);
         vmctx.globals_count = @intCast(inst.globals.len);
         if (inst.host_functions.len > 0) {
@@ -566,6 +580,10 @@ pub const Harness = struct {
         if (inst.ptr_to_sig.len > 0) {
             vmctx.ptr_to_sig_ptr = @intFromPtr(inst.ptr_to_sig.ptr);
             vmctx.ptr_to_sig_len = @intCast(inst.ptr_to_sig.len);
+        }
+        // Growth by another instance changes this copy as well.
+        for (inst.memories) |mem| {
+            mem.subscribeVmCtx(@ptrCast(vmctx), &aot_runtime.refreshMemorySubscribers, allocator) catch @panic("OOM");
         }
         self.persistent_vmctx = vmctx;
     }
@@ -914,6 +932,7 @@ fn compileToAot(
     options: Harness.InitOptions,
 ) ![]u8 {
     const a = arena.allocator();
+    var uses_indexed_memory = false;
 
     const code: []const u8, const offsets: []const u32 = if (builtin.cpu.arch == .x86_64 and g_jit_tier != .ssa and !root.component_jit_tiering.moduleHasMemory64OrShared(module)) blk: {
         const r = try root.component_jit_tiering.compileModuleBaseline(a, module, .{
@@ -922,6 +941,7 @@ fn compileToAot(
             .cancel_points = root.component_jit_tiering.moduleUsesThreads(module),
             .osr = g_osr != .off,
         });
+        uses_indexed_memory = module.import_memory_count + module.memories.len > 1 and r.ssa_fallback_count != 0;
         break :blk .{ r.code, r.offsets };
     } else ssa_blk: {
         var ir_module = try frontend.lowerModule(module, a);
@@ -948,6 +968,7 @@ fn compileToAot(
         // (`aot_compile.zig`) run, so this in-process harness compiles production
         // codegen rather than the pre-#540 frame round-trip (#808).
         try passes.applyPostOptCodegenLowering(&ir_module, target, a);
+        uses_indexed_memory = ir_module.usesIndexedMemory();
 
         const ssa_code: []const u8, const ssa_offsets: []const u32 = switch (builtin.cpu.arch) {
             .aarch64 => blk: {
@@ -1103,18 +1124,20 @@ fn compileToAot(
         try tag_entries.append(a, .{ .type_idx = type_idx });
     }
 
+    var emit_options = emit_aot.targetInfoOptions(switch (builtin.cpu.arch) {
+        .aarch64 => .aarch64_aapcs64,
+        else => if (builtin.os.tag == .windows)
+            .x86_64_win64
+        else
+            .x86_64_sysv,
+    });
+    if (uses_indexed_memory) emit_options.version = emit_aot.aot_indexed_memory_version;
     return emit_aot.withTypeDigests(allocator, try emit_aot.emit(
         allocator,
         code,
         offsets,
         exports.items,
-        emit_aot.targetInfoOptions(switch (builtin.cpu.arch) {
-            .aarch64 => .aarch64_aapcs64,
-            else => if (builtin.os.tag == .windows)
-                .x86_64_win64
-            else
-                .x86_64_sysv,
-        }),
+        emit_options,
         if (data_entries.items.len > 0) data_entries.items else null,
         if (import_entries.items.len > 0) import_entries.items else null,
         if (mem_entries.items.len > 0) mem_entries.items else null,

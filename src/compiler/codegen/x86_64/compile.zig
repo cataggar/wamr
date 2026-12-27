@@ -100,6 +100,19 @@ const vmctx_exception_param_count_field: i32 = 392; // VmCtx.exception_param_cou
 const vmctx_lazy_compile_fn_field: i32 = 408; // VmCtx.lazy_compile_fn offset (usize)
 const vmctx_trap_unaligned_fn_field: i32 = 424; // VmCtx.trap_unaligned_fn offset
 const vmctx_func_table_type_backing_field: i32 = 472; // VmCtx.func_table_type_backing_ptr offset (usize)
+const vmctx_memories_info_field: i32 = 544; // VmCtx.memories_info_ptr offset (usize)
+const vmctx_mem_grow_indexed_fn_field: i32 = 552;
+const vmctx_mem_fill_indexed_fn_field: i32 = 560;
+const vmctx_mem_copy_indexed_fn_field: i32 = 568;
+const vmctx_futex_notify_indexed_fn_field: i32 = 576;
+const vmctx_futex_wait32_indexed_fn_field: i32 = 584;
+const vmctx_futex_wait64_indexed_fn_field: i32 = 592;
+// Per-memory descriptor layout (MemoryInfo, 24 bytes):
+//   { base: u64, byte_len: u64, pages: u32, _pad: u32 }
+const memory_info_stride: u32 = 24;
+const memory_info_base_off: u32 = 0;
+const memory_info_size_off: u32 = 8;
+const memory_info_pages_off: u32 = 16;
 // Per-table descriptor layout (TableInfo, 32 bytes):
 //   { ptr: u64, len: u32, _pad: u32, type_backing_ptr: u64,
 //     reference_backing_ptr: u64 }
@@ -323,6 +336,11 @@ fn emitInvalidConversionTrap(code: *emit.CodeBuffer) !void {
 ///   - Clobbers `r11` (declared in `gpr_constraints.traits`) and `param_regs[0]`
 ///     (Win64: rcx, reserved scratch / SysV: rdi, caller-saved).
 fn emitMemBoundsCheck(code: *emit.CodeBuffer, end_offset: u64) !void {
+    try emitMemEnd(code, end_offset);
+    try emitOobCmpAndTrap(code);
+}
+
+fn emitMemEnd(code: *emit.CodeBuffer, end_offset: u64) !void {
     // r11 = rax + end_offset (64-bit).
     if (end_offset == 0) {
         // mov r11, rax  (REX.W|B + 0x89 + modrm 11_000_011)
@@ -344,7 +362,46 @@ fn emitMemBoundsCheck(code: *emit.CodeBuffer, end_offset: u64) !void {
         // add r11, rax  (REX.W|B + 0x01 + modrm 11_000_011)
         try code.emitSlice(&.{ 0x49, 0x01, 0xC3 });
     }
-    try emitOobCmpAndTrap(code);
+}
+
+/// Whether an access needs no inline bounds check. Guard pages are reserved
+/// around memory 0 only; any other memory relies on the bounds facts of its
+/// own index.
+pub fn memoryAccessUnchecked(memory_idx: u32, bounds_known: bool, guard_page_bounds_elision: bool) bool {
+    return bounds_known or (memory_idx == 0 and guard_page_bounds_elision);
+}
+
+/// Load field `field_off` of the descriptor of memory `memory_idx` into `dest`.
+fn loadMemoryInfoField(code: *emit.CodeBuffer, memory_idx: u32, field_off: u32, dest: emit.Reg, size: u8) !void {
+    const disp = std.math.cast(i32, @as(u64, memory_idx) * memory_info_stride + field_off) orelse
+        return error.UnimplementedOp;
+    try code.movRegMem(dest, .rbx, vmctx_memories_info_field);
+    try code.movRegMemSized(dest, dest, disp, size);
+}
+
+fn loadIndexedMemoryBase(code: *emit.CodeBuffer, memory_idx: u32, dest: emit.Reg) !void {
+    try loadMemoryInfoField(code, memory_idx, memory_info_base_off, dest, 8);
+}
+
+fn addMemoryBase(code: *emit.CodeBuffer, memory_idx: u32, address: emit.Reg) !void {
+    if (memory_idx == 0) {
+        try code.addRegReg(address, .r15);
+    } else {
+        try loadIndexedMemoryBase(code, memory_idx, .r10);
+        try code.addRegReg(address, .r10);
+    }
+}
+
+fn emitIndexedMemBoundsCheck(code: *emit.CodeBuffer, memory_idx: u32, end_offset: u64) !void {
+    try emitMemEnd(code, end_offset);
+    try loadMemoryInfoField(code, memory_idx, memory_info_size_off, .r10, 8);
+    try code.cmpRegReg(.r11, .r10);
+    try code.emitByte(0x76);
+    const jbe_disp = code.len();
+    try code.emitByte(0);
+    const trap_start = code.len();
+    try emitTrapHelperCall(code, vmctx_trap_oob_fn_field);
+    code.bytes.items[jbe_disp] = @intCast(code.len() - trap_start);
 }
 
 /// Emit a bounds check for a bulk memory op (memory.copy / memory.fill) where
@@ -1967,6 +2024,7 @@ fn isFullCallClobber(op: ir.Inst.Op) bool {
         .atomic_notify,
         .atomic_wait,
         => true,
+        .memory_fill => |memory| memory.memory_idx != 0,
         else => false,
     };
 }
@@ -2230,13 +2288,15 @@ fn buildIconstSuppressWithOptions(
                     if (const_vals.contains(b.rhs)) try bumpFold(&folds, b.rhs);
                 },
                 .memory_copy => |mc| {
-                    if (inlineCopyLen(const_vals, mc.len) != null) {
+                    if (mc.dst_memory_idx == 0 and mc.src_memory_idx == 0 and inlineCopyLen(const_vals, mc.len) != null) {
                         try bumpFold(&folds, mc.len);
                     }
                 },
                 .memory_fill => |mf| {
-                    if (const_vals.contains(mf.val)) try bumpFold(&folds, mf.val);
-                    if (inlineFillLen(const_vals, mf.len) != null) try bumpFold(&folds, mf.len);
+                    if (mf.memory_idx == 0) {
+                        if (const_vals.contains(mf.val)) try bumpFold(&folds, mf.val);
+                        if (inlineFillLen(const_vals, mf.len) != null) try bumpFold(&folds, mf.len);
+                    }
                 },
                 .parallel_copy => |pairs| {
                     for (pairs) |p| {
@@ -2257,7 +2317,8 @@ fn buildIconstSuppressWithOptions(
                     }
                 },
                 .load => |ld| {
-                    const elide_bounds = ld.bounds_known or options.guard_page_bounds_elision;
+                    const elide_bounds = ld.memory_idx == 0 and
+                        (ld.bounds_known or options.guard_page_bounds_elision);
                     if (elide_bounds) {
                         if (const_vals.get(ld.base)) |c| {
                             const addr64: u64 = @as(u64, @as(u32, @truncate(@as(u64, @bitCast(c))))) + @as(u64, ld.offset);
@@ -2268,7 +2329,8 @@ fn buildIconstSuppressWithOptions(
                     }
                 },
                 .store => |st| {
-                    const elide_bounds = st.bounds_known or options.guard_page_bounds_elision;
+                    const elide_bounds = st.memory_idx == 0 and
+                        (st.bounds_known or options.guard_page_bounds_elision);
                     if (elide_bounds) {
                         if (const_vals.get(st.base)) |c| {
                             const addr64: u64 = @as(u64, @as(u32, @truncate(@as(u64, @bitCast(c))))) + @as(u64, st.offset);
@@ -2620,8 +2682,9 @@ fn funcUsesVmctx(func: *const ir.IrFunction, options: FunctionCompileOptions) bo
                 .reinterpret,
                 .atomic_fence,
                 => {},
-                .load => |ld| if (!ld.bounds_known and !options.guard_page_bounds_elision) return true,
-                .store => |st| if (!st.bounds_known and !options.guard_page_bounds_elision) return true,
+                // Another memory is reached through the VmCtx.
+                .load => |ld| if (ld.memory_idx != 0 or (!ld.bounds_known and !options.guard_page_bounds_elision)) return true,
+                .store => |st| if (st.memory_idx != 0 or (!st.bounds_known and !options.guard_page_bounds_elision)) return true,
                 else => return true,
             }
         }
@@ -4256,6 +4319,8 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             .clean_u32_vregs = &clean_u32_vregs,
             .guard_page_bounds_elision = options.guard_page_bounds_elision,
             .emit_bounds_check = &emitMemBoundsCheck,
+            .emit_indexed_bounds_check = &emitIndexedMemBoundsCheck,
+            .load_memory_base = &loadIndexedMemoryBase,
             .literals = &literals,
         },
         .emit_invalid_conversion_trap = &emitInvalidConversionTrap,
@@ -5757,9 +5822,9 @@ fn compileInstRA(
         .load => |ld| {
             const dest = inst.dest orelse return;
             if (try fp_lower.tryLoad(code, inst, ld, fp_ctx)) return;
-            const elide_bounds = ld.bounds_known or options.guard_page_bounds_elision;
+            const elide_bounds = memoryAccessUnchecked(ld.memory_idx, ld.bounds_known, options.guard_page_bounds_elision);
             const dr = destReg(alloc_result, dest);
-            if (elide_bounds) {
+            if (ld.memory_idx == 0 and elide_bounds) {
                 if (const_vals.get(ld.base)) |c| {
                     const addr64: u64 = @as(u64, @as(u32, @truncate(@as(u64, @bitCast(c))))) + @as(u64, ld.offset);
                     if (addr64 <= 0x7FFFFFFF) {
@@ -5791,7 +5856,10 @@ fn compileInstRA(
             };
             if (!elide_bounds) {
                 const end_offset = if (ld.checked_end > 0) ld.checked_end else @as(u64, ld.offset) + @as(u64, ld.size);
-                try emitMemBoundsCheck(code, end_offset);
+                if (ld.memory_idx == 0)
+                    try emitMemBoundsCheck(code, end_offset)
+                else
+                    try emitIndexedMemBoundsCheck(code, ld.memory_idx, end_offset);
             }
             var ld_disp: i32 = 0;
             if (ld.offset <= 0x7FFFFFFF) {
@@ -5800,7 +5868,11 @@ fn compileInstRA(
                 try code.movRegImm64(.r10, @as(u64, ld.offset));
                 try code.addRegReg(.rax, .r10);
             }
-            try code.movRegMemSIBSized(dr, .r15, idx_reg, 0, ld_disp, ld.size);
+            const memory_base: emit.Reg = if (ld.memory_idx == 0) .r15 else blk: {
+                try loadIndexedMemoryBase(code, ld.memory_idx, .r10);
+                break :blk .r10;
+            };
+            try code.movRegMemSIBSized(dr, memory_base, idx_reg, 0, ld_disp, ld.size);
             if (ld.sign_extend and ld.size < 8) {
                 switch (ld.size) {
                     1 => try code.movsxByteToReg(dr, dr),
@@ -5818,8 +5890,8 @@ fn compileInstRA(
         },
         .store => |st| {
             if (try fp_lower.tryStore(code, st, fp_ctx)) return;
-            const elide_bounds = st.bounds_known or options.guard_page_bounds_elision;
-            if (elide_bounds) {
+            const elide_bounds = memoryAccessUnchecked(st.memory_idx, st.bounds_known, options.guard_page_bounds_elision);
+            if (st.memory_idx == 0 and elide_bounds) {
                 if (const_vals.get(st.base)) |c| {
                     const addr64: u64 = @as(u64, @as(u32, @truncate(@as(u64, @bitCast(c))))) + @as(u64, st.offset);
                     if (addr64 <= 0x7FFFFFFF) {
@@ -5838,7 +5910,10 @@ fn compileInstRA(
             };
             if (!elide_bounds) {
                 const end_offset = if (st.checked_end > 0) st.checked_end else @as(u64, st.offset) + @as(u64, st.size);
-                try emitMemBoundsCheck(code, end_offset);
+                if (st.memory_idx == 0)
+                    try emitMemBoundsCheck(code, end_offset)
+                else
+                    try emitIndexedMemBoundsCheck(code, st.memory_idx, end_offset);
             }
             const val_reg = try useVReg(code, alloc_result, st.val, .rcx);
             const store_src_reg: emit.Reg = if (elide_bounds) val_reg else blk: {
@@ -5852,9 +5927,33 @@ fn compileInstRA(
                 try code.movRegImm64(.r10, @as(u64, st.offset));
                 try code.addRegReg(.rax, .r10);
             }
-            try code.movMemSIBRegSized(.r15, idx_reg, 0, st_disp, store_src_reg, st.size);
+            const memory_base: emit.Reg = if (st.memory_idx == 0) .r15 else blk: {
+                try loadIndexedMemoryBase(code, st.memory_idx, .r10);
+                break :blk .r10;
+            };
+            try code.movMemSIBRegSized(memory_base, idx_reg, 0, st_disp, store_src_reg, st.size);
         },
         .memory_copy => |mc| {
+            if (mc.dst_memory_idx != 0 or mc.src_memory_idx != 0) {
+                const args_arr = [_]ir.VReg{ mc.dst, mc.src, mc.len };
+                try emitCallRegArgMoves(code, alloc_result, &args_arr, 3);
+                try code.zeroExtend32(param_regs[1]);
+                try code.zeroExtend32(param_regs[2]);
+                try code.zeroExtend32(param_regs[3]);
+                try code.shiftRegImm8(param_regs[2], 4, 32, true);
+                try code.orRegReg(param_regs[2], param_regs[1]);
+                const packed_indices = @as(u64, mc.dst_memory_idx) |
+                    (@as(u64, mc.src_memory_idx) << 32);
+                try code.movRegImm64(param_regs[1], packed_indices);
+                try code.movRegReg(param_regs[0], .rbx);
+                try code.movRegMem(.rax, param_regs[0], vmctx_mem_copy_indexed_fn_field);
+                const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
+                const stack_adjust: u32 = (shadow + 15) & ~@as(u32, 15);
+                if (stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
+                try code.callReg(.rax);
+                if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
+                return;
+            }
             if (inlineCopyLen(const_vals, mc.len)) |len| {
                 try loadWasmU32Addr(code, alloc_result, mc.src, .rax);
                 try emitMemBoundsCheck(code, len);
@@ -5885,6 +5984,26 @@ fn compileInstRA(
             if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
         },
         .memory_fill => |mf| {
+            if (mf.memory_idx != 0) {
+                const args_arr = [_]ir.VReg{ mf.val, mf.dst, mf.len };
+                try emitCallRegArgMoves(code, alloc_result, &args_arr, 3);
+                try code.zeroExtend32(param_regs[1]);
+                try code.zeroExtend32(param_regs[2]);
+                try code.zeroExtend32(param_regs[3]);
+                try code.shiftRegImm8(param_regs[1], 4, 32, true);
+                try code.movRegImm32(.r11, @bitCast(mf.memory_idx));
+                try code.orRegReg(param_regs[1], .r11);
+                try code.shiftRegImm8(param_regs[3], 4, 32, true);
+                try code.orRegReg(param_regs[2], param_regs[3]);
+                try code.movRegReg(param_regs[0], .rbx);
+                try code.movRegMem(.rax, param_regs[0], vmctx_mem_fill_indexed_fn_field);
+                const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
+                const stack_adjust: u32 = (shadow + 15) & ~@as(u32, 15);
+                if (stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
+                try code.callReg(.rax);
+                if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
+                return;
+            }
             const len = inlineFillLen(const_vals, mf.len);
             const val: ?u8 = if (const_vals.get(mf.val)) |v| @truncate(@as(u64, @bitCast(v))) else null;
             if (len == null) try loadWasmU32Addr(code, alloc_result, mf.len, bulk_mem.fill_len);
@@ -5900,16 +6019,36 @@ fn compileInstRA(
         },
 
         // ── Memory management ─────────────────────────────────────────
-        .memory_size => {
+        .memory_size => |memory_idx| {
             const dest = inst.dest orelse return;
             const dr = destReg(alloc_result, dest);
-            // Read current page count from VmCtx
-            try code.movRegMemNoRex(dr, .rbx, vmctx_mem_pages_field);
+            if (memory_idx == 0) {
+                try code.movRegMemNoRex(dr, .rbx, vmctx_mem_pages_field);
+            } else {
+                try loadMemoryInfoField(code, memory_idx, memory_info_pages_off, dr, 4);
+            }
             // 32-bit load already zero-extends
             try writeDef(code, alloc_result, dest, dr);
         },
-        .memory_grow => |pages_vreg| {
+        .memory_grow => |memory| {
             const dest = inst.dest orelse return;
+            if (memory.memory_idx != 0) {
+                const pages_reg = try useVReg(code, alloc_result, memory.pages, param_regs[2]);
+                try code.movRegReg32(param_regs[2], pages_reg);
+                try code.movRegImm32(param_regs[1], @bitCast(memory.memory_idx));
+                try code.movRegReg(param_regs[0], .rbx);
+                try code.movRegMem(.rax, param_regs[0], vmctx_mem_grow_indexed_fn_field);
+                const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
+                const stack_adjust: u32 = (shadow + 15) & ~@as(u32, 15);
+                if (stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
+                try code.callReg(.rax);
+                if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
+                // Another index may name the same memory, so its growth can
+                // move memory 0 as well.
+                try code.movRegMem(.r15, .rbx, vmctx_membase_field);
+                try writeDefTyped(code, alloc_result, dest, .rax, inst.type);
+                return;
+            }
             // Call the host grow helper via vmctx.mem_grow_fn(vmctx, delta_pages).
             // ABI-portable: arg0 → param_regs[0] (rcx on Win64, rdi on SysV),
             // arg1 → param_regs[1] (rdx on Win64, rsi on SysV).
@@ -5917,7 +6056,7 @@ fn compileInstRA(
             // so no caller-saved vregs are live across this instruction.
             const arg_vmctx = param_regs[0];
             const arg_pages = param_regs[1];
-            const pages_reg = try useVReg(code, alloc_result, pages_vreg, arg_pages);
+            const pages_reg = try useVReg(code, alloc_result, memory.pages, arg_pages);
             try code.movRegReg32(arg_pages, pages_reg);
 
             // Load vmctx into param_regs[0].
@@ -5957,7 +6096,8 @@ fn compileInstRA(
             try code.movRegReg32(arg_packed_ds_reg, dst_reg);
             try code.orRegReg(arg_packed_ds_reg, .r11);
 
-            const packed_sm: u64 = @as(u64, mi.seg_idx);
+            const packed_sm: u64 = @as(u64, mi.seg_idx) |
+                (@as(u64, mi.memory_idx) << 32);
             try code.movRegImm64(arg_packed_sm_reg, packed_sm);
             try code.movRegReg(param_regs[0], .rbx);
             try code.movRegMem(.rax, param_regs[0], vmctx_memory_init_fn_field);
@@ -6545,8 +6685,11 @@ fn compileInstRA(
             try code.movRegReg32(.rax, base_reg);
             try addAtomicStaticOffset(code, .rax, ld.offset);
             try emitAtomicAlignmentCheck(code, .rax, ld.size);
-            try emitMemBoundsCheck(code, ld.size);
-            try code.addRegReg(.rax, .r15);
+            if (ld.memory_idx == 0)
+                try emitMemBoundsCheck(code, ld.size)
+            else
+                try emitIndexedMemBoundsCheck(code, ld.memory_idx, ld.size);
+            try addMemoryBase(code, ld.memory_idx, .rax);
             const result_reg = destReg(alloc_result, dest);
             try code.movRegMemSized(result_reg, .rax, 0, ld.size);
             try writeDefTyped(code, alloc_result, dest, result_reg, inst.type);
@@ -6556,8 +6699,11 @@ fn compileInstRA(
             try code.movRegReg32(.rax, base_reg);
             try addAtomicStaticOffset(code, .rax, st.offset);
             try emitAtomicAlignmentCheck(code, .rax, st.size);
-            try emitMemBoundsCheck(code, st.size);
-            try code.addRegReg(.rax, .r15);
+            if (st.memory_idx == 0)
+                try emitMemBoundsCheck(code, st.size)
+            else
+                try emitIndexedMemBoundsCheck(code, st.memory_idx, st.size);
+            try addMemoryBase(code, st.memory_idx, .rax);
             const val_reg = try useVReg(code, alloc_result, st.val, .rcx);
             if (val_reg != .rcx) try code.movRegReg(.rcx, val_reg);
             try code.movMemRegSized(.rax, 0, .rcx, st.size);
@@ -6569,8 +6715,11 @@ fn compileInstRA(
             try code.movRegReg32(.rax, base_reg);
             try addAtomicStaticOffset(code, .rax, rmw.offset);
             try emitAtomicAlignmentCheck(code, .rax, rmw.size);
-            try emitMemBoundsCheck(code, rmw.size);
-            try code.addRegReg(.rax, .r15);
+            if (rmw.memory_idx == 0)
+                try emitMemBoundsCheck(code, rmw.size)
+            else
+                try emitIndexedMemBoundsCheck(code, rmw.memory_idx, rmw.size);
+            try addMemoryBase(code, rmw.memory_idx, .rax);
             const val_reg = try useVReg(code, alloc_result, rmw.val, .rcx);
             if (val_reg != .rcx) try code.movRegReg(.rcx, val_reg);
             switch (rmw.op) {
@@ -6620,8 +6769,11 @@ fn compileInstRA(
             try code.movRegReg32(.rax, base_reg);
             try addAtomicStaticOffset(code, .rax, cmpxchg.offset);
             try emitAtomicAlignmentCheck(code, .rax, cmpxchg.size);
-            try emitMemBoundsCheck(code, cmpxchg.size);
-            try code.addRegReg(.rax, .r15);
+            if (cmpxchg.memory_idx == 0)
+                try emitMemBoundsCheck(code, cmpxchg.size)
+            else
+                try emitIndexedMemBoundsCheck(code, cmpxchg.memory_idx, cmpxchg.size);
+            try addMemoryBase(code, cmpxchg.memory_idx, .rax);
             try code.movRegReg(.r11, .rax);
             const expected_reg =
                 try useVReg(code, alloc_result, cmpxchg.expected, .rax);
@@ -6647,7 +6799,11 @@ fn compileInstRA(
             // Add static offset
             try addAtomicStaticOffset(code, .rcx, an.offset);
 
-            if (comptime builtin.os.tag == .windows) {
+            if (an.memory_idx != 0) {
+                try code.movRegReg(param_regs[2], .rcx);
+                try code.movRegReg(param_regs[3], .rax);
+                try code.movRegImm32(param_regs[1], @bitCast(an.memory_idx));
+            } else if (comptime builtin.os.tag == .windows) {
                 // Win64: rcx=vmctx, rdx=addr, r8=count
                 try code.movRegReg(.r8, .rax); // count
                 try code.movRegReg(.rdx, .rcx); // addr
@@ -6657,7 +6813,10 @@ fn compileInstRA(
                 try code.movRegReg(.rsi, .rcx); // addr
             }
             try code.movRegReg(param_regs[0], .rbx);
-            try code.movRegMem(.rax, param_regs[0], vmctx_futex_notify_fn_field);
+            try code.movRegMem(.rax, param_regs[0], if (an.memory_idx == 0)
+                vmctx_futex_notify_fn_field
+            else
+                vmctx_futex_notify_indexed_fn_field);
             const shadow: u32 = if (comptime builtin.os.tag == .windows) 32 else 0;
             const stack_adjust: u32 = (shadow + 15) & ~@as(u32, 15);
             if (stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
@@ -6683,30 +6842,47 @@ fn compileInstRA(
 
             // The helper takes 64-bit operands as two u32, the low half first,
             // but the whole address, which can be above 4 GiB with its offset.
-            const Arg = struct { emit.Reg, enum { all, low, high } };
-            const args: []const Arg = if (aw.size == 4)
-                &.{ .{ .r11, .all }, .{ .rax, .low }, .{ .rcx, .low }, .{ .rcx, .high } }
+            const Part = enum { all, low, high };
+            const Arg = struct { reg: emit.Reg = .rax, part: Part = .all, imm: ?u32 = null };
+            const args: []const Arg = if (aw.memory_idx == 0)
+                if (aw.size == 4)
+                    &.{ .{ .reg = .r11 }, .{ .reg = .rax, .part = .low }, .{ .reg = .rcx, .part = .low }, .{ .reg = .rcx, .part = .high } }
+                else
+                    &.{ .{ .reg = .r11 }, .{ .reg = .rax, .part = .low }, .{ .reg = .rax, .part = .high }, .{ .reg = .rcx, .part = .low }, .{ .reg = .rcx, .part = .high } }
+            else if (aw.size == 4)
+                &.{ .{ .imm = aw.memory_idx }, .{ .reg = .r11 }, .{ .reg = .rax, .part = .low }, .{ .reg = .rcx, .part = .low }, .{ .reg = .rcx, .part = .high } }
             else
-                &.{ .{ .r11, .all }, .{ .rax, .low }, .{ .rax, .high }, .{ .rcx, .low }, .{ .rcx, .high } };
+                &.{ .{ .imm = aw.memory_idx }, .{ .reg = .r11 }, .{ .reg = .rax, .part = .low }, .{ .reg = .rax, .part = .high }, .{ .reg = .rcx, .part = .low }, .{ .reg = .rcx, .part = .high } };
             const on_win64 = comptime builtin.os.tag == .windows;
-            const shadow = 32;
-            const stack_adjust = if (on_win64) shadow + 16 else 0;
-            if (stack_adjust > 0) try code.subRegImm32(.rsp, stack_adjust);
+            const shadow: usize = if (on_win64) 32 else 0;
+            const reg_arg_capacity = param_regs.len - 1;
+            const stack_arg_count = args.len -| reg_arg_capacity;
+            const stack_adjust: usize = (shadow + stack_arg_count * 8 + 15) & ~@as(usize, 15);
+            if (stack_adjust > 0) try code.subRegImm32(.rsp, @intCast(stack_adjust));
             // Last argument first: rcx, which holds the timeout, is an argument too.
             var i = args.len;
             while (i > 0) {
                 i -= 1;
                 const in_reg = i + 1 < param_regs.len;
                 const to: emit.Reg = if (in_reg) param_regs[i + 1] else .r10;
-                const from, const part = args[i];
-                if (part == .low) try code.movRegReg32(to, from) else try code.movRegReg(to, from);
-                if (part == .high) try code.shiftRegImm8(to, 5, 32, true);
+                const arg = args[i];
+                if (arg.imm) |imm| {
+                    try code.movRegImm32(to, @bitCast(imm));
+                } else {
+                    if (arg.part == .low) try code.movRegReg32(to, arg.reg) else try code.movRegReg(to, arg.reg);
+                    if (arg.part == .high) try code.shiftRegImm8(to, 5, 32, true);
+                }
                 if (!in_reg) try code.movMemReg(.rsp, @intCast(shadow + (i + 1 - param_regs.len) * 8), to);
             }
             try code.movRegReg(param_regs[0], .rbx);
-            try code.movRegMem(.rax, .rbx, if (aw.size == 4) vmctx_futex_wait32_fn_field else vmctx_futex_wait64_fn_field);
+            try code.movRegMem(.rax, .rbx, if (aw.memory_idx == 0)
+                (if (aw.size == 4) vmctx_futex_wait32_fn_field else vmctx_futex_wait64_fn_field)
+            else if (aw.size == 4)
+                vmctx_futex_wait32_indexed_fn_field
+            else
+                vmctx_futex_wait64_indexed_fn_field);
             try code.callReg(.rax);
-            if (stack_adjust > 0) try code.addRegImm32(.rsp, stack_adjust);
+            if (stack_adjust > 0) try code.addRegImm32(.rsp, @intCast(stack_adjust));
             try writeDefTyped(code, alloc_result, dest, .rax, .i32);
         },
 
@@ -7422,7 +7598,7 @@ test "compileFunctionRA: prologue pins vmctx in rbx (#465) and memory_base in r1
     const block_id = try func.newBlock();
     const block = func.getBlock(block_id);
     const v0 = func.newVReg();
-    try block.append(.{ .op = .memory_size, .dest = v0, .type = .i32 });
+    try block.append(.{ .op = .{ .memory_size = 0 }, .dest = v0, .type = .i32 });
     try block.append(.{ .op = .{ .ret = v0 } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);
@@ -7528,7 +7704,7 @@ test "compileFunctionRA: memory.grow refreshes pinned r15 (issue #466)" {
     const v0 = func.newVReg();
     const v1 = func.newVReg();
     try block.append(.{ .op = .{ .iconst_32 = 1 }, .dest = v0, .type = .i32 });
-    try block.append(.{ .op = .{ .memory_grow = v0 }, .dest = v1, .type = .i32 });
+    try block.append(.{ .op = .{ .memory_grow = .{ .pages = v0 } }, .dest = v1, .type = .i32 });
     try block.append(.{ .op = .{ .ret = v1 } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);
@@ -7988,7 +8164,7 @@ test "compileFunctionRA: memory_size loads into allocated dest register" {
     const block_id = try func.newBlock();
     const block = func.getBlock(block_id);
     const v0 = func.newVReg();
-    try block.append(.{ .op = .memory_size, .dest = v0, .type = .i32 });
+    try block.append(.{ .op = .{ .memory_size = 0 }, .dest = v0, .type = .i32 });
     try block.append(.{ .op = .{ .ret = v0 } });
 
     const compile_result = try compileFunctionRA(&func, 0, allocator);

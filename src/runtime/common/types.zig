@@ -227,6 +227,11 @@ pub const aot_magic: u32 = 0x746f6100; // "\0aot"
 
 /// AOT format version
 pub const aot_version: u32 = 14;
+pub const aot_indexed_memory_version: u32 = 15;
+
+pub fn isSupportedAotVersion(version: u32) bool {
+    return version == aot_version or version == aot_indexed_memory_version;
+}
 
 test "ValType: numeric classification" {
     try std.testing.expect(ValType.i32.isNumeric());
@@ -467,6 +472,10 @@ pub const MemoryInstance = struct {
     /// opaque pointers to avoid a common/types.zig -> aot/runtime.zig cycle.
     vmctx_subscribers: std.ArrayListUnmanaged(*anyopaque) = .empty,
     subscriber_mutex: platform.Mutex = .init,
+    /// Refreshes those mirrors after every successful `grow`, whoever grows:
+    /// compiled code, the interpreter, the embedding API or the WASI thread
+    /// stacks. Set by the compiled runtime when it subscribes.
+    grow_observer: std.atomic.Value(?*const fn (*MemoryInstance) void) = .init(null),
     /// When non-null, `data.ptr == reserved_base` and `[reserved_base,
     /// reserved_base+reserved_size)` is a stable virtual address
     /// reservation (POSIX mmap, Windows VirtualAlloc). Non-shared `grow`
@@ -687,6 +696,12 @@ pub const MemoryInstance = struct {
     pub const SharedWaitError = shared_memory.WaitError || error{NotShared};
 
     pub fn grow(self: *MemoryInstance, delta: u32, allocator: std.mem.Allocator) !u32 {
+        const old_pages = try self.growStorage(delta, allocator);
+        if (self.grow_observer.load(.acquire)) |observer| observer(self);
+        return old_pages;
+    }
+
+    fn growStorage(self: *MemoryInstance, delta: u32, allocator: std.mem.Allocator) !u32 {
         if (self.shared_control) |control| {
             return control.grow(delta) catch |err| switch (err) {
                 error.MemoryGrowFailed => error.MemoryGrowFailed,
@@ -783,7 +798,13 @@ pub const MemoryInstance = struct {
         return control.cancelEpoch(ticket);
     }
 
-    pub fn subscribeVmCtx(self: *MemoryInstance, vmctx: *anyopaque, allocator: std.mem.Allocator) !void {
+    pub fn subscribeVmCtx(
+        self: *MemoryInstance,
+        vmctx: *anyopaque,
+        observer: *const fn (*MemoryInstance) void,
+        allocator: std.mem.Allocator,
+    ) !void {
+        self.grow_observer.store(observer, .release);
         self.subscriber_mutex.lock();
         defer self.subscriber_mutex.unlock();
         for (self.vmctx_subscribers.items) |subscriber| {

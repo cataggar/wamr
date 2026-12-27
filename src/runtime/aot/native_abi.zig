@@ -75,6 +75,14 @@ pub const VmCtx = extern struct {
     osr_poll_fn: usize = 0,
     funcref_ptrs_ptr: usize = 0,
     table_fill_fn: usize = 0,
+    _reserved_stack_limit: [2]usize = @splat(0),
+    memories_info_ptr: usize = 0,
+    mem_grow_indexed_fn: usize = 0,
+    mem_fill_indexed_fn: usize = 0,
+    mem_copy_indexed_fn: usize = 0,
+    futex_notify_indexed_fn: usize = 0,
+    futex_wait32_indexed_fn: usize = 0,
+    futex_wait64_indexed_fn: usize = 0,
 };
 
 pub const vmctx_func_table_type_backing_ptr_offset: u32 = @offsetOf(VmCtx, "func_table_type_backing_ptr");

@@ -486,7 +486,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             .hash_regular = shouldHashComponentInput(io, allocator, path, precompiled_manifest),
         }) catch |err| {
             if (err == error.InvalidVersion) {
-                std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version});
+                std.debug.print("Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of wamrc\n", .{ wamr.types.aot_version, wamr.types.aot_indexed_memory_version });
                 return 1;
             }
             switch (err) {
@@ -1865,7 +1865,7 @@ fn runAotReal(
     // 2. Load + instantiate the AOT image.
     var resolved = source.resolve(allocator) catch |err| {
         if (err == error.InvalidVersion)
-            std.debug.print("Error: the .cwasm file does not have version {d}; compile it again with this version of wamrc\n", .{wamr.types.aot_version})
+            std.debug.print("Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of wamrc\n", .{ wamr.types.aot_version, wamr.types.aot_indexed_memory_version })
         else
             std.debug.print("Error: failed to load AOT module: {}\n", .{err});
         return 1;
