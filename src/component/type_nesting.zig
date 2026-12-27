@@ -1035,8 +1035,11 @@ test "each instantiation of a component aliased from an outer component counts w
     try std.testing.expectError(error.TypeTooLarge, loader.load(try outerAliasChain(allocator, 10), allocator));
 }
 
-test "components and component and instance types nest 100 levels on a stack of 256 KiB, and no deeper" {
-    if (@import("builtin").single_threaded) return error.SkipZigTest;
+test "components and component and instance types nest 100 levels on a small stack, and no deeper" {
+    const builtin = @import("builtin");
+    if (builtin.single_threaded) return error.SkipZigTest;
+    // Debug builds need more for each level.
+    const stack_size: usize = if (builtin.mode == .debug) 384 * 1024 else 256 * 1024;
     const Load = struct {
         fn run(levels: u32, kind: u8, result: *anyerror!void) void {
             var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
@@ -1051,7 +1054,7 @@ test "components and component and instance types nest 100 levels on a stack of 
     };
     for ([_]u8{ 0, 0x41, 0x42 }) |kind| for ([_]u32{ max_depth, max_depth + 1 }) |levels| {
         var result: anyerror!void = undefined;
-        const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Load.run, .{ levels, kind, &result });
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Load.run, .{ levels, kind, &result });
         thread.join();
         if (levels == max_depth) try result else try std.testing.expectError(if (kind == 0) error.ComponentNestingTooDeep else error.TypeNestingTooDeep, result);
     };
