@@ -1,12 +1,12 @@
-//! End-to-end SIGINT graceful-shutdown driver for `wamr serve` (#918).
+//! End-to-end SIGINT graceful-shutdown driver for `zamr serve` (#918).
 //!
-//! Spawns `<wamr_exe> serve --addr=127.0.0.1:0 <component.wasm>` as a
+//! Spawns `<zamr_exe> serve --addr=127.0.0.1:0 <component.wasm>` as a
 //! subprocess, discovers the kernel-assigned ephemeral port by scraping
 //! the `Listening on 127.0.0.1:<port>` line from the child's stdout,
 //! confirms at least one successful HTTP request (`GET /` -> 200), then
 //! sends `SIGINT` and requires a *bounded, clean* `exit 0`.
 //!
-//! This is the regression net for #918: before the fix `wamr serve`
+//! This is the regression net for #918: before the fix `zamr serve`
 //! installed a graceful-shutdown handler only on Linux (so native macOS
 //! died with signal 2 / `Popen(-2)`), and even on Linux a SIGINT that
 //! raced the JIT compile was lost — the process wedged in `accept` until
@@ -18,7 +18,7 @@
 //! driver). Uses the `http-service.wasm` P3 fixture, which serves
 //! `GET / -> 200 "hey\n"`.
 //!
-//! Usage: `component-http-shutdown-driver <wamr_exe> <component.wasm>`
+//! Usage: `component-http-shutdown-driver <zamr_exe> <component.wasm>`
 //!
 //! Exit 0 on success; non-zero (with a message on stderr) otherwise.
 
@@ -26,7 +26,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const builtin = @import("builtin");
 
-const usage = "usage: component-http-shutdown-driver <wamr_exe> <component.wasm>\n";
+const usage = "usage: component-http-shutdown-driver <zamr_exe> <component.wasm>\n";
 
 /// Force-kills the server if it fails to exit within the deadline, so a
 /// regression can never hang the test suite indefinitely.
@@ -67,11 +67,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage, .{});
         std.process.exit(2);
     }
-    const wamr_exe = args[1];
+    const zamr_exe = args[1];
     const component_path = args[2];
 
     var child = try std.process.spawn(io, .{
-        .argv = &.{ wamr_exe, "serve", "--addr=127.0.0.1:0", component_path },
+        .argv = &.{ zamr_exe, "serve", "--addr=127.0.0.1:0", component_path },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .inherit,
@@ -196,7 +196,7 @@ fn sendReceiveOnce(
         sent += @intCast(n);
     }
 
-    // Read until the connection closes — wamr serves one response then
+    // Read until the connection closes — zamr serves one response then
     // closes (per `serveOneHttpConnection`).
     var total: usize = 0;
     while (true) {

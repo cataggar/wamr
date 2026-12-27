@@ -2,7 +2,7 @@
 
 Source-only Zig (and one mixed Zig+Rust) examples that exercise the
 [bytecodealliance Component-Model][bca] story end-to-end through
-[`wazig-dev/zabt`][cw] and wamr. The examples mirror the structure of the
+[`wazig-dev/zabt`][cw] and zamr. The examples mirror the structure of the
 [component-docs][cd] adder/calculator/command tutorial — Zig is the
 language column the upstream docs do not yet cover.
 
@@ -40,7 +40,7 @@ on machines that do not have the external toolchain installed.
 | Step                    | What it does                                                     |
 |-------------------------|------------------------------------------------------------------|
 | `zig build examples`     | Build, encode, and validate every component below.               |
-| `zig build examples-run` | Run the runnable examples through `./zig-out/bin/wamr` — `zig-hello` greeting + exit code, the two composed calculator commands, and the `zig-http` and `zig-http-petstore` curl-equivalent smokes (compile with `wamrc compile-component`, spin up `wamr serve --addr …`, send requests, assert the answers, such as `200 "Hello, world!\n"` / `404`). |
+| `zig build examples-run` | Run the runnable examples through `./zig-out/bin/zamr` — `zig-hello` greeting + exit code, the two composed calculator commands, and the `zig-http` and `zig-http-petstore` curl-equivalent smokes (compile with `zamrc compile-component`, spin up `zamr serve --addr …`, send requests, assert the answers, such as `200 "Hello, world!\n"` / `404`). |
 
 Outputs land under `zig-out/examples/`:
 
@@ -63,30 +63,30 @@ zig-out/examples/
 | Rust toolchain (`cargo`, `rustup`)    | recent stable | Mixed example only.                                  |
 | `wasm32-wasip1` Rust target           | —          | `rustup target add wasm32-wasip1`. Mixed example only.    |
 
-## What runs in wamr today
+## What runs in zamr today
 
-| Example                   | Builds | Validates | Runs in wamr today | Notes                                                      |
+| Example                   | Builds | Validates | Runs in zamr today | Notes                                                      |
 |---------------------------|:------:|:---------:|:------------------:|------------------------------------------------------------|
 | `zig-hello`               |   ✓    |     ✓     |         ✓          | End-to-end (greeting written via the captured-stdout flush); returns an explicit exit code via `wasi:cli/exit`. |
 | `zig-adder`               |   ✓    |     ✓     |        n/a         | Library component — no `wasi:cli/run`.                     |
 | `zig-calculator-cmd` (composed) | ✓ |     ✓     |         ✓          | Composed end-to-end through `zabt component compose`.       |
 | `mixed-zig-rust-calc`     |   ✓    |     ✓     |         ✓          | Composed end-to-end through `zabt component compose`.       |
-| `zig-http`                |   ✓    |     ✓     |         ✓          | Hand-rolled canonical-ABI handler; first real-world end-to-end exercise of wamr's `runHttpComponent`. |
+| `zig-http`                |   ✓    |     ✓     |         ✓          | Hand-rolled canonical-ABI handler; first real-world end-to-end exercise of zamr's `runHttpComponent`. |
 
 All composed examples produce valid components that run in
-[Wasmtime][wasmtime] and on wamr today. `zabt component compose` emits
+[Wasmtime][wasmtime] and on zamr today. `zabt component compose` emits
 the cross-component plumbing in the inline-export form (rather than the
 aliased-instance form `wasm-tools compose` historically used); both
-shapes are spec-valid, and wamr's component loader handles both.
+shapes are spec-valid, and zamr's component loader handles both.
 
-The `zig-hello` runtime test asserts that wamr exits 0 and emits the
+The `zig-hello` runtime test asserts that zamr exits 0 and emits the
 greeting on host stdout (fd 1).
 
 [wasmtime]: https://wasmtime.dev/
 
 ## Caveats
 
-- Component-Model support in wamr is still in **preview**; behaviour
+- Component-Model support in zamr is still in **preview**; behaviour
   may shift between releases. Each example's README pins its
   expectations to the current state of the runtime.
 - The wasi-preview1 → Component adapter is bundled inside the
@@ -100,7 +100,7 @@ greeting on host stdout (fd 1).
   `wasi:cli/exit.exit-with-code(u8)` (with a defensive fallback to
   the stable `exit(result<_, _>)`). `exit-with-code` is the
   `@unstable(feature = cli-exit-with-code)` extension of the
-  wasi-cli@0.2.6 interface — wamr supports it unconditionally,
+  wasi-cli@0.2.6 interface — zamr supports it unconditionally,
   while Wasmtime v44 gates the linker binding behind
   `-S cli-exit-with-code`. To run `zig-hello` / `mixed-zig-rust-calc`
   on wasmtime: `wasmtime run -S cli-exit-with-code <component>.wasm`.

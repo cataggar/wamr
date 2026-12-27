@@ -354,7 +354,7 @@ fn sample(pages: Pages, stage: []const u8) !Sample {
 }
 
 fn allocationEvidence(o: Options, counter: *const allocations.Counter, stage: []const u8) !void {
-    try o.evidence.print("WAMR_NATIVE_ALLOCATOR stage={s} method=caller-requested-bytes live={d} peak={d}\n", .{ stage, counter.live, counter.peak });
+    try o.evidence.print("ZAMR_NATIVE_ALLOCATOR stage={s} method=caller-requested-bytes live={d} peak={d}\n", .{ stage, counter.live, counter.peak });
     try o.evidence.flush();
 }
 
@@ -367,7 +367,7 @@ pub fn run(o: Options) !void {
     return runImpl(o) catch |failure| {
         // Best effort only: a broken transport cannot be repaired by inventing
         // a result. Preserve the original error for the enclosing capture.
-        o.evidence.print("WAMR_NATIVE_FAILURE stage=producer error={s}\n", .{@errorName(failure)}) catch {};
+        o.evidence.print("ZAMR_NATIVE_FAILURE stage=producer error={s}\n", .{@errorName(failure)}) catch {};
         o.evidence.flush() catch {};
         return failure;
     };
@@ -405,7 +405,7 @@ fn runImpl(o: Options) !void {
             for (0..input.steady + 1) |index| {
                 if (index != 0) {
                     const event = session.resetTimed();
-                    try o.evidence.writeAll("WAMR_NATIVE_RESET=");
+                    try o.evidence.writeAll("ZAMR_NATIVE_RESET=");
                     try std.json.Stringify.value(.{
                         .before_invocation = index + 1,
                         .outcome = @tagName(event.outcome),
@@ -424,7 +424,7 @@ fn runImpl(o: Options) !void {
                     }
                 }
                 const invocation = session.invoke("_start") catch |failure| {
-                    try o.evidence.print("WAMR_NATIVE_FAILURE stage=invocation-open error={s}\n", .{@errorName(failure)});
+                    try o.evidence.print("ZAMR_NATIVE_FAILURE stage=invocation-open error={s}\n", .{@errorName(failure)});
                     try o.evidence.flush();
                     outcome = "error";
                     break;
@@ -463,7 +463,7 @@ fn runImpl(o: Options) !void {
                 }
             }
         } else |failure| {
-            try o.evidence.print("WAMR_NATIVE_FAILURE stage=setup error={s}\n", .{@errorName(failure)});
+            try o.evidence.print("ZAMR_NATIVE_FAILURE stage=setup error={s}\n", .{@errorName(failure)});
             try o.evidence.flush();
         }
     }
@@ -484,7 +484,7 @@ fn runImpl(o: Options) !void {
     };
     const clock = .{ .source = o.clock.source, .unit = "ns", .ticks_per_second = @as(u64, 1_000_000_000), .resolution_ticks = resolution };
     // Correctness-only transport is deliberately unimportable as measurement.
-    try o.result.writeAll(if (o.deployment.qualification == .independently_qualified_hardware) "WAMR_BENCH_RESULT=" else "WAMR_NATIVE_CHECK_RESULT=");
+    try o.result.writeAll(if (o.deployment.qualification == .independently_qualified_hardware) "WAMR_BENCH_RESULT=" else "ZAMR_NATIVE_CHECK_RESULT=");
     try std.json.Stringify.value(.{
         .schema_version = 2,
         .kind = "wamr-native-benchmark-result",

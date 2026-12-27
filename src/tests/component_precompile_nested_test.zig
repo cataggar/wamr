@@ -18,15 +18,15 @@
 //! `instance.zig:2292`.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 
-const config = wamr.config;
-const instance = wamr.component_instance;
-const core_types = wamr.types;
-const aot_runtime_mod = wamr.aot_runtime;
-const component_aot = wamr.component_aot;
-const component_aot_compile = wamr.component_aot_compile;
+const config = zamr.config;
+const instance = zamr.component_instance;
+const core_types = zamr.types;
+const aot_runtime_mod = zamr.aot_runtime;
+const component_aot = zamr.component_aot;
+const component_aot_compile = zamr.component_aot_compile;
 
 /// Same i32->i32 +42 module used by the phase-1 smoke test.
 const core_wasm = [_]u8{
@@ -135,7 +135,7 @@ test "#676: precompile recurses into nested sub-components" {
 
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component = try zamr.component_loader.load(component_bytes, parse_arena.allocator());
 
     try std.testing.expectEqual(@as(usize, 1), component.components.len);
     try std.testing.expectEqual(@as(usize, 0), component.core_modules.len);
@@ -189,7 +189,7 @@ test "#889: nested sub-components attach lazy-JIT sidecars by core_wasm identity
 
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component = try zamr.component_loader.load(component_bytes, parse_arena.allocator());
 
     const inst = try instance.instantiateWithOptions(&component, allocator, in_mem.instantiationOptions());
     defer inst.deinit();

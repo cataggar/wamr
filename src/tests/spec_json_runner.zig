@@ -2,7 +2,7 @@
 //!
 //! Reads JSON files produced by wast2json, executing module loads,
 //! assert_return, assert_trap, and assert_invalid/assert_malformed
-//! commands against the WAMR runtime.
+//! commands against the Zamr runtime.
 //!
 //! ## Modes
 //!
@@ -31,8 +31,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const root = @import("wamr");
-const wamr = root.wamr;
+const root = @import("zamr");
+const zamr = root.zamr;
 const types = root.types;
 const instance_mod = root.instance;
 const zabt = @import("zabt");
@@ -131,7 +131,7 @@ fn validateShouldReject(
             zabt.Validator.validate(&wat_module, .{}) catch return .passed;
             const wasm_bytes = zabt.binary.writer.writeModule(allocator, &wat_module) catch return .passed;
             defer allocator.free(wasm_bytes);
-            var runtime = wamr.Runtime.init(allocator);
+            var runtime = zamr.Runtime.init(allocator);
             defer runtime.deinit();
             var mod = runtime.loadModule(wasm_bytes) catch return .passed;
             mod.deinit();
@@ -144,7 +144,7 @@ fn validateShouldReject(
     defer allocator.free(wasm_path);
     const wasm_data = cwd.readFileAlloc(io, wasm_path, allocator, @fromBackingInt(@intCast(10 * 1024 * 1024))) catch return .passed;
     defer allocator.free(wasm_data);
-    var runtime = wamr.Runtime.init(allocator);
+    var runtime = zamr.Runtime.init(allocator);
     defer runtime.deinit();
     var mod = runtime.loadModule(wasm_data) catch return .passed;
     mod.deinit();
@@ -204,7 +204,7 @@ fn instantiateShouldReject(
     const wasm_data = cwd.readFileAlloc(io, wasm_path, allocator, @fromBackingInt(@intCast(10 * 1024 * 1024))) catch return .passed;
     defer allocator.free(wasm_data);
 
-    var runtime = wamr.Runtime.init(allocator);
+    var runtime = zamr.Runtime.init(allocator);
     defer runtime.deinit();
     var mod = runtime.loadModule(wasm_data) catch return .passed;
     defer mod.deinit();
@@ -1030,11 +1030,11 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
     const commands = parsed.value.commands;
 
     var result = SpecTestResult{ .file = json_path };
-    var runtime = wamr.Runtime.init(allocator);
+    var runtime = zamr.Runtime.init(allocator);
     defer runtime.deinit();
 
-    var current_module: ?wamr.Module = null;
-    var current_instance: ?wamr.Instance = null;
+    var current_module: ?zamr.Module = null;
+    var current_instance: ?zamr.Instance = null;
     // Whether current_instance is owned (needs deinit) or borrowed from reg_instances
     var current_instance_owned: bool = false;
 
@@ -1047,7 +1047,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
     defer module_registry.deinit();
 
     // Named instance registry: maps JSON module name ($Mg, $Mt, etc.) → instance for assertion lookup
-    var named_instances = std.StringHashMap(wamr.Instance).init(allocator);
+    var named_instances = std.StringHashMap(zamr.Instance).init(allocator);
     defer named_instances.deinit();
 
     // Track allocated registry name strings for cleanup
@@ -1058,8 +1058,8 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
     }
 
     // Keep registered modules alive so cross-module import pointers stay valid.
-    var reg_mod_ptrs: std.ArrayList(*wamr.Module) = .empty;
-    var reg_instances: std.ArrayList(wamr.Instance) = .empty;
+    var reg_mod_ptrs: std.ArrayList(*zamr.Module) = .empty;
+    var reg_instances: std.ArrayList(zamr.Instance) = .empty;
     var reg_wasm_data: std.ArrayList([]u8) = .empty;
     var failed_instances: std.ArrayListUnmanaged(*types.ModuleInstance) = .empty;
 
@@ -1178,7 +1178,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                         // Transfer the Module to the heap. We must NOT copy it because
                         // the ArenaAllocator inside has internal pointers. Instead, allocate
                         // and move the bytes, then null out current_module to prevent deinit.
-                        const mod_heap = allocator.create(wamr.Module) catch {
+                        const mod_heap = allocator.create(zamr.Module) catch {
                             result.passed += 1;
                             continue;
                         };
@@ -1205,7 +1205,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             };
             // If a named module is specified in the register command, look it up
-            const target_inst = resolveActionModule(wamr.Instance, cmd.name, &named_instances, current_instance);
+            const target_inst = resolveActionModule(zamr.Instance, cmd.name, &named_instances, current_instance);
             if (target_inst) |inst| {
                 const name_copy = allocator.dupe(u8, reg_name) catch {
                     result.skipped += 1;
@@ -1224,7 +1224,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 if (current_instance_owned) {
                     // Heap-allocate Module so WasmModule address stays stable
                     if (current_module) |mod| {
-                        const mod_heap = allocator.create(wamr.Module) catch {
+                        const mod_heap = allocator.create(zamr.Module) catch {
                             result.skipped += 1;
                             continue;
                         };
@@ -1266,7 +1266,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
 
             // Handle "get" actions (global.get by export name)
             if (std.mem.eql(u8, action.type, "get")) {
-                const resolved_get_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
+                const resolved_get_inst = resolveActionModule(zamr.Instance, action.module, &named_instances, current_instance);
                 const get_inst = resolved_get_inst orelse {
                     result.skipped += 1;
                     continue;
@@ -1303,7 +1303,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
             }
 
             // Resolve instance: use action.module if specified, else current
-            const resolved_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
+            const resolved_inst = resolveActionModule(zamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -1398,7 +1398,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
             }
 
             // Resolve instance: use action.module if specified, else current
-            const resolved_trap_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
+            const resolved_trap_inst = resolveActionModule(zamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_trap_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -1595,7 +1595,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                     freeImportContext(ctx, allocator);
                     // Keep the module alive — elem segments may have placed
                     // funcrefs in shared tables that reference this module.
-                    const mod_heap = allocator.create(wamr.Module) catch {
+                    const mod_heap = allocator.create(zamr.Module) catch {
                         mod.deinit();
                         allocator.free(wasm_data);
                         result.passed += 1;
@@ -1643,7 +1643,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             }
 
-            const resolved_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
+            const resolved_inst = resolveActionModule(zamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_inst orelse {
                 result.skipped += 1;
                 continue;
@@ -1677,7 +1677,7 @@ pub fn runSpecTestFile(json_path: []const u8, allocator: std.mem.Allocator, io: 
                 continue;
             }
             // Resolve instance: use action.module if specified, else current
-            const resolved_action_inst = resolveActionModule(wamr.Instance, action.module, &named_instances, current_instance);
+            const resolved_action_inst = resolveActionModule(zamr.Instance, action.module, &named_instances, current_instance);
             var inst = resolved_action_inst orelse {
                 result.skipped += 1;
                 continue;

@@ -1370,7 +1370,7 @@ pub const CanonPtrLenError = error{
 };
 
 pub fn validatePtrLen(memory_len: usize, pl: InterfaceValue.PtrLen, kind: enum { string, list }, elem_align: u32, elem_size: u32, context: []const u8) CanonPtrLenError!void {
-    if (comptime !config.wamr_strict_canon) return;
+    if (comptime !config.zamr_strict_canon) return;
     const label = @tagName(kind);
     if (kind == .list and elem_align > 1 and pl.ptr % elem_align != 0) {
         std.log.warn("[{s}] {s} ptr {d} is not aligned to {d}", .{ context, label, pl.ptr, elem_align });
@@ -1435,7 +1435,7 @@ pub fn mapEntryLayout(reg: TypeRegistry, m: ctypes.MapType) MapEntryLayout {
 }
 
 pub fn validatePtrLenValue(memory_len: usize, val: InterfaceValue, t: ctypes.ValType, reg: TypeRegistry, context: []const u8) (CanonPtrLenError || error{InvalidTypeIndex})!void {
-    if (comptime !config.wamr_strict_canon) return;
+    if (comptime !config.zamr_strict_canon) return;
     switch (t) {
         .string => try validatePtrLen(memory_len, val.string, .string, 1, 1, context),
         .list => |idx| {
@@ -1490,7 +1490,7 @@ pub fn validatePtrLenValue(memory_len: usize, val: InterfaceValue, t: ctypes.Val
 }
 
 fn validatePtrLenValueFromDef(memory_len: usize, val: InterfaceValue, td: ctypes.TypeDef, reg: TypeRegistry, context: []const u8) (CanonPtrLenError || error{InvalidTypeIndex})!void {
-    if (comptime !config.wamr_strict_canon) return;
+    if (comptime !config.zamr_strict_canon) return;
     switch (td) {
         .val => |inner| try validatePtrLenValue(memory_len, val, inner, reg, context),
         .list => |list| {
@@ -2433,7 +2433,7 @@ test "map<K, V> layout, store/load, flat lower, and validation (WASI 0.3.1)" {
     try std.testing.expectEqual(@as(u32, 2), loaded.map.len);
 
     try validatePtrLenValue(64, loaded, .{ .map = 0 }, reg, "map-test");
-    if (comptime config.wamr_strict_canon) {
+    if (comptime config.zamr_strict_canon) {
         try std.testing.expectError(
             error.CanonListMisaligned,
             validatePtrLenValue(64, .{ .map = .{ .ptr = 4, .len = 1 } }, .{ .map = 1 }, reg, "map-test"),

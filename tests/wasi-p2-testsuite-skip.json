@@ -1,4 +1,4 @@
 {
-    "_comment": "Skip-list for `zig build wasi-p2-testsuite`: components that `examples-run` builds but does not run through wamr, each with a one-line reason and a tracking issue. Empty: every wired component runs through `wamr run` or `wamr serve` in CI. Suite key matches `tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip1/manifest.json` `name` convention.",
+    "_comment": "Skip-list for `zig build wasi-p2-testsuite`: components that `examples-run` builds but does not run through zamr, each with a one-line reason and a tracking issue. Empty: every wired component runs through `zamr run` or `zamr serve` in CI. Suite key matches `tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip1/manifest.json` `name` convention.",
     "skip": []
 }

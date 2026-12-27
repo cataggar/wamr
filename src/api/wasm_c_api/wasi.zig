@@ -344,7 +344,7 @@ fn readInheritedEnv(io: std.Io) ![]const []const u8 {
 
 fn createMemoryStdinFd(io: std.Io, data: []const u8) !std.posix.fd_t {
     if (comptime builtin.os.tag == .linux) {
-        const rc = std.os.linux.memfd_create("wamr_wasi_stdin", 0);
+        const rc = std.os.linux.memfd_create("zamr_wasi_stdin", 0);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.SystemResources;
         const fd: std.posix.fd_t = @intCast(rc);
         errdefer {

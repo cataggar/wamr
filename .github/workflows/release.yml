@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to verify without publishing (for example 3.0.0-dev.14)"
+        description: "Version to verify without publishing (for example 1.0.0-beta.1)"
         required: true
         type: string
 
@@ -54,15 +54,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-    # Windows targets sign via Azure Trusted Signing over OIDC. Run those
-    # jobs in the `release` GitHub Environment so their OIDC subject is the
-    # tag-independent `repo:cataggar/wamr:environment:release`, matched by a
-    # single federated identity credential — subject-based FICs can't
-    # wildcard `refs/tags/v*`, so a per-tag FIC would otherwise be needed
-    # before every release (cataggar/wamr#830). Non-Windows jobs get no
-    # environment (empty string) so a future environment protection rule
-    # can't gate the whole matrix.
-    environment: ${{ endsWith(matrix.target, '-windows') && 'release' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,13 +64,14 @@ jobs:
           - os: ubuntu-26.04-arm
             target: aarch64-linux
             name: linux-arm64
-          - os: macos-14
-            target: aarch64-macos
-            name: macos-arm64
           - os: windows-latest
             target: x86_64-windows
             name: windows-x64
-          # Cross-compiled targets
+          # Cross-compiled targets. The macOS ones too: a macOS runner is often
+          # not available.
+          - os: ubuntu-26.04
+            target: aarch64-macos
+            name: macos-arm64
           - os: ubuntu-26.04
             target: x86_64-macos
             name: macos-x64
@@ -116,32 +108,11 @@ jobs:
         shell: bash
         run: zig build -Doptimize=fast -Dtarget=${{ matrix.target }} -Dstrip=true -Dstack-protector=true "-Dversion=$RELEASE_VERSION" -j4
 
-      - name: Azure login (for signing)
-        if: endsWith(matrix.target, '-windows')
-        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Sign Windows binaries with Trusted Signing
-        if: endsWith(matrix.target, '-windows')
-        uses: azure/trusted-signing-action@b443cf8ea4124818d2ea9f043cba29fc3ec47b16 # v1.2.0
-        with:
-          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
-          files-folder: zig-out/bin
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
       - name: Package
         shell: bash
         run: |
-          PKGNAME="wamr-$RELEASE_VERSION-${{ matrix.name }}"
-          TOOLS="wamr wamrc"
+          PKGNAME="zamr-$RELEASE_VERSION-${{ matrix.name }}"
+          TOOLS="zamr zamrc"
           mkdir -p "$PKGNAME/bin"
           case "${{ matrix.target }}" in
             wasm32-wasi) EXT=".wasm" ;;
@@ -168,20 +139,17 @@ jobs:
       - name: Verify packaged tools
         shell: bash
         run: |
-          PKGNAME="wamr-$RELEASE_VERSION-${{ matrix.name }}"
+          PKGNAME="zamr-$RELEASE_VERSION-${{ matrix.name }}"
           EXTRA=()
           case "${{ matrix.name }}" in
-            linux-x64|linux-arm64|macos-arm64|windows-x64)
+            linux-x64|linux-arm64|windows-x64)
               EXTRA+=(--require-smoke) ;;
           esac
           case "${{ matrix.target }}" in
             *-windows)
-              ARCHIVE="$PKGNAME.zip"
-              EXTRA+=(--require-signature)
-              ;;
+              ARCHIVE="$PKGNAME.zip" ;;
             *)
-              ARCHIVE="$PKGNAME.tar.gz"
-              ;;
+              ARCHIVE="$PKGNAME.tar.gz" ;;
           esac
           zig run scripts/release_artifacts.zig -- verify \
             --version "$RELEASE_VERSION" --source-sha "$GITHUB_SHA" \
@@ -189,25 +157,15 @@ jobs:
             --work-dir .release-smoke --output "$PKGNAME.verification.json" \
             "${EXTRA[@]}"
 
-      - name: Generate SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
-        with:
-          path: wamr-${{ needs.prepare.outputs.version }}-${{ matrix.name }}/
-          output-file: wamr-${{ needs.prepare.outputs.version }}-${{ matrix.name }}.sbom.spdx.json
-          upload-artifact: false
-          # Publishing is centralized in the tag-only release step.
-          upload-release-assets: false
-
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.name }}
           retention-days: 7
           path: |
-            wamr-*.tar.gz
-            wamr-*.zip
-            wamr-*.sbom.spdx.json
-            wamr-*.verification.json
+            zamr-*.tar.gz
+            zamr-*.zip
+            zamr-*.verification.json
 
   source:
     name: Source tarball
@@ -220,7 +178,7 @@ jobs:
 
       - name: Package source
         run: |
-          PKGNAME="wamr-$RELEASE_VERSION"
+          PKGNAME="zamr-$RELEASE_VERSION"
           git archive --format=tar --prefix="$PKGNAME/" HEAD | xz > "$PKGNAME.tar.xz"
 
       - name: Upload artifacts
@@ -229,7 +187,7 @@ jobs:
           name: source
           retention-days: 7
           path: |
-            wamr-*.tar.xz
+            zamr-*.tar.xz
 
   release:
     name: Verify release inventory
@@ -270,11 +228,10 @@ jobs:
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: |
-            release-assets/wamr-*.tar.gz
-            release-assets/wamr-*.tar.xz
-            release-assets/wamr-*.zip
-            release-assets/wamr-*.sbom.spdx.json
-            release-assets/wamr-*.verification.json
+            release-assets/zamr-*.tar.gz
+            release-assets/zamr-*.tar.xz
+            release-assets/zamr-*.zip
+            release-assets/zamr-*.verification.json
             release-assets/release-manifest.json
             release-assets/RELEASE_NOTES.md
             release-assets/SHA256SUMS
@@ -294,18 +251,14 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:
-          name: wamr ${{ needs.prepare.outputs.version }}
+          name: zamr ${{ needs.prepare.outputs.version }}
           body_path: release-assets/RELEASE_NOTES.md
           files: |
-            release-assets/wamr-*.tar.gz
-            release-assets/wamr-*.tar.xz
-            release-assets/wamr-*.zip
-            release-assets/wamr-*.sbom.spdx.json
-            release-assets/wamr-*.verification.json
-            release-assets/release-manifest.json
-            release-assets/RELEASE_NOTES.md
-            release-assets/SHA256SUMS
+            release-assets/zamr-*.tar.gz
+            release-assets/zamr-*.tar.xz
+            release-assets/zamr-*.zip
           fail_on_unmatched_files: true
-          draft: false
+          # Review the notes and files, then publish by hand. Run the
+          # macos-arm64 archive on a Mac first: this workflow never runs it.
+          draft: true
           prerelease: ${{ contains(needs.prepare.outputs.version, 'dev') }}
-          make_latest: ${{ contains(needs.prepare.outputs.version, 'dev') && 'false' || 'legacy' }}

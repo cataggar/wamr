@@ -1,4 +1,4 @@
-//! `--invoke <export>[=arg1,arg2,...]` support for `wamr run`.
+//! `--invoke <export>[=arg1,arg2,...]` support for `zamr run`.
 //!
 //! Parses named export invocation specifications, validates and parses typed
 //! scalar arguments (`i32`, `i64`, `f32`, `f64`), executes the export in
@@ -6,7 +6,7 @@
 //! typed return values deterministically to stdout (one per line; empty for void).
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const sandbox = @import("sandbox.zig");
 
 pub const InvokeSpec = struct {
@@ -28,7 +28,7 @@ pub const ArgParseDetail = struct {
     actual_count: usize = 0,
     arg_index: usize = 0,
     bad_token: []const u8 = "",
-    bad_type: ?wamr.types.ValType = null,
+    bad_type: ?zamr.types.ValType = null,
 };
 
 /// Split `<export>[=arg1,arg2,...]` into export name and raw comma-separated args.
@@ -132,9 +132,9 @@ fn parseFloat(comptime F: type, token: []const u8) error{InvalidArgumentLiteral}
 pub fn parseTypedArgs(
     allocator: std.mem.Allocator,
     raw_args: []const u8,
-    param_types: []const wamr.types.ValType,
+    param_types: []const zamr.types.ValType,
     detail_out: ?*ArgParseDetail,
-) ParseArgsError![]wamr.types.Value {
+) ParseArgsError![]zamr.types.Value {
     var tokens: std.ArrayListUnmanaged([]const u8) = .empty;
     defer tokens.deinit(allocator);
 
@@ -177,7 +177,7 @@ pub fn parseTypedArgs(
         }
     }
 
-    const values = try allocator.alloc(wamr.types.Value, param_types.len);
+    const values = try allocator.alloc(zamr.types.Value, param_types.len);
     errdefer allocator.free(values);
 
     for (param_types, tokens.items, 0..) |pt, tok, idx| {
@@ -240,7 +240,7 @@ fn formatFloat(comptime F: type, buf: []u8, v: F) ![]const u8 {
 }
 
 /// Format a single scalar `Value` into `buf`.
-pub fn formatValue(buf: []u8, val: wamr.types.Value) error{ NoSpaceLeft, UnsupportedResultType }![]const u8 {
+pub fn formatValue(buf: []u8, val: zamr.types.Value) error{ NoSpaceLeft, UnsupportedResultType }![]const u8 {
     return switch (val) {
         .i32 => |v| std.fmt.bufPrint(buf, "{d}", .{v}),
         .i64 => |v| std.fmt.bufPrint(buf, "{d}", .{v}),
@@ -251,7 +251,7 @@ pub fn formatValue(buf: []u8, val: wamr.types.Value) error{ NoSpaceLeft, Unsuppo
 }
 
 /// Format a slice of return values as newline-terminated lines (empty for void).
-pub fn allocFormatResults(allocator: std.mem.Allocator, results: []const wamr.types.Value) ![]u8 {
+pub fn allocFormatResults(allocator: std.mem.Allocator, results: []const zamr.types.Value) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     var scratch: [128]u8 = undefined;
@@ -269,7 +269,7 @@ fn writeStdout(io: std.Io, text: []const u8) void {
     stdout_file.writeStreamingAll(io, text) catch {};
 }
 
-fn scalarResultToValue(res: wamr.aot_runtime.ScalarResult) ?wamr.types.Value {
+fn scalarResultToValue(res: zamr.aot_runtime.ScalarResult) ?zamr.types.Value {
     return switch (res) {
         .i32 => |v| .{ .i32 = v },
         .i64 => |v| .{ .i64 = v },
@@ -285,7 +285,7 @@ fn scalarResultToValue(res: wamr.aot_runtime.ScalarResult) ?wamr.types.Value {
 pub fn validateCoreWasm(allocator: std.mem.Allocator, wasm_data: []const u8, spec: InvokeSpec) u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const module = wamr.loader.load(wasm_data, arena.allocator()) catch return 0;
+    const module = zamr.loader.load(wasm_data, arena.allocator()) catch return 0;
     const exp = module.findExport(spec.export_name, .function) orelse {
         std.debug.print("error: exported function '{s}' not found\n", .{spec.export_name});
         return 2;
@@ -320,10 +320,10 @@ pub fn validateCoreWasm(allocator: std.mem.Allocator, wasm_data: []const u8, spe
 pub fn executeInterpreter(
     io: std.Io,
     allocator: std.mem.Allocator,
-    module: *const wamr.types.WasmModule,
-    module_inst: *wamr.types.ModuleInstance,
-    wasi_ctx: *wamr.WasiProcessState,
-    manager: ?*wamr.thread_manager.ThreadManager,
+    module: *const zamr.types.WasmModule,
+    module_inst: *zamr.types.ModuleInstance,
+    wasi_ctx: *zamr.WasiProcessState,
+    manager: ?*zamr.thread_manager.ThreadManager,
     wd: *const sandbox.Watchdog,
     cancel_ptr: ?*const std.atomic.Value(u32),
     remaining_fuel: *u64,
@@ -359,7 +359,7 @@ pub fn executeInterpreter(
     defer allocator.free(parsed_args);
 
     if (module.start_function != null) {
-        wamr.instance.runStartFunctionWithOptions(module_inst, .{
+        zamr.instance.runStartFunctionWithOptions(module_inst, .{
             .fuel = remaining_fuel.*,
             .cancel_flag = cancel_ptr,
             .remaining_fuel_out = remaining_fuel,
@@ -371,7 +371,7 @@ pub fn executeInterpreter(
         };
     }
 
-    const env = wamr.exec_env.ExecEnv.create(module_inst, stack_size, allocator) catch |err| {
+    const env = zamr.exec_env.ExecEnv.create(module_inst, stack_size, allocator) catch |err| {
         std.debug.print("Error: failed to create execution environment: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -384,7 +384,7 @@ pub fn executeInterpreter(
         };
     }
 
-    wamr.interp.executeFunctionWithOptions(env, exp.index, .{
+    zamr.interp.executeFunctionWithOptions(env, exp.index, .{
         .fuel = remaining_fuel.*,
         .cancel_flag = cancel_ptr,
         .remaining_fuel_out = remaining_fuel,
@@ -402,7 +402,7 @@ pub fn executeInterpreter(
     }
 
     const result_count = func_type.results.len;
-    const results = allocator.alloc(wamr.types.Value, result_count) catch return 1;
+    const results = allocator.alloc(zamr.types.Value, result_count) catch return 1;
     defer allocator.free(results);
     var i: usize = result_count;
     while (i > 0) {
@@ -421,18 +421,18 @@ pub fn executeInterpreter(
 pub fn executeAot(
     io: std.Io,
     allocator: std.mem.Allocator,
-    aot_module: *const wamr.aot_loader.AotModule,
-    aot_inst: *wamr.aot_runtime.AotInstance,
-    ctx: *wamr.WasiCtx,
-    manager: ?*wamr.thread_manager.ThreadManager,
+    aot_module: *const zamr.aot_loader.AotModule,
+    aot_inst: *zamr.aot_runtime.AotInstance,
+    ctx: *zamr.WasiCtx,
+    manager: ?*zamr.thread_manager.ThreadManager,
     wd: *const sandbox.Watchdog,
     spec: InvokeSpec,
 ) u8 {
-    const func_idx = wamr.aot_runtime.findExportFunc(aot_inst, spec.export_name) orelse {
+    const func_idx = zamr.aot_runtime.findExportFunc(aot_inst, spec.export_name) orelse {
         std.debug.print("error: exported function '{s}' not found\n", .{spec.export_name});
         return 2;
     };
-    const func_type = wamr.aot_runtime.findExportFuncType(aot_inst, func_idx) orelse {
+    const func_type = zamr.aot_runtime.findExportFuncType(aot_inst, func_idx) orelse {
         std.debug.print("error: exported function '{s}' has no function type metadata\n", .{spec.export_name});
         return 2;
     };
@@ -461,8 +461,8 @@ pub fn executeAot(
     defer allocator.free(parsed_args);
 
     if (aot_module.start_function) |start_idx| {
-        var start_results: [0]wamr.aot_runtime.ScalarResult = .{};
-        _ = wamr.aot_runtime.callFuncScalar(
+        var start_results: [0]zamr.aot_runtime.ScalarResult = .{};
+        _ = zamr.aot_runtime.callFuncScalar(
             aot_inst,
             start_idx,
             &.{},
@@ -479,8 +479,8 @@ pub fn executeAot(
         };
     }
 
-    var raw_results: [16]wamr.aot_runtime.ScalarResult = undefined;
-    const out_slice = wamr.aot_runtime.callFuncScalar(
+    var raw_results: [16]zamr.aot_runtime.ScalarResult = undefined;
+    const out_slice = zamr.aot_runtime.callFuncScalar(
         aot_inst,
         func_idx,
         func_type.params,
@@ -500,7 +500,7 @@ pub fn executeAot(
         if (winner.kind == .exit) return @intCast(winner.code & 0xFF);
     }
 
-    var values_buf: [16]wamr.types.Value = undefined;
+    var values_buf: [16]zamr.types.Value = undefined;
     for (out_slice, 0..) |sr, idx| {
         values_buf[idx] = scalarResultToValue(sr) orelse {
             std.debug.print("error: unsupported result value for --invoke\n", .{});
@@ -556,7 +556,7 @@ test "invoke: tryParseArg accepts --invoke VAL and --invoke=VAL and rejects dupl
 }
 
 test "invoke: parseTypedArgs parses i32/i64 decimal & hex and f32/f64 specials" {
-    const param_types = [_]wamr.types.ValType{ .i32, .i32, .i32, .i64, .i64, .f32, .f64, .f64, .f64 };
+    const param_types = [_]zamr.types.ValType{ .i32, .i32, .i32, .i64, .i64, .f32, .f64, .f64, .f64 };
     const vals = try parseTypedArgs(
         testing.allocator,
         "-42,0xffffffff,-0x80000000,9223372036854775807,0xffffffffffffffff,3.5,nan,inf,-inf",
@@ -615,7 +615,7 @@ test "invoke: allocFormatResults formats void, scalar, multi-value, nan, and inf
     defer testing.allocator.free(empty);
     try testing.expectEqualStrings("", empty);
 
-    const vals = [_]wamr.types.Value{
+    const vals = [_]zamr.types.Value{
         .{ .i32 = -7 },
         .{ .i64 = 1234567890123 },
         .{ .f32 = 2.5 },

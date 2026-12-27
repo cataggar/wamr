@@ -75,7 +75,7 @@ test "runner output preserves optional fields and Unicode line boundaries" {
     const allocator = std.testing.allocator;
     const rows = try parse(
         allocator,
-        "diagnostic\r\nbench\tadd\twamr\tok\t42\t1000\t2_000\t100\t256\xc2\x85" ++
+        "diagnostic\r\nbench\tadd\tzamr\tok\t42\t1000\t2_000\t100\t256\xc2\x85" ++
             "bench\tmul\taot\tunsupported\t-\t-\t-\t100\t-\xe2\x80\xa8",
         3,
     );

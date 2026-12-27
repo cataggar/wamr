@@ -1,13 +1,13 @@
 //! End-to-end smoke driver for `examples/zig-http`.
 //!
-//! Spawns `<wamr> serve --precompiled-manifest <manifest>
+//! Spawns `<zamr> serve --precompiled-manifest <manifest>
 //! --addr=127.0.0.1:<port> <component.wasm>` as a subprocess and verifies
 //! the canonical HTTP-tutorial behaviour:
 //!
 //!   GET /         -> 200 "Hello, world!\n"
 //!   GET /missing  -> 404 ""
 //!
-//! Usage: `component-http-smoke-driver <wamr> <manifest> <component.wasm> <port>`
+//! Usage: `component-http-smoke-driver <zamr> <manifest> <component.wasm> <port>`
 //!
 //! Exit 0 on success; non-zero (with a message on stderr) on any
 //! mismatch or RPC failure.
@@ -15,7 +15,7 @@
 const std = @import("std");
 const client = @import("client");
 
-const usage = "usage: component-http-smoke-driver <wamr> <manifest> <component.wasm> <port>\n";
+const usage = "usage: component-http-smoke-driver <zamr> <manifest> <component.wasm> <port>\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());

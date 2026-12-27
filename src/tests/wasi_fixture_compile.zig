@@ -63,13 +63,13 @@ test "cache preparation identifies misses, hits, and JIT bypass" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "fixture.wasm", .data = "\x00asm\x0d\x00\x01\x00" });
     const source = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/fixture.wasm", .{tmp.sub_path});
-    const miss = try prepare(allocator, io, &.{"wamrc"}, source, false, 0);
+    const miss = try prepare(allocator, io, &.{"zamrc"}, source, false, 0);
     try std.testing.expectEqual(runtime.Cache.miss, miss.cache);
     try std.testing.expectEqual(runtime.ArtifactKind.component, miss.kind);
     try tmp.dir.writeFile(io, .{ .sub_path = "fixture.cwasm.json", .data = "{}" });
-    const hit = try prepare(allocator, io, &.{"wamrc"}, source, false, 0);
+    const hit = try prepare(allocator, io, &.{"zamrc"}, source, false, 0);
     try std.testing.expectEqual(runtime.Cache.hit, hit.cache);
-    const stale = try prepare(allocator, io, &.{"wamrc"}, source, false, std.math.maxInt(i128));
+    const stale = try prepare(allocator, io, &.{"zamrc"}, source, false, std.math.maxInt(i128));
     try std.testing.expectEqual(runtime.Cache.miss, stale.cache);
     const jit = try prepare(allocator, io, &.{}, source, true, 0);
     try std.testing.expectEqual(runtime.Cache.bypass, jit.cache);

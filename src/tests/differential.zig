@@ -16,15 +16,15 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 
-const wamr = @import("wamr");
-const loader_mod = wamr.loader;
-const instance_mod = wamr.instance;
-const interp = wamr.interp;
-const ExecEnv = wamr.exec_env.ExecEnv;
+const zamr = @import("zamr");
+const loader_mod = zamr.loader;
+const instance_mod = zamr.instance;
+const interp = zamr.interp;
+const ExecEnv = zamr.exec_env.ExecEnv;
 
 const aot_harness = @import("aot_harness.zig");
-const aot_runtime = wamr.aot_runtime;
-const ir_verifier = wamr.ir_verifier;
+const aot_runtime = zamr.aot_runtime;
+const ir_verifier = zamr.ir_verifier;
 
 /// Triage mode (issue #627): when true, every AOT compile in this suite runs
 /// with `verify_ir = true`, and any `error.CompileFailed` is printed as a
@@ -5159,7 +5159,7 @@ fn seedBulkMemory(buf: []u8) void {
 }
 
 fn runInterpBulk3(
-    inst: *wamr.types.ModuleInstance,
+    inst: *zamr.types.ModuleInstance,
     func_idx: u32,
     a0: u32,
     a1: u32,
@@ -5196,13 +5196,13 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
 
     // JIT (.fast) instance compiled through component_aot_compile.
     const fast_cwasm: ?[]u8 = if (comptime can_exec_aot)
-        try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{ .pass_preset = .fast })
+        try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{ .pass_preset = .fast })
     else
         null;
     defer if (fast_cwasm) |b| testing.allocator.free(b);
 
-    var fast_mod: ?wamr.aot_loader.AotModule = if (fast_cwasm) |b| try wamr.aot_loader.load(b, testing.allocator) else null;
-    defer if (fast_mod) |*m| wamr.aot_loader.unload(m, testing.allocator);
+    var fast_mod: ?zamr.aot_loader.AotModule = if (fast_cwasm) |b| try zamr.aot_loader.load(b, testing.allocator) else null;
+    defer if (fast_mod) |*m| zamr.aot_loader.unload(m, testing.allocator);
 
     const fast_inst: ?*aot_runtime.AotInstance = if (fast_mod) |*m| blk: {
         const inst = try aot_runtime.instantiate(m, testing.allocator);
@@ -5239,7 +5239,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
             seedBulkMemory(aot_mem);
             const fn_idx = h.findFuncExport("copy").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.src) },
                 .{ .i32 = @bitCast(tc.len) },
@@ -5253,7 +5253,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
             seedBulkMemory(jit_mem);
             const fn_idx = aot_runtime.findExportFunc(inst, "copy").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.src) },
                 .{ .i32 = @bitCast(tc.len) },
@@ -5284,7 +5284,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
             seedBulkMemory(aot_mem);
             const fn_idx = h.findFuncExport("fill").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.val) },
                 .{ .i32 = @bitCast(tc.len) },
@@ -5298,7 +5298,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
             seedBulkMemory(jit_mem);
             const fn_idx = aot_runtime.findExportFunc(inst, "fill").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.val) },
                 .{ .i32 = @bitCast(tc.len) },
@@ -5324,7 +5324,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
         seedBulkMemory(aot_mem);
         const fn_idx = h.findFuncExport("fill_keep_dst").?;
         var res_buf: [1]aot_runtime.ScalarResult = undefined;
-        const args = [_]wamr.types.Value{
+        const args = [_]zamr.types.Value{
             .{ .i32 = 1024 },
             .{ .i32 = 0xA7 },
             .{ .i32 = 2048 },
@@ -5349,7 +5349,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
         if (aot_h) |h| {
             const fn_idx = h.findFuncExport("copy").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.src) },
                 .{ .i32 = @bitCast(tc.len) },
@@ -5359,7 +5359,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
         if (fast_inst) |inst| {
             const fn_idx = aot_runtime.findExportFunc(inst, "copy").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.src) },
                 .{ .i32 = @bitCast(tc.len) },
@@ -5383,7 +5383,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
         if (aot_h) |h| {
             const fn_idx = h.findFuncExport("fill").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.val) },
                 .{ .i32 = @bitCast(tc.len) },
@@ -5393,7 +5393,7 @@ test "differential: dynamic memory.copy and memory.fill across interp, AOT, and 
         if (fast_inst) |inst| {
             const fn_idx = aot_runtime.findExportFunc(inst, "fill").?;
             var res_buf: [1]aot_runtime.ScalarResult = undefined;
-            const args = [_]wamr.types.Value{
+            const args = [_]zamr.types.Value{
                 .{ .i32 = @bitCast(tc.dst) },
                 .{ .i32 = @bitCast(tc.val) },
                 .{ .i32 = @bitCast(tc.len) },

@@ -20,15 +20,15 @@ zig build -Dprofile=unikraft-aot -Doptimize=safe -j2
 zig build -Dprofile=unikraft-jit -Doptimize=safe -j2
 ```
 
-The latter exports Zig module `wamr-jit`, namespaces `jit` and `aot`, and builds
-`lib/libwamr-jit.a`. It targets `x86_64-freestanding-none`, SysV, position-independent, single-threaded,
+The latter exports Zig module `zamr-jit`, namespaces `jit` and `aot`, and builds
+`lib/libzamr-jit.a`. It targets `x86_64-freestanding-none`, SysV, position-independent, single-threaded,
 no red zone, libc, stack protector, unwind tables, or Zig error tracing.
 This is an application-object contract, not an ISR ABI.
 
 The public optional-compiler interface is **Zig**, not a new C ABI. Existing
-compiler-free C entry points remain in `wamr_aot.h`; they cannot request the
+compiler-free C entry points remain in `zamr_aot.h`; they cannot request the
 new metered artifact's mandatory budgets and therefore reject it. The
-`wamr_jit_*_link_check` symbols retain real compile and load/start/call paths in
+`zamr_jit_*_link_check` symbols retain real compile and load/start/call paths in
 the freestanding link audit, including complete sampling and serial formatting.
 They are not application entry points. Do not
 execute the link-check ELF as a program or call it a bootable image.
@@ -52,7 +52,7 @@ mandatory. Platform callbacks still need the concrete native implementation
 described in [unikraft-aot.md](unikraft-aot.md).
 
 ```zig
-const native = @import("wamr-jit");
+const native = @import("zamr-jit");
 var compiled = try native.jit.compile(allocator, @embedFile("workload.wasm"), .{
     .preset = .fast, // .full reuses the existing full pass preset
     .verify = .after_each_pass,
@@ -72,7 +72,7 @@ _ = outcome;
 
 Compilation is always explicit. `Instance.load` still accepts only precompiled
 bytes and never compiles. JIT artifacts pass the same native admission policy
-as `wamrc --profile=unikraft-x86_64`, before optimization and after lowering.
+as `zamrc --profile=unikraft-x86_64`, before optimization and after lowering.
 They use the explicit **fuel subprofile** flag `0x554b0002`, contract 2 and the
 same native CPU/ABI requirements; ordinary Linux containers are never relabelled.
 The original AOT subprofile `0x554b0001` and its compiler-free build remain
@@ -161,10 +161,10 @@ and repeated calls remain distinct outer measurements, not loader phases.
 ## Explicit matched sampler
 
 The optional `native-jit-bench` target builds **two separately linked** static
-x86_64 Linux executables: `wamr-native-jit-aot-compare` has no compiler and only
-accepts `aot`; `wamr-native-jit-bench` embeds the compiler and requires `fast` or
+x86_64 Linux executables: `zamr-native-jit-aot-compare` has no compiler and only
+accepts `aot`; `zamr-native-jit-bench` embeds the compiler and requires `fast` or
 `full`. Both use the exact same embedded deterministic source. The comparator
-embeds a matching, build-time `wamrc --profile=unikraft-x86_64` artifact, never
+embeds a matching, build-time `zamrc --profile=unikraft-x86_64` artifact, never
 compiles at runtime, and reports compile time as null. Tests inspect both
 binaries' symbols as well as their behavior.
 
@@ -184,8 +184,8 @@ bound this comparator experiment; do not generalize that to arbitrary AOT.
 ```sh
 zig build native-jit-bench test-native-jit-bench -Doptimize=safe -j2
 zig run scripts/native_jit_benchmark.zig -lc -- \
-  --aot zig-out/bin/wamr-native-jit-aot-compare \
-  --jit zig-out/bin/wamr-native-jit-bench \
+  --aot zig-out/bin/zamr-native-jit-aot-compare \
+  --jit zig-out/bin/zamr-native-jit-bench \
   --output /path/to/new-correctness-capture
 # On arm64 development add: --runner 'qemu-x86_64 -cpu max'
 ```
@@ -195,7 +195,7 @@ host timeout (configurable 1-600 seconds). It archives a nonce-bound request,
 raw stdout/stderr and statuses, including failures/timeouts. Strict revalidation
 checks raw hashes, request identity, actual matching wasm identities, exact
 results, every phase, growth and complete teardown before writing a comparison.
-The separate `WAMR_JIT_SAMPLE=` marker cannot be consumed as the existing
+The separate `ZAMR_JIT_SAMPLE=` marker cannot be consumed as the existing
 `WAMR_BENCH_RESULT=` protocol. `scripts/native_benchmark.zig` remains strict v2
 compiler-free AOT by default, unchanged.
 
@@ -212,7 +212,7 @@ The helper's opt-in measurement path additionally requires **all** of
 `--receipt`, `--trusted-receipt-sha256`, `--aot-image`, and `--jit-image`, and
 rejects emulation/non-x86_64/non-Linux execution before starting a producer.
 It does not build, deploy, boot, or qualify any image. Receipt schema version 1,
-kind `wamr-jit-independent-image-deployment-receipt`, is exact:
+kind `zamr-jit-independent-image-deployment-receipt`, is exact:
 
 | Fields | Required binding |
 | --- | --- |
@@ -238,9 +238,9 @@ The native JIT profile additionally exports:
 
 | Zig module | Interface/artifact |
 | --- | --- |
-| `wamr-jit` | `sample.run` and `sample.Capture`, in `libwamr-jit.a` |
-| `wamr-jit-aot-sample` | Separately linked, compiler-free `sample.run` and `sample.Capture`, in `libwamr-jit-aot-sample.a` |
-| `wamr-jit-workload` | `wasm`, the embedded deterministic workload also installed as `native-jit-bench/matched.wasm` |
+| `zamr-jit` | `sample.run` and `sample.Capture`, in `libzamr-jit.a` |
+| `zamr-jit-aot-sample` | Separately linked, compiler-free `sample.run` and `sample.Capture`, in `libzamr-jit-aot-sample.a` |
+| `zamr-jit-workload` | `wasm`, the embedded deterministic workload also installed as `native-jit-bench/matched.wasm` |
 
 `native-jit-check` links both complete freestanding sampler/serialization paths,
 not just unused declarations, and separate downstream-style consumers of the
@@ -266,12 +266,12 @@ nor `std.process`; the Linux drivers now call these same helpers. Image
 applications supply a caller allocator, native `aot.Platform` (including its
 monotonic clock), actual clock resolution, request SHA256, and serial writer.
 No console, process, image launcher, or boot entry is supplied. Downstream
-application roots using compiler logging can reuse `wamr-jit.std_options` (the
+application roots using compiler logging can reuse `zamr-jit.std_options` (the
 freestanding no-hosted-logging configuration).
 
 ```zig
-const native = @import("wamr-jit");
-const workload = @import("wamr-jit-workload");
+const native = @import("zamr-jit");
+const workload = @import("zamr-jit-workload");
 pub const std_options = native.std_options;
 
 // Inside the embedding application, with qualified native capabilities:
@@ -283,7 +283,7 @@ if (capture.report.failure != null) return error.SampleFailed;
 ```
 
 Use `.full` explicitly for the other JIT preset. For the separate comparator
-application, import **only** `wamr-jit-aot-sample` and `wamr-jit-workload`, and call
+application, import **only** `zamr-jit-aot-sample` and `zamr-jit-workload`, and call
 `sample.run(allocator, platform, workload.wasm, @embedFile("matched.cwasm"),
 request_sha256, clock_resolution_ns, &capture)`. Generate that matching AOT
 artifact with the hosted `native-jit-bench` build above; it installs both source
@@ -400,13 +400,13 @@ static linkage, safety protections, and a compiler-free AOT comparator.
 ### Exact native receipt contracts
 
 Image receipt version 2 retains kind
-`wamr-jit-independent-image-deployment-receipt`. All fields are required;
+`zamr-jit-independent-image-deployment-receipt`. All fields are required;
 unknown fields are rejected. No sample successful deployment receipt is supplied.
 
 | Fields | Required binding |
 | --- | --- |
 | `evidence_kind`, `os`, `arch`, `hardware_execution` | `measurement`, `unikraft`, `x86_64`, true |
-| `issuer`, `source_commit`, `deployment_receipt_sha256` | Independent issuer token, exact WAMR commit and prior independent deployment/qualification evidence digest |
+| `issuer`, `source_commit`, `deployment_receipt_sha256` | Independent issuer token, exact Zamr commit and prior independent deployment/qualification evidence digest |
 | `platform`, `executables`, `images`, `wasm`, `aot_module` | Existing platform identity shape and SHA256/positive byte counts of actual qualified artifacts |
 | `compiler_embedded`, `runtime_linkage`, `safety`, `lifecycle`, `allocator`, `page_policy` | Same strict bindings as version 1, but describing the actual native image implementation |
 | `target`, `options` | Exactly `nativeTarget` and `nativeOptions` in `scripts/native_jit_benchmark.zig`: native contract/subprofiles, both presets, after-each-pass verification, every compiler/runtime cap and fixed workload lifecycle |
@@ -417,7 +417,7 @@ unknown fields are rejected. No sample successful deployment receipt is supplied
 | `memory_observer` | Exact fields described below; actual physical backing observations, not sampler allocation requests |
 
 The external capture receipt has schema version 1, kind
-`wamr-jit-native-capture-receipt`, `evidence_kind: measurement`,
+`zamr-jit-native-capture-receipt`, `evidence_kind: measurement`,
 `hardware_execution: true`, `request_sha256`, `image_receipt_sha256`,
 `adapter_qualification_sha256`, and `records` containing exactly `aot`, `fast`,
 `full`. Every record contains:
@@ -453,7 +453,7 @@ claim is inferred from partial observation coverage.
 
 Import archives use a private 0700 directory and 0600 files. Boot noise and
 non-UTF8 bytes remain opaque; exactly one line-starting, newline-terminated,
-bounded UTF8 `WAMR_JIT_SAMPLE=` record is allowed per raw stream. Duplicate
+bounded UTF8 `ZAMR_JIT_SAMPLE=` record is allowed per raw stream. Duplicate
 markers, truncated/oversized records, duplicate JSON keys, failures, bad results,
 missing memory evidence, stale request/artifact identities and altered raw bytes
 reject publication. Raw imports are bounded to 16 MiB per serial file and 128 KiB
@@ -472,7 +472,7 @@ explicitly labelled as not deployment evidence.
 zig build test-native-jit test-native-aot test-native-aot-abi -j2
 zig build native-jit-fixture -j2
 # Matching compiler-free fixture for the same deterministic source:
-zig-out/bin/wamrc compile --target=x86_64 --profile=unikraft-x86_64 \
+zig-out/bin/zamrc compile --target=x86_64 --profile=unikraft-x86_64 \
   zig-out/fixtures/native-jit.wasm -o zig-out/fixtures/native-jit.cwasm
 ```
 

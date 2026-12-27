@@ -77,10 +77,9 @@ pub fn write(allocator: Allocator, io: std.Io, environment: *const std.process.E
     var platforms: std.json.ObjectMap = .empty;
     var inventory: std.ArrayList([]const u8) = .empty;
     for (binary.targets) |target| {
-        const stem = try std.fmt.allocPrint(scratch, "wamr-{s}-{s}", .{ opts.version, target.name });
+        const stem = try std.fmt.allocPrint(scratch, "zamr-{s}-{s}", .{ opts.version, target.name });
         const archive_name = try std.fmt.allocPrint(scratch, "{s}{s}", .{ stem, if (target.system == .windows) ".zip" else ".tar.gz" });
         const report_name = try std.fmt.allocPrint(scratch, "{s}.verification.json", .{stem});
-        const sbom_name = try std.fmt.allocPrint(scratch, "{s}.sbom.spdx.json", .{stem});
         const archive_path = try join(scratch, opts.directory, archive_name);
         const report = try readJson(scratch, io, opts.directory, report_name);
         var target_arena: std.heap.ArenaAllocator = .init(allocator);
@@ -95,42 +94,30 @@ pub fn write(allocator: Allocator, io: std.Io, environment: *const std.process.E
         }
         const archive_digest = try files_util.fileDigest(io, archive_path);
         try identity.validateReport(target_alloc, report, &inspector, opts.version, opts.source_sha, archive_name, &archive_digest);
-        const wamr_sha = files_util.digest(inspector.files[2].?.data);
-        const wamrc_sha = files_util.digest(inspector.files[3].?.data);
         try evidence.validate(target_alloc, report, .{
             .target = target,
             .version = opts.version,
             .fixture_sha256 = .{ &fixture_hashes[0], &fixture_hashes[1] },
             .stdout_sha256 = .{ &output_hashes[0], &output_hashes[1] },
-            .windows_binary_sha256 = .{ &wamr_sha, &wamrc_sha },
         });
-        try identity.validateSpdx(try readJson(scratch, io, opts.directory, sbom_name));
         try platforms.put(scratch, target.name, report);
-        try inventory.appendSlice(scratch, &.{ archive_name, report_name, sbom_name });
+        try inventory.appendSlice(scratch, &.{ archive_name, report_name });
     }
-    const source_name = try std.fmt.allocPrint(scratch, "wamr-{s}.tar.xz", .{opts.version});
+    const source_name = try std.fmt.allocPrint(scratch, "zamr-{s}.tar.xz", .{opts.version});
     const source_path = try join(scratch, opts.directory, source_name);
     try source.inspectXz(scratch, io, source_path, opts.version, opts.source_sha, .{ license, readme, build }, opts.max_expanded_bytes, opts.timeout_seconds);
     try inventory.append(scratch, source_name);
 
-    const draft_path = try std.fmt.allocPrint(scratch, "{s}/docs/releases/v{s}.md", .{ opts.repo, opts.version });
-    const draft_stat = cwd.statFile(io, draft_path, .{}) catch |err| switch (err) {
-        error.FileNotFound => null,
+    const notes_path = try std.fmt.allocPrint(scratch, "{s}/docs/releases/v{s}.md", .{ opts.repo, opts.version });
+    const notes = cwd.readFileAlloc(io, notes_path, scratch, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => try std.fmt.allocPrint(scratch,
+            \\Install with [ghr](https://cataggar.github.io/ghr/): `ghr install wazig-dev/zamr@v{s}`
+            \\
+            \\See [INSTALL.md](https://github.com/wazig-dev/zamr/blob/main/INSTALL.md) for other ways to install.
+            \\
+        , .{opts.version}),
         else => return err,
     };
-    const draft = if (draft_stat != null and draft_stat.?.kind == .file)
-        try cwd.readFileAlloc(io, draft_path, scratch, .unlimited)
-    else
-        try std.fmt.allocPrint(scratch, "# wamr {s}\n", .{opts.version});
-    const notes = try std.fmt.allocPrint(scratch,
-        \\{s}
-        \\Source: `{s}`
-        \\
-        \\Install: `ghr install cataggar/wamr@v{s}`
-        \\
-        \\See [INSTALL.md](https://github.com/cataggar/wamr/blob/{s}/INSTALL.md) for other installation options.
-        \\
-    , .{ draft, opts.source_sha, opts.version, opts.source_sha });
     try cwd.writeFile(io, .{ .sub_path = try join(scratch, opts.directory, "RELEASE_NOTES.md"), .data = notes });
     try inventory.append(scratch, "RELEASE_NOTES.md");
     std.mem.sort([]const u8, inventory.items, {}, less);

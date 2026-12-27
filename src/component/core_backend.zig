@@ -28,7 +28,7 @@
 //!     loaded and exposed for memory/table/global sharing but their
 //!     exported functions are not yet callable from the canon-ABI
 //!     lift path (phase 3).
-//!   * Phase 2: `wamrc compile-component` + manifest format.
+//!   * Phase 2: `zamrc compile-component` + manifest format.
 //!   * Phase 3: canon-ABI dispatch onto `*AotInstance` (executor.zig
 //!     `callComponentFuncByLocal`) + cross-instance canon-lower into
 //!     an AOT core via per-import native arg-marshalling stubs.
@@ -135,7 +135,7 @@ pub const PrecompiledCore = struct {
     cwasm_bytes: []const u8 = &.{},
     loaded_module: ?*const aot_file_loader.LoadedModule = null,
     /// Optional raw-bytes identity of the core module that produced
-    /// this cwasm. Both `wamr.component_loader.load` invocations
+    /// this cwasm. Both `zamr.component_loader.load` invocations
     /// against the same `wasm_data` buffer produce identical slices
     /// for `core_modules[i].data`, so slice (ptr+len) equality is a
     /// stable cross-parse key. When set, `findPrecompiled` matches
@@ -143,7 +143,7 @@ pub const PrecompiledCore = struct {
     /// `module_idx` against the *root* component (legacy on-disk
     /// manifests + test fixtures that only have top-level cores).
     ///
-    /// `wamr run`'s auto-precompile walks composed-component trees
+    /// `zamr run`'s auto-precompile walks composed-component trees
     /// (`zabt component compose -d` output) and stamps `core_wasm`
     /// on every emitted entry so cores nested inside sub-components
     /// can be found during recursive `instantiateWithOptions` of
@@ -191,7 +191,7 @@ pub const LazyJitAttachHook = struct {
 };
 
 /// Process-global toggle for AOT debug diagnostics. Off by default;
-/// `main.zig` sets it during startup when the `WAMR_AOT_DEBUG` env var
+/// `main.zig` sets it during startup when the `ZAMR_AOT_DEBUG` env var
 /// is set to a non-empty / non-`0` / non-`false` value. Read via
 /// `debugAotEnabled` from any code path that wants to surface AOT
 /// instantiation / call / trap details that would otherwise be
@@ -218,7 +218,7 @@ pub fn debugAotEnabled() bool {
 
 /// Process-global toggle that converts the cross-instance AOT fast-thunk's
 /// "caller memory != target memory" warning into a typed trap. Off by
-/// default; `main.zig` sets it during startup when `WAMR_TRAP_CROSS_MEMORY_THUNK`
+/// default; `main.zig` sets it during startup when `ZAMR_TRAP_CROSS_MEMORY_THUNK`
 /// is set to a non-empty / non-`0` / non-`false` value. See the dispatcher
 /// in `executor.dispatchAotCrossInstance` and #719 Bug B for context.
 ///
@@ -269,7 +269,7 @@ pub const Options = struct {
     /// component-level "force every core to interp on any single
     /// gap" policy is skipped.
     ///
-    /// The `wamr run` CLI sets this; library callers (tests,
+    /// The `zamr run` CLI sets this; library callers (tests,
     /// embedders) leave it `false` to keep the legacy "best effort,
     /// fall back to interp" behaviour. See issue #644.
     aot_only: bool = false,

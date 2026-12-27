@@ -97,7 +97,7 @@ test "wasm-c-api: concurrent AOT table imports retain every owner" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
 
     const limits = c_types.WasmLimits{ .min = 1, .max = 1 };
@@ -180,7 +180,7 @@ test "wasm-c-api: trapping AOT table.fill leaves a shared table usable" {
     var owner_bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&owner_bytes, owner_cwasm.len, owner_cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&owner_bytes);
-    const owner_mod = ext.wamr_module_new_precompiled(store, &owner_bytes).?;
+    const owner_mod = ext.zamr_module_new_precompiled(store, &owner_bytes).?;
     defer refs.wasm_module_delete(owner_mod);
     var no_imports: c_types.WasmExternVec = .{};
     var trap: ?*c_types.WasmTrap = null;
@@ -208,7 +208,7 @@ test "wasm-c-api: trapping AOT table.fill leaves a shared table usable" {
     var importer_bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&importer_bytes, importer_cwasm.len, importer_cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&importer_bytes);
-    const importer_mod = ext.wamr_module_new_precompiled(store, &importer_bytes).?;
+    const importer_mod = ext.zamr_module_new_precompiled(store, &importer_bytes).?;
     defer refs.wasm_module_delete(importer_mod);
     var import_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(table)};
     var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
@@ -429,7 +429,7 @@ test "wasm-c-api: typed funcref table and call_ref use interpreter fallback" {
         defer engine.wasm_store_delete(store);
         const mod = module.wasm_module_new(store, &bin) orelse return error.TestUnexpectedResult;
         defer refs.wasm_module_delete(mod);
-        try testing.expectEqual(@backingInt(c_types.WamrBackend.interp), ext.wamr_module_backend(mod));
+        try testing.expectEqual(@backingInt(c_types.ZamrBackend.interp), ext.zamr_module_backend(mod));
 
         var empty = c_types.WasmExternVec{};
         var trap: ?*c_types.WasmTrap = null;
@@ -449,7 +449,7 @@ test "wasm-c-api: typed funcref table and call_ref use interpreter fallback" {
 
     if (comptime config.jit) {
         const cfg = engine.wasm_config_new().?;
-        ext.wamr_config_set_backend(cfg, @backingInt(c_types.WamrBackend.jit));
+        ext.zamr_config_set_backend(cfg, @backingInt(c_types.ZamrBackend.jit));
         const eng = engine.wasm_engine_new_with_config(cfg).?;
         defer engine.wasm_engine_delete(eng);
         const store = engine.wasm_store_new(eng).?;
@@ -471,11 +471,11 @@ test "wasm-c-api: typed function and global references use interpreter fallback"
     defer engine.wasm_store_delete(store);
     const mod = module.wasm_module_new(store, &bin).?;
     defer refs.wasm_module_delete(mod);
-    try testing.expectEqual(@backingInt(c_types.WamrBackend.interp), ext.wamr_module_backend(mod));
+    try testing.expectEqual(@backingInt(c_types.ZamrBackend.interp), ext.zamr_module_backend(mod));
 
     if (comptime config.jit) {
         const cfg = engine.wasm_config_new().?;
-        ext.wamr_config_set_backend(cfg, @backingInt(c_types.WamrBackend.jit));
+        ext.zamr_config_set_backend(cfg, @backingInt(c_types.ZamrBackend.jit));
         const jit_eng = engine.wasm_engine_new_with_config(cfg).?;
         defer engine.wasm_engine_delete(jit_eng);
         const jit_store = engine.wasm_store_new(jit_eng).?;
@@ -488,7 +488,7 @@ test "wasm-c-api: interpreter element initialization rollback restores imported 
     if (comptime !config.interp) return error.SkipZigTest;
 
     const cfg = engine.wasm_config_new().?;
-    ext.wamr_config_set_backend(cfg, @backingInt(c_types.WamrBackend.interp));
+    ext.zamr_config_set_backend(cfg, @backingInt(c_types.ZamrBackend.interp));
     const eng = engine.wasm_engine_new_with_config(cfg).?;
     defer engine.wasm_engine_delete(eng);
     const store = engine.wasm_store_new(eng).?;
@@ -547,7 +547,7 @@ test "wasm-c-api: table rollback preserves intervening host and guest mutations"
     if (comptime !config.interp) return error.SkipZigTest;
 
     const cfg = engine.wasm_config_new().?;
-    ext.wamr_config_set_backend(cfg, @backingInt(c_types.WamrBackend.interp));
+    ext.zamr_config_set_backend(cfg, @backingInt(c_types.ZamrBackend.interp));
     const eng = engine.wasm_engine_new_with_config(cfg).?;
     defer engine.wasm_engine_delete(eng);
     const store = engine.wasm_store_new(eng).?;
@@ -655,7 +655,7 @@ test "wasm-c-api: data segment failures leave imported memory unchanged" {
     const initial = [_]u8{ 0xa1, 0xa2, 0xa3 };
     if (comptime config.interp) {
         const cfg = engine.wasm_config_new().?;
-        ext.wamr_config_set_backend(cfg, @backingInt(c_types.WamrBackend.interp));
+        ext.zamr_config_set_backend(cfg, @backingInt(c_types.ZamrBackend.interp));
         const eng = engine.wasm_engine_new_with_config(cfg).?;
         defer engine.wasm_engine_delete(eng);
         const store = engine.wasm_store_new(eng).?;
@@ -695,7 +695,7 @@ test "wasm-c-api: data segment failures leave imported memory unchanged" {
         var bytes: c_types.WasmByteVec = .{};
         vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
         defer vec.wasm_byte_vec_delete(&bytes);
-        const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+        const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
         defer refs.wasm_module_delete(mod);
         var import_arr = [_]?*c_types.WasmExtern{externs.wasm_memory_as_extern(memory)};
         var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
@@ -725,7 +725,7 @@ test "wasm-c-api: AOT rejects all out-of-bounds active element segments" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
     var import_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(table)};
     var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
@@ -756,7 +756,7 @@ test "wasm-c-api: AOT rejects all out-of-bounds active element segments" {
     var malformed_bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&malformed_bytes, malformed.len, malformed.ptr);
     defer vec.wasm_byte_vec_delete(&malformed_bytes);
-    const malformed_mod = ext.wamr_module_new_precompiled(store, &malformed_bytes).?;
+    const malformed_mod = ext.zamr_module_new_precompiled(store, &malformed_bytes).?;
     defer refs.wasm_module_delete(malformed_mod);
     try testing.expect(instance.wasm_instance_new(store, malformed_mod, &imports, &trap) == null);
     try testing.expect(trap != null);
@@ -781,7 +781,7 @@ test "wasm-c-api: AOT guest table grow preserves non-null funcref metadata" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
     var imports: c_types.WasmExternVec = .{};
     var trap: ?*c_types.WasmTrap = null;
@@ -841,7 +841,7 @@ test "wasm-c-api: AOT cross-table host funcrefs survive set and grow" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
     var import_arr = [_]?*c_types.WasmExtern{
         externs.wasm_table_as_extern(source),
@@ -887,7 +887,7 @@ test "wasm-c-api: AOT cross-table host funcrefs survive set and grow" {
     const compiled = try aot_compile.compileCoreWasm(testing.allocator, &imported, .{});
     defer testing.allocator.free(compiled);
     var code = c_types.WasmByteVec{ .size = compiled.len, .data = compiled.ptr };
-    const mod2 = ext.wamr_module_new_precompiled(store, &code).?;
+    const mod2 = ext.zamr_module_new_precompiled(store, &code).?;
     defer refs.wasm_module_delete(mod2);
     const kind = @backingInt(c_types.WasmValKind.funcref);
     const gt = types.wasm_globaltype_new(types.wasm_valtype_new(kind), @backingInt(c_types.WasmMutability.@"var")).?;
@@ -930,7 +930,7 @@ test "wasm-c-api: explicit AOT WASI imports retain identity and callable instanc
     defer engine.wasm_engine_delete(eng);
     const store = engine.wasm_store_new(eng).?;
     defer engine.wasm_store_delete(store);
-    const mod = ext.wamr_module_new_precompiled(store, &.{ .size = compiled.len, .data = compiled.ptr }).?;
+    const mod = ext.zamr_module_new_precompiled(store, &.{ .size = compiled.len, .data = compiled.ptr }).?;
     defer refs.wasm_module_delete(mod);
     var import_types: c_types.WasmImporttypeVec = .{};
     module.wasm_module_imports(mod, &import_types);
@@ -1018,7 +1018,7 @@ test "wasm-c-api: imported AOT global reads live state during host callback" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
     var import_arr = [_]?*c_types.WasmExtern{
         externs.wasm_global_as_extern(global),
@@ -1108,7 +1108,7 @@ test "wasm-c-api: failed AOT table synchronization restores imported table" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
     var import_arr = [_]?*c_types.WasmExtern{
         externs.wasm_memory_as_extern(memory),
@@ -1158,7 +1158,7 @@ test "wasm-c-api: AOT active segment remains callable after table synchronizatio
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
     var import_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(table)};
     var imports = c_types.WasmExternVec{ .size = 1, .data = &import_arr };
@@ -1212,7 +1212,7 @@ test "wasm-c-api: nested AOT callback reads innermost shared global state" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
 
     const Observer = struct {
@@ -1349,7 +1349,7 @@ test "wasm-c-api: AOT C reference reads track live guest state" {
     var bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&bytes);
-    const mod = ext.wamr_module_new_precompiled(store, &bytes).?;
+    const mod = ext.zamr_module_new_precompiled(store, &bytes).?;
     defer refs.wasm_module_delete(mod);
     var imports_arr = [_]?*c_types.WasmExtern{externs.wasm_func_as_extern(observer)};
     var imports = c_types.WasmExternVec{ .size = 1, .data = &imports_arr };
@@ -1437,7 +1437,7 @@ test "wasm-c-api: AOT C reference reads track live guest state" {
     var global_bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&global_bytes, global_cwasm.len, global_cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&global_bytes);
-    const global_mod = ext.wamr_module_new_precompiled(store, &global_bytes).?;
+    const global_mod = ext.zamr_module_new_precompiled(store, &global_bytes).?;
     defer refs.wasm_module_delete(global_mod);
 
     const foreign = refs.wasm_foreign_new(store).?;
@@ -1620,7 +1620,7 @@ test "wasm-c-api: guest funcref mutations stay live and cross-store refs are rej
     var caller_bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&caller_bytes, caller_cwasm.len, caller_cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&caller_bytes);
-    const caller_mod = ext.wamr_module_new_precompiled(interp_store, &caller_bytes).?;
+    const caller_mod = ext.zamr_module_new_precompiled(interp_store, &caller_bytes).?;
     defer refs.wasm_module_delete(caller_mod);
     var caller_imports_arr = [_]?*c_types.WasmExtern{externs.wasm_table_as_extern(shared_table)};
     var caller_imports = c_types.WasmExternVec{ .size = 1, .data = &caller_imports_arr };
@@ -1645,7 +1645,7 @@ test "wasm-c-api: guest funcref mutations stay live and cross-store refs are rej
     var aot_global_bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&aot_global_bytes, global_cwasm.len, global_cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&aot_global_bytes);
-    const aot_global_mod = ext.wamr_module_new_precompiled(aot_store, &aot_global_bytes).?;
+    const aot_global_mod = ext.zamr_module_new_precompiled(aot_store, &aot_global_bytes).?;
     defer refs.wasm_module_delete(aot_global_mod);
     const aot_global_inst = instance.wasm_instance_new(aot_store, aot_global_mod, &no_imports, &trap).?;
     defer refs.wasm_instance_delete(aot_global_inst);
@@ -1716,7 +1716,7 @@ fn loadModule(store: *c_types.WasmStore, wasm: []const u8, precompiled: bool) !*
     const aot_compile = @import("../../component/aot_compile.zig");
     const compiled = try aot_compile.compileCoreWasm(testing.allocator, wasm, .{ .pass_preset = .fast });
     defer testing.allocator.free(compiled);
-    return ext.wamr_module_new_precompiled(store, &.{ .size = compiled.len, .data = compiled.ptr }).?;
+    return ext.zamr_module_new_precompiled(store, &.{ .size = compiled.len, .data = compiled.ptr }).?;
 }
 
 const can_run_precompiled = config.aot and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64);
@@ -1754,7 +1754,7 @@ test "wasm-c-api: a WASI import is only bound with the type of the WASI function
 
             // Bound by the runtime.
             var trap: ?*c_types.WasmTrap = null;
-            const inst = ext.wamr_instance_new_wasi(store, mod, wasi.wasi_config_new(), null, &trap);
+            const inst = ext.zamr_instance_new_wasi(store, mod, wasi.wasi_config_new(), null, &trap);
             defer if (inst) |i| refs.wasm_instance_delete(i);
             defer if (trap) |t| refs.wasm_trap_delete(t);
             try testing.expectEqual(case.message == null, inst != null);
@@ -1820,7 +1820,7 @@ test "wasm-c-api: the imports vector has one entry for each import of the module
         for ([_]bool{ false, true }, [_]?[]const u8{ case.message, case.wasi_message }) |with_wasi, message| {
             var trap: ?*c_types.WasmTrap = null;
             const inst = if (with_wasi)
-                ext.wamr_instance_new_wasi(store, mod, wasi.wasi_config_new(), imports, &trap)
+                ext.zamr_instance_new_wasi(store, mod, wasi.wasi_config_new(), imports, &trap)
             else
                 instance.wasm_instance_new(store, mod, imports, &trap);
             defer if (inst) |i| refs.wasm_instance_delete(i);

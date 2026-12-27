@@ -11,18 +11,18 @@
 
 const std = @import("std");
 const testing = std.testing;
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 
-const loader = wamr.component_loader;
-const ctypes = wamr.component_types;
-const instance_mod = wamr.component_instance;
-const executor = wamr.component_executor;
-const async_mod = wamr.component_async;
-const abi = wamr.canonical_abi;
-const canon_comptime = wamr.component_canon_comptime;
-const aot_compile = wamr.component_aot_compile;
-const wasi_cli = wamr.wasi_cli_adapter;
+const loader = zamr.component_loader;
+const ctypes = zamr.component_types;
+const instance_mod = zamr.component_instance;
+const executor = zamr.component_executor;
+const async_mod = zamr.component_async;
+const abi = zamr.canonical_abi;
+const canon_comptime = zamr.component_canon_comptime;
+const aot_compile = zamr.component_aot_compile;
+const wasi_cli = zamr.wasi_cli_adapter;
 
 fn loadFixture(allocator: std.mem.Allocator, rel_path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(testing.io, rel_path, allocator, .limited(16 * 1024 * 1024));

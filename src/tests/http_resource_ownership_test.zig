@@ -1,14 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
-const support = wamr.http_test_support;
-const message_ends = wamr.http_message_ends;
+const zamr = @import("zamr");
+const support = zamr.http_test_support;
+const message_ends = zamr.http_message_ends;
 
 const Allocator = std.mem.Allocator;
-const ComponentInstance = wamr.component_instance.ComponentInstance;
-const ImportBinding = wamr.component_instance.ImportBinding;
-const InterfaceValue = wamr.canonical_abi.InterfaceValue;
-const WasiCliAdapter = wamr.wasi_cli_adapter.WasiCliAdapter;
+const ComponentInstance = zamr.component_instance.ComponentInstance;
+const ImportBinding = zamr.component_instance.ImportBinding;
+const InterfaceValue = zamr.canonical_abi.InterfaceValue;
+const WasiCliAdapter = zamr.wasi_cli_adapter.WasiCliAdapter;
 const none = InterfaceValue{ .option_val = .{ .is_some = false, .payload = null } };
 
 const Fixture = struct {
@@ -101,7 +101,7 @@ const Fixture = struct {
 
     /// Fields with one entry.
     fn fieldsWith(self: *Fixture, name: []const u8, value: []const u8) !u32 {
-        const entries = try self.allocator.create(wamr.wasi_cli_adapter.HttpFields);
+        const entries = try self.allocator.create(zamr.wasi_cli_adapter.HttpFields);
         entries.* = .{};
         errdefer {
             entries.deinit(self.allocator);
@@ -126,7 +126,7 @@ const Fixture = struct {
         errdefer self.allocator.free(payload);
         @memset(payload, 0);
         payload[8] = 1;
-        std.mem.writeInt(u32, payload[12..16], wamr.canonical_abi.encodeResourceWireAbi(trailer_fields), .little);
+        std.mem.writeInt(u32, payload[12..16], zamr.canonical_abi.encodeResourceWireAbi(trailer_fields), .little);
         const handle = self.instance.allocAsyncHandle();
         try self.instance.futures.put(self.allocator, handle, .{
             .state = .ready,
@@ -412,7 +412,7 @@ test "component resource safety: dropped trailer futures release unclaimed field
         );
         const fields = fields_result[0].handle;
         const future = try fixture.allocator.create(
-            wamr.wasi_cli_adapter.FutureTrailers,
+            zamr.wasi_cli_adapter.FutureTrailers,
         );
         future.* = .{ .trailers_handle = fields };
         const future_handle = try fixture.adapter.http_future_trailers.publish(
@@ -448,12 +448,12 @@ test "component resource safety: outgoing bodies release unclaimed trailers" {
     defer fixture.deinit();
 
     const body = try fixture.allocator.create(
-        wamr.wasi_cli_adapter.OutgoingBody,
+        zamr.wasi_cli_adapter.OutgoingBody,
     );
     body.* = .{};
     const body_handle = try fixture.adapter.http_outgoing_bodies.publish(body);
     const trailers = try fixture.allocator.create(
-        wamr.wasi_cli_adapter.HttpFields,
+        zamr.wasi_cli_adapter.HttpFields,
     );
     trailers.* = .{};
     const trailers_handle = try fixture.adapter.http_fields_table.publish(
@@ -644,7 +644,7 @@ test "component resource safety: trailer fields end with their unread future" {
         const sent = try fixture.fieldsWith("x-request", "1");
         const transmission = fixture.instance.allocAsyncHandle();
         try fixture.instance.futures.put(fixture.allocator, transmission, .{});
-        const request = try fixture.allocator.create(wamr.wasi_cli_adapter.HttpRequestP3);
+        const request = try fixture.allocator.create(zamr.wasi_cli_adapter.HttpRequestP3);
         request.* = .{
             .scheme_disc = 0,
             .authority = try fixture.allocator.dupe(u8, server.authority),
@@ -746,7 +746,7 @@ const SilentServer = struct {
 const Sender = struct {
     adapter: WasiCliAdapter,
     arena: std.heap.ArenaAllocator,
-    component: *wamr.component_types.Component = undefined,
+    component: *zamr.component_types.Component = undefined,
     arguments: [3][]const u8,
 
     fn init(self: *Sender, authority: []const u8, mode: []const u8) !void {
@@ -755,8 +755,8 @@ const Sender = struct {
         errdefer self.deinit();
         try self.adapter.setSocketsAllowList(&.{"127.0.0.0/8"});
         self.adapter.setArguments(&self.arguments);
-        self.component = try self.arena.allocator().create(wamr.component_types.Component);
-        self.component.* = try wamr.component_loader.load(send_wasm, self.arena.allocator());
+        self.component = try self.arena.allocator().create(zamr.component_types.Component);
+        self.component.* = try zamr.component_loader.load(send_wasm, self.arena.allocator());
     }
 
     fn deinit(self: *Sender) void {
@@ -764,8 +764,8 @@ const Sender = struct {
         self.arena.deinit();
     }
 
-    fn run(self: *Sender, options: wamr.component_core_backend.Options) wamr.wasi_cli_adapter.RunComponentError!wamr.wasi_cli_adapter.RunOutcome {
-        return wamr.wasi_cli_adapter.runLoadedComponentP3(self.component, std.testing.allocator, &self.adapter, options);
+    fn run(self: *Sender, options: zamr.component_core_backend.Options) zamr.wasi_cli_adapter.RunComponentError!zamr.wasi_cli_adapter.RunOutcome {
+        return zamr.wasi_cli_adapter.runLoadedComponentP3(self.component, std.testing.allocator, &self.adapter, options);
     }
 
     fn pending(self: *Sender) usize {
@@ -817,14 +817,14 @@ test "component resource safety: the end of a run interrupts a connect or read t
     }
 }
 
-/// `wamr serve` with `send.wasm` for one request, in a thread.
+/// `zamr serve` with `send.wasm` for one request, in a thread.
 const Serve = struct {
     sender: *Sender,
     address: std.Io.net.IpAddress,
     result: anyerror!void = {},
 
     fn run(self: *Serve) void {
-        self.result = wamr.wasi_cli_adapter.serveLoadedHttpComponent(
+        self.result = zamr.wasi_cli_adapter.serveLoadedHttpComponent(
             self.sender.component,
             std.testing.allocator,
             &self.sender.adapter,

@@ -1,10 +1,10 @@
 # `wasi:cli/exit.exit` AOT SIGSEGV (#760)
 
-Regression fixtures for [issue #760](https://github.com/cataggar/wamr/issues/760).
+Regression fixtures for [issue #760](https://github.com/wazig-dev/zamr/issues/760).
 
 ## Symptom
 
-Under `wamr run` (AOT-only path, post-#644 / #680), a component that
+Under `zamr run` (AOT-only path, post-#644 / #680), a component that
 calls `wasi:cli/exit.exit` for a clean guest shutdown SIGSEGV'd the
 host (exit 139) instead of exiting with the requested code. All guest
 output was already flushed by the time the crash happened, so the
@@ -12,7 +12,7 @@ failure mode looked like "correct work, then crash".
 
 ## Root cause (one-line)
 
-`wamrAotDispatchComponentTrampoline{,Aot}` in `src/component/executor.zig`
+`zamrAotDispatchComponentTrampoline{,Aot}` in `src/component/executor.zig`
 translated the `error.WasiExit` raised by `cliExit` / `cliExitWithCode`
 into a generic `status=1` failure → `genericDispatcher` wrote the
 post-#714 `0xdeaddeaddeaddead` sentinel into the guest's return slot →
@@ -52,7 +52,7 @@ wasm-tools parse -o exit-ok.wasm exit-ok.wat
 ## Automated test wiring
 
 `build.zig`'s `addComponentExamples` flow registers both fixtures as
-`zig build examples-run` arms that compile through `wamrc`
+`zig build examples-run` arms that compile through `zamrc`
 and assert the host process exit code matches the requested
 discriminant.
 
@@ -63,11 +63,11 @@ unset ZIG_LOCAL_CACHE_DIR
 export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-global-cache"
 zig build -Doptimize=safe
 
-./zig-out/bin/wamrc compile-component tests/regressions/760-aot-cli-exit/exit-with-code-7.wasm
-./zig-out/bin/wamr run tests/regressions/760-aot-cli-exit/exit-with-code-7.wasm
+./zig-out/bin/zamrc compile-component tests/regressions/760-aot-cli-exit/exit-with-code-7.wasm
+./zig-out/bin/zamr run tests/regressions/760-aot-cli-exit/exit-with-code-7.wasm
 echo "exit=$?"   # expects 1, used to be 139 (SIGSEGV)
 
-./zig-out/bin/wamrc compile-component tests/regressions/760-aot-cli-exit/exit-ok.wasm
-./zig-out/bin/wamr run tests/regressions/760-aot-cli-exit/exit-ok.wasm
+./zig-out/bin/zamrc compile-component tests/regressions/760-aot-cli-exit/exit-ok.wasm
+./zig-out/bin/zamr run tests/regressions/760-aot-cli-exit/exit-ok.wasm
 echo "exit=$?"   # expects 0, used to be 139 (SIGSEGV)
 ```

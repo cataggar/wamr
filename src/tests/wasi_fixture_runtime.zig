@@ -5,7 +5,7 @@ const fixture = @import("wasi_fixture_config.zig");
 const suite = @import("wasi_fixture_suite.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Runtime = enum { wamr, wasmtime };
+pub const Runtime = enum { zamr, wasmtime };
 pub const ArtifactKind = enum { core, component };
 pub const Cache = enum { bypass, hit, miss, not_applicable };
 pub const CompilePlan = struct {
@@ -66,7 +66,7 @@ pub fn command(
     if (executable.len == 0) return error.MissingExecutable;
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(allocator, executable);
-    if (runtime == .wamr) try args.append(allocator, if (world == .http_service) "serve" else "run");
+    if (runtime == .zamr) try args.append(allocator, if (world == .http_service) "serve" else "run");
     for (run.env) |entry| {
         try args.append(allocator, "--env");
         try args.append(allocator, try std.fmt.allocPrint(allocator, "{s}={s}", .{ entry.name, entry.value }));
@@ -74,7 +74,7 @@ pub fn command(
     if (world != .http_service or runtime == .wasmtime) {
         if (isolated_root) |root| {
             if (root.len != 0) {
-                try args.append(allocator, if (runtime == .wamr) "--map-dir" else "--dir");
+                try args.append(allocator, if (runtime == .zamr) "--map-dir" else "--dir");
                 try args.append(allocator, try std.fmt.allocPrint(allocator, "{s}::/", .{root}));
             }
         }
@@ -85,7 +85,7 @@ pub fn command(
         .http => http = true,
         .sockets => sockets = true,
     };
-    if (runtime == .wamr) {
+    if (runtime == .zamr) {
         if ((world != .http_service and sockets) or (world == .http_service and http)) try args.appendSlice(allocator, &.{
             "--allow-net", "127.0.0.0/8", "--allow-net", "::1/128",
         });
@@ -112,7 +112,7 @@ pub fn command(
     return args.toOwnedSlice(allocator);
 }
 
-test "WAMR and Wasmtime commands preserve environment, root and proposal flags" {
+test "Zamr and Wasmtime commands preserve environment, root and proposal flags" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -120,11 +120,11 @@ test "WAMR and Wasmtime commands preserve environment, root and proposal flags" 
         .args = &.{"argument"},
         .env = &.{.{ .name = "K", .value = "V" }},
     };
-    const wamr = try command(a, .wamr, &.{"wamr"}, "test.cwasm", run, "/isolated", &.{.sockets}, .cli_command, .wasip1);
+    const zamr = try command(a, .zamr, &.{"zamr"}, "test.cwasm", run, "/isolated", &.{.sockets}, .cli_command, .wasip1);
     try std.testing.expectEqualDeep(&[_][]const u8{
-        "wamr",        "run",         "--env",       "K=V",     "--map-dir",  "/isolated::/",
+        "zamr",        "run",         "--env",       "K=V",     "--map-dir",  "/isolated::/",
         "--allow-net", "127.0.0.0/8", "--allow-net", "::1/128", "test.cwasm", "argument",
-    }, wamr);
+    }, zamr);
     const wasmtime = try command(a, .wasmtime, &.{ "wasmtime", "-Woverride" }, "test.wasm", run, "/isolated", &.{ .http, .sockets }, .http_service, .wasip3);
     try std.testing.expectEqualDeep(&[_][]const u8{
         "wasmtime", "serve",              "-Wcomponent-model-async", "-Sp3,http,inherit-network",
@@ -132,11 +132,11 @@ test "WAMR and Wasmtime commands preserve environment, root and proposal flags" 
         "K=V",      "--dir",              "/isolated::/",            "test.wasm",
         "argument",
     }, wasmtime);
-    const service = try command(a, .wamr, &.{"wamr"}, "service.wasm", .{}, "/ignored", &.{.sockets}, .http_service, .wasip3);
-    try std.testing.expectEqualDeep(&[_][]const u8{ "wamr", "serve", "--addr", "127.0.0.1:0", "service.wasm" }, service);
-    const http_service = try command(a, .wamr, &.{"wamr"}, "service.wasm", .{}, "/ignored", &.{.http}, .http_service, .wasip3);
-    try std.testing.expectEqualDeep(&[_][]const u8{ "wamr", "serve", "--allow-net", "127.0.0.0/8", "--allow-net", "::1/128", "--addr", "127.0.0.1:0", "service.wasm" }, http_service);
-    try std.testing.expectError(error.MissingExecutable, command(a, .wamr, &.{}, "test.wasm", .{}, null, &.{}, .cli_command, .wasip1));
+    const service = try command(a, .zamr, &.{"zamr"}, "service.wasm", .{}, "/ignored", &.{.sockets}, .http_service, .wasip3);
+    try std.testing.expectEqualDeep(&[_][]const u8{ "zamr", "serve", "--addr", "127.0.0.1:0", "service.wasm" }, service);
+    const http_service = try command(a, .zamr, &.{"zamr"}, "service.wasm", .{}, "/ignored", &.{.http}, .http_service, .wasip3);
+    try std.testing.expectEqualDeep(&[_][]const u8{ "zamr", "serve", "--allow-net", "127.0.0.0/8", "--allow-net", "::1/128", "--addr", "127.0.0.1:0", "service.wasm" }, http_service);
+    try std.testing.expectError(error.MissingExecutable, command(a, .zamr, &.{}, "test.wasm", .{}, null, &.{}, .cli_command, .wasip1));
 }
 
 test "AOT cache is invalidated by source or compiler changes" {
@@ -146,18 +146,18 @@ test "AOT cache is invalidated by source or compiler changes" {
     try std.testing.expectEqual(ArtifactKind.component, artifactKind("\x00asm\x0d\x00\x01\x00"));
     try std.testing.expectEqual(ArtifactKind.core, artifactKind("\x00asm\x01\x00\x00\x00"));
     try std.testing.expectEqual(ArtifactKind.core, artifactKind("\x00asm"));
-    const miss = try compilePlan(a, &.{"wamrc"}, "dir/test.wasm", .core, false, 10, 20, 19);
+    const miss = try compilePlan(a, &.{"zamrc"}, "dir/test.wasm", .core, false, 10, 20, 19);
     try std.testing.expectEqual(Cache.miss, miss.cache);
     try std.testing.expectEqualStrings("dir/test.cwasm", miss.input);
-    try std.testing.expectEqualDeep(&[_][]const u8{ "wamrc", "compile", "--no-verify-ir", "-o", "dir/test.cwasm", "dir/test.wasm" }, miss.argv.?);
-    const source_stale = try compilePlan(a, &.{"wamrc"}, "dir/test.wasm", .core, false, 21, 20, 20);
+    try std.testing.expectEqualDeep(&[_][]const u8{ "zamrc", "compile", "--no-verify-ir", "-o", "dir/test.cwasm", "dir/test.wasm" }, miss.argv.?);
+    const source_stale = try compilePlan(a, &.{"zamrc"}, "dir/test.wasm", .core, false, 21, 20, 20);
     try std.testing.expectEqual(Cache.miss, source_stale.cache);
-    const hit = try compilePlan(a, &.{"wamrc"}, "dir/test.wasm", .component, false, 10, 20, 20);
+    const hit = try compilePlan(a, &.{"zamrc"}, "dir/test.wasm", .component, false, 10, 20, 20);
     try std.testing.expectEqual(Cache.hit, hit.cache);
     try std.testing.expectEqualStrings("dir/test.wasm", hit.input);
     try std.testing.expectEqualStrings("dir/test.cwasm.json", hit.output.?);
-    const component_miss = try compilePlan(a, &.{ "wrapper", "wamrc" }, "dir/test.wasm", .component, false, 10, 20, null);
-    try std.testing.expectEqualDeep(&[_][]const u8{ "wrapper", "wamrc", "compile-component", "-o", "dir/test.cwasm.json", "dir/test.wasm" }, component_miss.argv.?);
+    const component_miss = try compilePlan(a, &.{ "wrapper", "zamrc" }, "dir/test.wasm", .component, false, 10, 20, null);
+    try std.testing.expectEqualDeep(&[_][]const u8{ "wrapper", "zamrc", "compile-component", "-o", "dir/test.cwasm.json", "dir/test.wasm" }, component_miss.argv.?);
     const bypass = try compilePlan(a, &.{}, "dir/test.wasm", .core, true, 10, 20, null);
     try std.testing.expectEqual(Cache.bypass, bypass.cache);
     try std.testing.expectEqualStrings("dir/test.wasm", bypass.input);

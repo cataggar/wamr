@@ -4,7 +4,7 @@
 //! Part of the `trap_order_test.zig` binary.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
 const expectModesPass = @import("trap_order_test.zig").expectModesPass;
 
@@ -385,7 +385,7 @@ test "a module has at most 1,000,000 types" {
         @memset(module, 0);
         @memcpy(module[0..12], "\x00asm\x01\x00\x00\x00\x01\x80\x80\x40"); // a type section of 2^20 bytes
         @memcpy(module[12..][0..start.len], start);
-        try std.testing.expectError(error.TooManyTypes, wamr.loader.load(module, arena.allocator()));
+        try std.testing.expectError(error.TooManyTypes, zamr.loader.load(module, arena.allocator()));
     }
 }
 
@@ -400,9 +400,9 @@ test "the loader keeps one copy of the types of a large recursion group" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var counter: std.testing.FailingAllocator = .init(arena.allocator(), .{});
-    const loaded = try wamr.loader.load(module, counter.allocator());
+    const loaded = try zamr.loader.load(module, counter.allocator());
     try std.testing.expectEqual(count, loaded.types.len);
-    try std.testing.expect(counter.allocated_bytes < 2 * count * @sizeOf(wamr.types.FuncType));
+    try std.testing.expect(counter.allocated_bytes < 2 * count * @sizeOf(zamr.types.FuncType));
 }
 
 test "imported functions are linked by their place among the imports" {

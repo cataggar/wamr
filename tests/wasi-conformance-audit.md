@@ -1,6 +1,6 @@
 # WASI Preview 1 + Preview 2 conformance audit
 
-Tracking issue: [#583](https://github.com/cataggar/wamr/issues/583) section C
+Tracking issue: [#583](https://github.com/wazig-dev/zamr/issues/583) section C
 item 2.
 
 This document is the audit log behind
@@ -15,7 +15,7 @@ Date: **2026-05-16**.
 Submodule: `tests/wasi-testsuite` @
 `40c1f7d35823abfe58d3896501dd660dcf3ff7a7`.
 Runner: `tests/wasi-testsuite/test-runner/wasi_test_runner.py` via the in-tree
-adapter [`tests/wasi-testsuite-adapter/wamr-zig.py`](./wasi-testsuite-adapter/wamr-zig.py).
+adapter [`tests/wasi-testsuite-adapter/zamr-zig.py`](./wasi-testsuite-adapter/zamr-zig.py).
 Driver: `zig build wasi-testsuite` (see
 [`build.zig`](../build.zig) lines 214-241).
 
@@ -30,7 +30,7 @@ Runner output:
 
 ```
 ===== Test results =====
-wamr-zig dev: PASS: 72 tests passed
+zamr-zig dev: PASS: 72 tests passed
 ```
 
 ## Findings
@@ -80,7 +80,7 @@ timeout in
 `tests/wasi-testsuite/test-runner/wasi_test_runner/test_suite_runner.py:241`
 that's borderline on this VM (~11 s observed) and stays under 5 s on CI
 runners. Already tracked under
-[#583](https://github.com/cataggar/wamr/issues/583) section A item 7. **Not
+[#583](https://github.com/wazig-dev/zamr/issues/583) section A item 7. **Not
 in scope for this audit** — listed here so a future re-runner does not
 double-file.
 
@@ -108,7 +108,7 @@ Runner output (after removing the now-stale skip-list entries):
 
 ```
 ===== Test results =====
-wamr-zig dev: PASS: 70 tests passed (2 skipped)
+zamr-zig dev: PASS: 70 tests passed (2 skipped)
 ```
 
 **Fix in this re-audit:** cleared the `WASI Rust tests [wasm32-wasip1]`
@@ -131,7 +131,7 @@ The **P3** (`tests/wasi-p3-testsuite-expectations.toml`) side of #662's closing
 claim did *not* hold up under that re-audit — all 40 fixtures were excluded,
 and unfiltered execution showed 38/40 failing with
 `UnsupportedCrossInstanceSource`. This was filed as
-[#881](https://github.com/cataggar/wamr/issues/881).
+[#881](https://github.com/wazig-dev/zamr/issues/881).
 
 ## P3 re-audit: 2026-07-13
 
@@ -142,13 +142,13 @@ corpus executes in both modes:
 
 | Mode | Executed | Passed | Failed | Skipped |
 | ---- | -------: | -----: | -----: | -------: |
-| persisted `wamrc compile-component` manifest AOT | 40 | 39 | 1 (`sockets-echo`) | 0 |
-| no-sidecar `-Djit=true`, `WAMR_JIT_TESTSUITE=1` | 40 | 39 | 1 (`sockets-echo`) | 0 |
+| persisted `zamrc compile-component` manifest AOT | 40 | 39 | 1 (`sockets-echo`) | 0 |
+| no-sidecar `-Djit=true`, `ZAMR_JIT_TESTSUITE=1` | 40 | 39 | 1 (`sockets-echo`) | 0 |
 
 `sockets-echo` is unrelated to #881: its TCP listener is created, but the
 CLI returns after the initial pending async `wasi:cli/run` lift before the
 callback can resume the accept/read task. It is tracked by
-[#905](https://github.com/cataggar/wamr/issues/905) and is the only entry in
+[#905](https://github.com/wazig-dev/zamr/issues/905) and is the only entry in
 the filtered convenience skip list. `zig build wasi-p3-testsuite-unfiltered`
 and its JIT counterpart do not consume that list: at that pin they required
 all 40 fixtures to execute and asserted the exact one-fixture exception.
@@ -162,22 +162,22 @@ uses TOML expectations and passes a single preopened root to runtime adapters.
 
 | Mode | Executed | Passed | Failed | Skipped |
 | ---- | -------: | -----: | -----: | -------: |
-| persisted `wamrc compile-component` manifest AOT | 41 | 41 | 0 | 0 |
-| no-sidecar `-Djit=true`, `WAMR_JIT_TESTSUITE=1` | 41 | 41 | 0 | 0 |
+| persisted `zamrc compile-component` manifest AOT | 41 | 41 | 0 | 0 |
+| no-sidecar `-Djit=true`, `ZAMR_JIT_TESTSUITE=1` | 41 | 41 | 0 | 0 |
 | Wasmtime 46.0.1 | 41 | 41 | 0 | 0 |
 
 The regenerated `sockets-echo` component confirmed that the host discarded
 the async lift's callback status. The runtime now follows the callback
 protocol (`exit`, `yield`, or wait on a guest waitable-set), drives parked
 host-backed stream reads, and resumes the guest until `task.return`; this
-resolves #905 in both wamr modes. The refresh also exposed a trailing-slash
+resolves #905 in both zamr modes. The refresh also exposed a trailing-slash
 symlink case in `filesystem-mkdir-rmdir`; the adapter now rejects that
 traversal as `not-permitted`.
 
 ## Guest environment re-audit: 2026-12-24
 
 The `tests/wasi-testsuite` submodule is now at
-`de056c60895ff589996da758c91200cda41feebe`. `wamr run` no longer exposes the
+`de056c60895ff589996da758c91200cda41feebe`. `zamr run` no longer exposes the
 host environment by default, so the AssemblyScript
 `environ_sizes_get-no-variables` fixture is enabled again.
 
@@ -192,7 +192,7 @@ Runner output:
 
 ```
 ===== Test results =====
-wamr-zig dev: PASS: 71 tests passed (1 skipped)
+zamr-zig dev: PASS: 71 tests passed (1 skipped)
 ```
 
 The only remaining skip is `clock_gettime-monotonic`, whose upstream
@@ -212,11 +212,11 @@ the matching suite block in `tests/wasi-testsuite-expectations.toml`.
 
 ## References
 
-- Tracking issue: [#583](https://github.com/cataggar/wamr/issues/583) §C2.
-- Wave-6 P3 gate landing: PR [#582](https://github.com/cataggar/wamr/pull/582).
+- Tracking issue: [#583](https://github.com/wazig-dev/zamr/issues/583) §C2.
+- Wave-6 P3 gate landing: PR [#582](https://github.com/wazig-dev/zamr/pull/582).
 - Build step:
   [`build.zig`](../build.zig) lines 214-241.
 - Adapter:
-  [`tests/wasi-testsuite-adapter/wamr-zig.py`](./wasi-testsuite-adapter/wamr-zig.py).
+  [`tests/wasi-testsuite-adapter/zamr-zig.py`](./wasi-testsuite-adapter/zamr-zig.py).
 - P3 sibling audit format:
   [`tests/wasi-p3-testsuite-expectations.toml`](./wasi-p3-testsuite-expectations.toml).

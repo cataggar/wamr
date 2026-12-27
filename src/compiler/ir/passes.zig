@@ -3387,17 +3387,17 @@ pub const RunOptions = struct {
     lazy_skip: []const bool = &.{},
     /// Module index used to narrow `bisect.skip`/`bisect.limit` entries
     /// whose `mod_filter` is non-null. Defaults to 0; single-module
-    /// callers (`wamrc compile`) can leave it at the default. The
-    /// component AOT driver (`wamrc compile-component`) passes the
+    /// callers (`zamrc compile`) can leave it at the default. The
+    /// component AOT driver (`zamrc compile-component`) passes the
     /// per-core index so `:mod=N` filters resolve correctly.
     module_idx: u32 = 0,
     /// Optional stderr timing/progress diagnostics for the optimization
-    /// pass loop. Off by default; `wamrc` populates this from
-    /// `WAMR_AOT_PASS_TIMING*` environment variables.
+    /// pass loop. Off by default; `zamrc` populates this from
+    /// `ZAMR_AOT_PASS_TIMING*` environment variables.
     pass_timing: PassTimingOptions = .{},
     /// Optional stderr timing diagnostics for expensive CFG/dominator
-    /// recomputation inside analysis helpers. Off by default; `wamrc`
-    /// populates this from `WAMR_AOT_ANALYSIS_TIMING*` environment
+    /// recomputation inside analysis helpers. Off by default; `zamrc`
+    /// populates this from `ZAMR_AOT_ANALYSIS_TIMING*` environment
     /// variables.
     analysis_timing: AnalysisTimingOptions = .{},
     /// Compile-time guard for `tailDuplicateSmallJoins`. Defaults keep the
@@ -3406,7 +3406,7 @@ pub const RunOptions = struct {
     /// Optional diagnostic invoked once per function while it is still in
     /// **phi form**, just before `lowerPhisToLocals`. Used to measure
     /// SSA-aware vs legacy allocator spill pressure (#392 step 3b-i). Wired
-    /// by `wamrc` from `WAMR_SSA_REGALLOC_MEASURE`; null in normal builds so
+    /// by `zamrc` from `ZAMR_SSA_REGALLOC_MEASURE`; null in normal builds so
     /// release codegen pays nothing.
     phi_spill_measure: ?*const fn (*const ir.IrFunction, std.mem.Allocator) void = null,
     /// Threads that may optimize functions side by side, including the calling
@@ -3471,75 +3471,75 @@ pub const PassTimingOptions = struct {
     }
 };
 
-/// Parse env-gated pass timing diagnostics. `WAMR_AOT_PASS_TIMING=1`
+/// Parse env-gated pass timing diagnostics. `ZAMR_AOT_PASS_TIMING=1`
 /// enables logging; `0`, `false`, `no`, `off`, or an empty value keep it
 /// disabled. Optional knobs:
 ///
-///   - `WAMR_AOT_PASS_TIMING_THRESHOLD_MS` (default: 100)
-///   - `WAMR_AOT_PASS_TIMING_EVERY_N_FUNCS` (function progress cadence)
-///   - `WAMR_AOT_PASS_TIMING_MODULE` (component core/module index)
-///   - `WAMR_AOT_PASS_TIMING_FUNC` (local IR function index)
-///   - `WAMR_AOT_PASS_TIMING_LOG_STARTS` (emit pass/verify start lines)
+///   - `ZAMR_AOT_PASS_TIMING_THRESHOLD_MS` (default: 100)
+///   - `ZAMR_AOT_PASS_TIMING_EVERY_N_FUNCS` (function progress cadence)
+///   - `ZAMR_AOT_PASS_TIMING_MODULE` (component core/module index)
+///   - `ZAMR_AOT_PASS_TIMING_FUNC` (local IR function index)
+///   - `ZAMR_AOT_PASS_TIMING_LOG_STARTS` (emit pass/verify start lines)
 pub fn passTimingOptionsFromEnv(env: *const std.process.Environ.Map) PassTimingOptions {
-    const gate = env.get("WAMR_AOT_PASS_TIMING") orelse return .{};
+    const gate = env.get("ZAMR_AOT_PASS_TIMING") orelse return .{};
     if (!envFlagEnabled(gate)) return .{};
 
     var out = PassTimingOptions{ .enabled = true };
-    if (parseEnvU64(env, "WAMR_AOT_PASS_TIMING_THRESHOLD_MS")) |ms| {
+    if (parseEnvU64(env, "ZAMR_AOT_PASS_TIMING_THRESHOLD_MS")) |ms| {
         const max_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
         out.threshold_ns = if (ms > max_ms) std.math.maxInt(u64) else ms * std.time.ns_per_ms;
     }
-    if (parseEnvU32(env, "WAMR_AOT_PASS_TIMING_EVERY_N_FUNCS")) |n| out.every_n_functions = n;
-    if (parseEnvU32(env, "WAMR_AOT_PASS_TIMING_MODULE")) |m| out.module_filter = m;
-    if (parseEnvU32(env, "WAMR_AOT_PASS_TIMING_FUNC")) |f| out.func_filter = f;
-    if (env.get("WAMR_AOT_PASS_TIMING_LOG_STARTS")) |v| out.log_starts = envFlagEnabled(v);
+    if (parseEnvU32(env, "ZAMR_AOT_PASS_TIMING_EVERY_N_FUNCS")) |n| out.every_n_functions = n;
+    if (parseEnvU32(env, "ZAMR_AOT_PASS_TIMING_MODULE")) |m| out.module_filter = m;
+    if (parseEnvU32(env, "ZAMR_AOT_PASS_TIMING_FUNC")) |f| out.func_filter = f;
+    if (env.get("ZAMR_AOT_PASS_TIMING_LOG_STARTS")) |v| out.log_starts = envFlagEnabled(v);
     return out;
 }
 
-/// Parse env-gated analysis timing diagnostics. `WAMR_AOT_ANALYSIS_TIMING=1`
+/// Parse env-gated analysis timing diagnostics. `ZAMR_AOT_ANALYSIS_TIMING=1`
 /// enables logging for slow `buildSuccessors` / `computeDominators` calls.
 /// Optional knobs:
 ///
-///   - `WAMR_AOT_ANALYSIS_TIMING_THRESHOLD_MS` (default: 100)
-///   - `WAMR_AOT_ANALYSIS_TIMING_MODULE` (component core/module index)
-///   - `WAMR_AOT_ANALYSIS_TIMING_FUNC` (local IR function index)
+///   - `ZAMR_AOT_ANALYSIS_TIMING_THRESHOLD_MS` (default: 100)
+///   - `ZAMR_AOT_ANALYSIS_TIMING_MODULE` (component core/module index)
+///   - `ZAMR_AOT_ANALYSIS_TIMING_FUNC` (local IR function index)
 pub fn analysisTimingOptionsFromEnv(env: *const std.process.Environ.Map) AnalysisTimingOptions {
-    const gate = env.get("WAMR_AOT_ANALYSIS_TIMING") orelse return .{};
+    const gate = env.get("ZAMR_AOT_ANALYSIS_TIMING") orelse return .{};
     if (!envFlagEnabled(gate)) return .{};
 
     var out = AnalysisTimingOptions{ .enabled = true };
-    if (parseEnvU64For(env, "WAMR_AOT_ANALYSIS_TIMING_THRESHOLD_MS", "aot-analysis-timing")) |ms| {
+    if (parseEnvU64For(env, "ZAMR_AOT_ANALYSIS_TIMING_THRESHOLD_MS", "aot-analysis-timing")) |ms| {
         const max_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
         out.threshold_ns = if (ms > max_ms) std.math.maxInt(u64) else ms * std.time.ns_per_ms;
     }
-    if (parseEnvU32For(env, "WAMR_AOT_ANALYSIS_TIMING_MODULE", "aot-analysis-timing")) |m| out.module_filter = m;
-    if (parseEnvU32For(env, "WAMR_AOT_ANALYSIS_TIMING_FUNC", "aot-analysis-timing")) |f| out.func_filter = f;
+    if (parseEnvU32For(env, "ZAMR_AOT_ANALYSIS_TIMING_MODULE", "aot-analysis-timing")) |m| out.module_filter = m;
+    if (parseEnvU32For(env, "ZAMR_AOT_ANALYSIS_TIMING_FUNC", "aot-analysis-timing")) |f| out.func_filter = f;
     return out;
 }
 
 /// Parse tail-duplication compile-time guard knobs. Set any max to `0` to
 /// disable that individual cap while validating the pass on large inputs.
 ///
-///   - `WAMR_AOT_SKIP_TAIL_DUP=1` disables the pass globally.
-///   - `WAMR_AOT_TAIL_DUP_MAX_BLOCKS` (default: 2048)
-///   - `WAMR_AOT_TAIL_DUP_MAX_INSTS` (default: 32768)
-///   - `WAMR_AOT_TAIL_DUP_MAX_WORK` (default: 8388608)
-///   - `WAMR_AOT_TAIL_DUP_LOG=1` logs skip/cap decisions.
+///   - `ZAMR_AOT_SKIP_TAIL_DUP=1` disables the pass globally.
+///   - `ZAMR_AOT_TAIL_DUP_MAX_BLOCKS` (default: 2048)
+///   - `ZAMR_AOT_TAIL_DUP_MAX_INSTS` (default: 32768)
+///   - `ZAMR_AOT_TAIL_DUP_MAX_WORK` (default: 8388608)
+///   - `ZAMR_AOT_TAIL_DUP_LOG=1` logs skip/cap decisions.
 pub fn tailDuplicationOptionsFromEnv(env: *const std.process.Environ.Map) TailDuplicationOptions {
     var out = TailDuplicationOptions{};
-    if (env.get("WAMR_AOT_SKIP_TAIL_DUP")) |v| out.skip = envFlagEnabled(v);
-    if (parseEnvUsizeFor(env, "WAMR_AOT_TAIL_DUP_MAX_BLOCKS", "aot-tail-dup")) |n| out.max_blocks = n;
-    if (parseEnvUsizeFor(env, "WAMR_AOT_TAIL_DUP_MAX_INSTS", "aot-tail-dup")) |n| out.max_instructions = n;
-    if (parseEnvUsizeFor(env, "WAMR_AOT_TAIL_DUP_MAX_WORK", "aot-tail-dup")) |n| out.max_work = n;
-    if (env.get("WAMR_AOT_TAIL_DUP_LOG")) |v| out.log = envFlagEnabled(v);
+    if (env.get("ZAMR_AOT_SKIP_TAIL_DUP")) |v| out.skip = envFlagEnabled(v);
+    if (parseEnvUsizeFor(env, "ZAMR_AOT_TAIL_DUP_MAX_BLOCKS", "aot-tail-dup")) |n| out.max_blocks = n;
+    if (parseEnvUsizeFor(env, "ZAMR_AOT_TAIL_DUP_MAX_INSTS", "aot-tail-dup")) |n| out.max_instructions = n;
+    if (parseEnvUsizeFor(env, "ZAMR_AOT_TAIL_DUP_MAX_WORK", "aot-tail-dup")) |n| out.max_work = n;
+    if (env.get("ZAMR_AOT_TAIL_DUP_LOG")) |v| out.log = envFlagEnabled(v);
     return out;
 }
 
 /// Stderr timing/progress diagnostics for the native-codegen phase
 /// (instruction selection / register allocation / emit). Mirrors
 /// `PassTimingOptions`; the codegen backends consume it via
-/// `src/compiler/codegen/timing.zig`. Off by default; `wamrc` populates
-/// it from `WAMR_AOT_CODEGEN_TIMING*` environment variables (issue #778).
+/// `src/compiler/codegen/timing.zig`. Off by default; `zamrc` populates
+/// it from `ZAMR_AOT_CODEGEN_TIMING*` environment variables (issue #778).
 pub const CodegenTimingOptions = struct {
     enabled: bool = false,
     threshold_ns: u64 = 100 * std.time.ns_per_ms,
@@ -3552,32 +3552,32 @@ pub const CodegenTimingOptions = struct {
     }
 };
 
-/// Parse env-gated codegen timing diagnostics. `WAMR_AOT_CODEGEN_TIMING=1`
+/// Parse env-gated codegen timing diagnostics. `ZAMR_AOT_CODEGEN_TIMING=1`
 /// enables logging; `0`, `false`, `no`, `off`, or an empty value keep it
-/// disabled. Optional knobs (mirror `WAMR_AOT_PASS_TIMING*`):
+/// disabled. Optional knobs (mirror `ZAMR_AOT_PASS_TIMING*`):
 ///
-///   - `WAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS` (default: 100)
-///   - `WAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS` (function progress cadence)
-///   - `WAMR_AOT_CODEGEN_TIMING_MODULE` (component core/module index)
-///   - `WAMR_AOT_CODEGEN_TIMING_FUNC` (local IR function index)
+///   - `ZAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS` (default: 100)
+///   - `ZAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS` (function progress cadence)
+///   - `ZAMR_AOT_CODEGEN_TIMING_MODULE` (component core/module index)
+///   - `ZAMR_AOT_CODEGEN_TIMING_FUNC` (local IR function index)
 pub fn codegenTimingOptionsFromEnv(env: *const std.process.Environ.Map) CodegenTimingOptions {
-    const gate = env.get("WAMR_AOT_CODEGEN_TIMING") orelse return .{};
+    const gate = env.get("ZAMR_AOT_CODEGEN_TIMING") orelse return .{};
     if (!envFlagEnabled(gate)) return .{};
 
     var out = CodegenTimingOptions{ .enabled = true };
-    if (parseEnvU64(env, "WAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS")) |ms| {
+    if (parseEnvU64(env, "ZAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS")) |ms| {
         const max_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
         out.threshold_ns = if (ms > max_ms) std.math.maxInt(u64) else ms * std.time.ns_per_ms;
     }
-    if (parseEnvU32(env, "WAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS")) |n| out.every_n_functions = n;
-    if (parseEnvU32(env, "WAMR_AOT_CODEGEN_TIMING_MODULE")) |m| out.module_filter = m;
-    if (parseEnvU32(env, "WAMR_AOT_CODEGEN_TIMING_FUNC")) |f| out.func_filter = f;
+    if (parseEnvU32(env, "ZAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS")) |n| out.every_n_functions = n;
+    if (parseEnvU32(env, "ZAMR_AOT_CODEGEN_TIMING_MODULE")) |m| out.module_filter = m;
+    if (parseEnvU32(env, "ZAMR_AOT_CODEGEN_TIMING_FUNC")) |f| out.func_filter = f;
     return out;
 }
 
 /// Stderr per-function spill-cost diagnostics for the native-codegen phase
-/// (#808 Lever 1). Off by default; `wamrc` populates it from
-/// `WAMR_AOT_SPILL_METRIC*`. The codegen backends compute the metric via
+/// (#808 Lever 1). Off by default; `zamrc` populates it from
+/// `ZAMR_AOT_SPILL_METRIC*`. The codegen backends compute the metric via
 /// `regalloc.computeSpillMetric` and print it through
 /// `src/compiler/codegen/timing.zig`.
 pub const SpillMetricOptions = struct {
@@ -3601,26 +3601,26 @@ pub const SpillMetricOptions = struct {
     }
 };
 
-/// Parse env-gated spill-metric diagnostics. `WAMR_AOT_SPILL_METRIC=1`
+/// Parse env-gated spill-metric diagnostics. `ZAMR_AOT_SPILL_METRIC=1`
 /// enables logging; `0`, `false`, `no`, `off`, or an empty value keep it
 /// disabled. Optional knobs:
 ///
-///   - `WAMR_AOT_SPILL_METRIC_MIN_SPILLS` (default: 1)
-///   - `WAMR_AOT_SPILL_METRIC_MODULE` (component core/module index)
-///   - `WAMR_AOT_SPILL_METRIC_FUNC` (local IR function index)
+///   - `ZAMR_AOT_SPILL_METRIC_MIN_SPILLS` (default: 1)
+///   - `ZAMR_AOT_SPILL_METRIC_MODULE` (component core/module index)
+///   - `ZAMR_AOT_SPILL_METRIC_FUNC` (local IR function index)
 pub fn spillMetricOptionsFromEnv(env: *const std.process.Environ.Map) SpillMetricOptions {
-    const gate = env.get("WAMR_AOT_SPILL_METRIC") orelse return .{};
+    const gate = env.get("ZAMR_AOT_SPILL_METRIC") orelse return .{};
     if (!envFlagEnabled(gate)) return .{};
 
     var out = SpillMetricOptions{ .enabled = true };
-    if (parseEnvU32(env, "WAMR_AOT_SPILL_METRIC_MIN_SPILLS")) |n| out.min_spilled_vregs = n;
-    if (parseEnvU32(env, "WAMR_AOT_SPILL_METRIC_MODULE")) |m| out.module_filter = m;
-    if (parseEnvU32(env, "WAMR_AOT_SPILL_METRIC_FUNC")) |f| out.func_filter = f;
+    if (parseEnvU32(env, "ZAMR_AOT_SPILL_METRIC_MIN_SPILLS")) |n| out.min_spilled_vregs = n;
+    if (parseEnvU32(env, "ZAMR_AOT_SPILL_METRIC_MODULE")) |m| out.module_filter = m;
+    if (parseEnvU32(env, "ZAMR_AOT_SPILL_METRIC_FUNC")) |f| out.func_filter = f;
     return out;
 }
 
 /// Versioned per-function x86 frame-attribution sidecars. The value of
-/// `WAMR_AOT_FRAME_ATTRIBUTION` is an output prefix; selected functions are
+/// `ZAMR_AOT_FRAME_ATTRIBUTION` is an output prefix; selected functions are
 /// written to `<prefix>.mod<M>.func<F>.json`. Keeping the prefix in the
 /// explicit diagnostic option (rather than deriving it from the AOT output)
 /// also works for component cores, whose final paths are assigned above the
@@ -3646,22 +3646,22 @@ pub const FrameAttributionOptions = struct {
 
 /// Parse the opt-in frame-attribution diagnostic:
 ///
-///   - `WAMR_AOT_FRAME_ATTRIBUTION=<output-prefix>`
-///   - `WAMR_AOT_FRAME_ATTRIBUTION_MODULE=<component-core-index>`
-///   - `WAMR_AOT_FRAME_ATTRIBUTION_FUNC=<local-function-index>`
+///   - `ZAMR_AOT_FRAME_ATTRIBUTION=<output-prefix>`
+///   - `ZAMR_AOT_FRAME_ATTRIBUTION_MODULE=<component-core-index>`
+///   - `ZAMR_AOT_FRAME_ATTRIBUTION_FUNC=<local-function-index>`
 ///
 /// The prefix must be non-empty and must not be one of the normal false-y
 /// gate spellings. The compiler never creates parent directories.
 pub fn frameAttributionOptionsFromEnv(env: *const std.process.Environ.Map) FrameAttributionOptions {
-    const prefix = env.get("WAMR_AOT_FRAME_ATTRIBUTION") orelse return .{};
+    const prefix = env.get("ZAMR_AOT_FRAME_ATTRIBUTION") orelse return .{};
     if (!envFlagEnabled(prefix)) return .{};
 
     var out = FrameAttributionOptions{
         .enabled = true,
         .output_prefix = prefix,
     };
-    if (parseEnvU32(env, "WAMR_AOT_FRAME_ATTRIBUTION_MODULE")) |m| out.module_filter = m;
-    if (parseEnvU32(env, "WAMR_AOT_FRAME_ATTRIBUTION_FUNC")) |f| out.func_filter = f;
+    if (parseEnvU32(env, "ZAMR_AOT_FRAME_ATTRIBUTION_MODULE")) |m| out.module_filter = m;
+    if (parseEnvU32(env, "ZAMR_AOT_FRAME_ATTRIBUTION_FUNC")) |f| out.func_filter = f;
     return out;
 }
 
@@ -3848,9 +3848,9 @@ fn printPassTimingStart(
 
 /// Filter that selectively skips IR optimisation passes, caps the
 /// pipeline length for specific functions, or skips the prelude passes
-/// that run outside the per-function pass slice. Used by `wamrc`
-/// bisection knobs (`WAMR_AOT_SKIP_PASS` / `WAMR_AOT_PASSES_LIMIT` /
-/// `WAMR_AOT_SKIP_*`) to narrow a suspected codegen miscompile.
+/// that run outside the per-function pass slice. Used by `zamrc`
+/// bisection knobs (`ZAMR_AOT_SKIP_PASS` / `ZAMR_AOT_PASSES_LIMIT` /
+/// `ZAMR_AOT_SKIP_*`) to narrow a suspected codegen miscompile.
 ///
 /// `pass_idx` here refers to the index into the per-function pipeline
 /// slice handed to `runPassesWithOptions` (typically the slice
@@ -3943,7 +3943,7 @@ pub const PassBisectSpec = struct {
     /// True when pass index `pass_idx` should be skipped for function
     /// `func_idx` in module `module_idx` per any `Skip` entry.
     /// `module_idx` of 0 is the default for callers (single-module
-    /// `wamrc compile`) that don't track a per-core module index;
+    /// `zamrc compile`) that don't track a per-core module index;
     /// `:mod=N` filters in such a context never match unless `N == 0`.
     pub fn shouldSkip(self: PassBisectSpec, module_idx: u32, func_idx: u32, pass_idx: u32) bool {
         for (self.skip) |s| {
@@ -7982,7 +7982,7 @@ pub fn applyPostOptCodegenLoweringWithSkipControlled(
 /// #540/#1144: Route phi-resolution through register MOVs instead of
 /// frame round-trips on both `.aarch64` and `.x86_64` by applying
 /// `coalescePhiLocalsToParallelCopy` to every function in `module`. Shared
-/// by the standalone `wamrc` driver (`main.zig`), the component / JIT
+/// by the standalone `zamrc` driver (`main.zig`), the component / JIT
 /// compile pipeline (`aot_compile.zig`), and the in-process AOT harness
 /// (`aot_harness.compileToAot`) so all codegen paths stay aligned (#808).
 pub fn applyPostOptCodegenLowering(
@@ -10299,7 +10299,7 @@ pub fn defaultPassesForTargetWithOptions(target: TargetArch, options: CompileOpt
 }
 
 /// #860: selects which pass pipeline `compileCoreWasm`/`precompileComponent`
-/// runs. `wamrc`, `wamr run`, `wamr serve` and the C API use `.full`. Callers of
+/// runs. `zamrc`, `zamr run`, `zamr serve` and the C API use `.full`. Callers of
 /// the freestanding JIT (`src/api/jit.zig`), whose compile budgets are tight,
 /// may choose `.fast` (see `jit_fast_passes` / `x86_64_jit_fast_passes` below).
 pub const PassPreset = enum { full, fast };
@@ -18190,11 +18190,11 @@ test "tailDuplicationOptionsFromEnv parses skip caps and logging" {
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
 
-    try env.put("WAMR_AOT_SKIP_TAIL_DUP", "1");
-    try env.put("WAMR_AOT_TAIL_DUP_MAX_BLOCKS", "123");
-    try env.put("WAMR_AOT_TAIL_DUP_MAX_INSTS", "456");
-    try env.put("WAMR_AOT_TAIL_DUP_MAX_WORK", "789");
-    try env.put("WAMR_AOT_TAIL_DUP_LOG", "yes");
+    try env.put("ZAMR_AOT_SKIP_TAIL_DUP", "1");
+    try env.put("ZAMR_AOT_TAIL_DUP_MAX_BLOCKS", "123");
+    try env.put("ZAMR_AOT_TAIL_DUP_MAX_INSTS", "456");
+    try env.put("ZAMR_AOT_TAIL_DUP_MAX_WORK", "789");
+    try env.put("ZAMR_AOT_TAIL_DUP_LOG", "yes");
 
     const opts = tailDuplicationOptionsFromEnv(&env);
     try std.testing.expect(opts.skip);
@@ -18210,11 +18210,11 @@ test "codegenTimingOptionsFromEnv: disabled unless gate set" {
     defer env.deinit();
 
     // No gate → disabled, even with knobs present.
-    try env.put("WAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS", "5");
+    try env.put("ZAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS", "5");
     try std.testing.expect(!codegenTimingOptionsFromEnv(&env).enabled);
 
     // Falsey gate values keep it disabled.
-    try env.put("WAMR_AOT_CODEGEN_TIMING", "off");
+    try env.put("ZAMR_AOT_CODEGEN_TIMING", "off");
     try std.testing.expect(!codegenTimingOptionsFromEnv(&env).enabled);
 }
 
@@ -18223,11 +18223,11 @@ test "codegenTimingOptionsFromEnv: parses gate, threshold, cadence, and filters"
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
 
-    try env.put("WAMR_AOT_CODEGEN_TIMING", "1");
-    try env.put("WAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS", "250");
-    try env.put("WAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS", "64");
-    try env.put("WAMR_AOT_CODEGEN_TIMING_MODULE", "4");
-    try env.put("WAMR_AOT_CODEGEN_TIMING_FUNC", "11396");
+    try env.put("ZAMR_AOT_CODEGEN_TIMING", "1");
+    try env.put("ZAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS", "250");
+    try env.put("ZAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS", "64");
+    try env.put("ZAMR_AOT_CODEGEN_TIMING_MODULE", "4");
+    try env.put("ZAMR_AOT_CODEGEN_TIMING_FUNC", "11396");
 
     const opts = codegenTimingOptionsFromEnv(&env);
     try std.testing.expect(opts.enabled);
@@ -18246,10 +18246,10 @@ test "spillMetricOptionsFromEnv: disabled unless gate set" {
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
 
-    try env.put("WAMR_AOT_SPILL_METRIC_MIN_SPILLS", "5");
+    try env.put("ZAMR_AOT_SPILL_METRIC_MIN_SPILLS", "5");
     try std.testing.expect(!spillMetricOptionsFromEnv(&env).enabled);
 
-    try env.put("WAMR_AOT_SPILL_METRIC", "off");
+    try env.put("ZAMR_AOT_SPILL_METRIC", "off");
     try std.testing.expect(!spillMetricOptionsFromEnv(&env).enabled);
 }
 
@@ -18258,10 +18258,10 @@ test "spillMetricOptionsFromEnv: parses gate, threshold, and filters" {
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
 
-    try env.put("WAMR_AOT_SPILL_METRIC", "1");
-    try env.put("WAMR_AOT_SPILL_METRIC_MIN_SPILLS", "32");
-    try env.put("WAMR_AOT_SPILL_METRIC_MODULE", "4");
-    try env.put("WAMR_AOT_SPILL_METRIC_FUNC", "11396");
+    try env.put("ZAMR_AOT_SPILL_METRIC", "1");
+    try env.put("ZAMR_AOT_SPILL_METRIC_MIN_SPILLS", "32");
+    try env.put("ZAMR_AOT_SPILL_METRIC_MODULE", "4");
+    try env.put("ZAMR_AOT_SPILL_METRIC_FUNC", "11396");
 
     const opts = spillMetricOptionsFromEnv(&env);
     try std.testing.expect(opts.enabled);
@@ -18291,9 +18291,9 @@ test "frameAttributionOptionsFromEnv: parses output prefix and exact filters" {
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
 
-    try env.put("WAMR_AOT_FRAME_ATTRIBUTION", "artifacts/frame");
-    try env.put("WAMR_AOT_FRAME_ATTRIBUTION_MODULE", "4");
-    try env.put("WAMR_AOT_FRAME_ATTRIBUTION_FUNC", "6145");
+    try env.put("ZAMR_AOT_FRAME_ATTRIBUTION", "artifacts/frame");
+    try env.put("ZAMR_AOT_FRAME_ATTRIBUTION_MODULE", "4");
+    try env.put("ZAMR_AOT_FRAME_ATTRIBUTION_FUNC", "6145");
 
     const opts = frameAttributionOptionsFromEnv(&env);
     try std.testing.expect(opts.enabled);
@@ -18310,10 +18310,10 @@ test "frameAttributionOptionsFromEnv: false-y or missing prefix disables output"
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
 
-    try env.put("WAMR_AOT_FRAME_ATTRIBUTION_FUNC", "7");
+    try env.put("ZAMR_AOT_FRAME_ATTRIBUTION_FUNC", "7");
     try std.testing.expect(!frameAttributionOptionsFromEnv(&env).enabled);
 
-    try env.put("WAMR_AOT_FRAME_ATTRIBUTION", "off");
+    try env.put("ZAMR_AOT_FRAME_ATTRIBUTION", "off");
     try std.testing.expect(!frameAttributionOptionsFromEnv(&env).enabled);
 }
 

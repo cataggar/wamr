@@ -1,10 +1,10 @@
 //! Shared native-codegen timing instrumentation (issue #778).
 //!
-//! Mirrors the optimizer's `WAMR_AOT_PASS_TIMING*` diagnostics for the
+//! Mirrors the optimizer's `ZAMR_AOT_PASS_TIMING*` diagnostics for the
 //! native-codegen phase so a super-linear per-function cost (instruction
 //! selection / register allocation / emit) can be attributed without a
 //! profiler. Off unless the codegen timing options are enabled, which the
-//! `wamrc` driver parses from `WAMR_AOT_CODEGEN_TIMING*` via
+//! `zamrc` driver parses from `ZAMR_AOT_CODEGEN_TIMING*` via
 //! `passes.codegenTimingOptionsFromEnv`. Disabled is a hard no-op: the
 //! per-function backends only construct a `FuncTimer` when logging is live.
 //!

@@ -183,7 +183,7 @@ pub const ExecutionError = error{
     /// `Options.aot_only` was set on this instantiation but at least
     /// one core has an import (or instantiation step) the AOT runtime
     /// cannot satisfy yet. The matching log line carries the import
-    /// `module.field` and kind. Surfaced to `wamr run`'s CLI exit
+    /// `module.field` and kind. Surfaced to `zamr run`'s CLI exit
     /// path as a clear error; library callers (tests, embedders)
     /// that don't set `aot_only` keep the silent interp fallback.
     /// See issue #644.
@@ -1199,7 +1199,7 @@ fn typeSize(registry: TypeRegistry, t: ctypes.ValType) u32 {
 
 /// Check pointers that a host function returned, if the build has such checks.
 fn checkHostResults(ctx: *const ComponentTrampolineCtx, mem: []const u8, results: []const InterfaceValue, registry: TypeRegistry) !void {
-    if (comptime !config.wamr_strict_canon) return;
+    if (comptime !config.zamr_strict_canon) return;
     if (ctx.lower_opts.string_encoding != .utf8) return;
     for (results, ctx.result_types) |result, t| {
         if (transfer.hasPointers(registry, t)) try abi.validatePtrLenValue(mem.len, result, t, registry, "canon-lift");
@@ -2080,7 +2080,7 @@ fn dispatchAsyncCanon(
             // Host-attached sink (#537): the host installed a synchronous
             // drain callback (e.g. `wasi:cli/stdout.write-via-stream`).
             // Forward directly to the sink instead of buffering — this is
-            // what keeps WAMR's single-threaded model in sync with guests
+            // what keeps Zamr's single-threaded model in sync with guests
             // that use `futures::join!` to interleave a host I/O await
             // with a writer task.
             if (!s.host_write_inflight) {
@@ -9362,7 +9362,7 @@ fn runComponentTrampoline(env: *ExecEnv, ctx: *ComponentTrampolineCtx) core_runt
     }
 }
 
-pub export fn wamrAotDispatchComponentTrampoline(
+pub export fn zamrAotDispatchComponentTrampoline(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
     a0: u64,
@@ -9399,7 +9399,7 @@ pub export fn wamrAotDispatchComponentTrampoline(
 /// `a1..a9`, matching the lowered wasm-arg shape the host trampoline
 /// already expects. Widened from a0..a5 in #689, then a0..a8 in #700 so
 /// `wasi_snapshot_preview1.path_open` (9 wasm params) fits.
-pub export fn wamrAotDispatchComponentTrampolineAot(
+pub export fn zamrAotDispatchComponentTrampolineAot(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
     a0: u64,
@@ -9430,7 +9430,7 @@ pub export fn wamrAotDispatchComponentTrampolineAot(
 /// Wide AOT canon-lower relay for signatures with 10–15 wasm-level ABI
 /// slots. The source core's stack arguments arrive intact from the native
 /// trampoline, so record/variant lowerings do not silently lose their tail.
-pub export fn wamrAotDispatchComponentTrampolineAotWide(
+pub export fn zamrAotDispatchComponentTrampolineAotWide(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
     a0: u64,
@@ -9506,10 +9506,10 @@ pub const CrossInstanceThunkCtx = struct {
 /// vmctx — the sibling AotInstance builds its own vmctx internally in
 /// `callFuncScalar`, but we peek at the importer's `memory_base` for the
 /// cross-memory guard (#719 Bug B); `a1..a9` are the lowered wasm args.
-/// Imports with 10–15 scalar args use `wamrAotDispatchCrossInstanceWide`;
+/// Imports with 10–15 scalar args use `zamrAotDispatchCrossInstanceWide`;
 /// both paths preserve the same target ownership, recursion, and trap
 /// semantics.
-pub export fn wamrAotDispatchCrossInstance(
+pub export fn zamrAotDispatchCrossInstance(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
     a0: u64,
@@ -9536,10 +9536,10 @@ pub export fn wamrAotDispatchCrossInstance(
     return .{ .status = 0, .value = result };
 }
 
-/// Wide counterpart to `wamrAotDispatchCrossInstance`, reached through the
+/// Wide counterpart to `zamrAotDispatchCrossInstance`, reached through the
 /// trampoline pool's 16-arg relay when a real sibling core export has 10–15
 /// scalar wasm params (notably socket-address record lowerings).
-pub export fn wamrAotDispatchCrossInstanceWide(
+pub export fn zamrAotDispatchCrossInstanceWide(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
     a0: u64,
@@ -9613,7 +9613,7 @@ fn dispatchAotCrossInstance(
                 ctx.cross_memory_warned = true;
                 std.log.warn(
                     "[aot cross-instance] '{s}': caller memory_base=0x{x} != target memory_base=0x{x}; sig has {d} i32 param(s) that may be pointers. " ++
-                        "If this import takes string/list args, the call will silently corrupt the target's heap; set WAMR_TRAP_CROSS_MEMORY_THUNK=1 to convert this into a trap.",
+                        "If this import takes string/list args, the call will silently corrupt the target's heap; set ZAMR_TRAP_CROSS_MEMORY_THUNK=1 to convert this into a trap.",
                     .{ ctx.label, caller_mb, target_mb, countI32Params(ctx.param_types) },
                 );
                 if (trapCrossMemoryEnabled()) return error.CrossMemoryFastThunkUnsupported;
@@ -9855,12 +9855,12 @@ fn resolveAotCanonBuiltinCallCtx(
 }
 
 /// Canon-builtin dispatcher for AOT-compiled core modules. Mirrors
-/// `wamrAotDispatchCrossInstance`'s vmctx-as-first-arg convention: `a0` is
+/// `zamrAotDispatchCrossInstance`'s vmctx-as-first-arg convention: `a0` is
 /// the importing core's vmctx and `a1..a9` are lowered wasm args (plus an
 /// optional hidden multi-result pointer). All supported canon-builtin source
 /// kinds share `dispatchCanonBuiltinWithCtx`, preserving interpreter
 /// semantics for context, task, waitable, stream, future, and resource state.
-pub export fn wamrAotDispatchCanonBuiltin(
+pub export fn zamrAotDispatchCanonBuiltin(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
     a0: u64,
@@ -10869,7 +10869,7 @@ test "componentTrampoline: async-lower routing fires for FuncType.is_async even 
 }
 
 test "canonBuiltinTrampoline: context.{set,get} round-trip through implicit fallback (#520)" {
-    // The CLI-side `wamr run` dispatch installs `canonBuiltinTrampoline`
+    // The CLI-side `zamr run` dispatch installs `canonBuiltinTrampoline`
     // on every core import that resolves to a canon builtin (context.set,
     // context.get, task.return, etc.). Confirm a context.set followed by
     // context.get round-trips through `dispatchCanonBuiltin`, which falls
@@ -11335,9 +11335,9 @@ fn receiveResource(inst: *ComponentInstance, type_idx: u32, number: u32) !void {
     }).handle(.own, type_idx, number);
 }
 
-test "wamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resource_drop hook (#701)" {
+test "zamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resource_drop hook (#701)" {
     // End-to-end test of the AOT-side canon-builtin dispatcher added in
-    // #701. Drives a `*ComponentInstance` through `wamrAotDispatchCanonBuiltin`
+    // #701. Drives a `*ComponentInstance` through `zamrAotDispatchCanonBuiltin`
     // for each of the three in-scope canon kinds and verifies the resource
     // table mutates correctly. The `on_resource_drop` hook is only for
     // resources that the component does not define itself.
@@ -11404,7 +11404,7 @@ test "wamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resourc
 
     // resource.new(rep=123) → handle.  Convention: a0 is importer's
     // vmctx (ignored), a1 is the wasm arg.
-    const new_res = wamrAotDispatchCanonBuiltin(
+    const new_res = zamrAotDispatchCanonBuiltin(
         @ptrCast(@constCast(&new_ctx)),
         &sig_one_to_one,
         0xDEAD,
@@ -11424,7 +11424,7 @@ test "wamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resourc
 
     // resource.rep(handle) → 123. Resource table is keyed by the
     // canon's `resource_idx` immediate, so use the same idx as new.
-    const rep_res = wamrAotDispatchCanonBuiltin(
+    const rep_res = zamrAotDispatchCanonBuiltin(
         @ptrCast(@constCast(&rep_ctx)),
         &sig_one_to_one,
         0,
@@ -11443,7 +11443,7 @@ test "wamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resourc
 
     // resource.drop(handle). Status=0, value=0 (drop returns no
     // i32 result on the wasm side).
-    const drop_res = wamrAotDispatchCanonBuiltin(
+    const drop_res = zamrAotDispatchCanonBuiltin(
         @ptrCast(@constCast(&drop_ctx)),
         &sig_one_to_void,
         0,
@@ -11464,14 +11464,14 @@ test "wamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resourc
     // The import with type index 1 is a resource of the host.
     try receiveResource(inst, 1, 5);
     const drop_import_ctx = CanonBuiltinTrampolineCtx{ .comp_inst = inst, .canon = .{ .resource_drop = 1 } };
-    const drop_import = wamrAotDispatchCanonBuiltin(@ptrCast(@constCast(&drop_import_ctx)), &sig_one_to_void, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0);
+    const drop_import = zamrAotDispatchCanonBuiltin(@ptrCast(@constCast(&drop_import_ctx)), &sig_one_to_void, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0);
     try testing.expectEqual(@as(u32, 0), drop_import.status);
     try testing.expectEqual(@as(u32, 1), HookState.fires);
     try testing.expectEqual(@as(u32, 1), HookState.last_resource_idx);
     try testing.expectEqual(@as(u32, 6), HookState.last_handle);
 
     // Neither handle exists any more.
-    const rep_after = wamrAotDispatchCanonBuiltin(
+    const rep_after = zamrAotDispatchCanonBuiltin(
         @ptrCast(@constCast(&rep_ctx)),
         &sig_one_to_one,
         0,
@@ -11486,7 +11486,7 @@ test "wamrAotDispatchCanonBuiltin: resource.new/rep/drop round-trip + on_resourc
         0,
     );
     try testing.expectEqual(@as(u32, 1), rep_after.status);
-    const drop_again = wamrAotDispatchCanonBuiltin(@ptrCast(@constCast(&drop_import_ctx)), &sig_one_to_void, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0);
+    const drop_again = zamrAotDispatchCanonBuiltin(@ptrCast(@constCast(&drop_import_ctx)), &sig_one_to_void, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0);
     try testing.expectEqual(@as(u32, 1), drop_again.status);
 }
 
@@ -11556,7 +11556,7 @@ test "a dropped host resource is released by its type" {
     try std.testing.expectEqual(9, b.dropped);
 }
 
-test "wamrAotDispatchCanonBuiltin: async context, task, waitable, future, and multi-result ABI (#881)" {
+test "zamrAotDispatchCanonBuiltin: async context, task, waitable, future, and multi-result ABI (#881)" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -11566,7 +11566,7 @@ test "wamrAotDispatchCanonBuiltin: async context, task, waitable, future, and mu
             sig: *const host_trampolines.LoweredSig,
             args: [9]u64,
         ) host_trampolines.DispatchResult {
-            return wamrAotDispatchCanonBuiltin(
+            return zamrAotDispatchCanonBuiltin(
                 @ptrCast(ctx),
                 sig,
                 0,
@@ -11719,7 +11719,7 @@ test "wamrAotDispatchCanonBuiltin: async context, task, waitable, future, and mu
     try testing.expectEqualStrings(message, inst.readGuestBytes(message_ptr, message_len).?);
 }
 
-test "wamrAotDispatchCanonBuiltin: rejects malformed lowered_sig (#701)" {
+test "zamrAotDispatchCanonBuiltin: rejects malformed lowered_sig (#701)" {
     // Unsupported raw source shapes must return a failing DispatchResult
     // instead of reading an invalid register slot or silently falling back
     // to a trap stub.
@@ -11752,7 +11752,7 @@ test "wamrAotDispatchCanonBuiltin: rejects malformed lowered_sig (#701)" {
         .param_types = &i32_one,
         .result_types = &i32_one,
     };
-    const res = wamrAotDispatchCanonBuiltin(
+    const res = zamrAotDispatchCanonBuiltin(
         @ptrCast(@constCast(&drop_ctx)),
         &bad_sig,
         0,
@@ -11778,7 +11778,7 @@ test "wamrAotDispatchCanonBuiltin: rejects malformed lowered_sig (#701)" {
         .param_types = &v128_one,
         .result_types = &i32_one,
     };
-    const res2 = wamrAotDispatchCanonBuiltin(
+    const res2 = zamrAotDispatchCanonBuiltin(
         @ptrCast(@constCast(&ctx_get)),
         &unsupported_source_sig,
         0,

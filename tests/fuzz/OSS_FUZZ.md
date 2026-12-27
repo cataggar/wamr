@@ -47,7 +47,7 @@ Local-only deliverables in this repository:
   against `$LIB_FUZZING_ENGINE` in an OSS-Fuzz-style local build.
 
 OSS-Fuzz integration as a continuous service is **not** wired in.
-There is no `projects/wamr/` PR upstream and the `oss-fuzz/` directory
+There is no `projects/zamr/` PR upstream and the `oss-fuzz/` directory
 must not be pushed to `google/oss-fuzz`. Re-evaluate that step only if
 a maintainer agrees to track ClusterFuzz disclosures and accept the
 upstream operational expectations.

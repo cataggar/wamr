@@ -5,11 +5,11 @@ pub fn build(b: *std.Build) void {
     const optimize: std.builtin.OptimizeMode = .fast;
 
     const exe_ext = if (builtin.os.tag == .windows) ".exe" else "";
-    const wamrc_default = "../../../zig-out/bin/wamrc" ++ exe_ext;
-    const wamr_default = "../../../zig-out/bin/wamr" ++ exe_ext;
+    const zamrc_default = "../../../zig-out/bin/zamrc" ++ exe_ext;
+    const zamr_default = "../../../zig-out/bin/zamr" ++ exe_ext;
 
-    const wamrc_path = b.option([]const u8, "wamrc", "Path to wamrc AOT compiler") orelse wamrc_default;
-    const wamr_path = b.option([]const u8, "wamr", "Path to wamr runtime") orelse wamr_default;
+    const zamrc_path = b.option([]const u8, "zamrc", "Path to zamrc AOT compiler") orelse zamrc_default;
+    const zamr_path = b.option([]const u8, "zamr", "Path to zamr runtime") orelse zamr_default;
 
     const coremark_sources: []const []const u8 = &.{
         "core_list_join.c",
@@ -70,14 +70,14 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(wasm_exe);
 
-    // ── AOT compilation (wamrc compile: .wasm → .cwasm) ──────────────
-    const aot_cmd = b.addSystemCommand(&.{ wamrc_path, "compile" });
+    // ── AOT compilation (zamrc compile: .wasm → .cwasm) ──────────────
+    const aot_cmd = b.addSystemCommand(&.{ zamrc_path, "compile" });
     aot_cmd.addArg("-o");
     const aot_output = aot_cmd.addOutputFileArg("coremark.cwasm");
     aot_cmd.addFileArg(wasm_exe.getEmittedBin());
 
     const install_aot = b.addInstallFile(aot_output, "bin/coremark.cwasm");
-    const aot_step = b.step("aot", "Compile CoreMark .wasm to .cwasm via wamrc");
+    const aot_step = b.step("aot", "Compile CoreMark .wasm to .cwasm via zamrc");
     aot_step.dependOn(&install_aot.step);
 
     // ── Run steps ─────────────────────────────────────────────────────
@@ -85,14 +85,14 @@ pub fn build(b: *std.Build) void {
     const run_native_step = b.step("run-native", "Run CoreMark native");
     run_native_step.dependOn(&run_native.step);
 
-    const run_aot = b.addSystemCommand(&.{ wamr_path, "run" });
+    const run_aot = b.addSystemCommand(&.{ zamr_path, "run" });
     run_aot.addFileArg(aot_output);
-    const run_aot_step = b.step("run-aot", "Run CoreMark via WAMR AOT");
+    const run_aot_step = b.step("run-aot", "Run CoreMark via Zamr AOT");
     run_aot_step.dependOn(&run_aot.step);
 
-    const run_interp = b.addSystemCommand(&.{ wamr_path, "run" });
+    const run_interp = b.addSystemCommand(&.{ zamr_path, "run" });
     run_interp.addFileArg(wasm_exe.getEmittedBin());
-    const run_interp_step = b.step("run-interp", "Run CoreMark via WAMR interpreter");
+    const run_interp_step = b.step("run-interp", "Run CoreMark via Zamr interpreter");
     run_interp_step.dependOn(&run_interp.step);
 
     // ── Bench step (all three) ────────────────────────────────────────

@@ -135,7 +135,7 @@ pub const Reset = struct {
 /// Allocation-free private evidence, written before any report serialization.
 /// Stdout/stderr are lossless even when they are not valid UTF-8.
 pub fn writeInvocationEvidence(writer: *std.Io.Writer, phase: []const u8, index: usize, invocation: Invocation) !void {
-    try writer.writeAll("WAMR_NATIVE_INVOCATION={\"schema_version\":1,\"kind\":\"wamr-native-invocation-evidence\",\"phase\":");
+    try writer.writeAll("ZAMR_NATIVE_INVOCATION={\"schema_version\":1,\"kind\":\"zamr-native-invocation-evidence\",\"phase\":");
     try std.json.Stringify.value(phase, .{}, writer);
     try writer.writeAll(",\"index\":");
     try std.json.Stringify.value(index, .{}, writer);

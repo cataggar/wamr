@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/cataggar/wamr/tests/benchmarks/wasi-threads/derivation-policy.schema.json",
-  "title": "WAMR WASI thread budget derivation policy",
+  "$id": "https://github.com/wazig-dev/zamr/tests/benchmarks/wasi-threads/derivation-policy.schema.json",
+  "title": "Zamr WASI thread budget derivation policy",
   "type": "object",
   "additionalProperties": false,
   "required": [

@@ -1,4 +1,4 @@
-//! Compile-time configuration for WAMR.
+//! Compile-time configuration for Zamr.
 //!
 //! Zig port of `core/config.h`. Every C `#define WASM_ENABLE_*` flag becomes a
 //! `pub const` bool here, and every numeric constant becomes a typed `pub const`.
@@ -13,7 +13,7 @@ pub const threads_feature = @import("threads_feature.zig");
 
 /// Product version string supplied by `zig build -Dversion=...`.
 pub const version: []const u8 = if (@hasDecl(build_options, "version")) build_options.version else "dev";
-/// Hex SHA-256 of the wamr sources this build compiled (`src/`, `build.zig`,
+/// Hex SHA-256 of the zamr sources this build compiled (`src/`, `build.zig`,
 /// `build.zig.zon`), computed by build.zig; empty when built without it.
 pub const compiler_source_digest: []const u8 = if (@hasDecl(build_options, "compiler_source_digest")) build_options.compiler_source_digest else "";
 /// Every build option as `name=value;` text, so caches keyed on the
@@ -123,11 +123,11 @@ pub const word_align_read = opt("word_align_read", false);
 
 /// Enable the in-process JIT: compile a `.wasm` module with this fork's own
 /// AOT compiler (`src/compiler`) and execute it in the same process, in one
-/// step (no `wamrc compile` / `wamr run <cwasm>` split, no subprocess spawn,
+/// step (no `zamrc compile` / `zamr run <cwasm>` split, no subprocess spawn,
 /// no mandatory `.cwasm` artifact on disk). Default `false` so the plain
-/// `wamr` binary stays the small, AOT-only artifact PR #695 produced; opt in
+/// `zamr` binary stays the small, AOT-only artifact PR #695 produced; opt in
 /// with `-Djit=true` for a `wasmtime run`-style compile+run experience. Not
-/// related to the never-implemented upstream C WAMR `WAMR_BUILD_JIT` (LLVM
+/// related to the never-implemented upstream C Zamr `ZAMR_BUILD_JIT` (LLVM
 /// ORC JIT) option this flag name was inherited from — this fork has no
 /// LLVM dependency. See issue #852.
 pub const jit = if (aot) opt("jit", false) else false;
@@ -146,8 +146,8 @@ pub const fast_jit = opt("fast_jit", false);
 /// Dump fast-JIT generated code for debugging.
 pub const fast_jit_dump = opt("fast_jit_dump", false);
 
-/// Build the AOT compiler (wamrc) component.
-pub const wamr_compiler = opt("wamr_compiler", false);
+/// Build the AOT compiler (zamrc) component.
+pub const zamr_compiler = opt("zamr_compiler", false);
 
 /// Enable libc builtin APIs for WASM apps.
 pub const libc_builtin = opt("libc_builtin", false);
@@ -179,7 +179,7 @@ pub const lib_pthread_semaphore = opt("lib_pthread_semaphore", false);
 /// Enable the Preview-1 WASI threads runtime.
 pub const lib_wasi_threads = opt("lib_wasi_threads", false);
 
-/// Enables a wamrc-only benchmark flag for measuring cancel-point cost.
+/// Enables a zamrc-only benchmark flag for measuring cancel-point cost.
 /// Production builds leave this false, so they cannot suppress cancellation.
 pub const benchmark_cancel_point_toggle =
     opt("benchmark_cancel_point_toggle", false);
@@ -233,7 +233,7 @@ pub const debug_aot = opt("debug_aot", false);
 /// Allow loading custom WASM sections.
 pub const load_custom_section = opt("load_custom_section", false);
 
-/// Enable the WAMR log system.
+/// Enable the Zamr log system.
 pub const log = opt("log", true);
 
 /// Delegate socket initialisation to the host (Windows WSAStartup).
@@ -333,7 +333,7 @@ pub const tags = opt("tags", false);
 pub const component_model = opt("component_model", false);
 
 /// Enable strict canonical ABI ptr/len diagnostics.
-pub const wamr_strict_canon = opt("wamr_strict_canon", builtin.mode != .fast);
+pub const zamr_strict_canon = opt("zamr_strict_canon", builtin.mode != .fast);
 
 /// Pass user data pointer to the memory allocator.
 pub const mem_alloc_with_user_data = opt("mem_alloc_with_user_data", false);

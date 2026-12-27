@@ -3,7 +3,7 @@ const std = @import("std");
 const temp_root = @import("temp_root.zig");
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
-const predicate_environment = "WAMR_FUZZ_REDUCE_PREDICATE";
+const predicate_environment = "ZAMR_FUZZ_REDUCE_PREDICATE";
 
 const Options = struct {
     root: []const u8 = ".",

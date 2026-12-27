@@ -223,7 +223,7 @@ fn reanalyzeWasmtimeNativeExhaustion(
 
     const exhaustion_gate = provenance.compareTerminalSinkExhaustion(
         allocator,
-        analyses.get("wamr").?,
+        analyses.get("zamr").?,
         wasmtime_saved,
         exhaustion,
         null,
@@ -276,11 +276,11 @@ pub fn reanalyze(
         return fail("{s}", .{profile.lastErrorMessage()});
     };
     const report = report_val.object;
-    const artifact = report.get("retained_analysis_artifacts").?.object.get("wamr_cwasm").?.object;
-    if (!std.mem.eql(u8, jsonStringOrEmpty(artifact.get("path")), "wamr-profiled.cwasm.gz") or
+    const artifact = report.get("retained_analysis_artifacts").?.object.get("zamr_cwasm").?.object;
+    if (!std.mem.eql(u8, jsonStringOrEmpty(artifact.get("path")), "zamr-profiled.cwasm.gz") or
         @as(i64, @intCast(cwasm_bytes.len)) != (jsonInt(artifact.get("source_size_bytes")) orelse -1))
     {
-        return fail("retained WAMR binary identity or size differs from artifact manifest", .{});
+        return fail("retained Zamr binary identity or size differs from artifact manifest", .{});
     }
 
     const bench_sha = try bench_coremark.sha256BytesAlloc(allocator, benchmark_bytes);
@@ -301,12 +301,12 @@ pub fn reanalyze(
     }
 
     const cwasm_sha = try bench_coremark.sha256BytesAlloc(allocator, cwasm_bytes);
-    const report_wamr = report.get("wamr").?.object;
-    if (!std.mem.eql(u8, cwasm_sha, jsonStringOrEmpty(report_wamr.get("cwasm_sha256")))) {
-        return fail("retained WAMR binary hash differs from profile", .{});
+    const report_zamr = report.get("zamr").?.object;
+    if (!std.mem.eql(u8, cwasm_sha, jsonStringOrEmpty(report_zamr.get("cwasm_sha256")))) {
+        return fail("retained Zamr binary hash differs from profile", .{});
     }
     if (!std.mem.eql(u8, cwasm_sha, jsonStringOrEmpty(artifact.get("source_sha256")))) {
-        return fail("retained WAMR binary hash differs from artifact manifest", .{});
+        return fail("retained Zamr binary hash differs from artifact manifest", .{});
     }
 
     var target_opt: ?Value = null;
@@ -327,7 +327,7 @@ pub fn reanalyze(
     var diag = provenance.Diagnostic{};
     const gate = provenance.compareEngineAnalyses(
         allocator,
-        analyses.get("wamr").?,
+        analyses.get("zamr").?,
         analyses.get("wasmtime").?,
         5.0,
         &diag,
@@ -345,7 +345,7 @@ pub fn reanalyze(
     var unknown_clusters_obj: json.ObjectMap = .empty;
     var top_uncertain_obj: json.ObjectMap = .empty;
 
-    for ([_][]const u8{ "wamr", "wasmtime" }) |engine| {
+    for ([_][]const u8{ "zamr", "wasmtime" }) |engine| {
         const eng_analysis = analyses.get(engine).?;
         const ranked = try auditRows(allocator, eng_analysis, engine);
         const clusters_val = provenance.classifyUnknownReasonClusters(allocator, eng_analysis, engine, &diag) catch {
@@ -400,7 +400,7 @@ pub fn reanalyze(
 
     var out: json.ObjectMap = .empty;
     try out.put(allocator, "source_commit", .{ .string = try allocator.dupe(u8, source_commit) });
-    try out.put(allocator, "cwasm_sha256", .{ .string = try allocator.dupe(u8, report_wamr.get("cwasm_sha256").?.string) });
+    try out.put(allocator, "cwasm_sha256", .{ .string = try allocator.dupe(u8, report_zamr.get("cwasm_sha256").?.string) });
     try out.put(allocator, "function", .{ .string = "core_bench_list" });
     try out.put(allocator, "local_func", .{ .integer = 3 });
     try out.put(allocator, "wasm_index", .{ .integer = 15 });
@@ -492,6 +492,8 @@ pub fn main(init: std.process.Init) !void {
     const bp = benchmark_report_path orelse return error.InvalidArguments;
 
     const report_bytes = try std.Io.Dir.cwd().readFileAlloc(io, rp, allocator, .limited(64 * 1024 * 1024));
+    // The retained report is from before the project was renamed from wamr.
+    _ = std.mem.replace(u8, report_bytes, "wamr", "zamr", report_bytes);
     const report_parsed = try json.parseFromSlice(Value, allocator, report_bytes, .{});
     const cwasm_bytes = try readGzipOrRaw(allocator, io, cp);
     const benchmark_bytes = try std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(64 * 1024 * 1024));
@@ -537,13 +539,13 @@ fn makeFixture(allocator: Allocator) !FixtureBundle {
     const benchmark_bytes = "{\"provenance\":{\"report_id\":\"12345678-1234-5678-1234-567812345678\"}}";
     const benchmark_sha = try bench_coremark.sha256BytesAlloc(allocator, benchmark_bytes);
 
-    const wamr_insts = [_]provenance.InstructionInput{
+    const zamr_insts = [_]provenance.InstructionInput{
         .{ .offset = 0, .size = 4, .mnemonic = "add", .operands = "x9, x1, #4", .text = "add x9, x1, #4", .address = 0 },
         .{ .offset = 4, .size = 4, .mnemonic = "ldr", .operands = "w0, [x2, x9]", .text = "ldr w0, [x2, x9]", .address = 4 },
         .{ .offset = 8, .size = 4, .mnemonic = "add", .operands = "w10, w0, #1", .text = "add w10, w0, #1", .address = 8 },
         .{ .offset = 12, .size = 4, .mnemonic = "ret", .operands = "", .text = "ret", .address = 12 },
     };
-    const wamr_broad = [_][]const u8{ "alu", "other", "alu", "other" };
+    const zamr_broad = [_][]const u8{ "alu", "other", "alu", "other" };
 
     const wasmtime_objdump =
         "00001000 <wasm[0]::function[15]::core_bench_list>:\n" ++
@@ -571,11 +573,11 @@ fn makeFixture(allocator: Allocator) !FixtureBundle {
     const wt_broad = try aot_jit_attr.classifyInstructionStream(allocator, wt_adapter, null, "aarch64");
 
     var diag = provenance.Diagnostic{};
-    var wamr_alu = try provenance.analyzeInstructionStream(
+    var zamr_alu = try provenance.analyzeInstructionStream(
         allocator,
-        &wamr_insts,
+        &zamr_insts,
         .{
-            .broad_classes = &wamr_broad,
+            .broad_classes = &zamr_broad,
             .samples_by_offset = &.{
                 .{ .offset = 0, .samples = 2 },
                 .{ .offset = 4, .samples = 25 },
@@ -586,10 +588,10 @@ fn makeFixture(allocator: Allocator) !FixtureBundle {
         },
         &diag,
     );
-    var sm_wamr: json.ObjectMap = .empty;
-    try sm_wamr.put(allocator, "mapped_function_samples", .{ .integer = 30 });
-    try sm_wamr.put(allocator, "unresolved_function_samples", .{ .integer = 0 });
-    try wamr_alu.object.put(allocator, "sample_mapping", .{ .object = sm_wamr });
+    var sm_zamr: json.ObjectMap = .empty;
+    try sm_zamr.put(allocator, "mapped_function_samples", .{ .integer = 30 });
+    try sm_zamr.put(allocator, "unresolved_function_samples", .{ .integer = 0 });
+    try zamr_alu.object.put(allocator, "sample_mapping", .{ .object = sm_zamr });
 
     var wt_alu = try provenance.analyzeInstructionStream(
         allocator,
@@ -612,7 +614,7 @@ fn makeFixture(allocator: Allocator) !FixtureBundle {
     try sm_wt.put(allocator, "unresolved_function_samples", .{ .integer = 0 });
     try wt_alu.object.put(allocator, "sample_mapping", .{ .object = sm_wt });
 
-    const assembled = try profile.assembleAluProvenance(allocator, wamr_alu, wt_alu, 5, 4);
+    const assembled = try profile.assembleAluProvenance(allocator, zamr_alu, wt_alu, 5, 4);
 
     const template = try std.fmt.allocPrint(
         allocator,
@@ -681,17 +683,17 @@ fn makeFixture(allocator: Allocator) !FixtureBundle {
         \\  }},
         \\  "affinity": {{"verified": true}},
         \\  "profile_schedule": [
-        \\    {{"engine": "wamr", "phase": "warmup"}},
+        \\    {{"engine": "zamr", "phase": "warmup"}},
         \\    {{"engine": "wasmtime", "phase": "warmup"}},
         \\    {{"engine": "wasmtime", "phase": "warmup"}},
-        \\    {{"engine": "wamr", "phase": "warmup"}},
-        \\    {{"engine": "wamr", "phase": "profile"}},
+        \\    {{"engine": "zamr", "phase": "warmup"}},
+        \\    {{"engine": "zamr", "phase": "profile"}},
         \\    {{"engine": "wasmtime", "phase": "profile"}},
         \\    {{"engine": "wasmtime", "phase": "profile"}},
-        \\    {{"engine": "wamr", "phase": "profile"}}
+        \\    {{"engine": "zamr", "phase": "profile"}}
         \\  ],
         \\  "minimum_attribution_coverage_pct": 99.0,
-        \\  "wamr_captures": [
+        \\  "zamr_captures": [
         \\    {{"coverage_pct": 99.96, "mapping": {{"authoritative": true}}}},
         \\    {{"coverage_pct": 99.95, "mapping": {{"authoritative": true}}}}
         \\  ],
@@ -700,7 +702,7 @@ fn makeFixture(allocator: Allocator) !FixtureBundle {
         \\    {{"coverage_pct": 99.9}}
         \\  ],
         \\  "wasm": {{"imported_function_count": 12}},
-        \\  "wamr": {{
+        \\  "zamr": {{
         \\    "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         \\    "runtime_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
         \\    "compiler_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -711,24 +713,24 @@ fn makeFixture(allocator: Allocator) !FixtureBundle {
         \\    "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
         \\  }},
         \\  "engines": {{
-        \\    "wamr": {{"total_samples": 100, "attributed_samples": 99}},
+        \\    "zamr": {{"total_samples": 100, "attributed_samples": 99}},
         \\    "wasmtime": {{"total_samples": 100, "attributed_samples": 98}}
         \\  }},
         \\  "matched_functions": [
         \\    {{
         \\      "local_func": 3,
         \\      "wasm_function_index": 15,
-        \\      "wamr": {{"samples": 30}},
+        \\      "zamr": {{"samples": 30}},
         \\      "wasmtime": {{"samples": 28}},
         \\      "class_groups": {{
-        \\        "all_alu": {{"wamr_samples": 5, "wasmtime_samples": 4}}
+        \\        "all_alu": {{"zamr_samples": 5, "wasmtime_samples": 4}}
         \\      }}
         \\    }}
         \\  ],
         \\  "retained_analysis_artifacts": {{
-        \\    "wamr_cwasm": {{
+        \\    "zamr_cwasm": {{
         \\      "retained": true,
-        \\      "path": "wamr-profiled.cwasm.gz",
+        \\      "path": "zamr-profiled.cwasm.gz",
         \\      "source_sha256": "{s}",
         \\      "source_size_bytes": {d}
         \\    }}
@@ -769,11 +771,11 @@ test "reanalyze validates report and artifact hashes" {
     try std.testing.expectEqual(@as(i64, 3), summary.object.get("local_func").?.integer);
     try std.testing.expectEqual(
         @as(i64, 3),
-        summary.object.get("top_uncertain_paths").?.object.get("wamr").?.array.items[0].object.get("samples").?.integer,
+        summary.object.get("top_uncertain_paths").?.object.get("zamr").?.array.items[0].object.get("samples").?.integer,
     );
     try std.testing.expectEqual(
         @as(i64, 3),
-        summary.object.get("unknown_reason_clusters").?.object.get("wamr").?.object.get("uncertain_samples").?.integer,
+        summary.object.get("unknown_reason_clusters").?.object.get("zamr").?.object.get("uncertain_samples").?.integer,
     );
     try std.testing.expectEqual(
         @as(i64, 3),
@@ -819,11 +821,11 @@ test "reanalyze rejects mismatched binary benchmark or corrupted rows" {
     var bad_rep = try profile.cloneJsonValue(allocator, fx.report);
     var mf0 = bad_rep.object.getPtr("matched_functions").?.array.items[0].object;
     var alu_p = mf0.getPtr("alu_provenance").?.object;
-    var wamr_p = alu_p.getPtr("wamr").?.object;
-    var cgu = wamr_p.getPtr("common_gating_universe").?.object;
+    var zamr_p = alu_p.getPtr("zamr").?.object;
+    var cgu = zamr_p.getPtr("common_gating_universe").?.object;
     try cgu.getPtr("sampled_instructions").?.array.items[0].object.put(allocator, "samples", .{ .integer = 99 });
-    wamr_p.put(allocator, "common_gating_universe", .{ .object = cgu }) catch unreachable;
-    alu_p.put(allocator, "wamr", .{ .object = wamr_p }) catch unreachable;
+    zamr_p.put(allocator, "common_gating_universe", .{ .object = cgu }) catch unreachable;
+    alu_p.put(allocator, "zamr", .{ .object = zamr_p }) catch unreachable;
     mf0.put(allocator, "alu_provenance", .{ .object = alu_p }) catch unreachable;
     bad_rep.object.getPtr("matched_functions").?.array.items[0] = .{ .object = mf0 };
 

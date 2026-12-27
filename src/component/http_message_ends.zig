@@ -84,7 +84,7 @@ fn releaseTrailerFields(
     lease.release();
     const bytes = payload orelse return;
     defer ci.allocator.free(bytes);
-    // An instance of `wamr serve` gets no memory back before it ends.
+    // An instance of `zamr serve` gets no memory back before it ends.
     if (fields_in(bytes, table.allocator)) |fields| _ = table.remove(fields);
 }
 

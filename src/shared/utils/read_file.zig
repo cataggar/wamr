@@ -1,4 +1,4 @@
-//! File-reading utilities for WAMR (replaces `bh_read_file.h` / `.c`).
+//! File-reading utilities for Zamr (replaces `bh_read_file.h` / `.c`).
 //!
 //! The C version uses platform-specific `open` / `_sopen_s`, `fstat`, and
 //! `read` / `_read` calls with `BH_MALLOC`.  In Zig we leverage `std.Io`
@@ -68,7 +68,7 @@ test "round-trip: write then read" {
     var test_dir = std.testing.tmpDir(.{});
     defer test_dir.cleanup();
 
-    const content = "Hello, WAMR!\nLine 2.\n";
+    const content = "Hello, Zamr!\nLine 2.\n";
 
     // Write a file into the temporary directory.
     try test_dir.dir.writeFile(io, .{ .sub_path = "test_read_file.txt", .data = content });

@@ -100,7 +100,7 @@ test "upstream report shape preserves xfail, xpass, skips, and failure messages"
         .init("xpass", true, true, 3.0, &.{}),
         .init("failure", true, false, 4.0, &.{"unexpected failure"}),
     };
-    const suites = [_]SuiteResult{.init("suite", .{ .name = "wamr", .version = "1" }, 10.0, &fixtures)};
+    const suites = [_]SuiteResult{.init("suite", .{ .name = "zamr", .version = "1" }, 10.0, &fixtures)};
     const report: Report = .{
         .execution = .{ .start_timestamp = "2026-01-01T00:00:00.000Z", .finish_timestamp = "2026-01-01T00:00:10.000Z" },
         .results = &suites,

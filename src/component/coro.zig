@@ -2,13 +2,13 @@
 //!
 //! Provides `ShadowStack`, `ShadowStackPool`, `StackPointerBinding`, and
 //! `TaskContext` compatible with `wit-zigar`'s `async_runtime.zig` while
-//! integrating directly with WAMR's `ExecEnv` and `ModuleInstance`
+//! integrating directly with Zamr's `ExecEnv` and `ModuleInstance`
 //! `__stack_pointer` globals.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Opaque handle to a WAMR `ExecEnv` (`runtime/common/exec_env.zig`).
+/// Opaque handle to a Zamr `ExecEnv` (`runtime/common/exec_env.zig`).
 /// Kept type-erased at the module boundary so `coro.zig` can also be
 /// unit-tested standalone via `zig test src/component/coro.zig`.
 pub const ExecEnv = anyopaque;
@@ -79,9 +79,9 @@ pub const StackPointerBinding = union(enum) {
         set_fn: *const fn (?*anyopaque, usize) void,
         ctx: ?*anyopaque = null,
     },
-    /// Direct pointer to a WAMR 32-bit `GlobalInstance.value.i32` slot.
+    /// Direct pointer to a Zamr 32-bit `GlobalInstance.value.i32` slot.
     wasm_global_i32: *i32,
-    /// Direct pointer to a WAMR 64-bit `GlobalInstance.value.i64` slot.
+    /// Direct pointer to a Zamr 64-bit `GlobalInstance.value.i64` slot.
     wasm_global_i64: *i64,
     /// Uses inline Wasm `global.get/set __stack_pointer` on wasm32/wasm64,
     /// or a thread-local simulated stack pointer on native targets.

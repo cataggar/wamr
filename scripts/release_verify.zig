@@ -6,7 +6,6 @@ const binary = @import("release_binary.zig");
 const extract = @import("release_extract.zig");
 const files_util = @import("release_files.zig");
 const process_control = @import("process_control.zig");
-const signatures = @import("release_signatures.zig");
 const smoke = @import("release_smoke.zig");
 const release_version = @import("release_version.zig");
 const Allocator = std.mem.Allocator;
@@ -20,13 +19,12 @@ pub const Options = struct {
     source_sha: []const u8,
     target: binary.Target,
     require_smoke: bool = false,
-    require_signature: bool = false,
     max_expanded_bytes: usize,
     timeout_seconds: u32 = 120,
 };
 
 /// Returns a complete schema-v1 report as UTF-8 JSON with a trailing newline.
-pub fn verify(allocator: Allocator, io: std.Io, environment: *const std.process.Environ.Map, opts: Options) ![]u8 {
+pub fn verify(allocator: Allocator, io: std.Io, opts: Options) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -57,8 +55,6 @@ pub fn verify(allocator: Allocator, io: std.Io, environment: *const std.process.
     const arch = @tagName(builtin.cpu.arch);
     const native = std.mem.eql(u8, system, @tagName(opts.target.system)) and std.mem.eql(u8, arch, @tagName(opts.target.arch));
     if (opts.require_smoke and !native) return error.NonNativeSmokeTarget;
-    if (opts.require_signature and (builtin.os.tag != .windows or opts.target.system != .windows))
-        return error.WindowsSignaturesRequireWindows;
     const extracted = try extract.extract(scratch, io, &inspector, opts.version, opts.work_dir);
     const bin_dir = try std.fs.path.join(scratch, &.{ extracted, "bin" });
 
@@ -69,12 +65,6 @@ pub fn verify(allocator: Allocator, io: std.Io, environment: *const std.process.
         smoke_value = try files_util.jsonValue(scratch, result);
     } else {
         smoke_value = try files_util.jsonValue(scratch, .{ .status = "not-run", .reason = "host-target-mismatch" });
-    }
-    var signature_value = try files_util.jsonValue(scratch, [_]signatures.Signature{});
-    if (opts.require_signature) {
-        var result = try signatures.collect(scratch, io, environment, bin_dir, &inspector);
-        defer result.deinit();
-        signature_value = try files_util.jsonValue(scratch, result.value);
     }
     var files: std.json.ObjectMap = .empty;
     for (inspector.files) |member_optional| {
@@ -98,7 +88,6 @@ pub fn verify(allocator: Allocator, io: std.Io, environment: *const std.process.
     try root.put(scratch, "archive_sha256", .{ .string = &archive_digest });
     try root.put(scratch, "files", .{ .object = files });
     try root.put(scratch, "native_smoke", smoke_value);
-    try root.put(scratch, "signatures", signature_value);
     const encoded = try std.json.Stringify.valueAlloc(scratch, Value{ .object = root }, .{ .whitespace = .indent_2 });
     return std.fmt.allocPrint(allocator, "{s}\n", .{encoded});
 }
@@ -119,7 +108,7 @@ test "verification report binds archive, checkout, and non-native evidence" {
     try std.testing.expect(revision.term.success());
     const sha = std.mem.trim(u8, revision.stdout, " \t\r\n");
     const target = binary.target(if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) "linux-arm64" else "linux-x64").?;
-    const stem = try std.fmt.allocPrint(allocator, "wamr-1.2.3-{s}", .{target.name});
+    const stem = try std.fmt.allocPrint(allocator, "zamr-1.2.3-{s}", .{target.name});
     defer allocator.free(stem);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
@@ -132,18 +121,18 @@ test "verification report binds archive, checkout, and non-native evidence" {
     defer allocator.free(license_name);
     const readme_name = try std.fmt.allocPrint(allocator, "{s}/README.md", .{stem});
     defer allocator.free(readme_name);
-    const wamr_name = try std.fmt.allocPrint(allocator, "{s}/bin/wamr", .{stem});
-    defer allocator.free(wamr_name);
-    const wamrc_name = try std.fmt.allocPrint(allocator, "{s}/bin/wamrc", .{stem});
-    defer allocator.free(wamrc_name);
+    const zamr_name = try std.fmt.allocPrint(allocator, "{s}/bin/zamr", .{stem});
+    defer allocator.free(zamr_name);
+    const zamrc_name = try std.fmt.allocPrint(allocator, "{s}/bin/zamrc", .{stem});
+    defer allocator.free(zamrc_name);
     try tar.writeFileBytes(license_name, license, .{});
     try tar.writeFileBytes(readme_name, readme, .{});
     var elf: [64]u8 = @splat(0);
     @memcpy(elf[0..6], "\x7fELF\x02\x01");
     std.mem.writeInt(u16, elf[16..18], 2, .little);
     std.mem.writeInt(u16, elf[18..20], if (target.arch == .aarch64) 183 else 62, .little);
-    try tar.writeFileBytes(wamr_name, &elf, .{ .mode = 0o755 });
-    try tar.writeFileBytes(wamrc_name, &elf, .{ .mode = 0o755 });
+    try tar.writeFileBytes(zamr_name, &elf, .{ .mode = 0o755 });
+    try tar.writeFileBytes(zamrc_name, &elf, .{ .mode = 0o755 });
     try tar.finishPedantically();
     try temp.dir.writeFile(io, .{ .sub_path = "release.tar", .data = output.written() });
     const tar_path = try std.fs.path.join(allocator, &.{ temp_path, "release.tar" });
@@ -156,8 +145,6 @@ test "verification report binds archive, checkout, and non-native evidence" {
     defer allocator.free(archive_path);
     const work_dir = try std.fs.path.join(allocator, &.{ temp_path, "work" });
     defer allocator.free(work_dir);
-    var env: std.process.Environ.Map = .init(allocator);
-    defer env.deinit();
     var options: Options = .{
         .repo = repo,
         .work_dir = work_dir,
@@ -167,19 +154,19 @@ test "verification report binds archive, checkout, and non-native evidence" {
         .target = target,
         .max_expanded_bytes = 1024 * 1024,
     };
-    try std.testing.expectError(error.SourceRevisionMismatch, verify(allocator, io, &env, options));
+    try std.testing.expectError(error.SourceRevisionMismatch, verify(allocator, io, options));
     options.source_sha = sha;
     options.require_smoke = true;
-    try std.testing.expectError(error.NonNativeSmokeTarget, verify(allocator, io, &env, options));
+    try std.testing.expectError(error.NonNativeSmokeTarget, verify(allocator, io, options));
     options.require_smoke = false;
-    const report = try verify(allocator, io, &env, options);
+    const report = try verify(allocator, io, options);
     defer allocator.free(report);
     var parsed = try std.json.parseFromSlice(Value, allocator, report, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
     try std.testing.expectEqualStrings(sha, root.get("source_sha").?.string);
     try std.testing.expectEqualStrings("not-run", root.get("native_smoke").?.object.get("status").?.string);
-    const metadata = root.get("files").?.object.get(wamr_name).?.object;
+    const metadata = root.get("files").?.object.get(zamr_name).?.object;
     const expected_digest = files_util.digest(&elf);
     try std.testing.expectEqualStrings(&expected_digest, metadata.get("sha256").?.string);
     try std.testing.expectEqual(@as(i64, elf.len), metadata.get("size").?.integer);

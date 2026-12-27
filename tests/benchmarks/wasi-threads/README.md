@@ -685,7 +685,7 @@ baseline/candidate commits or build-source identities. An accidentally reused
 checkout can therefore never produce a passing gate.
 
 The AOT hot loop is compiled twice from the same `threaded.wasm`. The
-`--benchmark-disable-cancel-points` compiler flag is accepted only by a wamrc
+`--benchmark-disable-cancel-points` compiler flag is accepted only by a zamrc
 built with `-Dbenchmark-cancel-point-toggle=true`; normal production compilers
 reject it. Normal runtime semantics therefore cannot accidentally ship with
 cancellation disabled. During the timed `hot` interval the only variable work

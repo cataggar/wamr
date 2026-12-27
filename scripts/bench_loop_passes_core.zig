@@ -72,18 +72,18 @@ pub fn speedupPct(allocator: Allocator, baseline: []const f64, target: []const f
     return (baseline_mean / target_mean - 1.0) * 100.0;
 }
 
-pub const Executable = struct { cwd: []const u8, wamr: []const u8, artifact: []const u8 };
+pub const Executable = struct { cwd: []const u8, zamr: []const u8, artifact: []const u8 };
 pub const Measurements = struct { baseline: []f64, target: []f64 };
 
 fn measureOnce(allocator: Allocator, io: std.Io, executable: Executable) !f64 {
     const started = std.Io.Clock.awake.now(io);
-    const args = [_][]const u8{ executable.wamr, "run", executable.artifact };
+    const args = [_][]const u8{ executable.zamr, "run", executable.artifact };
     const result = try std.process.run(allocator, io, .{ .argv = &args, .cwd = .{ .path = executable.cwd } });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (!result.term.success()) {
         std.debug.print("[harness] command failed ({f}): {s} run {s}\n[harness] cwd: {s}\n[harness] --- stdout ---\n{s}\n[harness] --- stderr ---\n{s}\n", .{
-            result.term, executable.wamr, executable.artifact, executable.cwd, result.stdout, result.stderr,
+            result.term, executable.zamr, executable.artifact, executable.cwd, result.stdout, result.stderr,
         });
         return error.BenchmarkCommandFailed;
     }
@@ -142,7 +142,7 @@ pub fn renderReport(allocator: Allocator, report: Report) ![]u8 {
         \\### Focused AOT loop-pass comparison
         \\
         \\- Measurement profile: `{s}` ({d} warmups discarded, {d} measured runs per fixture/ref)
-        \\- WAMR optimize mode: `{s}`
+        \\- Zamr optimize mode: `{s}`
         \\
         \\| Fixture | Ref | Mean s | Median s | Range s | Text bytes | AOT bytes | Samples s |
         \\|---|---|---:|---:|---:|---:|---:|---|
@@ -263,8 +263,8 @@ test "benchmark sampling alternates execution order and propagates command failu
     try temp.dir.writeFile(io, .{ .sub_path = "run", .data = "printf %s \"$1\" >> order\n[ \"$1\" != F ]\n" });
     const root = try temp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
-    const baseline: Executable = .{ .cwd = root, .wamr = "/bin/sh", .artifact = "B" };
-    const target: Executable = .{ .cwd = root, .wamr = "/bin/sh", .artifact = "T" };
+    const baseline: Executable = .{ .cwd = root, .zamr = "/bin/sh", .artifact = "B" };
+    const target: Executable = .{ .cwd = root, .zamr = "/bin/sh", .artifact = "T" };
     const measured = try measureFixture(allocator, io, baseline, target, "fixture", 1, 2);
     defer allocator.free(measured.baseline);
     defer allocator.free(measured.target);
@@ -273,5 +273,5 @@ test "benchmark sampling alternates execution order and propagates command failu
     const order = try temp.dir.readFileAlloc(io, "order", allocator, .unlimited);
     defer allocator.free(order);
     try std.testing.expectEqualStrings("BTTBBT", order);
-    try std.testing.expectError(error.BenchmarkCommandFailed, measureFixture(allocator, io, baseline, .{ .cwd = root, .wamr = "/bin/sh", .artifact = "F" }, "fixture", 0, 1));
+    try std.testing.expectError(error.BenchmarkCommandFailed, measureFixture(allocator, io, baseline, .{ .cwd = root, .zamr = "/bin/sh", .artifact = "F" }, "fixture", 0, 1));
 }

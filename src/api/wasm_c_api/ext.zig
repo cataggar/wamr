@@ -1,4 +1,4 @@
-//! WAMR extensions to the standard WebAssembly C API (`include/wamr_ext.h`).
+//! Zamr extensions to the standard WebAssembly C API (`include/zamr_ext.h`).
 
 const c = @import("c_types.zig");
 const refs = @import("refs.zig");
@@ -7,27 +7,27 @@ const module_mod = @import("module.zig");
 const instance_mod = @import("instance.zig");
 const wasi_api = @import("wasi.zig");
 
-pub export fn wamr_config_set_backend(cfg_ptr: ?*c.WasmConfig, backend: u32) callconv(.c) void {
+pub export fn zamr_config_set_backend(cfg_ptr: ?*c.WasmConfig, backend: u32) callconv(.c) void {
     const cfg = engine.ConfigObj.fromC(cfg_ptr) orelse return;
-    cfg.data.backend = c.WamrBackend.fromU32(backend) orelse .auto;
+    cfg.data.backend = c.ZamrBackend.fromU32(backend) orelse .auto;
 }
 
-pub export fn wamr_config_set_fuel(cfg_ptr: ?*c.WasmConfig, fuel: u64) callconv(.c) void {
+pub export fn zamr_config_set_fuel(cfg_ptr: ?*c.WasmConfig, fuel: u64) callconv(.c) void {
     const cfg = engine.ConfigObj.fromC(cfg_ptr) orelse return;
     cfg.data.fuel = fuel;
 }
 
-pub export fn wamr_config_set_max_memory_pages(cfg_ptr: ?*c.WasmConfig, max_pages: u32) callconv(.c) void {
+pub export fn zamr_config_set_max_memory_pages(cfg_ptr: ?*c.WasmConfig, max_pages: u32) callconv(.c) void {
     const cfg = engine.ConfigObj.fromC(cfg_ptr) orelse return;
     cfg.data.max_memory_pages = max_pages;
 }
 
-pub export fn wamr_config_set_max_table_elements(cfg_ptr: ?*c.WasmConfig, max_elements: u32) callconv(.c) void {
+pub export fn zamr_config_set_max_table_elements(cfg_ptr: ?*c.WasmConfig, max_elements: u32) callconv(.c) void {
     const cfg = engine.ConfigObj.fromC(cfg_ptr) orelse return;
     cfg.data.max_table_elements = max_elements;
 }
 
-pub export fn wamr_module_new_precompiled(
+pub export fn zamr_module_new_precompiled(
     store_ptr: ?*c.WasmStore,
     binary: ?*const c.WasmByteVec,
 ) callconv(.c) ?*c.WasmModule {
@@ -37,12 +37,12 @@ pub export fn wamr_module_new_precompiled(
     return obj.asC();
 }
 
-pub export fn wamr_module_backend(mod_ptr: ?*const c.WasmModule) callconv(.c) u32 {
-    const mod = module_mod.ModuleObj.fromCConst(mod_ptr) orelse return @backingInt(c.WamrBackend.auto);
+pub export fn zamr_module_backend(mod_ptr: ?*const c.WasmModule) callconv(.c) u32 {
+    const mod = module_mod.ModuleObj.fromCConst(mod_ptr) orelse return @backingInt(c.ZamrBackend.auto);
     return @backingInt(mod.backend);
 }
 
-pub export fn wamr_store_set_wasi(store_ptr: ?*c.WasmStore, cfg_ptr: ?*c.WasiConfig) callconv(.c) void {
+pub export fn zamr_store_set_wasi(store_ptr: ?*c.WasmStore, cfg_ptr: ?*c.WasiConfig) callconv(.c) void {
     const store = engine.StoreObj.fromC(store_ptr) orelse {
         if (wasi_api.WasiConfigObj.fromC(cfg_ptr)) |wc| wc.destroy();
         return;
@@ -50,14 +50,14 @@ pub export fn wamr_store_set_wasi(store_ptr: ?*c.WasmStore, cfg_ptr: ?*c.WasiCon
     store.setWasiConfig(wasi_api.WasiConfigObj.fromC(cfg_ptr));
 }
 
-pub export fn wamr_store_wasi_exit_code(store_ptr: ?*const c.WasmStore, out: ?*u32) callconv(.c) bool {
+pub export fn zamr_store_wasi_exit_code(store_ptr: ?*const c.WasmStore, out: ?*u32) callconv(.c) bool {
     const store = engine.StoreObj.fromCConst(store_ptr) orelse return false;
     const code = store.last_wasi_exit_code orelse return false;
     if (out) |dst| dst.* = code;
     return true;
 }
 
-pub export fn wamr_instance_new_wasi(
+pub export fn zamr_instance_new_wasi(
     store_ptr: ?*c.WasmStore,
     mod_ptr: ?*const c.WasmModule,
     cfg_ptr: ?*c.WasiConfig,

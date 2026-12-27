@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !u8 {
         args[1..];
 
     if (cli_args.len == 0) {
-        std.debug.print("error: missing subcommand - try `wamr help`\n", .{});
+        std.debug.print("error: missing subcommand - try `zamr help`\n", .{});
         return 2;
     }
     if (std.mem.eql(u8, cli_args[0], "--version") or std.mem.eql(u8, cli_args[0], "version")) {
@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("error: version takes no arguments\n", .{});
             return 2;
         }
-        writeStdout(init.io, "wamr " ++ build_config.version ++ "\n");
+        writeStdout(init.io, "zamr " ++ build_config.version ++ "\n");
         return 0;
     }
     if (std.mem.eql(u8, cli_args[0], "help")) {
@@ -111,7 +111,7 @@ fn runCore(
                     };
                     try map_dirs.append(allocator, mapping);
                 } else {
-                    std.debug.print("error: unknown option '{s}' - try `wamr run help`\n", .{arg});
+                    std.debug.print("error: unknown option '{s}' - try `zamr run help`\n", .{arg});
                     return 2;
                 }
             }
@@ -278,9 +278,9 @@ fn writeStdout(io: std.Io, text: []const u8) void {
 }
 
 const top_usage =
-    \\wamr - WebAssembly Micro Runtime (wasm32-wasi interpreter build)
+    \\zamr - WebAssembly runtime (wasm32-wasi interpreter build)
     \\
-    \\Usage: wamr <subcommand> [args...]
+    \\Usage: zamr <subcommand> [args...]
     \\
     \\Subcommands:
     \\  run       Interpret a core .wasm module
@@ -292,7 +292,7 @@ const top_usage =
 ;
 
 const run_usage =
-    \\Usage: wamr run [options] <file.wasm> [args...]
+    \\Usage: zamr run [options] <file.wasm> [args...]
     \\
     \\Guests receive no environment variables by default.
     \\

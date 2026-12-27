@@ -1,13 +1,13 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const wamr = b.dependency("wamr", .{
+    const zamr = b.dependency("zamr", .{
         .target = b.standardTargetOptions(.{}),
         .optimize = b.standardOptimizeOption(.{}),
     });
 
-    if (wamr.artifact("wamr").kind != .lib)
-        @panic("wamr artifact must resolve to the library");
-    if (wamr.artifact("wamr-exe").kind != .exe)
-        @panic("wamr-exe artifact must resolve to the executable");
+    if (zamr.artifact("zamr").kind != .lib)
+        @panic("zamr artifact must resolve to the library");
+    if (zamr.artifact("zamr-exe").kind != .exe)
+        @panic("zamr-exe artifact must resolve to the executable");
 }

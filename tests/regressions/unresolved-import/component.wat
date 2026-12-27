@@ -1,5 +1,5 @@
 ;; Nothing is passed for the import of the core module, so the component is
-;; invalid. `wamr` does not validate that; the call must trap and not crash it.
+;; invalid. `zamr` does not validate that; the call must trap and not crash it.
 ;; The tail call leaves no return address in compiled code.
 (component
   (core module $M

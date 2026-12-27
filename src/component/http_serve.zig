@@ -1,4 +1,4 @@
-//! The accept loop of `wamr serve` and the connection it serves.
+//! The accept loop of `zamr serve` and the connection it serves.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -82,7 +82,7 @@ pub fn serveLoadedHttpComponent(
 
     const io = std.Io.Threaded.global_single_threaded.io();
     // Exclusive bind: leave `reuse_address` at its `false` default so a
-    // second wamr started on the same port fails with `AddressInUse`
+    // second zamr started on the same port fails with `AddressInUse`
     // rather than silently joining a SO_REUSEPORT pool (stdlib's
     // `reuse_address` flag sets both SO_REUSEADDR *and* SO_REUSEPORT on
     // POSIX). The kernel briefly holds the port in TIME_WAIT for a few

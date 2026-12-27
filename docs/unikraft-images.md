@@ -1,7 +1,10 @@
 # Source-pinned Unikraft images
 
+> This workflow is pinned to sources from before WAMR was renamed to Zamr, so
+> this document uses the old names.
+
 This document describes the implemented, compiler-free tiny-AOT image path for
-[WAMR #1060](https://github.com/cataggar/wamr/issues/1060): build an EFI
+[WAMR #1060](https://github.com/wazig-dev/zamr/issues/1060): build an EFI
 executable and raw disk, finalize a standalone QCOW2, accept that exact QCOW2
 twice in QEMU, derive a fixed VHD from the accepted QCOW2, and accept the
 complete VHD twice through QEMU's `vpc` path. It documents the merged
@@ -43,9 +46,9 @@ The implementation-selected WAMR and native profiles are invoked by
 user-selectable image CLI options. Optional sampler, snapshot, JIT, CoreMark,
 and benchmark paths in the wider source tree are outside this contract. Their
 tracking issues remain
-[#1044](https://github.com/cataggar/wamr/issues/1044),
-[#1045](https://github.com/cataggar/wamr/issues/1045), and
-[#1046](https://github.com/cataggar/wamr/issues/1046).
+[#1044](https://github.com/wazig-dev/zamr/issues/1044),
+[#1045](https://github.com/wazig-dev/zamr/issues/1045), and
+[#1046](https://github.com/wazig-dev/zamr/issues/1046).
 
 ## Exact pins and accepted reference
 
@@ -420,6 +423,6 @@ merged [cataggar/unikraft#177](https://github.com/cataggar/unikraft/pull/177)
 provide the image interface documented here. Original CoreMark correctness,
 matched Linux/Unikraft timing and peak-memory comparison, and optional JIT
 qualification remain separate in WAMR
-[#1045](https://github.com/cataggar/wamr/issues/1045),
-[#1046](https://github.com/cataggar/wamr/issues/1046), and
-[#1044](https://github.com/cataggar/wamr/issues/1044).
+[#1045](https://github.com/wazig-dev/zamr/issues/1045),
+[#1046](https://github.com/wazig-dev/zamr/issues/1046), and
+[#1044](https://github.com/wazig-dev/zamr/issues/1044).

@@ -1,4 +1,4 @@
-//! Logging subsystem for WAMR (replaces `bh_log.h` / `bh_log.c`).
+//! Logging subsystem for Zamr (replaces `bh_log.h` / `bh_log.c`).
 //!
 //! The C version supports wrapping multiple outputs into a single log message
 //! without extra memory buffers – useful for resource-constrained systems.

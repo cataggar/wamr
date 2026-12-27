@@ -1,10 +1,10 @@
-//! Graceful shutdown of `wamr serve` on SIGINT and SIGTERM (#918).
+//! Graceful shutdown of `zamr serve` on SIGINT and SIGTERM (#918).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Waker = @import("waker.zig").Waker;
 
-/// `wamr serve` graceful-shutdown state (#918). Set by the async-signal-safe
+/// `zamr serve` graceful-shutdown state (#918). Set by the async-signal-safe
 /// SIGINT/SIGTERM handler and observed by the accept loop in
 /// `serveLoadedHttpComponent`. `requested` is the source of
 /// truth; `wake_fd` is the write end of a self-pipe the
@@ -65,7 +65,7 @@ fn setSignalMask(how: u32) void {
     }
 }
 
-/// Arm the portable `wamr serve` SIGINT/SIGTERM graceful-shutdown path.
+/// Arm the portable `zamr serve` SIGINT/SIGTERM graceful-shutdown path.
 /// Creates the self-pipe waker, publishes its write end for the handler,
 /// installs the async-signal-safe handler, and finally unblocks the
 /// signals (see `blockSignals`). Call this *late* — right

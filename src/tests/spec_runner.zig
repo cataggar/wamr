@@ -5,7 +5,7 @@
 //! and module validation errors.
 
 const std = @import("std");
-const wamr = @import("../api/wamr.zig");
+const zamr = @import("../api/zamr.zig");
 const types = @import("../runtime/common/types.zig");
 
 pub const TestResult = union(enum) {
@@ -43,7 +43,7 @@ pub const TestCase = struct {
 pub fn runTestCase(tc: *const TestCase, allocator: std.mem.Allocator) ![]TestResult {
     var results = try allocator.alloc(TestResult, tc.assertions.len);
 
-    var runtime = wamr.Runtime.init(allocator);
+    var runtime = zamr.Runtime.init(allocator);
     defer runtime.deinit();
 
     // Try to load the module
@@ -74,7 +74,7 @@ pub fn runTestCase(tc: *const TestCase, allocator: std.mem.Allocator) ![]TestRes
     return results;
 }
 
-fn runAssertion(instance: *wamr.Instance, assertion: *const Assertion) TestResult {
+fn runAssertion(instance: *zamr.Instance, assertion: *const Assertion) TestResult {
     switch (assertion.*) {
         .assert_return_i32 => |a| {
             const result = instance.callI32(a.func_name, a.args) catch |err| {

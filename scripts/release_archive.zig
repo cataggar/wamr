@@ -26,7 +26,7 @@ pub const Inspector = struct {
         return .{
             .allocator = allocator,
             .target = target,
-            .root = try std.fmt.allocPrint(allocator, "wamr-{s}-{s}", .{ version, target.name }),
+            .root = try std.fmt.allocPrint(allocator, "zamr-{s}-{s}", .{ version, target.name }),
             .license = license,
             .readme = readme,
             .seen = std.StringHashMap(void).init(allocator),
@@ -68,9 +68,9 @@ pub const Inspector = struct {
             0
         else if (std.mem.eql(u8, suffix, "README.md"))
             1
-        else if (std.mem.eql(u8, suffix, if (self.target.system == .windows) "bin/wamr.exe" else "bin/wamr"))
+        else if (std.mem.eql(u8, suffix, if (self.target.system == .windows) "bin/zamr.exe" else "bin/zamr"))
             2
-        else if (std.mem.eql(u8, suffix, if (self.target.system == .windows) "bin/wamrc.exe" else "bin/wamrc"))
+        else if (std.mem.eql(u8, suffix, if (self.target.system == .windows) "bin/zamrc.exe" else "bin/zamrc"))
             3
         else
             return error.UnexpectedArchiveMember;
@@ -216,19 +216,19 @@ test "archive member validation enforces structure, contents, and executable ide
     const allocator = std.testing.allocator;
     var inspector = try Inspector.init(allocator, "1.2.3", binary.target("linux-x64").?, "license\n", "readme\n");
     defer inspector.deinit();
-    try inspector.add("wamr-1.2.3-linux-x64/", .directory, 0, "");
-    try inspector.add("wamr-1.2.3-linux-x64/bin", .directory, 0, "");
-    try inspector.add("wamr-1.2.3-linux-x64/LICENSE", .regular, 0o644, "license\r\n");
-    try inspector.add("wamr-1.2.3-linux-x64/README.md", .regular, 0o644, "readme\n");
+    try inspector.add("zamr-1.2.3-linux-x64/", .directory, 0, "");
+    try inspector.add("zamr-1.2.3-linux-x64/bin", .directory, 0, "");
+    try inspector.add("zamr-1.2.3-linux-x64/LICENSE", .regular, 0o644, "license\r\n");
+    try inspector.add("zamr-1.2.3-linux-x64/README.md", .regular, 0o644, "readme\n");
     var elf: [64]u8 = @splat(0);
     @memcpy(elf[0..6], "\x7fELF\x02\x01");
     std.mem.writeInt(u16, elf[16..18], 3, .little);
     std.mem.writeInt(u16, elf[18..20], 62, .little);
-    try inspector.add("wamr-1.2.3-linux-x64/bin/wamr", .regular, 0o755, &elf);
+    try inspector.add("zamr-1.2.3-linux-x64/bin/zamr", .regular, 0o755, &elf);
     try std.testing.expectError(error.MissingArchiveMember, inspector.finish());
-    try inspector.add("wamr-1.2.3-linux-x64/bin/wamrc", .regular, 0o755, &elf);
+    try inspector.add("zamr-1.2.3-linux-x64/bin/zamrc", .regular, 0o755, &elf);
     try inspector.finish();
-    try std.testing.expectError(error.DuplicateArchiveMember, inspector.add("wamr-1.2.3-linux-x64/LICENSE", .regular, 0, "license\n"));
+    try std.testing.expectError(error.DuplicateArchiveMember, inspector.add("zamr-1.2.3-linux-x64/LICENSE", .regular, 0, "license\n"));
     try std.testing.expectError(error.UnexpectedArchiveMember, inspector.add("../outside", .regular, 0, "x"));
 }
 
@@ -236,10 +236,10 @@ test "windows names normalize separators and reject links and collisions" {
     const allocator = std.testing.allocator;
     var inspector = try Inspector.init(allocator, "1.2.3", binary.target("windows-x64").?, "license\n", "readme\n");
     defer inspector.deinit();
-    try inspector.add("wamr-1.2.3-windows-x64\\", .directory, 0, "");
-    try inspector.add("wamr-1.2.3-windows-x64\\LICENSE", .regular, 0, "license\r\n");
-    try std.testing.expectError(error.DuplicateArchiveMember, inspector.add("wamr-1.2.3-windows-x64/LICENSE", .regular, 0, "license\n"));
-    try std.testing.expectError(error.UnexpectedArchiveMember, inspector.add("wamr-1.2.3-windows-x64\\bin\\", .other, 0, ""));
+    try inspector.add("zamr-1.2.3-windows-x64\\", .directory, 0, "");
+    try inspector.add("zamr-1.2.3-windows-x64\\LICENSE", .regular, 0, "license\r\n");
+    try std.testing.expectError(error.DuplicateArchiveMember, inspector.add("zamr-1.2.3-windows-x64/LICENSE", .regular, 0, "license\n"));
+    try std.testing.expectError(error.UnexpectedArchiveMember, inspector.add("zamr-1.2.3-windows-x64\\bin\\", .other, 0, ""));
     try std.testing.expectError(error.UnexpectedArchiveMember, inspector.add("C:\\outside", .regular, 0, "x"));
 }
 
@@ -247,30 +247,30 @@ test "reject invalid documentation, empty files, wrong binaries and modes" {
     const allocator = std.testing.allocator;
     var inspector = try Inspector.init(allocator, "1", binary.target("linux-x64").?, "license\n", "readme\n");
     defer inspector.deinit();
-    try std.testing.expectError(error.ArchiveDocumentationMismatch, inspector.add("wamr-1-linux-x64/LICENSE", .regular, 0, "other\n"));
-    try std.testing.expectError(error.EmptyArchiveMember, inspector.add("wamr-1-linux-x64/README.md", .regular, 0, ""));
-    try std.testing.expectError(error.InvalidExecutableIdentity, inspector.add("wamr-1-linux-x64/bin/wamr", .regular, 0o755, "not an executable"));
+    try std.testing.expectError(error.ArchiveDocumentationMismatch, inspector.add("zamr-1-linux-x64/LICENSE", .regular, 0, "other\n"));
+    try std.testing.expectError(error.EmptyArchiveMember, inspector.add("zamr-1-linux-x64/README.md", .regular, 0, ""));
+    try std.testing.expectError(error.InvalidExecutableIdentity, inspector.add("zamr-1-linux-x64/bin/zamr", .regular, 0o755, "not an executable"));
     var elf: [64]u8 = @splat(0);
     @memcpy(elf[0..6], "\x7fELF\x02\x01");
     std.mem.writeInt(u16, elf[16..18], 2, .little);
     std.mem.writeInt(u16, elf[18..20], 62, .little);
-    try std.testing.expectError(error.NonExecutableArchiveMember, inspector.add("wamr-1-linux-x64/bin/wamrc", .regular, 0o644, &elf));
+    try std.testing.expectError(error.NonExecutableArchiveMember, inspector.add("zamr-1-linux-x64/bin/zamrc", .regular, 0o644, &elf));
 }
 
 fn testTar(allocator: Allocator) ![]u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     var tar: std.tar.Writer = .{ .underlying_writer = &output.writer };
-    try tar.writeDir("wamr-1-linux-x64", .{});
-    try tar.writeDir("wamr-1-linux-x64/bin", .{});
-    try tar.writeFileBytes("wamr-1-linux-x64/LICENSE", "license\n", .{});
-    try tar.writeFileBytes("wamr-1-linux-x64/README.md", "readme\n", .{});
+    try tar.writeDir("zamr-1-linux-x64", .{});
+    try tar.writeDir("zamr-1-linux-x64/bin", .{});
+    try tar.writeFileBytes("zamr-1-linux-x64/LICENSE", "license\n", .{});
+    try tar.writeFileBytes("zamr-1-linux-x64/README.md", "readme\n", .{});
     var elf: [64]u8 = @splat(0);
     @memcpy(elf[0..6], "\x7fELF\x02\x01");
     std.mem.writeInt(u16, elf[16..18], 2, .little);
     std.mem.writeInt(u16, elf[18..20], 62, .little);
-    try tar.writeFileBytes("wamr-1-linux-x64/bin/wamr", &elf, .{ .mode = 0o755 });
-    try tar.writeFileBytes("wamr-1-linux-x64/bin/wamrc", &elf, .{ .mode = 0o755 });
+    try tar.writeFileBytes("zamr-1-linux-x64/bin/zamr", &elf, .{ .mode = 0o755 });
+    try tar.writeFileBytes("zamr-1-linux-x64/bin/zamrc", &elf, .{ .mode = 0o755 });
     try tar.finishPedantically();
     return allocator.dupe(u8, output.written());
 }
@@ -297,7 +297,7 @@ test "TAR inspection rejects links and unexpected members" {
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     var tar: std.tar.Writer = .{ .underlying_writer = &output.writer };
-    try tar.writeLink("wamr-1-linux-x64/bin/wamr", "/outside", .{});
+    try tar.writeLink("zamr-1-linux-x64/bin/zamr", "/outside", .{});
     var inspector = try Inspector.init(allocator, "1", binary.target("linux-x64").?, "license\n", "readme\n");
     defer inspector.deinit();
     try std.testing.expectError(error.UnexpectedArchiveMember, inspectTar(&inspector, output.written()));
@@ -413,10 +413,10 @@ test "ZIP inspection validates names, modes, checksums, and expanded size" {
     std.mem.writeInt(u16, pe[68..70], 0x8664, .little);
     std.mem.writeInt(u16, pe[88..90], 0x20b, .little);
     var entries = [_]ZipFixtureEntry{
-        .{ .name = "wamr-1-windows-x64\\LICENSE", .data = "license\n", .mode = 0o100644, .compressed = "\xcb\xc9\x4c\x4e\xcd\x2b\x4e\xe5\x02\x00" },
-        .{ .name = "wamr-1-windows-x64\\README.md", .data = "readme\n", .mode = 0o100644 },
-        .{ .name = "wamr-1-windows-x64\\bin\\wamr.exe", .data = &pe, .mode = 0o100755 },
-        .{ .name = "wamr-1-windows-x64\\bin\\wamrc.exe", .data = &pe, .mode = 0o100755 },
+        .{ .name = "zamr-1-windows-x64\\LICENSE", .data = "license\n", .mode = 0o100644, .compressed = "\xcb\xc9\x4c\x4e\xcd\x2b\x4e\xe5\x02\x00" },
+        .{ .name = "zamr-1-windows-x64\\README.md", .data = "readme\n", .mode = 0o100644 },
+        .{ .name = "zamr-1-windows-x64\\bin\\zamr.exe", .data = &pe, .mode = 0o100755 },
+        .{ .name = "zamr-1-windows-x64\\bin\\zamrc.exe", .data = &pe, .mode = 0o100755 },
     };
     const zip = try testZip(allocator, &entries);
     defer allocator.free(zip);

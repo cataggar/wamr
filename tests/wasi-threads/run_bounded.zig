@@ -34,8 +34,8 @@ const Watchdog = struct {
         if (self.finished.load(.acquire)) return;
         self.expired.store(true, .release);
         if (comptime is_posix) {
-            // Signal the process group so a nested `wamrc run` takes its
-            // spawned `wamr` with it.
+            // Signal the process group so a nested `zamrc run` takes its
+            // spawned `zamr` with it.
             if (self.child.id) |pid| {
                 std.posix.kill(-pid, std.posix.SIG.KILL) catch {
                     std.posix.kill(pid, std.posix.SIG.KILL) catch {};

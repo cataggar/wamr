@@ -1,17 +1,17 @@
 //! Content-keyed on-disk `.cwasm` compilation cache (#1141).
 //!
 //! The in-process JIT (`-Djit=true`) recompiles every core module on each
-//! `wamr run` / `wamr serve`. This module lets a caller persist the emitted
+//! `zamr run` / `zamr serve`. This module lets a caller persist the emitted
 //! `.cwasm` bytes so a repeat run of the same input with the same compiler
 //! and compile options skips straight to the AOT loader.
 //!
 //! ## Key
 //!
 //! `cacheKey` is a SHA-256 over:
-//!   * `compiler_build_id`: a build-time digest of the wamr sources
+//!   * `compiler_build_id`: a build-time digest of the zamr sources
 //!     (`build.zig` hashes `src/`, `build.zig` and `build.zig.zon`) plus
 //!     every build option, baked into whatever binary or library links the
-//!     compiler, so upgrading or rebuilding wamr under an unchanged host
+//!     compiler, so upgrading or rebuilding zamr under an unchanged host
 //!     application still invalidates the cache;
 //!   * the caller-supplied identity (`hostIdentity` for the CLI:
 //!     `config.version` plus the running executable's size, mtime and
@@ -81,7 +81,7 @@ pub const PrecompileError = aot_compile.PrecompileError;
 
 /// Bumped whenever the key derivation or entry layout changes.
 pub const format_version: u32 = 1;
-pub const entry_magic = "WAMRCWC\x00".*;
+pub const entry_magic = "ZAMRCWC\x00".*;
 pub const entry_extension = ".cwasm";
 const temp_infix = ".tmp-";
 /// Matches `codegen_cache.max_cache_file_bytes`: refuse pathological entries.
@@ -104,7 +104,7 @@ pub const identity_buf_len = 256;
 pub const supported = builtin.os.tag == .linux or builtin.os.tag.isDarwin();
 
 /// Identity of the compiler code linked into this binary or library. Empty
-/// when wamr was built without its `build.zig` (no source digest), which
+/// when zamr was built without its `build.zig` (no source digest), which
 /// disables caching unless the embedder sets `Cache.compiler_id`.
 pub const compiler_build_id: []const u8 = if (config.compiler_source_digest.len == 0)
     ""
@@ -190,7 +190,7 @@ const KeyHasher = struct {
 pub fn cacheKey(compiler_id: []const u8, identity: []const u8, wasm_bytes: []const u8, opts: PrecompileOptions) ?Key {
     if (compiler_id.len == 0 or !isCacheable(opts)) return null;
     var k: KeyHasher = .{ .h = Sha256.init(.{}) };
-    k.h.update("wamr-cwasm-cache\x00");
+    k.h.update("zamr-cwasm-cache\x00");
     k.int(u32, format_version);
     k.bytes(compiler_id);
     k.bytes(identity);
@@ -230,7 +230,7 @@ pub fn hostIdentity(io: std.Io, buf: []u8) ?[]const u8 {
     const exe = std.process.openExecutable(io, .{}) catch return null;
     defer exe.close(io);
     const st = exe.stat(io) catch return null;
-    return std.fmt.bufPrint(buf, "wamr {s};exe size={d} mtime={d} inode={d}", .{
+    return std.fmt.bufPrint(buf, "zamr {s};exe size={d} mtime={d} inode={d}", .{
         config.version, st.size, st.mtime.nanoseconds, st.inode,
     }) catch null;
 }
@@ -238,21 +238,21 @@ pub fn hostIdentity(io: std.Io, buf: []u8) ?[]const u8 {
 pub const DefaultDirError = error{ NoCacheDir, OutOfMemory };
 
 /// Platform default cache directory:
-///   * Windows: `%LOCALAPPDATA%\wamr\cwasm`
-///   * elsewhere: `$XDG_CACHE_HOME/wamr/cwasm` when set to an absolute path,
-///     else `~/Library/Caches/wamr/cwasm` (macOS) / `~/.cache/wamr/cwasm`.
+///   * Windows: `%LOCALAPPDATA%\zamr\cwasm`
+///   * elsewhere: `$XDG_CACHE_HOME/zamr/cwasm` when set to an absolute path,
+///     else `~/Library/Caches/zamr/cwasm` (macOS) / `~/.cache/zamr/cwasm`.
 pub fn defaultDir(allocator: std.mem.Allocator, environ_map: *const std.process.Environ.Map) DefaultDirError![]u8 {
     if (comptime builtin.os.tag == .windows) {
         const base = nonEmpty(environ_map.get("LOCALAPPDATA")) orelse return error.NoCacheDir;
-        return std.fs.path.join(allocator, &.{ base, "wamr", "cwasm" });
+        return std.fs.path.join(allocator, &.{ base, "zamr", "cwasm" });
     }
     if (nonEmpty(environ_map.get("XDG_CACHE_HOME"))) |xdg| {
-        if (std.fs.path.isAbsolute(xdg)) return std.fs.path.join(allocator, &.{ xdg, "wamr", "cwasm" });
+        if (std.fs.path.isAbsolute(xdg)) return std.fs.path.join(allocator, &.{ xdg, "zamr", "cwasm" });
     }
     const home = nonEmpty(environ_map.get("HOME")) orelse return error.NoCacheDir;
     if (comptime builtin.os.tag.isDarwin())
-        return std.fs.path.join(allocator, &.{ home, "Library", "Caches", "wamr", "cwasm" });
-    return std.fs.path.join(allocator, &.{ home, ".cache", "wamr", "cwasm" });
+        return std.fs.path.join(allocator, &.{ home, "Library", "Caches", "zamr", "cwasm" });
+    return std.fs.path.join(allocator, &.{ home, ".cache", "zamr", "cwasm" });
 }
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -466,7 +466,7 @@ pub const Cache = struct {
     dir_path: []const u8,
     /// Caller identity (e.g. `hostIdentity`).
     identity: []const u8,
-    /// Compiler build identity; override only when wamr is built without
+    /// Compiler build identity; override only when zamr is built without
     /// its `build.zig` or to model a different compiler build.
     compiler_id: []const u8 = compiler_build_id,
 

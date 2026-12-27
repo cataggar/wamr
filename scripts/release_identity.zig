@@ -36,7 +36,7 @@ pub fn validateReport(
     archive_sha256: []const u8,
 ) !void {
     try inspected.finish();
-    const package_name = try std.fmt.allocPrint(allocator, "wamr-{s}-{s}", .{ release_version, inspected.target.name });
+    const package_name = try std.fmt.allocPrint(allocator, "zamr-{s}-{s}", .{ release_version, inspected.target.name });
     defer allocator.free(package_name);
     const expected_archive = try std.fmt.allocPrint(allocator, "{s}{s}", .{
         package_name, if (inspected.target.system == .windows) ".zip" else ".tar.gz",
@@ -71,15 +71,6 @@ pub fn validateReport(
     }
 }
 
-pub fn validateSpdx(document: Value) !void {
-    const root = try object(document);
-    const namespace = try field(root, "documentNamespace");
-    if (!try textEquals(root, "spdxVersion", "SPDX-2.3") or
-        !try textEquals(root, "SPDXID", "SPDXRef-DOCUMENT") or
-        namespace != .string or namespace.string.len == 0)
-        return error.InvalidSpdxDocument;
-}
-
 /// Generated outputs may already exist, but every input asset must be present.
 pub fn validateAssetNames(allocator: Allocator, names: []const []const u8, release_version: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -87,13 +78,12 @@ pub fn validateAssetNames(allocator: Allocator, names: []const []const u8, relea
     const scratch = arena.allocator();
     var required: std.StringHashMap(void) = .init(scratch);
     var seen: std.StringHashMap(void) = .init(scratch);
-    try required.put(try std.fmt.allocPrint(scratch, "wamr-{s}.tar.xz", .{release_version}), {});
+    try required.put(try std.fmt.allocPrint(scratch, "zamr-{s}.tar.xz", .{release_version}), {});
     for (binary.targets) |target| {
-        const stem = try std.fmt.allocPrint(scratch, "wamr-{s}-{s}", .{ release_version, target.name });
+        const stem = try std.fmt.allocPrint(scratch, "zamr-{s}-{s}", .{ release_version, target.name });
         for ([_][]const u8{
             if (target.system == .windows) ".zip" else ".tar.gz",
             ".verification.json",
-            ".sbom.spdx.json",
         }) |suffix| {
             try required.put(try std.fmt.allocPrint(scratch, "{s}{s}", .{ stem, suffix }), {});
         }
@@ -116,14 +106,14 @@ test "report identity binds all inspected files, source, and archive digest" {
     const allocator = arena.allocator();
     var inspector = try archive.Inspector.init(allocator, "3.0.0-dev.14", binary.target("linux-x64").?, "license\n", "readme\n");
     defer inspector.deinit();
-    try inspector.add("wamr-3.0.0-dev.14-linux-x64/LICENSE", .regular, 0o644, "license\n");
-    try inspector.add("wamr-3.0.0-dev.14-linux-x64/README.md", .regular, 0o644, "readme\n");
+    try inspector.add("zamr-3.0.0-dev.14-linux-x64/LICENSE", .regular, 0o644, "license\n");
+    try inspector.add("zamr-3.0.0-dev.14-linux-x64/README.md", .regular, 0o644, "readme\n");
     var elf: [64]u8 = @splat(0);
     @memcpy(elf[0..6], "\x7fELF\x02\x01");
     std.mem.writeInt(u16, elf[16..18], 2, .little);
     std.mem.writeInt(u16, elf[18..20], 62, .little);
-    try inspector.add("wamr-3.0.0-dev.14-linux-x64/bin/wamr", .regular, 0o755, &elf);
-    try inspector.add("wamr-3.0.0-dev.14-linux-x64/bin/wamrc", .regular, 0o755, &elf);
+    try inspector.add("zamr-3.0.0-dev.14-linux-x64/bin/zamr", .regular, 0o755, &elf);
+    try inspector.add("zamr-3.0.0-dev.14-linux-x64/bin/zamrc", .regular, 0o755, &elf);
 
     var files: std.json.ObjectMap = .empty;
     for (inspector.files) |optional| {
@@ -140,11 +130,11 @@ test "report identity binds all inspected files, source, and archive digest" {
     try root.put(allocator, "pep440", .{ .string = "3.0.0.dev14" });
     try root.put(allocator, "source_sha", .{ .string = "source" });
     try root.put(allocator, "platform", .{ .string = "linux-x64" });
-    try root.put(allocator, "archive", .{ .string = "wamr-3.0.0-dev.14-linux-x64.tar.gz" });
+    try root.put(allocator, "archive", .{ .string = "zamr-3.0.0-dev.14-linux-x64.tar.gz" });
     try root.put(allocator, "archive_sha256", .{ .string = "archive-hash" });
     try root.put(allocator, "files", .{ .object = files });
     const report: Value = .{ .object = root };
-    const name = "wamr-3.0.0-dev.14-linux-x64.tar.gz";
+    const name = "zamr-3.0.0-dev.14-linux-x64.tar.gz";
     try validateReport(allocator, report, &inspector, "3.0.0-dev.14", "source", name, "archive-hash");
     try std.testing.expectError(error.InvalidReleaseIdentity, validateReport(allocator, report, &inspector, "3.0.0-dev.14", "wrong", name, "archive-hash"));
     try std.testing.expectError(error.InvalidReleaseIdentity, validateReport(allocator, report, &inspector, "3.0.0-dev.14", "source", name, "wrong"));
@@ -162,13 +152,12 @@ test "inventory requires all expected assets and rejects extras and duplicates" 
     defer arena.deinit();
     const allocator = arena.allocator();
     var names: std.ArrayList([]const u8) = .empty;
-    try names.append(allocator, "wamr-1.2.3.tar.xz");
+    try names.append(allocator, "zamr-1.2.3.tar.xz");
     for (binary.targets) |target| {
-        const stem = try std.fmt.allocPrint(allocator, "wamr-1.2.3-{s}", .{target.name});
+        const stem = try std.fmt.allocPrint(allocator, "zamr-1.2.3-{s}", .{target.name});
         for ([_][]const u8{
             if (target.system == .windows) ".zip" else ".tar.gz",
             ".verification.json",
-            ".sbom.spdx.json",
         }) |suffix| try names.append(allocator, try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, suffix }));
     }
     try validateAssetNames(allocator, names.items, "1.2.3");
@@ -180,15 +169,4 @@ test "inventory requires all expected assets and rejects extras and duplicates" 
     names.items[names.items.len - 1] = "SHA256SUMS";
     try names.append(allocator, "SHA256SUMS");
     try std.testing.expectError(error.DuplicateReleaseAsset, validateAssetNames(allocator, names.items, "1.2.3"));
-}
-
-test "SPDX identity and namespace are required" {
-    const allocator = std.testing.allocator;
-    var parsed = try std.json.parseFromSlice(Value, allocator,
-        \\{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","documentNamespace":"https://example.invalid/release"}
-    , .{});
-    defer parsed.deinit();
-    try validateSpdx(parsed.value);
-    parsed.value.object.getPtr("documentNamespace").?.* = .{ .string = "" };
-    try std.testing.expectError(error.InvalidSpdxDocument, validateSpdx(parsed.value));
 }

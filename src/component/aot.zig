@@ -4,7 +4,7 @@
 //! compiles it via the existing `src/compiler` pipeline, writing each
 //! result next to the source `.wasm` as `<stem>.<idx>.cwasm`, with a
 //! versioned `<stem>.cwasm.json` manifest sidecar. The manifest
-//! records the component's sha256 and the wamr build id so a stale
+//! records the component's sha256 and the zamr build id so a stale
 //! or wrong-component artifact is rejected on load.
 //!
 //! Mirrors `wasmtime::Engine::precompile_component`. The on-disk
@@ -60,8 +60,8 @@ pub const LoadError = error{
 
 /// Convention for the default manifest sidecar path next to a
 /// component file: strip a trailing `.wasm` (if present) and append
-/// `.cwasm.json`. Used both by `wamrc compile-component` (default
-/// `-o`) and by `wamr run`'s auto-detect probe — they must stay in
+/// `.cwasm.json`. Used both by `zamrc compile-component` (default
+/// `-o`) and by `zamr run`'s auto-detect probe — they must stay in
 /// sync (issue #645). Caller owns the returned slice.
 pub fn defaultManifestPathFor(allocator: std.mem.Allocator, in_path: []const u8) ![]u8 {
     const stem = if (std.mem.endsWith(u8, in_path, ".wasm"))
@@ -99,10 +99,10 @@ pub const Manifest = struct {
     /// `manifest_format_version` at write time. Refused on load when
     /// it doesn't match the current loader's expected value.
     version: u32 = manifest_format_version,
-    /// wamr build id (`config.version`) at precompile time. Refused
+    /// zamr build id (`config.version`) at precompile time. Refused
     /// on load when the runtime's build id is different — AOT codegen
-    /// is not stable across wamr versions.
-    wamr_build_id: []const u8,
+    /// is not stable across zamr versions.
+    zamr_build_id: []const u8,
     /// Hex digest over the ordered list of 1 MiB piece digests. This is the
     /// integrity value checked by the runtime.
     component_digest: []const u8 = "",
@@ -362,7 +362,7 @@ pub fn loadEmbeddedManifest(
 
     if (parsed.version != manifest_format_version)
         return error.ManifestVersionMismatch;
-    if (!std.mem.eql(u8, parsed.wamr_build_id, config.version))
+    if (!std.mem.eql(u8, parsed.zamr_build_id, config.version))
         return error.ManifestBuildIdMismatch;
 
     const expected_comp_digest = try manifestDigestHex(allocator, expected_component_bytes);
@@ -398,7 +398,7 @@ pub fn loadEmbeddedManifest(
 /// in here without breaking the API.
 ///
 /// Lives in `aot_compile.zig`; aliased here for callers that only
-/// hold a `wamr.component_aot` import.
+/// hold a `zamr.component_aot` import.
 pub const PrecompileOptions = @import("aot_compile.zig").PrecompileOptions;
 
 /// Sniff the first 8 bytes of `data` for the component magic +
@@ -497,7 +497,7 @@ fn loadManifestImpl(
 
     if (parsed.version != manifest_format_version)
         return error.ManifestVersionMismatch;
-    if (!std.mem.eql(u8, parsed.wamr_build_id, config.version)) return error.ManifestBuildIdMismatch;
+    if (!std.mem.eql(u8, parsed.zamr_build_id, config.version)) return error.ManifestBuildIdMismatch;
 
     const component_digest = parseSha256(parsed.component_digest) orelse
         return error.ManifestComponentMismatch;
@@ -829,7 +829,7 @@ test "resolveEmbeddedCores: resolves top-level and nested cores with zero-copy s
     const comp_bytes = try buildTestMinimalComponent(alloc);
     defer alloc.free(comp_bytes);
 
-    const fake_cwasm = "WAMR_CWASM_PAYLOAD_0";
+    const fake_cwasm = "ZAMR_CWASM_PAYLOAD_0";
     const cwasm_sha = sha256Hex(fake_cwasm);
     const core_sha = sha256Hex(&test_core_wasm);
 
@@ -892,7 +892,7 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
     const comp_bytes = try buildTestNestedComponent(alloc);
     defer alloc.free(comp_bytes);
 
-    const fake_cwasm = "WAMR_CWASM_NESTED_0";
+    const fake_cwasm = "ZAMR_CWASM_NESTED_0";
     const cwasm_sha = sha256Hex(fake_cwasm);
     const core_sha = sha256Hex(&test_core_wasm);
     const manifest_cwasm_digest = try manifestDigestHex(alloc, fake_cwasm);
@@ -921,7 +921,7 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
         alloc,
         \\{{
         \\  "version": {d},
-        \\  "wamr_build_id": "{s}",
+        \\  "zamr_build_id": "{s}",
         \\  "component_digest": "{s}",
         \\  "component_sha256": "{s}",
         \\  "modules": [
@@ -992,7 +992,7 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
     // Unsupported version triggers ManifestVersionMismatch.
     const bad_ver_json = try std.fmt.allocPrint(
         alloc,
-        "{{\"version\":99,\"wamr_build_id\":\"{s}\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
+        "{{\"version\":99,\"zamr_build_id\":\"{s}\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
         .{ config.version, &comp_digest, &comp_sha },
     );
     defer alloc.free(bad_ver_json);
@@ -1004,7 +1004,7 @@ test "resolveEmbeddedCores and loadEmbeddedManifest: reject hash, version, and c
     // Mismatched build id triggers ManifestBuildIdMismatch.
     const bad_build_json = try std.fmt.allocPrint(
         alloc,
-        "{{\"version\":{d},\"wamr_build_id\":\"stale-build\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
+        "{{\"version\":{d},\"zamr_build_id\":\"stale-build\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[]}}",
         .{ manifest_format_version, &comp_digest, &comp_sha },
     );
     defer alloc.free(bad_build_json);

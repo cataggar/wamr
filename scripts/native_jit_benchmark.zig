@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
 pub const modes = [_][]const u8{ "aot", "fast", "full" };
-pub const prefix = "WAMR_JIT_SAMPLE=";
+pub const prefix = "ZAMR_JIT_SAMPLE=";
 pub const lifecycle = "same-instance-workload-initializes-memory-in-timed-call";
 pub const max_record_bytes: usize = 8192;
 pub const max_serial_bytes: usize = 16 * 1024 * 1024;
@@ -438,7 +438,7 @@ pub fn validateReceipt(
         "aot_module",
     });
     try requireExactInt(obj.get("schema_version").?, 1);
-    try requireExactString(obj.get("kind").?, "wamr-jit-independent-image-deployment-receipt");
+    try requireExactString(obj.get("kind").?, "zamr-jit-independent-image-deployment-receipt");
     _ = try publicToken(obj.get("issuer").?);
     _ = try requireDigest(obj.get("source_commit").?, 40);
     _ = try requireDigest(obj.get("deployment_receipt_sha256").?, 64);
@@ -468,7 +468,7 @@ pub fn validateSample(
 ) !Value {
     const obj = try requireKeys(sample, &sample_keys);
     try requireExactInt(obj.get("schema_version").?, 1);
-    try requireExactString(obj.get("kind").?, "wamr-native-jit-sample");
+    try requireExactString(obj.get("kind").?, "zamr-native-jit-sample");
     try requireExactString(obj.get("qualification").?, "requires-independent-image-and-deployment-evidence");
     try requireExactString(obj.get("request_sha256").?, request_sha);
     try requireExactString(obj.get("mode").?, mode);
@@ -563,7 +563,7 @@ pub fn report(
         "runner",
     });
     try requireExactInt(req_obj.get("schema_version").?, 1);
-    try requireExactString(req_obj.get("kind").?, "wamr-jit-comparison-request");
+    try requireExactString(req_obj.get("kind").?, "zamr-jit-comparison-request");
     try validateUuid(req_obj.get("nonce").?);
     const ev_kind_val = req_obj.get("evidence_kind").?;
     try require(ev_kind_val == .string and
@@ -644,7 +644,7 @@ pub fn report(
 
     var out: std.json.ObjectMap = .empty;
     try out.put(allocator, "schema_version", .{ .integer = 1 });
-    try out.put(allocator, "kind", .{ .string = "wamr-jit-comparison" });
+    try out.put(allocator, "kind", .{ .string = "zamr-jit-comparison" });
     try out.put(allocator, "request_sha256", .{ .string = req_sha });
     try out.put(allocator, "evidence_kind", ev_kind_val);
     try out.put(allocator, "samples", .{ .object = samples_map });
@@ -712,7 +712,7 @@ pub fn capture(
 
     var req_map: std.json.ObjectMap = .empty;
     try req_map.put(allocator, "schema_version", .{ .integer = 1 });
-    try req_map.put(allocator, "kind", .{ .string = "wamr-jit-comparison-request" });
+    try req_map.put(allocator, "kind", .{ .string = "zamr-jit-comparison-request" });
     try req_map.put(allocator, "evidence_kind", .{ .string = if (opts.receipt != null) "measurement" else "correctness-only" });
     try req_map.put(allocator, "nonce", .{ .string = try generateUuid(allocator, io) });
     try req_map.put(allocator, "executables", executables);
@@ -869,7 +869,7 @@ pub fn validateNativeReceipt(
         "clock",          "native_stack",      "memory_observer",
     });
     try requireExactInt(obj.get("schema_version").?, 2);
-    try requireExactString(obj.get("kind").?, "wamr-jit-independent-image-deployment-receipt");
+    try requireExactString(obj.get("kind").?, "zamr-jit-independent-image-deployment-receipt");
     try requireExactString(obj.get("evidence_kind").?, "measurement");
     try requireExactString(obj.get("os").?, "unikraft");
     try requireExactString(obj.get("arch").?, "x86_64");
@@ -961,7 +961,7 @@ pub fn validateNativeRequest(
         "receipt",        "receipt_sha256",
     });
     try requireExactInt(obj.get("schema_version").?, 2);
-    try requireExactString(obj.get("kind").?, "wamr-jit-comparison-request");
+    try requireExactString(obj.get("kind").?, "zamr-jit-comparison-request");
     try requireExactString(obj.get("transport").?, "external-native");
     try requireExactString(obj.get("evidence_kind").?, "measurement");
     try validateUuid(obj.get("nonce").?);
@@ -997,7 +997,7 @@ pub fn prepareNative(
 
     var req_map: std.json.ObjectMap = .empty;
     try req_map.put(allocator, "schema_version", .{ .integer = 2 });
-    try req_map.put(allocator, "kind", .{ .string = "wamr-jit-comparison-request" });
+    try req_map.put(allocator, "kind", .{ .string = "zamr-jit-comparison-request" });
     try req_map.put(allocator, "transport", .{ .string = "external-native" });
     try req_map.put(allocator, "evidence_kind", .{ .string = "measurement" });
     try req_map.put(allocator, "nonce", .{ .string = try generateUuid(allocator, io) });
@@ -1077,7 +1077,7 @@ pub fn nativeReport(
         "hardware_execution", "records",
     });
     try requireExactInt(cap_obj.get("schema_version").?, 1);
-    try requireExactString(cap_obj.get("kind").?, "wamr-jit-native-capture-receipt");
+    try requireExactString(cap_obj.get("kind").?, "zamr-jit-native-capture-receipt");
     try requireExactString(cap_obj.get("evidence_kind").?, "measurement");
     try requireExactBool(cap_obj.get("hardware_execution").?, true);
 
@@ -1168,7 +1168,7 @@ pub fn nativeReport(
     const exes = req_obj.get("executables").?.object;
     var out: std.json.ObjectMap = .empty;
     try out.put(allocator, "schema_version", .{ .integer = 2 });
-    try out.put(allocator, "kind", .{ .string = "wamr-jit-comparison" });
+    try out.put(allocator, "kind", .{ .string = "zamr-jit-comparison" });
     try out.put(allocator, "transport", .{ .string = "external-native" });
     try out.put(allocator, "request_sha256", .{ .string = req_sha });
     try out.put(allocator, "evidence_kind", .{ .string = "measurement" });
@@ -1443,7 +1443,7 @@ fn makeLegacyFixtureReceipt(allocator: Allocator, executables: Value, images: Va
     const json_text =
         \\{
         \\  "schema_version": 1,
-        \\  "kind": "wamr-jit-independent-image-deployment-receipt",
+        \\  "kind": "zamr-jit-independent-image-deployment-receipt",
         \\  "issuer": "unit-test-not-evidence",
         \\  "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         \\  "deployment_receipt_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
@@ -1471,7 +1471,7 @@ fn makeNativeFixtureReceipt(allocator: Allocator, executables: Value, images: Va
     const json_text =
         \\{
         \\  "schema_version": 2,
-        \\  "kind": "wamr-jit-independent-image-deployment-receipt",
+        \\  "kind": "zamr-jit-independent-image-deployment-receipt",
         \\  "evidence_kind": "measurement",
         \\  "issuer": "unit-test-not-evidence",
         \\  "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1566,7 +1566,7 @@ fn makeSyntheticSample(
     const json_text = try std.fmt.allocPrint(allocator,
         \\{{
         \\  "schema_version": 1,
-        \\  "kind": "wamr-native-jit-sample",
+        \\  "kind": "zamr-native-jit-sample",
         \\  "qualification": "requires-independent-image-and-deployment-evidence",
         \\  "request_sha256": "{s}",
         \\  "mode": "{s}",
@@ -1816,7 +1816,7 @@ test "NativeExternalTransportTests: external import, receipt/record mutations, a
 
     var cap_map: std.json.ObjectMap = .empty;
     try cap_map.put(allocator, "schema_version", .{ .integer = 1 });
-    try cap_map.put(allocator, "kind", .{ .string = "wamr-jit-native-capture-receipt" });
+    try cap_map.put(allocator, "kind", .{ .string = "zamr-jit-native-capture-receipt" });
     try cap_map.put(allocator, "evidence_kind", .{ .string = "measurement" });
     try cap_map.put(allocator, "request_sha256", .{ .string = req_sha });
     try cap_map.put(allocator, "image_receipt_sha256", .{ .string = receipt_sha });
@@ -1835,11 +1835,11 @@ test "NativeExternalTransportTests: external import, receipt/record mutations, a
 
     // Duplicate, truncated, non-UTF8, and oversized serial records fail
     for ([_][]const u8{
-        "WAMR_JIT_SAMPLE={}\nWAMR_JIT_SAMPLE={}\n",
-        "WAMR_JIT_SAMPLE={}",
-        "noise\nWAMR_JIT_SAMPLE=\xff\n",
-        "not-a-line:WAMR_JIT_SAMPLE={}\n",
-        "WAMR_JIT_SAMPLE={\"mode\":\"fast\",\"mode\":\"fast\"}\n",
+        "ZAMR_JIT_SAMPLE={}\nZAMR_JIT_SAMPLE={}\n",
+        "ZAMR_JIT_SAMPLE={}",
+        "noise\nZAMR_JIT_SAMPLE=\xff\n",
+        "not-a-line:ZAMR_JIT_SAMPLE={}\n",
+        "ZAMR_JIT_SAMPLE={\"mode\":\"fast\",\"mode\":\"fast\"}\n",
         "boot noise only\n",
     }) |bad_raw| {
         try std.testing.expectError(error.ValidationFailed, nativeSampleRecord(allocator, bad_raw) catch error.ValidationFailed);
@@ -1888,9 +1888,9 @@ test "ActualMatchedSamplerTests: real matched fast/full/AOT sampling when binari
     const allocator = arena.allocator();
     const io = std.testing.io;
 
-    const aot = (try getTestEnv(allocator, "WAMR_JIT_BENCH_AOT")) orelse return error.SkipZigTest;
-    const jit = (try getTestEnv(allocator, "WAMR_JIT_BENCH_JIT")) orelse return error.SkipZigTest;
-    const runner_raw = (try getTestEnv(allocator, "WAMR_JIT_BENCH_RUNNER")) orelse "";
+    const aot = (try getTestEnv(allocator, "ZAMR_JIT_BENCH_AOT")) orelse return error.SkipZigTest;
+    const jit = (try getTestEnv(allocator, "ZAMR_JIT_BENCH_JIT")) orelse return error.SkipZigTest;
+    const runner_raw = (try getTestEnv(allocator, "ZAMR_JIT_BENCH_RUNNER")) orelse "";
     const runner = try splitWords(allocator, runner_raw);
 
     var temp = std.testing.tmpDir(.{});
@@ -1953,8 +1953,8 @@ test "NativeEmbeddingArchiveTests: embedding archives do not define memory intri
     const allocator = arena.allocator();
     const io = std.testing.io;
 
-    const dir = (try getTestEnv(allocator, "WAMR_JIT_NATIVE_ARCHIVES")) orelse return error.SkipZigTest;
-    for ([_][]const u8{ "libwamr-jit.a", "libwamr-jit-aot-sample.a" }) |name| {
+    const dir = (try getTestEnv(allocator, "ZAMR_JIT_NATIVE_ARCHIVES")) orelse return error.SkipZigTest;
+    for ([_][]const u8{ "libzamr-jit.a", "libzamr-jit-aot-sample.a" }) |name| {
         const archive_path = try std.fs.path.join(allocator, &.{ dir, name });
         const nm_res = try process_control.runTimed(allocator, io, .{ .argv = &.{ "nm", "-g", "--defined-only", archive_path } }, 30);
         try std.testing.expect(nm_res.term.success());

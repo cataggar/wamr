@@ -47,7 +47,7 @@ pub const Capture = struct {
     pub fn writeRecord(self: *const Capture, writer: *std.Io.Writer) !void {
         var buffer: [max_record_bytes]u8 = undefined;
         var record = std.Io.Writer.fixed(&buffer);
-        try record.writeAll("WAMR_JIT_SAMPLE=");
+        try record.writeAll("ZAMR_JIT_SAMPLE=");
         try std.json.Stringify.value(self.report, .{}, &record);
         try record.writeByte('\n');
         try writer.writeAll(record.buffered());

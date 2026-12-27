@@ -30,7 +30,7 @@ RUN set -eux; \
     zig version
 
 # OSS-Fuzz convention: the project source is cloned into $SRC.
-RUN git clone --depth 1 https://github.com/cataggar/wamr.git "$SRC/wamr"
+RUN git clone --depth 1 https://github.com/wazig-dev/zamr.git "$SRC/zamr"
 
-WORKDIR $SRC/wamr
+WORKDIR $SRC/zamr
 COPY build.sh $SRC/build.sh

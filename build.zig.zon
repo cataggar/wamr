@@ -1,7 +1,7 @@
 .{
-    .name = .wamr,
-    .version = "0.1.0",
-    .fingerprint = 0xf0e1e3d4e985a2fc,
+    .name = .zamr,
+    .version = "1.0.0-beta.1",
+    .fingerprint = 0x28b3b09d4b66fac,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .tls = .{

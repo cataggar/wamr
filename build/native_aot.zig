@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, hosted_module: *std.Build.Module, zabt: *std.Build.Module) void {
+pub fn addTests(b: *std.Build, zamrc: *std.Build.Step.Compile, hosted_module: *std.Build.Module, zabt: *std.Build.Module) void {
     const abi_tests = b.addTest(.{
         .root_module = hosted_module,
         .filters = &.{
@@ -32,12 +32,12 @@ pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, hosted_module: *s
     wasm.stack_size = 16384;
     wasm.initial_memory = 131072;
     wasm.max_memory = 524288;
-    const compile = b.addRunArtifact(wamrc);
+    const compile = b.addRunArtifact(zamrc);
     compile.addArgs(&.{ "compile", "--target=x86_64", "--profile=unikraft-x86_64" });
     compile.addFileArg(wasm.getEmittedBin());
     compile.addArg("-o");
     const fixture = compile.addOutputFileArg("native-fixture.cwasm");
-    const compile_noop = b.addRunArtifact(wamrc);
+    const compile_noop = b.addRunArtifact(zamrc);
     compile_noop.addArgs(&.{ "compile", "--target=x86_64", "--profile=unikraft-x86_64" });
     compile_noop.addFileArg(b.path("tests/coldstart/noop.wasm"));
     compile_noop.addArg("-o");
@@ -52,7 +52,7 @@ pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, hosted_module: *s
     const generate = b.addRunArtifact(generator);
     generate.addFileArg(b.path("tests/unikraft-aot/tables.wat"));
     const tables_wasm = generate.addOutputFileArg("native-tables.wasm");
-    const compile_tables = b.addRunArtifact(wamrc);
+    const compile_tables = b.addRunArtifact(zamrc);
     compile_tables.addArgs(&.{ "compile", "--target=x86_64", "--profile=unikraft-x86_64" });
     compile_tables.addFileArg(tables_wasm);
     compile_tables.addArg("-o");
@@ -94,8 +94,8 @@ pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, hosted_module: *s
         run.addArtifactArg(tests);
         test_step.dependOn(&run.step);
     }
-    const fixture_step = b.step("native-aot-fixture", "Build the matching host-wamrc native fixture");
-    fixture_step.dependOn(&b.addInstallArtifact(wamrc, .{}).step);
+    const fixture_step = b.step("native-aot-fixture", "Build the matching host-zamrc native fixture");
+    fixture_step.dependOn(&b.addInstallArtifact(zamrc, .{}).step);
     const install_fixture = b.addInstallFile(fixture, "fixtures/native-fixture.cwasm");
     const install_wasm = b.addInstallFile(wasm.getEmittedBin(), "fixtures/native-fixture.wasm");
     fixture_step.dependOn(&install_fixture.step);
@@ -123,25 +123,25 @@ pub fn moduleOptions(target: std.Build.ResolvedTarget, optimize: std.builtin.Opt
 pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, minimal_wasi: *std.Build.Module, native_wasi: *std.Build.Module) void {
     if (target.result.cpu.arch != .x86_64 or target.result.os.tag != .freestanding or target.result.abi != .none)
         std.debug.panic("unikraft-aot requires x86_64-freestanding-none", .{});
-    inline for (.{ "interp", "fast_interp", "jit", "lazy_jit", "fast_jit", "wamr_compiler", "component_model", "lib_pthread", "lib_wasi_threads", "thread_mgr", "shared_memory", "link-libc" }) |name| {
+    inline for (.{ "interp", "fast_interp", "jit", "lazy_jit", "fast_jit", "zamr_compiler", "component_model", "lib_pthread", "lib_wasi_threads", "thread_mgr", "shared_memory", "link-libc" }) |name| {
         if (b.option(bool, name, "Unsupported in the native AOT profile") orelse false)
             std.debug.panic("unikraft-aot excludes -D{s}=true", .{name});
     }
     var options = moduleOptions(target, optimize);
     options.root_source_file = b.path("src/aot_native.zig");
-    const module = b.addModule("wamr-aot", options);
+    const module = b.addModule("zamr-aot", options);
     module.addImport("minimal-wasi", minimal_wasi);
     module.addImport("native-wasi", native_wasi);
-    const library = b.addLibrary(.{ .name = "wamr-aot", .linkage = .static, .root_module = module });
+    const library = b.addLibrary(.{ .name = "zamr-aot", .linkage = .static, .root_module = module });
     // The native final link owns intrinsics. Bundled weak/hidden memory helpers
     // would change the visibility of Unikraft's strong scheduler bindings.
     library.bundle_compiler_rt = false;
     b.installArtifact(library);
-    b.installFile("include/wamr_aot.h", "include/wamr_aot.h");
+    b.installFile("include/zamr_aot.h", "include/zamr_aot.h");
     // Export every real embedding entry point in a freestanding ELF. Unlike a
     // library-only compile this catches unresolved hosted/runtime dependencies.
-    const link_check = b.addExecutable(.{ .name = "wamr-aot-link-check", .root_module = module });
-    link_check.entry = .{ .symbol_name = "wamr_aot_contract_version" };
+    const link_check = b.addExecutable(.{ .name = "zamr-aot-link-check", .root_module = module });
+    link_check.entry = .{ .symbol_name = "zamr_aot_contract_version" };
     link_check.rdynamic = true;
     link_check.pie = true;
     _ = link_check.getEmittedBin();
@@ -153,8 +153,8 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     archive_options.root_source_file = b.path("src/native_aot_archive_check.zig");
     const archive_module = b.createModule(archive_options);
     archive_module.linkLibrary(library);
-    const archive_check = b.addExecutable(.{ .name = "wamr-aot-archive-pie-check", .root_module = archive_module });
-    archive_check.entry = .{ .symbol_name = "wamr_native_archive_pie_entry" };
+    const archive_check = b.addExecutable(.{ .name = "zamr-aot-archive-pie-check", .root_module = archive_module });
+    archive_check.entry = .{ .symbol_name = "zamr_native_archive_pie_entry" };
     archive_check.rdynamic = true;
     archive_check.pie = true;
     _ = archive_check.getEmittedBin();
@@ -162,9 +162,9 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     var guest_options = moduleOptions(target, optimize);
     guest_options.root_source_file = b.path("src/native_guest_link_check.zig");
     const guest_module = b.createModule(guest_options);
-    guest_module.addImport("wamr-aot", module);
-    const guest_check = b.addExecutable(.{ .name = "wamr-aot-guest-link-check", .root_module = guest_module });
-    guest_check.entry = .{ .symbol_name = "wamr_native_guest_run" };
+    guest_module.addImport("zamr-aot", module);
+    const guest_check = b.addExecutable(.{ .name = "zamr-aot-guest-link-check", .root_module = guest_module });
+    guest_check.entry = .{ .symbol_name = "zamr_native_guest_run" };
     guest_check.rdynamic = true;
     guest_check.pie = true;
     _ = guest_check.getEmittedBin();

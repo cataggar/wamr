@@ -1,7 +1,7 @@
 //! WASI host-path micro-benchmark / regression detector (#583, W11-6).
 //!
 //! Parallel to the CoreMark + cold-start benches: this harness exercises
-//! WAMR's `executor.dispatchCanonBuiltin` → `AsyncStream` → host_driver
+//! Zamr's `executor.dispatchCanonBuiltin` → `AsyncStream` → host_driver
 //! pipeline — the canonical lowering used by every Preview-3 socket /
 //! filesystem stream binding in `src/component/wasi_cli_adapter.zig`
 //! (TCP send/receive, UDP receive, fs read/write-via-stream).
@@ -11,7 +11,7 @@
 //! / `fsReadStreamOnReadInto` / `fsWriteViaStreamOnWriteFrom` callbacks.
 //! The drivers' cost shape (one `@memcpy` of `bytes_per_call` into / out
 //! of the borrowed guest slice, no syscall) intentionally isolates the
-//! WAMR-side overhead from kernel jitter so the bench produces a stable
+//! Zamr-side overhead from kernel jitter so the bench produces a stable
 //! signal on shared CI runners. The bench does *not* go through real
 //! sockets / `pwrite(2)` — that's covered by the conformance gates;
 //! this is a regression detector for the canonical lowering itself.
@@ -46,18 +46,18 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const async_mod = wamr.component_async;
-const ctypes = wamr.component_types;
-const instance_mod = wamr.component_instance;
-const executor = wamr.component_executor;
-const core_types_mod = wamr.types;
-const inst_mod_core = wamr.instance;
-const ExecEnv = wamr.exec_env.ExecEnv;
+const async_mod = zamr.component_async;
+const ctypes = zamr.component_types;
+const instance_mod = zamr.component_instance;
+const executor = zamr.component_executor;
+const core_types_mod = zamr.types;
+const inst_mod_core = zamr.instance;
+const ExecEnv = zamr.exec_env.ExecEnv;
 
 fn nowNs() u64 {
-    return wamr.platform.timeGetBootUs() * std.time.ns_per_us;
+    return zamr.platform.timeGetBootUs() * std.time.ns_per_us;
 }
 
 // ── Scenario table ────────────────────────────────────────────────────

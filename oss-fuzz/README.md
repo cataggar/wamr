@@ -10,7 +10,7 @@ can run libFuzzer-driven, coverage-guided fuzzing locally.
 ## Scope
 
 This packaging is **local-only**. There is no upstream OSS-Fuzz
-`projects/wamr/` submission and none is planned in this PR. The intent
+`projects/zamr/` submission and none is planned in this PR. The intent
 is to keep the per-input shim and Docker layout in-repository so:
 
 - maintainers can reproduce the libFuzzer binaries locally;
@@ -79,18 +79,18 @@ To reproduce the full OSS-Fuzz packaging locally, follow the upstream
 
 ```sh
 git clone https://github.com/google/oss-fuzz.git /tmp/oss-fuzz
-mkdir -p /tmp/oss-fuzz/projects/wamr
-cp oss-fuzz/Dockerfile /tmp/oss-fuzz/projects/wamr/
-cp oss-fuzz/build.sh /tmp/oss-fuzz/projects/wamr/
-echo 'language: c++' > /tmp/oss-fuzz/projects/wamr/project.yaml
+mkdir -p /tmp/oss-fuzz/projects/zamr
+cp oss-fuzz/Dockerfile /tmp/oss-fuzz/projects/zamr/
+cp oss-fuzz/build.sh /tmp/oss-fuzz/projects/zamr/
+echo 'language: c++' > /tmp/oss-fuzz/projects/zamr/project.yaml
 
 cd /tmp/oss-fuzz
-python infra/helper.py build_image wamr
-python infra/helper.py build_fuzzers --sanitizer address wamr
-python infra/helper.py run_fuzzer wamr fuzz-oss-loader -- -runs=10000
+python infra/helper.py build_image zamr
+python infra/helper.py build_fuzzers --sanitizer address zamr
+python infra/helper.py run_fuzzer zamr fuzz-oss-loader -- -runs=10000
 ```
 
-Anything written under `/tmp/oss-fuzz/build/out/wamr/` is the local
+Anything written under `/tmp/oss-fuzz/build/out/zamr/` is the local
 build artifact. **Do not** push these files to the upstream OSS-Fuzz
 repository as part of this work.
 
@@ -108,11 +108,11 @@ fuzz-oss-loader -runs=10000 corpus/
 Reproduce against the in-repo CLI harness for a stable trace:
 
 ```sh
-mkdir -p /tmp/wamr-repro
-cp crash-<sha1> /tmp/wamr-repro/
+mkdir -p /tmp/zamr-repro
+cp crash-<sha1> /tmp/zamr-repro/
 ./zig-out/bin/fuzz-loader \
-    --corpus /tmp/wamr-repro \
-    --crashes /tmp/wamr-fuzz-crashes \
+    --corpus /tmp/zamr-repro \
+    --crashes /tmp/zamr-fuzz-crashes \
     --duration 5
 ```
 

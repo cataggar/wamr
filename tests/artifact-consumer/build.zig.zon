@@ -1,10 +1,10 @@
 .{
-    .name = .wamr_artifact_consumer,
+    .name = .zamr_artifact_consumer,
     .version = "0.0.0",
-    .fingerprint = 0xbc921572d20defa9,
+    .fingerprint = 0x4e58c4b2c6ea5c88,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .wamr = .{
+        .zamr = .{
             .path = "../..",
         },
     },

@@ -1,5 +1,5 @@
 //! Bulk-memory benchmark exercising dynamic-length overlapping @memmove (memory.copy)
-//! and @memset (memory.fill) to directly track cataggar/wamr#1139.
+//! and @memset (memory.fill) to directly track wazig-dev/zamr#1139.
 const guest = @import("guest.zig");
 
 const buf_len: usize = 256 * 1024;

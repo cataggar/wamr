@@ -1,4 +1,4 @@
-//! C-compatible API for WAMR embedding.
+//! C-compatible API for Zamr embedding.
 //!
 //! This module exports functions with C calling convention and naming
 //! matching the original wasm_export.h API, allowing existing C embedders
@@ -77,12 +77,12 @@ pub const ValKind = enum(u8) {
 // Exported C API functions
 // ---------------------------------------------------------------------------
 
-/// Initialize the WAMR runtime.
+/// Initialize the Zamr runtime.
 export fn wasm_runtime_init() bool {
     return true;
 }
 
-/// Destroy the WAMR runtime.
+/// Destroy the Zamr runtime.
 export fn wasm_runtime_destroy() void {}
 
 /// Get the version string.

@@ -557,7 +557,7 @@ WASM_DECLARE_REF(instance)
 
 // `imports` has one entry for each import of the module, in the order of
 // `wasm_module_imports`. NULL or an empty vector passes none.
-// WAMR checks active segment bounds before modifying imported tables or
+// Zamr checks active segment bounds before modifying imported tables or
 // memories through this API. Effects of a trapping start function persist.
 WASM_API_EXTERN own wasm_instance_t* wasm_instance_new(
   wasm_store_t*, const wasm_module_t*, const wasm_extern_vec_t* imports,

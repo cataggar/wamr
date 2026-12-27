@@ -1,7 +1,7 @@
-//! Help texts of the `wamrc` subcommands that compile.
+//! Help texts of the `zamrc` subcommands that compile.
 
 pub const compile =
-    \\Usage: wamrc compile [options] <input.wasm> [-o <output.cwasm>]
+    \\Usage: zamrc compile [options] <input.wasm> [-o <output.cwasm>]
     \\
     \\Compile a .wasm module to a .cwasm AOT binary. If `-o` is omitted,
     \\the output filename is derived by replacing the `.wasm` suffix on the
@@ -17,13 +17,13 @@ pub const compile =
     \\                                 the same for every N. IR dumps, timing
     \\                                 and the other diagnostics that follow
     \\                                 function order use one thread.
-    \\  --fuel-points                 Emit deterministic fuel polls (for `wamr run --fuel` / `--timeout`)
-    \\  --cancel-points               Emit cooperative cancel polls (for `wamr run --timeout`)
+    \\  --fuel-points                 Emit deterministic fuel polls (for `zamr run --fuel` / `--timeout`)
+    \\  --cancel-points               Emit cooperative cancel polls (for `zamr run --timeout`)
     \\  --aarch64-no-scheduler        Disable AArch64 instruction scheduler
     \\  --aarch64-no-xreg-alloc       Disable AArch64 X-register allocator
     \\  --benchmark-disable-cancel-points
     \\                                 Suppress entry/loop cancel polls only
-    \\                                 in a wamrc built with
+    \\                                 in a zamrc built with
     \\                                 -Dbenchmark-cancel-point-toggle=true.
     \\
     \\IR diagnostics (post-frontend IR snapshots; one snapshot per
@@ -66,7 +66,7 @@ pub const compile =
     \\                                                    sanity check, #628)
     \\                                 Default: on for safety builds, off
     \\                                 for release builds; overridden by
-    \\                                 WAMR_AOT_VERIFY_IR when set.
+    \\                                 ZAMR_AOT_VERIFY_IR when set.
     \\  --no-verify-ir                Disable the IR verifier (overrides
     \\                                 the safety-build default).
     \\  --cache <path>                #761 Phase 2 codegen cache sidecar.
@@ -83,7 +83,7 @@ pub const compile =
 ;
 
 pub const compile_component =
-    \\Usage: wamrc compile-component [options] <component.wasm> [-o <manifest.json>]
+    \\Usage: zamrc compile-component [options] <component.wasm> [-o <manifest.json>]
     \\
     \\Precompile every embedded core module of a component, writing each
     \\as `<stem>.<N>.cwasm` next to the source `.wasm` and a versioned
@@ -108,7 +108,7 @@ pub const compile_component =
     \\                                 load-forwarding, paranoid, default.
     \\                                 Default: on for safety builds, off for
     \\                                 release builds; overridden by
-    \\                                 WAMR_AOT_VERIFY_IR when set.
+    \\                                 ZAMR_AOT_VERIFY_IR when set.
     \\  --no-verify-ir                Disable the IR verifier.
     \\  --cache-dir <dir>             #761 Phase 2 codegen cache root. Per
     \\                                 core: read/write `<dir>/core<N>.cache`
@@ -119,26 +119,26 @@ pub const compile_component =
     \\                                 (warn-only, never errors).
     \\
     \\Diagnostics env:
-    \\  WAMR_AOT_PASS_TIMING=1        Log slow pass and verifier phases
+    \\  ZAMR_AOT_PASS_TIMING=1        Log slow pass and verifier phases
     \\                                 (existing pass-timing diagnostics).
-    \\  WAMR_AOT_PASS_TIMING_THRESHOLD_MS=<ms>
+    \\  ZAMR_AOT_PASS_TIMING_THRESHOLD_MS=<ms>
     \\                                 Pass/verifier threshold (default: 100).
-    \\  WAMR_AOT_ANALYSIS_TIMING=1    Log slow buildSuccessors /
+    \\  ZAMR_AOT_ANALYSIS_TIMING=1    Log slow buildSuccessors /
     \\                                 computeDominators calls.
-    \\  WAMR_AOT_ANALYSIS_TIMING_THRESHOLD_MS=<ms>
+    \\  ZAMR_AOT_ANALYSIS_TIMING_THRESHOLD_MS=<ms>
     \\                                 Slow-call threshold (default: 100).
-    \\  WAMR_AOT_ANALYSIS_TIMING_MODULE=<N>
-    \\  WAMR_AOT_ANALYSIS_TIMING_FUNC=<N>
+    \\  ZAMR_AOT_ANALYSIS_TIMING_MODULE=<N>
+    \\  ZAMR_AOT_ANALYSIS_TIMING_FUNC=<N>
     \\                                 Optional module/function filters.
-    \\  WAMR_AOT_CODEGEN_TIMING=1     Log native-codegen cost per function
+    \\  ZAMR_AOT_CODEGEN_TIMING=1     Log native-codegen cost per function
     \\                                 (x86_64: setup/liveness/regalloc/emit
     \\                                 sub-phases + hash; module summary).
-    \\  WAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS=<ms>
+    \\  ZAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS=<ms>
     \\                                 Per-function threshold (default: 100).
-    \\  WAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS=<N>
+    \\  ZAMR_AOT_CODEGEN_TIMING_EVERY_N_FUNCS=<N>
     \\                                 Also log every Nth function.
-    \\  WAMR_AOT_CODEGEN_TIMING_MODULE=<N>
-    \\  WAMR_AOT_CODEGEN_TIMING_FUNC=<N>
+    \\  ZAMR_AOT_CODEGEN_TIMING_MODULE=<N>
+    \\  ZAMR_AOT_CODEGEN_TIMING_FUNC=<N>
     \\                                 Optional module/function filters.
     \\
 ;

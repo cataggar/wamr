@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/cataggar/wamr/tests/benchmarks/wasi-p3-profile/aggregate.schema.json",
+  "$id": "https://github.com/wazig-dev/zamr/tests/benchmarks/wasi-p3-profile/aggregate.schema.json",
   "title": "WASI P3 matched-platform aggregate",
   "type": "object",
   "required": [

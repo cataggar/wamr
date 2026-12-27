@@ -1,10 +1,10 @@
 # Compiler-free Linux embedding producer
 
-`native-bench-linux` builds `zig-out/bin/wamr-native-bench`, an **x86_64 Linux
+`native-bench-linux` builds `zig-out/bin/zamr-native-bench`, an **x86_64 Linux
 SysV** consumer of trusted `.cwasm` bytes produced ahead of time by the matching
-`wamrc --profile=unikraft-x86_64`. It imports `src/api/aot.zig` and the real
+`zamrc --profile=unikraft-x86_64`. It imports `src/api/aot.zig` and the real
 `src/wasi/native_aot.zig` adapter, not the hosted Harness, interpreter, JIT,
-component engine, or compiler. Building the consumer does not build `wamrc`.
+component engine, or compiler. Building the consumer does not build `zamrc`.
 This is integration software for #1045/#1046, **not** Unikraft image or Azure
 performance qualification. The native ELF/EFI application and image/boot/hardware
 acceptance remain [cataggar/unikraft#156](https://github.com/cataggar/unikraft/issues/156).
@@ -24,8 +24,8 @@ From the repository root, with Zig 0.17.0:
 zig build native-bench-linux native-bench-fixtures -Doptimize=fast -j2
 zig build test-native-bench -Doptimize=fast -j2
 
-zig-out/bin/wamr-native-bench --check zig-out/native-bench/coremark.cwasm 100 3 coremark
-zig-out/bin/wamr-native-bench --check zig-out/native-bench/coremark-nofp.cwasm 100 3 coremark-nofp
+zig-out/bin/zamr-native-bench --check zig-out/native-bench/coremark.cwasm 100 3 coremark
+zig-out/bin/zamr-native-bench --check zig-out/native-bench/coremark-nofp.cwasm 100 3 coremark-nofp
 ```
 
 The fixture step invokes the matching external host compiler on both tracked
@@ -37,7 +37,7 @@ inputs, not build/image qualification receipts.
 On an ARM Linux development host, the tests use an already-installed
 `qemu-x86_64 -cpu max`. For manual checks, prefix the executable with that same
 command. QEMU results are **correctness-only**. The check command emits
-`WAMR_NATIVE_CHECK_RESULT=`, never `WAMR_BENCH_RESULT=`. Host `native-capture`
+`ZAMR_NATIVE_CHECK_RESULT=`, never `WAMR_BENCH_RESULT=`. Host `native-capture`
 rejects a check record as measurement while retaining its raw transcript.
 No receipts, Azure names, image identities, or performance results are generated
 by this mode.
@@ -125,7 +125,7 @@ explicitly excludes.
 `phases.lifecycle_setup_ticks` records snapshot creation. Each attempted reset
 has a `reset_events` entry containing its 2-based `before_invocation`, actual
 `outcome` and optional `elapsed_ticks`, plus an allocation-free private
-`WAMR_NATIVE_RESET=` diagnostic. Failed resets stop before another call; a
+`ZAMR_NATIVE_RESET=` diagnostic. Failed resets stop before another call; a
 completed reset may also be the final event when the next opening clock fails.
 Neither case invents an invocation. Host reports separate snapshot call-only,
 reset and reset-plus-call distributions; `steady_state_seconds` remains null
@@ -139,7 +139,7 @@ only teardown is supported. The failed measurement omits memory snapshots instea
 of reporting potentially stale commitment counts.
 
 Every executed call is written to private stderr first as one
-`WAMR_NATIVE_INVOCATION=` JSON line with ordinal/phase, actual terminal reason,
+`ZAMR_NATIVE_INVOCATION=` JSON line with ordinal/phase, actual terminal reason,
 guest exit status, optional ticks, timing error, host/output diagnostic and
 canonical base64 stdout/stderr. This streaming path uses fixed stack buffers and
 does not allocate or copy output after execution. `Invocation` borrows the
@@ -182,11 +182,11 @@ not values copied from the incoming request. Its fields are:
 | `schema_version` | `1` for this local deployment configuration; native receipts/results use `2` |
 | `kind` | `wamr-linux-producer-deployment` |
 | `qualification` | `hardware`; an explicit integrator attestation, not automatic proof |
-| `producer_sha256` | Hash of the actual deployed `wamr-native-bench` ELF |
+| `producer_sha256` | Hash of the actual deployed `zamr-native-bench` ELF |
 | `receipt_path` | Local qualified `wamr-native-image-receipt` file |
 | `image_path` | Exact complete boot/deployment image, not `.text` or an unrelated binary |
 | `runtime_path` | The same complete compiler-free producer ELF used here |
-| `compiler_path` | Exact external matching `wamrc` used ahead of time |
+| `compiler_path` | Exact external matching `zamrc` used ahead of time |
 | `aot_paths` | Workload-name → local `.cwasm` file |
 | `wasm_paths` | Workload-name → original tracked `.wasm` file |
 | `environment` | Empty array for these matched pinned measurements |
@@ -202,7 +202,7 @@ The host sets `WAMR_BENCH_REQUEST` and `WAMR_BENCH_CONFIG_SHA256`:
 zig build build-bench-coremark
 zig-out/bin/bench-coremark native-capture \
   --manifest PRIVATE_PLAN --run-id RUN_ID --out NEW_PRIVATE_CAPTURE --timeout 900 \
-  -- zig-out/bin/wamr-native-bench --deployment PRIVATE_DEPLOYMENT_CONFIG
+  -- zig-out/bin/zamr-native-bench --deployment PRIVATE_DEPLOYMENT_CONFIG
 ```
 
 The consumer strictly parses the request, recomputes its canonical digest, compares
@@ -296,7 +296,7 @@ commitment distinctly labeled and measured.
 
 Separately, a real counting allocator records successful alloc/resize/remap/free
 requests for the Session, native API, snapshots and invocation-output buffers.
-Private stderr includes `WAMR_NATIVE_ALLOCATOR stage=... method=caller-requested-bytes
+Private stderr includes `ZAMR_NATIVE_ALLOCATOR stage=... method=caller-requested-bytes
 live=... peak=...` after instantiation, every invocation and final release. `peak`
 is cumulative for that attempt; final `live` must be zero. These counts exclude
 input/request/JSON transport allocations and allocator bookkeeping/backing-page

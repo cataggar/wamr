@@ -1,10 +1,10 @@
 //! Shared safe invocation policy for fuzz-interp and fuzz-diff.
 
 const std = @import("std");
-const wamr = @import("wamr");
-const types = wamr.types;
-const ExecEnv = wamr.exec_env.ExecEnv;
-const Opcode = wamr.opcode.Opcode;
+const zamr = @import("zamr");
+const types = zamr.types;
+const ExecEnv = zamr.exec_env.ExecEnv;
+const Opcode = zamr.opcode.Opcode;
 
 pub const default_fuel_per_export: u32 = 100_000;
 pub const exec_stack_size: u32 = 4096;
@@ -29,11 +29,11 @@ pub fn runInterpModule(allocator: std.mem.Allocator, bytes: []const u8, fuel_per
     defer arena.deinit();
     const a = arena.allocator();
 
-    const module = wamr.loader.load(bytes, a) catch return;
+    const module = zamr.loader.load(bytes, a) catch return;
     if (!modulePolicyAllows(&module)) return;
 
-    const inst = wamr.instance.instantiate(&module, allocator) catch return;
-    defer wamr.instance.destroy(inst);
+    const inst = zamr.instance.instantiate(&module, allocator) catch return;
+    defer zamr.instance.destroy(inst);
 
     var invoked: usize = 0;
     for (module.exports) |exp| {
@@ -87,7 +87,7 @@ pub fn invokeInterpExport(
     var env = try ExecEnv.create(inst, exec_stack_size, allocator);
     defer env.destroy();
 
-    wamr.interp.executeFunctionWithOptions(env, func_idx, .{ .fuel = fuel_per_export }) catch |err| switch (err) {
+    zamr.interp.executeFunctionWithOptions(env, func_idx, .{ .fuel = fuel_per_export }) catch |err| switch (err) {
         error.OutOfFuel => return error.OutOfFuel,
         else => return error.ExpectedTrap,
     };
@@ -132,7 +132,7 @@ fn scalarFromValue(result_type: types.ValType, value: types.Value) ?ScalarValue 
     };
 }
 
-pub fn scalarFromAot(result: wamr.aot_runtime.ScalarResult) ?ScalarValue {
+pub fn scalarFromAot(result: zamr.aot_runtime.ScalarResult) ?ScalarValue {
     return switch (result) {
         .i32 => |v| .{ .i32 = v },
         .i64 => |v| .{ .i64 = v },

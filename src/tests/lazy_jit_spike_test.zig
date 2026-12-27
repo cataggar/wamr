@@ -5,27 +5,27 @@
 //! thread-safety) follow-ups.
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const config = wamr.config;
-const component_aot_compile = wamr.component_aot_compile;
-const aot_loader_mod = wamr.aot_loader;
-const aot_runtime_mod = wamr.aot_runtime;
-const core_loader_mod = wamr.loader;
-const frontend_mod = wamr.frontend;
-const passes = wamr.passes;
-const lazy_jit = wamr.lazy_jit;
+const config = zamr.config;
+const component_aot_compile = zamr.component_aot_compile;
+const aot_loader_mod = zamr.aot_loader;
+const aot_runtime_mod = zamr.aot_runtime;
+const core_loader_mod = zamr.loader;
+const frontend_mod = zamr.frontend;
+const passes = zamr.passes;
+const lazy_jit = zamr.lazy_jit;
 
 // `host_trampolines.genericDispatcher` (used by #888's `TrampolinePool`,
 // including the plain-`AotInstance` lazy slot kind this file exercises)
 // unconditionally references `component/executor.zig`'s exported
-// `wamrAotDispatch*` C-callable dispatch targets for the OTHER slot kinds
+// `zamrAotDispatch*` C-callable dispatch targets for the OTHER slot kinds
 // it also handles. This test file otherwise never touches the
 // component-model executor, so nothing forces Zig to analyze/emit that
 // module — without this reference the standalone `zig test` build for
-// this file fails to link with "undefined symbol: _wamrAotDispatch...".
+// this file fails to link with "undefined symbol: _zamrAotDispatch...".
 comptime {
-    _ = wamr.component_executor;
+    _ = zamr.component_executor;
 }
 
 const can_exec_aot = switch (builtin.cpu.arch) {
@@ -202,7 +202,7 @@ const LazyCallThreadResult = struct {
 fn callLazyExportThread(ctx: *const LazyCallThreadCtx, result: *LazyCallThreadResult) void {
     result.want = ctx.input + 1;
     // Without its own context, a thread borrows the instance's.
-    var context: wamr.execution_context.ThreadExecutionContext = .{};
+    var context: zamr.execution_context.ThreadExecutionContext = .{};
     const scope = context.enter();
     defer scope.deinit();
     ctx.barrier.wait(ThreadCount);
@@ -1350,7 +1350,7 @@ fn referenceSumLoop1144(n: i32) i32 {
     return acc;
 }
 
-fn irFuncHasParallelCopy1144(func: *const wamr.ir.IrFunction) bool {
+fn irFuncHasParallelCopy1144(func: *const zamr.ir.IrFunction) bool {
     for (func.blocks.items) |block| {
         for (block.instructions.items) |inst| {
             if (inst.op == .parallel_copy) return true;
@@ -1463,7 +1463,7 @@ fn referenceMixedPhiLoop1144(n: i32) i32 {
     }
 }
 
-fn irFuncHasLocalGet1144(func: *const wamr.ir.IrFunction) bool {
+fn irFuncHasLocalGet1144(func: *const zamr.ir.IrFunction) bool {
     for (func.blocks.items) |block| {
         for (block.instructions.items) |inst| {
             if (inst.op == .local_get) return true;
@@ -1475,7 +1475,7 @@ fn irFuncHasLocalGet1144(func: *const wamr.ir.IrFunction) bool {
 test "#1144 lazy-JIT: compileFunctionBytes retry skips re-running passes on lowered parallel_copy IR (x86_64 and aarch64)" {
     const gpa = std.testing.allocator;
 
-    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
+    for ([_]zamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
         var lazy_out: component_aot_compile.LazyJitOut = .{};
         const cwasm = try component_aot_compile.compileCoreWasmCached(
             gpa,

@@ -1,4 +1,4 @@
-//! The connections of `wamr serve` that wait for their next request.
+//! The connections of `zamr serve` that wait for their next request.
 //!
 //! A worker serves one request of a connection and gives the connection back
 //! here. In between, a connection costs a buffer and a place in a `poll` set,

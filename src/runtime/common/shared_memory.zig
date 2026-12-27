@@ -77,12 +77,12 @@ pub fn formatLinuxShmPath(
         const hash = hashLinuxTmpdir(norm);
         break :blk std.fmt.bufPrint(
             buf,
-            "/dev/shm/wamr_shm_{x:0>16}_p{d}_s{d}.bin\x00",
+            "/dev/shm/zamr_shm_{x:0>16}_p{d}_s{d}.bin\x00",
             .{ hash, initial_pages, slot },
         ) catch return null;
     } else std.fmt.bufPrint(
         buf,
-        "{s}/.wamr-shm-p{d}-s{d}\x00",
+        "{s}/.zamr-shm-p{d}-s{d}\x00",
         .{ norm, initial_pages, slot },
     ) catch return null;
     return slice[0 .. slice.len - 1 :0];
@@ -550,7 +550,7 @@ test "SharedMemory: isAllowedLinuxTmpdir allows runner temp and blocks /home/g" 
     try std.testing.expect(isAllowedLinuxTmpdir("/home/runner/work/_temp/wasi-thread-123/tmp"));
     try std.testing.expect(isAllowedLinuxTmpdir("/home/runner/work/_temp/wasi-thread-123/tmp/"));
     try std.testing.expect(isAllowedLinuxTmpdir("/d/tmp"));
-    try std.testing.expect(isAllowedLinuxTmpdir("/d/wamr-worktrees/iss-966-v34/.cache-1a"));
+    try std.testing.expect(isAllowedLinuxTmpdir("/d/zamr-worktrees/iss-966-v34/.cache-1a"));
     try std.testing.expect(isAllowedLinuxTmpdir("/tmp/wasi-thread"));
     try std.testing.expect(isAllowedLinuxTmpdir("/dev/shm"));
 
@@ -579,13 +579,13 @@ test "SharedMemory: formatLinuxShmPath isolates TMPDIR sandboxes in /dev/shm and
     const shm_a_slash = formatLinuxShmPath(&buf_b, runner_a_slash, true, 3, 0).?;
     const shm_b = formatLinuxShmPath(&buf_c, runner_b, true, 3, 0).?;
 
-    try std.testing.expect(std.mem.startsWith(u8, shm_a, "/dev/shm/wamr_shm_"));
+    try std.testing.expect(std.mem.startsWith(u8, shm_a, "/dev/shm/zamr_shm_"));
     try std.testing.expect(std.mem.endsWith(u8, shm_a, "_p3_s0.bin"));
     try std.testing.expectEqualStrings(shm_a, shm_a_slash);
     try std.testing.expect(!std.mem.eql(u8, shm_a, shm_b));
 
     const fallback = formatLinuxShmPath(&buf_a, "/d/tmp/", false, 4, 2).?;
-    try std.testing.expectEqualStrings("/d/tmp/.wamr-shm-p4-s2", fallback);
+    try std.testing.expectEqualStrings("/d/tmp/.zamr-shm-p4-s2", fallback);
 
     try std.testing.expect(formatLinuxShmPath(&buf_a, "/home/g/tmp", true, 1, 0) == null);
     try std.testing.expect(formatLinuxShmPath(&buf_a, "relative/tmp", false, 1, 0) == null);

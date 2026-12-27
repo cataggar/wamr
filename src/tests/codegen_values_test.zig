@@ -406,13 +406,13 @@ test "AOT values: switches with more variables than a dispatch should copy" {
 
 test "AOT values: only code that reaches a memory but the first uses AOT format 15" {
     const aot_harness = @import("aot_harness.zig");
-    const wamr = @import("wamr");
+    const zamr = @import("zamr");
     const zabt = @import("zabt");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const versions = [_]struct { u32, []const u8 }{
-        .{ wamr.types.aot_version, "(module (memory 1) (memory 1) (func (export \"run\") (result i32) (i32.load (i32.const 0))))" },
-        .{ wamr.types.aot_indexed_memory_version, "(module (memory 1) (memory 1) (func (export \"run\") (result i32) (i32.load 1 (i32.const 0))))" },
+        .{ zamr.types.aot_version, "(module (memory 1) (memory 1) (func (export \"run\") (result i32) (i32.load (i32.const 0))))" },
+        .{ zamr.types.aot_indexed_memory_version, "(module (memory 1) (memory 1) (func (export \"run\") (result i32) (i32.load 1 (i32.const 0))))" },
     };
     for (versions) |case| {
         var module = try zabt.text.Parser.parseModule(arena.allocator(), case[1]);
@@ -422,7 +422,7 @@ test "AOT values: only code that reaches a memory but the first uses AOT format 
         try std.testing.expectEqual(case[0], std.mem.readInt(u32, aot[4..8], .little));
         // The baseline JIT leaves a function that reaches memory 1 to the optimizing compiler.
         if (builtin.cpu.arch == .x86_64) {
-            const jit = try wamr.component_aot_compile.compileCoreWasm(std.testing.allocator, wasm, .{ .jit_tier = .baseline });
+            const jit = try zamr.component_aot_compile.compileCoreWasm(std.testing.allocator, wasm, .{ .jit_tier = .baseline });
             defer std.testing.allocator.free(jit);
             try std.testing.expectEqual(case[0], std.mem.readInt(u32, jit[4..8], .little));
         }
@@ -432,7 +432,7 @@ test "AOT values: only code that reaches a memory but the first uses AOT format 
 test "AOT values: a function that reaches only another memory sets up its VmCtx" {
     const aot_harness = @import("aot_harness.zig");
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
-    const wamr = @import("wamr");
+    const zamr = @import("zamr");
     const zabt = @import("zabt");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -441,10 +441,10 @@ test "AOT values: a function that reaches only another memory sets up its VmCtx"
         \\  (func (export "peek") (param i32) (result i32) (i32.load8_u $one (local.get 0))))
     );
     const wasm = try zabt.binary.writer.writeModule(arena.allocator(), &module);
-    // Compiled as for guard pages, as wamrc and the JIT do.
+    // Compiled as for guard pages, as zamrc and the JIT do.
     const harness = try aot_harness.Harness.initWithOptions(std.testing.allocator, wasm, null, .{ .guard_page_bounds_elision = true });
     defer harness.deinit();
-    var results: [1]wamr.aot_runtime.ScalarResult = undefined;
+    var results: [1]zamr.aot_runtime.ScalarResult = undefined;
     const peeked = try harness.callScalar(harness.findFuncExport("peek").?, &.{.{ .i32 = 8 }}, &results);
     try std.testing.expectEqual(@as(i32, 42), peeked[0].i32);
 }

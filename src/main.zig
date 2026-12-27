@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const cli_sandbox = @import("cli/sandbox.zig");
 const cli_invoke = @import("cli/invoke.zig");
 const cli_cache = @import("cli/cache.zig");
@@ -40,10 +40,10 @@ pub const MapDir = struct {
 
 const Subcommand = enum { run, serve, version, help };
 
-/// Set by `WAMR_TRACE_CLI_ADAPTER=1|verbose` at startup (#715). Each
+/// Set by `ZAMR_TRACE_CLI_ADAPTER=1|verbose` at startup (#715). Each
 /// `WasiCliAdapter` constructed during `runRun` / `runComponent`
 /// receives the on/off flag via `setTraceCalls` and the verbose flag
-/// via `setTraceVerbose`. Process-global mirrors the `WAMR_AOT_DEBUG`
+/// via `setTraceVerbose`. Process-global mirrors the `ZAMR_AOT_DEBUG`
 /// toggle next door.
 var wasi_cli_adapter_trace_enabled: bool = false;
 var wasi_cli_adapter_trace_verbose: bool = false;
@@ -77,9 +77,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     // Process-global AOT debug toggle. See `core_backend.setDebugAotEnabled`
     // for what it controls and #644 for context.
-    if (init.environ_map.get("WAMR_AOT_DEBUG")) |v| {
+    if (init.environ_map.get("ZAMR_AOT_DEBUG")) |v| {
         const on = !(v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false"));
-        wamr.component_core_backend.setDebugAotEnabled(on);
+        zamr.component_core_backend.setDebugAotEnabled(on);
     }
     // Process-global toggle for the AOT cross-instance fast-thunk
     // cross-memory guard (#719 Bug B). The thunk forwards raw core args
@@ -91,24 +91,24 @@ pub fn main(init: std.process.Init) !u8 {
     // working configurations aren't broken; when this env var is set we
     // also trap, which converts silent corruption into a clean error
     // with the import label.
-    if (init.environ_map.get("WAMR_TRAP_CROSS_MEMORY_THUNK")) |v| {
+    if (init.environ_map.get("ZAMR_TRAP_CROSS_MEMORY_THUNK")) |v| {
         const on = !(v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false"));
-        wamr.component_core_backend.setTrapCrossMemoryEnabled(on);
+        zamr.component_core_backend.setTrapCrossMemoryEnabled(on);
     }
-    // Per-member adapter-call trace (#715). When `WAMR_TRACE_CLI_ADAPTER`
+    // Per-member adapter-call trace (#715). When `ZAMR_TRACE_CLI_ADAPTER`
     // is set to a non-empty / non-`0` / non-`false` value, every call
     // into a `WasiCliAdapter` filesystem host import emits an
     // `[adapter→]`/`[adapter←]` warn line. The adapter constructed in
     // `runRun` (or `runComponent`) reads this flag through `setTraceCalls`.
-    if (init.environ_map.get("WAMR_TRACE_CLI_ADAPTER")) |v| {
+    if (init.environ_map.get("ZAMR_TRACE_CLI_ADAPTER")) |v| {
         const is_verbose = std.mem.eql(u8, v, "verbose");
         const on = is_verbose or !(v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false"));
         wasi_cli_adapter_trace_enabled = on;
         wasi_cli_adapter_trace_verbose = is_verbose;
     }
-    if (init.environ_map.get("WAMR_TRAP_OOB_DUMP")) |v| {
+    if (init.environ_map.get("ZAMR_TRAP_OOB_DUMP")) |v| {
         if (v.len > 0) {
-            wamr.aot_runtime.g_trap_oob_dump_env = v;
+            zamr.aot_runtime.g_trap_oob_dump_env = v;
         }
     }
     // Tune the per-`TrampolinePool` slot cap (#756). Componentize-js
@@ -118,14 +118,14 @@ pub fn main(init: std.process.Init) !u8 {
     // cover the workloads we know about, but the env var lets users
     // size the pool exactly without rebuilding. Clamped at
     // `MAX_SLOTS_HARD` inside `TrampolinePool.init`.
-    if (init.environ_map.get("WAMR_MAX_TRAMPOLINE_SLOTS")) |v| {
+    if (init.environ_map.get("ZAMR_MAX_TRAMPOLINE_SLOTS")) |v| {
         if (v.len > 0) {
             if (std.fmt.parseInt(u32, v, 10)) |n| {
-                wamr.host_trampolines.current_max_slots = n;
+                zamr.host_trampolines.current_max_slots = n;
             } else |err| {
                 std.debug.print(
-                    "warning: WAMR_MAX_TRAMPOLINE_SLOTS={s}: {s} — using default {d}\n",
-                    .{ v, @errorName(err), wamr.host_trampolines.current_max_slots },
+                    "warning: ZAMR_MAX_TRAMPOLINE_SLOTS={s}: {s} — using default {d}\n",
+                    .{ v, @errorName(err), zamr.host_trampolines.current_max_slots },
                 );
             }
         }
@@ -135,27 +135,27 @@ pub fn main(init: std.process.Init) !u8 {
     // 0 = unlimited (existing behavior unchanged) — set this to make a
     // long-lived embedding host/dev-server fail fast with a clear
     // `error.CodeBudgetExceeded` instead of growing unbounded.
-    if (init.environ_map.get("WAMR_JIT_CODE_BUDGET_BYTES")) |v| {
+    if (init.environ_map.get("ZAMR_JIT_CODE_BUDGET_BYTES")) |v| {
         if (v.len > 0) {
             if (std.fmt.parseInt(usize, v, 10)) |n| {
-                wamr.aot_runtime.JitCodeCache.budget_bytes = n;
+                zamr.aot_runtime.JitCodeCache.budget_bytes = n;
             } else |err| {
                 std.debug.print(
-                    "warning: WAMR_JIT_CODE_BUDGET_BYTES={s}: {s} — using default (unlimited)\n",
+                    "warning: ZAMR_JIT_CODE_BUDGET_BYTES={s}: {s} — using default (unlimited)\n",
                     .{ v, @errorName(err) },
                 );
             }
         }
     }
-    if (init.environ_map.get("WAMR_WATCH_ADDR")) |v| {
+    if (init.environ_map.get("ZAMR_WATCH_ADDR")) |v| {
         if (v.len > 0) {
-            wamr.aot_runtime.initWatchAddrFromEnv(v) catch |err| {
+            zamr.aot_runtime.initWatchAddrFromEnv(v) catch |err| {
                 std.debug.print("[watch-addr] init failed: {s}\n", .{@errorName(err)});
             };
         }
     }
     if (args.len < 2) {
-        std.debug.print("error: missing subcommand — try `wamr help`\n", .{});
+        std.debug.print("error: missing subcommand — try `zamr help`\n", .{});
         return 2;
     }
 
@@ -164,7 +164,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const subcmd = parseSubcommand(args[1]) orelse {
-        std.debug.print("error: unknown subcommand '{s}' — try `wamr help`\n", .{args[1]});
+        std.debug.print("error: unknown subcommand '{s}' — try `zamr help`\n", .{args[1]});
         return 2;
     };
 
@@ -181,7 +181,7 @@ fn runVersion(io: std.Io, args: []const []const u8) !u8 {
         writeStdout(io, version_usage);
         return 0;
     }
-    writeStdout(io, "wamr " ++ wamr.version.string ++ "\n");
+    writeStdout(io, "zamr " ++ zamr.version.string ++ "\n");
     return 0;
 }
 
@@ -211,7 +211,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     var cache_flags: cli_cache.CacheFlags = .{};
     // `--config-store=<path>` (#583 B6): path to a JSON file whose flat
     // `{ "key": "value", ... }` object becomes the `wasi:config/store`
-    // layer-1 backing. Combined with the `WAMR_CONFIG_*` env vars (layer
+    // layer-1 backing. Combined with the `ZAMR_CONFIG_*` env vars (layer
     // 2) in `runComponent`. Null when not provided.
     var config_store_path: ?[]const u8 = null;
     // `--keyvalue-store=<path>` (#583 B4 follow-up): path to a JSON
@@ -221,19 +221,19 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     // only (default, behaviour-compatible with PR #601).
     var keyvalue_store_path: ?[]const u8 = null;
     // `--precompiled-manifest=<path>` (#642, #680): explicit path to a
-    // `wamrc compile-component` manifest sidecar (`<stem>.cwasm.json`).
+    // `zamrc compile-component` manifest sidecar (`<stem>.cwasm.json`).
     // When unset, `runRun` probes for a sibling `<input>.cwasm.json`
     // next to the component file. Missing/stale bundle is fatal — the
-    // `wamr` CLI no longer embeds the AOT compiler.
+    // `zamr` CLI no longer embeds the AOT compiler.
     var precompiled_manifest: ?[]const u8 = null;
     // `--log-level=<name>` (#583 B5). Sets the host-side
     // `wasi:logging/logging.log` severity filter. The CLI flag wins
-    // over the `WAMR_LOG_LEVEL` env var, which is consulted at the
+    // over the `ZAMR_LOG_LEVEL` env var, which is consulted at the
     // run-component step when no CLI flag is set. Default `null` →
     // no override (adapter keeps its built-in default of `.trace`,
     // which admits every level).
-    var log_level: ?wamr.wasi_cli_adapter.WasiLogLevel = null;
-    var log_format: ?wamr.wasi_cli_adapter.WasiLogFormat = null;
+    var log_level: ?zamr.wasi_cli_adapter.WasiLogLevel = null;
+    var log_format: ?zamr.wasi_cli_adapter.WasiLogFormat = null;
     var benchmark_wasi_thread_manager_enabled = true;
     var past_options = false;
 
@@ -299,7 +299,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                     }
                     break :blk run_args[i];
                 } else arg["--log-level=".len..];
-                log_level = wamr.wasi_cli_adapter.WasiLogLevel.fromString(spec) orelse {
+                log_level = zamr.wasi_cli_adapter.WasiLogLevel.fromString(spec) orelse {
                     std.debug.print(
                         "error: --log-level value '{s}' is not one of trace|debug|info|warn|error|critical\n",
                         .{spec},
@@ -315,7 +315,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                     }
                     break :blk run_args[i];
                 } else arg["--log-format=".len..];
-                log_format = wamr.wasi_cli_adapter.WasiLogFormat.fromName(spec) orelse {
+                log_format = zamr.wasi_cli_adapter.WasiLogFormat.fromName(spec) orelse {
                     std.debug.print(
                         "error: --log-format value '{s}' is not one of text|json\n",
                         .{spec},
@@ -360,7 +360,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 keyvalue_store_path = spec;
             } else if (std.mem.eql(u8, arg, "--precompiled-manifest") or std.mem.startsWith(u8, arg, "--precompiled-manifest=")) {
                 // `--precompiled-manifest <path>` (#642, #680): explicit
-                // path to a `wamrc compile-component` manifest sidecar
+                // path to a `zamrc compile-component` manifest sidecar
                 // (`<stem>.cwasm.json`). Per-core `.cwasm` files
                 // resolve relative to the manifest's directory. A
                 // mismatched / stale manifest is a hard error.
@@ -371,7 +371,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 const spec = if (std.mem.eql(u8, arg, "--precompiled-manifest")) blk: {
                     i += 1;
                     if (i >= run_args.len) {
-                        std.debug.print("error: --precompiled-manifest requires a path to a wamrc compile-component manifest\n", .{});
+                        std.debug.print("error: --precompiled-manifest requires a path to a zamrc compile-component manifest\n", .{});
                         return 2;
                     }
                     break :blk run_args[i];
@@ -382,9 +382,9 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 }
                 precompiled_manifest = spec;
             } else if (std.mem.eql(u8, arg, "--trace-aot-wasi")) {
-                wamr.aot_host_bridge.trace_enabled = true;
+                zamr.aot_host_bridge.trace_enabled = true;
             } else if (std.mem.startsWith(u8, arg, "--benchmark-wasi-thread-manager=")) {
-                if (comptime !wamr.config.benchmark_wasi_thread_manager_toggle) {
+                if (comptime !zamr.config.benchmark_wasi_thread_manager_toggle) {
                     std.debug.print(
                         "error: --benchmark-wasi-thread-manager requires a benchmark-enabled build\n",
                         .{},
@@ -407,7 +407,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             } else if (std.mem.eql(u8, arg, "--")) {
                 past_options = true;
             } else {
-                std.debug.print("error: unknown option '{s}' — try `wamr run help`\n", .{arg});
+                std.debug.print("error: unknown option '{s}' — try `zamr run help`\n", .{arg});
                 return 2;
             }
         } else if (wasm_path == null) {
@@ -424,7 +424,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     if (cache_session.handleClear(wasm_path != null)) |rc| return rc;
 
     const path = wasm_path orelse {
-        std.debug.print("error: missing wasm/cwasm file — usage: wamr run <file> [args...]\n", .{});
+        std.debug.print("error: missing wasm/cwasm file — usage: zamr run <file> [args...]\n", .{});
         return 2;
     };
     var guest_environment = try cli_guest_env.build(allocator, init.environ_map, env_flags);
@@ -486,7 +486,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             .hash_regular = shouldHashComponentInput(io, allocator, path, precompiled_manifest),
         }) catch |err| {
             if (err == error.InvalidVersion) {
-                std.debug.print("Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of wamrc\n", .{ wamr.types.aot_version, wamr.types.aot_indexed_memory_version });
+                std.debug.print("Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of zamrc\n", .{ zamr.types.aot_version, zamr.types.aot_indexed_memory_version });
                 return 1;
             }
             switch (err) {
@@ -509,7 +509,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                 },
                 else => {},
             }
-            wamr.utils.read_file.dieReadFileError(path, err);
+            zamr.utils.read_file.dieReadFileError(path, err);
         },
     };
     defer input.deinit(allocator);
@@ -534,7 +534,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         .bytes => |bytes| bytes.data,
     };
 
-    if (wasm_data.len >= 4 and std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.aot_magic) {
+    if (wasm_data.len >= 4 and std.mem.readInt(u32, wasm_data[0..4], .little) == zamr.types.aot_magic) {
         return runAot(
             init.io,
             allocator,
@@ -552,9 +552,9 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
 
     // Distinguish core wasm from a component by the version word
     // (both share `\0asm`). Core wasm = 0x0000_0001, component = 0x0001_000d.
-    if (wasm_data.len >= 8 and std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.wasm_magic) {
+    if (wasm_data.len >= 8 and std.mem.readInt(u32, wasm_data[0..4], .little) == zamr.types.wasm_magic) {
         const version = std.mem.readInt(u32, wasm_data[4..8], .little);
-        if (version == wamr.types.component_version) {
+        if (version == zamr.types.component_version) {
             const run_options = component_run_options orelse blk: {
                 break :blk switch (cli_component_options.validate(
                     component_config_arena.allocator(),
@@ -569,10 +569,10 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
                     .exit_code => |code| return code,
                 };
             };
-            const env_list = try guest_environment.allocEntries(wamr.wasi_cli_adapter.EnvVar, allocator);
+            const env_list = try guest_environment.allocEntries(zamr.wasi_cli_adapter.EnvVar, allocator);
             defer allocator.free(env_list);
             // #644 / #680 / #854: resolve the AOT precompiled-cores
-            // manifest (shared with `wamr serve`). The `ComponentCoresSource`'s
+            // manifest (shared with `zamr serve`). The `ComponentCoresSource`'s
             // lifetime must outlive `runComponent` because its parsed modules,
             // shared code mappings, or in-memory `.cwasm` buffers are borrowed
             // by the `PrecompiledCore` slice handed to the instance loader.
@@ -593,7 +593,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         }
     }
 
-    if (comptime wamr.config.interp and !wamr.config.aot) {
+    if (comptime zamr.config.interp and !zamr.config.aot) {
         return runInterpreterCore(
             init.io,
             allocator,
@@ -610,7 +610,7 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
     }
 
     // Plain core wasm.
-    if (comptime wamr.config.jit) {
+    if (comptime zamr.config.jit) {
         _ = sandbox.aotFuelBudget() catch {
             std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
             return 2;
@@ -619,15 +619,15 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
             const rc = cli_invoke.validateCoreWasm(allocator, wasm_data, spec);
             if (rc != 0) return rc;
         }
-        const requested_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map);
-        const tier: wamr.component_aot_compile.JitTier = if (sandbox.fuel != null) .ssa else requested_tier;
-        const compiled = wamr.cwasm_cache.compileCoreWasm(allocator, cache_session.handle(), wasm_data, .{
-            .jobs = wamr.parallel.defaultJobs(),
+        const requested_tier = zamr.component_jit_tiering.jitTierFromEnv(init.environ_map);
+        const tier: zamr.component_aot_compile.JitTier = if (sandbox.fuel != null) .ssa else requested_tier;
+        const compiled = zamr.cwasm_cache.compileCoreWasm(allocator, cache_session.handle(), wasm_data, .{
+            .jobs = zamr.parallel.defaultJobs(),
             .fuel_points = sandbox.fuel != null,
             .cancel_points = sandbox.timeout_ms != null,
             .jit_tier = tier,
-            .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
-            .osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map),
+            .tier1_threshold = zamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
+            .osr = zamr.component_jit_tiering.osrModeFromEnv(init.environ_map),
         }) catch |err| {
             std.debug.print("Error: JIT compile of {s} failed: {s}\n", .{ path, @errorName(err) });
             return 1;
@@ -649,30 +649,30 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, run_args: []cons
         );
     }
 
-    // The `wamr` runtime doesn't embed the AOT compiler by default
-    // (#680) — users must precompile with `wamrc compile` (or use
-    // `wamrc run` for one-shot test execution), unless this binary was
+    // The `zamr` runtime doesn't embed the AOT compiler by default
+    // (#680) — users must precompile with `zamrc compile` (or use
+    // `zamrc run` for one-shot test execution), unless this binary was
     // built with `-Djit=true` for in-process JIT support (#852/#853).
     _ = aot_supported;
     std.debug.print(
-        "Error: '{s}' is a plain core wasm module and the `wamr` runtime is AOT-only (#644)\n" ++
+        "Error: '{s}' is a plain core wasm module and the `zamr` runtime is AOT-only (#644)\n" ++
             "       without an embedded compiler (#680).\n" ++
-            "  Run `wamrc compile {s}` to produce a `.cwasm`, then `wamr run <output>.cwasm`, or\n" ++
-            "  run `wamrc run {s} [-- args...]` to compile and execute in one step, or\n" ++
-            "  rebuild `wamr` with `-Djit=true` for in-process compile+run (#852).\n",
+            "  Run `zamrc compile {s}` to produce a `.cwasm`, then `zamr run <output>.cwasm`, or\n" ++
+            "  run `zamrc run {s} [-- args...]` to compile and execute in one step, or\n" ++
+            "  rebuild `zamr` with `-Djit=true` for in-process compile+run (#852).\n",
         .{ path, path, path },
     );
     return 2;
 }
 
-/// `wamr serve <component.wasm> [options]` (#845): serve a
+/// `zamr serve <component.wasm> [options]` (#845): serve a
 /// `wasi:http/incoming-handler` component as a long-lived HTTP server.
 /// Mirrors `wasmtime serve`:
 ///   * `--addr <ip:port>` bind address (default `127.0.0.1:8080`).
 ///   * `--addr 127.0.0.1:0` binds a kernel-assigned ephemeral port and
 ///     prints the resolved address to stdout (for test drivers).
 ///   * `--tls-cert` / `--tls-key` / `--tls-pem` terminate HTTPS.
-/// AOT-only like `run`: the component needs a `wamrc compile-component`
+/// AOT-only like `run`: the component needs a `zamrc compile-component`
 /// manifest (explicit `--precompiled-manifest` or sibling
 /// `<input>.cwasm.json`).
 fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []const []const u8) !u8 {
@@ -689,7 +689,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     // the accept loop (`serveLoadedHttpComponent` → `armHttpShutdown`), at
     // which point the pending signal is delivered and shuts the server
     // down cleanly. No-op on Windows.
-    wamr.wasi_cli_adapter.blockHttpShutdownSignals();
+    zamr.wasi_cli_adapter.blockHttpShutdownSignals();
     var wasm_path: ?[]const u8 = null;
     var wasm_args: std.ArrayListUnmanaged([]const u8) = .empty;
     defer wasm_args.deinit(allocator);
@@ -701,8 +701,8 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     var tls_cert_path: ?[]const u8 = null;
     var tls_key_path: ?[]const u8 = null;
     var tls_pem_path: ?[]const u8 = null;
-    var log_level: ?wamr.wasi_cli_adapter.WasiLogLevel = null;
-    var log_format: ?wamr.wasi_cli_adapter.WasiLogFormat = null;
+    var log_level: ?zamr.wasi_cli_adapter.WasiLogLevel = null;
+    var log_format: ?zamr.wasi_cli_adapter.WasiLogFormat = null;
     var precompiled_manifest: ?[]const u8 = null;
     var sandbox: cli_sandbox.SandboxFlags = .{};
     var cache_flags: cli_cache.CacheFlags = .{};
@@ -817,7 +817,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                     }
                     break :blk serve_args[i];
                 } else arg["--log-level=".len..];
-                log_level = wamr.wasi_cli_adapter.WasiLogLevel.fromString(spec) orelse {
+                log_level = zamr.wasi_cli_adapter.WasiLogLevel.fromString(spec) orelse {
                     std.debug.print(
                         "error: --log-level value '{s}' is not one of trace|debug|info|warn|error|critical\n",
                         .{spec},
@@ -833,7 +833,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                     }
                     break :blk serve_args[i];
                 } else arg["--log-format=".len..];
-                log_format = wamr.wasi_cli_adapter.WasiLogFormat.fromName(spec) orelse {
+                log_format = zamr.wasi_cli_adapter.WasiLogFormat.fromName(spec) orelse {
                     std.debug.print(
                         "error: --log-format value '{s}' is not one of text|json\n",
                         .{spec},
@@ -848,7 +848,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                 const spec = if (std.mem.eql(u8, arg, "--precompiled-manifest")) blk: {
                     i += 1;
                     if (i >= serve_args.len) {
-                        std.debug.print("error: --precompiled-manifest requires a path to a wamrc compile-component manifest\n", .{});
+                        std.debug.print("error: --precompiled-manifest requires a path to a zamrc compile-component manifest\n", .{});
                         return 2;
                     }
                     break :blk serve_args[i];
@@ -859,11 +859,11 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
                 }
                 precompiled_manifest = spec;
             } else if (std.mem.eql(u8, arg, "--trace-aot-wasi")) {
-                wamr.aot_host_bridge.trace_enabled = true;
+                zamr.aot_host_bridge.trace_enabled = true;
             } else if (std.mem.eql(u8, arg, "--")) {
                 past_options = true;
             } else {
-                std.debug.print("error: unknown option '{s}' — try `wamr serve help`\n", .{arg});
+                std.debug.print("error: unknown option '{s}' — try `zamr serve help`\n", .{arg});
                 return 2;
             }
         } else if (wasm_path == null) {
@@ -879,7 +879,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     if (cache_session.handleClear(wasm_path != null)) |rc| return rc;
 
     const path = wasm_path orelse {
-        std.debug.print("error: missing component file — usage: wamr serve [options] <component.wasm>\n", .{});
+        std.debug.print("error: missing component file — usage: zamr serve [options] <component.wasm>\n", .{});
         return 2;
     };
     var guest_environment = try cli_guest_env.build(allocator, init.environ_map, env_flags);
@@ -901,7 +901,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     var input = cli_run_input.open(io, cwd, path, allocator, .{
         .hash_regular = shouldHashComponentInput(io, allocator, path, precompiled_manifest),
     }) catch |err| {
-        wamr.utils.read_file.dieReadFileError(path, err);
+        zamr.utils.read_file.dieReadFileError(path, err);
     };
     defer input.deinit(allocator);
     const component_digest: ?[32]u8 = switch (input) {
@@ -910,7 +910,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     };
     const wasm_data: []const u8 = switch (input) {
         .loaded => {
-            std.debug.print("Error: `wamr serve` requires a wasi:http/incoming-handler component, not an AOT core module (use `wamr run`).\n", .{});
+            std.debug.print("Error: `zamr serve` requires a wasi:http/incoming-handler component, not an AOT core module (use `zamr run`).\n", .{});
             return 2;
         },
         .bytes => |bytes| bytes.data,
@@ -918,29 +918,29 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     // `serve` is component-only. Reject AOT core images and plain core
     // wasm with a pointer at `run` (matches the proxy-vs-command split).
-    if (wasm_data.len >= 4 and std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.aot_magic) {
-        std.debug.print("Error: `wamr serve` requires a wasi:http/incoming-handler component, not an AOT core module (use `wamr run`).\n", .{});
+    if (wasm_data.len >= 4 and std.mem.readInt(u32, wasm_data[0..4], .little) == zamr.types.aot_magic) {
+        std.debug.print("Error: `zamr serve` requires a wasi:http/incoming-handler component, not an AOT core module (use `zamr run`).\n", .{});
         return 2;
     }
     const is_component = wasm_data.len >= 8 and
-        std.mem.readInt(u32, wasm_data[0..4], .little) == wamr.types.wasm_magic and
-        std.mem.readInt(u32, wasm_data[4..8], .little) == wamr.types.component_version;
+        std.mem.readInt(u32, wasm_data[0..4], .little) == zamr.types.wasm_magic and
+        std.mem.readInt(u32, wasm_data[4..8], .little) == zamr.types.component_version;
     if (!is_component) {
-        std.debug.print("Error: `wamr serve` requires a wasi:http/incoming-handler component (got a non-component wasm). See `wamr serve help`.\n", .{});
+        std.debug.print("Error: `zamr serve` requires a wasi:http/incoming-handler component (got a non-component wasm). See `zamr serve help`.\n", .{});
         return 2;
     }
 
-    const env_list = try guest_environment.allocEntries(wamr.wasi_cli_adapter.EnvVar, allocator);
+    const env_list = try guest_environment.allocEntries(zamr.wasi_cli_adapter.EnvVar, allocator);
     defer allocator.free(env_list);
 
-    // `--log-level` wins over `WAMR_LOG_LEVEL` (consulted only when the
+    // `--log-level` wins over `ZAMR_LOG_LEVEL` (consulted only when the
     // flag is absent). (#583 B5)
-    const effective_log_level: ?wamr.wasi_cli_adapter.WasiLogLevel = log_level orelse blk: {
-        const raw = init.environ_map.get("WAMR_LOG_LEVEL") orelse break :blk null;
+    const effective_log_level: ?zamr.wasi_cli_adapter.WasiLogLevel = log_level orelse blk: {
+        const raw = init.environ_map.get("ZAMR_LOG_LEVEL") orelse break :blk null;
         if (raw.len == 0) break :blk null;
-        const parsed = wamr.wasi_cli_adapter.WasiLogLevel.fromString(raw) orelse {
+        const parsed = zamr.wasi_cli_adapter.WasiLogLevel.fromString(raw) orelse {
             std.debug.print(
-                "warning: WAMR_LOG_LEVEL='{s}' is not one of trace|debug|info|warn|error|critical; ignoring\n",
+                "warning: ZAMR_LOG_LEVEL='{s}' is not one of trace|debug|info|warn|error|critical; ignoring\n",
                 .{raw},
             );
             break :blk null;
@@ -949,8 +949,8 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
     };
     const effective_log_format = resolveLogFormat(log_format, init.environ_map) catch {
         std.debug.print(
-            "error: WAMR_LOG_FORMAT='{s}' is not one of text|json\n",
-            .{init.environ_map.get("WAMR_LOG_FORMAT") orelse ""},
+            "error: ZAMR_LOG_FORMAT='{s}' is not one of text|json\n",
+            .{init.environ_map.get("ZAMR_LOG_FORMAT") orelse ""},
         );
         return 1;
     };
@@ -969,15 +969,15 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, serve_args: []
 
     // Load + parse the TLS cert + key at startup, so a missing file /
     // malformed PEM surfaces before `bind`.
-    var tls_config: ?wamr.wasi_cli_adapter.HttpsTlsConfig = null;
+    var tls_config: ?zamr.wasi_cli_adapter.HttpsTlsConfig = null;
     if (tls_pem_path) |p| {
-        tls_config = wamr.wasi_cli_adapter.HttpsTlsConfig.loadFromCombinedPath(allocator, p) catch |err| {
+        tls_config = zamr.wasi_cli_adapter.HttpsTlsConfig.loadFromCombinedPath(allocator, p) catch |err| {
             std.debug.print("Error: --tls-pem '{s}': {s}\n", .{ p, tlsLoadErrorMessage(err) });
             return 2;
         };
     } else if (tls_cert_path) |cp| {
         const kp = tls_key_path.?;
-        tls_config = wamr.wasi_cli_adapter.HttpsTlsConfig.loadFromPaths(allocator, cp, kp) catch |err| {
+        tls_config = zamr.wasi_cli_adapter.HttpsTlsConfig.loadFromPaths(allocator, cp, kp) catch |err| {
             std.debug.print("Error: --tls-cert '{s}' / --tls-key '{s}': {s}\n", .{ cp, kp, tlsLoadErrorMessage(err) });
             return 2;
         };
@@ -1006,24 +1006,24 @@ fn parseMapDir(spec: []const u8) !MapDir {
 /// (#889), so callers downstream of `loadComponentManifestOrPrint`
 /// consume backend options rather than raw slices alone.
 const ComponentCoresSource = union(enum) {
-    manifest: wamr.component_aot.LoadedManifest,
-    in_memory: wamr.component_aot_compile.InMemoryPrecompiled,
+    manifest: zamr.component_aot.LoadedManifest,
+    in_memory: zamr.component_aot_compile.InMemoryPrecompiled,
 
-    fn precompiledCores(self: *const ComponentCoresSource) []const wamr.component_core_backend.PrecompiledCore {
+    fn precompiledCores(self: *const ComponentCoresSource) []const zamr.component_core_backend.PrecompiledCore {
         return switch (self.*) {
             .manifest => |*m| m.precompiledCores(),
             .in_memory => |*im| im.precompiledCores(),
         };
     }
 
-    fn instantiationOptions(self: *ComponentCoresSource) wamr.component_core_backend.Options {
+    fn instantiationOptions(self: *ComponentCoresSource) zamr.component_core_backend.Options {
         return switch (self.*) {
             .manifest => |*m| .{ .precompiled_cores = m.precompiledCores() },
             .in_memory => |*im| im.instantiationOptions(),
         };
     }
 
-    fn parsedComponent(self: *const ComponentCoresSource) ?*const wamr.component_types.Component {
+    fn parsedComponent(self: *const ComponentCoresSource) ?*const zamr.component_types.Component {
         return switch (self.*) {
             .manifest => |*manifest| manifest.parsedComponent(),
             .in_memory => null,
@@ -1039,9 +1039,9 @@ const ComponentCoresSource = union(enum) {
 };
 
 /// Resolve the AOT precompiled-cores manifest for a component, shared by
-/// `wamr run` and `wamr serve` (#644 / #680 / #845).
+/// `zamr run` and `zamr serve` (#644 / #680 / #845).
 ///
-/// The `wamr` CLI is AOT-only and the runtime no longer embeds the
+/// The `zamr` CLI is AOT-only and the runtime no longer embeds the
 /// compiler, so every component core must be available as a precompiled
 /// `.cwasm` or instantiation fails hard — unless this binary was built
 /// with `-Djit=true` (#852), in which case the last resolution step
@@ -1057,7 +1057,7 @@ const ComponentCoresSource = union(enum) {
 ///   * neither found, `-Djit=true`: in-process JIT compile (#854) — no
 ///     manifest, no `.cwasm` files, zero filesystem I/O.
 ///   * neither found, default build: hard error directing the user at
-///     `wamrc`.
+///     `zamrc`.
 ///
 /// On success returns 0 and sets `out_source`. On failure prints a
 /// diagnostic and returns a non-zero exit code; `out_source` may still
@@ -1071,7 +1071,7 @@ fn shouldHashComponentInput(
     precompiled_manifest: ?[]const u8,
 ) bool {
     if (precompiled_manifest != null) return true;
-    const sibling = wamr.component_aot.defaultManifestPathFor(allocator, path) catch return false;
+    const sibling = zamr.component_aot.defaultManifestPathFor(allocator, path) catch return false;
     defer allocator.free(sibling);
     const cwd = std.Io.Dir.cwd();
     var file = cwd.openFile(io, sibling, .{}) catch return false;
@@ -1092,7 +1092,7 @@ fn loadComponentManifestOrPrint(
     out_source: *?ComponentCoresSource,
 ) u8 {
     if (precompiled_manifest) |mp| {
-        const loaded = wamr.component_aot.loadManifestWithDigest(allocator, mp, wasm_data, component_digest) catch |err| {
+        const loaded = zamr.component_aot.loadManifestWithDigest(allocator, mp, wasm_data, component_digest) catch |err| {
             std.debug.print("Error: --precompiled-manifest '{s}': {s}\n", .{ mp, cli_precompiled_component.errorMessage(err) });
             return 2;
         };
@@ -1100,8 +1100,8 @@ fn loadComponentManifestOrPrint(
     } else {
         // Auto-probe `<input>.cwasm.json`. Without an embedded compiler
         // the absence of a sibling manifest is fatal — direct the user
-        // at `wamrc`.
-        const sibling = wamr.component_aot.defaultManifestPathFor(allocator, path) catch return 1;
+        // at `zamrc`.
+        const sibling = zamr.component_aot.defaultManifestPathFor(allocator, path) catch return 1;
         defer allocator.free(sibling);
         const io_probe = init.io;
         const cwd_probe = std.Io.Dir.cwd();
@@ -1111,15 +1111,15 @@ fn loadComponentManifestOrPrint(
             break :blk true;
         };
         if (!exists) {
-            if (comptime wamr.config.jit) {
-                const in_mem = wamr.component_aot_compile.precompileComponentInMemoryCached(allocator, wasm_data, .{
-                    .jobs = wamr.parallel.defaultJobs(),
-                    .jit_tier = wamr.component_jit_tiering.jitTierFromEnv(init.environ_map),
-                    .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
-                    .osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map),
+            if (comptime zamr.config.jit) {
+                const in_mem = zamr.component_aot_compile.precompileComponentInMemoryCached(allocator, wasm_data, .{
+                    .jobs = zamr.parallel.defaultJobs(),
+                    .jit_tier = zamr.component_jit_tiering.jitTierFromEnv(init.environ_map),
+                    .tier1_threshold = zamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map),
+                    .osr = zamr.component_jit_tiering.osrModeFromEnv(init.environ_map),
                     // Deferred code attaches to one instance only, and a server
                     // replaces its instance after a trap.
-                    .lazy_jit = (comptime wamr.config.lazy_jit and builtin.cpu.arch == .x86_64) and !std.mem.eql(u8, verb, "serve"),
+                    .lazy_jit = (comptime zamr.config.lazy_jit and builtin.cpu.arch == .x86_64) and !std.mem.eql(u8, verb, "serve"),
                     .fuel_points = sandbox.fuel != null,
                     .cancel_points = sandbox.timeout_ms != null,
                 }, cache_session.handle()) catch |err| {
@@ -1129,23 +1129,23 @@ fn loadComponentManifestOrPrint(
                 out_source.* = .{ .in_memory = in_mem };
                 cache_session.reportComponent(path, in_mem.cache_stats);
                 const n = out_source.*.?.precompiledCores().len;
-                if (wamr.component_core_backend.debugAotEnabled())
-                    std.debug.print("wamr: JIT-compiled {d} core{s} for {s} (in-process, no disk artifact)\n", .{ n, if (n == 1) @as([]const u8, "") else "s", path });
+                if (zamr.component_core_backend.debugAotEnabled())
+                    std.debug.print("zamr: JIT-compiled {d} core{s} for {s} (in-process, no disk artifact)\n", .{ n, if (n == 1) @as([]const u8, "") else "s", path });
             } else {
                 std.debug.print(
-                    "Error: no AOT manifest found for '{s}'. The `wamr` runtime no longer embeds the compiler (#680).\n" ++
-                        "  Run `wamrc compile-component {s}` to produce '{s}', or\n" ++
-                        "  run `wamrc {s} {s}` to compile and serve/execute in one step, or\n" ++
-                        "  rebuild `wamr` with `-Djit=true` for in-process compile+run (#852/#854).\n",
+                    "Error: no AOT manifest found for '{s}'. The `zamr` runtime no longer embeds the compiler (#680).\n" ++
+                        "  Run `zamrc compile-component {s}` to produce '{s}', or\n" ++
+                        "  run `zamrc {s} {s}` to compile and serve/execute in one step, or\n" ++
+                        "  rebuild `zamr` with `-Djit=true` for in-process compile+run (#852/#854).\n",
                     .{ path, path, sibling, verb, path },
                 );
                 return 2;
             }
         } else {
-            const loaded = wamr.component_aot.loadManifestWithDigest(allocator, sibling, wasm_data, component_digest) catch |err| {
+            const loaded = zamr.component_aot.loadManifestWithDigest(allocator, sibling, wasm_data, component_digest) catch |err| {
                 std.debug.print(
                     "Error: AOT manifest at '{s}' is stale or invalid: {s}.\n" ++
-                        "  Rebuild it with `wamrc compile-component {s}` or run `wamrc {s} {s}`.\n",
+                        "  Rebuild it with `zamrc compile-component {s}` or run `zamrc {s} {s}`.\n",
                     .{ sibling, cli_precompiled_component.errorMessage(err), path, verb, path },
                 );
                 return 2;
@@ -1164,20 +1164,20 @@ fn loadComponentManifestOrPrint(
 
 fn runComponent(
     data: []const u8,
-    parsed_component: ?*const wamr.component_types.Component,
+    parsed_component: ?*const zamr.component_types.Component,
     allocator: std.mem.Allocator,
     wasm_path: []const u8,
     wasm_args: []const []const u8,
-    env_vars: []const wamr.wasi_cli_adapter.EnvVar,
+    env_vars: []const zamr.wasi_cli_adapter.EnvVar,
     map_dirs: []const MapDir,
     allow_net_cidrs: []const []const u8,
-    log_level: ?wamr.wasi_cli_adapter.WasiLogLevel,
-    log_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
-    config_store: []const wamr.wasi_cli_adapter.ConfigEntry,
+    log_level: ?zamr.wasi_cli_adapter.WasiLogLevel,
+    log_format: ?zamr.wasi_cli_adapter.WasiLogFormat,
+    config_store: []const zamr.wasi_cli_adapter.ConfigEntry,
     keyvalue_store_path: ?[]const u8,
-    component_core_opts: wamr.component_core_backend.Options,
+    component_core_opts: zamr.component_core_backend.Options,
 ) u8 {
-    const adapter_mod = wamr.wasi_cli_adapter;
+    const adapter_mod = zamr.wasi_cli_adapter;
     // Wire the adapter's stdio directly to the host process's
     // STDIN/STDOUT/STDERR so output streams live (no end-of-run
     // flush) and stdin reads from the user's terminal / piped
@@ -1215,7 +1215,7 @@ fn runComponent(
         };
     }
 
-    // `--log-level=<name>` / `WAMR_LOG_LEVEL=<name>` host-side
+    // `--log-level=<name>` / `ZAMR_LOG_LEVEL=<name>` host-side
     // `wasi:logging/logging.log` severity filter (#583 B5). Default
     // (`null` here) leaves the adapter at `.trace`, which admits
     // every level — matches the README "verbose by default" stance.
@@ -1267,8 +1267,8 @@ fn runComponent(
     // a component loaded here and its instance get memory that goes back to the
     // system as a whole when the run ends, as an arena did (PR #449). Unlike an
     // arena, it uses what the instance frees again: a program that calls for a
-    // long time does not grow, as `wamr serve` does not since #1233.
-    const memory = wamr.component_instance_memory.Memory.create(allocator) catch return 1;
+    // long time does not grow, as `zamr serve` does not since #1233.
+    const memory = zamr.component_instance_memory.Memory.create(allocator) catch return 1;
     defer memory.destroy();
 
     var instantiation_opts = component_core_opts;
@@ -1290,12 +1290,12 @@ fn runComponent(
             error.LinkFailed => adapter_mod.LinkFailure.print(adapter.link_failure),
             error.LoadFailed => std.debug.print("Error: failed to load component\n", .{}),
             error.AotImportUnresolvable => std.debug.print(
-                "Error: AOT cannot run this component yet. The `wamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). " ++
+                "Error: AOT cannot run this component yet. The `zamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). " ++
                     "Use the library API directly to run on the interpreter (issue #644).\n",
                 .{},
             ),
             error.InstantiateFailed => std.debug.print(
-                "Error: failed to instantiate component (the `wamr` CLI runs all components through the AOT runtime; see issue #644)\n",
+                "Error: failed to instantiate component (the `zamr` CLI runs all components through the AOT runtime; see issue #644)\n",
                 .{},
             ),
             error.StartTrapped => std.debug.print(
@@ -1305,11 +1305,11 @@ fn runComponent(
             error.FuelExhausted => std.debug.print("error: fuel exhausted\n", .{}),
             error.ExecutionTimedOut => std.debug.print("error: execution timed out\n", .{}),
             error.UnsupportedFuelArtifact => {
-                std.debug.print("error: --fuel requires JIT mode or a bundle compiled with `wamrc compile-component --fuel-points`\n", .{});
+                std.debug.print("error: --fuel requires JIT mode or a bundle compiled with `zamrc compile-component --fuel-points`\n", .{});
                 return 2;
             },
             error.UnsupportedTimeoutArtifact => {
-                std.debug.print("error: --timeout requires JIT mode or a bundle compiled with `wamrc compile-component --cancel-points`\n", .{});
+                std.debug.print("error: --timeout requires JIT mode or a bundle compiled with `zamrc compile-component --cancel-points`\n", .{});
                 return 2;
             },
             error.MemoryLimitExceeded => std.debug.print("error: memory limit exceeded\n", .{}),
@@ -1335,21 +1335,21 @@ fn runComponent(
 
 fn runHttpComponent(
     data: []const u8,
-    parsed_component: ?*const wamr.component_types.Component,
+    parsed_component: ?*const zamr.component_types.Component,
     allocator: std.mem.Allocator,
     wasm_path: []const u8,
     wasm_args: []const []const u8,
-    env_vars: []const wamr.wasi_cli_adapter.EnvVar,
+    env_vars: []const zamr.wasi_cli_adapter.EnvVar,
     allow_net_cidrs: []const []const u8,
     listen_address: std.Io.net.IpAddress,
-    log_level: ?wamr.wasi_cli_adapter.WasiLogLevel,
-    log_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
-    tls_config: ?*wamr.wasi_cli_adapter.HttpsTlsConfig,
-    component_core_opts: wamr.component_core_backend.Options,
+    log_level: ?zamr.wasi_cli_adapter.WasiLogLevel,
+    log_format: ?zamr.wasi_cli_adapter.WasiLogFormat,
+    tls_config: ?*zamr.wasi_cli_adapter.HttpsTlsConfig,
+    component_core_opts: zamr.component_core_backend.Options,
     request_fuel: ?u32,
     request_timeout_ms: ?u64,
 ) u8 {
-    const adapter_mod = wamr.wasi_cli_adapter;
+    const adapter_mod = zamr.wasi_cli_adapter;
     var adapter = adapter_mod.WasiCliAdapter.init(allocator);
     defer adapter.deinit();
     adapter.setTraceCalls(wasi_cli_adapter_trace_enabled);
@@ -1408,16 +1408,16 @@ fn runHttpComponent(
             error.AcceptFailed => std.debug.print("Error: failed to accept HTTP connection\n", .{}),
             error.LoadFailed => std.debug.print("Error: failed to load component\n", .{}),
             error.AotImportUnresolvable => std.debug.print(
-                "Error: AOT cannot run this component yet. The `wamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). " ++
+                "Error: AOT cannot run this component yet. The `zamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). " ++
                     "Use the library API directly to run on the interpreter (issue #644).\n",
                 .{},
             ),
             error.UnsupportedFuelArtifact => {
-                std.debug.print("error: --fuel requires JIT mode or a bundle compiled with `wamrc compile-component --fuel-points`\n", .{});
+                std.debug.print("error: --fuel requires JIT mode or a bundle compiled with `zamrc compile-component --fuel-points`\n", .{});
                 return 2;
             },
             error.UnsupportedTimeoutArtifact => {
-                std.debug.print("error: --timeout requires JIT mode or a bundle compiled with `wamrc compile-component --cancel-points`\n", .{});
+                std.debug.print("error: --timeout requires JIT mode or a bundle compiled with `zamrc compile-component --cancel-points`\n", .{});
                 return 2;
             },
             error.FuelExhausted => std.debug.print("error: fuel exhausted\n", .{}),
@@ -1437,7 +1437,7 @@ fn runHttpComponent(
 
 const InterpreterImportOwner = struct {
     allocator: std.mem.Allocator,
-    memories: []*wamr.types.MemoryInstance = &.{},
+    memories: []*zamr.types.MemoryInstance = &.{},
 
     fn deinit(self: *InterpreterImportOwner) void {
         for (self.memories) |memory| memory.release(self.allocator);
@@ -1446,10 +1446,10 @@ const InterpreterImportOwner = struct {
     }
 };
 
-fn importsWasiThreadSpawn(module: *const wamr.types.WasmModule) bool {
+fn importsWasiThreadSpawn(module: *const zamr.types.WasmModule) bool {
     for (module.imports) |import| {
         if (import.kind == .function and
-            wamr.config.threads_feature.isThreadSpawnImport(
+            zamr.config.threads_feature.isThreadSpawnImport(
                 import.module_name,
                 import.field_name,
             ))
@@ -1461,7 +1461,7 @@ fn importsWasiThreadSpawn(module: *const wamr.types.WasmModule) bool {
 }
 
 fn createInterpreterMemoryImports(
-    module: *const wamr.types.WasmModule,
+    module: *const zamr.types.WasmModule,
     allocator: std.mem.Allocator,
     max_memory_pages: ?u32,
 ) !InterpreterImportOwner {
@@ -1469,7 +1469,7 @@ fn createInterpreterMemoryImports(
     if (module.import_memory_count == 0) return owner;
 
     owner.memories = try allocator.alloc(
-        *wamr.types.MemoryInstance,
+        *zamr.types.MemoryInstance,
         module.import_memory_count,
     );
     var initialized: usize = 0;
@@ -1488,7 +1488,7 @@ fn createInterpreterMemoryImports(
             if (effective_type.limits.min > cap) return error.MemoryLimitExceeded;
             if (effective_type.limits.max) |max| effective_type.limits.max = @min(max, @as(u64, cap));
         }
-        owner.memories[initialized] = try wamr.types.MemoryInstance.createShared(
+        owner.memories[initialized] = try zamr.types.MemoryInstance.createShared(
             effective_type,
             allocator,
         );
@@ -1515,8 +1515,8 @@ const ThreadGroupEnd = struct {
 /// only safe completion is to end the host process with the winning status;
 /// that is precisely `proc_exit` semantics.
 fn endThreadGroup(
-    manager: *wamr.thread_manager.ThreadManager,
-    ctx: *wamr.WasiProcessState,
+    manager: *zamr.thread_manager.ThreadManager,
+    ctx: *zamr.WasiProcessState,
 ) ThreadGroupEnd {
     const winner = ctx.terminalOutcome() orelse {
         const summary = manager.shutdownWithSummary();
@@ -1527,7 +1527,7 @@ fn endThreadGroup(
         .trap => 1,
     };
     const summary = manager.terminateAndJoin(
-        wamr.thread_manager.default_termination_timeout_ns,
+        zamr.thread_manager.default_termination_timeout_ns,
     );
     if (summary.timed_out) {
         std.debug.print(
@@ -1555,7 +1555,7 @@ fn runInterpreterCore(
     var module_arena = std.heap.ArenaAllocator.init(allocator);
     defer module_arena.deinit();
 
-    const module = wamr.loader.load(wasm_data, module_arena.allocator()) catch |err| {
+    const module = zamr.loader.load(wasm_data, module_arena.allocator()) catch |err| {
         std.debug.print("Error: failed to load core module: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1582,7 +1582,7 @@ fn runInterpreterCore(
     argv.append(allocator, wasm_path) catch return 1;
     for (wasm_args) |arg| argv.append(allocator, arg) catch return 1;
 
-    const wasi_ctx = wamr.WasiProcessState.init(allocator, io) catch |err| {
+    const wasi_ctx = zamr.WasiProcessState.init(allocator, io) catch |err| {
         std.debug.print("Error: failed to create WASI process state: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1600,26 +1600,26 @@ fn runInterpreterCore(
         };
     }
 
-    const import_ctx: ?wamr.instance.ImportContext =
+    const import_ctx: ?zamr.instance.ImportContext =
         if (memory_imports.memories.len == 0)
             null
         else
             .{ .memories = memory_imports.memories };
-    const module_inst = wamr.instance.instantiateWithOptions(&module, allocator, .{
+    const module_inst = zamr.instance.instantiateWithOptions(&module, allocator, .{
         .import_ctx = import_ctx,
         .defer_start = true,
         .defer_segments = true,
         .max_memory_pages = sandbox.maxMemoryPages(),
         .max_table_elements = sandbox.max_table_elements,
-    }) catch |err| return cli_imports.reportFailure(err, wamr.instance.firstNotLinked(&module, memory_imports.memories.len > 0));
-    defer wamr.instance.destroy(module_inst);
-    if (wamr.instance.firstUnresolvedImport(module_inst)) |unresolved| return cli_imports.reportUnresolved(unresolved);
-    wamr.instance.applyActiveSegments(module_inst) catch |err| return cli_imports.reportFailure(err, null);
+    }) catch |err| return cli_imports.reportFailure(err, zamr.instance.firstNotLinked(&module, memory_imports.memories.len > 0));
+    defer zamr.instance.destroy(module_inst);
+    if (zamr.instance.firstUnresolvedImport(module_inst)) |unresolved| return cli_imports.reportUnresolved(unresolved);
+    zamr.instance.applyActiveSegments(module_inst) catch |err| return cli_imports.reportFailure(err, null);
     module_inst.attachProcessState(wasi_ctx.processStateRef());
 
-    var manager = wamr.thread_manager.ThreadManager.init(allocator);
+    var manager = zamr.thread_manager.ThreadManager.init(allocator);
     defer manager.deinit();
-    const manager_enabled = wamr.config.lib_wasi_threads and
+    const manager_enabled = zamr.config.lib_wasi_threads and
         uses_wasi_threads and
         benchmark_wasi_thread_manager_enabled;
     if (manager_enabled) {
@@ -1640,7 +1640,7 @@ fn runInterpreterCore(
         };
     }
 
-    const active_manager: ?*wamr.thread_manager.ThreadManager = if (manager_enabled) &manager else null;
+    const active_manager: ?*zamr.thread_manager.ThreadManager = if (manager_enabled) &manager else null;
     var cancel_flag = std.atomic.Value(u32).init(0);
     var remaining_fuel: u64 = sandbox.interpFuelBudget();
     const cancel_ptr: ?*const std.atomic.Value(u32) = if (sandbox.timeout_ms != null) &cancel_flag else null;
@@ -1676,7 +1676,7 @@ fn runInterpreterCore(
         return rc;
     }
 
-    wamr.instance.runStartFunctionWithOptions(module_inst, .{
+    zamr.instance.runStartFunctionWithOptions(module_inst, .{
         .fuel = remaining_fuel,
         .cancel_flag = cancel_ptr,
         .remaining_fuel_out = &remaining_fuel,
@@ -1719,7 +1719,7 @@ fn runInterpreterCore(
         return 1;
     }
 
-    const env = wamr.exec_env.ExecEnv.create(module_inst, stack_size, allocator) catch |err| {
+    const env = zamr.exec_env.ExecEnv.create(module_inst, stack_size, allocator) catch |err| {
         if (manager_enabled) _ = manager.shutdownWithSummary();
         std.debug.print("Error: failed to create execution environment: {s}\n", .{@errorName(err)});
         return 1;
@@ -1727,7 +1727,7 @@ fn runInterpreterCore(
     defer env.destroy();
 
     var execution_error: ?anyerror = null;
-    wamr.interp.executeFunctionWithOptions(env, start_func.index, .{
+    zamr.interp.executeFunctionWithOptions(env, start_func.index, .{
         .fuel = remaining_fuel,
         .cancel_flag = cancel_ptr,
         .remaining_fuel_out = &remaining_fuel,
@@ -1783,7 +1783,7 @@ fn runInterpreterCore(
 fn runAot(
     io: std.Io,
     allocator: std.mem.Allocator,
-    source: wamr.aot_file_loader.Source,
+    source: zamr.aot_file_loader.Source,
     wasm_args: []const []const u8,
     guest_env: []const []const u8,
     host_env: *const std.process.Environ.Map,
@@ -1816,7 +1816,7 @@ fn runAot(
 fn runAotReal(
     io: std.Io,
     allocator: std.mem.Allocator,
-    source: wamr.aot_file_loader.Source,
+    source: zamr.aot_file_loader.Source,
     wasm_args: []const []const u8,
     guest_env: []const []const u8,
     host_env: *const std.process.Environ.Map,
@@ -1826,13 +1826,13 @@ fn runAotReal(
     invoke_spec: ?cli_invoke.InvokeSpec,
     jit_tier_wasm: ?[]const u8,
 ) u8 {
-    const aot_runtime = wamr.aot_runtime;
+    const aot_runtime = zamr.aot_runtime;
 
     // 1. Build the WasiCtx (args, env, preopens). Same lifetime model
     // as runComponent: borrows strings from caller-owned slices. This
     // mirrors the pre-#680 in-process `runCoreAot` setup so the AOT
     // host-bridge WASI adapters can resolve `vmctx.wasi_ctx`.
-    var ctx = wamr.WasiCtx.init(allocator, io) catch |err| {
+    var ctx = zamr.WasiCtx.init(allocator, io) catch |err| {
         std.debug.print("Error: failed to init WASI ctx: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1858,7 +1858,7 @@ fn runAotReal(
     // 2. Load + instantiate the AOT image.
     var resolved = source.resolve(allocator) catch |err| {
         if (err == error.InvalidVersion)
-            std.debug.print("Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of wamrc\n", .{ wamr.types.aot_version, wamr.types.aot_indexed_memory_version })
+            std.debug.print("Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of zamrc\n", .{ zamr.types.aot_version, zamr.types.aot_indexed_memory_version })
         else
             std.debug.print("Error: failed to load AOT module: {}\n", .{err});
         return 1;
@@ -1874,7 +1874,7 @@ fn runAotReal(
         return 2;
     }
     if (aot_fuel != null and !aot_module.isFuelMetered()) {
-        std.debug.print("error: --fuel requires JIT mode, interpreter mode, or a .cwasm compiled with `wamrc compile --fuel-points`\n", .{});
+        std.debug.print("error: --fuel requires JIT mode, interpreter mode, or a .cwasm compiled with `zamrc compile --fuel-points`\n", .{});
         return 2;
     }
     if (aot_fuel == null and aot_module.isNativeFuelProfile()) {
@@ -1882,7 +1882,7 @@ fn runAotReal(
         return 2;
     }
     if (sandbox.timeout_ms != null and !aot_module.hasCancelPoints()) {
-        std.debug.print("error: --timeout requires JIT mode, interpreter mode, or a .cwasm compiled with `wamrc compile --cancel-points`\n", .{});
+        std.debug.print("error: --timeout requires JIT mode, interpreter mode, or a .cwasm compiled with `zamrc compile --cancel-points`\n", .{});
         return 2;
     }
 
@@ -1910,11 +1910,11 @@ fn runAotReal(
         std.debug.print("Error: failed to {s}: {}\n", .{ if (out_of_bounds) "instantiate AOT module" else "map code as executable", err });
         return 1;
     };
-    if (comptime wamr.config.jit) {
+    if (comptime zamr.config.jit) {
         if (jit_tier_wasm) |raw_wasm| {
-            wamr.component_jit_tiering.attachTiering(aot_inst, raw_wasm, .{
-                .tier1_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(host_env),
-                .osr = wamr.component_jit_tiering.osrModeFromEnv(host_env),
+            zamr.component_jit_tiering.attachTiering(aot_inst, raw_wasm, .{
+                .tier1_threshold = zamr.component_jit_tiering.tier1ThresholdFromEnv(host_env),
+                .osr = zamr.component_jit_tiering.osrModeFromEnv(host_env),
                 .borrow_wasm_bytes = true,
             }, allocator) catch |err| {
                 std.debug.print("Error: failed to attach tiered JIT: {s}\n", .{@errorName(err)});
@@ -1925,10 +1925,10 @@ fn runAotReal(
 
     // 3. Retain the process-scoped WASI state on the AOT execution context.
     aot_inst.attachProcessState(ctx.processStateRef());
-    var manager = wamr.thread_manager.ThreadManager.init(allocator);
+    var manager = zamr.thread_manager.ThreadManager.init(allocator);
     defer manager.deinit();
     const manager_enabled =
-        wamr.config.lib_wasi_threads and
+        zamr.config.lib_wasi_threads and
         aot_runtime.usesWasiThreads(aot_module) and
         benchmark_wasi_thread_manager_enabled;
     if (manager_enabled) {
@@ -1948,7 +1948,7 @@ fn runAotReal(
         };
     }
 
-    const active_manager: ?*wamr.thread_manager.ThreadManager = if (manager_enabled) &manager else null;
+    const active_manager: ?*zamr.thread_manager.ThreadManager = if (manager_enabled) &manager else null;
     var aot_cancel_flag = std.atomic.Value(u32).init(0);
     const aot_cancel_ptr: ?*const std.atomic.Value(u32) = if (sandbox.timeout_ms != null) &aot_cancel_flag else null;
     ctx.setSandboxCancelFlag(aot_cancel_ptr);
@@ -2008,7 +2008,7 @@ fn runAotReal(
         return 1;
     };
 
-    var results_buf: [0]wamr.aot_runtime.ScalarResult = .{};
+    var results_buf: [0]zamr.aot_runtime.ScalarResult = .{};
     var call_error: ?aot_runtime.ScalarCallError = null;
     _ = aot_runtime.callFuncScalar(
         aot_inst,
@@ -2065,7 +2065,7 @@ fn writeStdout(io: std.Io, text: []const u8) void {
     stdout_file.writeStreamingAll(io, text) catch {};
 }
 
-fn tlsLoadErrorMessage(err: wamr.wasi_cli_adapter.HttpsTlsConfig.LoadError) []const u8 {
+fn tlsLoadErrorMessage(err: zamr.wasi_cli_adapter.HttpsTlsConfig.LoadError) []const u8 {
     return switch (err) {
         error.TlsCertFileNotFound => "certificate file not found",
         error.TlsKeyFileNotFound => "private-key file not found",
@@ -2080,9 +2080,9 @@ fn tlsLoadErrorMessage(err: wamr.wasi_cli_adapter.HttpsTlsConfig.LoadError) []co
 }
 
 const top_usage =
-    \\wamr - WebAssembly Micro Runtime
+    \\zamr - WebAssembly runtime
     \\
-    \\Usage: wamr <subcommand> [args...]
+    \\Usage: zamr <subcommand> [args...]
     \\
     \\Subcommands:
     \\  run       Run a .wasm or .cwasm file
@@ -2090,7 +2090,7 @@ const top_usage =
     \\  version   Print version and exit
     \\  help      Print this help
     \\
-    \\Run `wamr <subcommand> help` to show help for a specific subcommand.
+    \\Run `zamr <subcommand> help` to show help for a specific subcommand.
     \\
 ;
 
@@ -2118,17 +2118,17 @@ const run_usage_options =
     \\  --log-level NAME         For components: filter `wasi:logging` calls
     \\                           below NAME. One of trace|debug|info|warn|
     \\                           error|critical (default: trace = admit all).
-    \\                           Falls back to the WAMR_LOG_LEVEL env var
+    \\                           Falls back to the ZAMR_LOG_LEVEL env var
     \\                           when this flag is absent.
     \\  --log-format NAME        For components: format `wasi:logging` records
     \\                           as `text` (`[wasi_guest] [<level>] [<context>]
     \\                           <message>`) or single-line `json` NDJSON
     \\                           (default: text). Falls back to the
-    \\                           WAMR_LOG_FORMAT env var when absent.
+    \\                           ZAMR_LOG_FORMAT env var when absent.
     \\  --config-store PATH      For components: load layered `wasi:config/store`
     \\                           values from a JSON file with a flat
     \\                           {"key":"value",...} object. Combined with
-    \\                           env vars matching `WAMR_CONFIG_<KEY>=<value>`
+    \\                           env vars matching `ZAMR_CONFIG_<KEY>=<value>`
     \\                           (key lower-cased, prefix stripped). File
     \\                           overrides env when a key is set by both.
     \\  --keyvalue-store PATH    For components: back the `wasi:keyvalue`
@@ -2139,53 +2139,53 @@ const run_usage_options =
     \\                           Omit to keep the default in-memory store.
     \\  --precompiled-manifest PATH
     \\                           For components: load AOT-compiled cores by
-    \\                           reading a `wamrc compile-component` manifest
+    \\                           reading a `zamrc compile-component` manifest
     \\                           sidecar (`<stem>.cwasm.json`). Per-core
     \\                           `.cwasm` files resolve relative to the
-    \\                           manifest's directory. When omitted, `wamr
+    \\                           manifest's directory. When omitted, `zamr
     \\                           run` auto-detects a sibling
     \\                           `<input>.cwasm.json`.
     \\
     \\To serve a wasi:http/incoming-handler component over HTTP, use
-    \\`wamr serve` instead (see `wamr serve help`).
+    \\`zamr serve` instead (see `zamr serve help`).
     \\
 ;
 
-// #855: `wamr run help` describes the behavior of *this specific binary*,
-// which is a comptime-known build (`wamr.config.jit`) — so rather than
+// #855: `zamr run help` describes the behavior of *this specific binary*,
+// which is a comptime-known build (`zamr.config.jit`) — so rather than
 // one generic paragraph hedging over both configurations, `run_usage` is
 // comptime-selected between two accurate intros. See README.md's "JIT
 // mode" section for the side-by-side comparison of both build flavors.
 const run_usage_intro_aot_only =
-    \\Usage: wamr run [options] <file.wasm|file.cwasm> [args...]
+    \\Usage: zamr run [options] <file.wasm|file.cwasm> [args...]
     \\
-    \\This `wamr` binary is AOT-only (no `-Djit` build support compiled
+    \\This `zamr` binary is AOT-only (no `-Djit` build support compiled
     \\in; issue #644):
     \\  * `.cwasm`/`.aot` core modules (magic `\0aot`) run via the AOT
     \\    runtime directly.
     \\  * Component-model `.wasm` files run via AOT cores loaded from a
-    \\    `wamrc compile-component` manifest (see --precompiled-manifest
+    \\    `zamrc compile-component` manifest (see --precompiled-manifest
     \\    below). Components without a manifest fail with a clear error.
     \\  * Plain core wasm modules are not supported — pre-compile to
-    \\    `.cwasm`/`.aot` first with `wamrc compile`, or use `wamrc run`
+    \\    `.cwasm`/`.aot` first with `zamrc compile`, or use `zamrc run`
     \\    to compile and execute in one step.
     \\
-    \\For a `wasmtime run`-style one-shot experience (`wamr run foo.wasm`
-    \\compiles and executes in one process, no `wamrc` step, no `.cwasm`
-    \\artifact), rebuild `wamr` with `-Djit=true` (issue #852).
+    \\For a `wasmtime run`-style one-shot experience (`zamr run foo.wasm`
+    \\compiles and executes in one process, no `zamrc` step, no `.cwasm`
+    \\artifact), rebuild `zamr` with `-Djit=true` (issue #852).
     \\
     \\
 ;
 
 const run_usage_intro_jit =
-    \\Usage: wamr run [options] <file.wasm|file.cwasm> [args...]
+    \\Usage: zamr run [options] <file.wasm|file.cwasm> [args...]
     \\
-    \\This `wamr` binary was built with in-process JIT support
+    \\This `zamr` binary was built with in-process JIT support
     \\(`-Djit=true`; issues #852-#854):
     \\  * Plain core `.wasm` modules are compiled in memory and executed
-    \\    in this same process — no `.cwasm` file is written, no `wamrc`
+    \\    in this same process — no `.cwasm` file is written, no `zamrc`
     \\    subprocess is spawned.
-    \\  * Component-model `.wasm` files: a sibling `wamrc compile-component`
+    \\  * Component-model `.wasm` files: a sibling `zamrc compile-component`
     \\    manifest (or an explicit --precompiled-manifest below) is used
     \\    when present; otherwise every core module is JIT-compiled in
     \\    memory and instantiated directly — same zero-disk-artifact
@@ -2197,9 +2197,9 @@ const run_usage_intro_jit =
 ;
 
 const run_usage_intro_interpreter =
-    \\Usage: wamr run [options] <file.wasm> [args...]
+    \\Usage: zamr run [options] <file.wasm> [args...]
     \\
-    \\This `wamr` binary is an interpreter-only build:
+    \\This `zamr` binary is an interpreter-only build:
     \\  * Plain core `.wasm` modules execute directly.
     \\  * `-Dlib_wasi_threads=true` enables the production Preview-1
     \\    `wasi.thread-spawn` binding with one shared process/thread group.
@@ -2208,9 +2208,9 @@ const run_usage_intro_interpreter =
     \\
 ;
 
-const run_usage = if (wamr.config.interp and !wamr.config.aot)
+const run_usage = if (zamr.config.interp and !zamr.config.aot)
     run_usage_intro_interpreter ++ run_usage_options
-else if (wamr.config.jit)
+else if (zamr.config.jit)
     run_usage_intro_jit ++ run_usage_options
 else
     run_usage_intro_aot_only ++ run_usage_options;
@@ -2235,10 +2235,10 @@ const serve_usage_options =
     \\  --log-level NAME         Filter `wasi:logging` calls below NAME. One
     \\                           of trace|debug|info|warn|error|critical
     \\                           (default: trace = admit all). Falls back to
-    \\                           the WAMR_LOG_LEVEL env var when absent.
+    \\                           the ZAMR_LOG_LEVEL env var when absent.
     \\  --log-format NAME        Format `wasi:logging` records as `text` or
     \\                           single-line `json` NDJSON (default: text).
-    \\                           Falls back to the WAMR_LOG_FORMAT env var
+    \\                           Falls back to the ZAMR_LOG_FORMAT env var
     \\                           when absent.
     \\  --tls-cert PATH          PEM-encoded certificate chain (leaf first).
     \\                           Terminates HTTPS on each connection. Requires
@@ -2249,7 +2249,7 @@ const serve_usage_options =
     \\                           chain and private key. Mutually exclusive
     \\                           with --tls-cert / --tls-key.
     \\  --precompiled-manifest PATH
-    \\                           Load AOT-compiled cores from a `wamrc
+    \\                           Load AOT-compiled cores from a `zamrc
     \\                           compile-component` manifest sidecar
     \\                           (`<stem>.cwasm.json`). When omitted, a
     \\                           sibling `<input>.cwasm.json` is auto-detected.
@@ -2257,27 +2257,27 @@ const serve_usage_options =
 ;
 
 const serve_usage_intro_aot_only =
-    \\Usage: wamr serve [options] <component.wasm>
+    \\Usage: zamr serve [options] <component.wasm>
     \\
     \\Serve a `wasi:http/incoming-handler` component as a long-lived HTTP
     \\server (the proxy world), aligned with `wasmtime serve`. This
-    \\`wamr` binary is AOT-only (no `-Djit` build support compiled in):
-    \\the component needs a `wamrc compile-component` manifest (an
+    \\`zamr` binary is AOT-only (no `-Djit` build support compiled in):
+    \\the component needs a `zamrc compile-component` manifest (an
     \\explicit --precompiled-manifest or a sibling `<input>.cwasm.json`).
-    \\Use `wamrc serve <component.wasm>` to precompile-if-stale and serve
-    \\in one step, or rebuild `wamr` with `-Djit=true` (issue #852) to
+    \\Use `zamrc serve <component.wasm>` to precompile-if-stale and serve
+    \\in one step, or rebuild `zamr` with `-Djit=true` (issue #852) to
     \\serve directly without a manifest.
     \\
     \\
 ;
 
 const serve_usage_intro_jit =
-    \\Usage: wamr serve [options] <component.wasm>
+    \\Usage: zamr serve [options] <component.wasm>
     \\
     \\Serve a `wasi:http/incoming-handler` component as a long-lived HTTP
     \\server (the proxy world), aligned with `wasmtime serve`. This
-    \\`wamr` binary was built with in-process JIT support (`-Djit=true`;
-    \\issue #854): a sibling `wamrc compile-component` manifest (or an
+    \\`zamr` binary was built with in-process JIT support (`-Djit=true`;
+    \\issue #854): a sibling `zamrc compile-component` manifest (or an
     \\explicit --precompiled-manifest below) is used when present;
     \\otherwise every core module is JIT-compiled in memory and served
     \\directly — no manifest, no `.cwasm` files written to disk.
@@ -2291,17 +2291,17 @@ const serve_usage_intro_jit =
     \\
 ;
 
-const serve_usage = if (wamr.config.jit) serve_usage_intro_jit ++ serve_usage_options else serve_usage_intro_aot_only ++ serve_usage_options;
+const serve_usage = if (zamr.config.jit) serve_usage_intro_jit ++ serve_usage_options else serve_usage_intro_aot_only ++ serve_usage_options;
 
 const version_usage =
-    \\Usage: wamr version
+    \\Usage: zamr version
     \\
-    \\Print the wamr version and exit.
+    \\Print the zamr version and exit.
     \\
 ;
 
 const help_usage =
-    \\Usage: wamr help
+    \\Usage: zamr help
     \\
     \\Print top-level help and exit.
     \\
@@ -2318,24 +2318,24 @@ fn runHelp(io: std.Io, args: []const []const u8) u8 {
 
 // #852: proves `-Djit=true` actually threads through to a real, reachable
 // reference to the in-process compiler from `main.zig`'s module graph —
-// not just a config plumbing exercise. `wamr.config.jit` is a comptime-known
+// not just a config plumbing exercise. `zamr.config.jit` is a comptime-known
 // build option, so under the default `-Djit=false` build Zig's comptime
 // branch elimination drops everything below the early return, and this
 // test (like the rest of `zig build test`'s output) never links
-// `component_aot_compile` into the *production* `wamr`/`wamrc` executables
+// `component_aot_compile` into the *production* `zamr`/`zamrc` executables
 // either way — those are built from a separate, test-free module (see
 // `exe_module` vs `exe_test_module` in build.zig). Full end-to-end
-// `wamr run foo.wasm` in-process compile+execute CLI wiring is #853/#854;
+// `zamr run foo.wasm` in-process compile+execute CLI wiring is #853/#854;
 // this only proves the flag is live.
 test "config.jit gates in-process compiler reachability from main.zig (#852)" {
-    if (!wamr.config.jit) return error.SkipZigTest;
+    if (!zamr.config.jit) return error.SkipZigTest;
 
     // Minimal valid core wasm module: magic + version, no sections.
     const empty_core_wasm = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(std.testing.allocator, &empty_core_wasm, .{});
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(std.testing.allocator, &empty_core_wasm, .{});
     defer std.testing.allocator.free(cwasm);
     try std.testing.expect(cwasm.len >= 8);
-    try std.testing.expectEqual(@as(u32, wamr.emit_aot.aot_magic), std.mem.readInt(u32, cwasm[0..4], .little));
+    try std.testing.expectEqual(@as(u32, zamr.emit_aot.aot_magic), std.mem.readInt(u32, cwasm[0..4], .little));
 }
 
 test {
@@ -2369,27 +2369,27 @@ test "parseMapDir rejects missing separator" {
 }
 
 test "version line second whitespace token is the version (parsable by wasi-testsuite adapter)" {
-    // The upstream `wasi-testsuite` Python adapter calls `wamr version` and
+    // The upstream `wasi-testsuite` Python adapter calls `zamr version` and
     // parses with `result.stdout.splitlines()[0].split(" ")[1]`. Mirror that
     // logic exactly here so any change to the version output that breaks
     // adapter parsing fails this test.
-    const line = "wamr " ++ wamr.version.string ++ "\n";
+    const line = "zamr " ++ zamr.version.string ++ "\n";
     const newline = std.mem.indexOfScalar(u8, line, '\n').?;
     const first_line = line[0..newline];
     var it = std.mem.splitScalar(u8, first_line, ' ');
-    _ = it.next().?; // "wamr"
+    _ = it.next().?; // "zamr"
     const version_token = it.next().?;
-    try std.testing.expectEqualStrings(wamr.version.string, version_token);
+    try std.testing.expectEqualStrings(zamr.version.string, version_token);
 }
 
-test "loadComponentConfigStore: env-only picks up WAMR_CONFIG_* with lowercase keys (#583 B6)" {
+test "loadComponentConfigStore: env-only picks up ZAMR_CONFIG_* with lowercase keys (#583 B6)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var env_map = std.process.Environ.Map.init(arena.allocator());
-    try env_map.put("WAMR_CONFIG_FOO", "bar");
-    try env_map.put("WAMR_CONFIG_API_KEY", "s3cr3t");
+    try env_map.put("ZAMR_CONFIG_FOO", "bar");
+    try env_map.put("ZAMR_CONFIG_API_KEY", "s3cr3t");
     try env_map.put("PATH", "/usr/bin"); // not prefixed → ignored
-    try env_map.put("WAMR_CONFIG_", "empty-key"); // empty tail → skipped
+    try env_map.put("ZAMR_CONFIG_", "empty-key"); // empty tail → skipped
 
     const entries = try loadComponentConfigStore(arena.allocator(), &env_map, null);
     try std.testing.expectEqual(@as(usize, 2), entries.len);
@@ -2444,8 +2444,8 @@ test "loadComponentConfigStore: file overrides env on duplicate key (#583 B6)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var env_map = std.process.Environ.Map.init(arena.allocator());
-    try env_map.put("WAMR_CONFIG_PORT", "9999"); // env layer
-    try env_map.put("WAMR_CONFIG_HOST", "localhost"); // env-only, survives
+    try env_map.put("ZAMR_CONFIG_PORT", "9999"); // env layer
+    try env_map.put("ZAMR_CONFIG_HOST", "localhost"); // env-only, survives
 
     const cwd = std.Io.Dir.cwd();
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -2541,26 +2541,26 @@ test "tlsLoadErrorMessage covers every load-error arm (#583 follow-up / #609)" {
     ));
 }
 
-test "resolveLogFormat: CLI flag wins over WAMR_LOG_FORMAT and invalid env fails (#972 E5)" {
+test "resolveLogFormat: CLI flag wins over ZAMR_LOG_FORMAT and invalid env fails (#972 E5)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var env_map = std.process.Environ.Map.init(arena.allocator());
 
     // Default unset -> null (adapter stays at .text).
-    try std.testing.expectEqual(@as(?wamr.wasi_cli_adapter.WasiLogFormat, null), try resolveLogFormat(null, &env_map));
+    try std.testing.expectEqual(@as(?zamr.wasi_cli_adapter.WasiLogFormat, null), try resolveLogFormat(null, &env_map));
 
     // Env fallback -> .json / .text (case-insensitive).
-    try env_map.put("WAMR_LOG_FORMAT", "JSON");
-    try std.testing.expectEqual(@as(?wamr.wasi_cli_adapter.WasiLogFormat, .json), try resolveLogFormat(null, &env_map));
+    try env_map.put("ZAMR_LOG_FORMAT", "JSON");
+    try std.testing.expectEqual(@as(?zamr.wasi_cli_adapter.WasiLogFormat, .json), try resolveLogFormat(null, &env_map));
 
-    // CLI flag overrides WAMR_LOG_FORMAT.
-    try std.testing.expectEqual(@as(?wamr.wasi_cli_adapter.WasiLogFormat, .text), try resolveLogFormat(.text, &env_map));
+    // CLI flag overrides ZAMR_LOG_FORMAT.
+    try std.testing.expectEqual(@as(?zamr.wasi_cli_adapter.WasiLogFormat, .text), try resolveLogFormat(.text, &env_map));
 
-    // Invalid WAMR_LOG_FORMAT returns error.InvalidLogFormat when CLI flag is absent,
+    // Invalid ZAMR_LOG_FORMAT returns error.InvalidLogFormat when CLI flag is absent,
     // but CLI flag still wins when explicitly provided.
-    try env_map.put("WAMR_LOG_FORMAT", "yaml");
+    try env_map.put("ZAMR_LOG_FORMAT", "yaml");
     try std.testing.expectError(error.InvalidLogFormat, resolveLogFormat(null, &env_map));
-    try std.testing.expectEqual(@as(?wamr.wasi_cli_adapter.WasiLogFormat, .json), try resolveLogFormat(.json, &env_map));
+    try std.testing.expectEqual(@as(?zamr.wasi_cli_adapter.WasiLogFormat, .json), try resolveLogFormat(.json, &env_map));
 
     // Invalid CLI --log-format returns exit code 1.
     try std.testing.expectEqual(@as(u8, 1), try runRun(undefined, std.testing.allocator, &.{ "--log-format=yaml", "dummy.wasm" }));

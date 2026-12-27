@@ -19,12 +19,12 @@
 //! returns 42.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 
-const core_types = wamr.types;
-const aot_loader_mod = wamr.aot_loader;
-const aot_runtime_mod = wamr.aot_runtime;
+const core_types = zamr.types;
+const aot_loader_mod = zamr.aot_loader;
+const aot_runtime_mod = zamr.aot_runtime;
 
 const FILLER_COUNT: u32 = 256;
 const TARGET_LOCAL_IDX: u32 = FILLER_COUNT; // local funcidx 256 — first one past the old 256-entry cap

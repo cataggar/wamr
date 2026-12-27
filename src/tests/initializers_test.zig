@@ -1,12 +1,12 @@
-//! Initial values of globals, memories and tables of modules compiled the way `wamrc` and components
+//! Initial values of globals, memories and tables of modules compiled the way `zamrc` and components
 //! do it. The spec tests build their modules in `aot_harness.zig` and compute these values there.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
-const types = wamr.types;
+const types = zamr.types;
 const aot_harness = @import("aot_harness.zig");
-const compile = wamr.component_aot_compile;
+const compile = zamr.component_aot_compile;
 const allocator = std.testing.allocator;
 
 /// Caller owns the result.
@@ -18,8 +18,8 @@ fn assemble(wat: []const u8) ![]u8 {
 }
 
 const Instance = struct {
-    module: wamr.aot_loader.AotModule,
-    inst: *wamr.aot_runtime.AotInstance,
+    module: zamr.aot_loader.AotModule,
+    inst: *zamr.aot_runtime.AotInstance,
 
     /// `imported` is the value of the only imported global, if there is one.
     fn init(self: *Instance, wat: []const u8, imported: ?types.Value) !void {
@@ -35,22 +35,22 @@ const Instance = struct {
         defer allocator.free(wasm);
         const cwasm = try compile.compileCoreWasm(allocator, wasm, .{});
         defer allocator.free(cwasm);
-        self.module = try wamr.aot_loader.load(cwasm, allocator);
-        errdefer wamr.aot_loader.unload(&self.module, allocator);
-        self.inst = try wamr.aot_runtime.instantiateWithOverrides(&self.module, allocator, &.{}, &.{}, globals, &.{}, &.{});
-        errdefer wamr.aot_runtime.destroy(self.inst);
-        try wamr.aot_runtime.mapCodeExecutable(self.inst);
+        self.module = try zamr.aot_loader.load(cwasm, allocator);
+        errdefer zamr.aot_loader.unload(&self.module, allocator);
+        self.inst = try zamr.aot_runtime.instantiateWithOverrides(&self.module, allocator, &.{}, &.{}, globals, &.{}, &.{});
+        errdefer zamr.aot_runtime.destroy(self.inst);
+        try zamr.aot_runtime.mapCodeExecutable(self.inst);
     }
 
     fn deinit(self: *Instance) void {
-        wamr.aot_runtime.destroy(self.inst);
-        wamr.aot_loader.unload(&self.module, allocator);
+        zamr.aot_runtime.destroy(self.inst);
+        zamr.aot_loader.unload(&self.module, allocator);
     }
 
     fn call(self: *Instance, arg: i32) !i32 {
-        const index = wamr.aot_runtime.findExportFunc(self.inst, "run") orelse return error.TestFailed;
-        var results: [1]wamr.aot_runtime.ScalarResult = undefined;
-        return (try wamr.aot_runtime.callFuncScalar(self.inst, index, &.{.i32}, &.{.i32}, &.{.{ .i32 = arg }}, &results))[0].i32;
+        const index = zamr.aot_runtime.findExportFunc(self.inst, "run") orelse return error.TestFailed;
+        var results: [1]zamr.aot_runtime.ScalarResult = undefined;
+        return (try zamr.aot_runtime.callFuncScalar(self.inst, index, &.{.i32}, &.{.i32}, &.{.{ .i32 = arg }}, &results))[0].i32;
     }
 };
 
@@ -245,12 +245,12 @@ test "initializers of the wrong type are refused" {
 fn instantiateCores(
     arena: std.mem.Allocator,
     sources: []const struct { wat: []const u8, compiled: bool = true },
-    lazy_jit_attach: ?wamr.component_core_backend.LazyJitAttachHook,
-) !*wamr.component_instance.ComponentInstance {
-    const component_types = wamr.component_types;
+    lazy_jit_attach: ?zamr.component_core_backend.LazyJitAttachHook,
+) !*zamr.component_instance.ComponentInstance {
+    const component_types = zamr.component_types;
     const modules = try arena.alloc(component_types.CoreModule, sources.len);
     const instances = try arena.alloc(component_types.CoreInstanceExpr, sources.len);
-    var compiled: std.ArrayList(wamr.component_instance.PrecompiledCore) = .empty;
+    var compiled: std.ArrayList(zamr.component_instance.PrecompiledCore) = .empty;
     for (sources, modules, instances, 0..) |source, *module, *instance, i| {
         var parsed = try zabt.text.Parser.parseModule(arena, source.wat);
         module.* = .{ .data = try zabt.binary.writer.writeModule(arena, &parsed) };
@@ -276,7 +276,7 @@ fn instantiateCores(
         .imports = &.{},
         .exports = &.{},
     };
-    return wamr.component_instance.instantiateWithOptions(component, allocator, .{
+    return zamr.component_instance.instantiateWithOptions(component, allocator, .{
         .precompiled_cores = compiled.items,
         .lazy_jit_attach = lazy_jit_attach,
     });
@@ -294,10 +294,10 @@ const core_imports =
     \\(func $f (result i32) (i32.const 13)) (elem (i32.const 0) func $f)
 ;
 
-fn callCompiledCore(inst: *wamr.aot_runtime.AotInstance) !i32 {
-    const index = wamr.aot_runtime.findExportFunc(inst, "call") orelse return error.TestFailed;
-    var results: [1]wamr.aot_runtime.ScalarResult = undefined;
-    return (try wamr.aot_runtime.callFuncScalar(inst, index, &.{}, &.{.i32}, &.{}, &results))[0].i32;
+fn callCompiledCore(inst: *zamr.aot_runtime.AotInstance) !i32 {
+    const index = zamr.aot_runtime.findExportFunc(inst, "call") orelse return error.TestFailed;
+    var results: [1]zamr.aot_runtime.ScalarResult = undefined;
+    return (try zamr.aot_runtime.callFuncScalar(inst, index, &.{}, &.{.i32}, &.{}, &results))[0].i32;
 }
 
 test "elements of a core instance that failed can be called" {
@@ -328,9 +328,9 @@ test "elements of a core instance that failed can be called" {
 
         // The interpreter does not call compiled functions, but says so.
         const interpreted = instance.core_instances[2].module_inst orelse return error.TestFailed;
-        const env = try wamr.exec_env.ExecEnv.create(interpreted, 1024, allocator);
+        const env = try zamr.exec_env.ExecEnv.create(interpreted, 1024, allocator);
         defer env.destroy();
-        try std.testing.expectError(error.IndirectCallTypeMismatch, wamr.interp.executeFunction(env, 0));
+        try std.testing.expectError(error.IndirectCallTypeMismatch, zamr.interp.executeFunction(env, 0));
 
         // Only the start function of the complete instance runs.
         try instance.linkImports(.empty);
@@ -358,7 +358,7 @@ test "a start function that traps runs once" {
 
 test "nothing is written before the interpreter takes over" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
-    const core_backend = wamr.component_core_backend;
+    const core_backend = zamr.component_core_backend;
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     var context: u8 = 0;
@@ -370,7 +370,7 @@ test "nothing is written before the interpreter takes over" {
         \\  (func $start (global.set $n (i32.add (global.get $n) (i32.const 1)))) (start $start))
         },
     }, .{ .ctx = &context, .attach_fn = struct {
-        fn attach(_: *anyopaque, core: *const core_backend.PrecompiledCore, _: *wamr.aot_runtime.AotInstance, _: std.mem.Allocator) core_backend.LazyJitAttachError!?core_backend.LazyJitHandle {
+        fn attach(_: *anyopaque, core: *const core_backend.PrecompiledCore, _: *zamr.aot_runtime.AotInstance, _: std.mem.Allocator) core_backend.LazyJitAttachError!?core_backend.LazyJitHandle {
             return if (core.module_idx == 1) error.LazyJitSidecarUnavailable else null;
         }
     }.attach });
@@ -467,8 +467,8 @@ test "damaged compiled modules are refused without leaks" {
     const cwasm = try compile.compileCoreWasm(allocator, wasm, .{});
     defer allocator.free(cwasm);
     for (0..cwasm.len) |len| {
-        const module = wamr.aot_loader.load(cwasm[0..len], allocator) catch continue;
-        wamr.aot_loader.unload(&module, allocator);
+        const module = zamr.aot_loader.load(cwasm[0..len], allocator) catch continue;
+        zamr.aot_loader.unload(&module, allocator);
     }
     const changed = try allocator.dupe(u8, cwasm);
     defer allocator.free(changed);
@@ -476,8 +476,8 @@ test "damaged compiled modules are refused without leaks" {
         defer byte.* = original;
         for ([_]u8{ 1, 2, 0x80, 0xff }) |bits| {
             byte.* = original ^ bits;
-            const module = wamr.aot_loader.load(changed, allocator) catch continue;
-            wamr.aot_loader.unload(&module, allocator);
+            const module = zamr.aot_loader.load(changed, allocator) catch continue;
+            zamr.aot_loader.unload(&module, allocator);
         }
     }
     // Larger counts than there are bytes.
@@ -486,6 +486,6 @@ test "damaged compiled modules are refused without leaks" {
         var file: [20]u8 = undefined;
         for ([_]u32{ types.aot_magic, types.aot_version, section, 4, std.math.maxInt(u32) }, 0..) |word, i|
             std.mem.writeInt(u32, file[4 * i ..][0..4], word, .little);
-        try std.testing.expectError(error.UnexpectedEnd, wamr.aot_loader.load(&file, limited.allocator()));
+        try std.testing.expectError(error.UnexpectedEnd, zamr.aot_loader.load(&file, limited.allocator()));
     }
 }

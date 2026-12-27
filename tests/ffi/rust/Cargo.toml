@@ -1,5 +1,5 @@
 [package]
-name = "wamr-c-api-smoke"
+name = "zamr-c-api-smoke"
 version = "0.1.0"
 edition = "2021"
 publish = false

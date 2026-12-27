@@ -1,25 +1,25 @@
-//! wamrc — WebAssembly AOT Compiler (Zig implementation)
+//! zamrc — WebAssembly AOT Compiler (Zig implementation)
 //!
 //! Compiles .wasm files to a `.cwasm` AOT-compiled binary using the
 //! Zig-native compiler backend.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
-const emit_aot = wamr.emit_aot;
-const x86_64_compile = wamr.x86_64_compile;
-const aarch64_compile = wamr.aarch64_compile;
-const passes = wamr.passes;
-const ir_print = wamr.ir_print;
-const ir = wamr.ir;
-const regalloc = wamr.regalloc;
-const codegen_cache = wamr.codegen_cache;
-const initializers = wamr.initializers;
+const zamr = @import("zamr");
+const emit_aot = zamr.emit_aot;
+const x86_64_compile = zamr.x86_64_compile;
+const aarch64_compile = zamr.aarch64_compile;
+const passes = zamr.passes;
+const ir_print = zamr.ir_print;
+const ir = zamr.ir;
+const regalloc = zamr.regalloc;
+const codegen_cache = zamr.codegen_cache;
+const initializers = zamr.initializers;
 
 const TargetArch = passes.TargetArch;
 
-// As in `wamr`: a debug build would print the debug log of the compiler on the stderr
-// that `wamrc run` and `wamrc serve` share with the program they start.
+// As in `zamr`: a debug build would print the debug log of the compiler on the stderr
+// that `zamrc run` and `zamrc serve` share with the program they start.
 pub const std_options: std.Options = .{ .log_level = .info };
 
 const verify_mod = @import("verify.zig");
@@ -27,7 +27,7 @@ const usage = @import("usage.zig");
 const jobs_option = @import("jobs_option.zig");
 const BlockCache = @import("block_cache.zig").BlockCache;
 // Bring the unit tests in `verify.zig` and `verify_args.zig` into the
-// `wamrc_unit_tests` test runner's reachable set. Without this they
+// `zamrc_unit_tests` test runner's reachable set. Without this they
 // would only execute if some non-test code path imported them — which
 // is true for `verify_mod` itself, but `verify_args` is reached only
 // transitively through it, so the test discovery sweep needs an
@@ -42,7 +42,7 @@ const Subcommand = enum { compile, compile_component, run, serve, verify, versio
 
 /// #392 step 3b-i diagnostic: log SSA-aware vs legacy (naive in-block phi)
 /// allocator spill counts for one phi-form function. Wired into the pass
-/// pipeline only when `WAMR_SSA_REGALLOC_MEASURE` is set. Errors and
+/// pipeline only when `ZAMR_SSA_REGALLOC_MEASURE` is set. Errors and
 /// phi-free functions are silently skipped.
 fn ssaSpillMeasure(func: *const ir.IrFunction, allocator: std.mem.Allocator) void {
     const delta = (regalloc.measurePhiSpillDelta(func, allocator) catch return) orelse return;
@@ -70,22 +70,22 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     // #761 / #743: stamp the process-global PassBisectSpec from
-    // WAMR_AOT_SKIP_PASS{,ES} / WAMR_AOT_PASSES_LIMIT. Both
+    // ZAMR_AOT_SKIP_PASS{,ES} / ZAMR_AOT_PASSES_LIMIT. Both
     // compile-paths (`runCompile`, `compileCoreWasm`) thread
-    // `wamr.aot_bisect.global` into `passes.RunOptions.bisect`.
+    // `zamr.aot_bisect.global` into `passes.RunOptions.bisect`.
     // Use the process arena so the spec storage (tens of bytes) is
     // reclaimed cleanly at exit without tripping the GPA leak
     // detector — the spec is borrowed by every `runPassesWithOptions`
-    // call for the lifetime of the wamrc invocation.
-    wamr.aot_bisect.parseFromEnv(init.environ_map, init.arena.allocator());
+    // call for the lifetime of the zamrc invocation.
+    zamr.aot_bisect.parseFromEnv(init.environ_map, init.arena.allocator());
 
     if (args.len < 2) {
-        std.debug.print("error: missing subcommand — try `wamrc help`\n", .{});
+        std.debug.print("error: missing subcommand — try `zamrc help`\n", .{});
         std.process.exit(1);
     }
 
     const subcmd = parseSubcommand(args[1]) orelse {
-        std.debug.print("error: unknown subcommand '{s}' — try `wamrc help`\n", .{args[1]});
+        std.debug.print("error: unknown subcommand '{s}' — try `zamrc help`\n", .{args[1]});
         std.process.exit(1);
     };
 
@@ -105,7 +105,7 @@ fn runVersion(io: std.Io, args: []const []const u8) !void {
         writeStdout(io, version_usage);
         return;
     }
-    writeStdout(io, "wamrc " ++ wamr.version.string ++ "\n");
+    writeStdout(io, "zamrc " ++ zamr.version.string ++ "\n");
 }
 
 fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
@@ -128,7 +128,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         else => .x86_64,
     };
     // #761 Phase 2: optional per-function codegen cache (sidecar file).
-    // When set, wamrc reads <cache_path> at start (if it exists) and
+    // When set, zamrc reads <cache_path> at start (if it exists) and
     // reuses cached per-function code for IR hashes that still match;
     // writes the (possibly-updated) cache back to <cache_path> at end.
     var cache_path: ?[]const u8 = null;
@@ -148,7 +148,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     // Default to `.after_each_pass` in safe builds (Debug / ReleaseSafe)
     // and `.off` in release builds, matching the cost-vs-diagnostic
     // tradeoff documented in #624. The user can override with
-    // `WAMR_AOT_VERIFY_IR`, `--verify-ir[=…]`, or `--no-verify-ir`.
+    // `ZAMR_AOT_VERIFY_IR`, `--verify-ir[=…]`, or `--no-verify-ir`.
     var verify_mode = verifyModeFromEnvOrDefault(init.environ_map);
 
     var i: usize = 0;
@@ -211,7 +211,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
         } else if (std.mem.startsWith(u8, a, "--cache=")) {
             cache_path = a["--cache=".len..];
         } else if (a.len > 0 and a[0] == '-') {
-            std.debug.print("error: unknown option '{s}' — try `wamrc compile help`\n", .{a});
+            std.debug.print("error: unknown option '{s}' — try `zamrc compile help`\n", .{a});
             std.process.exit(1);
         } else if (input_path == null) {
             input_path = a;
@@ -224,7 +224,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     if (dump_func_globs.items.len == 0) try dump_func_globs.append(dump_alloc, "*");
 
     const in_path = input_path orelse {
-        std.debug.print("error: missing input wasm file — usage: wamrc compile <input.wasm> [-o <output.cwasm>]\n", .{});
+        std.debug.print("error: missing input wasm file — usage: zamrc compile <input.wasm> [-o <output.cwasm>]\n", .{});
         std.process.exit(1);
     };
     var derived_out_path: ?[]u8 = null;
@@ -239,7 +239,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
     const wasm_data = cwd.readFileAlloc(io, in_path, allocator, @fromBackingInt(@intCast(64 * 1024 * 1024))) catch |err| {
-        wamr.utils.read_file.dieReadFileError(in_path, err);
+        zamr.utils.read_file.dieReadFileError(in_path, err);
     };
     defer allocator.free(wasm_data);
 
@@ -253,13 +253,13 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     // otherwise tear it down before returning to `main`. Scope all
     // loader allocations to an arena so they're freed in one shot when
     // this function returns, mirroring every other call site of
-    // `loader.load` in the repo (api/c_api.zig, api/wamr.zig,
+    // `loader.load` in the repo (api/c_api.zig, api/zamr.zig,
     // wast_runner, fuzz harnesses, runtime/interpreter/instance.zig,
     // component/instance.zig). Eliminates the DebugAllocator leak
-    // reports that `wamrc` emits at exit when invoked from build steps.
+    // reports that `zamrc` emits at exit when invoked from build steps.
     var module_arena = std.heap.ArenaAllocator.init(allocator);
     defer module_arena.deinit();
-    const module = wamr.loader.load(wasm_data, module_arena.allocator()) catch |err| {
+    const module = zamr.loader.load(wasm_data, module_arena.allocator()) catch |err| {
         std.debug.print("Error parsing wasm: {}\n", .{err});
         std.process.exit(1);
     };
@@ -269,7 +269,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     });
 
     // 3. Lower to IR
-    var ir_module = wamr.frontend.lowerModuleControlled(&module, allocator, null, jobs) catch |err| {
+    var ir_module = zamr.frontend.lowerModuleControlled(&module, allocator, null, jobs) catch |err| {
         std.debug.print("Error lowering to IR: {}\n", .{err});
         std.process.exit(1);
     };
@@ -277,7 +277,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     ir_module.spawns_threads = resolveCancelPoints(
         ir_module.spawns_threads,
         benchmark_disable_cancel_points,
-        wamr.config.benchmark_cancel_point_toggle,
+        zamr.config.benchmark_cancel_point_toggle,
     ) catch |err| {
         std.debug.print("error: {s}\n", .{switch (err) {
             error.BenchmarkToggleUnavailable => "--benchmark-disable-cancel-points requires " ++
@@ -294,7 +294,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             std.debug.print("error: unikraft-x86_64 requires --target=x86_64 and a SysV host compiler\n", .{});
             return error.UnsupportedNativeTarget;
         }
-        wamr.native_profile.validate(module, &ir_module) catch {
+        zamr.native_profile.validate(module, &ir_module) catch {
             std.debug.print("Error: the module uses something that --profile=unikraft-x86_64 does not support, such as an import that is not a function\n", .{});
             std.process.exit(1);
         };
@@ -359,19 +359,19 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
 
     // 4. Optimize IR (unless -O0)
     if (optimize) {
-        // #392 step 3b-i: when WAMR_SSA_REGALLOC_MEASURE is set, log, per phi
+        // #392 step 3b-i: when ZAMR_SSA_REGALLOC_MEASURE is set, log, per phi
         // function, the spill count of SSA-aware allocation vs the legacy
         // (naive in-block phi) interval model. Diagnostic only — no codegen
         // change.
         const ssa_spill_measure: ?*const fn (*const ir.IrFunction, std.mem.Allocator) void =
-            if (init.environ_map.get("WAMR_SSA_REGALLOC_MEASURE") != null) &ssaSpillMeasure else null;
+            if (init.environ_map.get("ZAMR_SSA_REGALLOC_MEASURE") != null) &ssaSpillMeasure else null;
         const run_opts: passes.RunOptions = .{
             .dump_hook = if (dumper.pass_names.len == 0) null else .{
                 .ctx = @ptrCast(&dumper),
                 .callback = Dumper.callback,
             },
             .verify_mode = verify_mode,
-            .bisect = wamr.aot_bisect.global,
+            .bisect = zamr.aot_bisect.global,
             .pass_timing = passes.passTimingOptionsFromEnv(init.environ_map),
             .analysis_timing = passes.analysisTimingOptionsFromEnv(init.environ_map),
             .tail_duplication = passes.tailDuplicationOptionsFromEnv(init.environ_map),
@@ -391,7 +391,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
                 error.StalePredecessor,
                 error.MissingPredecessor,
                 => {
-                    const f = wamr.ir_verifier.last_failure;
+                    const f = zamr.ir_verifier.last_failure;
                     var buf: [256]u8 = undefined;
                     var w = std.Io.Writer.fixed(&buf);
                     f.format(&w) catch {};
@@ -449,7 +449,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     const target_abi = codegen_cache.TargetAbi.forHost(target_arch);
     const indexed_memory = ir_module.usesIndexedMemory();
     const epoch_inputs: codegen_cache.ModuleEpochInputs = .{
-        .wamr_build_id = wamr.version.string,
+        .zamr_build_id = zamr.version.string,
         .target_arch = target_arch,
         .target_abi = target_abi,
         .import_count = ir_module.import_count,
@@ -468,7 +468,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     defer if (loaded_cache) |*c| c.deinit(allocator);
     if (cache_path) |cp| {
         loaded_cache = loadCacheCompat(io, allocator, cp, .{
-            .wamr_build_id = wamr.version.string,
+            .zamr_build_id = zamr.version.string,
             .target_arch = target_arch,
             .target_abi = target_abi,
             .module_epoch = module_epoch,
@@ -488,7 +488,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             emit_aot.aot_indexed_memory_version
         else
             emit_aot.aot_version;
-        frame_attribution.compiler_build_id = wamr.version.string;
+        frame_attribution.compiler_build_id = zamr.version.string;
     }
     const guard_page_bounds_elision = !native_profile and
         !ir_module.has_memory64 and
@@ -518,7 +518,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
             .enable_xreg_alloc = enable_aarch64_xreg_alloc,
             .codegen_timing = codegen_timing,
             .spill_metric = passes.spillMetricOptionsFromEnv(init.environ_map),
-            .allocator_trace_func10 = envFlagEnabled(init.environ_map, "WAMR_AOT_ALLOC_TRACE_FUNC10"),
+            .allocator_trace_func10 = envFlagEnabled(init.environ_map, "ZAMR_AOT_ALLOC_TRACE_FUNC10"),
             .frame_attribution = frame_attribution,
             .guard_page_bounds_elision = guard_page_bounds_elision,
         }) catch |err| {
@@ -752,7 +752,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     // trap helpers print `local_func[N]` without a symbol. Allocates
     // into the same arena as the other emit-side scratch buffers.
     const fn_name_entries: ?[]emit_aot.FunctionNameEntry = blk: {
-        const parsed = wamr.name_section.parseFunctionNames(wasm_data, allocator) catch break :blk null;
+        const parsed = zamr.name_section.parseFunctionNames(wasm_data, allocator) catch break :blk null;
         defer allocator.free(parsed);
         if (parsed.len == 0) break :blk null;
         const entries = allocator.alloc(emit_aot.FunctionNameEntry, parsed.len) catch break :blk null;
@@ -813,7 +813,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
     //    artifact.
     if (cache_path) |cp| {
         const cache_to_write: codegen_cache.Cache = .{
-            .wamr_build_id = wamr.version.string,
+            .zamr_build_id = zamr.version.string,
             .target_arch = target_arch,
             .target_abi = target_abi,
             .module_epoch = module_epoch,
@@ -834,7 +834,7 @@ fn runCompile(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []
 
 /// Inputs for `loadCacheCompat`'s header-compatibility check.
 const CacheLoadCheck = struct {
-    wamr_build_id: []const u8,
+    zamr_build_id: []const u8,
     target_arch: TargetArch,
     target_abi: codegen_cache.TargetAbi,
     module_epoch: [32]u8,
@@ -870,8 +870,8 @@ fn loadCacheCompat(
     };
     errdefer cache.deinit(allocator);
 
-    if (!std.mem.eql(u8, cache.wamr_build_id, expect.wamr_build_id)) {
-        std.debug.print("Codegen cache: build-id mismatch (cached={s}, current={s}) — full recompile\n", .{ cache.wamr_build_id, expect.wamr_build_id });
+    if (!std.mem.eql(u8, cache.zamr_build_id, expect.zamr_build_id)) {
+        std.debug.print("Codegen cache: build-id mismatch (cached={s}, current={s}) — full recompile\n", .{ cache.zamr_build_id, expect.zamr_build_id });
         cache.deinit(allocator);
         return null;
     }
@@ -977,28 +977,28 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
         std.process.exit(1);
     };
     const manifest_path: []const u8 = if (output_manifest) |o| o else blk: {
-        break :blk try wamr.component_aot.defaultManifestPathFor(allocator, in_path);
+        break :blk try zamr.component_aot.defaultManifestPathFor(allocator, in_path);
     };
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
     const component_data = cwd.readFileAlloc(io, in_path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch |err| {
-        wamr.utils.read_file.dieReadFileError(in_path, err);
+        zamr.utils.read_file.dieReadFileError(in_path, err);
     };
     defer allocator.free(component_data);
 
     std.debug.print("Loaded component {s} ({d} bytes)\n", .{ in_path, component_data.len });
 
-    const is_comp = wamr.component_aot.isComponent(component_data) catch {
+    const is_comp = zamr.component_aot.isComponent(component_data) catch {
         std.debug.print("error: input is not a valid wasm module or component\n", .{});
         std.process.exit(1);
     };
     if (!is_comp) {
-        std.debug.print("error: input is a core wasm module, not a component — use `wamrc compile`\n", .{});
+        std.debug.print("error: input is a core wasm module, not a component — use `zamrc compile`\n", .{});
         std.process.exit(1);
     }
 
-    var result = wamr.component_aot_compile.precompileComponent(allocator, component_data, manifest_path, .{
+    var result = zamr.component_aot_compile.precompileComponent(allocator, component_data, manifest_path, .{
         .jobs = jobs,
         .target_arch = target_arch,
         .optimize = optimize,
@@ -1023,7 +1023,7 @@ fn runCompileComponent(init: std.process.Init, allocator: std.mem.Allocator, sub
     });
 }
 
-/// `wamrc run` — compile (if needed) and then execute via the `wamr`
+/// `zamrc run` — compile (if needed) and then execute via the `zamr`
 /// runtime as a subprocess. Default output lives next to the input:
 /// `foo.wasm` → `foo.cwasm` (core) or `foo.cwasm.json` + `foo.<N>.cwasm`
 /// (component). The existing artifact is reused when a "target format"
@@ -1045,10 +1045,10 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []cons
     };
 
     // After we encounter `--` or the first non-option positional, every
-    // remaining token is forwarded verbatim to `wamr run`. We split the
-    // input on `--` so users can disambiguate `wamrc run -O0 foo.wasm`
-    // (still our flag) from `wamrc run foo.wasm -- --env K=V ...`
-    // (`--env` belongs to `wamr`).
+    // remaining token is forwarded verbatim to `zamr run`. We split the
+    // input on `--` so users can disambiguate `zamrc run -O0 foo.wasm`
+    // (still our flag) from `zamrc run foo.wasm -- --env K=V ...`
+    // (`--env` belongs to `zamr`).
     var forward_args: std.ArrayList([]const u8) = .empty;
     defer forward_args.deinit(allocator);
 
@@ -1086,31 +1086,31 @@ fn runRun(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []cons
         } else if (std.mem.startsWith(u8, a, "--env=") or std.mem.eql(u8, a, "--inherit-env")) {
             try forward_args.append(allocator, a);
         } else if (a.len > 0 and a[0] == '-' and input_path == null) {
-            std.debug.print("error: unknown option '{s}' — try `wamrc run help`\n", .{a});
+            std.debug.print("error: unknown option '{s}' — try `zamrc run help`\n", .{a});
             std.process.exit(1);
         } else if (input_path == null) {
             input_path = a;
         } else {
             // Implicit forward: positionals after the input wasm go to
-            // `wamr run` without requiring `--`.
+            // `zamr run` without requiring `--`.
             try forward_args.append(allocator, a);
         }
     }
 
     const in_path = input_path orelse {
-        std.debug.print("error: missing input wasm file — usage: wamrc run <input.wasm> [-- args...]\n", .{});
+        std.debug.print("error: missing input wasm file — usage: zamrc run <input.wasm> [-- args...]\n", .{});
         std.process.exit(1);
     };
 
     try compileAndSpawn(init, allocator, "run", in_path, output_path, force, target_arch, jobs, forward_args.items);
 }
 
-/// Shared tail for `wamrc run` / `wamrc serve` (#845): compile the input
-/// if its artifact is missing or stale, then run `wamr <verb>` in place of
+/// Shared tail for `zamrc run` / `zamrc serve` (#845): compile the input
+/// if its artifact is missing or stale, then run `zamr <verb>` in place of
 /// this process (spawned with stdio inherited and its exit code propagated
 /// where a process cannot be replaced). `forward_args` are passed
-/// verbatim to `wamr <verb>` *before* the module positional (they are
-/// `wamr`-side options, which stop at the first positional).
+/// verbatim to `zamr <verb>` *before* the module positional (they are
+/// `zamr`-side options, which stop at the first positional).
 fn compileAndSpawn(
     init: std.process.Init,
     allocator: std.mem.Allocator,
@@ -1125,11 +1125,11 @@ fn compileAndSpawn(
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
     const wasm_data = cwd.readFileAlloc(io, in_path, allocator, @fromBackingInt(@intCast(256 * 1024 * 1024))) catch |err| {
-        wamr.utils.read_file.dieReadFileError(in_path, err);
+        zamr.utils.read_file.dieReadFileError(in_path, err);
     };
     defer allocator.free(wasm_data);
 
-    const is_comp = wamr.component_aot.isComponent(wasm_data) catch {
+    const is_comp = zamr.component_aot.isComponent(wasm_data) catch {
         std.debug.print("error: '{s}' is not a valid wasm module or component\n", .{in_path});
         std.process.exit(1);
     };
@@ -1142,7 +1142,7 @@ fn compileAndSpawn(
 
     const artifact_path: []const u8 = if (is_comp) blk: {
         if (output_path) |p| break :blk p;
-        const d = try wamr.component_aot.defaultManifestPathFor(allocator, in_path);
+        const d = try zamr.component_aot.defaultManifestPathFor(allocator, in_path);
         derived_output = d;
         break :blk d;
     } else blk: {
@@ -1156,13 +1156,13 @@ fn compileAndSpawn(
     // (or `--force`) we (re)compile in place.
     var did_compile = false;
     // The per-compile progress line is diagnostic noise for the common
-    // `wamrc run` path; only surface it when AOT debug is enabled.
-    const debug_log = envFlagEnabled(init.environ_map, "WAMR_AOT_DEBUG");
+    // `zamrc run` path; only surface it when AOT debug is enabled.
+    const debug_log = envFlagEnabled(init.environ_map, "ZAMR_AOT_DEBUG");
     if (is_comp) {
         const fresh = !force and componentArtifactFresh(allocator, artifact_path, wasm_data);
         if (!fresh) {
-            if (debug_log) std.debug.print("wamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
-            var result = wamr.component_aot_compile.precompileComponent(allocator, wasm_data, artifact_path, .{
+            if (debug_log) std.debug.print("zamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
+            var result = zamr.component_aot_compile.precompileComponent(allocator, wasm_data, artifact_path, .{
                 .jobs = jobs,
                 .target_arch = target_arch,
                 .pass_timing = passes.passTimingOptionsFromEnv(init.environ_map),
@@ -1182,8 +1182,8 @@ fn compileAndSpawn(
     } else {
         const fresh = !force and coreArtifactFresh(allocator, artifact_path, wasm_data, target_arch, in_path);
         if (!fresh) {
-            if (debug_log) std.debug.print("wamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
-            const cwasm = wamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{
+            if (debug_log) std.debug.print("zamrc: compiling {s} → {s}\n", .{ in_path, artifact_path });
+            const cwasm = zamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{
                 .jobs = jobs,
                 .target_arch = target_arch,
                 .pass_timing = passes.passTimingOptionsFromEnv(init.environ_map),
@@ -1216,30 +1216,30 @@ fn compileAndSpawn(
         }
     }
     if (!did_compile) {
-        if (debug_log) std.debug.print("wamrc: reusing {s} (up to date)\n", .{artifact_path});
+        if (debug_log) std.debug.print("zamrc: reusing {s} (up to date)\n", .{artifact_path});
     }
 
-    // Build the argv for `wamr <verb>`. Layout:
-    //   wamr <verb> [--precompiled-manifest <artifact>] [forwarded args...] <module>
+    // Build the argv for `zamr <verb>`. Layout:
+    //   zamr <verb> [--precompiled-manifest <artifact>] [forwarded args...] <module>
     //
     // The forwarded args (e.g. `--env`/`--allow-net` for run, `--addr`/
-    // `--tls-*` for serve) are `wamr <verb>` *options* and must precede
-    // the module positional: `wamr <verb>` stops option parsing at the
+    // `--tls-*` for serve) are `zamr <verb>` *options* and must precede
+    // the module positional: `zamr <verb>` stops option parsing at the
     // first positional and treats every later token as a guest arg.
     // Appending them after the module (as we did before) silently routed
     // `--env` / `--allow-net` to the guest's argv instead of host config.
-    const wamr_bin = findWamrBinary(allocator, io, init.environ_map) catch |err| {
-        std.debug.print("error: could not locate `wamr` binary: {s}\n" ++
-            "  Set WAMR_BIN, install `wamr` on PATH, or place it next to wamrc.\n", .{@errorName(err)});
+    const zamr_bin = findZamrBinary(allocator, io, init.environ_map) catch |err| {
+        std.debug.print("error: could not locate `zamr` binary: {s}\n" ++
+            "  Set ZAMR_BIN, install `zamr` on PATH, or place it next to zamrc.\n", .{@errorName(err)});
         std.process.exit(1);
     };
-    defer allocator.free(wamr_bin);
+    defer allocator.free(zamr_bin);
 
     var child_argv: std.ArrayList([]const u8) = .empty;
     defer child_argv.deinit(allocator);
-    try child_argv.append(allocator, wamr_bin);
+    try child_argv.append(allocator, zamr_bin);
     try child_argv.append(allocator, verb);
-    // Options that `wamr <verb>` parses before the module positional:
+    // Options that `zamr <verb>` parses before the module positional:
     // the precompiled-manifest selector (components) plus every
     // forwarded arg.
     if (is_comp and output_path != null) {
@@ -1247,7 +1247,7 @@ fn compileAndSpawn(
         try child_argv.append(allocator, artifact_path);
     }
     for (forward_args) |fa| try child_argv.append(allocator, fa);
-    // The module positional comes last. For components, `wamr <verb>`
+    // The module positional comes last. For components, `zamr <verb>`
     // takes the source `.wasm` and auto-discovers the sibling
     // `<stem>.cwasm.json` (or honours `--precompiled-manifest`). For
     // core wasm we hand it the freshly-written `.cwasm` directly.
@@ -1257,13 +1257,13 @@ fn compileAndSpawn(
         try child_argv.append(allocator, artifact_path);
     }
 
-    // `wamr` takes the place of this process, so that a signal for it, such as SIGTERM
-    // or SIGINT, reaches `wamr`, and the parent sees `wamr` end. Windows cannot replace
+    // `zamr` takes the place of this process, so that a signal for it, such as SIGTERM
+    // or SIGINT, reaches `zamr`, and the parent sees `zamr` end. Windows cannot replace
     // a process.
     switch (std.process.replace(io, .{ .argv = child_argv.items })) {
         error.OperationUnsupported => {},
         else => |err| {
-            std.debug.print("error: failed to start '{s}': {s}\n", .{ wamr_bin, @errorName(err) });
+            std.debug.print("error: failed to start '{s}': {s}\n", .{ zamr_bin, @errorName(err) });
             std.process.exit(1);
         },
     }
@@ -1273,37 +1273,37 @@ fn compileAndSpawn(
         .stdout = .inherit,
         .stderr = .inherit,
     }) catch |err| {
-        std.debug.print("error: failed to spawn '{s}': {s}\n", .{ wamr_bin, @errorName(err) });
+        std.debug.print("error: failed to spawn '{s}': {s}\n", .{ zamr_bin, @errorName(err) });
         std.process.exit(1);
     };
 
     const term = child.wait(io) catch |err| {
-        std.debug.print("error: failed waiting for `wamr` subprocess: {s}\n", .{@errorName(err)});
+        std.debug.print("error: failed waiting for `zamr` subprocess: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
 
     switch (term) {
         .exited => |code| std.process.exit(code),
         .signal => |sig| {
-            std.debug.print("error: `wamr` was killed by signal {d}\n", .{@backingInt(sig)});
+            std.debug.print("error: `zamr` was killed by signal {d}\n", .{@backingInt(sig)});
             std.process.exit(1);
         },
         .stopped => |sig| {
-            std.debug.print("error: `wamr` was stopped by signal {d}\n", .{@backingInt(sig)});
+            std.debug.print("error: `zamr` was stopped by signal {d}\n", .{@backingInt(sig)});
             std.process.exit(1);
         },
         .unknown => |code| {
-            std.debug.print("error: `wamr` terminated with unknown status {d}\n", .{code});
+            std.debug.print("error: `zamr` terminated with unknown status {d}\n", .{code});
             std.process.exit(1);
         },
     }
 }
 
-/// `wamrc serve <component.wasm> [options]` (#845): mirror `wamrc run`,
-/// but precompile-if-stale and then spawn `wamr serve` (the proxy world)
-/// instead of `wamr run`. `--addr` and the `--tls-*` flags are forwarded
-/// verbatim to `wamr serve`, so the wasmtime muscle memory
-/// `wamrc serve --addr 127.0.0.1:8080 app.wasm` works.
+/// `zamrc serve <component.wasm> [options]` (#845): mirror `zamrc run`,
+/// but precompile-if-stale and then spawn `zamr serve` (the proxy world)
+/// instead of `zamr run`. `--addr` and the `--tls-*` flags are forwarded
+/// verbatim to `zamr serve`, so the wasmtime muscle memory
+/// `zamrc serve --addr 127.0.0.1:8080 app.wasm` works.
 fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
     if (sub_args.len == 1 and std.mem.eql(u8, sub_args[0], "help")) {
         writeStdout(init.io, serve_usage);
@@ -1320,15 +1320,15 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
     };
 
     // Everything after `--`, or any positional after the input, is
-    // forwarded to `wamr serve`. We also explicitly recognise the
-    // `wamr serve`-side value-taking flags *before* the input so
-    // `wamrc serve --addr <v> app.wasm` (space form) parses correctly
+    // forwarded to `zamr serve`. We also explicitly recognise the
+    // `zamr serve`-side value-taking flags *before* the input so
+    // `zamrc serve --addr <v> app.wasm` (space form) parses correctly
     // and forwards both the flag and its value instead of mistaking the
     // value for the input positional.
     var forward_args: std.ArrayList([]const u8) = .empty;
     defer forward_args.deinit(allocator);
 
-    // Every option of `wamr serve` that takes a value.
+    // Every option of `zamr serve` that takes a value.
     const forwardable_value_flags = [_][]const u8{
         "--addr",       "--allow-net",          "--env",
         "--fuel",       "--log-format",         "--log-level",
@@ -1361,7 +1361,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
         } else if (std.mem.startsWith(u8, a, "--target=")) {
             target_arch = parseTargetArchOrDie(a["--target=".len..]);
         } else fwd: {
-            // Forward `wamr serve` options. `--flag=value` forms forward
+            // Forward `zamr serve` options. `--flag=value` forms forward
             // as a single token; `--flag value` forms consume + forward
             // the following value token too.
             for (forwardable_value_flags) |flag| {
@@ -1392,7 +1392,7 @@ fn runServe(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []co
     }
 
     const in_path = input_path orelse {
-        std.debug.print("error: missing input component — usage: wamrc serve <component.wasm> [options]\n", .{});
+        std.debug.print("error: missing input component — usage: zamrc serve <component.wasm> [options]\n", .{});
         std.process.exit(1);
     };
 
@@ -1409,23 +1409,23 @@ fn runVerify(init: std.process.Init, allocator: std.mem.Allocator, sub_args: []c
     var parsed = verify_mod.parse(allocator, sub_args, &diag) catch |err| {
         switch (err) {
             error.MissingInputPath => std.debug.print(
-                "error: missing input wasm file — try `wamrc verify help`\n",
+                "error: missing input wasm file — try `zamrc verify help`\n",
                 .{},
             ),
             error.DuplicateInputPath => std.debug.print(
-                "error: unexpected extra positional '{s}' (only one input wasm allowed) — try `wamrc verify help`\n",
+                "error: unexpected extra positional '{s}' (only one input wasm allowed) — try `zamrc verify help`\n",
                 .{diag.value},
             ),
             error.UnknownOption => std.debug.print(
-                "error: unknown option '{s}' — try `wamrc verify help`\n",
+                "error: unknown option '{s}' — try `zamrc verify help`\n",
                 .{diag.option},
             ),
             error.MissingValue => std.debug.print(
-                "error: option '{s}' requires a value — try `wamrc verify help`\n",
+                "error: option '{s}' requires a value — try `zamrc verify help`\n",
                 .{diag.option},
             ),
             error.InvalidIntegerArgument => std.debug.print(
-                "error: option '{s}' expects an integer, got '{s}' — try `wamrc verify help`\n",
+                "error: option '{s}' expects an integer, got '{s}' — try `zamrc verify help`\n",
                 .{ diag.option, diag.value },
             ),
             error.OutOfMemory => std.debug.print("error: out of memory parsing args\n", .{}),
@@ -1448,11 +1448,11 @@ fn parseTargetArchOrDie(s: []const u8) TargetArch {
     std.process.exit(1);
 }
 
-fn defaultVerifyMode() wamr.ir_verifier.VerifyMode {
+fn defaultVerifyMode() zamr.ir_verifier.VerifyMode {
     return if (std.debug.runtime_safety) .after_each_pass else .off;
 }
 
-fn parseVerifyMode(value: []const u8) ?wamr.ir_verifier.VerifyMode {
+fn parseVerifyMode(value: []const u8) ?zamr.ir_verifier.VerifyMode {
     if (std.ascii.eqlIgnoreCase(value, "default")) return defaultVerifyMode();
     if (std.ascii.eqlIgnoreCase(value, "off") or
         std.mem.eql(u8, value, "0") or
@@ -1479,7 +1479,7 @@ fn parseVerifyMode(value: []const u8) ?wamr.ir_verifier.VerifyMode {
     return null;
 }
 
-fn parseVerifyModeOrDie(source: []const u8, value: []const u8) wamr.ir_verifier.VerifyMode {
+fn parseVerifyModeOrDie(source: []const u8, value: []const u8) zamr.ir_verifier.VerifyMode {
     return parseVerifyMode(value) orelse {
         std.debug.print(
             "error: invalid {s} value '{s}' (expected: off, after-each-pass, load-forwarding, paranoid, default)\n",
@@ -1489,13 +1489,13 @@ fn parseVerifyModeOrDie(source: []const u8, value: []const u8) wamr.ir_verifier.
     };
 }
 
-fn verifyModeFromEnvOrDefault(env: *const std.process.Environ.Map) wamr.ir_verifier.VerifyMode {
-    const value = env.get("WAMR_AOT_VERIFY_IR") orelse return defaultVerifyMode();
-    return parseVerifyModeOrDie("WAMR_AOT_VERIFY_IR", value);
+fn verifyModeFromEnvOrDefault(env: *const std.process.Environ.Map) zamr.ir_verifier.VerifyMode {
+    const value = env.get("ZAMR_AOT_VERIFY_IR") orelse return defaultVerifyMode();
+    return parseVerifyModeOrDie("ZAMR_AOT_VERIFY_IR", value);
 }
 
 /// Parse an env var as a boolean toggle: present and not one of
-/// ``/`0`/`false` means enabled. Mirrors the `WAMR_AOT_DEBUG` parsing
+/// ``/`0`/`false` means enabled. Mirrors the `ZAMR_AOT_DEBUG` parsing
 /// in `src/main.zig`.
 fn envFlagEnabled(env: *const std.process.Environ.Map, name: []const u8) bool {
     const v = env.get(name) orelse return false;
@@ -1509,13 +1509,13 @@ fn targetArchName(arch: TargetArch) []const u8 {
     };
 }
 
-/// Fingerprint persisted next to a `<input>.cwasm` so `wamrc run` can
+/// Fingerprint persisted next to a `<input>.cwasm` so `zamrc run` can
 /// decide whether to reuse the artifact. The cwasm header alone only
 /// stores `aot_magic + aot_version`; the sidecar adds the bits we
-/// otherwise can't recover (target arch, wamr build id, source hash).
+/// otherwise can't recover (target arch, zamr build id, source hash).
 const CoreSidecar = struct {
     aot_version: u32,
-    wamr_build_id: []const u8,
+    zamr_build_id: []const u8,
     target_arch: []const u8,
     wasm_sha256: []const u8,
 };
@@ -1537,7 +1537,7 @@ fn writeCoreSidecar(
 
     const sidecar: CoreSidecar = .{
         .aot_version = aot_version,
-        .wamr_build_id = wamr.version.string,
+        .zamr_build_id = zamr.version.string,
         .target_arch = targetArchName(target_arch),
         .wasm_sha256 = &hex_hash,
     };
@@ -1585,7 +1585,7 @@ fn writeFileAtomic(io: std.Io, path: []const u8, bytes: []const u8) !void {
 
 /// True iff `artifact_path` is a `.cwasm` whose magic + version match
 /// the current `emit_aot.aot_version` AND whose sidecar matches the
-/// current wamr build id, target arch, and source wasm hash.
+/// current zamr build id, target arch, and source wasm hash.
 fn coreArtifactFresh(
     allocator: std.mem.Allocator,
     artifact_path: []const u8,
@@ -1604,7 +1604,7 @@ fn coreArtifactFresh(
     const magic = std.mem.readInt(u32, header[0..4], .little);
     const version = std.mem.readInt(u32, header[4..8], .little);
     if (magic != emit_aot.aot_magic) return false;
-    if (!wamr.types.isSupportedAotVersion(version)) return false;
+    if (!zamr.types.isSupportedAotVersion(version)) return false;
 
     // 2. Read + parse the sidecar.
     const sidecar_path = coreSidecarPathAlloc(allocator, artifact_path) catch return false;
@@ -1622,7 +1622,7 @@ fn coreArtifactFresh(
     ) catch return false;
 
     if (parsed.aot_version != version) return false;
-    if (!std.mem.eql(u8, parsed.wamr_build_id, wamr.version.string)) return false;
+    if (!std.mem.eql(u8, parsed.zamr_build_id, zamr.version.string)) return false;
     if (!std.mem.eql(u8, parsed.target_arch, targetArchName(target_arch))) return false;
 
     var hex_hash: [64]u8 = undefined;
@@ -1634,66 +1634,66 @@ fn coreArtifactFresh(
 
 /// True iff `manifest_path` holds a manifest that loads cleanly
 /// against the supplied component bytes. `loadManifest` already
-/// validates `wamr_build_id`, `component_sha256`, and every per-core
+/// validates `zamr_build_id`, `component_sha256`, and every per-core
 /// `sha256`, so a successful load *is* the freshness signal.
 fn componentArtifactFresh(
     allocator: std.mem.Allocator,
     manifest_path: []const u8,
     wasm_data: []const u8,
 ) bool {
-    var loaded = wamr.component_aot.loadManifest(allocator, manifest_path, wasm_data) catch return false;
+    var loaded = zamr.component_aot.loadManifest(allocator, manifest_path, wasm_data) catch return false;
     loaded.deinit();
     return true;
 }
 
-/// Resolve a path to a sibling `wamr` binary. Resolution order:
-///   1. `WAMR_BIN` environment variable (caller's responsibility to
+/// Resolve a path to a sibling `zamr` binary. Resolution order:
+///   1. `ZAMR_BIN` environment variable (caller's responsibility to
 ///      point at a real file).
-///   2. `<dir-of-wamrc>/wamr` — covers `zig build` (both binaries land
+///   2. `<dir-of-zamrc>/zamr` — covers `zig build` (both binaries land
 ///      in `zig-out/bin/`) and most install layouts.
-///   3. PATH lookup of `wamr` (we let `process.spawn` do this implicitly
-///      by returning the bare name `"wamr"`).
-fn findWamrBinary(
+///   3. PATH lookup of `zamr` (we let `process.spawn` do this implicitly
+///      by returning the bare name `"zamr"`).
+fn findZamrBinary(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
 ) ![]u8 {
-    if (environ_map.get("WAMR_BIN")) |env_path| {
+    if (environ_map.get("ZAMR_BIN")) |env_path| {
         if (env_path.len > 0) return allocator.dupe(u8, env_path);
     }
 
-    // Locate sibling next to wamrc.
+    // Locate sibling next to zamrc.
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (std.process.executablePath(io, &exe_buf)) |n| {
         const exe_path = exe_buf[0..n];
         const dir = std.fs.path.dirname(exe_path) orelse "";
         if (dir.len > 0) {
-            const candidate = try std.fs.path.join(allocator, &.{ dir, "wamr" });
+            const candidate = try std.fs.path.join(allocator, &.{ dir, "zamr" });
             // Don't access() here — let spawn surface a clearer error
             // (e.g. "FileNotFound") with the candidate path baked in.
             return candidate;
         }
     } else |_| {}
 
-    // Final fallback: let the OS look up "wamr" on PATH.
-    return allocator.dupe(u8, "wamr");
+    // Final fallback: let the OS look up "zamr" on PATH.
+    return allocator.dupe(u8, "zamr");
 }
 
 const top_usage =
-    \\wamrc - WebAssembly AOT Compiler
+    \\zamrc - WebAssembly AOT Compiler
     \\
-    \\Usage: wamrc <subcommand> [args...]
+    \\Usage: zamrc <subcommand> [args...]
     \\
     \\Subcommands:
     \\  compile             Compile a .wasm module to a .cwasm AOT binary
     \\  compile-component   Precompile every embedded core of a component
-    \\  run                 Compile (if needed) and execute via the wamr runtime
+    \\  run                 Compile (if needed) and execute via the zamr runtime
     \\  serve               Compile (if needed) and serve a wasi:http component
-    \\  verify              Differential-test wamr-AOT vs wasmtime on a wasm
+    \\  verify              Differential-test zamr-AOT vs wasmtime on a wasm
     \\  version             Print version and exit
     \\  help                Print this help
     \\
-    \\Run `wamrc <subcommand> help` to show help for a specific subcommand.
+    \\Run `zamrc <subcommand> help` to show help for a specific subcommand.
     \\
 ;
 
@@ -1714,10 +1714,10 @@ fn resolveCancelPoints(
 }
 
 const run_usage =
-    \\Usage: wamrc run [options] <input.wasm> [-- <wamr args...>]
+    \\Usage: zamrc run [options] <input.wasm> [-- <zamr args...>]
     \\
     \\Compile <input.wasm> if the existing artifact is missing or stale,
-    \\then spawn `wamr run <artifact>` with stdin/stdout/stderr inherited
+    \\then spawn `zamr run <artifact>` with stdin/stdout/stderr inherited
     \\and propagate its exit code. By default the artifact is written
     \\next to the source:
     \\
@@ -1727,15 +1727,15 @@ const run_usage =
     \\The artifact is reused only when the target-format check passes:
     \\
     \\  * core     : cwasm magic + aot_version match, plus the sidecar
-    \\               records the current wamr build id, target arch, and
+    \\               records the current zamr build id, target arch, and
     \\               the source's sha256.
     \\  * component: `loadManifest` accepts the manifest sidecar (it
-    \\               already checks wamr_build_id, the component sha256,
+    \\               already checks zamr_build_id, the component sha256,
     \\               and every per-core sha256).
     \\
     \\Anything after `--` (or any positional after the input) is forwarded
-    \\verbatim to `wamr run`. The `wamr` binary is located via
-    \\$WAMR_BIN, then a sibling of wamrc, then PATH.
+    \\verbatim to `zamr run`. The `zamr` binary is located via
+    \\$ZAMR_BIN, then a sibling of zamrc, then PATH.
     \\Guests receive no environment variables by default.
     \\
     \\Options:
@@ -1747,29 +1747,29 @@ const run_usage =
     \\  --jobs <N>                    Threads to compile with (default: one per
     \\                                 CPU); goes before the input
     \\  --env NAME[=VALUE]             Forward a guest environment variable;
-    \\                                 NAME copies it from wamrc's environment
-    \\  --inherit-env                  Forward wamrc's full environment
+    \\                                 NAME copies it from zamrc's environment
+    \\  --inherit-env                  Forward zamrc's full environment
     \\
 ;
 
 const serve_usage =
-    \\Usage: wamrc serve [options] <component.wasm> [-- <wamr serve args...>]
+    \\Usage: zamrc serve [options] <component.wasm> [-- <zamr serve args...>]
     \\
-    \\Mirror `wamrc run`, but precompile-if-stale and then spawn
-    \\`wamr serve <component.wasm>` (the wasi:http proxy world) instead of
-    \\`wamr run`. Aligned with `wasmtime serve`. The freshness / artifact
-    \\rules are identical to `wamrc run`.
+    \\Mirror `zamrc run`, but precompile-if-stale and then spawn
+    \\`zamr serve <component.wasm>` (the wasi:http proxy world) instead of
+    \\`zamr run`. Aligned with `wasmtime serve`. The freshness / artifact
+    \\rules are identical to `zamrc run`.
     \\
     \\`--addr` and the `--tls-cert` / `--tls-key` / `--tls-pem` flags are
-    \\forwarded verbatim to `wamr serve`, so the wasmtime muscle memory
+    \\forwarded verbatim to `zamr serve`, so the wasmtime muscle memory
     \\works:
     \\
-    \\  wamrc serve app.wasm                       # 127.0.0.1:8080
-    \\  wamrc serve --addr 0.0.0.0:8080 app.wasm
+    \\  zamrc serve app.wasm                       # 127.0.0.1:8080
+    \\  zamrc serve --addr 0.0.0.0:8080 app.wasm
     \\
     \\Anything after `--` (or any other positional / option after the
-    \\input) is also forwarded to `wamr serve`. The `wamr` binary is
-    \\located via $WAMR_BIN, then a sibling of wamrc, then PATH.
+    \\input) is also forwarded to `zamr serve`. The `zamr` binary is
+    \\located via $ZAMR_BIN, then a sibling of zamrc, then PATH.
     \\Guests receive no environment variables by default.
     \\
     \\Options:
@@ -1779,20 +1779,20 @@ const serve_usage =
     \\  --target=<x86_64|aarch64>     Target architecture (default: host)
     \\  --jobs <N>                    Threads to compile with (default: one per
     \\                                 CPU); goes before the input
-    \\  --addr <ip:port>              Forwarded to `wamr serve` (default
+    \\  --addr <ip:port>              Forwarded to `zamr serve` (default
     \\                                 127.0.0.1:8080)
     \\  --tls-cert / --tls-key / --tls-pem PATH
-    \\                                Forwarded to `wamr serve` for HTTPS
+    \\                                Forwarded to `zamr serve` for HTTPS
     \\  --env NAME[=VALUE]             Forward a guest environment variable;
-    \\                                 NAME copies it from wamrc's environment
-    \\  --inherit-env                  Forward wamrc's full environment
+    \\                                 NAME copies it from zamrc's environment
+    \\  --inherit-env                  Forward zamrc's full environment
     \\
 ;
 
 const verify_usage =
-    \\Usage: wamrc verify [options] <input.wasm> [-- <guest args...>]
+    \\Usage: zamrc verify [options] <input.wasm> [-- <guest args...>]
     \\
-    \\Differential-test wamr-AOT against wasmtime (the reference oracle)
+    \\Differential-test zamr-AOT against wasmtime (the reference oracle)
     \\on <input.wasm>. Compiles the wasm to AOT, runs it under both
     \\runtimes with the same flags + guest argv, diffs stdout (by
     \\default) / stderr / exit codes, and exits:
@@ -1803,8 +1803,8 @@ const verify_usage =
     \\  2  setup error (missing wasmtime, AOT compile failure, …)
     \\
     \\Why wasmtime: it's the de-facto reference implementation, already
-    \\installed on every wamr dev box, and a black-box oracle catches
-    \\the bigger bug class — things both wamr engines share (canon-lift
+    \\installed on every zamr dev box, and a black-box oracle catches
+    \\the bigger bug class — things both zamr engines share (canon-lift
     \\quirks, adapter bugs) that an interp-vs-AOT diff would miss.
     \\
     \\Motivating case: issue #754 took ~6 hours to bisect; the actual
@@ -1814,12 +1814,12 @@ const verify_usage =
     \\
     \\Binary resolution:
     \\  wasmtime: --wasmtime-bin → $WASMTIME_BIN → `wasmtime` on $PATH.
-    \\  wamr:     --wamr-bin → $WAMR_BIN → sibling-of-wamrc → `wamr` on $PATH.
+    \\  zamr:     --zamr-bin → $ZAMR_BIN → sibling-of-zamrc → `zamr` on $PATH.
     \\
     \\Options:
     \\  --map-dir HOST::GUEST    Mount a host directory on both runs.
     \\                           Translates to `--dir` for wasmtime and
-    \\                           `--map-dir` for wamr. Repeatable.
+    \\                           `--map-dir` for zamr. Repeatable.
     \\  --env NAME[=VALUE]       Pass an env var to both runs. Without
     \\                           `=VALUE`, copy NAME from the host if set.
     \\                           Repeatable.
@@ -1832,7 +1832,7 @@ const verify_usage =
     \\  --stderr-only            Diff only stderr.
     \\  --diff-everything        Diff stdout AND stderr.
     \\  --strict-exit            Require matching exit codes too. Off by
-    \\                           default — wamr's "successful run then
+    \\                           default — zamr's "successful run then
     \\                           host SIGSEGV" failure class (#760) would
     \\                           otherwise drown out codegen regressions.
     \\  --keep-cwasm             Leave the precompiled artifacts in the
@@ -1842,19 +1842,19 @@ const verify_usage =
     \\                           of human-readable text. Exit-code
     \\                           semantics are unchanged.
     \\  --wasmtime-bin <path>    Override wasmtime resolution.
-    \\  --wamr-bin <path>        Override wamr resolution.
+    \\  --zamr-bin <path>        Override zamr resolution.
     \\
 ;
 
 const version_usage =
-    \\Usage: wamrc version
+    \\Usage: zamrc version
     \\
-    \\Print the wamrc version and exit.
+    \\Print the zamrc version and exit.
     \\
 ;
 
 const help_usage =
-    \\Usage: wamrc help
+    \\Usage: zamrc help
     \\
     \\Print top-level help and exit.
     \\
@@ -1879,7 +1879,7 @@ fn deriveOutputPath(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return std.mem.concat(allocator, u8, &.{ stem, ".cwasm" });
 }
 
-/// IR dump hook target for `wamrc --dump-ir-after=…`. Borrows its
+/// IR dump hook target for `zamrc --dump-ir-after=…`. Borrows its
 /// `pass_names` / `func_globs` / `out_dir` / `export_names` slices from
 /// the parent `runCompile` invocation; `allocator` is used only for
 /// transient per-callback rendering buffers. `export_names[i]` carries

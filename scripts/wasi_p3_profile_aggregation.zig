@@ -313,7 +313,7 @@ test "aggregation groups timings and selects paired platform regressions" {
             \\{{"schema_version":1,"kind":"wasi-p3-profile-runs",
             \\ "metadata":{{"mode":"{s}","platform_id":"{s}","commit":"abc",
             \\ "optimize":"ReleaseSafe","host":{{"machine":"arm64","system":"{s}"}},
-            \\ "tools":{{"zig":"z","wamr":"w","wamrc":"c"}},"cache":{{}}}},"samples":[]}}
+            \\ "tools":{{"zig":"z","zamr":"w","zamrc":"c"}},"cache":{{}}}},"samples":[]}}
         , .{ mode, platform, system });
         documents[cell] = try std.json.parseFromSliceLeaky(Value, allocator, json, .{});
         const samples = &documents[cell].object.getPtr("samples").?.array;

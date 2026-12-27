@@ -5,12 +5,12 @@ AArch64 (shared-memory/parking, atomic semantics, resource safety,
 thread-group lifecycle, and both host bindings are production-wired; final
 group cancellation remains separate work).
 
-Tracking: [#616 B1.2-B1.4, B1.6](https://github.com/cataggar/wamr/issues/616).
+Tracking: [#616 B1.2-B1.4, B1.6](https://github.com/wazig-dev/zamr/issues/616).
 
 Author wave: W10-3.
 
 This document captures the design exploration the wave-7–9 PRs deferred:
-how `wamr` should support guest threads given that the current
+how `zamr` should support guest threads given that the current
 interpreter is single-threaded by construction. It is intentionally
 specific enough that a future implementation wave can execute the plan
 without re-doing the upstream survey or the state inventory.
@@ -32,7 +32,7 @@ without re-doing the upstream survey or the state inventory.
 
 ## Overview
 
-**Goal.** Support guest-driven thread spawning under `wamr` — initially
+**Goal.** Support guest-driven thread spawning under `zamr` — initially
 the existing `wasi:threads@0.1.0` (Preview-1) prototype that
 [`src/wasi/thread_manager.zig`](../../src/wasi/thread_manager.zig)
 sketches, ultimately a Component-Model-native binding once upstream
@@ -640,7 +640,7 @@ only for embedders that don't run real threaded guests.
 ### Option B — One `Interpreter` per WASI thread, **shared** linear memory + atomics
 
 This is the model upstream `wasi-threads` actually specifies and the
-one wamr's existing prototype ([`thread_manager.zig`](../../src/wasi/thread_manager.zig))
+one zamr's existing prototype ([`thread_manager.zig`](../../src/wasi/thread_manager.zig))
 already targets.
 
 * **Memory:** `MemoryInstance` is ref-counted and pointed at by every
@@ -721,7 +721,7 @@ already targets.
 * Atomic-RMW + `wait`/`notify` would have to be emulated as scheduler
   hints, which is a research project.
 * Does not match upstream semantics; Wasmtime users would not be able
-  to run their existing `--wasi-threads` binaries against wamr.
+  to run their existing `--wasi-threads` binaries against zamr.
 
 **Verdict.** Insufficient for any real-world thread workload.
 
@@ -1014,7 +1014,7 @@ and `src/wasi/thread_manager.zig`:
    ship matching versions.
 2. Single-threaded performance baseline measured **before and after**
    the Wave-1 resource-table-mutex migration: `coremark` (or, lacking
-   that, a stable wamr microbenchmark like `tests/perf/dispatch_loop`)
+   that, a stable zamr microbenchmark like `tests/perf/dispatch_loop`)
    regression ≤ 2 % under `-Doptimize=fast`,
    `-Dlib_wasi_threads=false`. Documented in the wave's PR body.
 3. Working `wasi.thread-spawn` interpreter and AOT gates:

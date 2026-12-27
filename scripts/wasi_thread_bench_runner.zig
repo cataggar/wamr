@@ -20,8 +20,8 @@ pub const Build = struct {
     mode: []const u8,
     threads_enabled: bool,
     prefix: []const u8,
-    wamr: []const u8,
-    wamrc: ?[]const u8,
+    zamr: []const u8,
+    zamrc: ?[]const u8,
     key: []const u8,
     command: []const []const u8,
     reused: bool,
@@ -556,16 +556,16 @@ pub fn buildVariant(
         &.{ args.root, "builds", try std.fmt.allocPrint(allocator, "{s}-{s}", .{ name, key[0..16] }) },
     );
     const marker = try std.fs.path.join(allocator, &.{ prefix, "benchmark-build.json" });
-    const wamr = try std.fs.path.join(allocator, &.{ prefix, "bin", "wamr" });
-    const wamrc: ?[]const u8 = if (std.mem.eql(u8, args.mode, "aot"))
-        try std.fs.path.join(allocator, &.{ prefix, "bin", "wamrc" })
+    const zamr = try std.fs.path.join(allocator, &.{ prefix, "bin", "zamr" });
+    const zamrc: ?[]const u8 = if (std.mem.eql(u8, args.mode, "aot"))
+        try std.fs.path.join(allocator, &.{ prefix, "bin", "zamrc" })
     else
         null;
 
-    const wamr_exists = if (std.Io.Dir.cwd().statFile(io, wamr, .{})) |_| true else |_| false;
-    const wamrc_exists = if (wamrc) |wc| (if (std.Io.Dir.cwd().statFile(io, wc, .{})) |_| true else |_| false) else true;
+    const zamr_exists = if (std.Io.Dir.cwd().statFile(io, zamr, .{})) |_| true else |_| false;
+    const zamrc_exists = if (zamrc) |wc| (if (std.Io.Dir.cwd().statFile(io, wc, .{})) |_| true else |_| false) else true;
 
-    if (!args.rebuild and wamr_exists and wamrc_exists) {
+    if (!args.rebuild and zamr_exists and zamrc_exists) {
         if (std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(1024 * 1024))) |marker_bytes| {
             if (std.json.parseFromSlice(Value, allocator, marker_bytes, .{})) |parsed| {
                 if (parsed.value == .object) {
@@ -586,8 +586,8 @@ pub fn buildVariant(
                             .mode = args.mode,
                             .threads_enabled = args.threads_enabled,
                             .prefix = prefix,
-                            .wamr = wamr,
-                            .wamrc = wamrc,
+                            .zamr = zamr,
+                            .zamrc = zamrc,
                             .key = key,
                             .command = try cmd_list.toOwnedSlice(allocator),
                             .reused = true,
@@ -634,10 +634,10 @@ pub fn buildVariant(
         return fail("build failed for {s}: exit {d}", .{ name, res.exit_code });
     }
 
-    if (std.Io.Dir.cwd().statFile(io, wamr, .{})) |_| {} else |_| {
+    if (std.Io.Dir.cwd().statFile(io, zamr, .{})) |_| {} else |_| {
         return fail("build {s} did not produce expected binaries", .{name});
     }
-    if (wamrc) |wc| {
+    if (zamrc) |wc| {
         if (std.Io.Dir.cwd().statFile(io, wc, .{})) |_| {} else |_| {
             return fail("build {s} did not produce expected binaries", .{name});
         }
@@ -657,8 +657,8 @@ pub fn buildVariant(
         .mode = args.mode,
         .threads_enabled = args.threads_enabled,
         .prefix = prefix,
-        .wamr = wamr,
-        .wamrc = wamrc,
+        .zamr = zamr,
+        .zamrc = zamrc,
         .key = key,
         .command = try cmd.toOwnedSlice(allocator),
         .reused = false,
@@ -674,7 +674,7 @@ pub fn compileAotFixtures(
     compiler: Build,
     arch: []const u8,
 ) HarnessError!ObjectMap {
-    const wamrc = compiler.wamrc orelse return fail("AOT compiler build is missing wamrc", .{});
+    const zamrc = compiler.zamrc orelse return fail("AOT compiler build is missing zamrc", .{});
     const artifacts_dir = try std.fs.path.join(allocator, &.{ output, "aot" });
     std.Io.Dir.cwd().createDirPath(io, artifacts_dir) catch {};
 
@@ -691,17 +691,17 @@ pub fn compileAotFixtures(
     const jobs = [_]struct { name: []const u8, argv: []const []const u8, out: []const u8 }{
         .{
             .name = "single",
-            .argv = &.{ wamrc, "compile", "--target", arch, single_wasm, "-o", single_out },
+            .argv = &.{ zamrc, "compile", "--target", arch, single_wasm, "-o", single_out },
             .out = single_out,
         },
         .{
             .name = "threaded-polls-on",
-            .argv = &.{ wamrc, "compile", "--target", arch, threaded_wasm, "-o", on_out },
+            .argv = &.{ zamrc, "compile", "--target", arch, threaded_wasm, "-o", on_out },
             .out = on_out,
         },
         .{
             .name = "threaded-polls-off",
-            .argv = &.{ wamrc, "compile", "--target", arch, "--benchmark-disable-cancel-points", threaded_wasm, "-o", off_out },
+            .argv = &.{ zamrc, "compile", "--target", arch, "--benchmark-disable-cancel-points", threaded_wasm, "-o", off_out },
             .out = off_out,
         },
     };
@@ -718,14 +718,14 @@ pub fn compileAotFixtures(
 
 pub fn aotTextSection(allocator: Allocator, io: std.Io, path: []const u8) HarnessError![]const u8 {
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024)) catch {
-        return fail("not a WAMR AOT file: {s}", .{path});
+        return fail("not a Zamr AOT file: {s}", .{path});
     };
     if (data.len < 8 or !std.mem.eql(u8, data[0..4], "\x00aot")) {
-        return fail("not a WAMR AOT file: {s}", .{path});
+        return fail("not a Zamr AOT file: {s}", .{path});
     }
     const version = std.mem.readInt(u32, data[4..8], .little);
     if (version != spec.AOT_VERSION) {
-        return fail("unsupported WAMR AOT version {d} in {s}; expected {d}", .{ version, path, spec.AOT_VERSION });
+        return fail("unsupported Zamr AOT version {d} in {s}; expected {d}", .{ version, path, spec.AOT_VERSION });
     }
     var pos: usize = 8;
     while (pos + 8 <= data.len) {
@@ -825,14 +825,14 @@ pub fn buildToolReport(
         var cmd_arr = Array.init(allocator);
         for (b.command) |arg| try cmd_arr.append(.{ .string = arg });
 
-        var wamr_argv: std.ArrayList([]const u8) = .empty;
-        try wamr_argv.appendSlice(allocator, binary_runner);
-        try wamr_argv.appendSlice(allocator, &.{ b.wamr, "version" });
-        const wamr_ver = try benchmark_schema.commandIdentity(allocator, io, wamr_argv.items);
-        var wamr_obj: ObjectMap = .empty;
-        try wamr_obj.put(allocator, "path", .{ .string = b.wamr });
-        try wamr_obj.put(allocator, "sha256", .{ .string = try spec.sha256File(allocator, io, b.wamr) });
-        try wamr_obj.put(allocator, "version", .{ .string = wamr_ver });
+        var zamr_argv: std.ArrayList([]const u8) = .empty;
+        try zamr_argv.appendSlice(allocator, binary_runner);
+        try zamr_argv.appendSlice(allocator, &.{ b.zamr, "version" });
+        const zamr_ver = try benchmark_schema.commandIdentity(allocator, io, zamr_argv.items);
+        var zamr_obj: ObjectMap = .empty;
+        try zamr_obj.put(allocator, "path", .{ .string = b.zamr });
+        try zamr_obj.put(allocator, "sha256", .{ .string = try spec.sha256File(allocator, io, b.zamr) });
+        try zamr_obj.put(allocator, "version", .{ .string = zamr_ver });
 
         var entry: ObjectMap = .empty;
         try entry.put(allocator, "mode", .{ .string = b.mode });
@@ -840,9 +840,9 @@ pub fn buildToolReport(
         try entry.put(allocator, "cache_key", .{ .string = b.key });
         try entry.put(allocator, "cache_reused", .{ .bool = b.reused });
         try entry.put(allocator, "build_command", .{ .array = cmd_arr });
-        try entry.put(allocator, "wamr", .{ .object = wamr_obj });
+        try entry.put(allocator, "zamr", .{ .object = zamr_obj });
 
-        if (b.wamrc) |wc| {
+        if (b.zamrc) |wc| {
             var wc_argv: std.ArrayList([]const u8) = .empty;
             try wc_argv.appendSlice(allocator, binary_runner);
             try wc_argv.appendSlice(allocator, &.{ wc, "version" });
@@ -851,7 +851,7 @@ pub fn buildToolReport(
             try wc_obj.put(allocator, "path", .{ .string = wc });
             try wc_obj.put(allocator, "sha256", .{ .string = try spec.sha256File(allocator, io, wc) });
             try wc_obj.put(allocator, "version", .{ .string = wc_ver });
-            try entry.put(allocator, "wamrc", .{ .object = wc_obj });
+            try entry.put(allocator, "zamrc", .{ .object = wc_obj });
         }
         try report.put(allocator, b.name, .{ .object = entry });
     }
@@ -862,7 +862,7 @@ pub const MeasureOnceArgs = struct {
     repo: []const u8,
     runner: []const []const u8,
     cpu_placement: ObjectMap,
-    wamr_path: []const u8,
+    zamr_path: []const u8,
     module_path: []const u8,
     workload: []const u8,
     threads: i64,
@@ -929,7 +929,7 @@ pub fn measureOnce(
     var command: std.ArrayList([]const u8) = .empty;
     try command.appendSlice(allocator, &.{ "taskset", "--cpu-list", cpu_list_str });
     try command.appendSlice(allocator, args.runner);
-    try command.appendSlice(allocator, &.{ args.wamr_path, "run" });
+    try command.appendSlice(allocator, &.{ args.zamr_path, "run" });
     try command.appendSlice(allocator, args.runtime_args);
     try command.append(allocator, args.module_path);
     try command.appendSlice(allocator, guest_args.items);
@@ -1104,7 +1104,7 @@ pub const TrustedBarrierPreflightArgs = struct {
     repo: []const u8,
     runner: []const []const u8,
     cpu_placement: ObjectMap,
-    wamr_path: []const u8,
+    zamr_path: []const u8,
     module_path: []const u8,
     thread_counts: []const i64,
     iterations_by_thread: ObjectMap,
@@ -1147,7 +1147,7 @@ pub fn runTrustedBarrierPreflight(
                 .repo = args.repo,
                 .runner = args.runner,
                 .cpu_placement = args.cpu_placement,
-                .wamr_path = args.wamr_path,
+                .zamr_path = args.zamr_path,
                 .module_path = args.module_path,
                 .workload = "hot",
                 .threads = threads,

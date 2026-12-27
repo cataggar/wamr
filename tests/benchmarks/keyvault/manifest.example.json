@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "tools": {
-    "wamr": {
-      "path": "/absolute/path/to/wamr/zig-out/bin/wamr",
+    "zamr": {
+      "path": "/absolute/path/to/zamr/zig-out/bin/zamr",
       "sha256": "<64-character-sha256>",
-      "version": "wamr dev"
+      "version": "zamr dev"
     },
-    "wamrc": {
-      "path": "/absolute/path/to/wamr/zig-out/bin/wamrc",
+    "zamrc": {
+      "path": "/absolute/path/to/zamr/zig-out/bin/zamrc",
       "sha256": "<64-character-sha256>",
-      "version": "wamrc dev"
+      "version": "zamrc dev"
     },
     "wasmtime": {
       "path": "/absolute/path/to/wasmtime",
@@ -19,8 +19,8 @@
   },
   "sources": [
     {
-      "name": "wamr",
-      "path": "/absolute/path/to/wamr",
+      "name": "zamr",
+      "path": "/absolute/path/to/zamr",
       "revision": "<full-40-character-commit-sha>"
     },
     {

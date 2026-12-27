@@ -1,6 +1,6 @@
 //! End-to-end smoke driver for `examples/zig-http-petstore`.
 //!
-//! Spawns `<wamr> serve --precompiled-manifest <manifest>
+//! Spawns `<zamr> serve --precompiled-manifest <manifest>
 //! --addr=127.0.0.1:<port> <component.wasm>` as a subprocess and verifies
 //! the TypeSpec petstore API behaviour:
 //!
@@ -15,12 +15,12 @@
 //! driver). Exit 0 on success; non-zero (with a message on stderr) on
 //! any mismatch or RPC failure.
 //!
-//! Usage: `component-http-petstore-smoke-driver <wamr> <manifest> <component.wasm> <port>`
+//! Usage: `component-http-petstore-smoke-driver <zamr> <manifest> <component.wasm> <port>`
 
 const std = @import("std");
 const client = @import("client");
 
-const usage = "usage: component-http-petstore-smoke-driver <wamr> <manifest> <component.wasm> <port>\n";
+const usage = "usage: component-http-petstore-smoke-driver <zamr> <manifest> <component.wasm> <port>\n";
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;

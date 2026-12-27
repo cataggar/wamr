@@ -16,12 +16,12 @@
 //! guest globals. A component's linear memory does not necessarily
 //! survive across requests — `wasmtime serve` instantiates a fresh
 //! instance per request — so cross-request state must live in the host.
-//! This makes the example behave identically under wamr's serial serve
+//! This makes the example behave identically under zamr's serial serve
 //! loop and under `wasmtime serve`.
 //!
-//! Run under wamr (in-memory keyvalue store for the server lifetime):
+//! Run under zamr (in-memory keyvalue store for the server lifetime):
 //!
-//!   wamrc serve --addr 127.0.0.1:8080 zig-http-petstore.wasm
+//!   zamrc serve --addr 127.0.0.1:8080 zig-http-petstore.wasm
 //!   curl -i http://127.0.0.1:8080/pets
 //!
 //! Run under wasmtime:
@@ -133,7 +133,7 @@ fn handle(req: http.Request, res: *http.Responder) void {
 // The bucket handle is opened once per component instance and cached.
 // Handles are not explicitly dropped (resource-drop is a canonical
 // built-in, not a portable host import); caching avoids accumulating one
-// handle per request on runtimes that reuse a single instance (wamr),
+// handle per request on runtimes that reuse a single instance (zamr),
 // and is harmless on runtimes that re-instantiate per request (wasmtime
 // serve), where the global simply re-opens once per fresh instance.
 var cached_bucket: ?kv.Bucket = null;

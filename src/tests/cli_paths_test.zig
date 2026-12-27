@@ -1,12 +1,12 @@
-//! Preview 1 path functions through the `wamr` command line, in the
-//! interpreter or JIT (`.wasm`) and in AOT (`.cwasm` from `wamrc`): paths
+//! Preview 1 path functions through the `zamr` command line, in the
+//! interpreter or JIT (`.wasm`) and in AOT (`.cwasm` from `zamrc`): paths
 //! that leave the `--map-dir` directory fail with `perm` (63), paths that
 //! stay inside work, and a directory swapped for a link to its parent while
 //! the guest opens files never exposes a file outside.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 
 const testing = std.testing;
@@ -215,8 +215,8 @@ test "cli paths: preview1 functions stay inside --map-dir" {
     const cwd = Dir.cwd();
     var env_map = try testing.environ.createMap(allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse return error.SkipZigTest;
 
     const base = ".zig-cache/cli-paths";
     cwd.deleteTree(io, base) catch {};
@@ -228,12 +228,12 @@ test "cli paths: preview1 functions stay inside --map-dir" {
 
     var artifacts: [2][]const u8 = undefined;
     var count: usize = 0;
-    if (wamr.config.jit or (wamr.config.interp and !wamr.config.aot)) {
+    if (zamr.config.jit or (zamr.config.interp and !zamr.config.aot)) {
         artifacts[count] = base ++ "/paths.wasm";
         count += 1;
     }
-    if (wamr.config.aot and can_exec_aot) {
-        const out = try run(allocator, &.{ wamrc_bin, "compile", base ++ "/paths.wasm", "-o", base ++ "/paths.cwasm" });
+    if (zamr.config.aot and can_exec_aot) {
+        const out = try run(allocator, &.{ zamrc_bin, "compile", base ++ "/paths.wasm", "-o", base ++ "/paths.cwasm" });
         allocator.free(out);
         artifacts[count] = base ++ "/paths.cwasm";
         count += 1;
@@ -249,7 +249,7 @@ test "cli paths: preview1 functions stay inside --map-dir" {
         const map = tree_path ++ "/pre::/pre";
 
         for (cases) |c| {
-            const out = try run(allocator, &.{ wamr_bin, "run", "--map-dir", map, "--invoke", c.invoke, artifact });
+            const out = try run(allocator, &.{ zamr_bin, "run", "--map-dir", map, "--invoke", c.invoke, artifact });
             defer allocator.free(out);
             const got = std.mem.trimEnd(u8, out, "\n");
             if (!std.mem.eql(u8, got, c.want)) std.debug.print("{s} {s}: {s}, expected {s}\n", .{ artifact, c.invoke, got, c.want });
@@ -257,10 +257,10 @@ test "cli paths: preview1 functions stay inside --map-dir" {
         }
         // Links the guest makes are followed only inside.
         {
-            const out = try run(allocator, &.{ wamr_bin, "run", "--map-dir", map, "--invoke", comptime "symlink=" ++ ref("..") ++ "," ++ ref("gup"), artifact });
+            const out = try run(allocator, &.{ zamr_bin, "run", "--map-dir", map, "--invoke", comptime "symlink=" ++ ref("..") ++ "," ++ ref("gup"), artifact });
             defer allocator.free(out);
             try testing.expectEqualStrings("0\n", out);
-            const out2 = try run(allocator, &.{ wamr_bin, "run", "--map-dir", map, "--invoke", comptime "open=" ++ ref("gup/secret.txt") ++ ",1,0", artifact });
+            const out2 = try run(allocator, &.{ zamr_bin, "run", "--map-dir", map, "--invoke", comptime "open=" ++ ref("gup/secret.txt") ++ ",1,0", artifact });
             defer allocator.free(out2);
             try testing.expectEqualStrings("63\n", out2);
         }
@@ -281,7 +281,7 @@ test "cli paths: preview1 functions stay inside --map-dir" {
                 }
             }
         }.loop, .{ pre, &stop });
-        const out = run(allocator, &.{ wamr_bin, "run", "--map-dir", map, "--invoke", comptime "race=" ++ ref("swap/t.txt"), artifact });
+        const out = run(allocator, &.{ zamr_bin, "run", "--map-dir", map, "--invoke", comptime "race=" ++ ref("swap/t.txt"), artifact });
         stop.store(true, .monotonic);
         swapper.join();
         const result = try out;

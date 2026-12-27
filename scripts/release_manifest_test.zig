@@ -92,13 +92,13 @@ test "complete synthetic release inventory is generated and rejects tampering" {
         output_hashes[index] = files.digest(fixture.output);
     }
     for (binary.targets) |target| {
-        const stem = try std.fmt.allocPrint(allocator, "wamr-1.2.3-{s}", .{target.name});
+        const stem = try std.fmt.allocPrint(allocator, "zamr-1.2.3-{s}", .{target.name});
         const extension = if (target.system == .windows) ".exe" else "";
         const names = [_][]const u8{
             try std.fmt.allocPrint(allocator, "{s}/LICENSE", .{stem}),
             try std.fmt.allocPrint(allocator, "{s}/README.md", .{stem}),
-            try std.fmt.allocPrint(allocator, "{s}/bin/wamr{s}", .{ stem, extension }),
-            try std.fmt.allocPrint(allocator, "{s}/bin/wamrc{s}", .{ stem, extension }),
+            try std.fmt.allocPrint(allocator, "{s}/bin/zamr{s}", .{ stem, extension }),
+            try std.fmt.allocPrint(allocator, "{s}/bin/zamrc{s}", .{ stem, extension }),
         };
         const exe = binaryFixture(target);
         const data = [_][]const u8{ license, readme, &exe, &exe };
@@ -135,17 +135,6 @@ test "complete synthetic release inventory is generated and rejects tampering" {
             const hash = files.digest(bytes);
             try members.put(allocator, name, try files.jsonValue(allocator, .{ .sha256 = &hash, .size = bytes.len }));
         }
-        const exe_hash = files.digest(&exe);
-        const sig = if (target.system == .windows) try files.jsonValue(allocator, [_]struct {
-            name: []const u8,
-            sha256: []const u8,
-            status: []const u8,
-            signer: []const u8,
-            timestamp_signer: []const u8,
-        }{
-            .{ .name = "wamr.exe", .sha256 = &exe_hash, .status = "Valid", .signer = "S", .timestamp_signer = "T" },
-            .{ .name = "wamrc.exe", .sha256 = &exe_hash, .status = "Valid", .signer = "S", .timestamp_signer = "T" },
-        }) else try files.jsonValue(allocator, [_]u8{});
         var cases: [2]smoke.Case = undefined;
         for (smoke.fixtures, 0..) |fixture, index| cases[index] = .{
             .fixture = fixture.path,
@@ -154,7 +143,7 @@ test "complete synthetic release inventory is generated and rejects tampering" {
         };
         const passed = try files.jsonValue(allocator, .{
             .status = "passed",
-            .versions = .{ .@"wamr version" = "wamr 1.2.3\n", .@"wamr --version" = "wamr 1.2.3\n", .@"wamrc version" = "wamrc 1.2.3\n" },
+            .versions = .{ .@"zamr version" = "zamr 1.2.3\n", .@"zamr --version" = "zamr 1.2.3\n", .@"zamrc version" = "zamrc 1.2.3\n" },
             .cases = cases,
         });
         const archive_hash = files.digest(archive_bytes);
@@ -169,21 +158,18 @@ test "complete synthetic release inventory is generated and rejects tampering" {
         try report.put(allocator, "archive_sha256", .{ .string = try allocator.dupe(u8, &archive_hash) });
         try report.put(allocator, "files", .{ .object = members });
         try report.put(allocator, "native_smoke", passed);
-        try report.put(allocator, "signatures", sig);
         const report_name = try std.fmt.allocPrint(allocator, "{s}.verification.json", .{stem});
-        const sbom_name = try std.fmt.allocPrint(allocator, "{s}.sbom.spdx.json", .{stem});
         try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ asset_dir, report_name }), .data = try std.json.Stringify.valueAlloc(allocator, Value{ .object = report }, .{}) });
-        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ asset_dir, sbom_name }), .data = "{\"spdxVersion\":\"SPDX-2.3\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"documentNamespace\":\"https://example.invalid\"}" });
     }
     var source_output: std.Io.Writer.Allocating = .init(allocator);
     try paxComment(&source_output.writer, sha, allocator);
     var source_tar: std.tar.Writer = .{ .underlying_writer = &source_output.writer };
-    try source_tar.writeFileBytes("wamr-1.2.3/LICENSE", license, .{});
-    try source_tar.writeFileBytes("wamr-1.2.3/README.md", readme, .{});
-    try source_tar.writeFileBytes("wamr-1.2.3/build.zig", build, .{});
+    try source_tar.writeFileBytes("zamr-1.2.3/LICENSE", license, .{});
+    try source_tar.writeFileBytes("zamr-1.2.3/README.md", readme, .{});
+    try source_tar.writeFileBytes("zamr-1.2.3/build.zig", build, .{});
     try source_tar.finishPedantically();
     const source_bytes = try compress(allocator, io, temp.dir, temp_path, "xz", source_output.written());
-    const source_path = try std.fs.path.join(allocator, &.{ asset_dir, "wamr-1.2.3.tar.xz" });
+    const source_path = try std.fs.path.join(allocator, &.{ asset_dir, "zamr-1.2.3.tar.xz" });
     try cwd.writeFile(io, .{ .sub_path = source_path, .data = source_bytes });
     var environment: std.process.Environ.Map = .init(allocator);
     const opts: manifest.Options = .{ .repo = repo, .directory = asset_dir, .version = "1.2.3", .source_sha = sha, .max_expanded_bytes = 4 * 1024 * 1024 };
@@ -192,7 +178,7 @@ test "complete synthetic release inventory is generated and rejects tampering" {
     const result = try cwd.readFileAlloc(io, manifest_path, allocator, .unlimited);
     const json = try std.json.parseFromSliceLeaky(Value, allocator, result, .{});
     try std.testing.expectEqual(@as(usize, binary.targets.len), json.object.get("platforms").?.object.count());
-    try std.testing.expectEqual(@as(usize, binary.targets.len * 3 + 2), json.object.get("assets").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, binary.targets.len * 2 + 2), json.object.get("assets").?.array.items.len);
     for (json.object.get("assets").?.array.items) |asset| {
         const info = asset.object;
         const path = try std.fs.path.join(allocator, &.{ asset_dir, info.get("name").?.string });
@@ -212,7 +198,7 @@ test "complete synthetic release inventory is generated and rejects tampering" {
         try std.testing.expectEqualStrings(&hash, line[0..64]);
         checksum_count += 1;
     }
-    try std.testing.expectEqual(@as(usize, binary.targets.len * 3 + 3), checksum_count);
+    try std.testing.expectEqual(@as(usize, binary.targets.len * 2 + 3), checksum_count);
     const corrupt = try allocator.dupe(u8, source_bytes);
     corrupt[corrupt.len - 5] ^= 1;
     try cwd.writeFile(io, .{ .sub_path = source_path, .data = corrupt });
@@ -231,13 +217,14 @@ test "workflow publication boundary and matrix" {
     const create_idx = std.mem.indexOf(u8, workflow, "- name: Create release\n") orelse return error.TestExpectedEqual;
     const publish = workflow[create_idx..];
     try std.testing.expect(std.mem.indexOf(u8, publish, "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')") != null);
-    try std.testing.expect(std.mem.indexOf(u8, publish, "make_latest:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, workflow, "upload-release-assets: false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, publish, "draft: true\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, publish, ".json") == null);
+    try std.testing.expect(std.mem.indexOf(u8, workflow, "macos-1") == null);
     for (binary.targets) |t| {
         const needle = try std.fmt.allocPrint(allocator, "name: {s}\n", .{t.name});
         try std.testing.expect(std.mem.indexOf(u8, workflow, needle) != null);
     }
-    for ([_][]const u8{ ".github/workflows/pypi.yml", ".github/workflows/pypi-wamrc.yml" }) |wf| {
+    for ([_][]const u8{ ".github/workflows/pypi.yml", ".github/workflows/pypi-zamrc.yml" }) |wf| {
         try std.testing.expectError(error.FileNotFound, cwd.statFile(io, wf, .{}));
     }
 }

@@ -9,7 +9,7 @@
 //! harness. Full invoke-every-export comparison lives in fuzz-diff.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const common = @import("common.zig");
 const aot_harness = @import("aot_harness");
 

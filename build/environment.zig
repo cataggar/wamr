@@ -3,7 +3,7 @@ const std = @import("std");
 pub fn setPath(run: *std.Build.Step.Run, key: []const u8, path: std.Build.LazyPath) void {
     const b = run.step.owner;
     const helper = b.addExecutable(.{
-        .name = "wamr-build-environment",
+        .name = "zamr-build-environment",
         .root_module = b.createModule(.{
             .root_source_file = b.path("build/environment.zig"),
             .target = b.graph.host,

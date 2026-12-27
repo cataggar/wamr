@@ -275,7 +275,7 @@ pub fn build(b: *std.Build) void {
     const compiler_rt = b.option(
         bool,
         "compiler-rt",
-        "Bundle compiler-rt into libwamr.a for non-Zig linkers (gcc/clang/rustc)",
+        "Bundle compiler-rt into libzamr.a for non-Zig linkers (gcc/clang/rustc)",
     ) orelse false;
     const version_string = b.option([]const u8, "version", "Version string") orelse "dev";
     const ir_property_iterations = b.option(u32, "ir-property-iters", "IR optimizer property-test iterations per shape/pass") orelse 8;
@@ -313,8 +313,8 @@ pub fn build(b: *std.Build) void {
     const fast_jit = b.option(bool, "fast_jit", "Enable fast JIT") orelse false;
     options.addOption(bool, "fast_jit", fast_jit);
 
-    const wamr_compiler = b.option(bool, "wamr_compiler", "Enable AOT compiler") orelse false;
-    options.addOption(bool, "wamr_compiler", wamr_compiler);
+    const zamr_compiler = b.option(bool, "zamr_compiler", "Enable AOT compiler") orelse false;
+    options.addOption(bool, "zamr_compiler", zamr_compiler);
 
     const libc_builtin = b.option(bool, "libc_builtin", "Enable built-in libc") orelse true;
     options.addOption(bool, "libc_builtin", libc_builtin);
@@ -339,7 +339,7 @@ pub fn build(b: *std.Build) void {
     const benchmark_cancel_point_toggle = b.option(
         bool,
         "benchmark-cancel-point-toggle",
-        "Allow the benchmark-only wamrc flag that suppresses AOT cancel points",
+        "Allow the benchmark-only zamrc flag that suppresses AOT cancel points",
     ) orelse false;
     options.addOption(bool, "benchmark_cancel_point_toggle", benchmark_cancel_point_toggle);
     const benchmark_wasi_thread_manager_toggle = b.option(
@@ -400,7 +400,7 @@ pub fn build(b: *std.Build) void {
             std.debug.panic("wasm32-wasi host builds require the interpreter", .{});
         if (aot)
             std.debug.panic("wasm32-wasi host builds do not support the native AOT runtime", .{});
-        if (jit or fast_jit or wamr_compiler)
+        if (jit or fast_jit or zamr_compiler)
             std.debug.panic("wasm32-wasi host builds do not support native code generation", .{});
         if (component_model)
             std.debug.panic("wasm32-wasi host builds do not support Component Model execution", .{});
@@ -440,15 +440,15 @@ pub fn build(b: *std.Build) void {
 
     const skip_coldstart = b.option(bool, "skip-coldstart", "Skip cold-start budget tests (issue #395)") orelse false;
     const verify_ir_triage = b.option(bool, "verify-ir-triage", "Run differential tests with the IR verifier enabled and print per-test verifier failures (issue #627)") orelse false;
-    const wamr_strict_canon = b.option(bool, "wamr-strict-canon", "Enable strict canonical ABI ptr/len diagnostics") orelse switch (optimize) {
+    const zamr_strict_canon = b.option(bool, "zamr-strict-canon", "Enable strict canonical ABI ptr/len diagnostics") orelse switch (optimize) {
         .fast => false,
         else => true,
     };
-    options.addOption(bool, "wamr_strict_canon", wamr_strict_canon);
+    options.addOption(bool, "zamr_strict_canon", zamr_strict_canon);
 
     const config_module = options.createModule();
 
-    // A WebAssembly host cannot execute the native code produced by WAMR's
+    // A WebAssembly host cannot execute the native code produced by Zamr's
     // AOT backends. Build a deliberately reduced, interpreter-only CLI and
     // keep native-only dependencies out of the module graph entirely.
     if (is_wasm_wasi_host) {
@@ -463,11 +463,11 @@ pub fn build(b: *std.Build) void {
         wasm_host_module.addImport("config", config_module);
 
         const wasm_host_exe = b.addExecutable(.{
-            .name = "wamr-exe",
+            .name = "zamr-exe",
             .root_module = wasm_host_module,
         });
         const install_wasm_host = b.addInstallArtifact(wasm_host_exe, .{
-            .dest_sub_path = b.fmt("wamr{s}", .{target.result.exeFileExt()}),
+            .dest_sub_path = b.fmt("zamr{s}", .{target.result.exeFileExt()}),
         });
         b.getInstallStep().dependOn(&install_wasm_host.step);
         return;
@@ -594,28 +594,28 @@ pub fn build(b: *std.Build) void {
     static_lib_module.addImport("tls", tls_module);
 
     const lib = b.addLibrary(.{
-        .name = "wamr",
+        .name = "zamr",
         .root_module = static_lib_module,
         .linkage = .static,
     });
     if (compiler_rt) lib.bundle_compiler_rt = true;
     lib.installHeader(b.path("include/wasm.h"), "wasm.h");
     lib.installHeader(b.path("include/wasi.h"), "wasi.h");
-    lib.installHeader(b.path("include/wamr_ext.h"), "wamr_ext.h");
-    lib.installHeader(b.path("include/wamr_aot.h"), "wamr_aot.h");
+    lib.installHeader(b.path("include/zamr_ext.h"), "zamr_ext.h");
+    lib.installHeader(b.path("include/zamr_aot.h"), "zamr_aot.h");
     b.installArtifact(lib);
 
     const install_static_lib = b.addInstallArtifact(lib, .{});
     const static_lib_step = b.step(
         "static-lib",
-        "Build and install libwamr.a with public C headers (wasm.h, wasi.h, wamr_ext.h, wamr_aot.h)",
+        "Build and install libzamr.a with public C headers (wasm.h, wasi.h, zamr_ext.h, zamr_aot.h)",
     );
     static_lib_step.dependOn(&install_static_lib.step);
 
     // ── Standard wasm-c-api C11 FFI smoke test ─────────────────────────
     const c_api_lib = if (compiler_rt) lib else blk: {
         const l = b.addLibrary(.{
-            .name = "wamr",
+            .name = "zamr",
             .root_module = static_lib_module,
             .linkage = .static,
         });
@@ -645,11 +645,11 @@ pub fn build(b: *std.Build) void {
     const run_c_smoke = b.addRunArtifact(c_smoke_exe);
     const test_c_api_step = b.step(
         "test-c-api",
-        "Build libwamr.a with compiler-rt and run tests/ffi/c/smoke.c",
+        "Build libzamr.a with compiler-rt and run tests/ffi/c/smoke.c",
     );
     test_c_api_step.dependOn(&run_c_smoke.step);
 
-    // ── wamr executable ────────────────────────────────────────────────
+    // ── zamr executable ────────────────────────────────────────────────
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -659,20 +659,20 @@ pub fn build(b: *std.Build) void {
         .link_libc = if (link_libc) true else null,
     });
     exe_module.addImport("config", config_module);
-    exe_module.addImport("wamr", lib_module);
+    exe_module.addImport("zamr", lib_module);
 
     const exe = b.addExecutable(.{
-        .name = "wamr-exe",
+        .name = "zamr-exe",
         .root_module = exe_module,
     });
     // Keep dependency artifact names unique without changing the installed CLI name.
     const install_exe = b.addInstallArtifact(exe, .{
-        .dest_sub_path = b.fmt("wamr{s}", .{target.result.exeFileExt()}),
+        .dest_sub_path = b.fmt("zamr{s}", .{target.result.exeFileExt()}),
     });
     b.getInstallStep().dependOn(&install_exe.step);
 
-    // ── wamrc AOT compiler ────────────────────────────────────────────
-    const wamrc_module = b.createModule(.{
+    // ── zamrc AOT compiler ────────────────────────────────────────────
+    const zamrc_module = b.createModule(.{
         .root_source_file = b.path("src/compiler/main.zig"),
         .target = target,
         .optimize = optimize,
@@ -680,16 +680,16 @@ pub fn build(b: *std.Build) void {
         .stack_protector = if (stack_protector) true else null,
         .link_libc = if (link_libc) true else null,
     });
-    wamrc_module.addImport("config", config_module);
-    wamrc_module.addImport("wamr", lib_module);
+    zamrc_module.addImport("config", config_module);
+    zamrc_module.addImport("zamr", lib_module);
 
-    const wamrc = b.addExecutable(.{
-        .name = "wamrc",
-        .root_module = wamrc_module,
+    const zamrc = b.addExecutable(.{
+        .name = "zamrc",
+        .root_module = zamrc_module,
     });
-    @import("build/native_jit.zig").addTests(b, wamrc, optimize);
-    const install_wamrc = b.addInstallArtifact(wamrc, .{});
-    b.getInstallStep().dependOn(&install_wamrc.step);
+    @import("build/native_jit.zig").addTests(b, zamrc, optimize);
+    const install_zamrc = b.addInstallArtifact(zamrc, .{});
+    b.getInstallStep().dependOn(&install_zamrc.step);
 
     // ── Spec test runner ─────────────────────────────────────────────
     // zabt ships both a library and a CLI exe both named "zabt",
@@ -719,8 +719,8 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     zabt_host_module.addImport("build_options", zabt_build_options.createModule());
-    @import("build/native_aot.zig").addTests(b, wamrc, lib_module, zabt_host_module);
-    @import("build/native_benchmark.zig").add(b, wamrc, optimize, zabt_host_module);
+    @import("build/native_aot.zig").addTests(b, zamrc, lib_module, zabt_host_module);
+    @import("build/native_benchmark.zig").add(b, zamrc, optimize, zabt_host_module);
     const thread_fixture_generator_module = b.createModule(.{
         .root_source_file = b.path("tests/wasi-threads/generate.zig"),
         .target = b.graph.host,
@@ -985,12 +985,12 @@ pub fn build(b: *std.Build) void {
     }
     if (aot and aot_executable_target) {
         if (lib_wasi_threads) {
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "pthread-contract", 0, null, null);
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "imported-memory", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "pthread-contract", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "imported-memory", 0, null, null);
             addAotThreadFixture(
                 b,
                 aot_thread_spawn_step,
-                wamrc,
+                zamrc,
                 "shared-descriptors",
                 0,
                 "child-shared-fd\n",
@@ -999,33 +999,33 @@ pub fn build(b: *std.Build) void {
             addAotThreadFixture(
                 b,
                 aot_thread_spawn_step,
-                wamrc,
+                zamrc,
                 "parent-teardown",
                 0,
                 "child-after-parent\n",
                 null,
             );
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "child-trap", 1, null, null);
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "child-proc-exit", 7, null, null);
-            addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "terminate-futex-waiter", 5, true, null);
-            addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "terminate-poll-waiter", 5, true, null);
-            addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "terminate-spinning-child", 7, true, null);
-            addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "terminate-recursive-child", 7, true, "1500");
-            addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "parent-trap-spinning-child", 1, false, null);
-            addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "trap-beats-late-exit", 1, false, null);
-            addBoundedAotThreadFixture(b, aot_thread_spawn_step, wamrc, exe, bounded_runner, "exit-beats-late-trap", 6, true, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "child-trap", 1, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "child-proc-exit", 7, null, null);
+            addBoundedAotThreadFixture(b, aot_thread_spawn_step, zamrc, exe, bounded_runner, "terminate-futex-waiter", 5, true, null);
+            addBoundedAotThreadFixture(b, aot_thread_spawn_step, zamrc, exe, bounded_runner, "terminate-poll-waiter", 5, true, null);
+            addBoundedAotThreadFixture(b, aot_thread_spawn_step, zamrc, exe, bounded_runner, "terminate-spinning-child", 7, true, null);
+            addBoundedAotThreadFixture(b, aot_thread_spawn_step, zamrc, exe, bounded_runner, "terminate-recursive-child", 7, true, "1500");
+            addBoundedAotThreadFixture(b, aot_thread_spawn_step, zamrc, exe, bounded_runner, "parent-trap-spinning-child", 1, false, null);
+            addBoundedAotThreadFixture(b, aot_thread_spawn_step, zamrc, exe, bounded_runner, "trap-beats-late-exit", 1, false, null);
+            addBoundedAotThreadFixture(b, aot_thread_spawn_step, zamrc, exe, bounded_runner, "exit-beats-late-trap", 6, true, null);
             // Cooperative threads of a component that do not end in the order in which
             // they entered their core module.
-            const cooperative = b.addRunArtifact(wamrc);
+            const cooperative = b.addRunArtifact(zamrc);
             cooperative.addArgs(&.{ "run", "-o" });
             _ = cooperative.addOutputFileArg("thread-context.cwasm");
             cooperative.addFileArg(b.path("tests/regressions/thread-context/run.wasm"));
-            @import("build/environment.zig").setPath(cooperative, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+            @import("build/environment.zig").setPath(cooperative, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
             cooperative.step.dependOn(b.getInstallStep());
             cooperative.expectExitCode(0);
             aot_thread_spawn_step.dependOn(&cooperative.step);
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "missing-thread-start", 0, null, null);
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "wrong-thread-start-signature", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "missing-thread-start", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "wrong-thread-start-signature", 0, null, null);
             inline for (.{
                 "unaligned-atomic-load",
                 "unaligned-atomic-store",
@@ -1039,12 +1039,12 @@ pub fn build(b: *std.Build) void {
                 "oob-atomic-notify",
                 "unaligned-oob-atomic-rmw",
             }) |fixture| {
-                addAotThreadFixture(b, aot_thread_spawn_step, wamrc, fixture, 1, null, null);
+                addAotThreadFixture(b, aot_thread_spawn_step, zamrc, fixture, 1, null, null);
             }
             addAotThreadFixtureExpected(
                 b,
                 aot_thread_spawn_step,
-                wamrc,
+                zamrc,
                 "unaligned-oob-atomic-rmw",
                 1,
                 null,
@@ -1054,7 +1054,7 @@ pub fn build(b: *std.Build) void {
             addAotThreadFixtureExpected(
                 b,
                 aot_thread_spawn_step,
-                wamrc,
+                zamrc,
                 "unaligned-atomic-wait32",
                 1,
                 null,
@@ -1064,21 +1064,21 @@ pub fn build(b: *std.Build) void {
             addAotThreadFixtureExpected(
                 b,
                 aot_thread_spawn_step,
-                wamrc,
+                zamrc,
                 "oob-atomic-wait32",
                 1,
                 null,
                 "Error: AOT execution failed: OutOfBoundsMemoryAccess\n",
                 null,
             );
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "concurrent-table-grow", 0, null, null);
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "passive-clobber", 0, null, null);
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "mixed-active-passive", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "concurrent-table-grow", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "passive-clobber", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "mixed-active-passive", 0, null, null);
             if (target_arch == .aarch64) {
-                addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "passive-clobber-v128", 0, null, null);
+                addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "passive-clobber-v128", 0, null, null);
             }
         } else {
-            addAotThreadFixture(b, aot_thread_spawn_step, wamrc, "disabled-rejection", 0, null, null);
+            addAotThreadFixture(b, aot_thread_spawn_step, zamrc, "disabled-rejection", 0, null, null);
         }
         wasi_threads_test_step.dependOn(aot_thread_spawn_step);
     }
@@ -1089,7 +1089,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     spec_runner_module.addImport("config", config_module);
-    spec_runner_module.addImport("wamr", lib_module);
+    spec_runner_module.addImport("zamr", lib_module);
     spec_runner_module.addImport("zabt", zabt_module);
 
     const spec_runner_exe = b.addExecutable(.{
@@ -1137,12 +1137,12 @@ pub fn build(b: *std.Build) void {
 
     // ── WASI conformance suite ────────────────────────────────────────
     // Drives the vendored `WebAssembly/wasi-testsuite` against the just-built
-    // `wamr` CLI through the native suite runner. Skiplist entries must each
+    // `zamr` CLI through the native suite runner. Skiplist entries must each
     // carry a rationale + follow-up issue number — see
     // `tests/wasi-testsuite-expectations.toml`. Not wired into the default `test`
     // aggregate, but the CI job gates regressions on every PR.
     // Run locally with `zig build wasi-testsuite`.
-    // The wamr adapter honours the `WAMR_TESTSUITE_TIMEOUT` env var
+    // The zamr adapter honours the `ZAMR_TESTSUITE_TIMEOUT` env var
     // (seconds; defaults to 5s when unset). Without that override, slow
     // developer VMs flake on `http-fields` and other fixtures whose runtime
     // drifts past 5s. See #583 A7 for rationale.
@@ -1153,14 +1153,14 @@ pub fn build(b: *std.Build) void {
         "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip1",
         "tests/wasi-testsuite/tests/assemblyscript/testsuite/wasm32-wasip1",
         "--runtime-adapter",
-        "wamr-zig",
+        "zamr-zig",
         "--expectations",
         "tests/wasi-testsuite-expectations.toml",
     });
-    // Point the adapter at the freshly-installed wamr binary so we don't pick
+    // Point the adapter at the freshly-installed zamr binary so we don't pick
     // up a stale system iwasm.
-    @import("build/environment.zig").setPath(wasi_runner, "WAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-    @import("build/environment.zig").setPath(wasi_runner, "WAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
+    @import("build/environment.zig").setPath(wasi_runner, "ZAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+    @import("build/environment.zig").setPath(wasi_runner, "ZAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
     wasi_runner.step.dependOn(b.getInstallStep());
     const wasi_testsuite_step = b.step(
         "wasi-testsuite",
@@ -1171,7 +1171,7 @@ pub fn build(b: *std.Build) void {
     // ── WASI Preview 3 conformance gate (#489) ────────────────────────
     // Drives the vendored `wasm32-wasip3` fixtures at
     // `tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip3/` through
-    // the just-built `wamr` CLI via the native suite runner. Acts as a CI
+    // the just-built `zamr` CLI via the native suite runner. Acts as a CI
     // gate against regressions in the WASI Preview 3 adapter surface
     // (`src/component/wasi_cli_adapter.zig`, P3 wave A–C: #481–#487).
     // The expectations file is currently empty; every one of the 41
@@ -1181,12 +1181,12 @@ pub fn build(b: *std.Build) void {
         "--test-suite",
         "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip3",
         "--runtime-adapter",
-        "wamr-zig",
+        "zamr-zig",
         "--expectations",
         "tests/wasi-p3-testsuite-expectations.toml",
     });
-    @import("build/environment.zig").setPath(wasi_p3_runner, "WAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-    @import("build/environment.zig").setPath(wasi_p3_runner, "WAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
+    @import("build/environment.zig").setPath(wasi_p3_runner, "ZAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+    @import("build/environment.zig").setPath(wasi_p3_runner, "ZAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
     wasi_p3_runner.step.dependOn(b.getInstallStep());
     const wasi_p3_testsuite_step = b.step(
         "wasi-p3-testsuite",
@@ -1211,9 +1211,9 @@ pub fn build(b: *std.Build) void {
     const wasi_p3_unfiltered_runner = b.addRunArtifact(wasi_p3_unfiltered_exe);
     wasi_p3_unfiltered_runner.addDirectoryArg(b.path("."));
     wasi_p3_unfiltered_runner.addFileArg(wasi_runner_exe.getEmittedBin());
-    @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner, "WAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-    @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner, "WAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
-    wasi_p3_unfiltered_runner.setEnvironmentVariable("WAMR_TESTSUITE_TIMEOUT", "30");
+    @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner, "ZAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+    @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner, "ZAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
+    wasi_p3_unfiltered_runner.setEnvironmentVariable("ZAMR_TESTSUITE_TIMEOUT", "30");
     wasi_p3_unfiltered_runner.step.dependOn(b.getInstallStep());
     const wasi_p3_unfiltered_step = b.step(
         "wasi-p3-testsuite-unfiltered",
@@ -1225,9 +1225,9 @@ pub fn build(b: *std.Build) void {
     // Only meaningful on a `-Djit=true` build (see #852): reruns the
     // exact same P1 / P3 conformance corpora and skip-lists as
     // `wasi-testsuite` / `wasi-p3-testsuite` above, but with
-    // `WAMR_JIT_TESTSUITE=1` telling the adapter's `_precompile` to
-    // skip `wamrc` entirely and hand the raw `.wasm` straight to
-    // `wamr run` / `wamr serve`, which JIT-compiles it in memory. Both
+    // `ZAMR_JIT_TESTSUITE=1` telling the adapter's `_precompile` to
+    // skip `zamrc` entirely and hand the raw `.wasm` straight to
+    // `zamr run` / `zamr serve`, which JIT-compiles it in memory. Both
     // gates should report the *exact same* pass/skip counts as their
     // AOT-precompiled siblings — same compiler, same AOT loader/runtime,
     // only the "compile ahead of time to disk" vs "compile in memory on
@@ -1246,13 +1246,13 @@ pub fn build(b: *std.Build) void {
             "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip1",
             "tests/wasi-testsuite/tests/assemblyscript/testsuite/wasm32-wasip1",
             "--runtime-adapter",
-            "wamr-zig",
+            "zamr-zig",
             "--expectations",
             "tests/wasi-testsuite-expectations.toml",
         });
-        @import("build/environment.zig").setPath(wasi_runner_jit, "WAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-        @import("build/environment.zig").setPath(wasi_runner_jit, "WAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
-        wasi_runner_jit.setEnvironmentVariable("WAMR_JIT_TESTSUITE", "1");
+        @import("build/environment.zig").setPath(wasi_runner_jit, "ZAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+        @import("build/environment.zig").setPath(wasi_runner_jit, "ZAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
+        wasi_runner_jit.setEnvironmentVariable("ZAMR_JIT_TESTSUITE", "1");
         wasi_runner_jit.step.dependOn(b.getInstallStep());
         const wasi_testsuite_jit_step = b.step(
             "wasi-testsuite-jit",
@@ -1265,21 +1265,21 @@ pub fn build(b: *std.Build) void {
             "--test-suite",
             "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip3",
             "--runtime-adapter",
-            "wamr-zig",
+            "zamr-zig",
             "--expectations",
             "tests/wasi-p3-testsuite-expectations.toml",
         });
-        @import("build/environment.zig").setPath(wasi_p3_runner_jit, "WAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-        @import("build/environment.zig").setPath(wasi_p3_runner_jit, "WAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
-        wasi_p3_runner_jit.setEnvironmentVariable("WAMR_JIT_TESTSUITE", "1");
+        @import("build/environment.zig").setPath(wasi_p3_runner_jit, "ZAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+        @import("build/environment.zig").setPath(wasi_p3_runner_jit, "ZAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
+        wasi_p3_runner_jit.setEnvironmentVariable("ZAMR_JIT_TESTSUITE", "1");
         // JIT compiles every fixture from scratch on every invocation
         // (no cross-process cache like the `.cwasm` mtime check the
         // AOT path gets), so per-test wall time is higher than the
         // AOT-precompiled gate above. Bump the runner's per-`wait`
         // timeout accordingly (see #583 A7 / README's
-        // `WAMR_TESTSUITE_TIMEOUT` docs) rather than risk flaking on a
+        // `ZAMR_TESTSUITE_TIMEOUT` docs) rather than risk flaking on a
         // loaded CI runner.
-        wasi_p3_runner_jit.setEnvironmentVariable("WAMR_TESTSUITE_TIMEOUT", "120");
+        wasi_p3_runner_jit.setEnvironmentVariable("ZAMR_TESTSUITE_TIMEOUT", "120");
         wasi_p3_runner_jit.step.dependOn(b.getInstallStep());
         const wasi_p3_testsuite_jit_step = b.step(
             "wasi-p3-testsuite-jit",
@@ -1290,10 +1290,10 @@ pub fn build(b: *std.Build) void {
         const wasi_p3_unfiltered_runner_jit = b.addRunArtifact(wasi_p3_unfiltered_exe);
         wasi_p3_unfiltered_runner_jit.addDirectoryArg(b.path("."));
         wasi_p3_unfiltered_runner_jit.addFileArg(wasi_runner_exe.getEmittedBin());
-        @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner_jit, "WAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-        @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner_jit, "WAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
-        wasi_p3_unfiltered_runner_jit.setEnvironmentVariable("WAMR_JIT_TESTSUITE", "1");
-        wasi_p3_unfiltered_runner_jit.setEnvironmentVariable("WAMR_TESTSUITE_TIMEOUT", "120");
+        @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner_jit, "ZAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+        @import("build/environment.zig").setPath(wasi_p3_unfiltered_runner_jit, "ZAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
+        wasi_p3_unfiltered_runner_jit.setEnvironmentVariable("ZAMR_JIT_TESTSUITE", "1");
+        wasi_p3_unfiltered_runner_jit.setEnvironmentVariable("ZAMR_TESTSUITE_TIMEOUT", "120");
         wasi_p3_unfiltered_runner_jit.step.dependOn(b.getInstallStep());
         const wasi_p3_unfiltered_jit_step = b.step(
             "wasi-p3-testsuite-jit-unfiltered",
@@ -1306,9 +1306,9 @@ pub fn build(b: *std.Build) void {
     // Runs the *same* `wasm32-wasip3` fixtures through upstream Wasmtime
     // (CI pin: v51.0.2, matching the updated upstream suite — see the
     // `examples-wasmtime` job in `.github/workflows/ci.yml`).
-    // The wasm test corpus is identical, so a wamr regression that
+    // The wasm test corpus is identical, so a zamr regression that
     // Wasmtime *also* exhibits flags as a fixture bug rather than a
-    // wamr bug (see `scripts/diff_testsuite_reports.zig`).
+    // zamr bug (see `scripts/diff_testsuite_reports.zig`).
     //
     // Resolves the Wasmtime binary from the `WASMTIME` env var (set by
     // CI; defaults to `wasmtime` on `PATH`). The `WASMTIME` env var is
@@ -1325,9 +1325,9 @@ pub fn build(b: *std.Build) void {
         "--expectations",
         "tests/wasi-p3-testsuite-expectations.toml",
     });
-    // No `WAMR` env var needed here; the wasmtime adapter reads
+    // No `ZAMR` env var needed here; the wasmtime adapter reads
     // `WASMTIME` instead (the test binaries themselves are the same
-    // `*.wasm` files that the wamr-side gate exercises).
+    // `*.wasm` files that the zamr-side gate exercises).
     const wasi_p3_testsuite_wasmtime_step = b.step(
         "wasi-p3-testsuite-wasmtime",
         "Run the WASI Preview 3 fixtures through Wasmtime (#583 C1 parity gate)",
@@ -1358,12 +1358,12 @@ pub fn build(b: *std.Build) void {
     parity_orchestrator.addFileArg(wasi_runner_exe.getEmittedBin());
     parity_orchestrator.addArg("--output-dir");
     parity_orchestrator.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "test-reports" } });
-    @import("build/environment.zig").setPath(parity_orchestrator, "WAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-    @import("build/environment.zig").setPath(parity_orchestrator, "WAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
+    @import("build/environment.zig").setPath(parity_orchestrator, "ZAMR", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+    @import("build/environment.zig").setPath(parity_orchestrator, "ZAMRC", .{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
     parity_orchestrator.step.dependOn(b.getInstallStep());
     const wasi_p3_parity_step = b.step(
         "wasi-p3-parity",
-        "Run wamr + Wasmtime against wasm32-wasip3 fixtures and diff (#583 C1)",
+        "Run zamr + Wasmtime against wasm32-wasip3 fixtures and diff (#583 C1)",
     );
     wasi_p3_parity_step.dependOn(&parity_orchestrator.step);
 
@@ -1516,7 +1516,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    http_ownership_module.addImport("wamr", lib_module);
+    http_ownership_module.addImport("zamr", lib_module);
     http_ownership_module.addAnonymousImport("resource_release_send", .{
         .root_source_file = b.path("tests/regressions/resource-release/send.wasm"),
     });
@@ -1606,7 +1606,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     exe_test_module.addImport("config", config_module);
-    exe_test_module.addImport("wamr", lib_module);
+    exe_test_module.addImport("zamr", lib_module);
 
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_test_module,
@@ -1990,8 +1990,8 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     if (target.result.os.tag == .linux) @import("build/cpu_affinity.zig").addTests(b, &.{ test_step, wasi_threads_test_step }, .{
-        .wamr = exe,
-        .wamrc = if (aot and aot_executable_target) wamrc else null,
+        .zamr = exe,
+        .zamrc = if (aot and aot_executable_target) zamrc else null,
         .run_wasm = !aot or jit,
         .guest_threads = if (lib_wasi_threads) 4 else 1,
         .timeout_seconds = termination_timeout_seconds,
@@ -2015,8 +2015,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&frame_attribution_tests.step);
     if (target_arch == .x86_64 and target.result.os.tag == .linux) {
         const frame_attribution_smoke = b.addRunArtifact(aot_jit_attr_exe);
-        frame_attribution_smoke.addArg("--wamrc");
-        frame_attribution_smoke.addFileArg(wamrc.getEmittedBin());
+        frame_attribution_smoke.addArg("--zamrc");
+        frame_attribution_smoke.addFileArg(zamrc.getEmittedBin());
         test_step.dependOn(&frame_attribution_smoke.step);
     }
     test_step.dependOn(&hot_function_comparison_tests.step);
@@ -2025,79 +2025,79 @@ pub fn build(b: *std.Build) void {
     artifact_consumer_test.setCwd(b.path("tests/artifact-consumer"));
     test_step.dependOn(&artifact_consumer_test.step);
 
-    // wamrc unit tests (subcommand parsing, deriveOutputPath).
-    const wamrc_test_module = b.createModule(.{
+    // zamrc unit tests (subcommand parsing, deriveOutputPath).
+    const zamrc_test_module = b.createModule(.{
         .root_source_file = b.path("src/compiler/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    wamrc_test_module.addImport("config", config_module);
-    wamrc_test_module.addImport("wamr", lib_module);
-    const wamrc_unit_tests = b.addTest(.{
-        .root_module = wamrc_test_module,
+    zamrc_test_module.addImport("config", config_module);
+    zamrc_test_module.addImport("zamr", lib_module);
+    const zamrc_unit_tests = b.addTest(.{
+        .root_module = zamrc_test_module,
     });
-    const run_wamrc_unit_tests = b.addRunArtifact(wamrc_unit_tests);
-    test_step.dependOn(&run_wamrc_unit_tests.step);
+    const run_zamrc_unit_tests = b.addRunArtifact(zamrc_unit_tests);
+    test_step.dependOn(&run_zamrc_unit_tests.step);
 
     // CLI smoke assertions: subcommand layout, exit codes, version stdout.
     {
-        const wamr_version_line = b.fmt("wamr {s}\n", .{version_string});
-        const wamrc_version_line = b.fmt("wamrc {s}\n", .{version_string});
+        const zamr_version_line = b.fmt("zamr {s}\n", .{version_string});
+        const zamrc_version_line = b.fmt("zamrc {s}\n", .{version_string});
 
-        const wamr_version_run = b.addRunArtifact(exe);
-        wamr_version_run.addArg("version");
-        wamr_version_run.expectExitCode(0);
-        wamr_version_run.expectStdOutEqual(wamr_version_line);
-        test_step.dependOn(&wamr_version_run.step);
+        const zamr_version_run = b.addRunArtifact(exe);
+        zamr_version_run.addArg("version");
+        zamr_version_run.expectExitCode(0);
+        zamr_version_run.expectStdOutEqual(zamr_version_line);
+        test_step.dependOn(&zamr_version_run.step);
 
-        const wamr_long_version_run = b.addRunArtifact(exe);
-        wamr_long_version_run.addArg("--version");
-        wamr_long_version_run.expectExitCode(0);
-        wamr_long_version_run.expectStdOutEqual(wamr_version_line);
-        test_step.dependOn(&wamr_long_version_run.step);
+        const zamr_long_version_run = b.addRunArtifact(exe);
+        zamr_long_version_run.addArg("--version");
+        zamr_long_version_run.expectExitCode(0);
+        zamr_long_version_run.expectStdOutEqual(zamr_version_line);
+        test_step.dependOn(&zamr_long_version_run.step);
 
-        const wamrc_version_run = b.addRunArtifact(wamrc);
-        wamrc_version_run.addArg("version");
-        wamrc_version_run.expectExitCode(0);
-        wamrc_version_run.expectStdOutEqual(wamrc_version_line);
-        test_step.dependOn(&wamrc_version_run.step);
+        const zamrc_version_run = b.addRunArtifact(zamrc);
+        zamrc_version_run.addArg("version");
+        zamrc_version_run.expectExitCode(0);
+        zamrc_version_run.expectStdOutEqual(zamrc_version_line);
+        test_step.dependOn(&zamrc_version_run.step);
 
-        const wamr_help_run = b.addRunArtifact(exe);
-        wamr_help_run.addArgs(&.{ "help", "run" });
-        wamr_help_run.expectExitCode(0);
-        test_step.dependOn(&wamr_help_run.step);
+        const zamr_help_run = b.addRunArtifact(exe);
+        zamr_help_run.addArgs(&.{ "help", "run" });
+        zamr_help_run.expectExitCode(0);
+        test_step.dependOn(&zamr_help_run.step);
 
-        const wamrc_help_compile = b.addRunArtifact(wamrc);
-        wamrc_help_compile.addArgs(&.{ "help", "compile" });
-        wamrc_help_compile.expectExitCode(0);
-        test_step.dependOn(&wamrc_help_compile.step);
+        const zamrc_help_compile = b.addRunArtifact(zamrc);
+        zamrc_help_compile.addArgs(&.{ "help", "compile" });
+        zamrc_help_compile.expectExitCode(0);
+        test_step.dependOn(&zamrc_help_compile.step);
 
-        const wamrc_help_run = b.addRunArtifact(wamrc);
-        wamrc_help_run.addArgs(&.{ "help", "run" });
-        wamrc_help_run.expectExitCode(0);
-        test_step.dependOn(&wamrc_help_run.step);
+        const zamrc_help_run = b.addRunArtifact(zamrc);
+        zamrc_help_run.addArgs(&.{ "help", "run" });
+        zamrc_help_run.expectExitCode(0);
+        test_step.dependOn(&zamrc_help_run.step);
     }
 
-    // `wamrc run` smoke (#665): compile + spawn the just-built `wamr`
+    // `zamrc run` smoke (#665): compile + spawn the just-built `zamr`
     // against the 36-byte noop core wasm. Exercises the full subprocess
-    // pipeline (sibling-output → freshness sidecar → wamr discovery via
-    // `WAMR_BIN` → exit-code propagation). Output goes to a build-cache
+    // pipeline (sibling-output → freshness sidecar → zamr discovery via
+    // `ZAMR_BIN` → exit-code propagation). Output goes to a build-cache
     // file via `-o` so the source tree stays clean.
     if (aot_executable_target) {
-        const wamrc_run_smoke = b.addRunArtifact(wamrc);
-        wamrc_run_smoke.addArg("run");
-        wamrc_run_smoke.addArg("-o");
-        const smoke_out = wamrc_run_smoke.addOutputFileArg("noop.cwasm");
+        const zamrc_run_smoke = b.addRunArtifact(zamrc);
+        zamrc_run_smoke.addArg("run");
+        zamrc_run_smoke.addArg("-o");
+        const smoke_out = zamrc_run_smoke.addOutputFileArg("noop.cwasm");
         _ = smoke_out;
-        wamrc_run_smoke.addFileArg(b.path("tests/coldstart/noop.wasm"));
-        @import("build/environment.zig").setPath(wamrc_run_smoke, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
-        wamrc_run_smoke.step.dependOn(b.getInstallStep());
-        wamrc_run_smoke.expectExitCode(0);
-        test_step.dependOn(&wamrc_run_smoke.step);
+        zamrc_run_smoke.addFileArg(b.path("tests/coldstart/noop.wasm"));
+        @import("build/environment.zig").setPath(zamrc_run_smoke, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
+        zamrc_run_smoke.step.dependOn(b.getInstallStep());
+        zamrc_run_smoke.expectExitCode(0);
+        test_step.dependOn(&zamrc_run_smoke.step);
     }
 
     // #853: in-process JIT smoke test. Only meaningful for a `-Djit=true`
-    // build (see #852) — spawns the just-built `wamr` directly against a
+    // build (see #852) — spawns the just-built `zamr` directly against a
     // plain core wasm module with no `.cwasm` in sight, proving the
     // compile-then-execute happens in one process/one command, matching
     // the `wasmtime run foo.wasm` UX. `tests/coldstart/hello_stdout.wasm`
@@ -2115,7 +2115,7 @@ pub fn build(b: *std.Build) void {
         test_jit_step.dependOn(&jit_hello_smoke.step);
         test_lazy_jit_step.dependOn(&jit_hello_smoke.step);
 
-        // #1141: `wamr run --cache[=DIR]` / `--cache-clear` end to end
+        // #1141: `zamr run --cache[=DIR]` / `--cache-clear` end to end
         // (miss → store → hit, option-sensitive keys, corrupt-entry
         // recovery, unusable cache dir fallback, clear-only invocation).
         const cwasm_cache_driver = b.addExecutable(.{
@@ -2155,7 +2155,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // #854: in-process JIT smoke test for components. Only meaningful
-    // for a `-Djit=true` build — spawns the just-built `wamr` directly
+    // for a `-Djit=true` build — spawns the just-built `zamr` directly
     // against `stdio-echo.wasm` (the canonical end-to-end WASI-P2
     // fixture, #156) with no sibling `.cwasm.json` manifest in sight,
     // proving the component in-process JIT path compiles every core
@@ -2206,11 +2206,11 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // #918 regression: `wamr serve` must shut down cleanly (exit 0) on
+    // #918 regression: `zamr serve` must shut down cleanly (exit 0) on
     // SIGINT/SIGTERM rather than dying from the signal (macOS
     // `Popen(-2)`) or wedging in `accept` until force-killed (Linux). A
     // small driver (tests/component-http-shutdown/driver.zig) spawns
-    // `wamr serve --addr=127.0.0.1:0 http-service.wasm`, scrapes the
+    // `zamr serve --addr=127.0.0.1:0 http-service.wasm`, scrapes the
     // kernel-assigned port from stdout, confirms one `GET / -> 200`
     // request, then sends SIGINT and requires a *bounded, clean* exit 0.
     //
@@ -2260,12 +2260,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "exit-with-code-7.wasm", .expected_exit = 1 },
         };
         for (fixtures) |f| {
-            const run = b.addRunArtifact(wamrc);
+            const run = b.addRunArtifact(zamrc);
             run.addArg("run");
             run.addArg("-o");
             _ = run.addOutputFileArg(b.fmt("760-{s}.cwasm", .{f.name}));
             run.addFileArg(b.path(b.fmt("tests/regressions/760-aot-cli-exit/{s}", .{f.name})));
-            @import("build/environment.zig").setPath(run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+            @import("build/environment.zig").setPath(run, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
             run.step.dependOn(b.getInstallStep());
             run.expectExitCode(f.expected_exit);
             test_step.dependOn(&run.step);
@@ -2282,11 +2282,11 @@ pub fn build(b: *std.Build) void {
         };
         for (fixtures) |f| {
             const file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}", .{f.name}));
-            const aot_run = b.addRunArtifact(wamrc);
+            const aot_run = b.addRunArtifact(zamrc);
             aot_run.addArgs(&.{ "run", "-o" });
             _ = aot_run.addOutputFileArg(b.fmt("{s}.cwasm", .{f.name}));
             aot_run.addFileArg(file);
-            @import("build/environment.zig").setPath(aot_run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+            @import("build/environment.zig").setPath(aot_run, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
             aot_run.step.dependOn(b.getInstallStep());
             aot_run.expectExitCode(f.exit_code);
             if (f.message) |message| aot_run.expectStdErrMatch(message);
@@ -2307,11 +2307,11 @@ pub fn build(b: *std.Build) void {
 
     // Imports of interfaces that have only types need no provider.
     if (aot_trampoline_pool_target) {
-        const run = b.addRunArtifact(wamrc);
+        const run = b.addRunArtifact(zamrc);
         run.addArgs(&.{ "run", "-o" });
         _ = run.addOutputFileArg("type-only-import.cwasm");
         run.addFileArg(b.path("tests/regressions/type-only-import/run.wasm"));
-        @import("build/environment.zig").setPath(run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+        @import("build/environment.zig").setPath(run, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
         run.step.dependOn(b.getInstallStep());
         run.expectExitCode(0);
         test_step.dependOn(&run.step);
@@ -2324,12 +2324,12 @@ pub fn build(b: *std.Build) void {
         "Run the unsigned reciprocal decimal-formatting AOT regression (#1008)",
     );
     if (aot_executable_target) {
-        const run = b.addRunArtifact(wamrc);
+        const run = b.addRunArtifact(zamrc);
         run.addArg("run");
         run.addArg("-o");
         _ = run.addOutputFileArg("1008-printf-decimal.cwasm");
         run.addFileArg(b.path("tests/regressions/1008-aot-magic-u32/printf-decimal.wasm"));
-        @import("build/environment.zig").setPath(run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+        @import("build/environment.zig").setPath(run, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
         run.step.dependOn(b.getInstallStep());
         run.expectExitCode(0);
         run.expectStdOutEqual(
@@ -2365,7 +2365,7 @@ pub fn build(b: *std.Build) void {
             "tests/coldstart/noop.wasm",
         };
         for (soundness_fixtures) |fixture| {
-            const run = b.addRunArtifact(wamrc);
+            const run = b.addRunArtifact(zamrc);
             run.addArgs(&.{ "compile", "--verify-ir=load-forwarding", "-o" });
             _ = run.addOutputFileArg("verified.cwasm");
             run.addFileArg(b.path(fixture));
@@ -2375,7 +2375,7 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // #757 `wamrc verify` smoke (no wasmtime required):
+    // #757 `zamrc verify` smoke (no wasmtime required):
     //   * `verify help` → exit 0 + non-empty stdout.
     //   * `verify --wasmtime-bin=/dev/null/nope <wasm>` → spawn fails →
     //     exit 2 (setup error). Exercises the binary-resolution +
@@ -2385,21 +2385,21 @@ pub fn build(b: *std.Build) void {
     // (a valid component the AOT precompile accepts) so the smoke
     // gets past the precompile step before the wasmtime spawn fails.
     if (aot_trampoline_pool_target) {
-        const verify_help = b.addRunArtifact(wamrc);
+        const verify_help = b.addRunArtifact(zamrc);
         verify_help.addArgs(&.{ "verify", "help" });
         verify_help.expectExitCode(0);
         test_step.dependOn(&verify_help.step);
 
-        const verify_no_wasmtime = b.addRunArtifact(wamrc);
-        verify_no_wasmtime.addArgs(&.{ "verify", "--wasmtime-bin=/dev/null/nope-wamrc-757" });
+        const verify_no_wasmtime = b.addRunArtifact(zamrc);
+        verify_no_wasmtime.addArgs(&.{ "verify", "--wasmtime-bin=/dev/null/nope-zamrc-757" });
         verify_no_wasmtime.addFileArg(b.path("tests/regressions/760-aot-cli-exit/exit-ok.wasm"));
-        @import("build/environment.zig").setPath(verify_no_wasmtime, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+        @import("build/environment.zig").setPath(verify_no_wasmtime, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
         verify_no_wasmtime.step.dependOn(b.getInstallStep());
         verify_no_wasmtime.expectExitCode(2);
         test_step.dependOn(&verify_no_wasmtime.step);
     }
 
-    // Compiler IR passes tests (separate module to avoid root/wamr conflict)
+    // Compiler IR passes tests (separate module to avoid root/zamr conflict)
     const passes_test_module = compilerIrTestModule(b, target, optimize, config_module, .passes);
     const passes_tests = b.addTest(.{
         .root_module = passes_test_module,
@@ -2500,18 +2500,18 @@ pub fn build(b: *std.Build) void {
     const run_dom_frl_tests = b.addRunArtifact(dom_frl_tests);
     test_step.dependOn(&run_dom_frl_tests.step);
 
-    // Interp-vs-AOT differential tests. Own module (with its own `wamr`
+    // Interp-vs-AOT differential tests. Own module (with its own `zamr`
     // alias) so `aot_harness.zig` — which `differential.zig` imports — is
-    // reached through the `wamr` module and not duplicated into it. The
+    // reached through the `zamr` module and not duplicated into it. The
     // standalone `aot_harness` module below (used by fuzz targets) must
-    // own the file exclusively; pulling it in via the main `wamr` lib
+    // own the file exclusively; pulling it in via the main `zamr` lib
     // module would trigger Zig's "file exists in modules X and Y" error.
     const differential_test_module = b.createModule(.{
         .root_source_file = b.path("src/tests/differential.zig"),
         .target = target,
         .optimize = optimize,
     });
-    differential_test_module.addImport("wamr", lib_module);
+    differential_test_module.addImport("zamr", lib_module);
     const differential_options = b.addOptions();
     differential_options.addOption(bool, "verify_ir_triage", verify_ir_triage);
     differential_test_module.addImport("differential_options", differential_options.createModule());
@@ -2540,7 +2540,7 @@ pub fn build(b: *std.Build) void {
         // As for ssa_codegen_test.zig, Debug builds need LLVM.
         .optimize = .safe,
     });
-    fp_differential_module.addImport("wamr", lib_module);
+    fp_differential_module.addImport("zamr", lib_module);
     fp_differential_module.addImport("zabt", zabt_module);
     const fp_differential_tests = b.addTest(.{ .root_module = fp_differential_module });
     const run_fp_differential_tests = b.addRunArtifact(fp_differential_tests);
@@ -2554,7 +2554,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     simd_aot_spec_module.addImport("config", config_module);
-    simd_aot_spec_module.addImport("wamr", lib_module);
+    simd_aot_spec_module.addImport("zamr", lib_module);
     simd_aot_spec_module.addImport("zabt", zabt_module);
     const simd_aot_spec_tests = b.addTest(.{ .root_module = simd_aot_spec_module });
     const simd_aot_spec_step = b.step("test-simd-aot-spec", "Run all 66 SIMD-128 & Relaxed-SIMD spec wast files in native AOT mode");
@@ -2571,7 +2571,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
     });
     trap_order_module.addImport("config", config_module);
-    trap_order_module.addImport("wamr", lib_module);
+    trap_order_module.addImport("zamr", lib_module);
     trap_order_module.addImport("zabt", zabt_module);
     const trap_order_tests = b.addTest(.{ .root_module = trap_order_module });
     const run_trap_order_tests = b.addRunArtifact(trap_order_tests);
@@ -2587,7 +2587,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    aot_high_funcidx_module.addImport("wamr", lib_module);
+    aot_high_funcidx_module.addImport("zamr", lib_module);
     const aot_high_funcidx_tests = b.addTest(.{
         .root_module = aot_high_funcidx_module,
     });
@@ -2603,7 +2603,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    jit_thread_safety_module.addImport("wamr", lib_module);
+    jit_thread_safety_module.addImport("zamr", lib_module);
     const jit_thread_safety_tests = b.addTest(.{
         .root_module = jit_thread_safety_module,
     });
@@ -2618,7 +2618,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    jit_fast_preset_module.addImport("wamr", lib_module);
+    jit_fast_preset_module.addImport("zamr", lib_module);
     jit_fast_preset_module.addAnonymousImport("coremark_wasm", .{
         .root_source_file = b.path("tests/benchmarks/coremark/coremark_wasi.wasm"),
     });
@@ -2636,14 +2636,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    cli_sandbox_module.addImport("wamr", lib_module);
+    cli_sandbox_module.addImport("zamr", lib_module);
     cli_sandbox_module.addImport("zabt", zabt_module);
     const cli_sandbox_tests = b.addTest(.{
         .root_module = cli_sandbox_module,
     });
     const run_cli_sandbox_tests = b.addRunArtifact(cli_sandbox_tests);
-    @import("build/environment.zig").setPath(run_cli_sandbox_tests, "WAMR_BIN", exe.getEmittedBin());
-    @import("build/environment.zig").setPath(run_cli_sandbox_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_sandbox_tests, "ZAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_sandbox_tests, "ZAMRC_BIN", zamrc.getEmittedBin());
     const test_cli_sandbox_step = b.step(
         "test-cli-sandbox",
         "Run CLI sandboxing limits and --invoke integration tests (#1145)",
@@ -2653,24 +2653,24 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    cli_sandbox_blocking_module.addImport("wamr", lib_module);
+    cli_sandbox_blocking_module.addImport("zamr", lib_module);
     const cli_sandbox_blocking_tests = b.addTest(.{
         .root_module = cli_sandbox_blocking_module,
     });
     const run_cli_sandbox_blocking_tests = b.addRunArtifact(cli_sandbox_blocking_tests);
-    @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "WAMR_BIN", exe.getEmittedBin());
-    @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "ZAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_sandbox_blocking_tests, "ZAMRC_BIN", zamrc.getEmittedBin());
     const cli_pipe_io_module = b.createModule(.{
         .root_source_file = b.path("src/tests/cli_pipe_io_test.zig"),
         .target = target,
         .optimize = optimize,
     });
-    cli_pipe_io_module.addImport("wamr", lib_module);
+    cli_pipe_io_module.addImport("zamr", lib_module);
     const run_cli_pipe_io_tests = b.addRunArtifact(b.addTest(.{
         .root_module = cli_pipe_io_module,
     }));
-    @import("build/environment.zig").setPath(run_cli_pipe_io_tests, "WAMR_BIN", exe.getEmittedBin());
-    @import("build/environment.zig").setPath(run_cli_pipe_io_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_pipe_io_tests, "ZAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_pipe_io_tests, "ZAMRC_BIN", zamrc.getEmittedBin());
     test_cli_sandbox_step.dependOn(&run_cli_sandbox_tests.step);
     test_cli_sandbox_step.dependOn(&run_cli_sandbox_blocking_tests.step);
     const cli_paths_module = b.createModule(.{
@@ -2678,25 +2678,25 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    cli_paths_module.addImport("wamr", lib_module);
+    cli_paths_module.addImport("zamr", lib_module);
     cli_paths_module.addImport("zabt", zabt_module);
     const run_cli_paths_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_paths_module }));
-    @import("build/environment.zig").setPath(run_cli_paths_tests, "WAMR_BIN", exe.getEmittedBin());
-    @import("build/environment.zig").setPath(run_cli_paths_tests, "WAMRC_BIN", wamrc.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_paths_tests, "ZAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_paths_tests, "ZAMRC_BIN", zamrc.getEmittedBin());
     test_cli_sandbox_step.dependOn(&run_cli_paths_tests.step);
     test_step.dependOn(&run_cli_paths_tests.step);
     test_jit_step.dependOn(&run_cli_paths_tests.step);
-    const cli_wamrc_module = b.createModule(.{
-        .root_source_file = b.path("src/tests/cli_wamrc_test.zig"),
+    const cli_zamrc_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/cli_zamrc_test.zig"),
         .target = target,
         .optimize = optimize,
     });
-    cli_wamrc_module.addImport("wamr", lib_module);
-    const run_cli_wamrc_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_wamrc_module }));
-    @import("build/environment.zig").setPath(run_cli_wamrc_tests, "WAMR_BIN", exe.getEmittedBin());
-    @import("build/environment.zig").setPath(run_cli_wamrc_tests, "WAMRC_BIN", wamrc.getEmittedBin());
-    test_cli_sandbox_step.dependOn(&run_cli_wamrc_tests.step);
-    test_step.dependOn(&run_cli_wamrc_tests.step);
+    cli_zamrc_module.addImport("zamr", lib_module);
+    const run_cli_zamrc_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_zamrc_module }));
+    @import("build/environment.zig").setPath(run_cli_zamrc_tests, "ZAMR_BIN", exe.getEmittedBin());
+    @import("build/environment.zig").setPath(run_cli_zamrc_tests, "ZAMRC_BIN", zamrc.getEmittedBin());
+    test_cli_sandbox_step.dependOn(&run_cli_zamrc_tests.step);
+    test_step.dependOn(&run_cli_zamrc_tests.step);
     test_cli_sandbox_step.dependOn(&run_cli_pipe_io_tests.step);
     test_step.dependOn(&run_cli_sandbox_tests.step);
     test_step.dependOn(&run_cli_sandbox_blocking_tests.step);
@@ -2714,7 +2714,7 @@ pub fn build(b: *std.Build) void {
         // Debug builds need LLVM too.
         .optimize = .safe,
     });
-    ssa_codegen_module.addImport("wamr", lib_module);
+    ssa_codegen_module.addImport("zamr", lib_module);
     ssa_codegen_module.addImport("zabt", zabt_module);
     const run_ssa_codegen_tests = b.addRunArtifact(b.addTest(.{ .root_module = ssa_codegen_module }));
     test_step.dependOn(&run_ssa_codegen_tests.step);
@@ -2727,7 +2727,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    baseline_jit_module.addImport("wamr", lib_module);
+    baseline_jit_module.addImport("zamr", lib_module);
     baseline_jit_module.addAnonymousImport("coremark_wasm", .{
         .root_source_file = b.path("tests/benchmarks/coremark/coremark_wasi.wasm"),
     });
@@ -2743,7 +2743,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    osr_jit_module.addImport("wamr", lib_module);
+    osr_jit_module.addImport("zamr", lib_module);
     osr_jit_module.addImport("zabt", zabt_module);
     const run_osr_jit_tests = b.addRunArtifact(b.addTest(.{ .root_module = osr_jit_module }));
     test_step.dependOn(&run_osr_jit_tests.step);
@@ -2762,7 +2762,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    lazy_jit_spike_module.addImport("wamr", lib_module);
+    lazy_jit_spike_module.addImport("zamr", lib_module);
     lazy_jit_spike_module.addAnonymousImport("lazy_bench_fixture_wasm", .{
         .root_source_file = b.path("src/tests/lazy_bench_fixture.wasm"),
     });
@@ -2775,14 +2775,14 @@ pub fn build(b: *std.Build) void {
 
     // #625 phase 1: AOT-backed component-core smoke test. Lives in its
     // own test step for the same reason `differential.zig` does:
-    // `aot_harness.zig` cannot be pulled into the `wamr` lib module
+    // `aot_harness.zig` cannot be pulled into the `zamr` lib module
     // (it's already owned by the test runners that route through it).
     const component_aot_smoke_module = b.createModule(.{
         .root_source_file = b.path("src/tests/component_aot_smoke_test.zig"),
         .target = target,
         .optimize = optimize,
     });
-    component_aot_smoke_module.addImport("wamr", lib_module);
+    component_aot_smoke_module.addImport("zamr", lib_module);
     component_aot_smoke_module.addImport("zabt", zabt_module);
     const component_aot_smoke_tests = b.addTest(.{
         .root_module = component_aot_smoke_module,
@@ -2798,7 +2798,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    component_precompile_module.addImport("wamr", lib_module);
+    component_precompile_module.addImport("zamr", lib_module);
     component_precompile_module.addAnonymousImport("lazy_jit_tables", .{
         .root_source_file = b.path("tests/regressions/lazy-jit-tables/tables.wasm"),
     });
@@ -2809,7 +2809,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_component_precompile_tests.step);
     test_lazy_jit_step.dependOn(&run_component_precompile_tests.step);
 
-    // #676: wamrc compile-component must recurse into nested
+    // #676: zamrc compile-component must recurse into nested
     // sub-components (the dominant shape of `zabt component
     // compose -d` / `wasm-tools compose` output). Companion to the
     // single-core round-trip above.
@@ -2818,7 +2818,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    component_precompile_nested_module.addImport("wamr", lib_module);
+    component_precompile_nested_module.addImport("zamr", lib_module);
     const component_precompile_nested_tests = b.addTest(.{
         .root_module = component_precompile_nested_module,
     });
@@ -2831,7 +2831,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    component_instance_limit_module.addImport("wamr", lib_module);
+    component_instance_limit_module.addImport("zamr", lib_module);
     const component_instance_limit_tests = b.addTest(.{
         .root_module = component_instance_limit_module,
     });
@@ -2846,7 +2846,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    cwasm_cache_module.addImport("wamr", lib_module);
+    cwasm_cache_module.addImport("zamr", lib_module);
     const cwasm_cache_tests = b.addTest(.{
         .root_module = cwasm_cache_module,
     });
@@ -2861,7 +2861,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    compile_jobs_module.addImport("wamr", lib_module);
+    compile_jobs_module.addImport("zamr", lib_module);
     const compile_jobs_tests = b.addTest(.{
         .root_module = compile_jobs_module,
     });
@@ -2873,7 +2873,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    component_aot_canonlift_module.addImport("wamr", lib_module);
+    component_aot_canonlift_module.addImport("zamr", lib_module);
     const component_aot_canonlift_tests = b.addTest(.{
         .root_module = component_aot_canonlift_module,
     });
@@ -2888,7 +2888,7 @@ pub fn build(b: *std.Build) void {
         // Debug builds need LLVM too.
         .optimize = .safe,
     });
-    shared_globals_module.addImport("wamr", lib_module);
+    shared_globals_module.addImport("zamr", lib_module);
     shared_globals_module.addAnonymousImport("shared_globals_cores", .{
         .root_source_file = b.path("tests/regressions/shared-globals/cores.wasm"),
     });
@@ -2904,7 +2904,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .safe,
     });
-    shared_tables_module.addImport("wamr", lib_module);
+    shared_tables_module.addImport("zamr", lib_module);
     shared_tables_module.addAnonymousImport("shared_tables_cores", .{
         .root_source_file = b.path("tests/regressions/shared-tables/cores.wasm"),
     });
@@ -2950,7 +2950,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .safe,
     });
-    index_spaces_module.addImport("wamr", lib_module);
+    index_spaces_module.addImport("zamr", lib_module);
     for ([_][]const u8{ "outer-alias", "outer-alias-start", "outer-alias-types", "func-exports", "host-func-args" }) |name| {
         index_spaces_module.addAnonymousImport(b.fmt("index_spaces_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/index-spaces/{s}.wasm", .{name})),
@@ -2970,7 +2970,7 @@ pub fn build(b: *std.Build) void {
         // Debug builds need LLVM too.
         .optimize = .safe,
     });
-    cross_core_trap_module.addImport("wamr", lib_module);
+    cross_core_trap_module.addImport("zamr", lib_module);
     for ([_][]const u8{ "cores", "components", "http", "reenter", "start", "async", "exit", "start-exit", "run-exit", "values", "numbers", "resources", "poll", "cancel", "thread", "post-return", "ready-thread", "strings", "memory", "stdio" }) |name| {
         cross_core_trap_module.addAnonymousImport(b.fmt("cross_core_trap_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/cross-core-trap/{s}.wasm", .{name})),
@@ -2997,7 +2997,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    serve_p3_module.addImport("wamr", lib_module);
+    serve_p3_module.addImport("zamr", lib_module);
     for ([_][]const u8{ "handler", "body", "body-p2", "length" }) |name| {
         serve_p3_module.addAnonymousImport(b.fmt("serve_p3_{s}", .{name}), .{
             .root_source_file = b.path(b.fmt("tests/regressions/serve-p3/{s}.wasm", .{name})),
@@ -3010,10 +3010,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    serve_poller_module.addImport("wamr", lib_module);
+    serve_poller_module.addImport("zamr", lib_module);
     const run_serve_poller_tests = b.addRunArtifact(b.addTest(.{ .root_module = serve_poller_module }));
     test_step.dependOn(&run_serve_poller_tests.step);
-    const test_serve_p3_step = b.step("test-serve-p3", "Run `wamr serve` tests with WASI P3 and 0.2 handlers, and of its connections");
+    const test_serve_p3_step = b.step("test-serve-p3", "Run `zamr serve` tests with WASI P3 and 0.2 handlers, and of its connections");
     test_serve_p3_step.dependOn(&run_serve_p3_tests.step);
     test_serve_p3_step.dependOn(&run_serve_poller_tests.step);
 
@@ -3025,7 +3025,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    wasi_0_3_3_module.addImport("wamr", lib_module);
+    wasi_0_3_3_module.addImport("zamr", lib_module);
     const wasi_0_3_3_tests = b.addTest(.{
         .root_module = wasi_0_3_3_module,
     });
@@ -3044,7 +3044,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    component_wit_zigar_module.addImport("wamr", lib_module);
+    component_wit_zigar_module.addImport("zamr", lib_module);
     const component_wit_zigar_tests = b.addTest(.{
         .root_module = component_wit_zigar_module,
     });
@@ -3071,15 +3071,15 @@ pub fn build(b: *std.Build) void {
 
     // Cold-start budget tests (issue #395). In-process timing companion
     // to the subprocess harness in #394. Compile a 36-byte noop wasm
-    // through the just-built `wamrc` to produce a `.cwasm` fixture, then
-    // run two timing tests asserting WAMR-internal load+invoke stays
+    // through the just-built `zamrc` to produce a `.cwasm` fixture, then
+    // run two timing tests asserting Zamr-internal load+invoke stays
     // under fixed budgets. Disable with `-Dskip-coldstart=true`.
     if (aot_executable_target) {
-        const wamrc_compile_noop = b.addRunArtifact(wamrc);
-        wamrc_compile_noop.addArg("compile");
-        wamrc_compile_noop.addFileArg(b.path("tests/coldstart/noop.wasm"));
-        wamrc_compile_noop.addArg("-o");
-        const noop_cwasm = wamrc_compile_noop.addOutputFileArg("noop.cwasm");
+        const zamrc_compile_noop = b.addRunArtifact(zamrc);
+        zamrc_compile_noop.addArg("compile");
+        zamrc_compile_noop.addFileArg(b.path("tests/coldstart/noop.wasm"));
+        zamrc_compile_noop.addArg("-o");
+        const noop_cwasm = zamrc_compile_noop.addOutputFileArg("noop.cwasm");
 
         const coldstart_options = b.addOptions();
         coldstart_options.addOption(bool, "skip", skip_coldstart);
@@ -3089,7 +3089,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = .fast,
         });
-        coldstart_test_module.addImport("wamr", lib_module);
+        coldstart_test_module.addImport("zamr", lib_module);
         coldstart_test_module.addImport("coldstart_options", coldstart_options.createModule());
         coldstart_test_module.addAnonymousImport("noop_wasm", .{
             .root_source_file = b.path("tests/coldstart/noop.wasm"),
@@ -3107,9 +3107,9 @@ pub fn build(b: *std.Build) void {
 
     // ── WASI sockets (#437) end-to-end ────────────────────────────────
     // Previously compiled a tiny `wasm32-wasi` echo server and drove
-    // `wamr run --listen=…` against it. Removed in #644 alongside the
+    // `zamr run --listen=…` against it. Removed in #644 alongside the
     // AOT-only CLI policy: plain core wasm is no longer accepted by
-    // `wamr run`, and `--listen` on core wasm depended on the
+    // `zamr run`, and `--listen` on core wasm depended on the
     // interpreter `runWasm` path which no longer exists. The
     // socket-preopen plumbing it exercised lives in the library
     // (`WasiCtx.addPreopenSocket`) and is covered by lower-level
@@ -3174,7 +3174,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    aot_harness_module.addImport("wamr", lib_module);
+    aot_harness_module.addImport("zamr", lib_module);
 
     // ── CoreMark AOT runner ────────────────────────────────────────────
     // Loads a CoreMark wasi `.wasm` and executes it through the Zig AOT
@@ -3186,7 +3186,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .fast,
     });
-    coremark_module.addImport("wamr", lib_module);
+    coremark_module.addImport("zamr", lib_module);
 
     const coremark_exe = b.addExecutable(.{
         .name = "coremark-aot-runner",
@@ -3218,7 +3218,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .fast,
     });
-    coremark_profile_module.addImport("wamr", lib_module);
+    coremark_profile_module.addImport("zamr", lib_module);
 
     const coremark_profile_exe = b.addExecutable(.{
         .name = "coremark-profile-runner",
@@ -3246,7 +3246,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = if (optimize == .debug) .debug else .fast,
     });
-    simd_bench_module.addImport("wamr", lib_module);
+    simd_bench_module.addImport("zamr", lib_module);
 
     const simd_bench_exe = b.addExecutable(.{
         .name = "simd-bench-runner",
@@ -3276,7 +3276,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .fast,
     });
-    wasi_streams_bench_module.addImport("wamr", lib_module);
+    wasi_streams_bench_module.addImport("zamr", lib_module);
     const wasi_streams_bench_exe = b.addExecutable(.{
         .name = "wasi-streams-bench",
         .root_module = wasi_streams_bench_module,
@@ -3306,7 +3306,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .fast,
     });
-    wasi_microbench_module.addImport("wamr", lib_module);
+    wasi_microbench_module.addImport("zamr", lib_module);
     const wasi_microbench_exe = b.addExecutable(.{
         .name = "wasi-microbench",
         .root_module = wasi_microbench_module,
@@ -3416,10 +3416,10 @@ pub fn build(b: *std.Build) void {
         run_bench_compute.addDirectoryArg(fixtures_bundle.getDirectory());
         if (jit and optimize == .fast) {
             run_bench_compute.addArg("--skip-build");
-            run_bench_compute.addArg("--wamr-path");
+            run_bench_compute.addArg("--zamr-path");
             run_bench_compute.addFileArg(exe.getEmittedBin());
-            run_bench_compute.addArg("--wamrc-path");
-            run_bench_compute.addFileArg(wamrc.getEmittedBin());
+            run_bench_compute.addArg("--zamrc-path");
+            run_bench_compute.addFileArg(zamrc.getEmittedBin());
         }
         run_bench_compute.addPassthruArgs();
         b.step("bench-compute", "Run the pure-Zig compute, cold-start, bulk-memory, and SIMD benchmark harness")
@@ -3442,7 +3442,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         fuzz_mod.addImport("config", config_module);
-        fuzz_mod.addImport("wamr", lib_module);
+        fuzz_mod.addImport("zamr", lib_module);
         if (tgt.needs_aot) {
             fuzz_mod.addImport("aot_harness", aot_harness_module);
         }
@@ -3485,7 +3485,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
         });
         oss_mod.addImport("config", config_module);
-        oss_mod.addImport("wamr", lib_module);
+        oss_mod.addImport("zamr", lib_module);
 
         const oss_lib = b.addLibrary(.{
             .name = "fuzz-oss-" ++ tgt.name,
@@ -3517,7 +3517,7 @@ pub fn build(b: *std.Build) void {
 
     // ── WASI Preview 2 conformance gate (#479) ───────────────────────
     // Curated set of Preview-2 component fixtures (sources under
-    // `examples/`) run through `./zig-out/bin/wamr` with byte-exact
+    // `examples/`) run through `./zig-out/bin/zamr` with byte-exact
     // stdout + exit-code assertions. Strict superset of `examples-run`:
     // every component the latter runs is also a member of this gate. The
     // named step gives CI a discoverable entry point, mirroring
@@ -3533,7 +3533,7 @@ pub fn build(b: *std.Build) void {
         "wasi-p2-testsuite",
         "Run the WASI Preview 2 conformance gate (curated component examples)",
     );
-    wasi_p2_step.dependOn(component_runs.wamr);
+    wasi_p2_step.dependOn(component_runs.zamr);
 }
 
 const CompilerIrSuite = enum {
@@ -3572,7 +3572,7 @@ fn compilerIrTestModule(
 /// Wires up the Component-Model example pipeline (sources under
 /// `examples/`). Three opt-in steps are exposed:
 ///   * `zig build examples`               — build + validate all four
-///   * `zig build examples-run`           — run them through `./zig-out/bin/wamr`
+///   * `zig build examples-run`           — run them through `./zig-out/bin/zamr`
 ///   * `zig build examples-run-wasmtime`  — run them through
 ///                                          `wasmtime run -S cli-exit-with-code`
 ///                                          (cross-runtime parity gate; wasmtime v44+).
@@ -3612,7 +3612,7 @@ fn rustWasip1TargetAvailable(b: *std.Build) bool {
 /// #1141: hex SHA-256 over every file under `src/` plus `build.zig` and
 /// `build.zig.zon` (sorted paths and contents). Baked into the compiler as
 /// `config.compiler_source_digest` so the `.cwasm` cache never reuses code
-/// emitted by a different wamr build, even when `-Dversion` is unchanged.
+/// emitted by a different zamr build, even when `-Dversion` is unchanged.
 fn compilerSourceDigest(b: *std.Build) []const u8 {
     const io = b.graph.io;
     var root = b.root.root_dir.handle.openDir(io, if (b.root.sub_path.len == 0) "." else b.root.sub_path, .{}) catch |err|
@@ -3658,9 +3658,9 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     );
     const run_step = b.step(
         "examples-run",
-        "Run the runnable component examples through ./zig-out/bin/wamr",
+        "Run the runnable component examples through ./zig-out/bin/zamr",
     );
-    // Cross-runtime parity step (cataggar/wamr#457): the same four
+    // Cross-runtime parity step (wazig-dev/zamr#457): the same four
     // fixtures + assertions, but run under `wasmtime run -S
     // cli-exit-with-code` (v44+ required for the `@unstable`
     // `wasi:cli/exit.exit-with-code` feature gate the zabt-bundled
@@ -3671,7 +3671,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
         "examples-run-wasmtime",
         "Run the runnable component examples through `wasmtime run -S cli-exit-with-code` for cross-runtime parity validation",
     );
-    const runs: ComponentRunSteps = .{ .wamr = run_step, .wasmtime = run_step_wasmtime };
+    const runs: ComponentRunSteps = .{ .zamr = run_step, .wasmtime = run_step_wasmtime };
 
     // ── zig-hello ──────────────────────────────────────────────────
     // Native-`wasi:cli` command: exports `wasi:cli/run@0.2.6#run` and
@@ -3690,7 +3690,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
         },
         // `no_lld = true` traps at runtime: Zig 0.16's self-hosted wasm
         // linker mis-sets `__stack_pointer` to -1048576. Keep on LLD.
-        // https://github.com/cataggar/wamr/issues/843
+        // https://github.com/wazig-dev/zamr/issues/843
         .no_llvm = false,
         .no_lld = false,
     });
@@ -3702,8 +3702,8 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     });
     installAndValidate(b, examples_step, hello, "zig-hello.wasm");
 
-    // wamr's `populateWasiCliRun` binds `get-stdout` + the output-stream
-    // write; both wamr and wasmtime flush to the host's actual stdout.
+    // zamr's `populateWasiCliRun` binds `get-stdout` + the output-stream
+    // write; both zamr and wasmtime flush to the host's actual stdout.
     wireComponentRun(b, runs, hello, "hello from zig component\n", 0);
 
     // ── zig-adder ──────────────────────────────────────────────────
@@ -3794,7 +3794,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
 
         // Run the composed Rust-command + Zig-adder. Same alias-walking
         // path as `zig-calculator-cmd` (issue #355); produces the same
-        // two-line output. With the zabt-bundled adapter (#453) wamr +
+        // two-line output. With the zabt-bundled adapter (#453) zamr +
         // wasmtime both run the composed component end-to-end.
         wireComponentRun(b, runs, mixed_final, "40 + 2 = 42\n100 + 200 = 300\n", 0);
     }
@@ -3827,12 +3827,12 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     installAndValidate(b, examples_step, http_component, "zig-http.wasm");
 
     // End-to-end serve smoke: a small driver (tests/component-http-smoke/
-    // driver.zig) spawns `wamr serve --addr=127.0.0.1:<port>` against the
+    // driver.zig) spawns `zamr serve --addr=127.0.0.1:<port>` against the
     // built component, then hits `/` and `/missing` over TCP and asserts
     // the expected `200 "Hello, world!\n"` / `404` shapes, reading the
-    // chunked bodies that `wamr serve` and `wasmtime serve` send.
+    // chunked bodies that `zamr serve` and `wasmtime serve` send.
     //
-    // Wamr-only for now — `wireComponentRun` registers both arms on a
+    // Zamr-only for now — `wireComponentRun` registers both arms on a
     // single stdout/exit-code assertion, which doesn't fit a serve loop.
     // Cross-runtime parity through `wasmtime serve -Scli -Shttp` is a
     // future follow-up.
@@ -3841,7 +3841,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
         .target = b.graph.host,
         .optimize = .debug,
     });
-    runs.wamr.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = http_client })).step);
+    runs.zamr.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = http_client })).step);
     // Fixed port; CI is single-tenant so collisions are unlikely. Override
     // by editing this literal if it ever conflicts.
     wireServeSmoke(b, runs, "component-http-smoke-driver", "tests/component-http-smoke/driver.zig", http_client, http_component, "18080");
@@ -3872,7 +3872,7 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
     });
     installAndValidate(b, examples_step, petstore_component, "zig-http-petstore.wasm");
 
-    // End-to-end serve smoke: the driver spawns `wamr serve --addr=…`
+    // End-to-end serve smoke: the driver spawns `zamr serve --addr=…`
     // against the built component, then exercises the petstore routes
     // (GET/POST/DELETE on /pets, /pets/{id}, /pets/{id}/toys) over TCP.
     // Fixed port; distinct from the zig-http smoke's 18080.
@@ -3882,8 +3882,8 @@ fn addComponentExamples(b: *std.Build, rust_examples: bool) ComponentRunSteps {
 }
 
 const ComponentRunSteps = struct {
-    /// Parent build-step for the wamr in-tree run.
-    wamr: *std.Build.Step,
+    /// Parent build-step for the zamr in-tree run.
+    zamr: *std.Build.Step,
     /// Parent build-step for the cross-runtime parity run under
     /// `wasmtime run -S cli-exit-with-code` (assumed on `PATH`;
     /// wasmtime v44+ required for the `cli-exit-with-code`
@@ -3896,21 +3896,21 @@ const ComponentRunSteps = struct {
 /// regression fails the build promptly.
 const termination_timeout_seconds = "30";
 
-/// Same contract as `addAotThreadFixture` (compile with `wamrc`, then run the
+/// Same contract as `addAotThreadFixture` (compile with `zamrc`, then run the
 /// artifact) but the run goes through the bounded wrapper and always expects
 /// empty stdout.
 fn addBoundedAotThreadFixture(
     b: *std.Build,
     parent: *std.Build.Step,
-    wamrc: *std.Build.Step.Compile,
-    wamr_exe: *std.Build.Step.Compile,
+    zamrc: *std.Build.Step.Compile,
+    zamr_exe: *std.Build.Step.Compile,
     bounded_runner: *std.Build.Step.Compile,
     name: []const u8,
     expected_exit: u8,
     quiet_stderr: bool,
     max_elapsed_ms: ?[]const u8,
 ) void {
-    const compile = b.addRunArtifact(wamrc);
+    const compile = b.addRunArtifact(zamrc);
     compile.addArg("compile");
     compile.addArg("-o");
     const cwasm = compile.addOutputFileArg(b.fmt("{s}.cwasm", .{name}));
@@ -3923,7 +3923,7 @@ fn addBoundedAotThreadFixture(
     }
     // Use the built artifact rather than an install path: the executable
     // suffix and install layout differ per host.
-    run.addFileArg(wamr_exe.getEmittedBin());
+    run.addFileArg(zamr_exe.getEmittedBin());
     run.addArg("run");
     run.addFileArg(cwasm);
     run.expectExitCode(expected_exit);
@@ -3935,7 +3935,7 @@ fn addBoundedAotThreadFixture(
 fn addAotThreadFixture(
     b: *std.Build,
     parent: *std.Build.Step,
-    wamrc: *std.Build.Step.Compile,
+    zamrc: *std.Build.Step.Compile,
     name: []const u8,
     expected_exit: u8,
     expected_stdout: ?[]const u8,
@@ -3944,7 +3944,7 @@ fn addAotThreadFixture(
     addAotThreadFixtureExpected(
         b,
         parent,
-        wamrc,
+        zamrc,
         name,
         expected_exit,
         expected_stdout,
@@ -3956,14 +3956,14 @@ fn addAotThreadFixture(
 fn addAotThreadFixtureExpected(
     b: *std.Build,
     parent: *std.Build.Step,
-    wamrc: *std.Build.Step.Compile,
+    zamrc: *std.Build.Step.Compile,
     name: []const u8,
     expected_exit: u8,
     expected_stdout: ?[]const u8,
     expected_stderr: ?[]const u8,
     map_dir: ?[]const u8,
 ) void {
-    const run = b.addRunArtifact(wamrc);
+    const run = b.addRunArtifact(zamrc);
     run.addArg("run");
     run.addArg("-o");
     _ = run.addOutputFileArg(b.fmt("{s}.cwasm", .{name}));
@@ -3972,7 +3972,7 @@ fn addAotThreadFixtureExpected(
         run.addArg("--");
         run.addArg(b.fmt("--map-dir={s}", .{mapping}));
     }
-    @import("build/environment.zig").setPath(run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+    @import("build/environment.zig").setPath(run, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
     run.step.dependOn(b.getInstallStep());
     run.expectExitCode(expected_exit);
     if (expected_stdout) |stdout| run.expectStdOutEqual(stdout);
@@ -3980,15 +3980,15 @@ fn addAotThreadFixtureExpected(
     parent.dependOn(&run.step);
 }
 
-/// Register one component fixture against both run parents. The wamr
-/// arm spawns the freshly-built `wamrc run` (which compiles the
+/// Register one component fixture against both run parents. The zamr
+/// arm spawns the freshly-built `zamrc run` (which compiles the
 /// component into sibling `<stem>.cwasm.json` + `<stem>.<N>.cwasm`
-/// files if missing or stale and then spawns `wamr run` itself with
+/// files if missing or stale and then spawns `zamr run` itself with
 /// stdio inherited). The wasmtime arm uses `wasmtime run -S
 /// cli-exit-with-code`. Both arms assert the same expected stdout
 /// + exit code, so byte-equivalent output across runtimes is the
 /// parity invariant the CI cross-validation job enforces
-/// (cataggar/wamr#457).
+/// (wazig-dev/zamr#457).
 fn wireComponentRun(
     b: *std.Build,
     runs: ComponentRunSteps,
@@ -3997,16 +3997,16 @@ fn wireComponentRun(
     expected_exit: u8,
 ) void {
     {
-        const run = b.addSystemCommand(&.{"wamrc"});
+        const run = b.addSystemCommand(&.{"zamrc"});
         run.argv.clearRetainingCapacity();
-        run.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = "wamrc" } });
+        run.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = "zamrc" } });
         run.addArg("run");
         run.addFileArg(component);
-        @import("build/environment.zig").setPath(run, "WAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr" } });
+        @import("build/environment.zig").setPath(run, "ZAMR_BIN", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr" } });
         run.step.dependOn(b.getInstallStep());
         run.expectExitCode(expected_exit);
         run.expectStdOutEqual(expected_stdout);
-        runs.wamr.dependOn(&run.step);
+        runs.zamr.dependOn(&run.step);
     }
     {
         const run = b.addSystemCommand(&.{ "wasmtime", "run", "-S", "cli-exit-with-code" });
@@ -4017,9 +4017,9 @@ fn wireComponentRun(
     }
 }
 
-/// Compile `component` with the installed `wamrc`, serve it with the installed `wamr
-/// serve`, and check its answers with the driver at `source`. The driver starts `wamr`
-/// itself: `wamrc serve` would leave `wamr` running when the driver stops it. Wamr only:
+/// Compile `component` with the installed `zamrc`, serve it with the installed `zamr
+/// serve`, and check its answers with the driver at `source`. The driver starts `zamr`
+/// itself: `zamrc serve` would leave `zamr` running when the driver stops it. Zamr only:
 /// `wireComponentRun` asserts on stdout and exit code, which does not fit a serve loop.
 fn wireServeSmoke(
     b: *std.Build,
@@ -4040,22 +4040,22 @@ fn wireServeSmoke(
         }),
     });
     const exe = b.graph.host.result.exeFileExt();
-    const compile = b.addSystemCommand(&.{"wamrc"});
+    const compile = b.addSystemCommand(&.{"zamrc"});
     compile.argv.clearRetainingCapacity();
-    compile.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = b.fmt("wamrc{s}", .{exe}) } });
+    compile.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = b.fmt("zamrc{s}", .{exe}) } });
     compile.addArg("compile-component");
     compile.addFileArg(component);
     compile.addArg("-o");
     const manifest = compile.addOutputFileArg(b.fmt("{s}.cwasm.json", .{name}));
     compile.step.dependOn(b.getInstallStep());
     const run = b.addRunArtifact(driver);
-    run.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = b.fmt("wamr{s}", .{exe}) } });
+    run.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = b.fmt("zamr{s}", .{exe}) } });
     run.addFileArg(manifest);
     run.addFileArg(component);
     run.addArg(port);
     run.step.dependOn(b.getInstallStep());
     run.expectExitCode(0);
-    runs.wamr.dependOn(&run.step);
+    runs.zamr.dependOn(&run.step);
 }
 
 const ZigWasmCompile = struct {

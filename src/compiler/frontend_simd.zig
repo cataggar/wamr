@@ -1363,7 +1363,7 @@ pub fn lowerSimd(
             try vreg_stack.append(allocator, dest);
         },
         else => {
-            frontend.report("wamrc: unsupported SIMD opcode 0x{X}\n", .{@backingInt(simd_op)});
+            frontend.report("zamrc: unsupported SIMD opcode 0x{X}\n", .{@backingInt(simd_op)});
             return error.UnsupportedOpcode;
         },
     }

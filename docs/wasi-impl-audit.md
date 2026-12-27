@@ -2,14 +2,14 @@
 
 | Field         | Value                                                  |
 | ------------- | ------------------------------------------------------ |
-| Origin commit | [`05ea2181`](https://github.com/cataggar/wamr/commit/05ea21812c8df4d9bbdf713d6a70f8e4eacb3aec) |
+| Origin commit | [`05ea2181`](https://github.com/wazig-dev/zamr/commit/05ea21812c8df4d9bbdf713d6a70f8e4eacb3aec) |
 | Audit date    | 2026-07-16                                             |
 | Adapter file  | [`src/component/wasi_cli_adapter.zig`](../src/component/wasi_cli_adapter.zig) |
 | WIT/test pin  | [`wasi-testsuite@7d0a7811`](https://github.com/WebAssembly/wasi-testsuite/commit/7d0a78116fa9955dd2d113beb8583bc9648b6116) |
-| Tracker       | [#616 C1](https://github.com/cataggar/wamr/issues/616) (quarterly WIT-vs-implementation audit) |
+| Tracker       | [#616 C1](https://github.com/wazig-dev/zamr/issues/616) (quarterly WIT-vs-implementation audit) |
 | Companion     | [`tests/wasi-conformance-audit.md`](../tests/wasi-conformance-audit.md) — fixture-pass-rate audit; this doc is the method-level companion. |
 
-This audit walks every WIT method on every WASI interface that wamr
+This audit walks every WIT method on every WASI interface that zamr
 registers, and marks each one as **✅ Implemented**, **⚠️ Stub**,
 **❌ Missing**, or **N/A** (deliberately out of scope or type-only).
 The companion `docs/wasi.md` gives the embedder-facing matrix; this
@@ -137,7 +137,7 @@ branch are not inputs:
   copy (`blobstore`, `container`, `types` — 28 functions/methods
   including 4 resource drops, bridged to `wasi:io/streams`; `#972 E2`).
   Logging (`log` + `kv-log`, structured `key=value` / JSON context
-  parsing, and `--log-format=<text|json>` / `WAMR_LOG_FORMAT`;
+  parsing, and `--log-format=<text|json>` / `ZAMR_LOG_FORMAT`;
   `#972 E5`) and config have no vendored WIT or fixture corpus in
   this tree; their two-method denominators are therefore checked against
   their published package shapes and called out as a provenance
@@ -167,7 +167,7 @@ Resource-drop entries are required by the canonical ABI for every
   with a real enabled path are not stubs merely because the default
   profile denies access.
 * **❌ Missing** — declared in upstream WIT but **not registered**
-  in wamr. A guest that imports the method will fail at
+  in zamr. A guest that imports the method will fail at
   `linkImports`. Counts toward the gap percentage.
 * **N/A** — explicitly out of scope: a type-only interface (no
   WIT functions, e.g. `wasi:io/streams@0.3.0`), a deliberately-
@@ -180,7 +180,7 @@ Resource-drop entries are required by the canonical ABI for every
 | :--- | :------ |
 | ✅   | Implemented (real syscall / library call). |
 | ⚠️   | Stub — registered, canned error or no-op return. |
-| ❌   | Missing — upstream WIT declares it, wamr does not register it. |
+| ❌   | Missing — upstream WIT declares it, zamr does not register it. |
 | N/A | Type-only interface or deliberately out-of-scope. |
 
 ## Summary
@@ -206,12 +206,12 @@ the three unstable P3 timezone methods. Guest exports
 P2 `cli/run.run`, P2 `http/incoming-handler.handle`, and P3
 `cli/run.run` are also outside the host-import denominator.
 
-After [PR #908](https://github.com/cataggar/wamr/pull/908), the final
+After [PR #908](https://github.com/wazig-dev/zamr/pull/908), the final
 testsuite pin passes **41/41** under P3 AOT, **41/41** under P3 JIT,
 and **41/41** under Wasmtime parity. Those fixture results exercise
 only methods imported by those 41 binaries; they do **not** establish
 351/352 method implementation coverage. The stable host-import audit
-was completed by [PR #909](https://github.com/cataggar/wamr/pull/909):
+was completed by [PR #909](https://github.com/wazig-dev/zamr/pull/909):
 351/352 (99.7 %) are implemented, with only
 `wasi:filesystem/types.filesystem-error-code` returning canned
 `option::none`.
@@ -294,8 +294,8 @@ ordinary splice restricts the fast path to pipe pairs and uses
 `SPLICE_F_NONBLOCK`, while blocking-splice waits and retries `EAGAIN`.
 Unsupported endpoint pairs and non-Linux targets still read and write
 through the bounded host scratch buffer. The Linux fast path completed
-[#616 A2](https://github.com/cataggar/wamr/issues/616) in
-[PR #909](https://github.com/cataggar/wamr/pull/909).
+[#616 A2](https://github.com/wazig-dev/zamr/issues/616) in
+[PR #909](https://github.com/wazig-dev/zamr/pull/909).
 
 ### `wasi:cli/stderr`
 
@@ -385,12 +385,12 @@ Pinned WIT: [`error.wit`](https://github.com/WebAssembly/wasi-io/blob/176892a2b6
 
 | WIT method | Status | Adapter location | Notes |
 | --- | :-: | --- | --- |
-| `[method]error.to-debug-string` | ✅ | :6278 | Audit fill-in (#583, PR #604). wamr does not track io-error provenance — returns an opaque `"wasi:io error (opaque host handle #N)"` description. |
+| `[method]error.to-debug-string` | ✅ | :6278 | Audit fill-in (#583, PR #604). zamr does not track io-error provenance — returns an opaque `"wasi:io error (opaque host handle #N)"` description. |
 | `[resource-drop]error` | ✅ | :6271 | — |
 
 2/2 (100 %). The `to-debug-string` method was flipped from ❌ to ✅
 in PR #604's follow-up — the host returns a best-effort opaque
-description (handle-suffixed) since wamr does not currently keep an
+description (handle-suffixed) since zamr does not currently keep an
 io-error table.
 
 ### `wasi:clocks/wall-clock`
@@ -519,7 +519,7 @@ Pinned WIT: [`network.wit`](https://github.com/WebAssembly/wasi-sockets/blob/bb2
 
 | WIT method | Status | Adapter location | Notes |
 | --- | :-: | --- | --- |
-| `network-error-code` (`@unstable`, free fn) | N/A | :14879 | Registered, but excluded from the stable denominator. It always returns `option::none` because wamr's typed sockets errors do not retain `io-error` provenance. |
+| `network-error-code` (`@unstable`, free fn) | N/A | :14879 | Registered, but excluded from the stable denominator. It always returns `option::none` because zamr's typed sockets errors do not retain `io-error` provenance. |
 | `[resource-drop]network` | ✅ | :14876 | — |
 
 1/1 stable host method implemented (100 %). The unstable free
@@ -571,7 +571,7 @@ Pinned WIT: [`tcp.wit`](https://github.com/WebAssembly/wasi-sockets/blob/bb247e2
 
 29/29 (100 %). Allow-list-gated; real
 `bind` / `connect` / `listen` / `accept`; SO_REUSEADDR; POSIX +
-Windows parity (`bindAndGetsockname` shim, [PR #587](https://github.com/cataggar/wamr/pull/587)).
+Windows parity (`bindAndGetsockname` shim, [PR #587](https://github.com/wazig-dev/zamr/pull/587)).
 
 ### `wasi:sockets/tcp-create-socket`
 
@@ -749,7 +749,7 @@ are called out separately as zero-method adapter registrations.
 
 3/3 (100 %). Host-attached `stream<u8>` + ready
 `future<result<_,error-code>>`
-([PR #514](https://github.com/cataggar/wamr/pull/514) / #548).
+([PR #514](https://github.com/wazig-dev/zamr/pull/514) / #548).
 
 ### `wasi:cli/exit@0.3.0`
 
@@ -812,7 +812,7 @@ Identical surface to 0.2.
 0/0 (N/A). The P3 `stream<u8>` / `future<…>` engine lives in the
 canonical-ABI (see `comp_inst.streams` and the executor in
 `stream_canon.zig` / `async_canon.zig`), not on the adapter
-([PR #510](https://github.com/cataggar/wamr/pull/510) / #481).
+([PR #510](https://github.com/wazig-dev/zamr/pull/510) / #481).
 
 ### `wasi:clocks/monotonic-clock@0.3.0`
 
@@ -820,7 +820,7 @@ canonical-ABI (see `comp_inst.streams` and the executor in
 | --- | :-: | --- | --- |
 | `now` | ✅ | wasi_cli_adapter.zig:6381 | — |
 | `get-resolution` | ✅ | :6384 | 0.3 rename of `resolution`. |
-| `wait-for` | ✅ | :6387 | Host-driven `task.cancel`-aware ([PR #558](https://github.com/cataggar/wamr/pull/558)). |
+| `wait-for` | ✅ | :6387 | Host-driven `task.cancel`-aware ([PR #558](https://github.com/wazig-dev/zamr/pull/558)). |
 | `wait-until` | ✅ | :6390 | Same. |
 
 4/4 (100 %).
@@ -852,7 +852,7 @@ P3 `populateWasiProviders` matcher binds the type-only import.
 | `to-debug-string` (`@unstable`) | N/A | — |
 
 The vendored WIT gates all three behind
-`@unstable(feature = clocks-timezone)`. wamr does not register the
+`@unstable(feature = clocks-timezone)`. zamr does not register the
 interface; all are excluded from the stable denominator.
 
 ### `wasi:random/random@0.3.0`
@@ -902,8 +902,8 @@ descriptor method becomes `async func` returning
 
 | WIT method | Status | Adapter location | Notes |
 | --- | :-: | --- | --- |
-| `[method]descriptor.read-via-stream` | ✅ | wasi_cli_adapter.zig:9204 | Host-driver eager-lower; see [PR #577](https://github.com/cataggar/wamr/pull/577). |
-| `[method]descriptor.write-via-stream` | ✅ | :9205 | Host-driver pwrite ([PR #577](https://github.com/cataggar/wamr/pull/577)). |
+| `[method]descriptor.read-via-stream` | ✅ | wasi_cli_adapter.zig:9204 | Host-driver eager-lower; see [PR #577](https://github.com/wazig-dev/zamr/pull/577). |
+| `[method]descriptor.write-via-stream` | ✅ | :9205 | Host-driver pwrite ([PR #577](https://github.com/wazig-dev/zamr/pull/577)). |
 | `[method]descriptor.append-via-stream` | ✅ | :9206 | — |
 | `[method]descriptor.read-directory` | ✅ | :9208 | `stream<directory-entry>` driver. |
 | `[method]descriptor.advise` | ✅ | :9210 | Async wrapper over 0.2 body. |
@@ -933,8 +933,8 @@ descriptor method becomes `async func` returning
 
 ### `wasi:sockets/types@0.3.0`
 
-Unified TCP + UDP resource surface ([PR #486](https://github.com/cataggar/wamr/pull/486)
-/ [#544](https://github.com/cataggar/wamr/pull/544) / [#565](https://github.com/cataggar/wamr/pull/565)).
+Unified TCP + UDP resource surface ([PR #486](https://github.com/wazig-dev/zamr/pull/486)
+/ [#544](https://github.com/wazig-dev/zamr/pull/544) / [#565](https://github.com/wazig-dev/zamr/pull/565)).
 Getters/setters are wrapped via `p3SocketWrapper(...)` so the 0.2
 bodies serve both surfaces.
 
@@ -996,8 +996,8 @@ bodies serve both surfaces.
 
 ### `wasi:http/types@0.3.0`
 
-Unified `request` / `response` resource ([PR #487](https://github.com/cataggar/wamr/pull/487)
-/ [#568](https://github.com/cataggar/wamr/pull/568)).
+Unified `request` / `response` resource ([PR #487](https://github.com/wazig-dev/zamr/pull/487)
+/ [#568](https://github.com/wazig-dev/zamr/pull/568)).
 
 | WIT method | Status | Adapter location |
 | --- | :-: | --- |
@@ -1062,8 +1062,8 @@ therefore implements a valid real HTTP(S)-forwarding path.
 | `send` | ✅ | wasi_cli_adapter.zig:21995 |
 
 1/1 (100 %). Outbound async state machine; HTTP + HTTPS via
-`std.http.Client` + `std.crypto.tls` ([PR #583 A2](https://github.com/cataggar/wamr/issues/583)
-/ [#590](https://github.com/cataggar/wamr/pull/590)).
+`std.http.Client` + `std.crypto.tls` ([PR #583 A2](https://github.com/wazig-dev/zamr/issues/583)
+/ [#590](https://github.com/wazig-dev/zamr/pull/590)).
 
 ## Cross-version (no version-multiplex split)
 
@@ -1095,14 +1095,14 @@ Vendored WIT:
 
 | WIT method | Status | Adapter location | Notes |
 | --- | :-: | --- | --- |
-| `increment` (free fn) | ✅ | wasi_cli_adapter.zig:22202 | Real arithmetic over the bucket map ([PR #583 B4](https://github.com/cataggar/wamr/issues/583)). |
+| `increment` (free fn) | ✅ | wasi_cli_adapter.zig:22202 | Real arithmetic over the bucket map ([PR #583 B4](https://github.com/wazig-dev/zamr/issues/583)). |
 | `swap` (free fn) | ✅ | :22203 | Atomic compare-and-swap; writes on match and returns a refreshed retry handle on mismatch. |
 | `[static]cas.new` | ✅ | :22204 | Captures the current bucket/key value in a live CAS resource. |
 | `[method]cas.current` | ✅ | :22205 | Returns the captured optional byte value. |
 | `[resource-drop]cas` | ✅ | :22206 | Frees the live CAS resource and owned snapshot. |
 
 5/5 implemented (100 %). The three formerly stubbed CAS operations
-were completed by [PR #608](https://github.com/cataggar/wamr/pull/608).
+were completed by [PR #608](https://github.com/wazig-dev/zamr/pull/608).
 
 ### `wasi:keyvalue/batch@0.2.0-draft2`
 
@@ -1183,7 +1183,7 @@ Pinned reference: [`logging.wit`](https://github.com/WebAssembly/wasi-logging/bl
 
 | WIT method | Status | Adapter location | Notes |
 | --- | :-: | --- | --- |
-| `log` (free fn) | ✅ | wasi_cli_adapter.zig:11029 | Routes to host stderr + `std.log.scoped(.wasi_guest)`; level filter via `--log-level` / `WAMR_LOG_LEVEL`; structured context parsing (`key=value` and JSON object) and `--log-format=<text\|json>` / `WAMR_LOG_FORMAT` (`#972 E5`). |
+| `log` (free fn) | ✅ | wasi_cli_adapter.zig:11029 | Routes to host stderr + `std.log.scoped(.wasi_guest)`; level filter via `--log-level` / `ZAMR_LOG_LEVEL`; structured context parsing (`key=value` and JSON object) and `--log-format=<text\|json>` / `ZAMR_LOG_FORMAT` (`#972 E5`). |
 | `kv-log` (free fn) | ✅ | :11032 | Structured key-value logging (`list<tuple<string, string>>`) merged with parsed context fields in text or JSON-lines output (`#972 E5`). |
 
 2/2 (100 %). The `_p2` slot (`populateWasiLoggingP2`, line 11045)
@@ -1197,7 +1197,7 @@ Pinned WIT: [`store.wit`](https://github.com/WebAssembly/wasi-config/blob/f5bf41
 
 | WIT method | Status | Adapter location | Notes |
 | --- | :-: | --- | --- |
-| `get` (free fn) | ✅ | wasi_cli_adapter.zig:23528 | Layered: `--config-store=PATH.json` overrides `WAMR_CONFIG_<KEY>` env. |
+| `get` (free fn) | ✅ | wasi_cli_adapter.zig:23528 | Layered: `--config-store=PATH.json` overrides `ZAMR_CONFIG_<KEY>` env. |
 | `get-all` (free fn) | ✅ | :23531 | Same layering. |
 
 2/2 (100 %). The `error::upstream` / `error::io` arms are
@@ -1221,6 +1221,6 @@ Re-run this audit against any future `main` SHA by:
    summary.
 
 Previous refresh: `bf7ab7ef` (2026-07-13). This refresh completed
-[#616 C1](https://github.com/cataggar/wamr/issues/616) in
-[PR #909](https://github.com/cataggar/wamr/pull/909). Quarterly
+[#616 C1](https://github.com/wazig-dev/zamr/issues/616) in
+[PR #909](https://github.com/wazig-dev/zamr/pull/909). Quarterly
 cadence: next review in mid-October 2026.

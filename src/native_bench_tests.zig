@@ -183,7 +183,7 @@ test "native benchmark evidence retains terminal bytes after closing clock failu
             var bytes: [2048]u8 = undefined;
             var writer = std.Io.Writer.fixed(&bytes);
             try runner.writeInvocationEvidence(&writer, "first", 0, result);
-            const prefix = "WAMR_NATIVE_INVOCATION=";
+            const prefix = "ZAMR_NATIVE_INVOCATION=";
             const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered()[prefix.len..], .{});
             defer parsed.deinit();
             try expect(parsed.value.object.get("ticks").? == .null);

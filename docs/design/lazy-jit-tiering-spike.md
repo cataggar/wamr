@@ -1,10 +1,10 @@
 # Lazy JIT tiering spike: `.fast` first-call, background `.full` upgrade
 
-> Design record. `wamr run` no longer compiles with the `.fast` preset described here: the first tier is the baseline compiler, and what that does not support is compiled with `.full`.
+> Design record. `zamr run` no longer compiles with the `.fast` preset described here: the first tier is the baseline compiler, and what that does not support is compiled with `.full`.
 
 Status: **DESIGN SPIKE ONLY**. This note proposes the narrow x86_64/core-wasm follow-up to the existing lazy-JIT prototype in [`docs/design/lazy-jit-spike.md`](./lazy-jit-spike.md). It does **not** add code by itself.
 
-Tracking: [#893](https://github.com/cataggar/wamr/issues/893). Builds on [#862](https://github.com/cataggar/wamr/issues/862), [#861](https://github.com/cataggar/wamr/issues/861), [#860](https://github.com/cataggar/wamr/issues/860), and [#859](https://github.com/cataggar/wamr/issues/859).
+Tracking: [#893](https://github.com/wazig-dev/zamr/issues/893). Builds on [#862](https://github.com/wazig-dev/zamr/issues/862), [#861](https://github.com/wazig-dev/zamr/issues/861), [#860](https://github.com/wazig-dev/zamr/issues/860), and [#859](https://github.com/wazig-dev/zamr/issues/859).
 
 ## Goal
 
@@ -86,7 +86,7 @@ That keeps first-call latency low while still preserving enough state to rerun t
 
 ### Important rule
 
-If the module was already compiled with `WAMR_JIT_FULL_OPT=1` / `pass_preset = .full`, **do not queue a tier-up job**. The function is already at the top tier.
+If the module was already compiled with `ZAMR_JIT_FULL_OPT=1` / `pass_preset = .full`, **do not queue a tier-up job**. The function is already at the top tier.
 
 ## 2) What thread/queue does the background work
 
@@ -123,7 +123,7 @@ That is the minimum synchronization worth adding beyond #862's current “single
 
 ### Process-global config contract
 
-This design does **not** relax #859: process-global knobs like `WAMR_JIT_FULL_OPT`, debug flags, and code-budget settings still have to be configured before concurrent work begins. Tiering only adds per-instance worker state, not a new global compiler pool.
+This design does **not** relax #859: process-global knobs like `ZAMR_JIT_FULL_OPT`, debug flags, and code-budget settings still have to be configured before concurrent work begins. Tiering only adds per-instance worker state, not a new global compiler pool.
 
 ## 3) How the optimized entry point is published without racing callers
 
@@ -263,7 +263,7 @@ With the current #862 eligibility rules, CoreMark is mainly a **ceiling/referenc
 
 ### Additional likely touch points
 
-- `src/main.zig` for an explicit tiering env/flag (separate from `WAMR_JIT_FULL_OPT`, which should keep meaning “compile everything eagerly at `.full`”)
+- `src/main.zig` for an explicit tiering env/flag (separate from `ZAMR_JIT_FULL_OPT`, which should keep meaning “compile everything eagerly at `.full`”)
 - `src/tests/lazy_jit_spike_test.zig` plus a new tiering-focused test file for:
   - same-function concurrent first call,
   - background publish while callers continue succeeding,

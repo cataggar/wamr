@@ -30,8 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - identifier: cataggar.wamr
-          - identifier: cataggar.wamrc
+          - identifier: cataggar.zamr
+          - identifier: cataggar.zamrc
     steps:
       - name: Extract version
         id: version

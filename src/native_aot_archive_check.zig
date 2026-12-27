@@ -1,6 +1,6 @@
 //! Link-only consumer of the real static archive; not an application entry.
-extern fn wamr_aot_contract_version() u32;
+extern fn zamr_aot_contract_version() u32;
 
-export fn wamr_native_archive_pie_entry() u32 {
-    return wamr_aot_contract_version();
+export fn zamr_native_archive_pie_entry() u32 {
+    return zamr_aot_contract_version();
 }

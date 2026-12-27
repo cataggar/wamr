@@ -1,11 +1,11 @@
 //! CLI sandboxing limit flags (`--fuel`, `--timeout`, `--max-memory`,
 //! `--max-table-elements`) and legacy limit flag handling (`--heap-size`,
-//! `--stack-size`), shared between `wamr run` and `wamr serve`.
+//! `--stack-size`), shared between `zamr run` and `zamr serve`.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-pub const Watchdog = wamr.timeout_watchdog.Watchdog;
+pub const Watchdog = zamr.timeout_watchdog.Watchdog;
 
 pub const SandboxFlags = struct {
     /// Deterministic fuel limit (`--fuel <N>`, N > 0).
@@ -20,7 +20,7 @@ pub const SandboxFlags = struct {
     /// Convert `max_memory_bytes` to whole 64 KiB Wasm pages using overflow-safe u64 math.
     pub fn maxMemoryPages(self: SandboxFlags) ?u32 {
         const bytes = self.max_memory_bytes orelse return null;
-        const pages_u64 = bytes / wamr.types.MemoryInstance.page_size;
+        const pages_u64 = bytes / zamr.types.MemoryInstance.page_size;
         return @intCast(@min(pages_u64, @as(u64, std.math.maxInt(u32))));
     }
 
@@ -36,7 +36,7 @@ pub const SandboxFlags = struct {
     pub fn interpFuelBudget(self: SandboxFlags) u64 {
         if (self.fuel) |f| return f;
         if (self.timeout_ms != null) return std.math.maxInt(u64);
-        return wamr.interp.default_fuel;
+        return zamr.interp.default_fuel;
     }
 
     pub fn anyLimitActive(self: SandboxFlags) bool {
@@ -166,7 +166,7 @@ pub fn tryParseArg(flags: *SandboxFlags, args: []const []const u8, index: *usize
 pub fn tryParseStackSize(stack_size: *u32, args: []const []const u8, index: *usize) ParseOutcome {
     const arg = args[index.*];
     if (!matchesFlag(arg, "--stack-size")) return .not_matched;
-    if (comptime wamr.config.interp and !wamr.config.aot) {
+    if (comptime zamr.config.interp and !zamr.config.aot) {
         const val = takeFlagValue("--stack-size", args, index) orelse {
             std.debug.print("error: --stack-size requires a positive integer value\n", .{});
             return .{ .err = 2 };
@@ -191,8 +191,8 @@ pub fn tryParseStackSize(stack_size: *u32, args: []const []const u8, index: *usi
 /// until `Watchdog.stop()` returns.
 pub const AotWatchdogTarget = struct {
     flag: *std.atomic.Value(u32),
-    inst: *wamr.aot_runtime.AotInstance,
-    manager: ?*wamr.thread_manager.ThreadManager = null,
+    inst: *zamr.aot_runtime.AotInstance,
+    manager: ?*zamr.thread_manager.ThreadManager = null,
 
     fn trigger(ctx: ?*anyopaque) void {
         const self: *AotWatchdogTarget = @ptrCast(@alignCast(ctx.?));
@@ -216,8 +216,8 @@ pub fn startAotWatchdog(
 /// shared-memory `atomic.wait` waiters and any active WASI thread group).
 pub const InterpWatchdogTarget = struct {
     flag: *std.atomic.Value(u32),
-    inst: *wamr.types.ModuleInstance,
-    manager: ?*wamr.thread_manager.ThreadManager = null,
+    inst: *zamr.types.ModuleInstance,
+    manager: ?*zamr.thread_manager.ThreadManager = null,
 
     fn trigger(ctx: ?*anyopaque) void {
         const self: *InterpWatchdogTarget = @ptrCast(@alignCast(ctx.?));
@@ -238,8 +238,8 @@ pub fn startInterpWatchdog(
 
 /// Print a consistent AOT trap diagnostic, distinguishing fuel exhaustion and timeout.
 pub fn printAotTrapError(
-    inst: *wamr.aot_runtime.AotInstance,
-    err: wamr.aot_runtime.ScalarCallError,
+    inst: *zamr.aot_runtime.AotInstance,
+    err: zamr.aot_runtime.ScalarCallError,
     timed_out: bool,
 ) void {
     if (timed_out) {
@@ -247,7 +247,7 @@ pub fn printAotTrapError(
         return;
     }
     if (err == error.WasmTrap) {
-        switch (wamr.aot_runtime.lastTrapReason(inst)) {
+        switch (zamr.aot_runtime.lastTrapReason(inst)) {
             .timed_out => {
                 std.debug.print("error: execution timed out\n", .{});
                 return;
@@ -264,7 +264,7 @@ pub fn printAotTrapError(
             .host_import_failed,
             .unresolved_import,
             => |reason| {
-                std.debug.print("Error: AOT execution failed: {s}\n", .{wamr.aot_runtime.trapReasonText(reason)});
+                std.debug.print("Error: AOT execution failed: {s}\n", .{zamr.aot_runtime.trapReasonText(reason)});
                 return;
             },
             .unaligned_atomic => {

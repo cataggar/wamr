@@ -1,25 +1,25 @@
-//! `wamr serve`: one instance answers many requests, and HTTP/1.0 clients get bodies
+//! `zamr serve`: one instance answers many requests, and HTTP/1.0 clients get bodies
 //! that they can read.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const adapter_mod = wamr.wasi_cli_adapter;
+const adapter_mod = zamr.wasi_cli_adapter;
 const http2 = adapter_mod.http2;
-const streams = wamr.wasi_p2_streams;
-const instance_mod = wamr.component_instance;
-const HttpInstance = wamr.component_http_instance.HttpInstance;
+const streams = zamr.wasi_p2_streams;
+const instance_mod = zamr.component_instance;
+const HttpInstance = zamr.component_http_instance.HttpInstance;
 
 const handler_wasm = @embedFile("serve_p3_handler");
 const handler_name = "wasi:http/handler@0.3.0/handle";
 const p2_handler_name = "wasi:http/incoming-handler@0.2.6/handle";
 
 test "a serve instance uses the memory of the requests that it answered again" {
-    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    if (comptime !zamr.config.interp) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const component = try wamr.component_loader.load(handler_wasm, arena.allocator());
+    const component = try zamr.component_loader.load(handler_wasm, arena.allocator());
     var adapter: adapter_mod.WasiCliAdapter = .init(gpa);
     defer adapter.deinit();
     const listen: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
@@ -61,8 +61,8 @@ const Fixture = struct {
             self.adapter.deinit();
             self.arena.deinit();
         }
-        const component = try self.arena.allocator().create(wamr.component_types.Component);
-        component.* = try wamr.component_loader.load(wasm, self.arena.allocator());
+        const component = try self.arena.allocator().create(zamr.component_types.Component);
+        component.* = try zamr.component_loader.load(wasm, self.arena.allocator());
         self.inst = try instance_mod.instantiate(component, gpa);
         errdefer self.inst.deinit();
         try adapter_mod.populateWasiProviders(&self.adapter, component, &self.providers);
@@ -70,7 +70,7 @@ const Fixture = struct {
     }
 
     fn deinit(self: *Fixture) void {
-        wamr.http_message_ends.releaseInstance(&self.adapter, self.inst);
+        zamr.http_message_ends.releaseInstance(&self.adapter, self.inst);
         self.inst.deinit();
         self.providers.deinit(std.testing.allocator);
         self.adapter.deinit();
@@ -94,7 +94,7 @@ const Fixture = struct {
 };
 
 test "an HTTP/2 client gets an answer if the response is invalid" {
-    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    if (comptime !zamr.config.interp) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -128,7 +128,7 @@ test "an HTTP/2 client gets an answer if the response is invalid" {
 }
 
 test "an HTTP/1.0 client gets a body of unknown length without chunks, and the connection ends" {
-    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    if (comptime !zamr.config.interp) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     for ([_][]const u8{ @embedFile("serve_p3_body"), @embedFile("serve_p3_body-p2") }, [_]bool{ true, false }) |wasm, p3| {
         errdefer std.debug.print("{s}\n", .{if (p3) "WASI 0.3" else "WASI 0.2"});
@@ -185,7 +185,7 @@ test "an HTTP/1.0 client gets a body of unknown length without chunks, and the c
 }
 
 test "a request whose body has no known end gets 400, and the connection ends" {
-    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    if (comptime !zamr.config.interp) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     for ([_][]const u8{ @embedFile("serve_p3_body"), @embedFile("serve_p3_body-p2") }, [_]bool{ true, false }) |wasm, p3| {
         errdefer std.debug.print("{s}\n", .{if (p3) "WASI 0.3" else "WASI 0.2"});
@@ -221,7 +221,7 @@ test "a request whose body has no known end gets 400, and the connection ends" {
 }
 
 test "an HTTP/2 request with a field for one connection gets its stream reset, and the next one an answer" {
-    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    if (comptime !zamr.config.interp) return error.SkipZigTest;
     const Answer = struct { u31, []const u8 };
     const bad: []const http2.HeaderField = &.{.{ .name = "transfer-encoding", .value = "chunked" }};
     const check: []const http2.HeaderField = &.{.{ .name = "x-check", .value = "yes" }};
@@ -281,7 +281,7 @@ test "an HTTP/2 request with a field for one connection gets its stream reset, a
 }
 
 test "a connection that stays idle ends without an answer, and a request that stops gets 408" {
-    if (comptime !wamr.config.interp or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (comptime !zamr.config.interp or @import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var fixture: Fixture = undefined;
@@ -316,26 +316,26 @@ test "a connection that stays idle ends without an answer, and a request that st
     }
 }
 
-/// Serve one connection as `wamr serve` does, and end it for the client.
+/// Serve one connection as `zamr serve` does, and end it for the client.
 fn serveAndEnd(fixture: *Fixture, accepted: std.Io.net.Stream) void {
     _ = adapter_mod.serveOneHttpConnectionP3(&fixture.adapter, fixture.inst, handler_name, accepted, null);
     accepted.shutdown(std.testing.io, .send) catch {};
 }
 
-/// `wamr serve` in a thread, until it has answered `max_requests`.
+/// `zamr serve` in a thread, until it has answered `max_requests`.
 const Serving = struct {
     arena: std.heap.ArenaAllocator,
-    component: wamr.component_types.Component,
+    component: zamr.component_types.Component,
     adapter: adapter_mod.WasiCliAdapter,
     options: adapter_mod.ServeHttpOptions,
     result: anyerror!void = {},
     thread: std.Thread,
 
-    fn start(self: *Serving, wasm: []const u8, max_requests: usize, mode: wamr.http_poller.Mode) !void {
+    fn start(self: *Serving, wasm: []const u8, max_requests: usize, mode: zamr.http_poller.Mode) !void {
         const io = std.testing.io;
         self.arena = .init(std.testing.allocator);
         errdefer self.arena.deinit();
-        self.component = try wamr.component_loader.load(wasm, self.arena.allocator());
+        self.component = try zamr.component_loader.load(wasm, self.arena.allocator());
         var any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
         var probe = try std.Io.net.IpAddress.listen(&any, io, .{});
         const address = probe.socket.address;
@@ -394,7 +394,7 @@ fn readAnswer(stream: std.Io.net.Stream, buffer: []u8, have: *usize) ![]const u8
             }
         }
         var dests = [_][]u8{buffer[have.*..]};
-        const n = try wamr.net_io.read(std.testing.io, stream.socket.handle, &dests);
+        const n = try zamr.net_io.read(std.testing.io, stream.socket.handle, &dests);
         if (n == 0) return error.EndOfStream;
         have.* += n;
     }
@@ -416,13 +416,13 @@ fn keepAliveRequestsInner(serving: *const Serving, count: usize) !void {
 }
 
 test "the server answers keep-alive clients while others idle, send half a request, or stop in a body" {
-    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    if (comptime !zamr.config.interp) return error.SkipZigTest;
     const builtin = @import("builtin");
     const saved = adapter_mod.http_p3_keep_alive_idle_ms;
     adapter_mod.http_p3_keep_alive_idle_ms = 500;
     defer adapter_mod.http_p3_keep_alive_idle_ms = saved;
     for ([_][]const u8{ handler_wasm, @embedFile("serve_p3_body-p2") }, [_][]const u8{ "WASI 0.3", "WASI 0.2" }) |wasm, kind| {
-        for ([_]wamr.http_poller.Mode{ .poll, .threads }) |mode| {
+        for ([_]zamr.http_poller.Mode{ .poll, .threads }) |mode| {
             if (builtin.os.tag == .windows and mode == .poll) continue;
             errdefer std.debug.print("{s}, {s}\n", .{ kind, @tagName(mode) });
             var serving: Serving = undefined;

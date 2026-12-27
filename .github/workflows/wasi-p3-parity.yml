@@ -1,16 +1,16 @@
 name: WASI Preview 3 — wasmtime parity
 
 # Issue #583 C1 — runs the same `wasm32-wasip3` fixtures through both
-# `wamr` and upstream `wasmtime`, then diffs the JSON reports so a
-# wamr regression that wasmtime *also* exhibits surfaces as a fixture
-# bug rather than a wamr bug. PR #518 only landed the wamr-side gate;
+# `zamr` and upstream `wasmtime`, then diffs the JSON reports so a
+# zamr regression that wasmtime *also* exhibits surfaces as a fixture
+# bug rather than a zamr bug. PR #518 only landed the zamr-side gate;
 # this workflow closes the loop proposed in #489.
 #
 # Trigger policy:
 #   * push to `main` / `zig` — keeps the gate close to PRs without
 #     blocking individual PRs while the parity infra beds in. Per #583
 #     C1's "start with on-push to main and adjust" guidance.
-#   * nightly cron — catches drift between wamr and wasmtime even if
+#   * nightly cron — catches drift between zamr and wasmtime even if
 #     no push lands in a 24h window.
 #   * `workflow_dispatch` — manual triage from the Actions UI.
 #
@@ -42,10 +42,10 @@ jobs:
     name: Wasmtime parity (wasm32-wasip3)
     runs-on: ubuntu-26.04
     # Required: a green run means either every fixture matches between
-    # wamr and wasmtime, or every wamr-pass / wasmtime-fail delta is
+    # zamr and wasmtime, or every zamr-pass / wasmtime-fail delta is
     # documented under `tests/wasi-p3-parity-skip.json` with an
     # upstream tracking issue (the gate flips red on any *new* such
-    # delta, and on any wamr regression that wasmtime still passes).
+    # delta, and on any zamr regression that wasmtime still passes).
     # Used to run with `continue-on-error: true` while the Wasmtime
     # baseline was being characterised (PR #592); flipped to required
     # in the PR #583 C1 follow-up.
@@ -70,7 +70,7 @@ jobs:
       - name: Configure Zig caches
         uses: ./.github/actions/zig-cache
 
-      - name: Build wamr (ReleaseSafe)
+      - name: Build zamr (ReleaseSafe)
         # ReleaseSafe instead of Debug for the same reason as the
         # `wasi-p3-testsuite` job: the `http-fields` fixture sweeps
         # ≥1024 codepoints through the host adapter on every run,
@@ -88,7 +88,7 @@ jobs:
         with:
           name: wasi-p3-parity-reports
           path: |
-            zig-out/test-reports/wamr-p3.json
+            zig-out/test-reports/zamr-p3.json
             zig-out/test-reports/wasmtime-p3.json
             zig-out/test-reports/wasi-p3-parity.json
           if-no-files-found: warn

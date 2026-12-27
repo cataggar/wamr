@@ -74,13 +74,13 @@ test "selection wraps only the matching fixture, phase, and mode" {
     });
     const selection = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/selection.json", .{tmp.sub_path});
     const sampler: Sampling = .{ .selection = selection, .output_dir = "profiles", .mode = "aot", .launcher = "launcher" };
-    const command_line: []const []const u8 = &.{ "wamrc", "compile", "foo.wasm" };
+    const command_line: []const []const u8 = &.{ "zamrc", "compile", "foo.wasm" };
     try std.testing.expectEqualDeep(command_line, try sampler.command(allocator, io, "fixtures/foo.wasm", .fixture_execution, command_line));
     try std.testing.expectEqualDeep(command_line, try sampler.command(allocator, io, "fixtures/bar.wasm", .component_precompile, command_line));
     try std.testing.expectEqualDeep(&[_][]const u8{
         "launcher", "--output",                                         "profiles/foo-component_precompile-aot.sample.txt",
         "--log",    "profiles/foo-component_precompile-aot.sample.log", "--",
-        "wamrc",    "compile",                                          "foo.wasm",
+        "zamrc",    "compile",                                          "foo.wasm",
     }, try sampler.command(allocator, io, "fixtures/foo.wasm", .component_precompile, command_line));
     var jit = sampler;
     jit.mode = "jit";

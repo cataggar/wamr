@@ -1,4 +1,4 @@
-//! Reports a core module that `wamr run` cannot instantiate.
+//! Reports a core module that `zamr run` cannot instantiate.
 
 const std = @import("std");
 

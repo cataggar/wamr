@@ -11,7 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const root = @import("wamr");
+const root = @import("zamr");
 const types = root.types;
 const loader_mod = root.loader;
 const sig_registry = root.sig_registry;
@@ -25,7 +25,7 @@ const aot_runtime = root.aot_runtime;
 const platform = root.platform;
 
 pub var g_jit_tier: root.component_jit_tiering.JitTier = .ssa;
-/// Whether to run the optimizer, as opposed to compiling as `wamrc -O0` does.
+/// Whether to run the optimizer, as opposed to compiling as `zamrc -O0` does.
 pub var g_optimize: bool = true;
 /// With `g_jit_tier == .tiered`: attach the tiering driver in this OSR mode.
 /// `.force` transfers every activation at its `g_osr_threshold`-th loop header.
@@ -964,7 +964,7 @@ fn compileToAot(
         );
 
         // #540/#1144: apply the same phi-residency lowering (aarch64 and x86_64)
-        // the standalone `wamrc` driver (`main.zig`) and component/JIT pipeline
+        // the standalone `zamrc` driver (`main.zig`) and component/JIT pipeline
         // (`aot_compile.zig`) run, so this in-process harness compiles production
         // codegen rather than the pre-#540 frame round-trip (#808).
         try passes.applyPostOptCodegenLowering(&ir_module, target, a);

@@ -1,4 +1,4 @@
-//! Own each standalone IR suite under src/, without importing the wamr module.
+//! Own each standalone IR suite under src/, without importing the zamr module.
 comptime {
     // Discovery must also run when --test-filter excludes any wrapper tests.
     _ = switch (@import("compiler_ir_suite").suite) {

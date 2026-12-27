@@ -2,7 +2,7 @@
 
 Status: **DESIGN — implementation-ready; no persistence behavior changed**
 
-Tracking: [#616 A6](https://github.com/cataggar/wamr/issues/616).
+Tracking: [#616 A6](https://github.com/wazig-dev/zamr/issues/616).
 
 ## Purpose and acceptance contract
 
@@ -89,7 +89,7 @@ keyvalue operation
 
 The transaction takes a logical operation (`set`, `delete`, `increment`, CAS
 swap, or an entire batch), not a precomputed stale document. It reloads the
-latest snapshot after acquiring the cross-process lock. This prevents two WAMR
+latest snapshot after acquiring the cross-process lock. This prevents two Zamr
 processes from serially overwriting each other's unrelated changes and keeps
 `increment`, CAS, and batch operations atomic across cooperating writers.
 
@@ -143,7 +143,7 @@ No step after secure parent resolution uses the original multi-component path.
 
 1. **Acquire locks.**
    - Take an adapter-local mutex keyed by canonical store identity.
-   - Open or create the stable sidecar `.<leaf>.wamr-lock` with owner-only
+   - Open or create the stable sidecar `.<leaf>.zamr-lock` with owner-only
      permissions, rejecting symlinks/reparse points and non-regular files.
    - Hold an exclusive OS lock for the complete read-modify-replace sequence:
      `flock(LOCK_EX)`/whole-file `fcntl` lock on POSIX and `LockFileEx` on
@@ -169,7 +169,7 @@ No step after secure parent resolution uses the original multi-component path.
      cooperative lock produces `ConcurrentModification`; retry the whole
      transaction a bounded number of times. Writers that ignore the sidecar
      lock are outside the lost-update guarantee, but the atomic replacement
-     still prevents WAMR from publishing partial bytes.
+     still prevents Zamr from publishing partial bytes.
 
 4. **Apply the logical mutation and serialize.**
    - Apply exactly one guest operation (or one batch operation) to the freshly
@@ -179,7 +179,7 @@ No step after secure parent resolution uses the original multi-component path.
      validation build before opening a temp file.
 
 5. **Create a same-directory temp file.**
-   - Name it `.<leaf>.wamr-tmp.<random-128-bit-hex>`. If this exceeds the
+   - Name it `.<leaf>.zamr-tmp.<random-128-bit-hex>`. If this exceeds the
      filesystem component limit, truncate the escaped leaf and append a
      SHA-256-derived leaf digest before the random suffix.
    - Use cryptographic OS randomness, exclusive create, owner-only access,
@@ -347,7 +347,7 @@ semantics return `UnsupportedFilesystem`.
 
 - The store target, lock file, temp file, and every parent component must be
   non-link objects opened with no-follow semantics.
-- A target that is a symlink/reparse point is rejected; WAMR never replaces the
+- A target that is a symlink/reparse point is rejected; Zamr never replaces the
   link itself and never follows it to another object.
 - Temp cleanup and orphan recovery operate by parent handle and verify file
   identity immediately before deletion.
@@ -423,7 +423,7 @@ platform error return and verify the reported commit classification.
 | lock open/create | not committed; no temp | old | old unchanged |
 | lock acquisition | not committed; no temp | old | old unchanged |
 | parent component open | not committed | old | old unchanged; link target untouched |
-| target open/identity check | not committed or bounded retry | old or independently replaced complete file | WAMR changes none |
+| target open/identity check | not committed or bounded retry | old or independently replaced complete file | Zamr changes none |
 | metadata capture: stat/owner | not committed | old | old unchanged |
 | metadata capture: ACL enumerate/read | not committed | old | old unchanged |
 | metadata capture: each xattr enumerate/read | not committed | old | old unchanged |
@@ -439,7 +439,7 @@ platform error return and verify the reported commit classification.
 | each xattr application | not committed | old | unchanged |
 | metadata verification mismatch | not committed | old | unchanged; never rename weakened temp |
 | full temp metadata sync | not committed | old | unchanged |
-| pre-commit target revalidation | bounded retry or conflict | old or independent complete file | WAMR changes none |
+| pre-commit target revalidation | bounded retry or conflict | old or independent complete file | Zamr changes none |
 | immediately before atomic replace | not committed | old | unchanged |
 | atomic replace returns definite failure | not committed; inspect documented platform state | old | unchanged |
 | crash inside/just after atomic replace | no call result | complete old or complete new | whichever content is named has required metadata |

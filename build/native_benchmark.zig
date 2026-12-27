@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode, zabt: *std.Build.Module) void {
+pub fn add(b: *std.Build, zamrc: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode, zabt: *std.Build.Module) void {
     const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
     const wasi = b.createModule(.{
         .root_source_file = b.path("src/wasi/minimal.zig"),
@@ -21,7 +21,7 @@ pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.
     });
     root.addImport("minimal-wasi", wasi);
     root.addImport("native-wasi", adapter);
-    const executable = b.addExecutable(.{ .name = "wamr-native-bench", .root_module = root });
+    const executable = b.addExecutable(.{ .name = "zamr-native-bench", .root_module = root });
     const install = b.addInstallArtifact(executable, .{});
     const producer = b.step("native-bench-linux", "Build the compiler-free Linux embedding benchmark producer");
     producer.dependOn(&install.step);
@@ -64,7 +64,7 @@ pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.
     };
     var artifacts: [names.len]std.Build.LazyPath = undefined;
     for (names, sources, &artifacts) |name, source, *artifact| {
-        const compile = b.addRunArtifact(wamrc);
+        const compile = b.addRunArtifact(zamrc);
         compile.addArgs(&.{ "compile", "--target=x86_64", "--profile=unikraft-x86_64" });
         compile.addFileArg(source);
         compile.addArg("-o");
@@ -87,7 +87,7 @@ pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.
     const generate = b.addRunArtifact(generator);
     generate.addFileArg(b.path("tests/unikraft-aot/benchmark_guest.wat"));
     const guest_wasm = generate.addOutputFileArg("guest.wasm");
-    const compile_guest = b.addRunArtifact(wamrc);
+    const compile_guest = b.addRunArtifact(zamrc);
     compile_guest.addArgs(&.{ "compile", "--target=x86_64", "--profile=unikraft-x86_64" });
     compile_guest.addFileArg(guest_wasm);
     compile_guest.addArg("-o");
@@ -144,8 +144,8 @@ pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.
     });
     const guest_runner = b.addRunArtifact(guest_test_exe);
     guest_runner.has_side_effects = true;
-    @import("environment.zig").setPath(guest_runner, "WAMR_NATIVE_GUEST_TEST", .{ .relative = .{ .base = .install_prefix, .sub_path = "native-guest-tests/driver" } });
-    guest_runner.setEnvironmentVariable("WAMR_NATIVE_GUEST_TEST_RUNNER", if (b.graph.host.result.cpu.arch == .x86_64) "" else "qemu-x86_64 -cpu max");
+    @import("environment.zig").setPath(guest_runner, "ZAMR_NATIVE_GUEST_TEST", .{ .relative = .{ .base = .install_prefix, .sub_path = "native-guest-tests/driver" } });
+    guest_runner.setEnvironmentVariable("ZAMR_NATIVE_GUEST_TEST_RUNNER", if (b.graph.host.result.cpu.arch == .x86_64) "" else "qemu-x86_64 -cpu max");
     guest_runner.step.dependOn(&b.addInstallFile(guest_protocol_exe.getEmittedBin(), "native-guest-tests/driver").step);
     if (b.graph.host.result.os.tag == .linux) {
         guest_protocol.dependOn(&guest_runner.step);
@@ -184,10 +184,10 @@ pub fn add(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.
     });
     const protocol_runner = b.addRunArtifact(protocol_test_exe);
     protocol_runner.has_side_effects = true;
-    @import("environment.zig").setPath(protocol_runner, "WAMR_NATIVE_PRODUCER", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr-native-bench" } });
-    @import("environment.zig").setPath(protocol_runner, "WAMR_NATIVE_FIXTURE_DIR", .{ .relative = .{ .base = .install_prefix, .sub_path = "native-bench" } });
+    @import("environment.zig").setPath(protocol_runner, "ZAMR_NATIVE_PRODUCER", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr-native-bench" } });
+    @import("environment.zig").setPath(protocol_runner, "ZAMR_NATIVE_FIXTURE_DIR", .{ .relative = .{ .base = .install_prefix, .sub_path = "native-bench" } });
     if (b.graph.host.result.cpu.arch != .x86_64)
-        protocol_runner.setEnvironmentVariable("WAMR_NATIVE_PRODUCER_RUNNER", "qemu-x86_64 -cpu max");
+        protocol_runner.setEnvironmentVariable("ZAMR_NATIVE_PRODUCER_RUNNER", "qemu-x86_64 -cpu max");
     protocol_runner.step.dependOn(producer);
     protocol_runner.step.dependOn(fixtures);
     const protocol = b.step("test-native-bench-protocol", "Exercise real Linux producer through existing native protocol tests");

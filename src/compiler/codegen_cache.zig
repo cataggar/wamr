@@ -18,7 +18,7 @@
 //! A cache is rejected wholesale (header mismatch) on any of:
 //!   - magic byte sequence mismatch
 //!   - format version mismatch
-//!   - wamr build id mismatch (different compiler binary)
+//!   - zamr build id mismatch (different compiler binary)
 //!   - target arch + ABI mismatch (different machine code shape)
 //!   - module epoch mismatch (IrModule-level invariants codegen reads:
 //!     import_count, memory mode, global_types, global_offsets,
@@ -55,7 +55,7 @@ const passes = @import("ir/passes.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-pub const cache_magic = "WAMRCAC\x00".*;
+pub const cache_magic = "ZAMRCAC\x00".*;
 /// Reject cached code predating function-entry cancellation, including dev builds.
 pub const cache_format_version: u32 = 2;
 
@@ -128,7 +128,7 @@ pub const TargetAbi = enum(u8) {
 /// produces structurally-different code despite identical per-function
 /// IR.
 pub const ModuleEpochInputs = struct {
-    wamr_build_id: []const u8,
+    zamr_build_id: []const u8,
     target_arch: passes.TargetArch,
     target_abi: TargetAbi,
     import_count: u32,
@@ -185,14 +185,14 @@ pub fn findReusable(reuse: ?*const Cache, index: usize, ir_sha256: *const [32]u8
 /// the allocator passed to `deserialize` (or the builder that
 /// constructed the cache); call `deinit` to free them.
 pub const Cache = struct {
-    wamr_build_id: []const u8,
+    zamr_build_id: []const u8,
     target_arch: passes.TargetArch,
     target_abi: TargetAbi,
     module_epoch: [32]u8,
     functions: []CachedFunction,
 
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator) void {
-        allocator.free(self.wamr_build_id);
+        allocator.free(self.zamr_build_id);
         for (self.functions) |*f| {
             allocator.free(f.code);
             allocator.free(f.call_patches);
@@ -223,7 +223,7 @@ pub fn hashModuleEpoch(inputs: ModuleEpochInputs) [32]u8 {
     var w: HashWriter = .{ .h = &sh };
     // Domain separator so this hash can never collide with hashFunction.
     w.writeBytes("epoch\x00");
-    w.writeBytes(inputs.wamr_build_id);
+    w.writeBytes(inputs.zamr_build_id);
     w.writeInt(u8, 0); // separator after variable-length build id
     w.writeInt(u32, @backingInt(inputs.target_arch));
     w.writeInt(u8, @backingInt(inputs.target_abi));
@@ -405,10 +405,10 @@ const HashWriter = struct {
 // ── Serialiser ─────────────────────────────────────────────────────────────
 //
 // On-disk format (little-endian throughout):
-//   magic              [8]u8 = "WAMRCAC\0"
+//   magic              [8]u8 = "ZAMRCAC\0"
 //   version            u32   (= cache_format_version)
-//   wamr_build_id_len  u32
-//   wamr_build_id      [N]u8
+//   zamr_build_id_len  u32
+//   zamr_build_id      [N]u8
 //   target_arch        u8
 //   target_abi         u8
 //   module_epoch       [32]u8
@@ -439,8 +439,8 @@ pub fn serialize(cache: *const Cache, allocator: std.mem.Allocator) SerializeErr
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, &cache_magic);
     try appendU32(&buf, allocator, cache_format_version);
-    try appendU32(&buf, allocator, @intCast(cache.wamr_build_id.len));
-    try buf.appendSlice(allocator, cache.wamr_build_id);
+    try appendU32(&buf, allocator, @intCast(cache.zamr_build_id.len));
+    try buf.appendSlice(allocator, cache.zamr_build_id);
     try buf.append(allocator, @backingInt(cache.target_arch));
     try buf.append(allocator, @backingInt(cache.target_abi));
     try buf.appendSlice(allocator, &cache.module_epoch);
@@ -531,7 +531,7 @@ pub fn deserialize(bytes: []const u8, allocator: std.mem.Allocator) DeserializeE
 
     if (r.pos != bytes.len) return error.Truncated;
     return .{
-        .wamr_build_id = build_id,
+        .zamr_build_id = build_id,
         .target_arch = arch,
         .target_abi = abi,
         .module_epoch = module_epoch,
@@ -718,7 +718,7 @@ test "hashModuleEpoch: deterministic for identical inputs" {
     const gtypes = [_]ir.IrType{ .i32, .i64 };
     const goffs = [_]ir.GlobalSlot{ .private(0), .private(8) };
     const e = ModuleEpochInputs{
-        .wamr_build_id = "test-build-1",
+        .zamr_build_id = "test-build-1",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .import_count = 2,
@@ -733,7 +733,7 @@ test "hashModuleEpoch: deterministic for identical inputs" {
 
 test "hashModuleEpoch: sensitive to import_count" {
     const e1 = ModuleEpochInputs{
-        .wamr_build_id = "test-build-1",
+        .zamr_build_id = "test-build-1",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .import_count = 2,
@@ -745,7 +745,7 @@ test "hashModuleEpoch: sensitive to import_count" {
 
 test "hashModuleEpoch: sensitive to memory mode" {
     const e1 = ModuleEpochInputs{
-        .wamr_build_id = "test-build-1",
+        .zamr_build_id = "test-build-1",
         .target_arch = .aarch64,
         .target_abi = .aarch64_aapcs,
         .import_count = 0,
@@ -760,7 +760,7 @@ test "hashModuleEpoch: sensitive to memory mode" {
 
 test "hashModuleEpoch: sensitive to target_abi (sysv vs win64)" {
     const e1 = ModuleEpochInputs{
-        .wamr_build_id = "test-build-1",
+        .zamr_build_id = "test-build-1",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .import_count = 0,
@@ -774,7 +774,7 @@ test "hashModuleEpoch: sensitive to global_offsets contents" {
     const g1 = [_]ir.GlobalSlot{ .private(0), .private(8) };
     const g2 = [_]ir.GlobalSlot{ .private(0), .private(16) };
     const e1 = ModuleEpochInputs{
-        .wamr_build_id = "test-build-1",
+        .zamr_build_id = "test-build-1",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .import_count = 0,
@@ -792,7 +792,7 @@ test "hashModuleEpoch: epoch != hashFunction domain (separator works)" {
     var f = ir.IrFunction.init(testing.allocator, 0, 0, 0);
     defer f.deinit();
     const e = ModuleEpochInputs{
-        .wamr_build_id = "",
+        .zamr_build_id = "",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .import_count = 0,
@@ -803,7 +803,7 @@ test "hashModuleEpoch: epoch != hashFunction domain (separator works)" {
 // Serialiser round-trip and validation tests.
 
 fn buildSampleCache(allocator: std.mem.Allocator) !Cache {
-    const build_id = try allocator.dupe(u8, "wamr-test-0.1");
+    const build_id = try allocator.dupe(u8, "zamr-test-0.1");
     errdefer allocator.free(build_id);
     var funcs = try allocator.alloc(CachedFunction, 2);
     errdefer allocator.free(funcs);
@@ -827,7 +827,7 @@ fn buildSampleCache(allocator: std.mem.Allocator) !Cache {
         .call_patches = try allocator.dupe(FuncCallPatch, &.{}),
     };
     return .{
-        .wamr_build_id = build_id,
+        .zamr_build_id = build_id,
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .module_epoch = @splat(7),
@@ -843,7 +843,7 @@ test "serialize/deserialize: round-trip preserves all fields" {
     defer allocator.free(bytes);
     var got = try deserialize(bytes, allocator);
     defer got.deinit(allocator);
-    try testing.expectEqualSlices(u8, cache.wamr_build_id, got.wamr_build_id);
+    try testing.expectEqualSlices(u8, cache.zamr_build_id, got.zamr_build_id);
     try testing.expectEqual(cache.target_arch, got.target_arch);
     try testing.expectEqual(cache.target_abi, got.target_abi);
     try testing.expectEqualSlices(u8, &cache.module_epoch, &got.module_epoch);
@@ -947,14 +947,14 @@ test "deserialize: rejects invalid arch / abi bytes" {
         // Header layout:
         //   magic [8] + version [4] + build_id_len [4] + build_id [N]
         //   + arch [1] + abi [1] + module_epoch [32] + func_count [4] ...
-        const arch_off = 8 + 4 + 4 + cache.wamr_build_id.len;
+        const arch_off = 8 + 4 + 4 + cache.zamr_build_id.len;
         mut[arch_off] = 99;
         try testing.expectError(error.InvalidTargetArch, deserialize(mut, allocator));
     }
     {
         var mut = try allocator.dupe(u8, bytes);
         defer allocator.free(mut);
-        const abi_off = 8 + 4 + 4 + cache.wamr_build_id.len + 1;
+        const abi_off = 8 + 4 + 4 + cache.zamr_build_id.len + 1;
         mut[abi_off] = 99;
         try testing.expectError(error.InvalidTargetAbi, deserialize(mut, allocator));
     }

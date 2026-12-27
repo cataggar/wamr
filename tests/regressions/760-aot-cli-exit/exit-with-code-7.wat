@@ -2,11 +2,11 @@
 ;;
 ;; Minimal WASIp2 component that imports `wasi:cli/exit@0.2.0.exit` and
 ;; calls it with `result<_, _>.err` (discriminant 1). The lifted core
-;; `run` is exported at the top level so the wamr CLI's
+;; `run` is exported at the top level so the zamr CLI's
 ;; `runLoadedComponent` recognises it and invokes the AOT-codegen-flavoured
 ;; canon-lower trampoline path (`canon_lower_aot`).
 ;;
-;; Before the #760 fix, `wamrAotDispatchComponentTrampolineAot`'s catch
+;; Before the #760 fix, `zamrAotDispatchComponentTrampolineAot`'s catch
 ;; arm translated `error.WasiExit` into `status=1`, the generic
 ;; trampoline pool wrote `0xdeaddeaddeaddead` into the guest's return
 ;; slot, and the wit-bindgen WASIp1 → preview2 adapter's
@@ -51,7 +51,7 @@
   ))
 
   ;; Lift the core `run` to a component-level export with the
-  ;; `result<_, _>` shape the wamr CLI's `runLoadedComponent` expects.
+  ;; `result<_, _>` shape the zamr CLI's `runLoadedComponent` expects.
   ;; The core fn never returns (`exit` is `noreturn` from the guest's
   ;; point of view), so the lift result is only ever observed as a
   ;; metadata shape — never executed past the trapping `exit` call.

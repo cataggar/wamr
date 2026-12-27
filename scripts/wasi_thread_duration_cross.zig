@@ -627,7 +627,7 @@ pub fn validateReport(allocator: Allocator, document: ObjectMap) HarnessError!vo
 
 pub const CliArgs = struct {
     repo: []const u8 = ".",
-    output_dir: []const u8 = "/d/wamr-duration-cross/output",
+    output_dir: []const u8 = "/d/zamr-duration-cross/output",
     source_sha: []const u8 = "",
     platform_id: []const u8 = "",
     report_sequence: i64 = 1,
@@ -1128,8 +1128,8 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, c
     var hashes: ObjectMap = .empty;
     for ([_][]const u8{ "enabled-interpreter", "enabled-aot" }) |bname| {
         const b = builds.get(bname).?;
-        try hashes.put(allocator, try std.fmt.allocPrint(allocator, "runtime/{s}", .{bname}), .{ .string = try spec.sha256File(allocator, io, b.wamr) });
-        if (b.wamrc) |wc| {
+        try hashes.put(allocator, try std.fmt.allocPrint(allocator, "runtime/{s}", .{bname}), .{ .string = try spec.sha256File(allocator, io, b.zamr) });
+        if (b.zamrc) |wc| {
             try hashes.put(allocator, try std.fmt.allocPrint(allocator, "compiler/{s}", .{bname}), .{ .string = try spec.sha256File(allocator, io, wc) });
         }
     }
@@ -1179,7 +1179,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, c
                 .repo = repo,
                 .runner = runner_toks.items,
                 .cpu_placement = cpu_placement,
-                .wamr_path = b.wamr,
+                .zamr_path = b.zamr,
                 .module_path = mod_path,
                 .workload = ls.guest_workload,
                 .threads = cell.threads,
@@ -1210,7 +1210,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, c
         .repo = repo,
         .runner = runner_toks.items,
         .cpu_placement = cpu_placement,
-        .wamr_path = builds.get("enabled-aot").?.wamr,
+        .zamr_path = builds.get("enabled-aot").?.zamr,
         .module_path = aot_artifacts.get("threaded-polls-on").?.string,
         .thread_counts = thread_counts,
         .iterations_by_thread = bp_counts,
@@ -1311,7 +1311,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, c
                         .repo = repo,
                         .runner = runner_toks.items,
                         .cpu_placement = cpu_placement,
-                        .wamr_path = b.wamr,
+                        .zamr_path = b.zamr,
                         .module_path = mod_path,
                         .workload = ls.guest_workload,
                         .threads = cell.threads,
@@ -1375,7 +1375,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, c
                             .repo = repo,
                             .runner = runner_toks.items,
                             .cpu_placement = cpu_placement,
-                            .wamr_path = b.wamr,
+                            .zamr_path = b.zamr,
                             .module_path = mod_path,
                             .workload = ls.guest_workload,
                             .threads = cell.threads,

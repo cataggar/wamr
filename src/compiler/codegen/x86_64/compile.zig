@@ -28,7 +28,7 @@ const frame_attribution = @import("../frame_attribution.zig");
 // trace of the corresponding codegen path. Always `false` in the
 // committed source so release builds stay zero-cost. The point is
 // not to be on in production but to give the next investigator a
-// one-line change to instrument a class of opcodes when a wamr-AOT
+// one-line change to instrument a class of opcodes when a zamr-AOT
 // bug looks "type-width-shaped" (the #754 motivating bug was
 // chained `select` on f64 that wrote only the low 32 bits because
 // the IR's `inst.type` was `.i32`).
@@ -1590,7 +1590,7 @@ pub fn compileModuleCached(
 }
 
 /// x86-64 codegen options. Currently only carries the issue-#778 codegen
-/// timing knobs; threaded through from `wamrc`'s `WAMR_AOT_CODEGEN_TIMING*`
+/// timing knobs; threaded through from `zamrc`'s `ZAMR_AOT_CODEGEN_TIMING*`
 /// parsing so per-function / per-sub-phase costs can be attributed.
 pub const CompileOptions = struct {
     control: ?*@import("../../control.zig").Control = null,
@@ -1602,14 +1602,14 @@ pub const CompileOptions = struct {
     cancel_points: bool = false,
     codegen_timing: passes.CodegenTimingOptions = .{},
     /// #808 Lever 1: per-function spill-cost diagnostics. Off unless
-    /// `WAMR_AOT_SPILL_METRIC` is set.
+    /// `ZAMR_AOT_SPILL_METRIC` is set.
     spill_metric: passes.SpillMetricOptions = .{},
     /// Versioned machine-readable x86 frame-origin metadata. Off unless
-    /// `WAMR_AOT_FRAME_ATTRIBUTION=<output-prefix>` is set.
+    /// `ZAMR_AOT_FRAME_ATTRIBUTION=<output-prefix>` is set.
     frame_attribution: passes.FrameAttributionOptions = .{},
     /// Component core/module index, used only to match the
-    /// `WAMR_AOT_CODEGEN_TIMING_MODULE` filter. Single-module
-    /// `wamrc compile` leaves it at 0.
+    /// `ZAMR_AOT_CODEGEN_TIMING_MODULE` filter. Single-module
+    /// `zamrc compile` leaves it at 0.
     module_idx: u32 = 0,
     /// #887 lazy-JIT: indexed by LOCAL function index (same indexing as
     /// `ir_module.functions.items`). When `lazy_skip[fi]` is true, the eager
@@ -1782,7 +1782,7 @@ pub fn compileModuleCachedWithOptions(
 
     var stats: codegen_cache.CacheStats = .{};
 
-    // #778: codegen timing. Off unless WAMR_AOT_CODEGEN_TIMING is set.
+    // #778: codegen timing. Off unless ZAMR_AOT_CODEGEN_TIMING is set.
     // Timing work is gated on `ct_live` so the disabled path pays nothing
     // beyond the cheap option checks.
     const ct = options.codegen_timing;
@@ -7117,7 +7117,7 @@ test "compileModuleCached: no reuse produces same bytes as compileModule" {
 }
 
 test "compileModuleCachedWithOptions: codegen timing is non-invasive (byte-identical)" {
-    // #778: enabling WAMR_AOT_CODEGEN_TIMING must not perturb the emitted
+    // #778: enabling ZAMR_AOT_CODEGEN_TIMING must not perturb the emitted
     // code. Compile the same module untimed and with timing enabled
     // (threshold 0 → every function takes the logging branch) and require
     // byte-identical code + offsets.
@@ -7191,7 +7191,7 @@ test "compileModuleCached: warm cache reuses every function (byte-identical)" {
     // only exercises the per-fn cache table — module-epoch matching is
     // verified at the CLI layer, not inside compileModuleCached.
     const reuse: codegen_cache.Cache = .{
-        .wamr_build_id = "x",
+        .zamr_build_id = "x",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .module_epoch = @splat(0),
@@ -7225,7 +7225,7 @@ test "compileModuleCached: per-function IR mismatch recompiles only that functio
     defer allocator.free(cold.offsets);
 
     const reuse: codegen_cache.Cache = .{
-        .wamr_build_id = "x",
+        .zamr_build_id = "x",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .module_epoch = @splat(0),

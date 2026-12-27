@@ -22,17 +22,17 @@
 //! bugs. Typed `result<_, error-code>` failures are expected.
 
 const std = @import("std");
-const wamr = @import("wamr");
-const adapter_mod = wamr.wasi_cli_adapter;
+const zamr = @import("zamr");
+const adapter_mod = zamr.wasi_cli_adapter;
 const WasiCliAdapter = adapter_mod.WasiCliAdapter;
-const ci_mod = wamr.component_instance;
+const ci_mod = zamr.component_instance;
 const ComponentInstance = ci_mod.ComponentInstance;
 const InterfaceValue = ci_mod.InterfaceValue;
 const HostInstance = ci_mod.HostInstance;
 const HostInstanceMember = ci_mod.HostInstanceMember;
 const ImportBinding = ci_mod.ImportBinding;
-const ctypes = wamr.component_types;
-const core_types = wamr.types;
+const ctypes = zamr.component_types;
+const core_types = zamr.types;
 
 const common = @import("common.zig");
 

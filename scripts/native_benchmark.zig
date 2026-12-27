@@ -2895,7 +2895,7 @@ fn makeSyntheticPlanFixture(
     const platform_val: Value = .{ .object = platform_map };
 
     const lifecycle_val = try testLifecycleSpec(allocator, opts.lifecycle_mode);
-    const compiler_path = try std.fs.path.join(allocator, &.{ root, "wamrc" });
+    const compiler_path = try std.fs.path.join(allocator, &.{ root, "zamrc" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = compiler_path, .data = "compiler-binary" });
 
     var targets_cfg: std.json.ObjectMap = .empty;
@@ -2928,7 +2928,7 @@ fn makeSyntheticPlanFixture(
         try receipt_cfg.put(allocator, "image_path", .{ .string = image_path });
         try receipt_cfg.put(allocator, "runtime_path", .{ .string = runtime_path });
         try receipt_cfg.put(allocator, "compiler_path", .{ .string = compiler_path });
-        try receipt_cfg.put(allocator, "compiler_version", .{ .string = "wamrc-2.4.1" });
+        try receipt_cfg.put(allocator, "compiler_version", .{ .string = "zamrc-2.4.1" });
         try receipt_cfg.put(allocator, "source", source_val);
         try receipt_cfg.put(allocator, "target_abi", .{ .string = target_abi });
         try receipt_cfg.put(allocator, "platform", platform_val);
@@ -2946,7 +2946,7 @@ fn makeSyntheticPlanFixture(
         var t_spec: std.json.ObjectMap = .empty;
         try t_spec.put(allocator, "runtime_path", .{ .string = runtime_path });
         try t_spec.put(allocator, "compiler_path", .{ .string = compiler_path });
-        try t_spec.put(allocator, "compiler_version", .{ .string = "wamrc-2.4.1" });
+        try t_spec.put(allocator, "compiler_version", .{ .string = "zamrc-2.4.1" });
         try t_spec.put(allocator, "source", source_val);
         try t_spec.put(allocator, "target_abi", .{ .string = target_abi });
         try t_spec.put(allocator, "platform", platform_val);
@@ -3154,10 +3154,10 @@ test "NativeGuestProtocolTests" {
     const allocator = arena.allocator();
     const io = std.testing.io;
 
-    const binary_z = std.c.getenv("WAMR_NATIVE_GUEST_TEST") orelse return error.SkipZigTest;
+    const binary_z = std.c.getenv("ZAMR_NATIVE_GUEST_TEST") orelse return error.SkipZigTest;
     const binary = std.mem.span(binary_z);
     var argv: std.ArrayList([]const u8) = .empty;
-    if (std.c.getenv("WAMR_NATIVE_GUEST_TEST_RUNNER")) |runner_z| {
+    if (std.c.getenv("ZAMR_NATIVE_GUEST_TEST_RUNNER")) |runner_z| {
         var tok = std.mem.tokenizeAny(u8, std.mem.span(runner_z), " \t");
         while (tok.next()) |part| try argv.append(allocator, part);
     }
@@ -3174,8 +3174,8 @@ test "NativeGuestProtocolTests" {
     }
     try std.testing.expectEqual(@as(usize, 12), lines.items.len);
 
-    const manifest_prefix = "WAMR_NATIVE_TEST_MANIFEST=";
-    const check_prefix = "WAMR_NATIVE_CHECK_RESULT=";
+    const manifest_prefix = "ZAMR_NATIVE_TEST_MANIFEST=";
+    const check_prefix = "ZAMR_NATIVE_CHECK_RESULT=";
     var results: std.ArrayList(Value) = .empty;
     var index: usize = 0;
     while (index < lines.items.len) : (index += 2) {
@@ -3222,7 +3222,7 @@ test "NativeGuestProtocolTests" {
         "AP/DKAoA",
         results.items[5].object.get("invocations").?.array.items[0].object.get("stdout_base64").?.string,
     );
-    try std.testing.expect(std.mem.indexOf(u8, res.stderr, "WAMR_NATIVE_INVOCATION=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.stderr, "ZAMR_NATIVE_INVOCATION=") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.stderr, "method=caller-requested-bytes live=0") != null);
 }
 
@@ -3502,7 +3502,7 @@ test "NativeBenchmarkTests" {
                 "--aot",
                 comp_aot,
                 "--source-repo",
-                "cataggar/wamr",
+                "wazig-dev/zamr",
                 "--source-commit",
                 src_obj.get("commit").?.string,
                 "--source-tree-sha256",
@@ -3653,11 +3653,11 @@ fn checkProducer(
     });
     const res = try std.process.run(allocator, io, .{ .argv = argv.items });
     try std.testing.expect(res.term == .exited and res.term.exited == 0);
-    const check_prefix = "WAMR_NATIVE_CHECK_RESULT=";
+    const check_prefix = "ZAMR_NATIVE_CHECK_RESULT=";
     const trimmed_out = std.mem.trim(u8, res.stdout, " \t\r\n");
     try std.testing.expect(std.mem.indexOfScalar(u8, trimmed_out, '\n') == null);
     try std.testing.expect(std.mem.startsWith(u8, trimmed_out, check_prefix));
-    try std.testing.expect(std.mem.indexOf(u8, res.stderr, "WAMR_NATIVE_ALLOCATOR stage=after_release method=caller-requested-bytes live=0 peak=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.stderr, "ZAMR_NATIVE_ALLOCATOR stage=after_release method=caller-requested-bytes live=0 peak=") != null);
 
     const rec = try strictJson(allocator, trimmed_out[check_prefix.len..]);
     const obj = rec.object;
@@ -3749,13 +3749,13 @@ test "NativeLinuxProducerTests" {
     const allocator = arena.allocator();
     const io = std.testing.io;
 
-    const producer_z = std.c.getenv("WAMR_NATIVE_PRODUCER") orelse return error.SkipZigTest;
-    const fixture_dir_z = std.c.getenv("WAMR_NATIVE_FIXTURE_DIR") orelse return error.SkipZigTest;
+    const producer_z = std.c.getenv("ZAMR_NATIVE_PRODUCER") orelse return error.SkipZigTest;
+    const fixture_dir_z = std.c.getenv("ZAMR_NATIVE_FIXTURE_DIR") orelse return error.SkipZigTest;
     const producer = std.mem.span(producer_z);
     const fixture_dir = std.mem.span(fixture_dir_z);
 
     var prod_cmd_list: std.ArrayList([]const u8) = .empty;
-    if (std.c.getenv("WAMR_NATIVE_PRODUCER_RUNNER")) |runner_z| {
+    if (std.c.getenv("ZAMR_NATIVE_PRODUCER_RUNNER")) |runner_z| {
         var tok = std.mem.tokenizeAny(u8, std.mem.span(runner_z), " \t");
         while (tok.next()) |part| try prod_cmd_list.append(allocator, part);
     }
@@ -3876,7 +3876,7 @@ test "NativeLinuxProducerTests" {
             try argv.appendSlice(allocator, &.{ "--check", cwasm, "100", "3", "coremark", fault });
             const res = try std.process.run(allocator, io, .{ .argv = argv.items });
             try std.testing.expect(res.term != .exited or res.term.exited != 0);
-            const check_prefix = "WAMR_NATIVE_CHECK_RESULT=";
+            const check_prefix = "ZAMR_NATIVE_CHECK_RESULT=";
             const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
             try std.testing.expect(std.mem.startsWith(u8, trimmed, check_prefix));
             const rec = try strictJson(allocator, trimmed[check_prefix.len..]);
@@ -3976,7 +3976,7 @@ test "NativeLinuxProducerTests" {
                 "--aot",
                 cwasm,
                 "--source-repo",
-                "cataggar/wamr",
+                "wazig-dev/zamr",
                 "--source-commit",
                 src_obj.get("commit").?.string,
                 "--source-tree-sha256",

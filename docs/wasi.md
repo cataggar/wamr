@@ -1,6 +1,6 @@
 # WASI feature matrix
 
-Canonical reference for the WASI surface shipped by `wamr` — interface,
+Canonical reference for the WASI surface shipped by `zamr` — interface,
 supported versions, WIT-method count, fixture pass-rate, and known
 limitations. This document is the embedder-facing companion to the
 [`README.md`](../README.md) "WASI conformance" section; the README
@@ -47,24 +47,24 @@ seam where each interface name is version-multiplexed onto the matching
 | `wasi:cli`         | ✅ | ✅ | Real stdio capture, env / args / exit / terminal stubs. |
 | `wasi:clocks`      | ✅ | ✅ | Monotonic + wall / system clock; `wait-for` / `wait-until` host-driven. |
 | `wasi:filesystem`  | ✅ | ✅ | Full descriptor + preopens surface; sandboxed by `--preopen`. |
-| `wasi:http`        | ✅ | ✅ | Real outbound HTTP/HTTPS via `std.http.Client`; incoming-handler HTTP/1.1 (keep-alive / chunked / trailers / limits) + HTTP/2 (`h2c` prior-knowledge and TLS `h2` ALPN, RFC 9113 framing, RFC 7541 HPACK, flow control, stream multiplexing; `#972 E1`, `src/component/http2.zig`). HTTPS termination live (`--tls-cert` / `--tls-key` / `--tls-pem`): TLS 1.3 server handshake (RSA + ECDSA certs) via the `cataggar/tls.zig` dependency ([#799](https://github.com/cataggar/wamr/pull/799)). |
+| `wasi:http`        | ✅ | ✅ | Real outbound HTTP/HTTPS via `std.http.Client`; incoming-handler HTTP/1.1 (keep-alive / chunked / trailers / limits) + HTTP/2 (`h2c` prior-knowledge and TLS `h2` ALPN, RFC 9113 framing, RFC 7541 HPACK, flow control, stream multiplexing; `#972 E1`, `src/component/http2.zig`). HTTPS termination live (`--tls-cert` / `--tls-key` / `--tls-pem`): TLS 1.3 server handshake (RSA + ECDSA certs) via the `cataggar/tls.zig` dependency ([#799](https://github.com/wazig-dev/zamr/pull/799)). |
 | `wasi:io`          | ✅ | ✅ | `poll` / `error` / `streams`; P3 stream/future plumbing lives in the canonical ABI. |
 | `wasi:random`      | ✅ | ✅ | OS CSPRNG (`std.crypto.random`) + insecure variants + 128-bit seed. |
 | `wasi:sockets`     | ✅ | ✅ | TCP + UDP + DNS; allow-list gated; SO_REUSEADDR; Windows + POSIX parity. |
 | `wasi:keyvalue`    | ✅ | — | Memory-store host adapter — `store` + `atomics` (real CAS) + transactional `batch`; crash-safe write-ahead redo journal (`WAMRKVJ1`/`WAMRKVJC` + SHA-256) and metadata/inode-preserving in-place file persistence via `--keyvalue-store=<path>` (#583 B4, #972 A6/E4, `src/component/keyvalue_persistence.zig`). |
-| `wasi:logging`     | ✅ | — | `wasi:logging@0.1.0-draft`: `log` + `kv-log`, structured context parsing (`key=value` and JSON object), text and JSON lines output via `--log-format=<text\|json>` / `WAMR_LOG_FORMAT`, level filter via `--log-level` / `WAMR_LOG_LEVEL` (#583 B5, #972 E5). |
-| `wasi:config`      | ✅ (rc.1) | — | Layered env (`WAMR_CONFIG_*`) + `--config-store=PATH.json` host adapter (#583 B6). |
+| `wasi:logging`     | ✅ | — | `wasi:logging@0.1.0-draft`: `log` + `kv-log`, structured context parsing (`key=value` and JSON object), text and JSON lines output via `--log-format=<text\|json>` / `ZAMR_LOG_FORMAT`, level filter via `--log-level` / `ZAMR_LOG_LEVEL` (#583 B5, #972 E5). |
+| `wasi:config`      | ✅ (rc.1) | — | Layered env (`ZAMR_CONFIG_*`) + `--config-store=PATH.json` host adapter (#583 B6). |
 | `wasi:blobstore`   | ✅ (0.2.0-draft) | — | In-memory host adapter — `blobstore`, `container`, and `types` (28 functions/methods including 4 resource drops, bridged to `wasi:io/streams`; `#972 E2`, vendored WIT under `docs/wasi-blobstore-wit-vendored/`). |
 | `wasi:threads`     | ✅ (Preview 1 + CM) | ✅ (CM built-ins) | Preview-1 `wasi.thread-spawn` is production-wired for interpreter and AOT builds on x86_64/AArch64 behind `-Dlib_wasi_threads=true`; Component Model thread and backpressure canonical built-ins (`0x08`, `0x24`–`0x2d`, `0x40`–`0x42`) and OS-thread-backed shared-everything threads (`is_shared = true`) integrated with `ThreadManager` are implemented (`#972 B1.7/E3`). |
 
 ✅ = shipped + gated by the conformance suite. — = not in scope today.
 
-Guest environments are capability-style inputs: `wamr run` and `wamr serve`
+Guest environments are capability-style inputs: `zamr run` and `zamr serve`
 pass no host variables by default. `--env NAME=VALUE` supplies one value,
 `--env NAME` copies a set host value, and `--inherit-env` opts into the full
 host environment. Explicit values override inherited values and repeated names
 are deduplicated with the last explicit value winning. Runtime configuration
-such as `WAMR_LOG_LEVEL`, `WAMR_CONFIG_*`, JIT settings, and cache directories
+such as `ZAMR_LOG_LEVEL`, `ZAMR_CONFIG_*`, JIT settings, and cache directories
 is read from the host independently of `wasi:cli/environment`.
 
 ## Detail table
@@ -107,8 +107,8 @@ correspond 1:1 with the WIT functions / methods / `[constructor]` /
 | `wasi:keyvalue/store@0.2.0-draft2`     |  7 | unit tests (`#583 B4`, `#972 A6/E4`) | Memory-store `bucket`: `open`, `get`, `set`, `delete`, `exists`, `list-keys`, `[resource-drop]`. Crash-safe write-ahead redo journal (`WAMRKVJ1`/`WAMRKVJC` + SHA-256) and metadata/inode-preserving in-place file persistence via `--keyvalue-store=PATH.json` (`src/component/keyvalue_persistence.zig`). |
 | `wasi:keyvalue/atomics@0.2.0-draft2`   |  5 | unit tests (`#583 B4`) | `increment` + real CAS: `[static]cas.new` snapshots `(bucket, key)`, `[method]cas.current` lifts the snapshot, `swap` is the atomic test-and-set (`cas-error::cas-failed(cas)` on mismatch, re-snapshotted handle for retry). |
 | `wasi:keyvalue/batch@0.2.0-draft2`     |  3 | unit tests (`#583 B4`, `#972 A6/E4`) | `get-many`, transactional `set-many` and `delete-many` (single journal + in-place flush per batch with full rollback on error) over the same bucket table. |
-| `wasi:logging/logging@0.1.0-draft` |  2 | unit tests (`#583 B5`, `#972 E5`) | `log` + `kv-log`: routes to host stderr + `std.log.scoped(.wasi_guest)`; level filter via `--log-level` / `WAMR_LOG_LEVEL`; structured context parsing (`key=value` and JSON object) and `--log-format=<text\|json>` / `WAMR_LOG_FORMAT` (#972 E5). |
-| `wasi:config/store@0.2.0-rc.1`     |  2 | Adapter unit tests (#583 B6) | `get` / `get-all`. Layered backing: env vars matching `WAMR_CONFIG_<KEY>=<value>` (prefix stripped, key lower-cased ASCII) plus an optional `--config-store=PATH.json` flat object. **File overrides env** on duplicate keys. In-memory store never surfaces the `error` arms (`upstream` / `io`) — reserved for future Vault / Kubernetes / etc. backends. Pinned to upstream `wasi:config@0.2.0-rc.1` ([WebAssembly/wasi-config](https://github.com/WebAssembly/wasi-config)); the version-multiplex in `populateWasiProviders` accepts any `wasi:config/store@…` import so future revisions that keep the method shape work without code changes. |
+| `wasi:logging/logging@0.1.0-draft` |  2 | unit tests (`#583 B5`, `#972 E5`) | `log` + `kv-log`: routes to host stderr + `std.log.scoped(.wasi_guest)`; level filter via `--log-level` / `ZAMR_LOG_LEVEL`; structured context parsing (`key=value` and JSON object) and `--log-format=<text\|json>` / `ZAMR_LOG_FORMAT` (#972 E5). |
+| `wasi:config/store@0.2.0-rc.1`     |  2 | Adapter unit tests (#583 B6) | `get` / `get-all`. Layered backing: env vars matching `ZAMR_CONFIG_<KEY>=<value>` (prefix stripped, key lower-cased ASCII) plus an optional `--config-store=PATH.json` flat object. **File overrides env** on duplicate keys. In-memory store never surfaces the `error` arms (`upstream` / `io`) — reserved for future Vault / Kubernetes / etc. backends. Pinned to upstream `wasi:config@0.2.0-rc.1` ([WebAssembly/wasi-config](https://github.com/WebAssembly/wasi-config)); the version-multiplex in `populateWasiProviders` accepts any `wasi:config/store@…` import so future revisions that keep the method shape work without code changes. |
 | `wasi:blobstore/blobstore@0.2.0-draft` |  6 | unit tests (`#972 E2`) | `create-container`, `get-container`, `delete-container`, `container-exists`, `copy-object`, `move-object`. |
 | `wasi:blobstore/container@0.2.0-draft` | 14 | unit tests (`#972 E2`) | `container` (`name`, `info`, `get-data`, `write-data`, `list-objects`, `delete-object`, `delete-objects`, `has-object`, `object-info`, `clear`, `[resource-drop]container`) + `stream-object-names` (`read-stream-object-names`, `skip-stream-object-names`, `[resource-drop]stream-object-names`). |
 | `wasi:blobstore/types@0.2.0-draft`     |  8 | unit tests (`#972 E2`) | `outgoing-value` (`new-outgoing-value`, `outgoing-value-write-body`, `finish`, `[resource-drop]outgoing-value`) + `incoming-value` (`incoming-value-consume-sync`, `incoming-value-consume-async`, `size`, `[resource-drop]incoming-value`) bridged to `wasi:io/streams`. |
@@ -147,12 +147,12 @@ its corpus. Direct invocations of `scripts/wasi_p3_profile.zig` require
 `zig build build-wasi-p3-unfiltered` first, outside the measured samples.
 
 The experimental native runner (`zig build build-wasi-suite-runner`) can emit
-compatible `WAMR_PROFILE_TIMINGS` JSONL events on Linux and macOS. Its selected
+compatible `ZAMR_PROFILE_TIMINGS` JSONL events on Linux and macOS. Its selected
 sampling support is experimental and unverified on macOS: build the launcher
 before measurement with `zig build-exe scripts/wasi_p3_sample_launch.zig -lc
 -OReleaseSafe -femit-bin=zig-out/bin/wasi-p3-sample-launch`, then set
-`WAMR_PROFILE_LAUNCHER` to that executable along with `WAMR_PROFILE_SELECTION`
-and `WAMR_PROFILE_OUTPUT_DIR`. Windows timing output is not supported. The
+`ZAMR_PROFILE_LAUNCHER` to that executable along with `ZAMR_PROFILE_SELECTION`
+and `ZAMR_PROFILE_OUTPUT_DIR`. Windows timing output is not supported. The
 native runner is not used by the conformance and profiling gates.
 
 ## Preview 1 / 2 / 3 milestones
@@ -160,80 +160,80 @@ native runner is not used by the conformance and profiling gates.
 Chronology of the WASI rollout in this fork. Each milestone is a PR that
 either added a new interface family or closed a tracker issue.
 
-### Preview 1 → Preview 2 (umbrella: [#451](https://github.com/cataggar/wamr/issues/451))
+### Preview 1 → Preview 2 (umbrella: [#451](https://github.com/wazig-dev/zamr/issues/451))
 
 | Milestone                                                                                 | PR    | Notes |
 | ----------------------------------------------------------------------------------------- | ----- | ----- |
-| `proc_exit → host rc` (preview-1 exit propagation)                                        | [#447](https://github.com/cataggar/wamr/pull/447), [#455](https://github.com/cataggar/wamr/pull/455) | Closes #436. |
-| `wasi:filesystem/types` — descriptor file-I/O batch A                                    | [#500](https://github.com/cataggar/wamr/pull/500) | Closes #475. |
-| `wasi:filesystem/types` — directory ops batch B                                          | [#503](https://github.com/cataggar/wamr/pull/503) | Closes #476. |
-| `wasi-p2-testsuite` conformance gate (curated component fixtures)                         | [#507](https://github.com/cataggar/wamr/pull/507) | Closes #479. |
-| HTTPS / TLS — drop `HTTP_protocol_error` short-circuit, use `std.crypto.tls`              | [#526](https://github.com/cataggar/wamr/pull/526) | Closes #521. |
+| `proc_exit → host rc` (preview-1 exit propagation)                                        | [#447](https://github.com/wazig-dev/zamr/pull/447), [#455](https://github.com/wazig-dev/zamr/pull/455) | Closes #436. |
+| `wasi:filesystem/types` — descriptor file-I/O batch A                                    | [#500](https://github.com/wazig-dev/zamr/pull/500) | Closes #475. |
+| `wasi:filesystem/types` — directory ops batch B                                          | [#503](https://github.com/wazig-dev/zamr/pull/503) | Closes #476. |
+| `wasi-p2-testsuite` conformance gate (curated component fixtures)                         | [#507](https://github.com/wazig-dev/zamr/pull/507) | Closes #479. |
+| HTTPS / TLS — drop `HTTP_protocol_error` short-circuit, use `std.crypto.tls`              | [#526](https://github.com/wazig-dev/zamr/pull/526) | Closes #521. |
 
-### Preview 3 (umbrella: [#451](https://github.com/cataggar/wamr/issues/451), [#520](https://github.com/cataggar/wamr/issues/520))
+### Preview 3 (umbrella: [#451](https://github.com/wazig-dev/zamr/issues/451), [#520](https://github.com/wazig-dev/zamr/issues/520))
 
 | Milestone                                                              | PR    | Notes |
 | ---------------------------------------------------------------------- | ----- | ----- |
-| `wasi:io@0.3.0` + version-multiplex `populateWasiProviders`           | [#510](https://github.com/cataggar/wamr/pull/510) | Closes #481. P3 foundation. |
-| `wasi:random@0.3.0`                                                    | [#512](https://github.com/cataggar/wamr/pull/512) | Closes #485. |
-| `wasi:clocks@0.3.0` (`wait-for` / `wait-until` + 0.2 polyfill)        | [#513](https://github.com/cataggar/wamr/pull/513) | Closes #483. |
-| `wasi:cli@0.3.0` (async run + `stream<u8>` stdio + exit)              | [#514](https://github.com/cataggar/wamr/pull/514) | Closes #482. |
-| `wasi:sockets@0.3.0` (stream/future-based TCP + UDP)                  | [#515](https://github.com/cataggar/wamr/pull/515) | Closes #486. |
-| `wasi:filesystem@0.3.0` (stream<u8> read/write + future sync/set-size) | [#516](https://github.com/cataggar/wamr/pull/516) | Closes #484. |
-| `wasi:http@0.3.0` (async handlers + stream<u8> bodies + future trailers) | [#517](https://github.com/cataggar/wamr/pull/517) | Closes #487. |
-| `wasi-p3-testsuite` conformance gate                                  | [#518](https://github.com/cataggar/wamr/pull/518) | Closes #489. |
-| End-to-end load wasm32-wasip3 fixtures via `wamr run`                  | [#532](https://github.com/cataggar/wamr/pull/532) | Closes #520. |
-| `wasi:sockets@0.3.0` — real async wiring                              | [#531](https://github.com/cataggar/wamr/pull/531) | Closes #519. |
-| `wasi:filesystem@0.3.0` — executor-side async-result lift             | [#528](https://github.com/cataggar/wamr/pull/528) | Closes #522. |
-| Complete `wasi:cli@0.3.0` adapter (env / exit / stdio / run-with-err) | [#548](https://github.com/cataggar/wamr/pull/548) | Closes #537. |
-| `wasi:http@0.3.0` incoming-handler trampoline                         | [#549](https://github.com/cataggar/wamr/pull/549) | Closes #538. |
-| `clocks@0.3.0` canon-lower-of-async-func + `task.cancel`              | [#558](https://github.com/cataggar/wamr/pull/558) | Closes #551. |
-| `wasi:http@0.3.0` `http-fields` CI fit + byte-validation              | [#559](https://github.com/cataggar/wamr/pull/559) | Closes #552. |
-| `wasi:http@0.3.0` host-handle wire offset                              | [#568](https://github.com/cataggar/wamr/pull/568) | Closes #562. |
-| `wasi:sockets@0.3.0` tcp-bind kernel-port + listen reuse              | [#565](https://github.com/cataggar/wamr/pull/565) | Closes #563. |
-| `wasi:sockets@0.3.0` tcp-socket property rep                          | [#566](https://github.com/cataggar/wamr/pull/566) | Closes #561. |
-| Hybrid 0.2 / 0.3 routing — `wasi:clocks/types@0.3` + type aliases     | [#546](https://github.com/cataggar/wamr/pull/546) | — |
-| Generic async-lower trampoline (any `FuncType.is_async`)              | [#567](https://github.com/cataggar/wamr/pull/567) | Closes #564. |
-| `wasi:filesystem@0.3.0` fixture completeness (flags, TRUNCATE, BADF)  | [#573](https://github.com/cataggar/wamr/pull/573) | Closes #571 (partial). |
-| `wasi:sockets@0.3.0` 0.3 async-future encoding + UDP implicit-bind    | [#574](https://github.com/cataggar/wamr/pull/574) | Closes #569. |
-| `wasi:filesystem@0.3.0` `write-via-stream` host driver                | [#577](https://github.com/cataggar/wamr/pull/577) | Closes #571 (residual). |
-| `wasi:sockets@0.3.0` `udp-receive` deferred host-driver                | [#578](https://github.com/cataggar/wamr/pull/578) | Closes #576. |
-| `wasi:filesystem@0.3.0` `filesystem-stat` fixture detail               | [#579](https://github.com/cataggar/wamr/pull/579) | Closes #571 (residual). |
-| `wasi:http@0.3.0` `http-service` end-to-end dispatch                  | [#580](https://github.com/cataggar/wamr/pull/580) | Closes #570. |
-| `wasi:sockets@0.3.0` `tcp-bind` SO_REUSEADDR                          | [#581](https://github.com/cataggar/wamr/pull/581) | Closes #575. |
-| Preview 3 gate — 41 / 41 pass, including callback-driven `sockets-echo` | [#582](https://github.com/cataggar/wamr/pull/582), [#881](https://github.com/cataggar/wamr/issues/881), [#905](https://github.com/cataggar/wamr/issues/905) | #881 restores shared AOT/JIT dispatch; #905 adds callback resumption. |
+| `wasi:io@0.3.0` + version-multiplex `populateWasiProviders`           | [#510](https://github.com/wazig-dev/zamr/pull/510) | Closes #481. P3 foundation. |
+| `wasi:random@0.3.0`                                                    | [#512](https://github.com/wazig-dev/zamr/pull/512) | Closes #485. |
+| `wasi:clocks@0.3.0` (`wait-for` / `wait-until` + 0.2 polyfill)        | [#513](https://github.com/wazig-dev/zamr/pull/513) | Closes #483. |
+| `wasi:cli@0.3.0` (async run + `stream<u8>` stdio + exit)              | [#514](https://github.com/wazig-dev/zamr/pull/514) | Closes #482. |
+| `wasi:sockets@0.3.0` (stream/future-based TCP + UDP)                  | [#515](https://github.com/wazig-dev/zamr/pull/515) | Closes #486. |
+| `wasi:filesystem@0.3.0` (stream<u8> read/write + future sync/set-size) | [#516](https://github.com/wazig-dev/zamr/pull/516) | Closes #484. |
+| `wasi:http@0.3.0` (async handlers + stream<u8> bodies + future trailers) | [#517](https://github.com/wazig-dev/zamr/pull/517) | Closes #487. |
+| `wasi-p3-testsuite` conformance gate                                  | [#518](https://github.com/wazig-dev/zamr/pull/518) | Closes #489. |
+| End-to-end load wasm32-wasip3 fixtures via `zamr run`                  | [#532](https://github.com/wazig-dev/zamr/pull/532) | Closes #520. |
+| `wasi:sockets@0.3.0` — real async wiring                              | [#531](https://github.com/wazig-dev/zamr/pull/531) | Closes #519. |
+| `wasi:filesystem@0.3.0` — executor-side async-result lift             | [#528](https://github.com/wazig-dev/zamr/pull/528) | Closes #522. |
+| Complete `wasi:cli@0.3.0` adapter (env / exit / stdio / run-with-err) | [#548](https://github.com/wazig-dev/zamr/pull/548) | Closes #537. |
+| `wasi:http@0.3.0` incoming-handler trampoline                         | [#549](https://github.com/wazig-dev/zamr/pull/549) | Closes #538. |
+| `clocks@0.3.0` canon-lower-of-async-func + `task.cancel`              | [#558](https://github.com/wazig-dev/zamr/pull/558) | Closes #551. |
+| `wasi:http@0.3.0` `http-fields` CI fit + byte-validation              | [#559](https://github.com/wazig-dev/zamr/pull/559) | Closes #552. |
+| `wasi:http@0.3.0` host-handle wire offset                              | [#568](https://github.com/wazig-dev/zamr/pull/568) | Closes #562. |
+| `wasi:sockets@0.3.0` tcp-bind kernel-port + listen reuse              | [#565](https://github.com/wazig-dev/zamr/pull/565) | Closes #563. |
+| `wasi:sockets@0.3.0` tcp-socket property rep                          | [#566](https://github.com/wazig-dev/zamr/pull/566) | Closes #561. |
+| Hybrid 0.2 / 0.3 routing — `wasi:clocks/types@0.3` + type aliases     | [#546](https://github.com/wazig-dev/zamr/pull/546) | — |
+| Generic async-lower trampoline (any `FuncType.is_async`)              | [#567](https://github.com/wazig-dev/zamr/pull/567) | Closes #564. |
+| `wasi:filesystem@0.3.0` fixture completeness (flags, TRUNCATE, BADF)  | [#573](https://github.com/wazig-dev/zamr/pull/573) | Closes #571 (partial). |
+| `wasi:sockets@0.3.0` 0.3 async-future encoding + UDP implicit-bind    | [#574](https://github.com/wazig-dev/zamr/pull/574) | Closes #569. |
+| `wasi:filesystem@0.3.0` `write-via-stream` host driver                | [#577](https://github.com/wazig-dev/zamr/pull/577) | Closes #571 (residual). |
+| `wasi:sockets@0.3.0` `udp-receive` deferred host-driver                | [#578](https://github.com/wazig-dev/zamr/pull/578) | Closes #576. |
+| `wasi:filesystem@0.3.0` `filesystem-stat` fixture detail               | [#579](https://github.com/wazig-dev/zamr/pull/579) | Closes #571 (residual). |
+| `wasi:http@0.3.0` `http-service` end-to-end dispatch                  | [#580](https://github.com/wazig-dev/zamr/pull/580) | Closes #570. |
+| `wasi:sockets@0.3.0` `tcp-bind` SO_REUSEADDR                          | [#581](https://github.com/wazig-dev/zamr/pull/581) | Closes #575. |
+| Preview 3 gate — 41 / 41 pass, including callback-driven `sockets-echo` | [#582](https://github.com/wazig-dev/zamr/pull/582), [#881](https://github.com/wazig-dev/zamr/issues/881), [#905](https://github.com/wazig-dev/zamr/issues/905) | #881 restores shared AOT/JIT dispatch; #905 adds callback resumption. |
 
-### Post-Preview-3 hardening (umbrella: [#583](https://github.com/cataggar/wamr/issues/583))
+### Post-Preview-3 hardening (umbrella: [#583](https://github.com/wazig-dev/zamr/issues/583))
 
 | Milestone                                                       | PR    | Tracker |
 | --------------------------------------------------------------- | ----- | ------- |
-| WASI Preview 1 + 2 conformance audit                            | [#584](https://github.com/cataggar/wamr/pull/584) | #583 C2 |
-| Configurable `wasi-testsuite` timeout + README refresh          | [#585](https://github.com/cataggar/wamr/pull/585) | #583 A7 + D1 |
-| Outbound HTTP / HTTPS finer-grained error mapping               | [#586](https://github.com/cataggar/wamr/pull/586) | #583 A3 |
-| `wasi:sockets` Windows `bindAndGetsockname` parity              | [#587](https://github.com/cataggar/wamr/pull/587) | #583 A6 |
-| Sockets allow-list consultation at kernel-I/O                   | [#588](https://github.com/cataggar/wamr/pull/588) | #583 A1 |
-| Outbound HTTP client async state machine                        | [#590](https://github.com/cataggar/wamr/pull/590) | #583 A2 |
-| `wasi:logging@0.1.x` host adapter                               | [#598](https://github.com/cataggar/wamr/pull/598) | #583 B5 |
+| WASI Preview 1 + 2 conformance audit                            | [#584](https://github.com/wazig-dev/zamr/pull/584) | #583 C2 |
+| Configurable `wasi-testsuite` timeout + README refresh          | [#585](https://github.com/wazig-dev/zamr/pull/585) | #583 A7 + D1 |
+| Outbound HTTP / HTTPS finer-grained error mapping               | [#586](https://github.com/wazig-dev/zamr/pull/586) | #583 A3 |
+| `wasi:sockets` Windows `bindAndGetsockname` parity              | [#587](https://github.com/wazig-dev/zamr/pull/587) | #583 A6 |
+| Sockets allow-list consultation at kernel-I/O                   | [#588](https://github.com/wazig-dev/zamr/pull/588) | #583 A1 |
+| Outbound HTTP client async state machine                        | [#590](https://github.com/wazig-dev/zamr/pull/590) | #583 A2 |
+| `wasi:logging@0.1.x` host adapter                               | [#598](https://github.com/wazig-dev/zamr/pull/598) | #583 B5 |
 | `wasi:keyvalue@0.2.0-draft2` memory-store host adapter          | (this PR) | #583 B4 |
-| Incoming-handler HTTPS termination                              | [#799](https://github.com/cataggar/wamr/pull/799) | Closes #609. |
+| Incoming-handler HTTPS termination                              | [#799](https://github.com/wazig-dev/zamr/pull/799) | Closes #609. |
 
-### Hardening cycle 2 (umbrella: [#616](https://github.com/cataggar/wamr/issues/616))
+### Hardening cycle 2 (umbrella: [#616](https://github.com/wazig-dev/zamr/issues/616))
 
 | Milestone | PR | Tracker status |
 | --------- | -- | -------------- |
-| P3 AOT/JIT/Wasmtime parity, 41 / 41 in each mode | [#908](https://github.com/cataggar/wamr/pull/908) | Parity matrix complete. |
-| Initial DNS/TCP connect deadlines; Linux `splice(2)`; calibrated blocking microbenchmark job; stable host-import audit | [#909](https://github.com/cataggar/wamr/pull/909) | Completes A2, A5, and C1. Only the initial DNS/TCP portion of A1 is complete; TLS handshakes, redirect reconnects, and first-/between-byte deadlines remain open. |
-| Per-hop redirect connect deadlines, `first-byte-timeout`, `between-bytes-timeout` | [#616 A1](https://github.com/cataggar/wamr/issues/616) | Completes A1. All three `request-options` budgets are enforced. |
+| P3 AOT/JIT/Wasmtime parity, 41 / 41 in each mode | [#908](https://github.com/wazig-dev/zamr/pull/908) | Parity matrix complete. |
+| Initial DNS/TCP connect deadlines; Linux `splice(2)`; calibrated blocking microbenchmark job; stable host-import audit | [#909](https://github.com/wazig-dev/zamr/pull/909) | Completes A2, A5, and C1. Only the initial DNS/TCP portion of A1 is complete; TLS handshakes, redirect reconnects, and first-/between-byte deadlines remain open. |
+| Per-hop redirect connect deadlines, `first-byte-timeout`, `between-bytes-timeout` | [#616 A1](https://github.com/wazig-dev/zamr/issues/616) | Completes A1. All three `request-options` budgets are enforced. |
 
 ## Known limitations
 
 Tracked under the post-Preview-3 umbrella
-[#583](https://github.com/cataggar/wamr/issues/583). Each bullet is a
+[#583](https://github.com/wazig-dev/zamr/issues/583). Each bullet is a
 PR-sized child item; cross-references below match the section letters
 in that tracker.
 
 The current follow-up tracker is
-[#616](https://github.com/cataggar/wamr/issues/616). PR #909 completed
+[#616](https://github.com/wazig-dev/zamr/issues/616). PR #909 completed
 A2, A5, and C1.
 
 #### Preview-1 `poll_oneoff` on Windows
@@ -345,7 +345,7 @@ still run inline, so the zero-configuration path is unchanged.
 
 #### Component instances on the serve path
 
-`wamr serve` answers requests with one component instance, one request at a time,
+`zamr serve` answers requests with one component instance, one request at a time,
 so state in guest globals and memory carries over from one request to the next. A
 trap ends that instance, as the component model requires: the request gets an error
 response, an HTTP/2 connection is closed with GOAWAY, and the next connection is
@@ -355,9 +355,9 @@ call leaves its memory in an unknown state. GOAWAY names the highest stream whos
 request went to the component. Lower streams with an incomplete request are reset
 with `REFUSED_STREAM`, so the client knows which requests it can send again.
 
-`wamr serve` does not use lazy JIT. An x86_64 build with
+`zamr serve` does not use lazy JIT. An x86_64 build with
 `-Djit=true -Dlazy_jit=true` compiles functions on their first call for
-`wamr run`, but deferred code can belong to one component instance only, and
+`zamr run`, but deferred code can belong to one component instance only, and
 `serve` needs a new instance after such an end. It therefore compiles all functions
 before it listens. This does not slow down the start: with the 3.4 MB Rust
 component `http-service.wasm` of wasi-testsuite, `serve` listens after 32 ms and
@@ -394,7 +394,7 @@ requests (keep-alive) with WASI 0.2 and WASI 0.3 handlers, as with `wasmtime ser
 
 #### Client-disconnect handling on the serve path (A8)
 
-`wamr serve` now distinguishes a client hanging up from a server-side
+`zamr serve` now distinguishes a client hanging up from a server-side
 I/O fault, and reacts to it.
 
 Previously the TCP and TLS output sinks folded *every* write failure
@@ -497,19 +497,19 @@ session while an unlocked stream callback is running.
 * **Outbound HTTP response headers not surfaced.** `std.http.Client.FetchResult`
   only exposes the status line; headers are dropped on the way back to the
   guest. Either patch upstream or switch to `std.http.Client.Request`.
-  ([#583 A4](https://github.com/cataggar/wamr/issues/583))
+  ([#583 A4](https://github.com/wazig-dev/zamr/issues/583))
 * **Incoming-handler HTTP/1.1 robustness.** `Connection: close` +
   `Content-Length` only. Missing: HTTP keep-alive (multiple round-trips
   per accepted fd), chunked transfer-encoding (request and response),
   guest-supplied trailers, `max-header-bytes` / `max-body-bytes` limits,
-  graceful `503` on dispatch errors. ([#583 A5](https://github.com/cataggar/wamr/issues/583))
+  graceful `503` on dispatch errors. ([#583 A5](https://github.com/wazig-dev/zamr/issues/583))
 
 ### Roadmap items (section B)
 
 * **Broader `task.cancel` propagation.** The cancel protocol is wired
   for `wasi:clocks/wait-for`; extend to `wasi:sockets/tcp-socket.start-connect`,
   `udp-socket.receive`, `wasi:filesystem` async ops, and
-  `wasi:http/handler.handle` host-side. ([#583 B1](https://github.com/cataggar/wamr/issues/583))
+  `wasi:http/handler.handle` host-side. ([#583 B1](https://github.com/wazig-dev/zamr/issues/583))
 * **Caller-supplied-buffer / zero-copy `stream` specialisations.**
   Done for the hot-spot rendezvous paths:
   * `stream.read` (TCP receive) — opt-in `host_driver.on_read_into`
@@ -526,7 +526,7 @@ session while an unlocked stream callback is running.
   Both paths validate `ptr + len ≤ memory.size` synchronously
   before the host call, and the executor never yields to a
   `memory.grow` between the bounds check and the driver return.
-  ([#583 B2](https://github.com/cataggar/wamr/issues/583))
+  ([#583 B2](https://github.com/wazig-dev/zamr/issues/583))
 * **Guest threads** — Preview-1 interpreter and AOT spawning, shared resource
   lifetimes, atomics/wait-notify/fence, per-thread context isolation, and
   end-to-end gates are implemented behind `-Dlib_wasi_threads=true` on
@@ -544,7 +544,7 @@ session while an unlocked stream callback is running.
   `types.zig`/`loader.zig`/`async.zig`/`instance.zig`/`executor.zig`, including
   OS-thread-backed shared-everything threads (`is_shared = true`) integrated
   with `ThreadManager`.
-  ([#616 B1](https://github.com/cataggar/wamr/issues/616), `#972 B1.7/E3`)
+  ([#616 B1](https://github.com/wazig-dev/zamr/issues/616), `#972 B1.7/E3`)
 * **`wasi:keyvalue@0.2.x`** — memory-store host adapter shipped, with
   crash-safe write-ahead redo journal (`WAMRKVJ1`/`WAMRKVJC` + SHA-256),
   metadata/inode-preserving in-place file persistence
@@ -573,10 +573,10 @@ session while an unlocked stream callback is running.
   `kv-log(level, context, message, fields)` calls to host stderr + Zig's
   `std.log.scoped(.wasi_guest)`. Supports structured context parsing
   (`key=value` pairs and JSON object contexts) and text or JSON-lines
-  formatting via `--log-format=<text|json>` / `WAMR_LOG_FORMAT`, plus
-  level filtering via `--log-level=<name>` or `WAMR_LOG_LEVEL`.
-* **`wasi:config@0.2.x`** — layered `WAMR_CONFIG_*` env + `--config-store=PATH.json`
-  host adapter shipped ([#583 B6](https://github.com/cataggar/wamr/issues/583)).
+  formatting via `--log-format=<text|json>` / `ZAMR_LOG_FORMAT`, plus
+  level filtering via `--log-level=<name>` or `ZAMR_LOG_LEVEL`.
+* **`wasi:config@0.2.x`** — layered `ZAMR_CONFIG_*` env + `--config-store=PATH.json`
+  host adapter shipped ([#583 B6](https://github.com/wazig-dev/zamr/issues/583)).
 * **`wasi:blobstore@0.2.0-draft`** — in-memory host adapter shipped
   (`#972 E2`, vendored WIT under [`docs/wasi-blobstore-wit-vendored/`](wasi-blobstore-wit-vendored/)).
   Implements `wasi:blobstore/blobstore`, `wasi:blobstore/container`, and
@@ -589,9 +589,9 @@ session while an unlocked stream callback is running.
 
 * **Wasmtime parity matrix.** CI runs the 55-fixture `prod/testsuite-base`
   (`de056c60`, WASI 0.3.2) Preview 3 corpus through manifest AOT,
-  no-sidecar JIT, and Wasmtime 51.0.2. WAMR passes 55 / 55 in both AOT and
+  no-sidecar JIT, and Wasmtime 51.0.2. Zamr passes 55 / 55 in both AOT and
   JIT; Wasmtime 51.0.2 passes 53 / 55 with two documented upstream deltas.
-  ([#583 C1](https://github.com/cataggar/wamr/issues/583))
+  ([#583 C1](https://github.com/wazig-dev/zamr/issues/583))
 * **Stable host-import audit.** Refreshed for `#972`: 380 / 381
   methods are implemented (99.7 %), with no missing stable imports.
   The only stub is P2
@@ -600,7 +600,7 @@ session while an unlocked stream callback is running.
 
 ## Build & test
 
-The conformance gates exercise the freshly-built `wamr` CLI against
+The conformance gates exercise the freshly-built `zamr` CLI against
 vendored upstream fixtures.
 
 ### Submodule + dependencies
@@ -617,7 +617,7 @@ $ zig build wasi-testsuite                            # WASI Preview 1 — 71 / 
 $ zig build wasi-p2-testsuite                         # Curated components — 5 / 5
 $ zig build wasi-p3-testsuite-unfiltered              # Preview 3 AOT — 55 / 55
 $ zig build wasi-p3-testsuite-jit-unfiltered -Djit=true # Preview 3 JIT — 55 / 55
-$ zig build wasi-p3-parity                            # WAMR vs Wasmtime 51.0.2 parity
+$ zig build wasi-p3-parity                            # Zamr vs Wasmtime 51.0.2 parity
 $ zig build test-wasi-0-3-3                           # WASI 0.3.3 cumulative features
 $ zig build test-wasi-threads -Daot=false             # Feature-disabled ABI
 $ zig build test-wasi-threads -Dlib_wasi_threads=true -Daot=false
@@ -626,37 +626,37 @@ $ zig build test-aot-threads -Dlib_wasi_threads=true -Dinterp=false
                                                        # Preview-1 AOT threads
 ```
 
-### `WAMR_TESTSUITE_TIMEOUT`
+### `ZAMR_TESTSUITE_TIMEOUT`
 
 The upstream runner obtains its wait timeout from the runtime adapter,
 defaulting to 5 s. That matches GitHub Actions runner timings but is borderline on slow
 developer VMs (`http-fields` reaches ~11 s on the project Azure dev VM).
-Set `WAMR_TESTSUITE_TIMEOUT=<seconds>` to override — see
+Set `ZAMR_TESTSUITE_TIMEOUT=<seconds>` to override — see
 [`tests/wasi-testsuite-runner-patch/`](../tests/wasi-testsuite-runner-patch/wasi_test_runner.py)
-([#583 A7](https://github.com/cataggar/wamr/issues/583),
-PR [#585](https://github.com/cataggar/wamr/pull/585)).
+([#583 A7](https://github.com/wazig-dev/zamr/issues/583),
+PR [#585](https://github.com/wazig-dev/zamr/pull/585)).
 
 ```console
-$ WAMR_TESTSUITE_TIMEOUT=30 zig build wasi-testsuite
+$ ZAMR_TESTSUITE_TIMEOUT=30 zig build wasi-testsuite
 ```
 
-### `WAMR_COMPILE_TIMEOUT`
+### `ZAMR_COMPILE_TIMEOUT`
 
-`WAMR_TESTSUITE_TIMEOUT` bounds only the guest process wait. Adapter-side
-`wamrc` precompilation runs *before* that process exists, so a codegen hang
+`ZAMR_TESTSUITE_TIMEOUT` bounds only the guest process wait. Adapter-side
+`zamrc` precompilation runs *before* that process exists, so a codegen hang
 there is otherwise unbounded — it stalls until the CI job timeout cancels the
 job, which skips the `if: always()` artifact upload and destroys the
-diagnostics along with it. `WAMR_COMPILE_TIMEOUT=<seconds>` bounds a single
-`wamrc` invocation and defaults to 600 s
-([#616](https://github.com/cataggar/wamr/issues/616) D3).
+diagnostics along with it. `ZAMR_COMPILE_TIMEOUT=<seconds>` bounds a single
+`zamrc` invocation and defaults to 600 s
+([#616](https://github.com/wazig-dev/zamr/issues/616) D3).
 
 ```console
-$ WAMR_COMPILE_TIMEOUT=120 zig build wasi-p3-testsuite
+$ ZAMR_COMPILE_TIMEOUT=120 zig build wasi-p3-testsuite
 ```
 
-### `WAMR_TESTSUITE_OP_TIMEOUT`
+### `ZAMR_TESTSUITE_OP_TIMEOUT`
 
-`WAMR_TESTSUITE_TIMEOUT` bounds only `do_wait`'s `Popen.wait`. Fixtures that
+`ZAMR_TESTSUITE_TIMEOUT` bounds only `do_wait`'s `Popen.wait`. Fixtures that
 declare an `operations` list (`sockets-echo`, `cli-stdio-roundtrip`, …) also
 perform blocking work on the *harness* side, none of which upstream bounds:
 `do_connect` does an unbounded `readline()` on the guest's stdout to discover
@@ -667,17 +667,17 @@ A guest that starts but never produces its expected output therefore parks the
 harness forever, so **one wedged fixture hangs the entire suite** instead of
 failing a single test. That is exactly how five AArch64 AOT fixtures consumed
 900 s profiling samples while reporting nothing at all
-([#929](https://github.com/cataggar/wamr/issues/929)).
+([#929](https://github.com/wazig-dev/zamr/issues/929)).
 
 Each blocking operation now runs under a watchdog that kills the guest process
 when the deadline expires. Killing the guest is what actually unblocks the
 harness: its stdout hits EOF and its sockets are closed by the kernel, so
 upstream's existing error paths turn the stall into an ordinary failure with a
-precise message. `WAMR_TESTSUITE_OP_TIMEOUT=<seconds>` sets the budget;
-unset, it inherits `WAMR_TESTSUITE_TIMEOUT`, falling back to 60 s.
+precise message. `ZAMR_TESTSUITE_OP_TIMEOUT=<seconds>` sets the budget;
+unset, it inherits `ZAMR_TESTSUITE_TIMEOUT`, falling back to 60 s.
 
 ```console
-$ WAMR_TESTSUITE_OP_TIMEOUT=30 zig build wasi-p3-testsuite
+$ ZAMR_TESTSUITE_OP_TIMEOUT=30 zig build wasi-p3-testsuite
 ```
 
 ### Outbound HTTPS in unit tests
@@ -756,7 +756,7 @@ can distinguish intentional regressions from platform drift.
 
 The bench is intentionally synthetic: it stubs out real sockets /
 `pwrite(2)` to isolate the canonical-ABI lowering + host_driver
-dispatch cost (i.e. the WAMR-side surface), so kernel jitter doesn't
+dispatch cost (i.e. the Zamr-side surface), so kernel jitter doesn't
 swamp the signal. Real-network coverage stays under the conformance
 gates (`wasi-testsuite`, `wasi-p3-testsuite`).
 
@@ -782,29 +782,29 @@ while authoritative `candidate-evaluation` runs enforce
 ## Roadmap
 
 The post-Preview-3 hardening tracker is
-[#583](https://github.com/cataggar/wamr/issues/583). Pending interface
+[#583](https://github.com/wazig-dev/zamr/issues/583). Pending interface
 additions (one PR per interface, gated behind the existing
 `populateWasiProviders` version-multiplex):
 
-* ~~**Guest threads**~~ — shipped ([#616 B1](https://github.com/cataggar/wamr/issues/616), `#972 B1.7/E3`):
+* ~~**Guest threads**~~ — shipped ([#616 B1](https://github.com/wazig-dev/zamr/issues/616), `#972 B1.7/E3`):
   Preview-1 `wasi.thread-spawn` plus Component Model thread and backpressure
   canonical built-ins (`0x08`, `0x24`–`0x2d`, `0x40`–`0x42`), including
   OS-thread-backed shared-everything threads (`is_shared = true`) integrated
   with `ThreadManager`.
-* ~~**`wasi:keyvalue@0.2.x`**~~ — shipped ([#583 B4](https://github.com/cataggar/wamr/issues/583), `#972 A6/E4`)
+* ~~**`wasi:keyvalue@0.2.x`**~~ — shipped ([#583 B4](https://github.com/wazig-dev/zamr/issues/583), `#972 A6/E4`)
   with crash-safe write-ahead redo journal (`WAMRKVJ1`/`WAMRKVJC` + SHA-256),
   metadata/inode-preserving in-place file persistence
   (`src/component/keyvalue_persistence.zig`), and transactional batch updates.
 * ~~**`wasi:logging@0.1.x`**~~ — shipped (#583 B5, `#972 E5`) with `log`,
   `kv-log`, structured context parsing (`key=value` and JSON object), and
-  `--log-format=<text|json>` / `WAMR_LOG_FORMAT`.
-* ~~**`wasi:config@0.2.x`**~~ — shipped ([#583 B6](https://github.com/cataggar/wamr/issues/583)).
+  `--log-format=<text|json>` / `ZAMR_LOG_FORMAT`.
+* ~~**`wasi:config@0.2.x`**~~ — shipped ([#583 B6](https://github.com/wazig-dev/zamr/issues/583)).
 * ~~**`wasi:blobstore@0.2.0-draft`**~~ — shipped (`#972 E2`); see
   [`wasi:blobstore@0.2.0-draft (#972 E2)`](#wasiblobstore020-draft-972-e2)
   below (`wasi:cli/run-with-server` remains a non-existent upstream world).
 
 Performance work is tracked separately under
-[#393](https://github.com/cataggar/wamr/issues/393); TLS in Zig std and
+[#393](https://github.com/wazig-dev/zamr/issues/393); TLS in Zig std and
 Linux/macOS-specific async I/O (`io_uring`, `kqueue`) are explicitly out
 of scope.
 

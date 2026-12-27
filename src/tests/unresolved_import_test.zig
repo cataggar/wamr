@@ -1,6 +1,6 @@
 //! Calls of function imports that nothing was linked to.
 //!
-//! `wamr run` refuses such a module, but an embedder or a component may run it.
+//! `zamr run` refuses such a module, but an embedder or a component may run it.
 //! However the call is made, it must then end with a trap: compiled code used to
 //! jump to address 0, and the interpreter used to return zeros.
 //!
@@ -8,12 +8,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 
-const aot_runtime = wamr.aot_runtime;
-const Value = wamr.types.Value;
+const aot_runtime = zamr.aot_runtime;
+const Value = zamr.types.Value;
 const allocator = std.testing.allocator;
 
 const calls = [_][]const u8{
@@ -204,36 +204,36 @@ test "a call of an unresolved import traps behind another module" {
         try expectCompiledTrap(second, "call", .unresolved_import);
     }
 
-    const first_module = try wamr.loader.load(first_wasm, arena.allocator());
-    const first = try wamr.instance.instantiate(&first_module, allocator);
-    defer wamr.instance.destroy(first);
-    const module = try wamr.loader.load(second_wasm, arena.allocator());
-    const second = try wamr.instance.instantiateWithImports(&module, allocator, .{
+    const first_module = try zamr.loader.load(first_wasm, arena.allocator());
+    const first = try zamr.instance.instantiate(&first_module, allocator);
+    defer zamr.instance.destroy(first);
+    const module = try zamr.loader.load(second_wasm, arena.allocator());
+    const second = try zamr.instance.instantiateWithImports(&module, allocator, .{
         .functions = &.{.{ .module_inst = first, .func_idx = first_module.findExport("again", .function).?.index }},
     });
-    defer wamr.instance.destroy(second);
-    try std.testing.expectEqual(null, wamr.instance.firstUnresolvedImport(second));
+    defer zamr.instance.destroy(second);
+    try std.testing.expectEqual(null, zamr.instance.firstUnresolvedImport(second));
     try expectInterpreterTrap(second, "call", &.{.{ .i32 = 7 }});
 }
 
 /// Expect that the call of `name` ends at an import that is not linked.
-fn expectInterpreterTrap(inst: *wamr.types.ModuleInstance, name: []const u8, args: []const Value) !void {
-    const env = try wamr.exec_env.ExecEnv.create(inst, 4096, allocator);
+fn expectInterpreterTrap(inst: *zamr.types.ModuleInstance, name: []const u8, args: []const Value) !void {
+    const env = try zamr.exec_env.ExecEnv.create(inst, 4096, allocator);
     defer env.destroy();
     for (args) |arg| try env.push(arg);
-    try std.testing.expectError(error.Unreachable, wamr.interp.executeFunction(env, inst.module.findExport(name, .function).?.index));
+    try std.testing.expectError(error.Unreachable, zamr.interp.executeFunction(env, inst.module.findExport(name, .function).?.index));
     try std.testing.expectEqualStrings("UnresolvedImport", env.host_trap.?.err_name);
 }
 
 test "a call of an unresolved import traps in the interpreter" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const module = try wamr.loader.load(try assemble(arena.allocator(), test_module), arena.allocator());
+    const module = try zamr.loader.load(try assemble(arena.allocator(), test_module), arena.allocator());
     for (calls) |name| {
         errdefer std.debug.print("{s}\n", .{name});
-        const inst = try wamr.instance.instantiate(&module, allocator);
-        defer wamr.instance.destroy(inst);
-        const unresolved = wamr.instance.firstUnresolvedImport(inst).?;
+        const inst = try zamr.instance.instantiate(&module, allocator);
+        defer zamr.instance.destroy(inst);
+        const unresolved = zamr.instance.firstUnresolvedImport(inst).?;
         try std.testing.expectEqualStrings("other", unresolved.field_name);
         try std.testing.expectEqual(error.UnknownImport, unresolved.reason);
         try expectInterpreterTrap(inst, name, &.{.{ .i32 = 7 }});
@@ -257,18 +257,18 @@ test "the interpreter binds a host function only to an import of its own name an
         defer arena.deinit();
         const has_result = std.mem.indexOf(u8, case.import, "(result") != null;
         const wat = try std.fmt.allocPrint(arena.allocator(), "(module (import {s}) (func (export \"run\") (result i32) (call $f {s}) {s} (i32.const 3)))", .{ case.import, case.args, if (has_result) "(drop)" else "" });
-        const module = try wamr.loader.load(try assemble(arena.allocator(), wat), arena.allocator());
-        const inst = try wamr.instance.instantiate(&module, allocator);
-        defer wamr.instance.destroy(inst);
-        const unresolved = wamr.instance.firstUnresolvedImport(inst);
+        const module = try zamr.loader.load(try assemble(arena.allocator(), wat), arena.allocator());
+        const inst = try zamr.instance.instantiate(&module, allocator);
+        defer zamr.instance.destroy(inst);
+        const unresolved = zamr.instance.firstUnresolvedImport(inst);
         if (case.reason) |reason| {
             try std.testing.expectEqual(reason, unresolved.?.reason);
             try expectInterpreterTrap(inst, "run", &.{});
         } else {
             try std.testing.expectEqual(null, unresolved);
-            const env = try wamr.exec_env.ExecEnv.create(inst, 4096, allocator);
+            const env = try zamr.exec_env.ExecEnv.create(inst, 4096, allocator);
             defer env.destroy();
-            try wamr.interp.executeFunction(env, module.findExport("run", .function).?.index);
+            try zamr.interp.executeFunction(env, module.findExport("run", .function).?.index);
             try std.testing.expectEqual(@as(i32, 3), (try env.pop()).i32);
         }
     }
@@ -281,7 +281,7 @@ test "the interpreter does not confuse an unresolved import of a component with 
     defer allocator.free(bytes);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const component = try wamr.component_loader.load(bytes, arena.allocator());
+    const component = try zamr.component_loader.load(bytes, arena.allocator());
     const cases = [_]struct { []const u8, anyerror!u32 }{
         .{ "linked", 5 },
         .{ "linked-tag", 6 },
@@ -296,10 +296,10 @@ test "the interpreter does not confuse an unresolved import of a component with 
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         // A trap ends an instance, so every case has its own.
-        const inst = try wamr.component_instance.instantiate(&component, allocator);
+        const inst = try zamr.component_instance.instantiate(&component, allocator);
         defer inst.deinit();
-        var results = [_]wamr.component_instance.InterfaceValue{.{ .u32 = 0 }};
-        const outcome = wamr.component_executor.callComponentFunc(inst, case[0], &.{}, &results, allocator);
+        var results = [_]zamr.component_instance.InterfaceValue{.{ .u32 = 0 }};
+        const outcome = zamr.component_executor.callComponentFunc(inst, case[0], &.{}, &results, allocator);
         if (case[1]) |expected| {
             try outcome;
             try std.testing.expectEqual(expected, results[0].u32);

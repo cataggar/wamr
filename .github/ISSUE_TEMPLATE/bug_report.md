@@ -11,7 +11,7 @@ If this may expose host memory, bypass a sandbox or WASI/component capability,
 mis-handle a private vulnerability report, or includes sensitive proof-of-concept
 details, do not file it publicly. Use this repository's private vulnerability
 reporting instead:
-https://github.com/cataggar/wamr/security/advisories/new
+https://github.com/wazig-dev/zamr/security/advisories/new
 
 Public issues are fine for non-sensitive bugs, crashes without exploit details,
 and hardening ideas.
@@ -25,10 +25,10 @@ Information like tags, release version, commits.
 **To Reproduce**
 Steps to reproduce the behavior:
 
-1. Build `wamr` with flags like '...'
-2. (Optional) Build `wamrc` with flags like '....'
-3. (Optional) Run `wamrc` with CLI options like '...' to generate AOT output
-4. Run `wamr` with CLI options like '...'
+1. Build `zamr` with flags like '...'
+2. (Optional) Build `zamrc` with flags like '....'
+3. (Optional) Run `zamrc` with CLI options like '...' to generate AOT output
+4. Run `zamr` with CLI options like '...'
 5. See error
 
 **Expected behavior**

@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
 const testing = std.testing;
 
@@ -259,10 +259,10 @@ test "sandbox: --timeout interrupts blocking WASI poll_oneoff clock sleep prompt
 
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
     {
-        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        var f = cwd.openFile(io, zamr_bin, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
 
@@ -277,10 +277,10 @@ test "sandbox: --timeout interrupts blocking WASI poll_oneoff clock sleep prompt
     try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm_bytes });
     defer cache_dir.deleteFile(io, wasm_name) catch {};
 
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
     const target_path = if (can_run_core_wasm) wasm_path else if (has_aot) blk: {
-        const rc = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
+        const rc = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
         defer rc.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), rc.exit_code);
         break :blk cwasm_path;
@@ -288,7 +288,7 @@ test "sandbox: --timeout interrupts blocking WASI poll_oneoff clock sleep prompt
     defer if (!can_run_core_wasm and has_aot) cache_dir.deleteFile(io, cwasm_name) catch {};
 
     const t0 = std.Io.Clock.Timestamp.now(io, .awake);
-    const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=50", target_path });
+    const r = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--timeout=50", target_path });
     defer r.deinit(testing.allocator);
     const elapsed_ms = t0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
 
@@ -299,8 +299,8 @@ test "sandbox: --timeout interrupts blocking WASI poll_oneoff clock sleep prompt
 
 test "sandbox: component pollable.block stops promptly when sandbox_cancelled fires" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
-    const ctypes = wamr.component_types;
-    var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
+    const ctypes = zamr.component_types;
+    var adapter = zamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
 
     const imports_decl = [_]ctypes.ImportDecl{
@@ -319,19 +319,19 @@ test "sandbox: component pollable.block stops promptly when sandbox_cancelled fi
         .imports = &imports_decl,
         .exports = &.{},
     };
-    const ci = try wamr.component_instance.instantiate(&comp, testing.allocator);
+    const ci = try zamr.component_instance.instantiate(&comp, testing.allocator);
     defer ci.deinit();
 
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(testing.allocator);
-    try wamr.wasi_cli_adapter.populateWasiProviders(&adapter, &comp, &providers);
+    try zamr.wasi_cli_adapter.populateWasiProviders(&adapter, &comp, &providers);
 
     const clock_inst = providers.get("wasi:clocks/monotonic-clock@0.2.6").?.host_instance;
     const poll_inst = providers.get("wasi:io/poll@0.2.6").?.host_instance;
     const sub_dur = clock_inst.members.get("subscribe-duration").?.func;
     const block_fn = poll_inst.members.get("[method]pollable.block").?.func;
 
-    var sub_res = [_]wamr.component_instance.InterfaceValue{.{ .u32 = 0 }};
+    var sub_res = [_]zamr.component_instance.InterfaceValue{.{ .u32 = 0 }};
     try sub_dur.call.?(sub_dur.context, ci, &.{.{ .u64 = 30 * std.time.ns_per_s }}, &sub_res, testing.allocator);
     const pollable_handle = sub_res[0].handle;
 
@@ -343,10 +343,10 @@ test "sandbox: component pollable.block stops promptly when sandbox_cancelled fi
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    var wd = wamr.timeout_watchdog.Watchdog.init(io);
+    var wd = zamr.timeout_watchdog.Watchdog.init(io);
     try wd.start(50, struct {
         fn cb(ctx: ?*anyopaque) void {
-            const a: *wamr.wasi_cli_adapter.WasiCliAdapter = @ptrCast(@alignCast(ctx.?));
+            const a: *zamr.wasi_cli_adapter.WasiCliAdapter = @ptrCast(@alignCast(ctx.?));
             a.sandbox_cancelled.store(true, .release);
         }
     }.cb, @ptrCast(&adapter), true);
@@ -364,16 +364,16 @@ test "sandbox: component pollable.block stops promptly when sandbox_cancelled fi
 }
 
 test "wasi-threads sandbox: _start spawns spinning worker and returns under --timeout=100; --fuel rejected" {
-    if (comptime !wamr.config.lib_wasi_threads or builtin.single_threaded) return error.SkipZigTest;
+    if (comptime !zamr.config.lib_wasi_threads or builtin.single_threaded) return error.SkipZigTest;
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
 
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
     {
-        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        var f = cwd.openFile(io, zamr_bin, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
 
@@ -388,10 +388,10 @@ test "wasi-threads sandbox: _start spawns spinning worker and returns under --ti
     try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm_bytes });
     defer cache_dir.deleteFile(io, wasm_name) catch {};
 
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
     const target_path = if (can_run_core_wasm) wasm_path else if (has_aot) blk: {
-        const rc = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
+        const rc = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
         defer rc.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), rc.exit_code);
         break :blk cwasm_path;
@@ -400,7 +400,7 @@ test "wasi-threads sandbox: _start spawns spinning worker and returns under --ti
 
     // 1. --timeout=100 stops the orphaned spinning worker cleanly during endThreadGroup
     const t0 = std.Io.Clock.Timestamp.now(io, .awake);
-    const r_to = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=100", target_path });
+    const r_to = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--timeout=100", target_path });
     defer r_to.deinit(testing.allocator);
     const elapsed_ms = t0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
     try testing.expectEqual(@as(u8, 1), r_to.exit_code);
@@ -408,7 +408,7 @@ test "wasi-threads sandbox: _start spawns spinning worker and returns under --ti
     try testing.expect(elapsed_ms < 5_000);
 
     // 2. --fuel fails closed on wasi:threads modules (exit code 2)
-    const r_fuel = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel=1000", target_path });
+    const r_fuel = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--fuel=1000", target_path });
     defer r_fuel.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 2), r_fuel.exit_code);
     try testing.expect(std.mem.indexOf(u8, r_fuel.stderr, "--fuel is not supported") != null);
@@ -495,10 +495,10 @@ test "sandbox: --timeout interrupts blocking fd_read(0) on idle stdin pipe" {
 
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
     {
-        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        var f = cwd.openFile(io, zamr_bin, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
 
@@ -513,10 +513,10 @@ test "sandbox: --timeout interrupts blocking fd_read(0) on idle stdin pipe" {
     try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm_bytes });
     defer cache_dir.deleteFile(io, wasm_name) catch {};
 
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
     const target_path = if (can_run_core_wasm) wasm_path else if (has_aot) blk: {
-        const rc = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
+        const rc = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
         defer rc.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), rc.exit_code);
         break :blk cwasm_path;
@@ -525,7 +525,7 @@ test "sandbox: --timeout interrupts blocking fd_read(0) on idle stdin pipe" {
 
     const t0 = std.Io.Clock.Timestamp.now(io, .awake);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ wamr_bin, "run", "--timeout=100", target_path },
+        .argv = &.{ zamr_bin, "run", "--timeout=100", target_path },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -640,16 +640,16 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
 
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
     {
-        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        var f = cwd.openFile(io, zamr_bin, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
 
     const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
     if (!can_run_core_wasm and !has_aot) return;
 
     // 1. Single fd_read(0, len=64) receiving only "hi" on an open pipe must return
@@ -665,7 +665,7 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
         defer cache_dir.deleteFile(io, wasm_name) catch {};
 
         const target_path = if (can_run_core_wasm) wasm_path else blk: {
-            const rc = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
+            const rc = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
             defer rc.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 0), rc.exit_code);
             break :blk cwasm_path;
@@ -675,7 +675,7 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
         // On a busy machine the run can take longer than a short limit, so the
         // limit is 20 s; a read that waits for more bytes still runs into it.
         var child = try std.process.spawn(io, .{
-            .argv = &.{ wamr_bin, "run", "--timeout=20000", target_path },
+            .argv = &.{ zamr_bin, "run", "--timeout=20000", target_path },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
@@ -707,7 +707,7 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
         defer cache_dir.deleteFile(io, wasm_name) catch {};
 
         const target_path = if (can_run_core_wasm) wasm_path else blk: {
-            const rc = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
+            const rc = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_path });
             defer rc.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 0), rc.exit_code);
             break :blk cwasm_path;
@@ -716,7 +716,7 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
 
         const t0 = std.Io.Clock.Timestamp.now(io, .awake);
         var child = try std.process.spawn(io, .{
-            .argv = &.{ wamr_bin, "run", "--timeout=150", target_path },
+            .argv = &.{ zamr_bin, "run", "--timeout=150", target_path },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
@@ -750,8 +750,8 @@ test "sandbox: partial stdin bytes return immediately and subsequent read honors
 
 test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
     if (comptime !can_exec_aot or builtin.single_threaded) return error.SkipZigTest;
-    const ctypes = wamr.component_types;
-    const streams = wamr.wasi_p2_streams;
+    const ctypes = zamr.component_types;
+    const streams = zamr.wasi_p2_streams;
 
     // Core wasm module exporting `handle(i32, i32) -> ()` that spins forever.
     const spin_core = [_]u8{
@@ -763,7 +763,7 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
         0x00, 0x0B, 0x0B,
     };
 
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, &spin_core, .{
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(testing.allocator, &spin_core, .{
         .fuel_points = true,
         .cancel_points = true,
     });
@@ -813,10 +813,10 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
         .exports = &exports_decl,
     };
 
-    const pcs = [_]wamr.component_core_backend.PrecompiledCore{
+    const pcs = [_]zamr.component_core_backend.PrecompiledCore{
         .{ .module_idx = 0, .cwasm_bytes = cwasm, .core_wasm = &spin_core },
     };
-    const options: wamr.component_instance.Options = .{
+    const options: zamr.component_instance.Options = .{
         .precompiled_cores = &pcs,
         .aot_only = true,
     };
@@ -830,9 +830,9 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
 
     // Case 1: HTTP/2 per-request fuel exhaustion -> 503 "fuel exhausted\n"
     {
-        const inst = try wamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
+        const inst = try zamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
         defer inst.deinit();
-        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
+        var adapter = zamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
         defer adapter.deinit();
         adapter.http_request_fuel = 300;
         var in_stream = streams.InputStream.fromBuffer(h2_req);
@@ -844,9 +844,9 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
 
     // Case 2: HTTP/2 per-request timeout -> 504 "request timed out\n"
     {
-        const inst = try wamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
+        const inst = try zamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
         defer inst.deinit();
-        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
+        var adapter = zamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
         defer adapter.deinit();
         adapter.http_request_fuel = null;
         adapter.http_request_timeout_ms = 40;
@@ -858,16 +858,16 @@ test "http2 serve: per-request --fuel and --timeout enforced on h2c streams" {
 
         // The timeout is a trap: it ends this instance, but not the process.
         try testing.expect(inst.hasTrapped());
-        if (comptime wamr.config.lib_wasi_threads) {
+        if (comptime zamr.config.lib_wasi_threads) {
             try testing.expect(!inst.thread_manager.isProcessTerminating());
         }
     }
 
     // Case 3: the instance that replaces the timed-out one serves the next request.
     {
-        const inst = try wamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
+        const inst = try zamr.component_instance.instantiateWithOptions(&component, testing.allocator, options);
         defer inst.deinit();
-        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
+        var adapter = zamr.wasi_cli_adapter.WasiCliAdapter.init(testing.allocator);
         defer adapter.deinit();
         adapter.http_request_fuel = 300;
         adapter.http_request_timeout_ms = null;

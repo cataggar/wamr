@@ -1,6 +1,6 @@
 # Embedded Component Deployment, `wit-zigar` Comptime Bindings & Zero-Copy WASI 0.3 Streams (`#1134`)
 
-This guide explains how `#1134` changes component packaging, host/guest function dispatch, and WASI 0.3 (`wasip3`) stream I/O compared to WAMR's standard deployment workflow, along with usage examples and benchmark measurements.
+This guide explains how `#1134` changes component packaging, host/guest function dispatch, and WASI 0.3 (`wasip3`) stream I/O compared to Zamr's standard deployment workflow, along with usage examples and benchmark measurements.
 
 ---
 
@@ -10,11 +10,11 @@ This guide explains how `#1134` changes component packaging, host/guest function
 
 * **Standard Deployment:**
   1. Build your `.wasm` component.
-  2. Run `wamrc compile-component app.wasm` to emit a sidecar `.cwasm.json` manifest and `core-0.cwasm`, `core-1.cwasm`, etc. on disk.
+  2. Run `zamrc compile-component app.wasm` to emit a sidecar `.cwasm.json` manifest and `core-0.cwasm`, `core-1.cwasm`, etc. on disk.
   3. Ship the host binary **plus** the `.wasm`, `.cwasm.json`, and `.cwasm` files together; at startup, the host reads and verifies them from the filesystem (`aot.loadComponentManifest`).
 * **`#1134` Embedded Deployment:**
-  1. In `build.zig`, call `addEmbeddedComponent(b, wamrc, .{ .component_path = ..., .aot = true })` (from [`build/component_embed.zig`](../build/component_embed.zig)).
-  2. Zig invokes `wamrc` at build time and packages the `.wasm`, manifest metadata, and precompiled `.cwasm` core slices directly into the host binary via `@embedFile`.
+  1. In `build.zig`, call `addEmbeddedComponent(b, zamrc, .{ .component_path = ..., .aot = true })` (from [`build/component_embed.zig`](../build/component_embed.zig)).
+  2. Zig invokes `zamrc` at build time and packages the `.wasm`, manifest metadata, and precompiled `.cwasm` core slices directly into the host binary via `@embedFile`.
   3. At runtime, call `aot.resolveEmbeddedCoresForComponent(...)` (or `aot.resolveEmbeddedManifestForComponent(...)`) and `instance.instantiateWithOptions(...)` — **zero filesystem I/O**, full SHA-256 verification, and a **single native executable** to deploy.
 
 ---
@@ -49,7 +49,7 @@ This guide explains how `#1134` changes component packaging, host/guest function
 const component_embed = @import("build/component_embed.zig");
 
 // Inside build(b: *std.Build):
-const embedded_app = component_embed.addEmbeddedComponent(b, wamrc_exe, .{
+const embedded_app = component_embed.addEmbeddedComponent(b, zamrc_exe, .{
     .name = "embedded_app",
     .component_path = b.path("guests/app.component.wasm"),
     .aot = true, // Precompile all core modules to .cwasm at build time
@@ -61,7 +61,7 @@ exe.root_module.addImport("embedded_app", embedded_app);
 
 ```zig
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const embedded_app = @import("embedded_app");
 
 const Point = struct { x: i32, y: i32 };
@@ -72,29 +72,29 @@ fn hostCompute(pt: Point, scale: i32) i32 {
 
 pub fn run(allocator: std.mem.Allocator) !i32 {
     // 1. Decode component & bind embedded .cwasm cores in-memory (no disk I/O)
-    var decoded = try wamr.component.loader.loadComponent(allocator, embedded_app.component_bytes);
+    var decoded = try zamr.component.loader.loadComponent(allocator, embedded_app.component_bytes);
     defer decoded.deinit(allocator);
 
-    const resolved = try wamr.component.aot.resolveEmbeddedCoresForComponent(
+    const resolved = try zamr.component.aot.resolveEmbeddedCoresForComponent(
         allocator,
         &decoded.component,
         embedded_app.component_bytes,
         embedded_app.precompiled_cores,
     );
-    defer wamr.component.aot.freeEmbeddedResolution(allocator, resolved);
+    defer zamr.component.aot.freeEmbeddedResolution(allocator, resolved);
 
     // 2. Instantiate with embedded AOT cores and register comptime-typed host import
-    var inst = try wamr.component.instance.instantiateWithOptions(allocator, &decoded.component, .{
+    var inst = try zamr.component.instance.instantiateWithOptions(allocator, &decoded.component, .{
         .precompiled_cores = resolved,
         .aot_only = true,
     });
     defer inst.deinit();
 
-    try inst.addHostFunc("host:math/compute", wamr.component.canon_comptime.makeHostFunc(hostCompute));
+    try inst.addHostFunc("host:math/compute", zamr.component.canon_comptime.makeHostFunc(hostCompute));
     try inst.linkImports();
 
     // 3. Call guest export directly with typed Zig arguments & return type
-    return try wamr.component.canon_comptime.callTypedExport(
+    return try zamr.component.canon_comptime.callTypedExport(
         fn (Point, i32) i32,
         .{},
         inst,
@@ -109,7 +109,7 @@ pub fn run(allocator: std.mem.Allocator) !i32 {
 
 ## Performance Measurements vs. Standard Deployment
 
-Benchmarked in [`src/tests/component_wit_zigar_test.zig`](../src/tests/component_wit_zigar_test.zig) (`zig build test-wit-zigar` & `zig build test-wit-zigar -Doptimize=ReleaseFast`) and PR [#1135](https://github.com/cataggar/wamr/pull/1135) CI:
+Benchmarked in [`src/tests/component_wit_zigar_test.zig`](../src/tests/component_wit_zigar_test.zig) (`zig build test-wit-zigar` & `zig build test-wit-zigar -Doptimize=ReleaseFast`) and PR [#1135](https://github.com/wazig-dev/zamr/pull/1135) CI:
 
 | Workload | Standard Deployment | `#1134` (`wit-zigar` + `std.Io` + Embedded AOT) | Speedup |
 | :--- | :--- | :--- | :--- |

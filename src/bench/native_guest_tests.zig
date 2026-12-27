@@ -156,7 +156,7 @@ fn footprint(raw: ?*anyopaque) !guest.Footprint {
 }
 
 fn parsedResult(writer: *const guest.Writer) !std.json.Parsed(json.Value) {
-    const prefix = "WAMR_NATIVE_CHECK_RESULT=";
+    const prefix = "ZAMR_NATIVE_CHECK_RESULT=";
     try expect(std.mem.startsWith(u8, writer.buffered(), prefix));
     return std.json.parseFromSlice(json.Value, std.testing.allocator, writer.buffered()[prefix.len..], .{});
 }
@@ -479,7 +479,7 @@ pub fn protocolFixture(init: std.process.Init) !void {
         const config = try json.field((try std.json.parseFromSlice(json.Value, a, envelope.options.request_json, .{})).value, "config");
         var workloads = json.object(a);
         try json.put(a, &workloads, "compute", try json.field(config, "workload"));
-        try out.interface.writeAll("WAMR_NATIVE_TEST_MANIFEST=");
+        try out.interface.writeAll("ZAMR_NATIVE_TEST_MANIFEST=");
         try std.json.Stringify.value(.{
             .campaign_id = try json.field(config, "campaign_id"),
             .evidence_kind = "measurement",

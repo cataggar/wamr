@@ -44,10 +44,10 @@ zig build examples
 ## Run
 
 This is a library component. It has no `wasi:cli/run` export, so it
-cannot be invoked directly by the wamr CLI:
+cannot be invoked directly by the zamr CLI:
 
 ```console
-$ ./zig-out/bin/wamr zig-out/examples/zig-adder.wasm
+$ ./zig-out/bin/zamr zig-out/examples/zig-adder.wasm
 Error: component does not expose a top-level `run` export. ...
 ```
 

@@ -4,10 +4,10 @@
 //! Part of the `trap_order_test.zig` binary.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
-const aot_runtime = wamr.aot_runtime;
-const AotModule = wamr.aot_loader.AotModule;
+const aot_runtime = zamr.aot_runtime;
+const AotModule = zamr.aot_loader.AotModule;
 
 const expectScriptPasses = @import("trap_order_test.zig").expectScriptPasses;
 const expectModesPass = @import("trap_order_test.zig").expectModesPass;
@@ -133,7 +133,7 @@ test "static offsets must fit the address type of the memory" {
     }) |wasm| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        try std.testing.expectError(error.Overflow, wamr.loader.load(wasm, arena.allocator()));
+        try std.testing.expectError(error.Overflow, zamr.loader.load(wasm, arena.allocator()));
     }
 }
 

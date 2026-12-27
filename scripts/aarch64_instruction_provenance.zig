@@ -2109,7 +2109,7 @@ pub fn validateAnalysisSamples(
 
 pub fn compareEngineAnalyses(
     allocator: Allocator,
-    wamr_val: Value,
+    zamr_val: Value,
     wasmtime_val: Value,
     threshold_pct: f64,
     diag: *Diagnostic,
@@ -2120,7 +2120,7 @@ pub fn compareEngineAnalyses(
 
     var unavailable: std.ArrayList([]const u8) = .empty;
     for ([_]struct { name: []const u8, val: Value }{
-        .{ .name = "wamr", .val = wamr_val },
+        .{ .name = "zamr", .val = zamr_val },
         .{ .name = "wasmtime", .val = wasmtime_val },
     }) |entry| {
         const st = if (entry.val == .object) entry.val.object.get("status") else null;
@@ -2141,10 +2141,10 @@ pub fn compareEngineAnalyses(
         return .{ .object = out };
     }
 
-    try validateAnalysisSamples(allocator, wamr_val, "wamr", diag);
+    try validateAnalysisSamples(allocator, zamr_val, "zamr", diag);
     try validateAnalysisSamples(allocator, wasmtime_val, "wasmtime", diag);
 
-    const wamr = wamr_val.object;
+    const zamr = zamr_val.object;
     const wasmtime = wasmtime_val.object;
     const wasmtime_common = wasmtime.get("common_gating_universe").?.object;
     const wasmtime_global_unattributed = wasmtime.get("global_sample_mapping").?.object.get("unattributed_samples").?.integer;
@@ -2160,7 +2160,7 @@ pub fn compareEngineAnalyses(
     const wt_unknown_samples = wt_cats.get("unknown").?.object.get("samples").?.integer;
     const wt_mixed_samples = wt_cats.get("mixed").?.object.get("samples").?.integer;
     const wt_total = wasmtime.get("total_run_samples").?.integer;
-    const wamr_total = wamr.get("total_run_samples").?.integer;
+    const zamr_total = zamr.get("total_run_samples").?.integer;
 
     const wasmtime_unknown_upper = 100.0 *
         @as(f64, @floatFromInt(wt_unknown_samples + wt_mixed_samples + wasmtime_instruction_unresolved + wasmtime_global_unattributed)) /
@@ -2169,23 +2169,23 @@ pub fn compareEngineAnalyses(
     var categories: ObjectMap = .empty;
     var cleared = Array.init(allocator);
     for (GATE_CATEGORIES) |category| {
-        const wamr_category = wamr.get("common_gating_universe").?.object.get("categories").?.object.get(category).?.object;
+        const zamr_category = zamr.get("common_gating_universe").?.object.get("categories").?.object.get(category).?.object;
         const wasmtime_category = wt_cats.get(category).?.object;
-        const wamr_s = wamr_category.get("samples").?.integer;
+        const zamr_s = zamr_category.get("samples").?.integer;
         const wt_s = wasmtime_category.get("samples").?.integer;
-        const wamr_share = 100.0 * @as(f64, @floatFromInt(wamr_s)) / @as(f64, @floatFromInt(wamr_total));
+        const zamr_share = 100.0 * @as(f64, @floatFromInt(zamr_s)) / @as(f64, @floatFromInt(zamr_total));
         const wasmtime_share = 100.0 * @as(f64, @floatFromInt(wt_s)) / @as(f64, @floatFromInt(wt_total));
         const conservative_wasmtime_upper = wasmtime_share + wasmtime_unknown_upper;
-        const conservative_headroom = wamr_share - conservative_wasmtime_upper;
+        const conservative_headroom = zamr_share - conservative_wasmtime_upper;
         const clears = conservative_headroom >= threshold_pct;
         if (clears) try cleared.append(.{ .string = category });
 
         var cat_obj: ObjectMap = .empty;
-        try cat_obj.put(allocator, "wamr_samples", .{ .integer = wamr_s });
+        try cat_obj.put(allocator, "zamr_samples", .{ .integer = zamr_s });
         try cat_obj.put(allocator, "wasmtime_samples", .{ .integer = wt_s });
-        try cat_obj.put(allocator, "wamr_percent_of_run", .{ .float = wamr_share });
+        try cat_obj.put(allocator, "zamr_percent_of_run", .{ .float = zamr_share });
         try cat_obj.put(allocator, "wasmtime_percent_of_run", .{ .float = wasmtime_share });
-        try cat_obj.put(allocator, "observed_delta_percentage_points", .{ .float = wamr_share - wasmtime_share });
+        try cat_obj.put(allocator, "observed_delta_percentage_points", .{ .float = zamr_share - wasmtime_share });
         try cat_obj.put(
             allocator,
             "wasmtime_unknown_mixed_instruction_unresolved_or_global_unattributed_upper_percentage_points",
@@ -3036,25 +3036,25 @@ pub fn validateTerminalSinkExhaustion(
 
 pub fn compareTerminalSinkExhaustion(
     allocator: Allocator,
-    wamr_val: Value,
+    zamr_val: Value,
     wasmtime_val: Value,
     wasmtime_exhaustion_val: Value,
-    wamr_exhaustion_val: ?Value,
+    zamr_exhaustion_val: ?Value,
     threshold_pct: f64,
     diag: *Diagnostic,
 ) ProvenanceError!Value {
-    const strict_gate = try compareEngineAnalyses(allocator, wamr_val, wasmtime_val, threshold_pct, diag);
+    const strict_gate = try compareEngineAnalyses(allocator, zamr_val, wasmtime_val, threshold_pct, diag);
     try validateTerminalSinkExhaustion(allocator, wasmtime_val, wasmtime_exhaustion_val, "wasmtime_exhaustion", diag);
-    if (wamr_exhaustion_val) |we| {
-        try validateTerminalSinkExhaustion(allocator, wamr_val, we, "wamr_exhaustion", diag);
+    if (zamr_exhaustion_val) |we| {
+        try validateTerminalSinkExhaustion(allocator, zamr_val, we, "zamr_exhaustion", diag);
     }
 
-    const wamr = wamr_val.object;
+    const zamr = zamr_val.object;
     const wasmtime = wasmtime_val.object;
     const wasmtime_exhaustion = wasmtime_exhaustion_val.object;
 
     const wasmtime_total = wasmtime.get("total_run_samples").?.integer;
-    const wamr_total = wamr.get("total_run_samples").?.integer;
+    const zamr_total = zamr.get("total_run_samples").?.integer;
     const wasmtime_common = wasmtime.get("common_gating_universe").?.object.get("samples").?.integer;
     const wasmtime_instruction_unresolved = if (wasmtime.get("sample_mapping")) |sm|
         if (sm == .object and sm.object.get("unresolved_function_samples") != null)
@@ -3077,14 +3077,14 @@ pub fn compareTerminalSinkExhaustion(
 
     for (GATE_CATEGORIES) |category| {
         const sink_key = if (std.mem.eql(u8, category, "address_generation")) "pure_address" else "pure_algorithmic";
-        const strict_wamr_samples = wamr.get("common_gating_universe").?.object
+        const strict_zamr_samples = zamr.get("common_gating_universe").?.object
             .get("categories").?.object.get(category).?.object.get("samples").?.integer;
         const strict_wt_samples = wasmtime.get("common_gating_universe").?.object
             .get("categories").?.object.get(category).?.object.get("samples").?.integer;
-        const unblocked_wamr_samples = if (wamr_exhaustion_val) |we|
+        const unblocked_zamr_samples = if (zamr_exhaustion_val) |we|
             we.object.get("sink_classes").?.object.get(sink_key).?.object.get("samples").?.integer
         else
-            strict_wamr_samples;
+            strict_zamr_samples;
         const unblocked_wt_samples = if (std.mem.eql(u8, sink_key, "pure_address")) wt_pure_address else wt_pure_algo;
         const wt_reclassified_target = unblocked_wt_samples - strict_wt_samples;
 
@@ -3101,7 +3101,7 @@ pub fn compareTerminalSinkExhaustion(
             }
         }
 
-        const unblocked_wamr_share = 100.0 * @as(f64, @floatFromInt(unblocked_wamr_samples)) / @as(f64, @floatFromInt(wamr_total));
+        const unblocked_zamr_share = 100.0 * @as(f64, @floatFromInt(unblocked_zamr_samples)) / @as(f64, @floatFromInt(zamr_total));
         const unblocked_wt_share = 100.0 * @as(f64, @floatFromInt(unblocked_wt_samples)) / @as(f64, @floatFromInt(wasmtime_total));
         const unblocked_wt_unknown_upper_samples = wt_non_proven_common_samples +
             wasmtime_instruction_unresolved +
@@ -3109,22 +3109,22 @@ pub fn compareTerminalSinkExhaustion(
         const unblocked_wt_unknown_upper_pct = 100.0 *
             @as(f64, @floatFromInt(unblocked_wt_unknown_upper_samples)) /
             @as(f64, @floatFromInt(wasmtime_total));
-        const unblocked_conservative_headroom = unblocked_wamr_share - (unblocked_wt_share + unblocked_wt_unknown_upper_pct);
+        const unblocked_conservative_headroom = unblocked_zamr_share - (unblocked_wt_share + unblocked_wt_unknown_upper_pct);
 
-        const wamr_mixed_samples: i64 = if (std.mem.eql(u8, category, "address_generation"))
-            if (wamr_exhaustion_val) |we|
+        const zamr_mixed_samples: i64 = if (std.mem.eql(u8, category, "address_generation"))
+            if (zamr_exhaustion_val) |we|
                 we.object.get("sink_classes").?.object.get("mixed_address_and_control_or_escape").?.object.get("samples").?.integer
             else
-                wamr.get("common_gating_universe").?.object.get("categories").?.object.get("mixed").?.object.get("samples").?.integer
+                zamr.get("common_gating_universe").?.object.get("categories").?.object.get("mixed").?.object.get("samples").?.integer
         else
             0;
 
-        const wamr_mixed_upper_share = 100.0 *
-            @as(f64, @floatFromInt(unblocked_wamr_samples + wamr_mixed_samples)) /
-            @as(f64, @floatFromInt(wamr_total));
-        const wamr_mixed_credit_headroom = wamr_mixed_upper_share - (unblocked_wt_share + unblocked_wt_unknown_upper_pct);
+        const zamr_mixed_upper_share = 100.0 *
+            @as(f64, @floatFromInt(unblocked_zamr_samples + zamr_mixed_samples)) /
+            @as(f64, @floatFromInt(zamr_total));
+        const zamr_mixed_credit_headroom = zamr_mixed_upper_share - (unblocked_wt_share + unblocked_wt_unknown_upper_pct);
         const clears = unblocked_conservative_headroom >= threshold_pct;
-        const proven_exhausted = !clears and wamr_mixed_credit_headroom < threshold_pct;
+        const proven_exhausted = !clears and zamr_mixed_credit_headroom < threshold_pct;
         if (clears) try cleared.append(.{ .string = category });
         if (!proven_exhausted) all_exhausted = false;
 
@@ -3132,20 +3132,20 @@ pub fn compareTerminalSinkExhaustion(
             .get("conservative_headroom_percentage_points").?.float;
 
         var cat_obj: ObjectMap = .empty;
-        try cat_obj.put(allocator, "strict_wamr_samples", .{ .integer = strict_wamr_samples });
+        try cat_obj.put(allocator, "strict_zamr_samples", .{ .integer = strict_zamr_samples });
         try cat_obj.put(allocator, "strict_wasmtime_samples", .{ .integer = strict_wt_samples });
-        try cat_obj.put(allocator, "unblocked_wamr_samples", .{ .integer = unblocked_wamr_samples });
+        try cat_obj.put(allocator, "unblocked_zamr_samples", .{ .integer = unblocked_zamr_samples });
         try cat_obj.put(allocator, "unblocked_wasmtime_samples", .{ .integer = unblocked_wt_samples });
         try cat_obj.put(allocator, "wasmtime_reclassified_from_unknown_samples", .{ .integer = wt_reclassified_target });
         try cat_obj.put(allocator, "wasmtime_reclassified_to_disjoint_proven_samples", .{ .integer = wt_reclassified_disjoint });
         try cat_obj.put(allocator, "wasmtime_remaining_uncertain_common_samples", .{ .integer = wt_non_proven_common_samples });
         try cat_obj.put(allocator, "wasmtime_remaining_upper_bound_samples", .{ .integer = unblocked_wt_unknown_upper_samples });
-        try cat_obj.put(allocator, "unblocked_wamr_percent_of_run", .{ .float = unblocked_wamr_share });
+        try cat_obj.put(allocator, "unblocked_zamr_percent_of_run", .{ .float = unblocked_zamr_share });
         try cat_obj.put(allocator, "unblocked_wasmtime_percent_of_run", .{ .float = unblocked_wt_share });
         try cat_obj.put(allocator, "unblocked_wasmtime_unknown_upper_percentage_points", .{ .float = unblocked_wt_unknown_upper_pct });
         try cat_obj.put(allocator, "strict_conservative_headroom_percentage_points", .{ .float = strict_headroom });
         try cat_obj.put(allocator, "unblocked_conservative_headroom_percentage_points", .{ .float = unblocked_conservative_headroom });
-        try cat_obj.put(allocator, "wamr_mixed_credit_upper_bound_headroom_percentage_points", .{ .float = wamr_mixed_credit_headroom });
+        try cat_obj.put(allocator, "zamr_mixed_credit_upper_bound_headroom_percentage_points", .{ .float = zamr_mixed_credit_headroom });
         try cat_obj.put(allocator, "clears_threshold", .{ .bool = clears });
         try cat_obj.put(allocator, "proven_exhausted", .{ .bool = proven_exhausted });
         try categories_out.put(allocator, category, .{ .object = cat_obj });
@@ -3503,7 +3503,7 @@ test "common universe and gate comparisons" {
     const allocator = arena.allocator();
     var diag: Diagnostic = .{};
 
-    const wamr_insts = [_]InstructionInput{
+    const zamr_insts = [_]InstructionInput{
         try makeTestInst(allocator, 0, "madd x9, x1, x2, x3"),
         try makeTestInst(allocator, 4, "ldr w0, [x4, x9]"),
         try makeTestInst(allocator, 8, "ret"),
@@ -3513,7 +3513,7 @@ test "common universe and gate comparisons" {
         try makeTestInst(allocator, 4, "ldr w0, [x4, x9]"),
         try makeTestInst(allocator, 8, "ret"),
     };
-    const wamr = try analyzeInstructionStream(allocator, &wamr_insts, .{
+    const zamr = try analyzeInstructionStream(allocator, &zamr_insts, .{
         .broad_classes = &.{ "alu", "other", "other" },
         .samples_by_offset = &.{.{ .offset = 0, .samples = 6 }},
         .total_run_samples = 100,
@@ -3523,15 +3523,15 @@ test "common universe and gate comparisons" {
         .samples_by_offset = &.{.{ .offset = 0, .samples = 6 }},
         .total_run_samples = 100,
     }, &diag);
-    try std.testing.expectEqual(@as(i64, 6), wamr.object.get("broad_alu_samples").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), zamr.object.get("broad_alu_samples").?.integer);
     try std.testing.expectEqual(@as(i64, 0), wasmtime.object.get("broad_alu_samples").?.integer);
-    try std.testing.expectEqual(@as(i64, 6), getCommonCategorySamples(wamr, "address_generation"));
+    try std.testing.expectEqual(@as(i64, 6), getCommonCategorySamples(zamr, "address_generation"));
     try std.testing.expectEqual(@as(i64, 6), getCommonCategorySamples(wasmtime, "address_generation"));
 
-    const gate = try compareEngineAnalyses(allocator, wamr, wasmtime, DEFAULT_GATE_THRESHOLD_PCT, &diag);
+    const gate = try compareEngineAnalyses(allocator, zamr, wasmtime, DEFAULT_GATE_THRESHOLD_PCT, &diag);
     try std.testing.expect(!gate.object.get("optimization_authorized").?.bool);
 
-    const wamr_clear = try runTestAnalyze(
+    const zamr_clear = try runTestAnalyze(
         allocator,
         &.{ "add x9, x1, #4", "ldr w0, [x2, x9]", "ret" },
         &.{0},
@@ -3545,7 +3545,7 @@ test "common universe and gate comparisons" {
         &.{.{ .offset = 0, .samples = 1 }},
         100,
     );
-    const gate_clear = try compareEngineAnalyses(allocator, wamr_clear, wt_clear, DEFAULT_GATE_THRESHOLD_PCT, &diag);
+    const gate_clear = try compareEngineAnalyses(allocator, zamr_clear, wt_clear, DEFAULT_GATE_THRESHOLD_PCT, &diag);
     try std.testing.expect(gate_clear.object.get("optimization_authorized").?.bool);
 }
 
@@ -3589,12 +3589,12 @@ test "classify unknown reason clusters and terminal sink exhaustion" {
     try std.testing.expectEqual(@as(i64, 7), cl_map.get("untyped_escape").?.object.get("samples").?.integer);
     try std.testing.expectEqual(@as(i64, 5), cl_map.get("dead_or_unconsumed").?.object.get("samples").?.integer);
 
-    const wamr_insts = [_]InstructionInput{
+    const zamr_insts = [_]InstructionInput{
         try makeTestInst(allocator, 0, "add x9, x1, #4"),
         try makeTestInst(allocator, 4, "ldr w0, [x2, x9]"),
         try makeTestInst(allocator, 8, "ret"),
     };
-    const wamr_ex = try analyzeTerminalSinkExhaustion(allocator, &wamr_insts, .{
+    const zamr_ex = try analyzeTerminalSinkExhaustion(allocator, &zamr_insts, .{
         .broad_classes = &.{ "alu", "linear_memory", "other" },
         .samples_by_offset = &.{.{ .offset = 0, .samples = 10 }},
         .total_run_samples = 100,
@@ -3623,10 +3623,10 @@ test "classify unknown reason clusters and terminal sink exhaustion" {
 
     const comparison = try compareTerminalSinkExhaustion(
         allocator,
-        wamr_ex.object.get("primary_analysis").?,
+        zamr_ex.object.get("primary_analysis").?,
         wt_ex.object.get("primary_analysis").?,
         wt_ex,
-        wamr_ex,
+        zamr_ex,
         DEFAULT_GATE_THRESHOLD_PCT,
         &diag,
     );
@@ -3646,7 +3646,7 @@ test "move aliases pointer auth external targets and validation edge cases" {
     var diag: Diagnostic = .{};
 
     // Move aliases cannot disappear from reference universe
-    const wamr_mov_insts = [_]InstructionInput{
+    const zamr_mov_insts = [_]InstructionInput{
         try makeTestInst(allocator, 0, "add x9, x1, #0"),
         try makeTestInst(allocator, 4, "ldr w0, [x2, x9]"),
         try makeTestInst(allocator, 8, "ret"),
@@ -3656,7 +3656,7 @@ test "move aliases pointer auth external targets and validation edge cases" {
         try makeTestInst(allocator, 4, "ldr w0, [x2, x9]"),
         try makeTestInst(allocator, 8, "ret"),
     };
-    const wamr_mov = try analyzeInstructionStream(allocator, &wamr_mov_insts, .{
+    const zamr_mov = try analyzeInstructionStream(allocator, &zamr_mov_insts, .{
         .broad_classes = &.{ "alu", "other", "other" },
         .samples_by_offset = &.{.{ .offset = 0, .samples = 6 }},
         .total_run_samples = 100,
@@ -3668,7 +3668,7 @@ test "move aliases pointer auth external targets and validation edge cases" {
     }, &diag);
     try std.testing.expectEqual(@as(i64, 0), wt_mov.object.get("broad_alu_samples").?.integer);
     try std.testing.expectEqual(@as(i64, 6), getCommonCategorySamples(wt_mov, "address_generation"));
-    const mov_gate = try compareEngineAnalyses(allocator, wamr_mov, wt_mov, DEFAULT_GATE_THRESHOLD_PCT, &diag);
+    const mov_gate = try compareEngineAnalyses(allocator, zamr_mov, wt_mov, DEFAULT_GATE_THRESHOLD_PCT, &diag);
     try std.testing.expect(!mov_gate.object.get("optimization_authorized").?.bool);
 
     // Pointer auth and hint aliases invalidate guards
@@ -3790,7 +3790,7 @@ test "move aliases pointer auth external targets and validation edge cases" {
 
     // Unavailable engine blocks gate
     const unavail = try unavailableAnalysis(allocator, "missing hot function", 100);
-    const gate_unavail = try compareEngineAnalyses(allocator, wamr_mov, unavail, DEFAULT_GATE_THRESHOLD_PCT, &diag);
+    const gate_unavail = try compareEngineAnalyses(allocator, zamr_mov, unavail, DEFAULT_GATE_THRESHOLD_PCT, &diag);
     try std.testing.expectEqualStrings("blocked", gate_unavail.object.get("status").?.string);
     try std.testing.expect(!gate_unavail.object.get("optimization_authorized").?.bool);
 

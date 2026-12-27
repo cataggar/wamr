@@ -18,8 +18,8 @@ Produces `zig-out/examples/zig-http.wasm`.
 ## Run
 
 ```sh
-# wamr
-wamrc serve zig-out/examples/zig-http.wasm   # 127.0.0.1:8080
+# zamr
+zamrc serve zig-out/examples/zig-http.wasm   # 127.0.0.1:8080
 
 # wasmtime
 wasmtime serve zig-out/examples/zig-http.wasm

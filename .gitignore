@@ -28,7 +28,7 @@ tests/spec-json/
 tests/spec/
 
 # Wast test runner temp directories
-.wamr-test-*/
+.zamr-test-*/
 
 # Windows NUL device artifacts
 NUL

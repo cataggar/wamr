@@ -7803,7 +7803,7 @@ pub const PersistedBucket = keyvalue_persistence.PersistedBucket;
 /// owns the storage for as long as the adapter is in use.
 ///
 /// Keys are matched verbatim (case-sensitive) in `configStoreGet`; key
-/// normalisation (e.g. stripping the `WAMR_CONFIG_` env-var prefix and
+/// normalisation (e.g. stripping the `ZAMR_CONFIG_` env-var prefix and
 /// lower-casing) is the embedder's responsibility — `main.zig`'s
 /// `runComponent` does this before calling `setConfigStore`.
 pub const ConfigEntry = struct {
@@ -7815,7 +7815,7 @@ pub const ConfigEntry = struct {
 /// File-scoped because they don't touch adapter state — the wrapper
 /// only forwards what `args` / `results` / the error happen to be.
 /// All lines go through `std.log.warn` so they survive in release
-/// builds without needing `WAMR_AOT_DEBUG=1`. (#715)
+/// builds without needing `ZAMR_AOT_DEBUG=1`. (#715)
 fn logAdapterEntry(
     comptime iface_short: []const u8,
     comptime member: []const u8,
@@ -8584,12 +8584,12 @@ pub const WasiCliAdapter = struct {
     /// `wasi:cli/exit.exit` (or `exit-with-code`). The host fn also returns `error.Trap`;
     /// `runLoadedComponent` checks this field to translate the trap into a normal `RunOutcome`.
     exit_code: ?u32 = null,
-    /// The import that an instance could not link, for the message of `wamr run` and `wamr serve`.
+    /// The import that an instance could not link, for the message of `zamr run` and `zamr serve`.
     link_failure: ?LinkFailure = null,
     exit_state_claim: stable_resource.ConditionalOperationClaim = .init,
-    /// Per-request sandbox fuel budget for `wamr serve` (null = unmetered).
+    /// Per-request sandbox fuel budget for `zamr serve` (null = unmetered).
     http_request_fuel: ?u32 = null,
-    /// Per-request cooperative timeout in ms for `wamr serve` (null = none).
+    /// Per-request cooperative timeout in ms for `zamr serve` (null = none).
     http_request_timeout_ms: ?u64 = null,
     /// True while a cooperative `--timeout` watchdog is armed for this adapter.
     sandbox_timeout_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -8607,7 +8607,7 @@ pub const WasiCliAdapter = struct {
     /// slices: caller (typically `main.zig`'s `runComponent`) owns the
     /// underlying storage and must keep entries alive for the entire run.
     /// Set via `setConfigStore`; empty when neither `--config-store=`
-    /// nor `WAMR_CONFIG_*` env vars are present.
+    /// nor `ZAMR_CONFIG_*` env vars are present.
     config_store: []const ConfigEntry = &.{},
 
     /// `HostInstance` registered for the simple test interface name
@@ -8751,7 +8751,7 @@ pub const WasiCliAdapter = struct {
     /// below this level are dropped before any formatting / writing.
     /// Default `.trace` admits every level (no filtering). CLI flag
     /// `--log-level=<trace|debug|info|warn|error>` and env var
-    /// `WAMR_LOG_LEVEL` both write here via `setLogLevel`.
+    /// `ZAMR_LOG_LEVEL` both write here via `setLogLevel`.
     log_level: WasiLogLevel = .trace,
     /// Host-side output format for `wasi:logging/logging.{log, kv-log}`
     /// (#972 E5). Default `.text` preserves `[wasi_guest] [<level>]
@@ -8984,7 +8984,7 @@ pub const WasiCliAdapter = struct {
     /// `populateWasiFilesystem*` emits one `std.log.warn` line on entry
     /// and one on exit (with the interface + member name, a short
     /// summary of `args[0]`, and the success/error outcome). Off by
-    /// default; flipped on by `WAMR_TRACE_CLI_ADAPTER=1` (wired in
+    /// default; flipped on by `ZAMR_TRACE_CLI_ADAPTER=1` (wired in
     /// `main.zig`). The thunks compiled around each member are
     /// zero-cost when this is false (one load + branch per call).
     ///
@@ -9002,7 +9002,7 @@ pub const WasiCliAdapter = struct {
     /// Initialize with a buffer-backed stdout sink. Use `getStdoutBytes`
     /// after the component runs to inspect captured output. This is the
     /// test-/embedding-friendly constructor — every existing test in
-    /// this file uses it. For the `wamr run` CLI path that streams
+    /// this file uses it. For the `zamr run` CLI path that streams
     /// live to the host process's stdio, use `initWithHostStdio`.
     pub fn init(allocator: Allocator) WasiCliAdapter {
         return .{
@@ -9049,7 +9049,7 @@ pub const WasiCliAdapter = struct {
     }
 
     /// Initialize with stdout/stderr/stdin wired directly to the host
-    /// process's standard file descriptors. Used by `wamr run` so the
+    /// process's standard file descriptors. Used by `zamr run` so the
     /// component's output streams incrementally to the user's terminal
     /// instead of buffering for the entire run. Stdin reads block on
     /// the host's stdin fd (#474).
@@ -9519,7 +9519,7 @@ pub const WasiCliAdapter = struct {
     /// or being written to host stderr.
     ///
     /// The CLI wires this through `--log-level=<name>` or the
-    /// `WAMR_LOG_LEVEL` env var (see `src/main.zig`). Embedders that
+    /// `ZAMR_LOG_LEVEL` env var (see `src/main.zig`). Embedders that
     /// instantiate the adapter directly call `setLogLevel` themselves.
     /// `name` matches `WasiLogLevel.fromString` (case-insensitive WIT
     /// spelling — `trace|debug|info|warn|error|critical`, plus `err`
@@ -9537,7 +9537,7 @@ pub const WasiCliAdapter = struct {
 
     /// Toggle the per-member adapter-call trace described on
     /// `trace_calls`. Intended to be flipped on once at process
-    /// startup from the `WAMR_TRACE_CLI_ADAPTER` env var (see
+    /// startup from the `ZAMR_TRACE_CLI_ADAPTER` env var (see
     /// `main.zig`); tests can set it directly. (#715)
     pub fn setTraceCalls(self: *WasiCliAdapter, on: bool) void {
         self.trace_calls = on;
@@ -9969,7 +9969,7 @@ pub const WasiCliAdapter = struct {
     /// `cliExitWithCode`.
     ///
     /// Note: `exit-with-code` is `@unstable(feature = cli-exit-with-code)`
-    /// in both 0.2 and 0.3 packages. wamr unconditionally registers it
+    /// in both 0.2 and 0.3 packages. zamr unconditionally registers it
     /// (no `--cli-exit-with-code` gate), matching the 0.2 policy in
     /// `populateWasiCliExit`. This is a deliberate divergence from
     /// wasmtime.
@@ -10076,7 +10076,7 @@ pub const WasiCliAdapter = struct {
     ///
     /// Allocates a `stream<u8>` entry in `comp_inst.streams` and
     /// pre-seeds its FIFO with all currently available stdin bytes
-    /// (drained eagerly because wamr's single-threaded executor has no
+    /// (drained eagerly because zamr's single-threaded executor has no
     /// scheduler that could deliver more bytes after this returns).
     /// The writable end is immediately closed so subsequent
     /// `stream.read` calls observe EOF once the buffer drains.
@@ -10220,7 +10220,7 @@ pub const WasiCliAdapter = struct {
     /// Returns an open `future<result<_,error-code>>` that settles to
     /// Ok when the guest finally calls `stream.drop-writable` (#537).
     ///
-    /// WAMR has no async scheduler, so we can't asynchronously "pump"
+    /// Zamr has no async scheduler, so we can't asynchronously "pump"
     /// the stream — we instead rely on the executor's `stream.write`
     /// arm forwarding directly via `AsyncStream.host_handler`. This
     /// mirrors what a real async runtime would do with a long-lived
@@ -25551,7 +25551,7 @@ pub const WasiCliAdapter = struct {
     ///   -> option<error-code>` (#583 A5).
     ///
     /// Downcasts a borrowed `wasi:io/error.error` to the HTTP `error-code` it
-    /// originated from. `none` if it is not an HTTP error. Today wamr's HTTP
+    /// originated from. `none` if it is not an HTTP error. Today zamr's HTTP
     /// pipeline reports failures as `error-code` and records none here.
     fn httpErrorCodeFreeFn(
         ctx_opaque: ?*anyopaque,
@@ -33093,11 +33093,11 @@ pub const WasiCliAdapter = struct {
     //
     // The backing slice (`self.config_store`) is populated by the
     // embedder (e.g. `main.zig`'s `runComponent`) via `setConfigStore`.
-    // wamr's CLI assembles it from two layers, in order:
+    // zamr's CLI assembles it from two layers, in order:
     //
-    //   1. Environment variables prefixed with `WAMR_CONFIG_` — the
+    //   1. Environment variables prefixed with `ZAMR_CONFIG_` — the
     //      prefix is stripped and the remainder lower-cased
-    //      (e.g. `WAMR_CONFIG_API_KEY=…` → `api_key=…`).
+    //      (e.g. `ZAMR_CONFIG_API_KEY=…` → `api_key=…`).
     //   2. A JSON file passed via `--config-store=<path>` containing a
     //      flat `{ "key": "value", … }` object.
     //
@@ -34946,11 +34946,11 @@ pub const RunComponentError = error{
     /// above this error name the failing core + import. Distinct from
     /// `InstantiateFailed` so the CLI surfaces a clean "AOT cannot
     /// run this component" message and exits nonzero — no silent
-    /// interp fallback in `wamr run`. See issue #644.
+    /// interp fallback in `zamr run`. See issue #644.
     AotImportUnresolvable,
     LinkFailed,
     /// A deferred core-module `(start ...)` directive trapped while `linkImports` was draining the
-    /// pending starts — typically a `_initialize`-style fixup that reaches an import wamr does not
+    /// pending starts — typically a `_initialize`-style fixup that reaches an import zamr does not
     /// fully support (issue #308 surfaces this distinct from `LinkFailed`).
     StartTrapped,
     NoRunExport,
@@ -35779,7 +35779,7 @@ pub fn populateWasiProviders(
 /// `opts.precompiled_cores` opts individual embedded core modules into
 /// the AOT runtime (#625 / #642). Empty slice (the default) keeps every
 /// core on the interpreter — byte-identical to the pre-#642 behaviour.
-/// `opts.aot_only = true` (set by `wamr run`) turns the legacy silent
+/// `opts.aot_only = true` (set by `zamr run`) turns the legacy silent
 /// interp fallback into a typed `error.AotImportUnresolvable` instead
 /// (see issue #644).
 pub const ComponentWatchdogTarget = struct {
@@ -44090,8 +44090,8 @@ test "wasi:config/store.get: file-only store returns Some(value) for known key, 
     try testing.expect(adapter.lookupConfig("missing") == null);
 }
 
-test "wasi:config/store: env-only store with WAMR_CONFIG_ normalisation (#583 B6)" {
-    // Mirrors the `main.zig`-side mapping `WAMR_CONFIG_FOO=baz` →
+test "wasi:config/store: env-only store with ZAMR_CONFIG_ normalisation (#583 B6)" {
+    // Mirrors the `main.zig`-side mapping `ZAMR_CONFIG_FOO=baz` →
     // ConfigEntry{ name = "foo", value = "baz" }. The adapter itself is
     // case-sensitive on `name`; main.zig owns the lowercase rule. Keys
     // are stored verbatim — both `api_key` (underscored from the env
@@ -44151,7 +44151,7 @@ test "wasi:config/store: env-only store with WAMR_CONFIG_ normalisation (#583 B6
 
 test "wasi:config/store: layered precedence — file overrides env (#583 B6)" {
     // The CLI assembles `setConfigStore` input as:
-    //   1. env layer (WAMR_CONFIG_*),
+    //   1. env layer (ZAMR_CONFIG_*),
     //   2. file layer (--config-store=*.json) appended AFTER env.
     // `configStoreGet`'s walk returns the FIRST match, which on
     // duplicate keys means the env value would win. To make the file
@@ -46362,7 +46362,7 @@ fn p3HttpFetchAndAwaitResponse(
 
 test "wasi:http #583 A4: outgoing-handler surfaces single response header" {
     // Round-trip: GET against a local listener that echoes a single
-    // custom `X-Wamr-Test` header. The lifted `incoming-response`
+    // custom `X-Zamr-Test` header. The lifted `incoming-response`
     // must report that header through `incoming-response.headers`.
     if (!build_options.network_tests) return error.SkipZigTest;
     const testing = std.testing;
@@ -46373,7 +46373,7 @@ test "wasi:http #583 A4: outgoing-handler surfaces single response header" {
     var server = TestHttpHeaderServer.serveLoopback(
         testing.allocator,
         "HTTP/1.1 200 OK\r\n" ++
-            "X-Wamr-Test: hello-headers\r\n" ++
+            "X-Zamr-Test: hello-headers\r\n" ++
             "Content-Length: 5\r\n" ++
             "Connection: close\r\n" ++
             "\r\n",
@@ -46410,9 +46410,9 @@ test "wasi:http #583 A4: outgoing-handler surfaces single response header" {
     const hf_handle = hdr_results[0].handle;
     const hf = adapter.http_fields_table.unsafeGetPtrForTest(hf_handle).?.*;
     // Exactly one application-level header survives the
-    // transport-managed strip (`X-Wamr-Test`).
+    // transport-managed strip (`X-Zamr-Test`).
     try testing.expectEqual(@as(usize, 1), hf.entries.items.len);
-    try testing.expectEqualStrings("X-Wamr-Test", hf.entries.items[0].name);
+    try testing.expectEqualStrings("X-Zamr-Test", hf.entries.items[0].name);
     try testing.expectEqualStrings("hello-headers", hf.entries.items[0].value);
 }
 
@@ -46531,7 +46531,7 @@ test "wasi:http #583 A4: isTransportManagedHeader matches the spec set case-inse
     inline for ([_][]const u8{
         "content-type",
         "x-app",
-        "X-Wamr-Test",
+        "X-Zamr-Test",
         "authorization",
         "accept",
         "",
@@ -51222,7 +51222,7 @@ test "findRunP3ExportName: returns null when no wasi:cli/run export (#482)" {
 }
 
 test "hasWasiCliRunP3Export: routes P3 components to async-lifted path (#520)" {
-    // The CLI dispatches `wamr run` against component bytes by checking
+    // The CLI dispatches `zamr run` against component bytes by checking
     // for a 0.3.x `wasi:cli/run@…` instance export at the top level —
     // present iff the component should drive the async-lifted dispatch
     // path. wit-component-emitted P3 binaries carry BOTH a 0.2 and a
@@ -52878,7 +52878,7 @@ test "wasi:http@0.3 (#570): createIncomingRequestP3FromHttpBytes parses GET line
     const request_bytes =
         "GET /hello?x=1 HTTP/1.1\r\n" ++
         "Host: example.com\r\n" ++
-        "User-Agent: wamr-test\r\n" ++
+        "User-Agent: zamr-test\r\n" ++
         "Content-Length: 0\r\n" ++
         "\r\n";
     const req_handle = try adapter.createIncomingRequestP3FromHttpBytes(&ci, request_bytes);
@@ -59634,7 +59634,7 @@ test "wasi:http@0.3 (#583 A5): guest trailers ride through the chunked trailer b
 
 test "wasi:http@0.3 (#583 A5): oversize header section short-circuits with 431 without dispatch" {
     // RFC 7230 §3.2.5 doesn't mandate a limit, but in practice 16
-    // KiB matches Wasmtime's default. The wamr server returns 431
+    // KiB matches Wasmtime's default. The zamr server returns 431
     // before consulting the guest dispatcher so a hostile client
     // can't trigger expensive lifting of an attacker-supplied
     // header section. (#583 A5)
@@ -59862,7 +59862,7 @@ test "wasi:logging (#583 B5): log_level filter suppresses calls strictly below t
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
 
-    // Simulate `WAMR_LOG_LEVEL=warn` — `trace`, `debug`, `info` must
+    // Simulate `ZAMR_LOG_LEVEL=warn` — `trace`, `debug`, `info` must
     // be dropped before any bytes hit `self.stderr`. `warn`, `error`,
     // `critical` pass through.
     adapter.setLogLevel(.warn);
@@ -63505,7 +63505,7 @@ test "adapter resource safety: HTTP drain drop and shutdown clean one worker" {
 }
 
 // =========================================================================
-// #715: WAMR_TRACE_CLI_ADAPTER trace-thunk smoke tests.
+// #715: ZAMR_TRACE_CLI_ADAPTER trace-thunk smoke tests.
 //
 // These verify the comptime wrapper installed around every fs adapter
 // member by `populateWasiFilesystem*`:

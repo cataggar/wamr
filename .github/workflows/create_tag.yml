@@ -70,7 +70,7 @@ jobs:
           result=$(zig run .github/scripts/fetch_and_compare_version.zig)
           echo "script result is ${result}"
           #
-          # return in a form like "WAMR-X.Y.Z,major_minor_change" or ",patch_change"
+          # return in a form like "ZAMR-X.Y.Z,major_minor_change" or ",patch_change"
           new_ver=$(echo "${result}" | awk -F',' '{print $1}')
           diff_versioning=$(echo "${result}" | awk -F',' '{print $2}')
           echo "next version is ${new_ver}, it ${diff_versioning}"
@@ -90,7 +90,7 @@ jobs:
             exit 1
           else
             echo "new_ver=${new_ver}" >> "$GITHUB_OUTPUT"
-            echo "new_tag=WAMR-${new_ver}" >> "$GITHUB_OUTPUT"
+            echo "new_tag=ZAMR-${new_ver}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: push tag

@@ -23,15 +23,15 @@ pub const Case = struct {
 pub const Smoke = struct {
     status: []const u8 = "passed",
     versions: struct {
-        @"wamr version": []const u8,
-        @"wamr --version": []const u8,
-        @"wamrc version": []const u8,
+        @"zamr version": []const u8,
+        @"zamr --version": []const u8,
+        @"zamrc version": []const u8,
     },
     cases: [fixtures.len]Case,
 
     pub fn deinit(self: *Smoke, allocator: Allocator) void {
-        allocator.free(self.versions.@"wamr version");
-        allocator.free(self.versions.@"wamrc version");
+        allocator.free(self.versions.@"zamr version");
+        allocator.free(self.versions.@"zamrc version");
         for (self.cases) |case| {
             allocator.free(case.fixture_sha256);
             allocator.free(case.stdout_sha256);
@@ -83,21 +83,21 @@ fn requireNative(target: binary.Target) !void {
 pub fn run(allocator: Allocator, io: std.Io, repo: []const u8, bin_dir: []const u8, work_dir: []const u8, target: binary.Target, version: []const u8) !Smoke {
     try requireNative(target);
     const extension = if (target.system == .windows) ".exe" else "";
-    const wamr_name = try std.fmt.allocPrint(allocator, "wamr{s}", .{extension});
-    defer allocator.free(wamr_name);
-    const wamrc_name = try std.fmt.allocPrint(allocator, "wamrc{s}", .{extension});
-    defer allocator.free(wamrc_name);
-    const wamr = try std.fs.path.join(allocator, &.{ bin_dir, wamr_name });
-    defer allocator.free(wamr);
-    const wamrc = try std.fs.path.join(allocator, &.{ bin_dir, wamrc_name });
-    defer allocator.free(wamrc);
-    const wamr_version = try std.fmt.allocPrint(allocator, "wamr {s}\n", .{version});
-    errdefer allocator.free(wamr_version);
-    const wamrc_version = try std.fmt.allocPrint(allocator, "wamrc {s}\n", .{version});
-    errdefer allocator.free(wamrc_version);
-    try checkedCommand(allocator, io, &.{ wamr, "version" }, wamr_version, 120);
-    try checkedCommand(allocator, io, &.{ wamrc, "version" }, wamrc_version, 120);
-    try checkedCommand(allocator, io, &.{ wamr, "--version" }, wamr_version, 120);
+    const zamr_name = try std.fmt.allocPrint(allocator, "zamr{s}", .{extension});
+    defer allocator.free(zamr_name);
+    const zamrc_name = try std.fmt.allocPrint(allocator, "zamrc{s}", .{extension});
+    defer allocator.free(zamrc_name);
+    const zamr = try std.fs.path.join(allocator, &.{ bin_dir, zamr_name });
+    defer allocator.free(zamr);
+    const zamrc = try std.fs.path.join(allocator, &.{ bin_dir, zamrc_name });
+    defer allocator.free(zamrc);
+    const zamr_version = try std.fmt.allocPrint(allocator, "zamr {s}\n", .{version});
+    errdefer allocator.free(zamr_version);
+    const zamrc_version = try std.fmt.allocPrint(allocator, "zamrc {s}\n", .{version});
+    errdefer allocator.free(zamrc_version);
+    try checkedCommand(allocator, io, &.{ zamr, "version" }, zamr_version, 120);
+    try checkedCommand(allocator, io, &.{ zamrc, "version" }, zamrc_version, 120);
+    try checkedCommand(allocator, io, &.{ zamr, "--version" }, zamr_version, 120);
     var cases: [fixtures.len]Case = undefined;
     var completed: usize = 0;
     errdefer for (cases[0..completed]) |case| {
@@ -109,8 +109,8 @@ pub fn run(allocator: Allocator, io: std.Io, repo: []const u8, bin_dir: []const 
         defer allocator.free(path);
         const artifact = try std.fs.path.join(allocator, &.{ work_dir, fixture.artifact });
         defer allocator.free(artifact);
-        try checkedCommand(allocator, io, &.{ wamrc, "compile", path, "--target", @tagName(target.arch), "-o", artifact }, null, 120);
-        try checkedCommand(allocator, io, &.{ wamr, "run", artifact }, fixture.output, 120);
+        try checkedCommand(allocator, io, &.{ zamrc, "compile", path, "--target", @tagName(target.arch), "-o", artifact }, null, 120);
+        try checkedCommand(allocator, io, &.{ zamr, "run", artifact }, fixture.output, 120);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
         defer allocator.free(bytes);
         const fixture_digest = try digest(allocator, bytes);
@@ -124,9 +124,9 @@ pub fn run(allocator: Allocator, io: std.Io, repo: []const u8, bin_dir: []const 
     }
     return .{
         .versions = .{
-            .@"wamr version" = wamr_version,
-            .@"wamr --version" = wamr_version,
-            .@"wamrc version" = wamrc_version,
+            .@"zamr version" = zamr_version,
+            .@"zamr --version" = zamr_version,
+            .@"zamrc version" = zamrc_version,
         },
         .cases = cases,
     };
@@ -182,11 +182,11 @@ test "native smoke verifies versions, fixture execution, and report hashes" {
     try temp.dir.writeFile(io, .{ .sub_path = fixtures[0].path, .data = "noop fixture" });
     try temp.dir.writeFile(io, .{ .sub_path = fixtures[1].path, .data = "decimal fixture" });
     try temp.dir.writeFile(io, .{
-        .sub_path = "bin/wamr",
+        .sub_path = "bin/zamr",
         .data =
         \\#!/bin/sh
         \\case "$1" in
-        \\  version|--version) printf 'wamr test\n' ;;
+        \\  version|--version) printf 'zamr test\n' ;;
         \\  run) case "$2" in
         \\    *printf-decimal.cwasm) printf '%s\n' '{"checksum":13856768990818897060,"cases":[[1385676899,138567689,9],[2147483648,214748364,8],[3000000008,300000000,8]]}' ;;
         \\  esac ;;
@@ -196,11 +196,11 @@ test "native smoke verifies versions, fixture execution, and report hashes" {
         ,
     });
     try temp.dir.writeFile(io, .{
-        .sub_path = "bin/wamrc",
+        .sub_path = "bin/zamrc",
         .data =
         \\#!/bin/sh
         \\case "$1" in
-        \\  version) printf 'wamrc test\n' ;;
+        \\  version) printf 'zamrc test\n' ;;
         \\  compile) : > "$6" ;;
         \\  *) exit 7 ;;
         \\esac
@@ -211,16 +211,16 @@ test "native smoke verifies versions, fixture execution, and report hashes" {
     defer allocator.free(bin_dir);
     const work_dir = try std.fs.path.join(allocator, &.{ root, "work" });
     defer allocator.free(work_dir);
-    const wamr = try std.fs.path.join(allocator, &.{ bin_dir, "wamr" });
-    defer allocator.free(wamr);
-    const wamrc = try std.fs.path.join(allocator, &.{ bin_dir, "wamrc" });
-    defer allocator.free(wamrc);
-    try checkedCommand(allocator, io, &.{ "chmod", "+x", wamr, wamrc }, null, 5);
+    const zamr = try std.fs.path.join(allocator, &.{ bin_dir, "zamr" });
+    defer allocator.free(zamr);
+    const zamrc = try std.fs.path.join(allocator, &.{ bin_dir, "zamrc" });
+    defer allocator.free(zamrc);
+    try checkedCommand(allocator, io, &.{ "chmod", "+x", zamr, zamrc }, null, 5);
     const target: binary.Target = .{ .name = "native", .system = system, .arch = arch };
     var result = try run(allocator, io, root, bin_dir, work_dir, target, "test");
     defer result.deinit(allocator);
     try std.testing.expectEqualStrings("passed", result.status);
-    try std.testing.expectEqualStrings("wamr test\n", result.versions.@"wamr --version");
+    try std.testing.expectEqualStrings("zamr test\n", result.versions.@"zamr --version");
     try std.testing.expectEqualStrings("af032c2dc4829dbf4f3279b3e5e42a606c2e15c9e7aa36e86258d66d33be3a2e", result.cases[0].fixture_sha256);
     try std.testing.expectEqualStrings("370e99eddab791eff8d4619c0fcf243117be05753a070d87a61cad217866f38a", result.cases[1].fixture_sha256);
     try std.testing.expectEqualStrings("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", result.cases[0].stdout_sha256);

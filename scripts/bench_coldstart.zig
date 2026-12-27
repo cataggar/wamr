@@ -1,4 +1,4 @@
-//! Benchmark `wamr run --allow-precompiled` cold-start time against a baseline ref and Wasmtime.
+//! Benchmark `zamr run --allow-precompiled` cold-start time against a baseline ref and Wasmtime.
 const std = @import("std");
 const optimize = @import("benchmark_optimize.zig");
 const process = @import("benchmark_process.zig");
@@ -313,8 +313,8 @@ pub fn resolveWasmtime(
 pub const WorktreeBuild = struct {
     sha: []const u8,
     path: []const u8,
-    wamr: []const u8,
-    wamrc: []const u8,
+    zamr: []const u8,
+    zamrc: []const u8,
 };
 
 pub fn removeWorktree(
@@ -365,23 +365,21 @@ pub fn buildWorktree(
 
     var cmd = try optimize.buildCommand(allocator, io, wt_path, mode);
     cmd[0] = if (std.mem.eql(u8, cmd[0], "zig016")) tools.zig016 else tools.zig;
-    std.debug.print("[harness] building wamr + wamrc in {s} ({s}: {s} {s} {s})\n", .{ label, mode, cmd[0], cmd[1], cmd[2] });
+    std.debug.print("[harness] building zamr + zamrc in {s} ({s}: {s} {s} {s})\n", .{ label, mode, cmd[0], cmd[1], cmd[2] });
     const build_out = try process.run(allocator, io, wt_path, &zig_env, &cmd, stop);
     allocator.free(build_out);
 
-    const wamr_name = if (@import("builtin").os.tag == .windows) "zig-out/bin/wamr.exe" else "zig-out/bin/wamr";
-    const wamrc_name = if (@import("builtin").os.tag == .windows) "zig-out/bin/wamrc.exe" else "zig-out/bin/wamrc";
-    const wamr = try std.fs.path.join(allocator, &.{ wt_path, wamr_name });
-    const wamrc = try std.fs.path.join(allocator, &.{ wt_path, wamrc_name });
-    if (!isExecutableFile(io, wamr)) return error.MissingBuiltBinary;
-    if (!isExecutableFile(io, wamrc)) return error.MissingBuiltBinary;
-    return .{ .sha = sha, .path = wt_path, .wamr = wamr, .wamrc = wamrc };
+    const zamr = try optimize.builtTool(allocator, io, wt_path, "zamr");
+    const zamrc = try optimize.builtTool(allocator, io, wt_path, "zamrc");
+    if (!isExecutableFile(io, zamr)) return error.MissingBuiltBinary;
+    if (!isExecutableFile(io, zamrc)) return error.MissingBuiltBinary;
+    return .{ .sha = sha, .path = wt_path, .zamr = zamr, .zamrc = zamrc };
 }
 
 pub const PreparedModule = struct {
     name: []const u8,
     wasm: []const u8,
-    wamr_cwasm: []const u8,
+    zamr_cwasm: []const u8,
     wasmtime_cwasm: ?[]const u8,
 };
 
@@ -403,7 +401,7 @@ pub fn prepareModules(
     env: *const std.process.Environ.Map,
     repo: []const u8,
     work_dir: []const u8,
-    wamrc_bin: []const u8,
+    zamrc_bin: []const u8,
     wasmtime_bin: ?[]const u8,
     tools: Tools,
     stop: *const std.atomic.Value(bool),
@@ -420,7 +418,7 @@ pub fn prepareModules(
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = noop_wasm, .data = noop_bytes });
 
     const noop_cwasm = try std.fs.path.join(allocator, &.{ work_dir, "noop.cwasm" });
-    const compile_out = try process.run(allocator, io, work_dir, env, &.{ wamrc_bin, "compile", noop_wasm, "-o", noop_cwasm }, stop);
+    const compile_out = try process.run(allocator, io, work_dir, env, &.{ zamrc_bin, "compile", noop_wasm, "-o", noop_cwasm }, stop);
     allocator.free(compile_out);
 
     var noop_wt_cwasm: ?[]const u8 = null;
@@ -437,7 +435,7 @@ pub fn prepareModules(
     try modules.append(allocator, .{
         .name = "noop",
         .wasm = noop_wasm,
-        .wamr_cwasm = noop_cwasm,
+        .zamr_cwasm = noop_cwasm,
         .wasmtime_cwasm = noop_wt_cwasm,
     });
 
@@ -453,7 +451,7 @@ pub fn prepareModules(
         if (process.run(allocator, io, work_dir, env, &.{ wt_tool, "parse", add_wat, "-o", add_wasm }, stop)) |parse_out| {
             allocator.free(parse_out);
             const add_cwasm = try std.fs.path.join(allocator, &.{ work_dir, "add100.cwasm" });
-            const add_compile = try process.run(allocator, io, work_dir, env, &.{ wamrc_bin, "compile", add_wasm, "-o", add_cwasm }, stop);
+            const add_compile = try process.run(allocator, io, work_dir, env, &.{ zamrc_bin, "compile", add_wasm, "-o", add_cwasm }, stop);
             allocator.free(add_compile);
             var add_wt_cwasm: ?[]const u8 = null;
             if (wasmtime_bin) |wt| {
@@ -469,7 +467,7 @@ pub fn prepareModules(
             try modules.append(allocator, .{
                 .name = "add100",
                 .wasm = add_wasm,
-                .wamr_cwasm = add_cwasm,
+                .zamr_cwasm = add_cwasm,
                 .wasmtime_cwasm = add_wt_cwasm,
             });
         } else |err| {
@@ -536,7 +534,7 @@ pub fn measureWorktree(
 ) ![]const TimingStats {
     const mod_dir_name = try std.fmt.allocPrint(allocator, "modules-{s}", .{label});
     const work_dir = try std.fs.path.join(allocator, &.{ work_root, mod_dir_name });
-    const modules = try prepareModules(allocator, io, env, repo, work_dir, wt.wamrc, wasmtime_bin, tools, stop);
+    const modules = try prepareModules(allocator, io, env, repo, work_dir, wt.zamrc, wasmtime_bin, tools, stop);
 
     var results: std.ArrayList(TimingStats) = .empty;
     for (modules) |m| {
@@ -546,9 +544,9 @@ pub fn measureWorktree(
             wt.path,
             env,
             label,
-            "wamr-aot",
+            "zamr-aot",
             m.name,
-            &.{ wt.wamr, "run", m.wamr_cwasm },
+            &.{ wt.zamr, "run", m.zamr_cwasm },
             warmup,
             samples,
             stop,
@@ -560,9 +558,9 @@ pub fn measureWorktree(
                 wt.path,
                 env,
                 label,
-                "wamr-jit",
+                "zamr-jit",
                 m.name,
-                &.{ wt.wamr, "run", m.wasm },
+                &.{ wt.zamr, "run", m.wasm },
                 warmup,
                 samples,
                 stop,
@@ -673,7 +671,7 @@ pub fn renderMarkdown(
     try w.print("- Target:   `{s}` (`{s}`)\n", .{ target_ref, t_short });
     try w.print("- Optimize: `{s}`\n", .{mode});
     if (budget_ms) |budget| {
-        try w.print("- Budget:   `{s} ms` median (target `wamr-aot`)\n", .{try fixed(allocator, budget, 2)});
+        try w.print("- Budget:   `{s} ms` median (target `zamr-aot`)\n", .{try fixed(allocator, budget, 2)});
     }
     try w.print("- Regression gate: target / baseline median ratio <= `{s}x`\n\n", .{try fixed(allocator, regression_ratio, 2)});
     try w.writeAll("| Module | Engine | Ref | Median | p95 | Min | Max | Stdev | N | vs baseline | vs wasmtime-aot | Status |\n");
@@ -710,7 +708,7 @@ pub fn renderMarkdown(
                 if (b != null and b.?.median_ns > 0) {
                     const ratio = @as(f64, @floatFromInt(t_row.median_ns)) / @as(f64, @floatFromInt(b.?.median_ns));
                     vs_base = try std.fmt.allocPrint(allocator, "\xc3\x97{s}", .{try fixed(allocator, ratio, 2)});
-                    if (std.mem.eql(u8, eng, "wamr-aot") and ratio > regression_ratio) {
+                    if (std.mem.eql(u8, eng, "zamr-aot") and ratio > regression_ratio) {
                         status = try std.fmt.allocPrint(allocator, "**REGRESSION (>\xc3\x97{s})**", .{try fixed(allocator, regression_ratio, 2)});
                         try regressions.append(allocator, try std.fmt.allocPrint(
                             allocator,
@@ -726,7 +724,7 @@ pub fn renderMarkdown(
                         ));
                     }
                 }
-                if (budget_ms != null and std.mem.eql(u8, eng, "wamr-aot") and t_row.medianMs() > budget_ms.?) {
+                if (budget_ms != null and std.mem.eql(u8, eng, "zamr-aot") and t_row.medianMs() > budget_ms.?) {
                     status = try std.fmt.allocPrint(allocator, "**OVER BUDGET (>{s} ms)**", .{try fixed(allocator, budget_ms.?, 2)});
                     try regressions.append(allocator, try std.fmt.allocPrint(
                         allocator,
@@ -758,7 +756,7 @@ pub fn renderMarkdown(
 
     try w.writeAll("\nNotes:\n");
     try w.writeAll("- Each sample is one full OS process invocation (`fork`/`exec` through `_start` return and process exit).\n");
-    try w.writeAll("- Precompilation (`wamrc compile` / `wasmtime compile`) runs once before timing; only `run --allow-precompiled` is timed.\n");
+    try w.writeAll("- Precompilation (`zamrc compile` / `wasmtime compile`) runs once before timing; only `run --allow-precompiled` is timed.\n");
     return .{
         .markdown = try out.toOwnedSlice(),
         .regressions = try regressions.toOwnedSlice(allocator),
@@ -969,7 +967,7 @@ fn createWorkRoot(allocator: Allocator, io: std.Io, env: *const std.process.Envi
     for (0..10) |_| {
         var random: [16]u8 = undefined;
         io.random(&random);
-        const name = try std.fmt.allocPrint(allocator, "wamr-coldstart-{s}", .{std.fmt.bytesToHex(random, .lower)});
+        const name = try std.fmt.allocPrint(allocator, "zamr-coldstart-{s}", .{std.fmt.bytesToHex(random, .lower)});
         const path = try std.fs.path.join(allocator, &.{ parent, name });
         std.Io.Dir.cwd().createDir(io, path, .default_dir) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
@@ -1264,7 +1262,7 @@ test "summarizeRawNs matches median, p95, and sample stdev semantics" {
     const stats = try summarizeRawNs(
         allocator,
         "target",
-        "wamr-aot",
+        "zamr-aot",
         "noop",
         2,
         &.{ 1_500_000, 1_100_000, 1_300_000, 1_200_000 },
@@ -1284,7 +1282,7 @@ test "renderMarkdown and renderOptimizeComparisonMarkdown format tables and dete
     const base_rows = [_]TimingStats{
         .{
             .label = "baseline",
-            .engine = "wamr-aot",
+            .engine = "zamr-aot",
             .module = "noop",
             .samples = 5,
             .warmup = 1,
@@ -1312,7 +1310,7 @@ test "renderMarkdown and renderOptimizeComparisonMarkdown format tables and dete
     const target_rows = [_]TimingStats{
         .{
             .label = "target",
-            .engine = "wamr-aot",
+            .engine = "zamr-aot",
             .module = "noop",
             .samples = 5,
             .warmup = 1,
@@ -1384,11 +1382,11 @@ test "execute orchestrates worktrees, writes JSON and Markdown outputs, and clea
     const actions = try std.fs.path.join(allocator, &.{ root, "actions.log" });
     const fake_git = try std.fs.path.join(allocator, &.{ root, "fake-git" });
     const fake_zig = try std.fs.path.join(allocator, &.{ root, "fake-zig" });
-    const fake_wamr = try std.fs.path.join(allocator, &.{ root, "fake-wamr" });
-    const fake_wamrc = try std.fs.path.join(allocator, &.{ root, "fake-wamrc" });
+    const fake_zamr = try std.fs.path.join(allocator, &.{ root, "fake-zamr" });
+    const fake_zamrc = try std.fs.path.join(allocator, &.{ root, "fake-zamrc" });
 
-    try temp.dir.writeFile(io, .{ .sub_path = "fake-wamr", .data = "#!/bin/sh\nif [ \"$1\" != \"run\" ] || [ -z \"$2\" ] || [ -n \"$3\" ]; then exit 2; fi\nexit 0\n" });
-    try temp.dir.writeFile(io, .{ .sub_path = "fake-wamrc", .data =
+    try temp.dir.writeFile(io, .{ .sub_path = "fake-zamr", .data = "#!/bin/sh\nif [ \"$1\" != \"run\" ] || [ -z \"$2\" ] || [ -n \"$3\" ]; then exit 2; fi\nexit 0\n" });
+    try temp.dir.writeFile(io, .{ .sub_path = "fake-zamrc", .data =
         \\#!/bin/sh
         \\printf 'cwasm' > "$4"
         \\
@@ -1402,9 +1400,9 @@ test "execute orchestrates worktrees, writes JSON and Markdown outputs, and clea
         \\if [ "$1" = "worktree" ] && [ "$2" = "add" ]; then
         \\  mkdir -p "$4/zig-out/bin"
         \\  printf '.minimum_zig_version = "0.17.0"\n' > "$4/build.zig.zon"
-        \\  cp "{s}" "$4/zig-out/bin/wamr"
-        \\  cp "{s}" "$4/zig-out/bin/wamrc"
-        \\  chmod +x "$4/zig-out/bin/wamr" "$4/zig-out/bin/wamrc"
+        \\  cp "{s}" "$4/zig-out/bin/zamr"
+        \\  cp "{s}" "$4/zig-out/bin/zamrc"
+        \\  chmod +x "$4/zig-out/bin/zamr" "$4/zig-out/bin/zamrc"
         \\  printf 'add %%s\n' "$4" >> "{s}"
         \\  exit 0
         \\fi
@@ -1415,7 +1413,7 @@ test "execute orchestrates worktrees, writes JSON and Markdown outputs, and clea
         \\fi
         \\exit 9
         \\
-    , .{ fake_wamr, fake_wamrc, actions, actions });
+    , .{ fake_zamr, fake_zamrc, actions, actions });
     try temp.dir.writeFile(io, .{ .sub_path = "fake-git", .data = git_script });
     try temp.dir.writeFile(io, .{ .sub_path = "fake-zig", .data =
         \\#!/bin/sh
@@ -1423,7 +1421,7 @@ test "execute orchestrates worktrees, writes JSON and Markdown outputs, and clea
         \\
     });
 
-    for ([_][]const u8{ "fake-wamr", "fake-wamrc", "fake-git", "fake-zig" }) |name| {
+    for ([_][]const u8{ "fake-zamr", "fake-zamrc", "fake-git", "fake-zig" }) |name| {
         var file = try temp.dir.openFile(io, name, .{});
         defer file.close(io);
         try file.setPermissions(io, .fromMode(0o755));

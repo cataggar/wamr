@@ -71,8 +71,8 @@ That step produces `zig-out/examples/mixed-zig-rust-calc.wasm`.
 ## Runtime status
 
 The composed component validates with `zabt validate` and runs in both
-[Wasmtime][wasmtime] and wamr. `zig build examples-run` runs
-this example end-to-end through `./zig-out/bin/wamr` and asserts the
+[Wasmtime][wasmtime] and zamr. `zig build examples-run` runs
+this example end-to-end through `./zig-out/bin/zamr` and asserts the
 expected two-line output.
 
 [wasmtime]: https://wasmtime.dev/
@@ -83,6 +83,6 @@ Zig is being demonstrated as a **producer** of reusable component
 libraries that drop into an existing polyglot ecosystem. The Rust half
 already has a well-documented build path (cargo + `wit-bindgen`); the
 Zig half being the implementation of `add` is the more interesting
-artifact in a wamr-flavoured tutorial. (The reverse direction —
+artifact in a zamr-flavoured tutorial. (The reverse direction —
 Rust adder + Zig command — is left as an exercise; it would compose
 identically using the same `zabt` recipe.)

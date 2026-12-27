@@ -1,8 +1,8 @@
 //! What the index spaces of components name: aliases and exports add indices in binary order.
 
 const std = @import("std");
-const wamr = @import("wamr");
-const ctypes = wamr.component_types;
+const zamr = @import("zamr");
+const ctypes = zamr.component_types;
 const component_fixture = @import("component_fixture.zig");
 
 test "outer aliases and exports name the component or core module that is instantiated" {
@@ -39,7 +39,7 @@ test "exports of functions add indices, and lifts and aliases count in binary or
 test "the index spaces of components and core modules" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const root = try wamr.component_loader.load(@embedFile("index_spaces_outer-alias"), arena.allocator());
+    const root = try zamr.component_loader.load(@embedFile("index_spaces_outer-alias"), arena.allocator());
     const seven = root.componentAt(0).?.component;
     const seven_module = root.coreModuleAt(0).?;
     // $alias_first: the alias, then $nine. `outer` counts the components out to the one that defines it.
@@ -75,8 +75,8 @@ test "instantiate of an imported component fails" {
         &.{ 0x0a, 0x06, 0x01, 0x00, 0x01, 'c', 0x04, 0x00 }, // (import "c" (component (type 0)))
         &.{ 0x05, 0x04, 0x01, 0x00, 0x00, 0x00 }, // (instance (instantiate 0))
     });
-    const component = try wamr.component_loader.load(bytes, arena.allocator());
-    try std.testing.expectError(error.SubComponentInstantiateFailed, wamr.component_instance.instantiate(&component, std.testing.allocator));
+    const component = try zamr.component_loader.load(bytes, arena.allocator());
+    try std.testing.expectError(error.SubComponentInstantiateFailed, zamr.component_instance.instantiate(&component, std.testing.allocator));
 }
 
 test "an alias or export of an index that does not exist is refused" {
@@ -93,7 +93,7 @@ test "an alias or export of an index that does not exist is refused" {
     };
     for (sections) |section| {
         const bytes = try std.mem.concat(arena.allocator(), u8, &.{ &.{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 }, section });
-        try std.testing.expectError(error.InvalidEncoding, wamr.component_loader.load(bytes, arena.allocator()));
+        try std.testing.expectError(error.InvalidEncoding, zamr.component_loader.load(bytes, arena.allocator()));
     }
 }
 
@@ -104,14 +104,14 @@ test "an outer alias of a function or an instance is refused" {
     for ([_][]const u8{ "\x01", "\x02", "\x05", "\x00\x00" }) |sort| {
         const body = try std.mem.concat(arena.allocator(), u8, &.{ "\x01", sort, "\x02\x00\x00" });
         const bytes = try std.mem.concat(arena.allocator(), u8, &.{ "\x00asm\x0d\x00\x01\x00\x06", &.{@intCast(body.len)}, body });
-        try std.testing.expectError(error.InvalidEncoding, wamr.component_loader.load(bytes, arena.allocator()));
+        try std.testing.expectError(error.InvalidEncoding, zamr.component_loader.load(bytes, arena.allocator()));
     }
 }
 
 test "functions of the host are passed to nested components" {
-    const instance_mod = wamr.component_instance;
+    const instance_mod = zamr.component_instance;
     const Host = struct {
-        fn get(_: ?*anyopaque, _: *instance_mod.ComponentInstance, _: []const wamr.canonical_abi.InterfaceValue, results: []wamr.canonical_abi.InterfaceValue, _: std.mem.Allocator) anyerror!void {
+        fn get(_: ?*anyopaque, _: *instance_mod.ComponentInstance, _: []const zamr.canonical_abi.InterfaceValue, results: []zamr.canonical_abi.InterfaceValue, _: std.mem.Allocator) anyerror!void {
             results[0] = .{ .u32 = 41 };
         }
     };
@@ -141,8 +141,8 @@ test "linkImports names the import that it cannot bind" {
     defer arena.deinit();
     // (component (import "missing" (instance (export "f" (func)))))
     const bytes = "\x00asm\x0d\x00\x01\x00" ++ "\x07\x0e\x01\x42\x02\x01\x40\x00\x01\x00\x04\x00\x01f\x01\x00" ++ "\x0a\x0c\x01\x00\x07missing\x05\x00";
-    const component = try wamr.component_loader.load(bytes, arena.allocator());
-    const inst = try wamr.component_instance.instantiate(&component, std.testing.allocator);
+    const component = try zamr.component_loader.load(bytes, arena.allocator());
+    const inst = try zamr.component_instance.instantiate(&component, std.testing.allocator);
     defer inst.deinit();
     try std.testing.expectError(error.MissingImport, inst.linkImports(.empty));
     try std.testing.expectEqualStrings("missing", inst.link_failure.?.name);

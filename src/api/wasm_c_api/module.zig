@@ -1,7 +1,7 @@
 //! Module compilation, validation, introspection, serialization, and sharing
 //! for `wasm.h` (`wasm_module_*`, `wasm_shared_module_*`).
 //!
-//! Supports all three WAMR backends transparently:
+//! Supports all three Zamr backends transparently:
 //! - Interpreter (`.wasm` when `config.interp`)
 //! - Precompiled AOT (`.cwasm` when `config.aot`)
 //! - In-process JIT (`.wasm` compiled to `.cwasm` when `config.jit`)
@@ -38,8 +38,8 @@ pub fn isWasmBinary(bytes: []const u8) bool {
 
 /// Check whether a module's concrete backend is permitted by `store`'s engine
 /// policy (backend selector and fuel metering). Enforced on `wasm_module_obtain`
-/// and `wasm_instance_new` / `wamr_instance_new_wasi`.
-pub fn isBackendAllowedForStore(store: *const engine.StoreObj, mod_backend: c.WamrBackend) bool {
+/// and `wasm_instance_new` / `zamr_instance_new_wasi`.
+pub fn isBackendAllowedForStore(store: *const engine.StoreObj, mod_backend: c.ZamrBackend) bool {
     const cfg = store.engine.cfg;
     if (cfg.fuel > 0 and mod_backend != .interp) return false;
     return switch (cfg.backend) {
@@ -100,7 +100,7 @@ fn requiresInterpreterTypedRefs(wasm_mod: *const core_types.WasmModule) bool {
 
 pub const ModuleObj = struct {
     header: c.RefHeader,
-    backend: c.WamrBackend,
+    backend: c.ZamrBackend,
     /// Owned copy of original input bytes (`.wasm` or `.cwasm`).
     raw_bytes: []u8,
     /// Owned `.cwasm` bytes produced by in-process JIT compilation (empty for

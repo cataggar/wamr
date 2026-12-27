@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/cataggar/wamr/tests/benchmarks/keyvault/hot-comparison.schema.json",
-  "title": "Pinned WAMR/Wasmtime hot-function comparison config",
+  "$id": "https://github.com/wazig-dev/zamr/tests/benchmarks/keyvault/hot-comparison.schema.json",
+  "title": "Pinned Zamr/Wasmtime hot-function comparison config",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9,7 +9,7 @@
     "benchmark_report",
     "core_wasm",
     "function",
-    "wamr",
+    "zamr",
     "wasmtime"
   ],
   "properties": {
@@ -39,7 +39,7 @@
         { "properties": { "name": { "type": "string" } } }
       ]
     },
-    "wamr": {
+    "zamr": {
       "type": "object",
       "additionalProperties": false,
       "required": ["manifest", "cwasm", "local_func"],

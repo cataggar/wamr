@@ -9,9 +9,9 @@
 //! over-allocation crashes, or process aborts are bugs.
 
 const std = @import("std");
-const wamr = @import("wamr");
-const ctypes = wamr.component_types;
-const canon = wamr.canonical_abi;
+const zamr = @import("zamr");
+const ctypes = zamr.component_types;
+const canon = zamr.canonical_abi;
 const common = @import("common.zig");
 
 /// Hard cap on memory size after we mirror the input bytes. Keeps each

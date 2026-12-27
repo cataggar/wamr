@@ -1,4 +1,4 @@
-;; An import of a sibling core module that `wamr` cannot link. The call must fail
+;; An import of a sibling core module that `zamr` cannot link. The call must fail
 ;; with a message, not return a made-up value.
 (component
   (core module $A (func (export "f") (result i32 i32) (i32.const 1) (i32.const 2)))
