@@ -343,6 +343,11 @@ fn gprTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
             .{}
         else
             .{ .scratch = tmp | env.mask(&.{.rdx}), .late = .all },
+        // The product lands in rdx:rax while the right operand is read.
+        .mulhi_s, .mulhi_u => .{ .scratch = env.mask(&.{.rdx}) },
+        // Two-address on the high halves; r11 stages an operand when the
+        // result is in the frame.
+        .add128_hi, .sub128_hi => .{ .scratch = env.mask(&.{.r11}), .late = .rhs, .reuse = .lhs },
 
         .atomic_rmw, .atomic_cmpxchg => .{ .scratch = tmp | env.mask(&.{ .rdx, .r8 }), .late = .all },
 
@@ -441,6 +446,10 @@ fn xmmTraits(env: *const Env, consts: anytype, inst: ir.Inst) Traits {
         .store,
         .memory_size,
         .lea,
+        .mulhi_s,
+        .mulhi_u,
+        .add128_hi,
+        .sub128_hi,
         .div_u,
         .rem_s,
         .rem_u,
@@ -505,6 +514,7 @@ pub fn isLate(t: Traits, inst: ir.Inst, v: ir.VReg) bool {
         .all => true,
         .rhs => switch (inst.op) {
             .add, .sub, .mul, .div_s, .f_min, .f_max => |b| b.rhs == v,
+            .add128_hi, .sub128_hi => |w| w.lhs_hi != v,
             else => if (vectorPair(inst.op)) |pair| pair[1] == v and pair[0] != v else true,
         },
     };
@@ -542,6 +552,7 @@ pub fn reuseCandidates(t: Traits, inst: ir.Inst) [2]?ir.VReg {
         .promote_f32,
         => |v| .{ v, null },
         .div_s, .f_min, .f_max, .f_copysign => |b| .{ b.lhs, null },
+        .add128_hi, .sub128_hi => |w| .{ w.lhs_hi, null },
         .select => |s| .{ s.if_true, s.if_false },
         else => .{ if (vectorPair(inst.op)) |pair| pair[0] else vectorSource(inst.op), null },
     };

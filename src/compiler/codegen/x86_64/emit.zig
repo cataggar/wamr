@@ -700,6 +700,20 @@ pub const CodeBuffer = struct {
         try self.modrm(0b11, 7, src.low3());
     }
 
+    /// ADC / SBB dst, src (64-bit): add the carry flag, or subtract it.
+    pub fn adcSbbRegReg(self: *CodeBuffer, dst: Reg, src: Reg, subtract: bool) !void {
+        try self.rexW(src, dst);
+        try self.emitByte(if (subtract) 0x19 else 0x11);
+        try self.modrm(0b11, src.low3(), dst.low3());
+    }
+
+    /// MUL / IMUL r/m64 — RDX:RAX = RAX * reg, unsigned or signed.
+    pub fn mulWideReg(self: *CodeBuffer, src: Reg, signed: bool) !void {
+        try self.rexW(.rax, src);
+        try self.emitByte(0xF7);
+        try self.modrm(0b11, if (signed) 5 else 4, src.low3());
+    }
+
     /// DIV r/m64 — unsigned divide RDX:RAX by reg.
     pub fn divReg(self: *CodeBuffer, src: Reg) !void {
         try self.rexW(.rax, src);
@@ -1528,6 +1542,26 @@ test "imulRegReg" {
     try buf.imulRegReg(.rax, .rcx);
     // REX.W 0F AF /r: 48 0F AF C1
     try hexEqual(buf.getCode(), &.{ 0x48, 0x0F, 0xAF, 0xC1 });
+}
+
+test "mulWideReg" {
+    var buf = CodeBuffer.init(std.testing.allocator);
+    defer buf.deinit();
+
+    try buf.mulWideReg(.rcx, false);
+    try buf.mulWideReg(.r9, true);
+    // REX.W F7 /4 (mul rcx), REX.WB F7 /5 (imul r9)
+    try hexEqual(buf.getCode(), &.{ 0x48, 0xF7, 0xE1, 0x49, 0xF7, 0xE9 });
+}
+
+test "adcSbbRegReg" {
+    var buf = CodeBuffer.init(std.testing.allocator);
+    defer buf.deinit();
+
+    try buf.adcSbbRegReg(.rcx, .r10, false);
+    try buf.adcSbbRegReg(.rcx, .rdx, true);
+    // REX.WR 11 /r (adc rcx, r10), REX.W 19 /r (sbb rcx, rdx)
+    try hexEqual(buf.getCode(), &.{ 0x4C, 0x11, 0xD1, 0x48, 0x19, 0xD1 });
 }
 
 test "andRegReg" {

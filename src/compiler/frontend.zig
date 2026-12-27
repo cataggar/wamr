@@ -1882,6 +1882,42 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         const seg_idx = readU32(code, &ip);
                         try ir_func.getBlock(current_block).append(.{ .op = .{ .elem_drop = seg_idx } });
                     },
+                    .i64_add128, .i64_sub128 => {
+                        const rhs_hi = safePop(&vreg_stack);
+                        const rhs_lo = safePop(&vreg_stack);
+                        const lhs_hi = safePop(&vreg_stack);
+                        const lhs_lo = safePop(&vreg_stack);
+                        const wide: ir.Inst.Wide = .{ .lhs_lo = lhs_lo, .lhs_hi = lhs_hi, .rhs_lo = rhs_lo, .rhs_hi = rhs_hi };
+                        const lo_bin: ir.Inst.BinOp = .{ .lhs = lhs_lo, .rhs = rhs_lo };
+                        const block = ir_func.getBlock(current_block);
+                        // The high half first: x86_64 takes the low half from
+                        // the instruction that computes it.
+                        const hi = ir_func.newVReg();
+                        const lo = ir_func.newVReg();
+                        if (sub_opcode == .i64_add128) {
+                            try block.append(.{ .op = .{ .add128_hi = wide }, .dest = hi, .type = .i64 });
+                            try block.append(.{ .op = .{ .add = lo_bin }, .dest = lo, .type = .i64 });
+                        } else {
+                            try block.append(.{ .op = .{ .sub128_hi = wide }, .dest = hi, .type = .i64 });
+                            try block.append(.{ .op = .{ .sub = lo_bin }, .dest = lo, .type = .i64 });
+                        }
+                        try vreg_stack.append(allocator, lo);
+                        try vreg_stack.append(allocator, hi);
+                    },
+                    .i64_mul_wide_s, .i64_mul_wide_u => {
+                        const rhs = safePop(&vreg_stack);
+                        const lhs = safePop(&vreg_stack);
+                        const bin: ir.Inst.BinOp = .{ .lhs = lhs, .rhs = rhs };
+                        const block = ir_func.getBlock(current_block);
+                        // The high half first: x86_64 takes the low half from
+                        // the instruction that computes it.
+                        const hi = ir_func.newVReg();
+                        try block.append(.{ .op = if (sub_opcode == .i64_mul_wide_s) .{ .mulhi_s = bin } else .{ .mulhi_u = bin }, .dest = hi, .type = .i64 });
+                        const lo = ir_func.newVReg();
+                        try block.append(.{ .op = .{ .mul = bin }, .dest = lo, .type = .i64 });
+                        try vreg_stack.append(allocator, lo);
+                        try vreg_stack.append(allocator, hi);
+                    },
                     else => {
                         report("wamrc: unsupported misc opcode 0xFC 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
                         return error.UnsupportedOpcode;

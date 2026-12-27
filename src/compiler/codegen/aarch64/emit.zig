@@ -484,6 +484,11 @@ pub const CodeBuffer = struct {
             (@as(u32, rn.encoding()) << 5) | rd.encoding());
     }
 
+    /// SMULH / UMULH Xd, Xn, Xm: the high 64 bits of the 128-bit product.
+    pub fn mulHigh(self: *CodeBuffer, rd: Reg, rn: Reg, rm: Reg, signed: bool) !void {
+        try self.emit32(@as(u32, if (signed) 0x9B407C00 else 0x9BC07C00) | (@as(u32, rm.encoding()) << 16) | (@as(u32, rn.encoding()) << 5) | rd.encoding());
+    }
+
     /// SUBS XZR, Xn, Xm (CMP alias — sets condition flags)
     pub fn cmpRegReg(self: *CodeBuffer, rn: Reg, rm: Reg) !void {
         // 1|11|01011|00|0|Rm|000000|Rn|11111
@@ -3302,13 +3307,16 @@ test "emit: prologue + epilogue roundtrip" {
     try std.testing.expectEqual(@as(usize, 16), code.len());
 }
 
-test "emit: MUL x0, x1, x2" {
+test "emit: MUL, SMULH and UMULH x0, x1, x2" {
     var code = CodeBuffer.init(std.testing.allocator);
     defer code.deinit();
     try code.mulRegReg(.x0, .x1, .x2);
-    const word = std.mem.readInt(u32, code.getCode()[0..4], .little);
+    try code.mulHigh(.x0, .x1, .x2, true);
+    try code.mulHigh(.x0, .x1, .x2, false);
     // MADD x0, x1, x2, xzr = 0x9B027C20
-    try std.testing.expectEqual(@as(u32, 0x9B027C20), word);
+    for ([_]u32{ 0x9B027C20, 0x9B427C20, 0x9BC27C20 }, 0..) |expected, i| {
+        try std.testing.expectEqual(expected, std.mem.readInt(u32, code.getCode()[i * 4 ..][0..4], .little));
+    }
 }
 
 test "emit: SDIV x0, x1, x2" {

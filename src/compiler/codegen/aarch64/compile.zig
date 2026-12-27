@@ -3366,6 +3366,10 @@ pub fn compileFunctionImpl(
                         .add,
                         .sub,
                         .mul,
+                        .mulhi_s,
+                        .mulhi_u,
+                        .add128_hi,
+                        .sub128_hi,
                         .@"and",
                         .@"or",
                         .xor,
@@ -5132,6 +5136,10 @@ fn funcUsesVmctx(func: *const ir.IrFunction, fctx: *const FuncCompileCtx) bool {
                 .add,
                 .sub,
                 .mul,
+                .mulhi_s,
+                .mulhi_u,
+                .add128_hi,
+                .sub128_hi,
                 .@"and",
                 .@"or",
                 .xor,
@@ -5304,6 +5312,10 @@ fn instRequiresV128Flush(inst: ir.Inst) bool {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
+        .add128_hi,
+        .sub128_hi,
         .div_s,
         .div_u,
         .rem_s,
@@ -5622,6 +5634,10 @@ fn compileInst(
         .add => |bin| try emitBinOp(code, inst, bin, reg_map, .add, fctx),
         .sub => |bin| try emitBinOp(code, inst, bin, reg_map, .sub, fctx),
         .mul => |bin| try emitBinOp(code, inst, bin, reg_map, .mul, fctx),
+        .mulhi_s => |bin| try emitMulHigh(code, inst, bin, reg_map, true),
+        .mulhi_u => |bin| try emitMulHigh(code, inst, bin, reg_map, false),
+        .add128_hi => |w| try emitWideHigh(code, inst, w, reg_map, false),
+        .sub128_hi => |w| try emitWideHigh(code, inst, w, reg_map, true),
         .@"and" => |bin| try emitBinOp(code, inst, bin, reg_map, .@"and", fctx),
         .@"or" => |bin| try emitBinOp(code, inst, bin, reg_map, .@"or", fctx),
         .xor => |bin| try emitBinOp(code, inst, bin, reg_map, .xor, fctx),
@@ -11971,6 +11987,31 @@ fn emitBinOp(
     try destCommit(code, reg_map, dst_info);
 }
 
+/// `mulhi_s` / `mulhi_u` of two i64 values: SMULH / UMULH.
+fn emitMulHigh(code: *emit.CodeBuffer, inst: ir.Inst, bin: ir.Inst.BinOp, reg_map: *RegMap, signed: bool) !void {
+    const dest = inst.dest orelse return;
+    if (inst.type != .i64) return error.UnimplementedOp;
+    const dst_info = try destBegin(reg_map, dest, RegMap.tmp0);
+    const lhs_reg = try useInto(code, reg_map, bin.lhs, RegMap.tmp0);
+    const rhs_reg = try useInto(code, reg_map, bin.rhs, RegMap.tmp1);
+    try code.mulHigh(dst_info.reg, lhs_reg, rhs_reg, signed);
+    try destCommit(code, reg_map, dst_info);
+}
+
+/// `add128_hi` / `sub128_hi`: CMN / CMP of the low halves sets the carry,
+/// ADC / SBC adds it to the high halves. Loading an operand keeps the flags.
+fn emitWideHigh(code: *emit.CodeBuffer, inst: ir.Inst, w: ir.Inst.Wide, reg_map: *RegMap, subtract: bool) !void {
+    const dest = inst.dest orelse return;
+    const lhs_lo = try useInto(code, reg_map, w.lhs_lo, RegMap.tmp0);
+    const rhs_lo = try useInto(code, reg_map, w.rhs_lo, RegMap.tmp1);
+    try code.emit32(@as(u32, if (subtract) 0xEB00001F else 0xAB00001F) | @as(u32, rhs_lo.encoding()) << 16 | @as(u32, lhs_lo.encoding()) << 5);
+    const dst_info = try destBegin(reg_map, dest, RegMap.tmp0);
+    const lhs_hi = try useInto(code, reg_map, w.lhs_hi, RegMap.tmp0);
+    const rhs_hi = try useInto(code, reg_map, w.rhs_hi, RegMap.tmp1);
+    try code.emit32(@as(u32, if (subtract) 0xDA000000 else 0x9A000000) | @as(u32, rhs_hi.encoding()) << 16 | @as(u32, lhs_hi.encoding()) << 5 | dst_info.reg.encoding());
+    try destCommit(code, reg_map, dst_info);
+}
+
 /// Result of compiling an IR module.
 pub const CompileResult = struct {
     code: []u8,
@@ -12790,6 +12831,8 @@ fn instAllowsDestSrcOverlapAArch64(inst: ir.Inst) bool {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .@"and",
         .@"or",
         .xor,
@@ -13091,6 +13134,8 @@ fn collectCopyHints(
                                     .add,
                                     .sub,
                                     .mul,
+                                    .mulhi_s,
+                                    .mulhi_u,
                                     .@"and",
                                     .@"or",
                                     .xor,

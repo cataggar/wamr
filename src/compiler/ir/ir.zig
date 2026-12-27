@@ -191,6 +191,14 @@ pub const Inst = struct {
         add: BinOp,
         sub: BinOp,
         mul: BinOp,
+        // The high 64 bits of the 128-bit product of two i64 values, signed
+        // or unsigned; i64 only.
+        mulhi_s: BinOp,
+        mulhi_u: BinOp,
+        // The high 64 bits of the sum or difference of two 128-bit values
+        // given as i64 halves; the low half is a plain add or sub.
+        add128_hi: Wide,
+        sub128_hi: Wide,
         div_s: BinOp,
         div_u: BinOp,
         rem_s: BinOp,
@@ -442,6 +450,14 @@ pub const Inst = struct {
     pub const BinOp = struct {
         lhs: VReg,
         rhs: VReg,
+    };
+
+    /// Two 128-bit operands as their i64 halves.
+    pub const Wide = struct {
+        lhs_lo: VReg,
+        lhs_hi: VReg,
+        rhs_lo: VReg,
+        rhs_hi: VReg,
     };
 
     /// Operands of a fused `lea` (x86-64 address-generation) instruction.
@@ -1208,6 +1224,14 @@ pub const IrFunction = struct {
         return out;
     }
 };
+
+/// The high 64 bits of the 128-bit product of `lhs` and `rhs` (`mulhi_s`,
+/// `mulhi_u`).
+pub fn mulHigh(comptime signedness: std.builtin.Signedness, lhs: i64, rhs: i64) i64 {
+    const Half = @Int(signedness, 64);
+    const product = @as(@Int(signedness, 128), @as(Half, @bitCast(lhs))) * @as(Half, @bitCast(rhs));
+    return @bitCast(@as(Half, @truncate(product >> 64)));
+}
 
 fn cloneInst(inst: Inst, allocator: std.mem.Allocator, owner: *IrFunction) !Inst {
     var out = inst;

@@ -421,7 +421,7 @@ fn opClass(inst: ir.Inst) Class {
         .simd_relaxed_ternary,
         => if (def != null) .neon_fp_alu else .barrier,
 
-        .mul => if (def != null and isIntegerType(inst.type)) .mul else .barrier,
+        .mul, .mulhi_s, .mulhi_u => if (def != null and isIntegerType(inst.type)) .mul else .barrier,
 
         .add,
         .sub,
@@ -433,6 +433,8 @@ fn opClass(inst: ir.Inst) Class {
         .shr_u,
         .rotl,
         .rotr,
+        .add128_hi,
+        .sub128_hi,
         => if (def != null and isIntegerType(inst.type)) .alu else .barrier,
 
         .clz,

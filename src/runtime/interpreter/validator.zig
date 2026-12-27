@@ -1,8 +1,7 @@
 //! Checks function bodies and constant expressions against the rules of the
 //! WebAssembly 3.0 standard, with the algorithm of its appendix: a stack of the
 //! types of the operands, and one of the blocks around an instruction. The
-//! threads proposal and legacy exceptions are included. Wide arithmetic is not: the
-//! interpreter does not have it.
+//! threads, wide arithmetic and legacy exceptions proposals are included.
 //!
 //! The interpreter and the compilers rely on what is checked here.
 
@@ -906,7 +905,7 @@ pub const Checker = struct {
         } else if (!relations.storageMatches(self.spaces.types, try self.elementSegment(ins.index2), element)) return error.TypeMismatch;
     }
 
-    /// Saturating conversions and bulk operations.
+    /// Saturating conversions, bulk operations and wide arithmetic.
     fn checkBulk(self: *Checker, ins: Instruction) Error!void {
         const spaces = self.spaces;
         switch (ins.sub) {
@@ -958,6 +957,16 @@ pub const Checker = struct {
                 try self.pop(spaces.tableAddress(ins.index));
                 try self.pop(spaces.tableElement(ins.index));
                 try self.pop(spaces.tableAddress(ins.index));
+            },
+            0x13, 0x14 => { // i64.add128, i64.sub128
+                for (0..4) |_| try self.pop(i64_type);
+                try self.push(i64_type);
+                try self.push(i64_type);
+            },
+            0x15, 0x16 => { // i64.mul_wide_s, i64.mul_wide_u
+                for (0..2) |_| try self.pop(i64_type);
+                try self.push(i64_type);
+                try self.push(i64_type);
             },
             else => return error.IllegalOpcode,
         }

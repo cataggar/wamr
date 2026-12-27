@@ -297,6 +297,8 @@ pub fn addInstUses(live: anytype, inst: ir.Inst) !void {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -331,6 +333,12 @@ pub fn addInstUses(live: anytype, inst: ir.Inst) !void {
         => |bin| {
             try live.put(bin.lhs, {});
             try live.put(bin.rhs, {});
+        },
+        .add128_hi, .sub128_hi => |w| {
+            try live.put(w.lhs_lo, {});
+            try live.put(w.lhs_hi, {});
+            try live.put(w.rhs_lo, {});
+            try live.put(w.rhs_hi, {});
         },
 
         .lea => |l| {
@@ -947,6 +955,8 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) !void {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -981,6 +991,12 @@ fn updateLastUse(last_use: anytype, inst: ir.Inst, pos: u32) !void {
         => |bin| {
             try last_use.put(bin.lhs, pos);
             try last_use.put(bin.rhs, pos);
+        },
+        .add128_hi, .sub128_hi => |w| {
+            try last_use.put(w.lhs_lo, pos);
+            try last_use.put(w.lhs_hi, pos);
+            try last_use.put(w.rhs_lo, pos);
+            try last_use.put(w.rhs_hi, pos);
         },
 
         .lea => |l| {

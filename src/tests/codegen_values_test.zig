@@ -594,3 +594,76 @@ test "AOT values: the owner of a memory reaches pages that another module added"
         \\(assert_return (invoke "run") (i32.const 9))
     );
 }
+
+test "AOT values: wide arithmetic carries, borrows and keeps the high half of products" {
+    // `mul256` multiplies 2^256 - 1 by the limbs at 32, so its product is
+    // known: the negated limbs, then the limbs minus one. The invalid modules
+    // are binary so that this validator, not the assembler, refuses them:
+    // i64.add128 of three operands, i64.mul_wide_u of an i32.
+    try expectScriptPasses("wide-arithmetic",
+        \\(module
+        \\  (memory 1)
+        \\  (data (i32.const 0) "\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff\ff")
+        \\  (data (i32.const 32) "\ef\cd\ab\89\67\45\23\01\10\32\54\76\98\ba\dc\fe\78\69\5a\4b\3c\2d\1e\0f\f0\e1\d2\c3\b4\a5\96\87")
+        \\  (func (export "add128") (param i64 i64 i64 i64) (result i64 i64)
+        \\    (i64.add128 (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+        \\  (func (export "sub128") (param i64 i64 i64 i64) (result i64 i64)
+        \\    (i64.sub128 (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+        \\  (func (export "mul_wide_s") (param i64 i64) (result i64 i64)
+        \\    (i64.mul_wide_s (local.get 0) (local.get 1)))
+        \\  (func (export "mul_wide_u") (param i64 i64) (result i64 i64)
+        \\    (i64.mul_wide_u (local.get 0) (local.get 1)))
+        \\  (func (export "folded") (result i64 i64 i64 i64)
+        \\    (i64.mul_wide_s (i64.const -0x8000000000000000) (i64.const 3))
+        \\    (i64.mul_wide_u (i64.const -1) (i64.const 2)))
+        \\  (func (export "mul256")
+        \\    (local $i i32) (local $j i32) (local $p i32) (local $lo i64) (local $hi i64) (local $carry i64)
+        \\    (loop $outer
+        \\      (local.set $carry (i64.const 0))
+        \\      (local.set $j (i32.const 0))
+        \\      (loop $inner
+        \\        (i64.mul_wide_u
+        \\          (i64.load (i32.shl (local.get $i) (i32.const 3)))
+        \\          (i64.load offset=32 (i32.shl (local.get $j) (i32.const 3))))
+        \\        (local.set $hi)
+        \\        (local.set $lo)
+        \\        (local.set $p (i32.add (i32.const 64) (i32.shl (i32.add (local.get $i) (local.get $j)) (i32.const 3))))
+        \\        (i64.add128 (local.get $lo) (local.get $hi) (local.get $carry) (i64.const 0))
+        \\        (local.set $hi)
+        \\        (local.set $lo)
+        \\        (i64.add128 (local.get $lo) (local.get $hi) (i64.load (local.get $p)) (i64.const 0))
+        \\        (local.set $carry)
+        \\        (local.set $lo)
+        \\        (i64.store (local.get $p) (local.get $lo))
+        \\        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        \\        (br_if $inner (i32.lt_u (local.get $j) (i32.const 4))))
+        \\      (i64.store offset=96 (i32.shl (local.get $i) (i32.const 3)) (local.get $carry))
+        \\      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        \\      (br_if $outer (i32.lt_u (local.get $i) (i32.const 4)))))
+        \\  (func (export "limb") (param i32) (result i64)
+        \\    (i64.load offset=64 (i32.shl (local.get 0) (i32.const 3)))))
+        \\(assert_return (invoke "add128" (i64.const -1) (i64.const 5) (i64.const -1) (i64.const 7)) (i64.const -2) (i64.const 13))
+        \\(assert_return (invoke "add128" (i64.const -1) (i64.const -1) (i64.const 1) (i64.const 0)) (i64.const 0) (i64.const 0))
+        \\(assert_return (invoke "sub128" (i64.const 5) (i64.const 9) (i64.const 7) (i64.const 2)) (i64.const -2) (i64.const 6))
+        \\(assert_return (invoke "sub128" (i64.const 0) (i64.const 0) (i64.const 1) (i64.const 0)) (i64.const -1) (i64.const -1))
+        \\(assert_return (invoke "mul_wide_s" (i64.const -2) (i64.const 3)) (i64.const -6) (i64.const -1))
+        \\(assert_return (invoke "mul_wide_s" (i64.const -0x8000000000000000) (i64.const -0x8000000000000000)) (i64.const 0) (i64.const 0x4000000000000000))
+        \\(assert_return (invoke "mul_wide_u" (i64.const -1) (i64.const -1)) (i64.const 1) (i64.const -2))
+        \\(assert_return (invoke "folded") (i64.const -0x8000000000000000) (i64.const -2) (i64.const -2) (i64.const 1))
+        \\(assert_return (invoke "mul256"))
+        \\(assert_return (invoke "limb" (i32.const 0)) (i64.const 0xfedcba9876543211))
+        \\(assert_return (invoke "limb" (i32.const 1)) (i64.const 0x0123456789abcdef))
+        \\(assert_return (invoke "limb" (i32.const 2)) (i64.const 0xf0e1d2c3b4a59687))
+        \\(assert_return (invoke "limb" (i32.const 3)) (i64.const 0x78695a4b3c2d1e0f))
+        \\(assert_return (invoke "limb" (i32.const 4)) (i64.const 0x0123456789abcdee))
+        \\(assert_return (invoke "limb" (i32.const 5)) (i64.const 0xfedcba9876543210))
+        \\(assert_return (invoke "limb" (i32.const 6)) (i64.const 0x0f1e2d3c4b5a6978))
+        \\(assert_return (invoke "limb" (i32.const 7)) (i64.const 0x8796a5b4c3d2e1f0))
+        \\(assert_invalid (module binary "\00asm\01\00\00\00"
+        \\  "\01\09\01\60\03\7e\7e\7e\02\7e\7e" "\03\02\01\00"
+        \\  "\0a\0c\01\0a\00\20\00\20\01\20\02\fc\13\0b") "type mismatch")
+        \\(assert_invalid (module binary "\00asm\01\00\00\00"
+        \\  "\01\06\01\60\00\02\7e\7e" "\03\02\01\00"
+        \\  "\0a\0a\01\08\00\41\01\42\02\fc\16\0b") "type mismatch")
+    );
+}

@@ -2753,6 +2753,21 @@ fn dispatchLoopWithFuel(env: *ExecEnv, code: []const u8, tail_call_target: *u32,
                             try env.pushI64(@bitCast(@as(u64, @intFromFloat(v))));
                         }
                     },
+                    0x13, 0x14 => { // i64.add128, i64.sub128
+                        const rhs = try popI128(env);
+                        const lhs = try popI128(env);
+                        try pushI128(env, if (sub_op == 0x13) lhs +% rhs else lhs -% rhs);
+                    },
+                    0x15 => { // i64.mul_wide_s
+                        const rhs: i128 = try env.popI64();
+                        const lhs: i128 = try env.popI64();
+                        try pushI128(env, @bitCast(lhs * rhs));
+                    },
+                    0x16 => { // i64.mul_wide_u
+                        const rhs: u128 = @as(u64, @bitCast(try env.popI64()));
+                        const lhs: u128 = @as(u64, @bitCast(try env.popI64()));
+                        try pushI128(env, lhs * rhs);
+                    },
                     else => {
                         ip = try executeMiscBulkTable(env, code, ip, sub_op);
                     },
@@ -2946,6 +2961,18 @@ fn executeThrowRef(env: *ExecEnv, code: []const u8, active_labels: []const Label
         }
         return error.UncaughtException;
     }
+}
+
+/// A 128-bit operand of wide arithmetic: two i64 values, the high half on top.
+fn popI128(env: *ExecEnv) TrapError!u128 {
+    const hi: u64 = @bitCast(try env.popI64());
+    const lo: u64 = @bitCast(try env.popI64());
+    return @as(u128, hi) << 64 | lo;
+}
+
+fn pushI128(env: *ExecEnv, value: u128) TrapError!void {
+    try env.pushI64(@bitCast(@as(u64, @truncate(value))));
+    try env.pushI64(@bitCast(@as(u64, @truncate(value >> 64))));
 }
 
 fn executeMiscBulkTable(env: *ExecEnv, code: []const u8, start_ip: usize, sub_op: u32) TrapError!usize {

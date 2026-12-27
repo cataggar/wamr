@@ -601,7 +601,7 @@ pub const GcOpcode = enum(u32) {
     _,
 };
 
-/// Extended opcodes after the 0xFC prefix byte (saturating truncation, bulk memory, table ops).
+/// Extended opcodes after the 0xFC prefix byte (saturating truncation, bulk memory, table ops, wide arithmetic).
 pub const MiscOpcode = enum(u32) {
     i32_trunc_sat_f32_s = 0x00,
     i32_trunc_sat_f32_u = 0x01,
@@ -621,6 +621,10 @@ pub const MiscOpcode = enum(u32) {
     table_grow = 0x0F,
     table_size = 0x10,
     table_fill = 0x11,
+    i64_add128 = 0x13,
+    i64_sub128 = 0x14,
+    i64_mul_wide_s = 0x15,
+    i64_mul_wide_u = 0x16,
 
     _,
 };
