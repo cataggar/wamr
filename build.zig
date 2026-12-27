@@ -2944,6 +2944,24 @@ pub fn build(b: *std.Build) void {
     test_lazy_jit_step.dependOn(&run_shared_tables_tests.step);
     shared_tables_step.dependOn(&run_shared_tables_tests.step);
 
+    // What the index spaces of components name.
+    const index_spaces_module = b.createModule(.{
+        .root_source_file = b.path("src/tests/index_spaces_test.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    index_spaces_module.addImport("wamr", lib_module);
+    for ([_][]const u8{ "outer-alias", "outer-alias-start", "outer-alias-types", "func-exports", "host-func-args" }) |name| {
+        index_spaces_module.addAnonymousImport(b.fmt("index_spaces_{s}", .{name}), .{
+            .root_source_file = b.path(b.fmt("tests/regressions/index-spaces/{s}.wasm", .{name})),
+        });
+    }
+    const run_index_spaces_tests = b.addRunArtifact(b.addTest(.{ .root_module = index_spaces_module }));
+    test_step.dependOn(&run_index_spaces_tests.step);
+    test_jit_step.dependOn(&run_index_spaces_tests.step);
+    test_lazy_jit_step.dependOn(&run_index_spaces_tests.step);
+    b.step("test-index-spaces", "Instantiate and call what the index spaces of components name").dependOn(&run_index_spaces_tests.step);
+
     // A trap behind an import of another core module or component.
     const cross_core_trap_module = b.createModule(.{
         .root_source_file = b.path("src/tests/cross_core_trap_test.zig"),

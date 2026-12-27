@@ -11,6 +11,7 @@ const guestText = @import("../runtime/common/guest_text.zig").guestText;
 const ExecEnv = @import("../runtime/common/exec_env.zig").ExecEnv;
 const executor_mod = @import("executor.zig");
 const indexspace = @import("indexspace.zig");
+const LinkFailure = @import("link_failure.zig").LinkFailure;
 const resource_types = @import("resource_types.zig");
 const async_mod = @import("async.zig");
 const async_canon = @import("async_canon.zig");
@@ -705,7 +706,11 @@ pub const ComponentInstance = struct {
     /// `deinit()` path. `ComponentInstance.deinit` walks this slice
     /// before tearing down its own state. (Issue #355.)
     sub_instances: []?*ComponentInstance = &.{},
+    /// The instance of the component that defines this one's component, which outer aliases
+    /// reach; not always the instance that instantiated this one.
     parent: ?*ComponentInstance = null,
+    /// On the outermost instance: the first import that `linkImports` could not bind.
+    link_failure: ?LinkFailure = null,
     /// Set on the outermost component, see `markTrapped`.
     trapped: std.atomic.Value(bool) = .init(false),
     /// Forwarding-`HostFunc` contexts owned by THIS instance — i.e. the
@@ -2066,6 +2071,7 @@ pub const ComponentInstance = struct {
         providers: std.StringHashMapUnmanaged(ImportBinding),
     ) !void {
         for (self.component.imports) |imp| {
+            errdefer LinkFailure.note(self, imp.name);
             const maybe_binding = providers.get(imp.name);
             if (maybe_binding) |binding| {
                 if (!importKindMatches(imp, binding)) return error.ImportKindMismatch;
@@ -2145,14 +2151,13 @@ pub const ComponentInstance = struct {
             .instantiate => |x| x,
             .exports => return, // synthesized from inline exports — no runtime import wiring needed
         };
-        if (ie.component_idx >= parent_comp.components.len)
-            return error.SubComponentLinkFailed;
-        const subcomp = parent_comp.components[ie.component_idx];
+        const subcomp = child.component;
 
         var providers: std.StringHashMapUnmanaged(ImportBinding) = .empty;
         defer providers.deinit(self.allocator);
 
         for (subcomp.imports) |child_imp| {
+            errdefer LinkFailure.note(child, child_imp.name);
             const arg = findInstantiateArg(ie.args, child_imp.name) orelse {
                 if (child_imp.desc != .type) return error.SubComponentLinkFailed;
                 continue;
@@ -2162,9 +2167,7 @@ pub const ComponentInstance = struct {
                 if (arg.sort_idx.sort != .instance) return error.SubComponentLinkFailed;
                 continue;
             }
-            const binding = self.resolveSubComponentArg(child, child_imp, arg) catch |e| {
-                return e;
-            };
+            const binding = try self.resolveSubComponentArg(child, child_imp, arg);
             providers.put(self.allocator, child_imp.name, binding) catch
                 return error.OutOfMemory;
         }
@@ -2187,6 +2190,8 @@ pub const ComponentInstance = struct {
             .type => return .{ .host_func = .{} }, // never inspected; satisfies importKindMatches loosely
             .func => {
                 if (arg.sort_idx.sort != .func) return error.SubComponentLinkFailed;
+                // A host function, also one that this component imports, is passed on as it is.
+                if (resolveComponentFuncToHostFunc(self, self.component, arg.sort_idx.idx)) |hf| return .{ .host_func = hf };
                 const flat = self.flattenComponentFunc(arg.sort_idx.idx) catch
                     return error.SubComponentLinkFailed;
                 const child_type_idx: u32 = switch (child_imp.desc) {
@@ -2237,56 +2242,11 @@ pub const ComponentInstance = struct {
                 switch (target) {
                     .host_instance => |hi| return .{ .host_instance = hi },
                     .runtime_instance => |target_inst| {
-                        // Synthesize a HostInstance whose members
-                        // forward to `target_inst` named exports.
-                        // The member name in the runtime export map
-                        // is `<arg-name-on-target>/<member>` for
-                        // exports of an instance member, but here
-                        // the target instance is the runtime
-                        // ComponentInstance whose `exported_funcs`
-                        // is keyed by the names we already publish.
-                        // For each member func in the child's
-                        // expected instance type, we look up
-                        // `target_inst.exported_funcs.get(<member-name-as-published-on-target>)`.
-                        // Per current registration, the parent
-                        // instance publishes instance-typed exports
-                        // dotted under `<instance-name>/<member>`.
-                        // The arg's `sort_idx.idx` references that
-                        // instance in the parent's index space —
-                        // the canonical published name for its
-                        // members on the parent equals the export
-                        // name under which the parent is *exporting*
-                        // that instance, but we don't have that name
-                        // here. So instead we register names directly
-                        // off of `target_inst.exported_funcs` keyed
-                        // by member name alone, which matches what
-                        // the issue's compose-shaped components emit
-                        // (see registerInstanceExport: it publishes
-                        // bare member names for a specific subset).
-                        //
-                        // For the wasm-tools-compose pattern at hand
-                        // — parent passes `(with "docs:adder/add@…"
-                        // (instance 9))` to the child — the
-                        // resolution lands on a parent sub_instance
-                        // whose own `<instance-name>/<member>` keys
-                        // are derivable from the parent instance's
-                        // export decl that backs that arg. We
-                        // recover the instance-name-on-target by
-                        // walking the parent instance expression to
-                        // find the export name.
-                        //
-                        // Concretely, for the arg referencing parent
-                        // index `idx` resolving to a
-                        // sub_instance N, we look at how that
-                        // sub_instance was registered on the parent
-                        // (i.e. find the parent's export with
-                        // `sort_idx.idx == idx and sort == .instance`)
-                        // — but that doesn't always exist, e.g. when
-                        // an alias produces an intermediate instance.
-                        // Implement a focused walk that handles the
-                        // case where `idx` resolves to an alias-export
-                        // off another runtime instance: the alias
-                        // name IS the prefix we need.
+                        // Synthesize a HostInstance whose members forward to the functions that
+                        // `target_inst` publishes: under `<prefix>/<member>`, where the prefix
+                        // is the name under which this component exports the instance or, for
+                        // an alias of an instance export (as wasm-tools compose passes them),
+                        // the name of that export; else under the bare member name.
                         const member_prefix = self.lookupInstancePublishedPrefix(arg.sort_idx.idx);
 
                         const hi = try child.allocator.create(HostInstance);
@@ -2835,15 +2795,17 @@ pub fn instantiateWithOptions(
     options: Options,
 ) InstantiationError!*ComponentInstance {
     var counts: core_backend.Counts = .{};
-    return instantiateCounted(component, allocator, options, &counts);
+    return instantiateIn(component, allocator, options, &counts, null);
 }
 
 /// `counts` holds what the outermost component and its nested components have made so far.
-fn instantiateCounted(
+/// `parent` is the instance of the component that defines `component`.
+fn instantiateIn(
     component: *const ctypes.Component,
     allocator: std.mem.Allocator,
     options: Options,
     counts: *core_backend.Counts,
+    parent: ?*ComponentInstance,
 ) InstantiationError!*ComponentInstance {
     const inst = allocator.create(ComponentInstance) catch return error.OutOfMemory;
     const async_tables = blk: {
@@ -2876,6 +2838,7 @@ fn instantiateCounted(
 
     inst.* = .{
         .component = component,
+        .parent = parent,
         .module_arena = std.heap.ArenaAllocator.init(allocator),
         .core_instances = &.{},
         .resource_tables = ResourceTableRegistry.init(allocator),
@@ -2939,8 +2902,8 @@ fn instantiateCounted(
                     .instantiate => |x| x,
                     else => continue,
                 };
-                if (ie.module_idx >= component.core_modules.len) continue;
-                const entry = inst.options.findPrecompiledEntry(component.core_modules[ie.module_idx].data, ie.module_idx) orelse continue;
+                const core_mod = component.coreModuleAt(ie.module_idx) orelse continue;
+                const entry = inst.options.findPrecompiledEntry(core_mod.data, ie.module_idx) orelse continue;
                 const mod_alloc = inst.module_arena.allocator();
                 const probe_mod = entry.loadModule(mod_alloc) catch break :blk true;
                 if (firstUnsupportedAotImport(probe_mod)) |bad| {
@@ -2971,8 +2934,8 @@ fn instantiateCounted(
                     .instantiate => |x| x,
                     else => continue,
                 };
-                if (ie.module_idx >= component.core_modules.len) continue;
-                const entry = inst.options.findPrecompiledEntry(component.core_modules[ie.module_idx].data, ie.module_idx) orelse {
+                const core_mod = component.coreModuleAt(ie.module_idx) orelse continue;
+                const entry = inst.options.findPrecompiledEntry(core_mod.data, ie.module_idx) orelse {
                     std.log.warn(
                         "[aot reject] core module {d} has no precompiled artifact; `wamr` is AOT-only (#644)",
                         .{ie.module_idx},
@@ -3003,8 +2966,7 @@ fn instantiateCounted(
                     cis[ci_idx] = .{ .inline_exports = inline_exports };
                 },
                 .instantiate => |ie| {
-                    if (ie.module_idx >= component.core_modules.len) continue;
-                    const core_mod = component.core_modules[ie.module_idx];
+                    const core_mod = component.coreModuleAt(ie.module_idx) orelse return error.CoreModuleInstantiateFailed;
                     // Counted once, also when AOT falls back to the interpreter.
                     var counted = false;
 
@@ -3740,25 +3702,15 @@ fn instantiateCounted(
                 // runtime sub-instance is needed.
                 .exports => continue,
                 .instantiate => |ie| {
-                    if (ie.component_idx >= component.components.len) continue;
-                    const subcomp = component.components[ie.component_idx];
-                    if (isImportFuncReExportShim(subcomp)) {
-                        // The wit-bindgen "0.2.0-shim" pattern — the
-                        // sub-component is purely an imported-func
-                        // re-export wrapper. The existing
-                        // `registerInstanceExport.instantiate` arm
-                        // resolves these via parent-side `with`-arg
-                        // matching without ever instantiating the
-                        // sub-component. Leave the slot null so that
-                        // path keeps handling them.
-                        continue;
-                    }
-                    // `PrecompiledCore.component` scopes the entries of
-                    // `precompiled_cores` to one (sub-)component each, so
-                    // siblings do not collide on `module_idx`. (#662 phase D)
-                    subs[i] = instantiateCounted(subcomp, allocator, inst.options, counts) catch |err|
+                    const sub = component.componentAt(ie.component_idx) orelse
+                        return error.SubComponentInstantiateFailed;
+                    // A wit-bindgen shim that only re-exports imported functions gets no instance:
+                    // `registerInstanceExportLocal` follows the `with` arguments instead.
+                    if (isImportFuncReExportShim(sub.component)) continue;
+                    var outer = inst;
+                    for (0..sub.outer) |_| outer = outer.parent orelse break;
+                    subs[i] = instantiateIn(sub.component, allocator, inst.options, counts, outer) catch |err|
                         return if (err == error.InstanceLimitExceeded) err else error.SubComponentInstantiateFailed;
-                    subs[i].?.parent = inst;
                 },
             }
         }
@@ -3929,8 +3881,7 @@ fn registerInstanceExportLocal(
             //   4. resolving the parent's argument through the parent's
             //      indexspace. The parent func ref is the one we
             //      register under `<instance>/<member>`.
-            if (inst_expr.component_idx >= component.components.len) return;
-            const subcomp = component.components[inst_expr.component_idx];
+            const subcomp = (component.componentAt(inst_expr.component_idx) orelse return).component;
 
             // If we instantiated this sub-component as a real runtime
             // instance (i.e. it is NOT an imported-func re-export

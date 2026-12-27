@@ -83,7 +83,7 @@ pub const HttpInstance = struct {
                 if (inst.lastSandboxTrapReason() == .fuel_exhausted) return error.FuelExhausted;
                 return error.StartTrapped;
             },
-            else => return error.LinkFailed,
+            else => return adapter_mod.LinkFailure.failed(adapter, inst),
         };
     }
 

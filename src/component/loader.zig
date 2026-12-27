@@ -14,6 +14,7 @@ const core_types = @import("../runtime/common/types.zig");
 const leb128_mod = @import("../shared/utils/leb128.zig");
 const resource_types = @import("resource_types.zig");
 const type_nesting = @import("type_nesting.zig");
+const component_indexspace = @import("component_indexspace.zig");
 
 pub const LoadError = error{
     InvalidMagic,
@@ -124,26 +125,27 @@ pub fn load(data: []const u8, allocator: std.mem.Allocator) LoadError!ctypes.Com
     var checks: type_nesting.Checks = .init(allocator);
     defer checks.deinit();
     var component: ctypes.Component = undefined;
-    _ = try loadNested(&component, data, allocator, 0, &checks);
+    _ = try loadNested(&component, data, allocator, 0, &checks, null);
     return component;
 }
 
 /// The types of a component are checked after its nested components, whose exports they can use.
-fn loadNested(component: *ctypes.Component, data: []const u8, allocator: std.mem.Allocator, nesting: u32, checks: *type_nesting.Checks) LoadError!type_nesting.Checked {
-    var nested: std.ArrayListUnmanaged([]const u8) = .empty;
+/// `outer` holds the index spaces of the enclosing components, which outer aliases reach.
+fn loadNested(component: *ctypes.Component, data: []const u8, allocator: std.mem.Allocator, nesting: u32, checks: *type_nesting.Checks, outer: ?*const component_indexspace.Scope) LoadError!type_nesting.Checked {
+    var nested: std.ArrayListUnmanaged(component_indexspace.Nested) = .empty;
     defer nested.deinit(allocator);
     var sources: type_nesting.Sources = .{};
     defer sources.deinit(allocator);
-    component.* = try loadOne(data, allocator, nesting, &nested, &sources);
+    component.* = try loadOne(data, allocator, nesting, &nested, &sources, outer);
     const children = try allocator.alloc(type_nesting.Checked, nested.items.len);
     defer allocator.free(children);
-    for (component.components, nested.items, children) |child, child_data, *checked| checked.* = try loadNested(child, child_data, allocator, nesting + 1, checks);
+    for (component.components, nested.items, children) |child, n, *checked| checked.* = try loadNested(child, n.data, allocator, nesting + 1, checks, &n.scope(component, outer));
     const checked = try type_nesting.check(checks, component, sources.types.items, sources.marks.items, children);
     component.resource_ids = try resource_types.collect(allocator, sources.types.items, component);
     return checked;
 }
 
-fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested: *std.ArrayListUnmanaged([]const u8), sources: *type_nesting.Sources) LoadError!ctypes.Component {
+fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested: *std.ArrayListUnmanaged(component_indexspace.Nested), sources: *type_nesting.Sources, outer: ?*const component_indexspace.Scope) LoadError!ctypes.Component {
     var reader = BinaryReader{ .data = data };
 
     // Validate preamble
@@ -153,10 +155,9 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
     if (version != core_types.component_version) return error.InvalidVersion;
 
     // Collect sections into dynamic arrays
-    var core_modules: std.ArrayListUnmanaged(ctypes.CoreModule) = .empty;
+    var spaces: component_indexspace.Builder = .{};
     var core_instances: std.ArrayListUnmanaged(ctypes.CoreInstanceExpr) = .empty;
     var core_type_defs: std.ArrayListUnmanaged(ctypes.CoreTypeDef) = .empty;
-    var components: std.ArrayListUnmanaged(*ctypes.Component) = .empty;
     var instances: std.ArrayListUnmanaged(ctypes.InstanceExpr) = .empty;
     var aliases: std.ArrayListUnmanaged(ctypes.Alias) = .empty;
     var type_defs: std.ArrayListUnmanaged(ctypes.TypeDef) = .empty;
@@ -164,23 +165,15 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
     var imports: std.ArrayListUnmanaged(ctypes.ImportDecl) = .empty;
     var exports: std.ArrayListUnmanaged(ctypes.ExportDecl) = .empty;
     var start: ?ctypes.Start = null;
-    // Tracks the type index space in section-encounter order. Each entry
-    // is the local idx into `type_defs` for that slot, or null when
-    // the slot is consumed by an import (`.type`-bound) or alias whose
-    // target type def we don't materialize. Required to resolve real
-    // wasm32-wasip2 components where types and aliases interleave.
+    // The index spaces below follow the binary order, since sections interleave (#355). Each slot
+    // of the type index space is an index into `type_defs`, or null for an import (`.type`-bound)
+    // or an alias whose type is not materialized.
     var type_indexspace: std.ArrayListUnmanaged(?u32) = .empty;
-    // Core-func index space contributors in binary declaration order.
-    // Each canon that produces a core func and each `core(.func)` alias
-    // appends one entry as it is parsed.
+    // One entry per canon that produces a core func and per `core(.func)` alias.
     var core_func_indexspace: std.ArrayListUnmanaged(ctypes.CoreFuncContributor) = .empty;
-    // Component-instance index space contributors in binary declaration
-    // order, because sections interleave (#355).
     var comp_instance_indexspace: std.ArrayListUnmanaged(ctypes.CompInstanceContributor) = .empty;
-    // Parent type_indexspace slot contributed by each alias (or null
-    // for aliases that don't add a type slot). Indexed by alias
-    // position. Used by `resolveTopLevelTypeAliases` to back-fill
-    // null slots produced by `(alias <inst> "<name>" (type …))` (#534).
+    // The type_indexspace slot of each alias, or null. `resolveTopLevelTypeAliases` fills those of
+    // `(alias <inst> "<name>" (type …))` (#534).
     var alias_type_slot: std.ArrayListUnmanaged(?u32) = .empty;
 
     while (reader.remaining() > 0) {
@@ -197,7 +190,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
             .custom, .value => reader.pos = section_start + section_size, // values are a gated feature
             .core_module => {
                 const module_data = reader.data[section_start .. section_start + section_size];
-                try core_modules.append(allocator, .{ .data = module_data });
+                try spaces.defineCoreModule(allocator, .{ .data = module_data });
                 reader.pos = section_start + section_size;
             },
             .core_instance => {
@@ -216,8 +209,8 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
             },
             .component => {
                 if (nesting == max_component_nesting) return error.ComponentNestingTooDeep;
-                try components.append(allocator, try allocator.create(ctypes.Component));
-                try nested.append(allocator, reader.data[section_start .. section_start + section_size]);
+                try nested.append(allocator, spaces.nest(reader.data[section_start .. section_start + section_size]));
+                try spaces.defineComponent(allocator, try allocator.create(ctypes.Component));
                 reader.pos = section_start + section_size;
             },
             .instance => {
@@ -236,6 +229,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const a = try parseAlias(&reader);
                     const local_idx: u32 = @intCast(aliases.items.len);
                     try aliases.append(allocator, a);
+                    try spaces.alias(allocator, a, local_idx, outer);
                     // Aliases of sort .type contribute a slot to the
                     // type indexspace (target unresolved here → null).
                     const sort: ctypes.Sort = switch (a) {
@@ -280,8 +274,8 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const local_idx: u32 = @intCast(canons.items.len);
                     const c = try parseCanon(&reader, allocator);
                     try canons.append(allocator, c);
-                    // Every canon kind except `.lift` contributes a slot
-                    // to the core-func indexspace.
+                    // `.lift` adds a component function, every other kind
+                    // a core function.
                     const contributes = switch (c) {
                         .lower,
                         .resource_drop,
@@ -295,7 +289,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                         => true,
                         .lift => false,
                     };
-                    if (contributes) try core_func_indexspace.append(allocator, .{ .canon = local_idx });
+                    if (contributes) try core_func_indexspace.append(allocator, .{ .canon = local_idx }) else try spaces.lift(allocator, local_idx);
                 }
             },
             .start => {
@@ -308,6 +302,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const local_idx: u32 = @intCast(imports.items.len);
                     const imp = try parseImport(&reader, allocator);
                     try imports.append(allocator, imp);
+                    try spaces.import(allocator, imp.desc, local_idx);
                     if (imp.desc == .type) {
                         try type_indexspace.append(allocator, null);
                         try sources.types.append(allocator, .{ .import = local_idx });
@@ -326,6 +321,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
                     const local_idx: u32 = @intCast(exports.items.len);
                     const exp = try parseTopLevelExport(&reader, allocator);
                     try exports.append(allocator, exp);
+                    try spaces.exportItem(allocator, exp.sort_idx);
                     // Per Binary.md, every top-level export adds a slot to the
                     // index space of its sort that aliases the exported item,
                     // and later sections refer to it (#520).
@@ -343,7 +339,7 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
         }
         // Every parser above must consume exactly `section_size` bytes, or the next header is misread.
         if (reader.pos != section_start + section_size) return error.InvalidSectionSize;
-        try sources.marks.append(allocator, .{ .types = type_defs.items.len, .imports = imports.items.len, .aliases = aliases.items.len, .canons = canons.items.len, .instances = instances.items.len, .core_instances = core_instances.items.len, .exports = exports.items.len, .components = components.items.len });
+        try sources.marks.append(allocator, .{ .types = type_defs.items.len, .imports = imports.items.len, .aliases = aliases.items.len, .canons = canons.items.len, .instances = instances.items.len, .core_instances = core_instances.items.len, .exports = exports.items.len, .components = spaces.components.items.len });
     }
 
     // Resolve type aliases against the types of imported instances. A component
@@ -365,10 +361,13 @@ fn loadOne(data: []const u8, allocator: std.mem.Allocator, nesting: u32, nested:
     try validateMapTypeDefs(type_defs.items, type_indexspace.items, allocator, 0);
 
     return .{
-        .core_modules = try core_modules.toOwnedSlice(allocator),
+        .core_modules = try spaces.core_modules.toOwnedSlice(allocator),
         .core_instances = try core_instances.toOwnedSlice(allocator),
         .core_types = try core_type_defs.toOwnedSlice(allocator),
-        .components = try components.toOwnedSlice(allocator),
+        .components = try spaces.components.toOwnedSlice(allocator),
+        .component_indexspace = try spaces.component_indexspace.toOwnedSlice(allocator),
+        .core_module_indexspace = try spaces.core_module_indexspace.toOwnedSlice(allocator),
+        .comp_func_indexspace = try spaces.comp_funcs.toOwnedSlice(allocator),
         .instances = try instances.toOwnedSlice(allocator),
         .aliases = try aliases.toOwnedSlice(allocator),
         .types = try type_defs.toOwnedSlice(allocator),
