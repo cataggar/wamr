@@ -113,6 +113,8 @@ fn formatPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -145,6 +147,7 @@ fn formatPayload(op: ir.Inst.Op, w: *std.Io.Writer) Error!void {
         .f_le,
         .f_ge,
         => |bin| try w.print(" v{d}, v{d}", .{ bin.lhs, bin.rhs }),
+        .add128_hi, .sub128_hi => |x| try w.print(" v{d}:v{d}, v{d}:v{d}", .{ x.lhs_hi, x.lhs_lo, x.rhs_hi, x.rhs_lo }),
 
         .lea => |l| try w.print(" base=v{d}, index=v{d}, scale={d}, disp={d}", .{ l.base, l.index, l.scale, l.disp }),
 

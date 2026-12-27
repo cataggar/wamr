@@ -8,7 +8,7 @@ src/compiler/frontend.zig	8095
 src/compiler/ir/analysis.zig	4195
 src/compiler/ir/passes.zig	19709
 src/compiler/ir/regalloc.zig	2769
-src/compiler/ir/verifier.zig	2707
+src/compiler/ir/verifier.zig	2362
 src/compiler/main.zig	2189
 src/component/async.zig	2038
 src/component/canon_comptime.zig	4256

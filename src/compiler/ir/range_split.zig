@@ -832,6 +832,8 @@ pub fn forEachUseInst(
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .@"and",
         .@"or",
         .xor,
@@ -866,6 +868,12 @@ pub fn forEachUseInst(
         => |b| {
             try visit(context, b.lhs);
             try visit(context, b.rhs);
+        },
+        .add128_hi, .sub128_hi => |w| {
+            try visit(context, w.lhs_lo);
+            try visit(context, w.lhs_hi);
+            try visit(context, w.rhs_lo);
+            try visit(context, w.rhs_hi);
         },
         .local_set => |ls| try visit(context, ls.val),
         .global_set => |gs| try visit(context, gs.val),

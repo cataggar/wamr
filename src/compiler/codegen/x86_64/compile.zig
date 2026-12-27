@@ -2625,6 +2625,10 @@ fn funcUsesVmctx(func: *const ir.IrFunction, options: FunctionCompileOptions) bo
                 .add,
                 .sub,
                 .mul,
+                .mulhi_s,
+                .mulhi_u,
+                .add128_hi,
+                .sub128_hi,
                 .@"and",
                 .@"or",
                 .xor,
@@ -4359,6 +4363,7 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             }
         }
         const next_block_id: ?ir.BlockId = if (order_idx + 1 < block_order.len) block_order[order_idx + 1] else null;
+        var low_half: ?LowHalf = null;
         for (block.instructions.items) |inst| {
             last_was_ret = isRet(inst.op);
             const native_start = code.len();
@@ -4367,9 +4372,14 @@ fn compileFunctionRAWithGlobalOffsetsTimed(
             code.lowered = 0;
             try gpr_edits.applyThrough(&code, &alloc_result, 2 * ir_position);
             if (uses_xmm) try xmm_edits.applyThrough(&code, 2 * ir_position);
-            try compileInstRA(&code, inst, &alloc_result, &const_vals, &suppress_iconst, &fused_cmp_br_if, &clean_u32_vregs, &branch_patches, &call_patches, &table_patches, import_count, &used_callee_saved, func.local_count, global_offsets, options, uses_memory_base, frameless, block_id == 0, &param_direct_reg, &fp_ctx, simd_ctx_ptr);
+            if (low_half != null and low_half.?.isComputedBy(inst, code.len())) {
+                try writeDefTyped(&code, &alloc_result, inst.dest.?, .rax, .i64);
+            } else {
+                try compileInstRA(&code, inst, &alloc_result, &const_vals, &suppress_iconst, &fused_cmp_br_if, &clean_u32_vregs, &branch_patches, &call_patches, &table_patches, import_count, &used_callee_saved, func.local_count, global_offsets, options, uses_memory_base, frameless, block_id == 0, &param_direct_reg, &fp_ctx, simd_ctx_ptr);
+            }
             try gpr_edits.applyThrough(&code, &alloc_result, 2 * ir_position + 1);
             if (uses_xmm) try xmm_edits.applyThrough(&code, 2 * ir_position + 1);
+            low_half = LowHalf.after(inst, code.len());
             if (frame_attr_ctx != null) {
                 try emitted_ir_ranges.append(allocator, .{
                     .native_start = @intCast(native_start),
@@ -4810,6 +4820,34 @@ fn emitCalleeSavedRestore(
         if (used_callee_saved[i]) try code.popReg(callee_saved_alloc[i]);
     }
 }
+
+/// `mulhi_*`, `add128_hi` and `sub128_hi` leave the low half of their
+/// result in rax. The `mul`, `add` or `sub` of the same operands that computes
+/// that half, right after them with no code in between, takes it from there.
+const LowHalf = struct {
+    op: std.meta.Tag(ir.Inst.Op),
+    operands: ir.Inst.BinOp,
+    end: usize,
+
+    fn after(inst: ir.Inst, end: usize) ?LowHalf {
+        return switch (inst.op) {
+            .mulhi_s, .mulhi_u => |b| .{ .op = .mul, .operands = b, .end = end },
+            .add128_hi => |w| .{ .op = .add, .operands = .{ .lhs = w.lhs_lo, .rhs = w.rhs_lo }, .end = end },
+            .sub128_hi => |w| .{ .op = .sub, .operands = .{ .lhs = w.lhs_lo, .rhs = w.rhs_lo }, .end = end },
+            else => null,
+        };
+    }
+
+    fn isComputedBy(self: LowHalf, inst: ir.Inst, code_len: usize) bool {
+        if (code_len != self.end or inst.type != .i64 or inst.dest == null or std.meta.activeTag(inst.op) != self.op) return false;
+        const b = switch (inst.op) {
+            .mul, .add, .sub => |b| b,
+            else => return false,
+        };
+        const same = b.lhs == self.operands.lhs and b.rhs == self.operands.rhs;
+        return same or (self.op != .sub and b.lhs == self.operands.rhs and b.rhs == self.operands.lhs);
+    }
+};
 
 fn emitIntCmpFlags(
     code: *emit.CodeBuffer,
@@ -6414,6 +6452,35 @@ fn compileInstRA(
             };
 
             try writeDefTyped(code, alloc_result, dest, result_reg, inst.type);
+        },
+
+        .add128_hi, .sub128_hi => |w| {
+            const dest = inst.dest orelse return;
+            const subtract = inst.op == .sub128_hi;
+            // The high half is computed in place, so the other operands are
+            // read after it is written (`gpr_constraints`). Only moves run
+            // between setting the carry and using it; rax keeps the low half
+            // (`LowHalf`).
+            const hi = regOf(alloc_result, dest) orelse .rcx;
+            const stage: emit.Reg = if (hi == .rcx) .r11 else .rcx;
+            const lhs_hi = try useVReg(code, alloc_result, w.lhs_hi, hi);
+            if (lhs_hi != hi) try code.movRegReg(hi, lhs_hi);
+            const lhs_lo = try useVReg(code, alloc_result, w.lhs_lo, .rax);
+            if (lhs_lo != .rax) try code.movRegReg(.rax, lhs_lo);
+            const rhs_lo = try useVReg(code, alloc_result, w.rhs_lo, stage);
+            if (subtract) try code.subRegReg(.rax, rhs_lo) else try code.addRegReg(.rax, rhs_lo);
+            try code.adcSbbRegReg(hi, try useVRegPreserveFlags(code, alloc_result, w.rhs_hi, stage), subtract);
+            if (hi == .rcx) try writeDefTyped(code, alloc_result, dest, .rcx, .i64);
+        },
+        .mulhi_s, .mulhi_u => |bin| {
+            const dest = inst.dest orelse return;
+            if (inst.type != .i64) return error.UnimplementedOp;
+            // The one-operand mul writes rdx:rax: `gpr_constraints.traits`
+            // keeps operands and live values out of rdx here.
+            const lhs_reg = try useVReg(code, alloc_result, bin.lhs, .rax);
+            if (lhs_reg != .rax) try code.movRegReg(.rax, lhs_reg);
+            try code.mulWideReg(try useVReg(code, alloc_result, bin.rhs, .rcx), inst.op == .mulhi_s);
+            try writeDefTyped(code, alloc_result, dest, .rdx, inst.type);
         },
 
         // ── Shifts ────────────────────────────────────────────────────

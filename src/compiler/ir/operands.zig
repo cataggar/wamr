@@ -35,6 +35,8 @@ pub fn forEachOperand(
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -69,6 +71,12 @@ pub fn forEachOperand(
         => |bin| {
             cb(ctx, bin.lhs);
             cb(ctx, bin.rhs);
+        },
+        .add128_hi, .sub128_hi => |w| {
+            cb(ctx, w.lhs_lo);
+            cb(ctx, w.lhs_hi);
+            cb(ctx, w.rhs_lo);
+            cb(ctx, w.rhs_hi);
         },
 
         // SIMD bin/un/lane shapes. Each opcode's payload is a distinct type

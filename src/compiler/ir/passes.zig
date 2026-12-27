@@ -534,6 +534,8 @@ pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -568,6 +570,12 @@ pub fn getUsedVRegs(inst: ir.Inst) BoundedVRegList {
         => |bin| {
             list.append(bin.lhs);
             list.append(bin.rhs);
+        },
+        .add128_hi, .sub128_hi => |w| {
+            list.append(w.lhs_lo);
+            list.append(w.lhs_hi);
+            list.append(w.rhs_lo);
+            list.append(w.rhs_hi);
         },
 
         inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |bin| {
@@ -1125,6 +1133,8 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -1159,6 +1169,11 @@ pub fn replaceInInst(inst: *ir.Inst, old: ir.VReg, new: ir.VReg) void {
         => |*bin| {
             if (bin.lhs == old) bin.lhs = new;
             if (bin.rhs == old) bin.rhs = new;
+        },
+        .add128_hi, .sub128_hi => |*w| {
+            inline for (.{ "lhs_lo", "lhs_hi", "rhs_lo", "rhs_hi" }) |field| {
+                if (@field(w, field) == old) @field(w, field) = new;
+            }
         },
 
         inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |*bin| {
@@ -1575,6 +1590,8 @@ pub fn constantFold(func: *ir.IrFunction, allocator: std.mem.Allocator) !bool {
                 .add,
                 .sub,
                 .mul,
+                .mulhi_s,
+                .mulhi_u,
                 .@"and",
                 .@"or",
                 .xor,
@@ -1702,6 +1719,8 @@ fn evalBinOp(op: ir.Inst.Op, lhs: i64, rhs: i64, ty: ir.IrType) ?i64 {
         .add => lhs +% rhs,
         .sub => lhs -% rhs,
         .mul => lhs *% rhs,
+        .mulhi_s => if (ty == .i64) ir.mulHigh(.signed, lhs, rhs) else null,
+        .mulhi_u => if (ty == .i64) ir.mulHigh(.unsigned, lhs, rhs) else null,
         .@"and" => lhs & rhs,
         .@"or" => lhs | rhs,
         .xor => lhs ^ rhs,
@@ -2907,6 +2926,10 @@ pub fn isPure(inst: ir.Inst) bool {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
+        .add128_hi,
+        .sub128_hi,
         .div_s,
         .div_u,
         .rem_s,
@@ -3052,6 +3075,10 @@ pub fn sameOp(a: ir.Inst, b: ir.Inst) bool {
         .add => |bin| bin.lhs == b.op.add.lhs and bin.rhs == b.op.add.rhs,
         .sub => |bin| bin.lhs == b.op.sub.lhs and bin.rhs == b.op.sub.rhs,
         .mul => |bin| bin.lhs == b.op.mul.lhs and bin.rhs == b.op.mul.rhs,
+        .mulhi_s => |bin| bin.lhs == b.op.mulhi_s.lhs and bin.rhs == b.op.mulhi_s.rhs,
+        .mulhi_u => |bin| bin.lhs == b.op.mulhi_u.lhs and bin.rhs == b.op.mulhi_u.rhs,
+        .add128_hi => |w| std.meta.eql(w, b.op.add128_hi),
+        .sub128_hi => |w| std.meta.eql(w, b.op.sub128_hi),
         .@"and" => |bin| bin.lhs == b.op.@"and".lhs and bin.rhs == b.op.@"and".rhs,
         .@"or" => |bin| bin.lhs == b.op.@"or".lhs and bin.rhs == b.op.@"or".rhs,
         .xor => |bin| bin.lhs == b.op.xor.lhs and bin.rhs == b.op.xor.rhs,
@@ -6326,6 +6353,8 @@ fn shiftVRegsInInst(inst: *ir.Inst, offset: ir.VReg) void {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -6360,6 +6389,12 @@ fn shiftVRegsInInst(inst: *ir.Inst, offset: ir.VReg) void {
         => |*bin| {
             bin.lhs += offset;
             bin.rhs += offset;
+        },
+        .add128_hi, .sub128_hi => |*w| {
+            w.lhs_lo += offset;
+            w.lhs_hi += offset;
+            w.rhs_lo += offset;
+            w.rhs_hi += offset;
         },
 
         inline .v128_bitwise, .i32x4_binop, .i32x4_dot_i16x8_s, .simd_relaxed_binary => |*bin| {

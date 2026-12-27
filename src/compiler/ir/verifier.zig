@@ -706,6 +706,8 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
         .add,
         .sub,
         .mul,
+        .mulhi_s,
+        .mulhi_u,
         .div_s,
         .div_u,
         .rem_s,
@@ -738,6 +740,10 @@ fn checkOneInst(ctx: OperandCheckCtx, inst: ir.Inst) VerifyError!void {
         .f_le,
         .f_ge,
         => |bin| try ctx.expectBin(bin.lhs, bin.rhs, inst.type),
+        .add128_hi, .sub128_hi => |w| {
+            try ctx.expectBin(w.lhs_lo, w.lhs_hi, .i64);
+            try ctx.expectBin(w.rhs_lo, w.rhs_hi, .i64);
+        },
 
         // Single-operand integer/float unops where `inst.type` is the
         // operand (and result) type.

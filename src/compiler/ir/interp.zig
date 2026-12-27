@@ -321,11 +321,17 @@ fn execInst(machine: *Machine, inst: ir.Inst) !?Outcome {
     switch (inst.op) {
         .iconst_32 => |x| if (inst.dest) |d| try machine.setVReg(d, Value.i32v(x)),
         .iconst_64 => |x| if (inst.dest) |d| try machine.setVReg(d, Value.i64v(x)),
-        .add, .sub, .mul, .div_s, .div_u, .rem_s, .rem_u, .@"and", .@"or", .xor, .shl, .shr_s, .shr_u, .rotl, .rotr, .eq, .ne, .lt_s, .lt_u, .gt_s, .gt_u, .le_s, .le_u, .ge_s, .ge_u => |bin| {
+        .add, .sub, .mul, .mulhi_s, .mulhi_u, .div_s, .div_u, .rem_s, .rem_u, .@"and", .@"or", .xor, .shl, .shr_s, .shr_u, .rotl, .rotr, .eq, .ne, .lt_s, .lt_u, .gt_s, .gt_u, .le_s, .le_u, .ge_s, .ge_u => |bin| {
             const lhs = try machine.getVReg(bin.lhs);
             const rhs = try machine.getVReg(bin.rhs);
             const bits = try evalBinOp(inst.op, @bitCast(lhs.operand(inst.type)), @bitCast(rhs.operand(inst.type)), inst.type);
             if (inst.dest) |d| try machine.setVReg(d, .{ .ty = resultTypeForBinOp(inst.op, inst.type), .bits = @bitCast(bits) });
+        },
+        .add128_hi, .sub128_hi => |w| {
+            const lhs = @as(u128, (try machine.getVReg(w.lhs_hi)).bits) << 64 | (try machine.getVReg(w.lhs_lo)).bits;
+            const rhs = @as(u128, (try machine.getVReg(w.rhs_hi)).bits) << 64 | (try machine.getVReg(w.rhs_lo)).bits;
+            const result = if (inst.op == .add128_hi) lhs +% rhs else lhs -% rhs;
+            if (inst.dest) |d| try machine.setVReg(d, Value.u64v(@truncate(result >> 64)));
         },
         .clz, .ctz, .popcnt, .eqz => |v| {
             const x = (try machine.getVReg(v)).operand(inst.type);
@@ -445,6 +451,8 @@ fn evalBinOp(op: ir.Inst.Op, lhs: i64, rhs: i64, ty: ir.IrType) !i64 {
         .add => lhs +% rhs,
         .sub => lhs -% rhs,
         .mul => lhs *% rhs,
+        .mulhi_s => if (ty == .i64) ir.mulHigh(.signed, lhs, rhs) else error.Unsupported,
+        .mulhi_u => if (ty == .i64) ir.mulHigh(.unsigned, lhs, rhs) else error.Unsupported,
         .@"and" => lhs & rhs,
         .@"or" => lhs | rhs,
         .xor => lhs ^ rhs,
