@@ -97,10 +97,24 @@ const wait_failed: windows.DWORD = std.math.maxInt(windows.DWORD);
 const infinite: windows.DWORD = std.math.maxInt(windows.DWORD);
 const max_wait_handles = 64;
 const polling_slice_ms: windows.DWORD = 10;
+const worker_start_budget_ms: windows.DWORD = 1000;
 const worker_stop_budget_ms: windows.DWORD = 100;
 const duplicate_same_access: windows.DWORD = 0x0000_0002;
 const max_pipe_workers = max_wait_handles - 1;
 var pipe_worker_count = std.atomic.Value(usize).init(0);
+var pipe_worker_start_delay_ms = std.atomic.Value(u32).init(0);
+
+pub fn setPipeWorkerStartDelayForTesting(delay_ms: u32) void {
+    pipe_worker_start_delay_ms.store(delay_ms, .release);
+}
+
+pub fn readNeedsWorker(handle: Handle) bool {
+    if (comptime !is_windows) return false;
+    return switch (api.GetFileType(handle)) {
+        file_type_pipe, file_type_char => true,
+        else => false,
+    };
+}
 
 const file_type_unknown: windows.DWORD = 0;
 const file_type_disk: windows.DWORD = 1;
@@ -222,6 +236,11 @@ pub const WaitResult = enum {
     failed,
 };
 
+pub const WaitControl = struct {
+    context: *const anyopaque,
+    should_terminate: *const fn (*const anyopaque) bool,
+};
+
 const ConsoleStatus = struct {
     status: InputStatus,
     poll_only: bool,
@@ -341,6 +360,7 @@ const PipeProbeWorker = struct {
     owned_handle: Handle,
     status: InputStatus = .pending,
     nbytes: u64 = 0,
+    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     refs: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
 
@@ -395,6 +415,11 @@ const PipeProbeWorker = struct {
 
     fn run(self: *PipeProbeWorker) void {
         defer self.release();
+        if (comptime builtin.is_test) {
+            const delay_ms = pipe_worker_start_delay_ms.load(.acquire);
+            if (delay_ms != 0) api.Sleep(delay_ms);
+        }
+        self.started.store(true, .release);
         while (!self.stop.load(.acquire)) {
             self.status = .pending;
             self.nbytes = 0;
@@ -552,6 +577,19 @@ fn remainingTimeout(start_ms: u64, now_ms: u64, timeout_ms: i32) ?windows.DWORD 
     return @intCast(total - elapsed);
 }
 
+fn shouldTerminate(control: ?WaitControl) bool {
+    const installed = control orelse return false;
+    return installed.should_terminate(installed.context);
+}
+
+fn pipeWorkersStarted(entries: []const PipeWorkerEntry) bool {
+    for (entries) |entry| {
+        if (entry.thread != null and !entry.worker.started.load(.acquire))
+            return false;
+    }
+    return true;
+}
+
 /// Wait until one input is readable/closed, the timeout expires, or the
 /// manager cancellation event is signalled.
 pub fn waitForReadiness(
@@ -560,11 +598,29 @@ pub fn waitForReadiness(
     inputs: []ReadInput,
     timeout_ms: i32,
 ) WaitResult {
-    return waitForReadinessWithHooks(
+    return waitForReadinessInternal(
         allocator,
         cancel_handle_opaque,
         inputs,
         timeout_ms,
+        null,
+        null,
+    );
+}
+
+pub fn waitForReadinessControlled(
+    allocator: std.mem.Allocator,
+    cancel_handle_opaque: ?*anyopaque,
+    inputs: []ReadInput,
+    timeout_ms: i32,
+    control: WaitControl,
+) WaitResult {
+    return waitForReadinessInternal(
+        allocator,
+        cancel_handle_opaque,
+        inputs,
+        timeout_ms,
+        control,
         null,
     );
 }
@@ -576,7 +632,26 @@ fn waitForReadinessWithHooks(
     timeout_ms: i32,
     hooks: ?WaitHooks,
 ) WaitResult {
+    return waitForReadinessInternal(
+        allocator,
+        cancel_handle_opaque,
+        inputs,
+        timeout_ms,
+        null,
+        hooks,
+    );
+}
+
+fn waitForReadinessInternal(
+    allocator: std.mem.Allocator,
+    cancel_handle_opaque: ?*anyopaque,
+    inputs: []ReadInput,
+    timeout_ms: i32,
+    control: ?WaitControl,
+    hooks: ?WaitHooks,
+) WaitResult {
     if (!is_windows) unreachable;
+    if (shouldTerminate(control)) return .cancelled;
 
     const cancel_handle: ?Handle = if (cancel_handle_opaque) |handle|
         @ptrCast(handle)
@@ -691,8 +766,65 @@ fn waitForReadinessWithHooks(
             }
         }
         if (any_ready or timeout_ms == 0) {
+            if (!any_ready and timeout_ms == 0 and
+                !pipeWorkersStarted(pipe_workers.items))
+            {
+                const startup_deadline =
+                    currentMs(hooks) + worker_start_budget_ms;
+                while (!pipeWorkersStarted(pipe_workers.items)) {
+                    if (shouldTerminate(control)) return .cancelled;
+
+                    var startup_handles: [max_wait_handles]Handle = undefined;
+                    var startup_workers: [max_wait_handles]?usize =
+                        @splat(null);
+                    var startup_count: usize = 0;
+                    if (cancel_handle) |cancel| {
+                        startup_handles[0] = cancel;
+                        startup_count = 1;
+                    }
+                    for (pipe_workers.items, 0..) |entry, entry_index| {
+                        const thread = entry.thread orelse continue;
+                        startup_workers[startup_count] = entry_index;
+                        startup_handles[startup_count] = thread.getHandle();
+                        startup_count += 1;
+                    }
+                    const non_worker_handles: usize =
+                        if (cancel_handle == null) 0 else 1;
+                    if (startup_count == non_worker_handles) break;
+
+                    const now = currentMs(hooks);
+                    if (now >= startup_deadline) return .timed_out;
+                    const startup_result = waitHandles(
+                        hooks,
+                        startup_handles[0..startup_count],
+                        @min(
+                            polling_slice_ms,
+                            @as(windows.DWORD, @intCast(startup_deadline - now)),
+                        ),
+                    );
+                    if (startup_result == wait_timeout) continue;
+                    if (startup_result == wait_failed) return .failed;
+                    const signaled_index: usize =
+                        @intCast(startup_result - wait_object_0);
+                    if (cancel_handle != null and signaled_index == 0)
+                        return .cancelled;
+                    const entry_index =
+                        startup_workers[signaled_index] orelse return .failed;
+                    joinPipeWorker(&pipe_workers.items[entry_index], inputs);
+                }
+                for (inputs) |input| {
+                    if (!input.pipe) continue;
+                    switch (input.status) {
+                        .ready, .hangup, .bad_handle, .io_error => any_ready = true,
+                        .pending => {},
+                    }
+                }
+            }
+
             const grace_deadline = currentMs(hooks) + polling_slice_ms;
             while (true) {
+                if (!any_ready and shouldTerminate(control))
+                    return .cancelled;
                 var grace_handles: [max_wait_handles]Handle = undefined;
                 var grace_workers: [max_wait_handles]?usize = @splat(null);
                 var grace_count: usize = 0;
@@ -734,10 +866,11 @@ fn waitForReadinessWithHooks(
             }
             return if (any_ready) .ready else .timed_out;
         }
+        if (shouldTerminate(control)) return .cancelled;
 
         var wait_ms = remainingTimeout(start_ms, currentMs(hooks), timeout_ms) orelse
             return .timed_out;
-        if (needs_bounded_poll or overflow)
+        if (needs_bounded_poll or overflow or control != null)
             wait_ms = @min(wait_ms, polling_slice_ms);
 
         if (handle_count == 0) {
@@ -832,21 +965,42 @@ pub fn readCancellable(
     handle: Handle,
     buffer: []u8,
 ) ReadError!usize {
+    return readCancellableWithControl(
+        allocator,
+        cancel_handle_opaque,
+        handle,
+        buffer,
+        null,
+    );
+}
+
+pub fn readCancellableWithControl(
+    allocator: std.mem.Allocator,
+    cancel_handle_opaque: ?*anyopaque,
+    handle: Handle,
+    buffer: []u8,
+    control: ?WaitControl,
+) ReadError!usize {
     if (!is_windows) unreachable;
     if (buffer.len == 0) return 0;
     if (buffer.len > std.math.maxInt(windows.DWORD)) return error.IoError;
 
-    const cancel_handle: Handle = @ptrCast(cancel_handle_opaque);
+    const cancel_handle: ?Handle = if (cancel_handle_opaque) |raw|
+        @ptrCast(raw)
+    else
+        null;
     const is_pipe = api.GetFileType(handle) == file_type_pipe;
 
-    while (true) {
+    read_attempt: while (true) {
         if (is_pipe) {
             var inputs = [_]ReadInput{.{ .handle = handle }};
-            switch (waitForReadiness(
+            switch (waitForReadinessInternal(
                 allocator,
                 cancel_handle_opaque,
                 &inputs,
                 -1,
+                control,
+                null,
             )) {
                 .cancelled => return error.Cancelled,
                 .failed, .timed_out => return error.WaitFailed,
@@ -864,23 +1018,44 @@ pub fn readCancellable(
         var thread = std.Thread.spawn(.{}, ReadJob.run, .{&job}) catch
             return error.ThreadSpawnFailed;
         const thread_handle: Handle = thread.getHandle();
-        var handles = [_]Handle{ cancel_handle, thread_handle };
-
-        const result = api.WaitForMultipleObjects(handles.len, &handles, .FALSE, infinite);
-        if (result == wait_object_0 + 1) {
-            const nread = finishRead(thread, &job) catch |err| switch (err) {
-                error.WouldBlock => continue,
-                else => return err,
-            };
-            return nread;
+        var handles: [2]Handle = undefined;
+        var handle_count: usize = 1;
+        var thread_index: usize = 0;
+        handles[0] = thread_handle;
+        if (cancel_handle) |cancel| {
+            handles[0] = cancel;
+            handles[1] = thread_handle;
+            handle_count = 2;
+            thread_index = 1;
         }
-        if (result == wait_object_0) {
+
+        while (true) {
+            if (shouldTerminate(control)) {
+                cancelSynchronousWorker(thread);
+                return error.Cancelled;
+            }
+            const result = api.WaitForMultipleObjects(
+                @intCast(handle_count),
+                &handles,
+                .FALSE,
+                if (control == null) infinite else polling_slice_ms,
+            );
+            if (result == wait_object_0 + thread_index) {
+                const nread = finishRead(thread, &job) catch |err| switch (err) {
+                    error.WouldBlock => continue :read_attempt,
+                    else => return err,
+                };
+                return nread;
+            }
+            if (cancel_handle != null and result == wait_object_0) {
+                cancelSynchronousWorker(thread);
+                return error.Cancelled;
+            }
+            if (result == wait_timeout) continue;
+
             cancelSynchronousWorker(thread);
-            return error.Cancelled;
+            return error.WaitFailed;
         }
-
-        cancelSynchronousWorker(thread);
-        return error.WaitFailed;
     }
 }
 
@@ -1011,6 +1186,69 @@ test "Windows poll review: incomplete cooked input is probed at a bounded rate" 
     try std.testing.expectEqual(@as(windows.DWORD, polling_slice_ms), fake.max_wait_ms);
 }
 
+test "Windows poll: termination control is checked in bounded waits" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const Control = struct {
+        fn terminating(raw: *const anyopaque) bool {
+            const fake: *const FakeWait = @ptrCast(@alignCast(raw));
+            return fake.now_ms >= 25;
+        }
+    };
+    var fake = FakeWait{};
+    var inputs: [0]ReadInput = .{};
+    try std.testing.expectEqual(
+        WaitResult.cancelled,
+        waitForReadinessInternal(
+            std.testing.allocator,
+            null,
+            &inputs,
+            1000,
+            .{
+                .context = &fake,
+                .should_terminate = Control.terminating,
+            },
+            fake.hooks(),
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 3), fake.sleep_count);
+    try std.testing.expectEqual(
+        @as(windows.DWORD, polling_slice_ms),
+        fake.max_wait_ms,
+    );
+}
+
+test "Windows poll: completed readiness keeps its result ordering" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const Control = struct {
+        fn terminating(raw: *const anyopaque) bool {
+            const fake: *const FakeWait = @ptrCast(@alignCast(raw));
+            return fake.now_ms >= polling_slice_ms;
+        }
+    };
+    var inputs = [_]ReadInput{.{ .handle = @ptrFromInt(1) }};
+    var fake = FakeWait{
+        .ready_handle = inputs[0].handle,
+        .ready_after_probe = 2,
+    };
+    try std.testing.expectEqual(
+        WaitResult.ready,
+        waitForReadinessInternal(
+            std.testing.allocator,
+            null,
+            &inputs,
+            1000,
+            .{
+                .context = &fake,
+                .should_terminate = Control.terminating,
+            },
+            fake.hooks(),
+        ),
+    );
+    try std.testing.expectEqual(InputStatus.ready, inputs[0].status);
+}
+
 test "Windows poll review: more than 64 console handles stay bounded and complete" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     var inputs: [70]ReadInput = undefined;
@@ -1100,6 +1338,33 @@ test "Windows poll rereview: idle pipe wait uses one persistent worker" {
     );
     const elapsed = api.GetTickCount64() - started;
     try std.testing.expect(elapsed < 250);
+}
+
+test "Windows poll: timeout zero waits for the pipe worker to start" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var read = windows.INVALID_HANDLE_VALUE;
+    var write = windows.INVALID_HANDLE_VALUE;
+    if (!api.CreatePipe(&read, &write, null, 0).toBool())
+        return error.TestUnexpectedResult;
+    defer windows.CloseHandle(read);
+    defer windows.CloseHandle(write);
+
+    var written: windows.DWORD = 0;
+    const byte = "x";
+    try std.testing.expect(
+        api.WriteFile(write, byte.ptr, 1, &written, null).toBool(),
+    );
+
+    setPipeWorkerStartDelayForTesting(50);
+    defer setPipeWorkerStartDelayForTesting(0);
+    var inputs = [_]ReadInput{.{ .handle = read }};
+    try std.testing.expectEqual(
+        WaitResult.ready,
+        waitForReadiness(std.testing.allocator, null, &inputs, 0),
+    );
+    try std.testing.expectEqual(InputStatus.ready, inputs[0].status);
+    try std.testing.expectEqual(@as(u64, 1), inputs[0].nbytes);
 }
 
 test "Windows poll review 983: blocked pipe cannot hide a ready peer" {
