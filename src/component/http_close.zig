@@ -33,7 +33,7 @@ pub fn close(io: std.Io, stream: std.Io.net.Stream, unread: bool, limits: Limits
 }
 
 /// Whether bytes or the end of the client are there to read now.
-fn waiting(fd: std.posix.fd_t) bool {
+pub fn waiting(fd: std.posix.fd_t) bool {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
     return (std.posix.poll(&fds, 0) catch return true) != 0;
 }

@@ -321,3 +321,145 @@ fn serveAndEnd(fixture: *Fixture, accepted: std.Io.net.Stream) void {
     _ = adapter_mod.serveOneHttpConnectionP3(&fixture.adapter, fixture.inst, handler_name, accepted, null);
     accepted.shutdown(std.testing.io, .send) catch {};
 }
+
+/// `wamr serve` in a thread, until it has answered `max_requests`.
+const Serving = struct {
+    arena: std.heap.ArenaAllocator,
+    component: wamr.component_types.Component,
+    adapter: adapter_mod.WasiCliAdapter,
+    options: adapter_mod.ServeHttpOptions,
+    result: anyerror!void = {},
+    thread: std.Thread,
+
+    fn start(self: *Serving, wasm: []const u8, max_requests: usize, mode: wamr.http_poller.Mode) !void {
+        const io = std.testing.io;
+        self.arena = .init(std.testing.allocator);
+        errdefer self.arena.deinit();
+        self.component = try wamr.component_loader.load(wasm, self.arena.allocator());
+        var any: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        var probe = try std.Io.net.IpAddress.listen(&any, io, .{});
+        const address = probe.socket.address;
+        probe.deinit(io);
+        self.adapter = .init(std.testing.allocator);
+        self.options = .{ .listen_address = address, .max_requests = max_requests, .connection_mode = mode };
+        self.result = {};
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *Serving) void {
+        self.result = adapter_mod.serveLoadedHttpComponent(&self.component, self.arena.allocator(), &self.adapter, self.options, .{});
+    }
+
+    fn finish(self: *Serving) !void {
+        self.thread.join();
+        self.adapter.deinit();
+        self.arena.deinit();
+        try self.result;
+    }
+
+    fn connect(self: *const Serving) !std.Io.net.Stream {
+        const io = std.testing.io;
+        for (0..500) |_| {
+            return self.options.listen_address.connect(io, .{ .mode = .stream }) catch {
+                try io.sleep(.fromMilliseconds(10), .awake);
+                continue;
+            };
+        }
+        return error.ServerNotListening;
+    }
+};
+
+fn sendAll(stream: std.Io.net.Stream, bytes: []const u8) !void {
+    var writer = stream.writer(std.testing.io, &.{});
+    try writer.interface.writeAll(bytes);
+}
+
+/// Read one answer, framed by its length or by chunks, from `stream` into `buffer`.
+fn readAnswer(stream: std.Io.net.Stream, buffer: []u8, have: *usize) ![]const u8 {
+    while (true) {
+        if (std.mem.indexOf(u8, buffer[0..have.*], "\r\n\r\n")) |head_end| {
+            const head = buffer[0..head_end];
+            const end: ?usize = if (std.mem.indexOf(u8, head, "Transfer-Encoding: chunked") != null)
+                if (std.mem.indexOfPos(u8, buffer[0..have.*], head_end, "\r\n0\r\n\r\n")) |at| at + 7 else null
+            else if (std.mem.indexOf(u8, head, "Content-Length: ")) |at| length: {
+                const digits = head[at + "Content-Length: ".len ..];
+                const length = try std.fmt.parseInt(usize, digits[0 .. std.mem.indexOfScalar(u8, digits, '\r') orelse digits.len], 10);
+                break :length if (have.* >= head_end + 4 + length) head_end + 4 + length else null;
+            } else head_end + 4;
+            if (end) |e| {
+                const status = buffer[0..@min(e, 12)];
+                std.mem.copyForwards(u8, buffer[0 .. have.* - e], buffer[e..have.*]);
+                have.* -= e;
+                return status;
+            }
+        }
+        var dests = [_][]u8{buffer[have.*..]};
+        const n = try wamr.net_io.read(std.testing.io, stream.socket.handle, &dests);
+        if (n == 0) return error.EndOfStream;
+        have.* += n;
+    }
+}
+
+fn keepAliveRequests(serving: *const Serving, count: usize, result: *anyerror!void) void {
+    result.* = keepAliveRequestsInner(serving, count);
+}
+
+fn keepAliveRequestsInner(serving: *const Serving, count: usize) !void {
+    const stream = try serving.connect();
+    defer stream.close(std.testing.io);
+    var buffer: [4096]u8 = undefined;
+    var have: usize = 0;
+    for (0..count) |_| {
+        try sendAll(stream, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        try std.testing.expectEqualStrings("HTTP/1.1 200", try readAnswer(stream, &buffer, &have));
+    }
+}
+
+test "the server answers keep-alive clients while others idle, send half a request, or stop in a body" {
+    if (comptime !wamr.config.interp) return error.SkipZigTest;
+    const builtin = @import("builtin");
+    const saved = adapter_mod.http_p3_keep_alive_idle_ms;
+    adapter_mod.http_p3_keep_alive_idle_ms = 500;
+    defer adapter_mod.http_p3_keep_alive_idle_ms = saved;
+    for ([_][]const u8{ handler_wasm, @embedFile("serve_p3_body-p2") }, [_][]const u8{ "WASI 0.3", "WASI 0.2" }) |wasm, kind| {
+        for ([_]wamr.http_poller.Mode{ .poll, .threads }) |mode| {
+            if (builtin.os.tag == .windows and mode == .poll) continue;
+            errdefer std.debug.print("{s}, {s}\n", .{ kind, @tagName(mode) });
+            var serving: Serving = undefined;
+            const clients = 6;
+            const each = 20;
+            // The body that stops is one more request: it gets 408. Windows has no
+            // time limit for reads, so there it would hold the server.
+            const stops = builtin.os.tag != .windows;
+            try serving.start(wasm, clients * each + @as(usize, @intFromBool(stops)), mode);
+            const idle = try serving.connect();
+            const half = try serving.connect();
+            var waiting = true;
+            defer if (waiting) for ([_]std.Io.net.Stream{ idle, half }) |stream| stream.close(std.testing.io);
+            try sendAll(half, "GET / HTTP/1.1\r\nHost: loc");
+            const stopped = if (stops) try serving.connect() else undefined;
+            defer if (stops) stopped.close(std.testing.io);
+            if (stops) try sendAll(stopped, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nabc");
+            const start = std.Io.Clock.awake.now(std.testing.io);
+            var results: [clients]anyerror!void = @splat({});
+            var threads: [clients]std.Thread = undefined;
+            for (&threads, &results) |*thread, *result| thread.* = try std.Thread.spawn(.{}, keepAliveRequests, .{ &serving, each, result });
+            for (threads) |thread| thread.join();
+            const took = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+            for (results) |result| try result;
+            if (stops) {
+                var buffer: [512]u8 = undefined;
+                var have: usize = 0;
+                try std.testing.expectEqualStrings("HTTP/1.1 408", try readAnswer(stopped, &buffer, &have));
+            }
+            // Windows cannot wake a thread that waits in a read (`Poller.stop`).
+            if (builtin.os.tag == .windows) {
+                for ([_]std.Io.net.Stream{ idle, half }) |stream| stream.close(std.testing.io);
+                waiting = false;
+            }
+            // The server stops after the last answer, and ends the other connections.
+            try serving.finish();
+            try std.testing.expect(took < 5 * std.time.ns_per_s);
+        }
+    }
+}

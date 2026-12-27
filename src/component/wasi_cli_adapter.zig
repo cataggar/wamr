@@ -985,6 +985,15 @@ fn decodeHttpTrailerPayload(payload: []const u8, allocator: Allocator) DecodedHt
 
 const streams = @import("../wasi/preview2/streams.zig");
 const http_close = @import("http_close.zig");
+const http_shutdown = @import("http_shutdown.zig");
+const http_serve = @import("http_serve.zig");
+pub const Waker = @import("waker.zig").Waker;
+pub const blockHttpShutdownSignals = http_shutdown.blockSignals;
+pub const serveHttpComponentBytes = http_serve.serveHttpComponentBytes;
+pub const serveLoadedHttpComponent = http_serve.serveLoadedHttpComponent;
+pub const serveOneHttpConnection = http_serve.serveOneHttpConnection;
+pub const serveOneHttpConnectionWithTls = http_serve.serveOneHttpConnectionWithTls;
+pub const serveOneHttpConnectionP3 = http_serve.serveOneHttpConnectionP3;
 const job_threads = @import("job_threads.zig");
 const fd_io = @import("../wasi/fd_io.zig");
 const stream_error = @import("stream_error.zig");
@@ -1821,161 +1830,6 @@ pub const PendingHttpFetchShared = struct {
     /// wasmtime's "sleep on the socket" CPU profile. `null` for direct
     /// unit-test constructions / Windows (where the poll path is disabled).
     waker: ?Waker = null,
-};
-
-/// `wamr serve` graceful-shutdown state (#918). Set by the async-signal-safe
-/// SIGINT/SIGTERM handler and observed by the accept loop in
-/// `serveLoadedHttpComponent`. `http_shutdown_requested` is the source of
-/// truth; `http_shutdown_wake_fd` is the write end of a self-pipe the
-/// handler pokes to wake a `poll()` parked on the listener. Process-global
-/// because a process serves at most one long-lived listener at a time; the
-/// finite-`max_requests` unit-test path never installs the handler, so it
-/// leaves these untouched.
-var http_shutdown_requested: std.atomic.Value(bool) = .init(false);
-var http_shutdown_wake_fd: std.atomic.Value(i32) = .init(-1);
-
-/// The self-pipe waker the accept loop parks on and the signal handler
-/// pokes. Owned by the arm/disarm pair below; the loop borrows its
-/// `read_fd`. Process-global for the same single-listener reason as the
-/// flag above. Only touched on the main (control-flow) path — never
-/// inside the signal handler, which reads `http_shutdown_wake_fd` instead.
-var http_shutdown_waker: ?Waker = null;
-var http_shutdown_armed: bool = false;
-
-/// Block SIGINT/SIGTERM on the calling (main) thread. Call this as early
-/// as possible — *before* the multi-second component decode + JIT compile
-/// — so a signal that races startup is held **pending** instead of being
-/// lost. A blocked signal becomes pending even when its disposition is
-/// `SIG_IGN` (the accept loop's process inherits `SIG_IGN` for SIGINT from
-/// a background shell, and Zig's startup momentarily resets the
-/// disposition via a `system(3)`-style helper); `armHttpShutdown` later
-/// installs the real handler and unblocks, at which point the pending
-/// signal is delivered to it. This is what makes the task's
-/// `sleep 1; kill -INT` startup-race reproduction exit cleanly (#918).
-/// A no-op on Windows (the `switch` keeps the POSIX arm out of the
-/// Windows build).
-pub fn blockHttpShutdownSignals() void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        else => setHttpShutdownSignalMask(std.posix.SIG.BLOCK),
-    }
-}
-
-/// Unblock SIGINT/SIGTERM on the calling thread, delivering any instance
-/// that went pending while blocked. Called by `armHttpShutdown` *after*
-/// the handler is installed so a startup-race signal fires into the
-/// handler rather than the (possibly `SIG_IGN`) startup disposition.
-fn unblockHttpShutdownSignals() void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        else => setHttpShutdownSignalMask(std.posix.SIG.UNBLOCK),
-    }
-}
-
-fn setHttpShutdownSignalMask(how: u32) void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        else => {
-            var set = std.posix.sigemptyset();
-            std.posix.sigaddset(&set, std.posix.SIG.INT);
-            std.posix.sigaddset(&set, std.posix.SIG.TERM);
-            std.posix.sigprocmask(how, &set, null);
-        },
-    }
-}
-
-/// Arm the portable `wamr serve` SIGINT/SIGTERM graceful-shutdown path.
-/// Creates the self-pipe waker, publishes its write end for the handler,
-/// installs the async-signal-safe handler, and finally unblocks the
-/// signals (see `blockHttpShutdownSignals`). Call this *late* — right
-/// before entering the accept loop, once all of startup's signal
-/// manipulation is done — so the handler installed here survives to
-/// service the shutdown. Idempotent and a no-op on Windows; pair with
-/// `disarmHttpShutdown` on teardown.
-pub fn armHttpShutdown() void {
-    if (comptime builtin.os.tag == .windows) return;
-    if (http_shutdown_armed) return;
-    http_shutdown_armed = true;
-    http_shutdown_requested.store(false, .release);
-    http_shutdown_waker = Waker.init() catch null;
-    if (http_shutdown_waker) |w| http_shutdown_wake_fd.store(w.write_fd, .release);
-    installHttpShutdownHandler();
-    // Deliver any SIGINT/SIGTERM that went pending during startup now that
-    // the real handler is in place.
-    unblockHttpShutdownSignals();
-}
-
-/// Tear down the shutdown waker installed by `armHttpShutdown`. Stops
-/// publishing the write fd before closing it so a late signal can't write
-/// into a closed / reused descriptor. Idempotent; no-op on Windows.
-pub fn disarmHttpShutdown() void {
-    if (comptime builtin.os.tag == .windows) return;
-    http_shutdown_wake_fd.store(-1, .release);
-    if (http_shutdown_waker) |*w| w.deinit();
-    http_shutdown_waker = null;
-    http_shutdown_armed = false;
-}
-
-/// Cross-platform self-pipe waker (#833). A worker thread that settles a
-/// future without owning a pollable fd (outbound HTTP, future-trailers)
-/// uses this so the host's `std.posix.poll`-based block/poll loop has a
-/// real fd to sleep on: `signal()` writes one byte from the worker and
-/// `poll()` on `read_fd` then returns. Exactly one byte is written per
-/// fetch (one worker per pipe), and the host never reads the byte — it
-/// closes both ends via `deinit()` once the settled future is observed —
-/// so the pipe buffer never fills and the blocking `write` never stalls.
-///
-/// Unsupported on Windows — the host poll path (`waitForBackendEvents`) is
-/// already a no-op there, so the pre-existing Windows busy-wait is out of
-/// scope for this fix.
-pub const Waker = struct {
-    read_fd: std.posix.fd_t,
-    write_fd: std.posix.fd_t,
-
-    pub fn init() !Waker {
-        if (comptime builtin.os.tag == .windows) return error.Unsupported;
-        var fds: [2]std.posix.fd_t = undefined;
-        switch (std.posix.errno(std.posix.system.pipe(&fds))) {
-            .SUCCESS => {},
-            else => return error.Unsupported,
-        }
-        // Best-effort close-on-exec so the pipe ends don't leak into any
-        // child the host process spawns (mirrors the socket-create path).
-        setCloexec(fds[0]);
-        setCloexec(fds[1]);
-        return .{ .read_fd = fds[0], .write_fd = fds[1] };
-    }
-
-    fn setCloexec(fd: std.posix.fd_t) void {
-        if (comptime builtin.os.tag == .windows) return;
-        while (true) switch (std.posix.errno(std.posix.system.fcntl(
-            fd,
-            std.posix.F.SETFD,
-            @as(usize, std.posix.FD_CLOEXEC),
-        ))) {
-            .INTR => continue,
-            else => break,
-        };
-    }
-
-    /// Wake any `poll()` parked on `read_fd`. Called from the worker
-    /// thread after `done.store(.release)`.
-    pub fn signal(self: Waker) void {
-        if (comptime builtin.os.tag == .windows) return;
-        const byte = [_]u8{1};
-        while (true) switch (std.posix.errno(std.posix.system.write(self.write_fd, &byte, 1))) {
-            .INTR => continue,
-            else => break,
-        };
-    }
-
-    pub fn deinit(self: *Waker) void {
-        if (comptime builtin.os.tag == .windows) return;
-        _ = std.posix.system.close(self.read_fd);
-        _ = std.posix.system.close(self.write_fd);
-        self.read_fd = -1;
-        self.write_fd = -1;
-    }
 };
 
 /// One in-flight outbound HTTP fetch driven by a dedicated worker
@@ -5153,7 +5007,7 @@ const http_live_response_wait_ns: i64 = 10 * std.time.ns_per_ms;
 ///
 /// `waitAndJoin`'s stall budget needs a *byte-granular* liveness signal
 /// for the socket. `transmitted_bytes` only advances once a whole
-/// `writeBodyChunk` (up to `http_live_response_buffer_bytes`) has been
+/// body chunk (up to `http_live_response_buffer_bytes`) has been
 /// accepted, so a client that reads slower than one 64 KiB chunk per
 /// budget would be truncated even though it is making steady progress.
 /// Splitting each wire write into slices this size and counting every
@@ -5208,7 +5062,7 @@ const HttpTrailerState = enum {
     failed,
 };
 
-const HttpConnectionInterrupt = struct {
+pub const HttpConnectionInterrupt = struct {
     context: ?*anyopaque,
     callback: *const fn (?*anyopaque) void,
 
@@ -5730,7 +5584,7 @@ const InboundHttpResponseSession = struct {
     ) bool {
         var offset: usize = 0;
         while (offset < bytes.len) {
-            if (http_shutdown_requested.load(.acquire)) {
+            if (http_shutdown.requested.load(.acquire)) {
                 self.cancelForShutdown();
                 self.propagateTerminalToGuest();
                 return false;
@@ -6267,6 +6121,8 @@ const InboundHttpResponseSession = struct {
             .zero => 0,
             .forbidden => null,
         };
+        const connection_reusable = semantics.connection_reusable and
+            !(unknown_length and self.http_10);
         if (use_chunked) {
             try head.appendSlice(
                 self.allocator,
@@ -6281,7 +6137,10 @@ const InboundHttpResponseSession = struct {
         }
         try head.appendSlice(
             self.allocator,
-            "Connection: close\r\n\r\n",
+            if (self.keep_alive and connection_reusable)
+                "Connection: keep-alive\r\n\r\n"
+            else
+                "Connection: close\r\n\r\n",
         );
 
         const owned_head = try head.toOwnedSlice(self.allocator);
@@ -6299,6 +6158,7 @@ const InboundHttpResponseSession = struct {
             return error.ResponseBodySize;
         }
         self.p2_mode = true;
+        self.response_connection_reusable = connection_reusable;
         self.response_handle = response_handle;
         self.p2_body_handle = body_handle;
         self.head_bytes = owned_head;
@@ -7032,19 +6892,29 @@ const InboundHttpResponseSession = struct {
         }
     }
 
-    fn writeBodyChunk(
-        self: *InboundHttpResponseSession,
-        bytes: []const u8,
-    ) !void {
-        if (!self.use_chunked) {
-            try self.writeWire(bytes);
-            return;
+    /// Room in front of the body bytes of a `writerMain` frame, for the head
+    /// and the size line of a chunk.
+    const frame_room = 4096;
+
+    /// The `count` body bytes at `frame[frame_room..]`, framed as a chunk if
+    /// the body is chunked, and after `head` if it fits: what leaves in one
+    /// write, so that a small response does not wait for Nagle's algorithm.
+    fn framed(self: *InboundHttpResponseSession, frame: []u8, count: usize, head: ?[]const u8) []const u8 {
+        var from: usize = frame_room;
+        var to = frame_room + count;
+        if (self.use_chunked) {
+            var size_buf: [16]u8 = undefined;
+            const size_line = std.fmt.bufPrint(&size_buf, "{x}\r\n", .{count}) catch unreachable;
+            from -= size_line.len;
+            @memcpy(frame[from..][0..size_line.len], size_line);
+            @memcpy(frame[to..][0..2], "\r\n");
+            to += 2;
         }
-        var size_buf: [32]u8 = undefined;
-        const size_line = try std.fmt.bufPrint(&size_buf, "{x}\r\n", .{bytes.len});
-        try self.writeWire(size_line);
-        try self.writeWire(bytes);
-        try self.writeWire("\r\n");
+        if (head) |bytes| {
+            from -= bytes.len;
+            @memcpy(frame[from..][0..bytes.len], bytes);
+        }
+        return frame[from..to];
     }
 
     fn failWrite(
@@ -7060,7 +6930,8 @@ const InboundHttpResponseSession = struct {
     }
 
     fn writerMain(self: *InboundHttpResponseSession) void {
-        var chunk: [http_live_response_buffer_bytes]u8 = undefined;
+        var frame: [frame_room + http_live_response_buffer_bytes + 2]u8 = undefined;
+        const chunk = frame[frame_room..][0..http_live_response_buffer_bytes];
         var head_written = false;
 
         while (self.currentTerminal() == .running) {
@@ -7078,10 +6949,21 @@ const InboundHttpResponseSession = struct {
                 const observed = self.data_epoch.load(.acquire);
                 self.mutex.unlock();
                 if (head) |bytes| {
-                    self.writeWire(bytes) catch |err| {
-                        self.failWrite(err);
-                        return;
-                    };
+                    const count = if (bytes.len + 16 <= frame_room) self.dequeue(chunk) else 0;
+                    if (count == 0) {
+                        self.writeWire(bytes) catch |err| {
+                            self.failWrite(err);
+                            return;
+                        };
+                    } else {
+                        self.writeWire(self.framed(&frame, count, bytes)) catch |err| {
+                            self.failWrite(err);
+                            return;
+                        };
+                        self.mutex.lock();
+                        self.transmitted_bytes += count;
+                        self.mutex.unlock();
+                    }
                     self.output_started.store(true, .release);
                     head_written = true;
                     continue;
@@ -7090,9 +6972,9 @@ const InboundHttpResponseSession = struct {
                 continue;
             }
 
-            const count = self.dequeue(&chunk);
+            const count = self.dequeue(chunk);
             if (count > 0) {
-                self.writeBodyChunk(chunk[0..count]) catch |err| {
+                self.writeWire(self.framed(&frame, count, null)) catch |err| {
                     self.failWrite(err);
                     return;
                 };
@@ -7111,17 +6993,17 @@ const InboundHttpResponseSession = struct {
             self.mutex.unlock();
             if (finished and trailers_ready) {
                 if (self.use_chunked) {
-                    self.writeWire("0\r\n") catch |err| {
+                    const trailer_bytes = trailers orelse "";
+                    const last = if (trailer_bytes.len + 5 <= frame.len) last: {
+                        @memcpy(frame[0..3], "0\r\n");
+                        @memcpy(frame[3..][0..trailer_bytes.len], trailer_bytes);
+                        @memcpy(frame[3 + trailer_bytes.len ..][0..2], "\r\n");
+                        break :last frame[0 .. trailer_bytes.len + 5];
+                    } else null;
+                    if (last) |bytes| self.writeWire(bytes) catch |err| {
                         self.failWrite(err);
                         return;
-                    };
-                    if (trailers) |bytes| {
-                        self.writeWire(bytes) catch |err| {
-                            self.failWrite(err);
-                            return;
-                        };
-                    }
-                    self.writeWire("\r\n") catch |err| {
+                    } else for ([_][]const u8{ "0\r\n", trailer_bytes, "\r\n" }) |bytes| self.writeWire(bytes) catch |err| {
                         self.failWrite(err);
                         return;
                     };
@@ -7205,7 +7087,7 @@ const InboundHttpResponseSession = struct {
         var progress = self.completionProgress();
         var deadline = httpLiveMonotonicNs() +| self.completion_timeout_ns;
         while (self.currentTerminal() == .running) {
-            if (http_shutdown_requested.load(.acquire) or
+            if (http_shutdown.requested.load(.acquire) or
                 self.adapter.isSandboxCancelled() or
                 self.ci.isSandboxCancelled())
             {
@@ -7310,7 +7192,7 @@ const InboundHttpResponseSession = struct {
     }
 
     fn driveGuestEvents(self: *InboundHttpResponseSession) bool {
-        if (http_shutdown_requested.load(.acquire)) {
+        if (http_shutdown.requested.load(.acquire)) {
             self.cancelForShutdown();
         }
         if (!self.p2_mode) {
@@ -23435,7 +23317,7 @@ pub const WasiCliAdapter = struct {
         for (handles) |handle| _ = table.remove(handle);
     }
 
-    fn cleanupHttpResources(self: *WasiCliAdapter) void {
+    pub fn cleanupHttpResources(self: *WasiCliAdapter) void {
         const outgoing_body_handles = self.http_outgoing_bodies.snapshotHandles(self.allocator) catch
             @panic("failed to snapshot outgoing-body handles");
         defer self.allocator.free(outgoing_body_handles);
@@ -26157,6 +26039,10 @@ pub const WasiCliAdapter = struct {
         request_read: bool = false,
         /// The last request was HTTP/1.0, whose client cannot read a chunked body.
         http_10: bool = false,
+        /// The last request lets the connection carry another one.
+        keep_alive: bool = false,
+        /// The start of the connection was checked for the HTTP/2 preface.
+        preface_checked: bool = false,
 
         fn deinit(self: *BufferedLineReader) void {
             self.buf.deinit(self.allocator);
@@ -26164,7 +26050,7 @@ pub const WasiCliAdapter = struct {
 
         /// Whether the client sent more than the server read: a request that is not
         /// read to its end, or bytes after it.
-        fn unread(self: *const BufferedLineReader) bool {
+        pub fn unread(self: *const BufferedLineReader) bool {
             return (self.any_bytes_consumed and !self.request_read) or self.buf.items.len > self.pos;
         }
 
@@ -26394,10 +26280,16 @@ pub const WasiCliAdapter = struct {
 
         var tmp: [4096]u8 = undefined;
         while (header_end == null) {
+            // Before the first byte of a request, an end or a timeout ends an idle connection.
             const n = switch (reader.stream.read(&tmp)) {
                 .ok => |count| count,
-                .closed => return error.HttpBadRequest,
-                .err => return error.IoError,
+                .closed => return if (bytes.items.len == 0) error.HttpConnectionIdleClose else error.HttpBadRequest,
+                .err => return if (reader.stream.cause != error.ConnectionTimedOut)
+                    error.IoError
+                else if (bytes.items.len == 0)
+                    error.HttpConnectionIdleClose
+                else
+                    error.HttpRequestTimeout,
             };
             try bytes.appendSlice(self.allocator, tmp[0..n]);
             if (request_method.* == null) {
@@ -26418,7 +26310,9 @@ pub const WasiCliAdapter = struct {
         }
 
         const end = header_end.?;
-        const body_len = switch ((try httpRequestHeaderInfoFromBlock(bytes.items[0..end])).body_kind) {
+        const info = try httpRequestHeaderInfoFromBlock(bytes.items[0..end]);
+        reader.keep_alive = info.keep_alive;
+        const body_len = switch (info.body_kind) {
             .none => 0,
             .content_length => |n| n,
             .chunked => {
@@ -26440,7 +26334,7 @@ pub const WasiCliAdapter = struct {
             const n = switch (reader.stream.read(&tmp)) {
                 .ok => |count| count,
                 .closed => return error.HttpBadRequest,
-                .err => return error.IoError,
+                .err => return if (reader.stream.cause == error.ConnectionTimedOut) error.HttpRequestTimeout else error.IoError,
             };
             try bytes.appendSlice(self.allocator, tmp[0..n]);
             if (bytes.items.len > total_len) break;
@@ -27154,7 +27048,7 @@ pub const WasiCliAdapter = struct {
     fn p3FallbackSettlementCancelled(
         cancellation_ticket: *const P3FallbackCancellationTicket,
     ) bool {
-        if (http_shutdown_requested.load(.acquire)) return true;
+        if (http_shutdown.requested.load(.acquire)) return true;
         return cancellation_ticket.isCancelled();
     }
 
@@ -29361,7 +29255,7 @@ pub const WasiCliAdapter = struct {
                 self.allocator,
             )) {
                 .pending => {
-                    if (http_shutdown_requested.load(.acquire) or
+                    if (http_shutdown.requested.load(.acquire) or
                         cancellation_ticket.isCancelled() or
                         self.isSandboxCancelled() or
                         ci.isSandboxCancelled())
@@ -29539,7 +29433,7 @@ pub const WasiCliAdapter = struct {
     }
 
     /// `unread` tells at the end whether the client sent more than was read.
-    fn serveOneHttpConnectionP3StreamInterruptible(
+    pub fn serveOneHttpConnectionP3StreamInterruptible(
         self: *WasiCliAdapter,
         ci: *ComponentInstance,
         handler_name: []const u8,
@@ -29553,211 +29447,239 @@ pub const WasiCliAdapter = struct {
         defer if (unread) |out| {
             out.* = reader.unread();
         };
+        while (self.serveHttpTurn(ci, handler_name, true, &reader, output, interrupt)) reader.compact();
+    }
 
-        const is_h2 = reader.detectHttp2Preface() catch |err| {
-            if (err == error.HttpConnectionIdleClose) return;
-            if (err == error.Http2PrefaceError) {
-                self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
-                return;
-            }
-            self.writeHttpSimpleResponseForMethod(
-                output,
-                statusForRequestReadError(err),
-                "bad request\n",
-                .other,
-            ) catch {};
-            return;
-        };
-        if (is_h2) {
-            self.serveHttp2Connection(ci, handler_name, &reader, output, true, interrupt);
-            return;
-        }
-
-        while (true) {
-            var request_method: ?HttpRequestMethod = null;
-            const parsed = self.readIncomingRequestP3FromBufferedReaderWithMethod(
-                ci,
-                &reader,
-                &request_method,
-            ) catch |err| {
-                if (err == error.HttpConnectionIdleClose) {
-                    // Client closed cleanly between requests — no
-                    // response, just exit.
-                    return;
+    /// Serve the next request from `reader`, with a WASI 0.3 handler if `p3`; or the
+    /// whole connection when it starts with the HTTP/2 preface. Whether the connection
+    /// may carry another request.
+    pub fn serveHttpTurn(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        handler_name: []const u8,
+        p3: bool,
+        reader: *BufferedLineReader,
+        output: *streams.OutputStream,
+        interrupt: ?HttpConnectionInterrupt,
+    ) bool {
+        defer if (!p3) self.cleanupHttpResources();
+        if (!reader.preface_checked) {
+            reader.preface_checked = true;
+            const is_h2 = reader.detectHttp2Preface() catch |err| {
+                if (err == error.HttpConnectionIdleClose) return false;
+                if (err == error.Http2PrefaceError) {
+                    self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
+                    return false;
                 }
                 self.writeHttpSimpleResponseForMethod(
                     output,
                     statusForRequestReadError(err),
                     "bad request\n",
-                    request_method orelse .other,
+                    .other,
                 ) catch {};
-                return;
+                return false;
             };
-
-            const live_response: ?*InboundHttpResponseSession = live: {
-                const session = InboundHttpResponseSession.create(
-                    self.allocator,
-                    self,
-                    ci,
-                    output,
-                    parsed.keep_alive,
-                    parsed.request_method,
-                    interrupt,
-                    null,
-                ) catch break :live null;
-                session.http_10 = reader.http_10;
-                session.start() catch {
-                    session.destroy();
-                    break :live null;
-                };
-                break :live session;
-            };
-            var fallback_ticket = P3FallbackCancellationTicket.inert(
-                ci.allocAsyncHandle(),
-            );
-            defer fallback_ticket.release(ci);
-
-            var sb_scope: HttpRequestSandboxScope = undefined;
-            sb_scope.enter(self, ci) catch {
-                if (live_response) |session| {
-                    session.handlerFailed();
-                    session.waitAndJoin();
-                    session.destroy();
-                }
-                self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", parsed.request_method) catch {};
-                self.cleanupHttpResourcesAllVersions();
-                return;
-            };
-            defer sb_scope.finish();
-            const outcome = self.dispatchHttpHandlerP3WithLiveResponse(
-                ci,
-                handler_name,
-                parsed.request_handle,
-                live_response,
-                &fallback_ticket,
-                self.allocator,
-            ) catch {
-                const trap_resp = sb_scope.classifyTrap(503, "service unavailable\n");
-                var output_started = false;
-                var terminal: HttpLiveTerminal = .handler_error;
-                if (live_response) |session| {
-                    session.handlerFailed();
-                    session.waitAndJoin();
-                    session.propagateTerminalToGuest();
-                    output_started = session.hasOutputStarted();
-                    terminal = session.currentTerminal();
-                    session.destroy();
-                }
-                if (!output_started and terminal != .client_disconnected and
-                    terminal != .shutdown)
-                {
-                    self.writeHttpSimpleResponseForMethod(
-                        output,
-                        trap_resp.status,
-                        trap_resp.body,
-                        parsed.request_method,
-                    ) catch {};
-                }
-                cancelAllPendingAsyncOps(self, ci, null, self.allocator);
-                self.cleanupHttpResourcesAllVersions();
-                return;
-            };
-
-            if (!outcome.is_ok) {
-                const code: u16 = httpStatusFromError(outcome.payload);
-                // Errored responses always close — the error code
-                // semantics imply the connection state is suspect.
-                var output_started = false;
-                var terminal: HttpLiveTerminal = .handler_error;
-                if (live_response) |session| {
-                    session.handlerFailed();
-                    session.waitAndJoin();
-                    session.propagateTerminalToGuest();
-                    output_started = session.hasOutputStarted();
-                    terminal = session.currentTerminal();
-                    session.destroy();
-                }
-                if (!output_started and terminal != .client_disconnected and
-                    terminal != .shutdown)
-                {
-                    self.writeHttpSimpleResponseForMethod(
-                        output,
-                        code,
-                        "handler returned error\n",
-                        parsed.request_method,
-                    ) catch {};
-                }
-                cancelAllPendingAsyncOps(self, ci, null, self.allocator);
-                self.cleanupHttpResourcesAllVersions();
-                return;
+            if (is_h2) {
+                self.serveHttp2Connection(ci, handler_name, reader, output, p3, interrupt);
+                return false;
             }
+        }
+        return if (p3)
+            self.serveNextHttpRequestP3(ci, handler_name, reader, output, interrupt)
+        else
+            self.serveNextHttpRequestP2(ci, handler_name, reader, output, interrupt);
+    }
 
-            var live_terminal: HttpLiveTerminal = .fallback;
-            var live_output_started = false;
-            var live_error_status: u16 = 500;
-            var connection_reusable = parsed.keep_alive;
+    fn serveNextHttpRequestP3(
+        self: *WasiCliAdapter,
+        ci: *ComponentInstance,
+        handler_name: []const u8,
+        reader: *BufferedLineReader,
+        output: *streams.OutputStream,
+        interrupt: ?HttpConnectionInterrupt,
+    ) bool {
+        var request_method: ?HttpRequestMethod = null;
+        const parsed = self.readIncomingRequestP3FromBufferedReaderWithMethod(
+            ci,
+            reader,
+            &request_method,
+        ) catch |err| {
+            if (err == error.HttpConnectionIdleClose) {
+                // Client closed cleanly between requests — no
+                // response, just exit.
+                return false;
+            }
+            self.writeHttpSimpleResponseForMethod(
+                output,
+                statusForRequestReadError(err),
+                "bad request\n",
+                request_method orelse .other,
+            ) catch {};
+            return false;
+        };
+
+        const live_response: ?*InboundHttpResponseSession = live: {
+            const session = InboundHttpResponseSession.create(
+                self.allocator,
+                self,
+                ci,
+                output,
+                parsed.keep_alive,
+                parsed.request_method,
+                interrupt,
+                null,
+            ) catch break :live null;
+            session.http_10 = reader.http_10;
+            session.start() catch {
+                session.destroy();
+                break :live null;
+            };
+            break :live session;
+        };
+        var fallback_ticket = P3FallbackCancellationTicket.inert(
+            ci.allocAsyncHandle(),
+        );
+        defer fallback_ticket.release(ci);
+
+        var sb_scope: HttpRequestSandboxScope = undefined;
+        sb_scope.enter(self, ci) catch {
             if (live_response) |session| {
-                session.handlerReturned(outcome.payload);
+                session.handlerFailed();
                 session.waitAndJoin();
-                session.propagateTerminalToGuest();
-                live_terminal = session.currentTerminal();
-                live_output_started = session.hasOutputStarted();
-                live_error_status = session.responseErrorStatus();
-                connection_reusable = session.canReuseConnection();
                 session.destroy();
             }
-
-            if (live_terminal == .fallback) {
-                connection_reusable =
-                    self.writeHttpResponseP3FromHandleForMethodWithTicket(
-                        output,
-                        ci,
-                        outcome.payload,
-                        parsed.keep_alive,
-                        reader.http_10,
-                        parsed.request_method,
-                        http_live_response_completion_timeout_ns,
-                        &fallback_ticket,
-                    ) catch {
-                        self.failHttpResponseTransmission(ci, outcome.payload);
-                        cancelAllPendingAsyncOps(
-                            self,
-                            ci,
-                            null,
-                            self.allocator,
-                        );
-                        self.cleanupHttpResourcesAllVersions();
-                        return;
-                    };
-                self.succeedHttpResponseTransmission(ci, outcome.payload);
-                live_terminal = .succeeded;
-            }
-
-            if (live_terminal != .succeeded) {
-                if (live_terminal == .response_error and
-                    !live_output_started)
-                {
-                    self.writeHttpSimpleResponseForMethod(
-                        output,
-                        live_error_status,
-                        "invalid response\n",
-                        parsed.request_method,
-                    ) catch {};
-                }
-                cancelAllPendingAsyncOps(self, ci, null, self.allocator);
-                self.cleanupHttpResourcesAllVersions();
-                return;
-            }
-
-            // Per-request resource tables are owned by the handler
-            // dispatch — reset them so the next round-trip starts
-            // from clean handle tables. Streams/futures registered
-            // on the component instance persist for the connection;
-            // each request allocates fresh ones.
+            self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", parsed.request_method) catch {};
             self.cleanupHttpResourcesAllVersions();
-            if (!connection_reusable) return;
-            reader.compact();
+            return false;
+        };
+        defer sb_scope.finish();
+        const outcome = self.dispatchHttpHandlerP3WithLiveResponse(
+            ci,
+            handler_name,
+            parsed.request_handle,
+            live_response,
+            &fallback_ticket,
+            self.allocator,
+        ) catch {
+            const trap_resp = sb_scope.classifyTrap(503, "service unavailable\n");
+            var output_started = false;
+            var terminal: HttpLiveTerminal = .handler_error;
+            if (live_response) |session| {
+                session.handlerFailed();
+                session.waitAndJoin();
+                session.propagateTerminalToGuest();
+                output_started = session.hasOutputStarted();
+                terminal = session.currentTerminal();
+                session.destroy();
+            }
+            if (!output_started and terminal != .client_disconnected and
+                terminal != .shutdown)
+            {
+                self.writeHttpSimpleResponseForMethod(
+                    output,
+                    trap_resp.status,
+                    trap_resp.body,
+                    parsed.request_method,
+                ) catch {};
+            }
+            cancelAllPendingAsyncOps(self, ci, null, self.allocator);
+            self.cleanupHttpResourcesAllVersions();
+            return false;
+        };
+
+        if (!outcome.is_ok) {
+            const code: u16 = httpStatusFromError(outcome.payload);
+            // Errored responses always close — the error code
+            // semantics imply the connection state is suspect.
+            var output_started = false;
+            var terminal: HttpLiveTerminal = .handler_error;
+            if (live_response) |session| {
+                session.handlerFailed();
+                session.waitAndJoin();
+                session.propagateTerminalToGuest();
+                output_started = session.hasOutputStarted();
+                terminal = session.currentTerminal();
+                session.destroy();
+            }
+            if (!output_started and terminal != .client_disconnected and
+                terminal != .shutdown)
+            {
+                self.writeHttpSimpleResponseForMethod(
+                    output,
+                    code,
+                    "handler returned error\n",
+                    parsed.request_method,
+                ) catch {};
+            }
+            cancelAllPendingAsyncOps(self, ci, null, self.allocator);
+            self.cleanupHttpResourcesAllVersions();
+            return false;
         }
+
+        var live_terminal: HttpLiveTerminal = .fallback;
+        var live_output_started = false;
+        var live_error_status: u16 = 500;
+        var connection_reusable = parsed.keep_alive;
+        if (live_response) |session| {
+            session.handlerReturned(outcome.payload);
+            session.waitAndJoin();
+            session.propagateTerminalToGuest();
+            live_terminal = session.currentTerminal();
+            live_output_started = session.hasOutputStarted();
+            live_error_status = session.responseErrorStatus();
+            connection_reusable = session.canReuseConnection();
+            session.destroy();
+        }
+
+        if (live_terminal == .fallback) {
+            connection_reusable =
+                self.writeHttpResponseP3FromHandleForMethodWithTicket(
+                    output,
+                    ci,
+                    outcome.payload,
+                    parsed.keep_alive,
+                    reader.http_10,
+                    parsed.request_method,
+                    http_live_response_completion_timeout_ns,
+                    &fallback_ticket,
+                ) catch {
+                    self.failHttpResponseTransmission(ci, outcome.payload);
+                    cancelAllPendingAsyncOps(
+                        self,
+                        ci,
+                        null,
+                        self.allocator,
+                    );
+                    self.cleanupHttpResourcesAllVersions();
+                    return false;
+                };
+            self.succeedHttpResponseTransmission(ci, outcome.payload);
+            live_terminal = .succeeded;
+        }
+
+        if (live_terminal != .succeeded) {
+            if (live_terminal == .response_error and
+                !live_output_started)
+            {
+                self.writeHttpSimpleResponseForMethod(
+                    output,
+                    live_error_status,
+                    "invalid response\n",
+                    parsed.request_method,
+                ) catch {};
+            }
+            cancelAllPendingAsyncOps(self, ci, null, self.allocator);
+            self.cleanupHttpResourcesAllVersions();
+            return false;
+        }
+
+        // Per-request resource tables are owned by the handler
+        // dispatch — reset them so the next round-trip starts
+        // from clean handle tables. Streams/futures registered
+        // on the component instance persist for the connection;
+        // each request allocates fresh ones.
+        self.cleanupHttpResourcesAllVersions();
+        return connection_reusable;
     }
 
     pub const Http2ServerStream = struct {
@@ -31286,45 +31208,35 @@ pub const WasiCliAdapter = struct {
         interrupt: ?HttpConnectionInterrupt,
         unread: ?*bool,
     ) void {
-        defer self.cleanupHttpResources();
-
         var reader: BufferedLineReader = .{ .allocator = self.allocator, .stream = input };
         defer reader.deinit();
         defer if (unread) |out| {
             out.* = reader.unread();
         };
+        while (self.serveHttpTurn(inst, handler_name, false, &reader, output, interrupt)) reader.compact();
+    }
 
-        const is_h2 = reader.detectHttp2Preface() catch |err| {
-            if (err == error.HttpConnectionIdleClose) return;
-            if (err == error.Http2PrefaceError) {
-                self.sendHttp2Goaway(output, 0, .protocol_error, "invalid connection preface");
-                return;
-            }
-            self.writeHttpSimpleResponseForMethod(
-                output,
-                statusForRequestReadError(err),
-                "bad request\n",
-                .other,
-            ) catch {};
-            return;
-        };
-        if (is_h2) {
-            self.serveHttp2Connection(inst, handler_name, &reader, output, false, interrupt);
-            return;
-        }
-
+    fn serveNextHttpRequestP2(
+        self: *WasiCliAdapter,
+        inst: *ComponentInstance,
+        handler_name: []const u8,
+        reader: *BufferedLineReader,
+        output: *streams.OutputStream,
+        interrupt: ?HttpConnectionInterrupt,
+    ) bool {
         var parsed_method: ?HttpRequestMethod = null;
         const request_handle = self.readIncomingRequestFromBufferedReaderWithMethod(
-            &reader,
+            reader,
             &parsed_method,
         ) catch |err| {
+            if (err == error.HttpConnectionIdleClose) return false;
             self.writeHttpSimpleResponseForMethod(
                 output,
                 statusForRequestReadError(err),
                 "bad request\n",
                 parsed_method orelse .other,
             ) catch {};
-            return;
+            return false;
         };
         const request_method = parsed_method orelse .other;
         var request_method_scope = InboundHttpRequestMethodScope.bind(
@@ -31339,7 +31251,7 @@ pub const WasiCliAdapter = struct {
                 "out of memory\n",
                 request_method,
             ) catch {};
-            return;
+            return false;
         };
         outparam.* = .{};
         const outparam_handle = self.pushResponseOutparam(outparam) catch {
@@ -31350,7 +31262,7 @@ pub const WasiCliAdapter = struct {
                 "out of memory\n",
                 request_method,
             ) catch {};
-            return;
+            return false;
         };
 
         const args = [_]abi_root.InterfaceValue{
@@ -31364,7 +31276,7 @@ pub const WasiCliAdapter = struct {
                 self,
                 inst,
                 output,
-                false,
+                reader.keep_alive,
                 request_method,
                 interrupt,
                 null,
@@ -31386,7 +31298,7 @@ pub const WasiCliAdapter = struct {
                 session.destroy();
             }
             self.writeHttpSimpleResponseForMethod(output, 503, "service unavailable\n", request_method) catch {};
-            return;
+            return false;
         };
         defer sb_scope.finish();
         executor_root.callComponentFuncWithHostTaskContext(
@@ -31424,12 +31336,13 @@ pub const WasiCliAdapter = struct {
                 null,
                 self.allocator,
             );
-            return;
+            return false;
         };
 
         var live_terminal: HttpLiveTerminal = .fallback;
         var live_output_started = false;
         var live_error_status: u16 = 500;
+        var connection_reusable = false;
         if (live_response) |session| {
             _ = session.handlerReturnedP2(outparam_handle);
             session.waitAndJoin();
@@ -31437,9 +31350,10 @@ pub const WasiCliAdapter = struct {
             live_terminal = session.currentTerminal();
             live_output_started = session.hasOutputStarted();
             live_error_status = session.responseErrorStatus();
+            connection_reusable = session.canReuseConnection();
             session.destroy();
         }
-        if (live_terminal == .succeeded) return;
+        if (live_terminal == .succeeded) return connection_reusable;
         if (live_terminal != .fallback) {
             if (live_terminal == .response_error and !live_output_started) {
                 self.writeHttpSimpleResponseForMethod(
@@ -31455,7 +31369,7 @@ pub const WasiCliAdapter = struct {
                 null,
                 self.allocator,
             );
-            return;
+            return false;
         }
 
         self.writeHttpResponseFromOutparamForMethod(
@@ -31467,6 +31381,7 @@ pub const WasiCliAdapter = struct {
                 cancelAllPendingAsyncOps(self, inst, null, self.allocator);
             }
         };
+        return false;
     }
 
     /// Register `wasi:http/types@0.3.0-*` (#487).
@@ -36212,7 +36127,8 @@ pub fn runComponentBytesP3(
 
 pub const ServeHttpOptions = struct {
     listen_address: std.Io.net.IpAddress,
-    /// Null means serve forever. Tests can set a finite count.
+    /// Null means serve forever. Tests can set a finite count of turns: a
+    /// request, or a whole TLS or HTTP/2 connection.
     max_requests: ?usize = null,
     /// If true, write a `Listening on <ip:port>\n` line to stdout after
     /// the socket is bound — useful for ephemeral-port (`:0`) flows where
@@ -36231,6 +36147,8 @@ pub const ServeHttpOptions = struct {
     request_fuel: ?u32 = null,
     /// Per-request cooperative timeout in milliseconds (null = none).
     request_timeout_ms: ?u64 = null,
+    /// How connections wait for their requests; null is the platform's choice.
+    connection_mode: ?@import("http_poller.zig").Mode = null,
 };
 
 /// HTTPS termination configuration for the `wasi:http/handler@0.3.0`
@@ -36521,238 +36439,6 @@ fn extractPrivateKeyBlock(
     return error.TlsKeyEmpty;
 }
 
-pub fn serveHttpComponentBytes(
-    data: []const u8,
-    allocator: Allocator,
-    adapter: *WasiCliAdapter,
-    options: ServeHttpOptions,
-    opts: core_backend.Options,
-) anyerror!void {
-    // #918: the byte-loading path blocks SIGINT/SIGTERM before decoding the
-    // component. Manifest-backed callers enter `serveLoadedHttpComponent`
-    // with an already parsed component and block there instead. The real
-    // handler is installed and the signals are unblocked immediately before
-    // the accept loop (`armHttpShutdown`).
-    if (options.max_requests == null) blockHttpShutdownSignals();
-    const component_storage = allocator.create(ctypes_root.Component) catch return error.OutOfMemory;
-    defer allocator.destroy(component_storage);
-    component_storage.* = component_loader.load(data, allocator) catch return error.LoadFailed;
-    return serveLoadedHttpComponent(component_storage, allocator, adapter, options, opts);
-}
-
-pub fn serveLoadedHttpComponent(
-    component: *const ctypes_root.Component,
-    allocator: Allocator,
-    adapter: *WasiCliAdapter,
-    options: ServeHttpOptions,
-    opts: core_backend.Options,
-) anyerror!void {
-    // #918: the byte-loading path already blocked SIGINT/SIGTERM before
-    // decoding. Manifest-backed and direct callers block for the first time
-    // here, before instance creation. The real async-signal-safe handler is
-    // installed and the signals are unblocked right before the accept loop by
-    // `armHttpShutdown`;
-    // `disarmHttpShutdown` tears the waker down on the normal control-flow
-    // path once the loop unwinds. The handler only sets an atomic flag and
-    // writes one byte to the waker pipe; every teardown step (listener
-    // close, `inst.deinit`, arena / allocator cleanup) runs here, never
-    // inside the handler. Skipped for the finite-`max_requests` unit-test
-    // mode (no signals) and on Windows (no POSIX signal APIs).
-    const serve_forever = options.max_requests == null;
-    if (serve_forever) blockHttpShutdownSignals();
-    defer if (serve_forever) disarmHttpShutdown();
-
-    adapter.http_request_fuel = options.request_fuel;
-    adapter.http_request_timeout_ms = options.request_timeout_ms;
-    var served_instance = try HttpInstance.init(component, adapter, options, opts);
-    defer served_instance.deinit(adapter);
-
-    // Prefer the P3 (`@0.3.x`) export when present; fall back to the
-    // legacy 0.2 dispatch otherwise. The P3 path goes through
-    // `serveOneHttpConnectionP3` → `dispatchHttpHandlerP3` (async-lifted
-    // `result<response, error-code>`); the 0.2 path uses the
-    // `response-outparam`-based ABI. (#570)
-    const handler_name_p3 = (try findHttpIncomingHandlerExportNameP3(component, served_instance.inst, allocator));
-    const handler_name = handler_name_p3 orelse
-        ((try findHttpIncomingHandlerExportName(component, served_instance.inst, allocator)) orelse
-            return error.NoIncomingHandlerExport);
-    defer allocator.free(handler_name);
-    const dispatch_p3 = handler_name_p3 != null;
-
-    const io = std.Io.Threaded.global_single_threaded.io();
-    // Exclusive bind: leave `reuse_address` at its `false` default so a
-    // second wamr started on the same port fails with `AddressInUse`
-    // rather than silently joining a SO_REUSEPORT pool (stdlib's
-    // `reuse_address` flag sets both SO_REUSEADDR *and* SO_REUSEPORT on
-    // POSIX). The kernel briefly holds the port in TIME_WAIT for a few
-    // seconds after a clean shutdown; that's the intended trade-off.
-    var server = std.Io.net.IpAddress.listen(&options.listen_address, io, .{
-        .kernel_backlog = 128,
-    }) catch |err| switch (err) {
-        error.AddressInUse => return error.AddressInUse,
-        else => return error.ListenFailed,
-    };
-    defer server.deinit(io);
-
-    // HTTPS termination (#583 follow-up / #609). When the caller supplied a
-    // parsed `HttpsTlsConfig`, each accepted connection is wrapped in a
-    // server-side TLS handshake (via the `cataggar/tls.zig` dependency)
-    // before HTTP/1.1 is served over the encrypted stream — see
-    // `serveOneHttpConnectionP3`. When null, the listener serves plaintext
-    // HTTP/1.1 (the PR #580 + #595 path).
-    const url_scheme: []const u8 = if (options.tls_config != null) "https" else "http";
-
-    if (options.announce_listening) {
-        // `server.socket.address` carries the kernel-resolved port
-        // (matches what `getsockname(2)` would report). Emit two
-        // distinct lines:
-        //   - stdout: `Listening on <ip:port>` (legacy CLI feedback,
-        //     used by non-suite drivers / humans).
-        //   - stderr: `<scheme>://<host>:<port>` (wasi-testsuite
-        //     `TestCaseRunner.get_http_server` scans stderr's first
-        //     line for the `http://` prefix; without this the
-        //     `http-service` fixture fails on `do_request`). (#570)
-        var buf: [192]u8 = undefined;
-        const stdout_line = std.fmt.bufPrint(&buf, "Listening on {f}\n", .{server.socket.address}) catch buf[0..0];
-        var stdout_file = std.Io.File.stdout();
-        stdout_file.writeStreamingAll(io, stdout_line) catch {};
-
-        var stderr_buf: [192]u8 = undefined;
-        const stderr_line = std.fmt.bufPrint(&stderr_buf, "{s}://{f}\n", .{ url_scheme, server.socket.address }) catch stderr_buf[0..0];
-        var stderr_file = std.Io.File.stderr();
-        stderr_file.writeStreamingAll(io, stderr_line) catch {};
-    }
-
-    // Install the SIGINT/SIGTERM handler and unblock the signals now, once
-    // the listener is up and all of startup's signal manipulation is done
-    // — the wasi-testsuite `http-service` fixture issues
-    // `{ "type": "kill", "signal": "SIGINT" }` followed by
-    // `{ "type": "wait" }` (default exit_code 0). Without a portable
-    // handler the default disposition is process-terminate with a
-    // non-zero signal status (observed as `Popen` `-2` on macOS, #918),
-    // which the runner reports as a failure. `armHttpShutdown` also
-    // unblocks the signals blocked at startup, so a SIGINT that raced the
-    // JIT compile is delivered to the handler right here; the accept loop
-    // below then observes the flag / self-pipe and shuts down cleanly.
-    if (serve_forever) armHttpShutdown();
-
-    var served: usize = 0;
-    while (options.max_requests == null or served < options.max_requests.?) {
-        // Portable graceful shutdown: block on the listener *and* the
-        // shutdown self-pipe so a SIGINT/SIGTERM wakes `accept` promptly
-        // instead of waiting for the next connection. `std.posix.poll`
-        // retries `EINTR` internally, so a signal delivered to this
-        // thread simply re-enters `poll` and then observes the readable
-        // pipe / atomic flag. Guarded to non-Windows because
-        // `std.posix.poll` is a compile error on Windows (and the waker
-        // is always null there). (#918)
-        if (comptime builtin.os.tag != .windows) {
-            if (http_shutdown_waker) |w| {
-                if (http_shutdown_requested.load(.acquire)) break;
-                var pfds = [_]std.posix.pollfd{
-                    .{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
-                    .{ .fd = w.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
-                };
-                _ = std.posix.poll(&pfds, -1) catch break;
-                if (http_shutdown_requested.load(.acquire)) break;
-                if (pfds[1].revents != 0) break;
-                if (pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
-                    return error.AcceptFailed;
-                }
-                if (pfds[0].revents & std.posix.POLL.IN == 0) continue;
-            }
-        }
-        const accepted = server.accept(io) catch return error.AcceptFailed;
-        {
-            var unread = true;
-            defer http_close.close(io, accepted, unread, .{});
-            unread = if (dispatch_p3)
-                serveOneHttpConnectionP3(adapter, served_instance.inst, handler_name, accepted, options.tls_config)
-            else
-                serveOneHttpConnectionWithTls(adapter, served_instance.inst, handler_name, accepted, options.tls_config);
-        }
-        // Until there is a new instance, every request is answered with an error.
-        if (served_instance.inst.hasTrapped()) {
-            if (HttpInstance.init(component, adapter, options, opts)) |fresh| {
-                served_instance.deinit(adapter);
-                served_instance = fresh;
-            } else |err| std.log.warn("cannot replace the trapped component instance: {s}", .{@errorName(err)});
-        }
-        served += 1;
-    }
-}
-
-/// SIGINT/SIGTERM handler: request an orderly shutdown of the
-/// `wasi:http/service` accept loop. Async-signal-safe — it only stores
-/// an atomic flag and writes one byte to the shutdown self-pipe so a
-/// `poll()` parked on the accept path wakes immediately. All teardown
-/// (listener close, component `deinit`, allocator cleanup) then runs on
-/// the normal control-flow path once the loop unwinds; nothing unsafe
-/// (allocation, `deinit`, buffered I/O) happens inside the handler.
-/// (#918)
-fn httpShutdownRequest() void {
-    http_shutdown_requested.store(true, .release);
-    const fd = http_shutdown_wake_fd.load(.acquire);
-    if (fd >= 0) {
-        const byte = [_]u8{1};
-        // Best-effort, async-signal-safe wake. Errors (EINTR / EAGAIN /
-        // EPIPE) are ignored — the atomic flag is the source of truth;
-        // the byte only unblocks a `poll()` on the read end.
-        _ = std.posix.system.write(fd, &byte, 1);
-    }
-}
-
-/// Per-platform `callconv(.c)` trampolines into `httpShutdownRequest`.
-/// The signal-handler function-pointer type is `fn (SIG)` where `SIG`
-/// is the platform's signal enum, which differs between the raw Linux
-/// (`std.os.linux.SIG`) and the libc/BSD (`std.posix.SIG`) ABIs — hence
-/// two thin wrappers. Only the one referenced by the active target is
-/// analyzed (lazy analysis), so neither is compiled on Windows. (#918)
-fn httpShutdownSignalHandlerLinux(_: std.os.linux.SIG) callconv(.c) void {
-    httpShutdownRequest();
-}
-
-fn httpShutdownSignalHandlerPosix(_: std.posix.SIG) callconv(.c) void {
-    httpShutdownRequest();
-}
-
-fn installHttpShutdownHandler() void {
-    switch (builtin.os.tag) {
-        .windows => return,
-        .linux => {
-            // Use the raw linux sigaction syscall: when libc is linked
-            // (musl) the std.posix wrapper expects `c.common_linux_Sigaction`
-            // which has a different layout than `std.os.linux.Sigaction`
-            // and rejects this struct. The raw syscall takes
-            // `linux.Sigaction` directly on every linux target.
-            const linux = std.os.linux;
-            var act: linux.Sigaction = .{
-                .handler = .{ .handler = httpShutdownSignalHandlerLinux },
-                .mask = linux.sigemptyset(),
-                // SA_RESETHAND: a *second* SIGINT (impatient Ctrl-C)
-                // falls through to the default disposition and terminates
-                // the process, so shutdown can never wedge.
-                .flags = linux.SA.RESETHAND,
-            };
-            _ = linux.sigaction(linux.SIG.INT, &act, null);
-            _ = linux.sigaction(linux.SIG.TERM, &act, null);
-        },
-        else => {
-            // macOS / BSD: the libc `sigaction` wrapper matches
-            // `std.posix.Sigaction`'s layout, so use it directly. This is
-            // what fixes the macOS `Popen(-2)` shutdown failure (#918):
-            // previously no handler was installed off-Linux.
-            var act: std.posix.Sigaction = .{
-                .handler = .{ .handler = httpShutdownSignalHandlerPosix },
-                .mask = std.posix.sigemptyset(),
-                .flags = std.posix.SA.RESETHAND,
-            };
-            std.posix.sigaction(std.posix.SIG.INT, &act, null);
-            std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-        },
-    }
-}
-
 fn statusForRequestReadError(err: anyerror) u16 {
     return switch (err) {
         error.HttpRequestBodyTooLarge => 413,
@@ -36762,147 +36448,6 @@ fn statusForRequestReadError(err: anyerror) u16 {
         error.HttpRequestTimeout => 408,
         else => 400,
     };
-}
-
-pub fn serveOneHttpConnection(
-    adapter: *WasiCliAdapter,
-    inst: *ComponentInstance,
-    handler_name: []const u8,
-    accepted: std.Io.net.Stream,
-) void {
-    _ = serveOneHttpConnectionWithTls(adapter, inst, handler_name, accepted, null);
-}
-
-/// Whether the client sent more than was read, see `http_close.close`.
-pub fn serveOneHttpConnectionWithTls(
-    adapter: *WasiCliAdapter,
-    inst: *ComponentInstance,
-    handler_name: []const u8,
-    accepted: std.Io.net.Stream,
-    tls_config: ?*HttpsTlsConfig,
-) bool {
-    defer adapter.cleanupHttpResources();
-    var unread = true;
-
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var interrupt_ctx = HttpAcceptedInterruptContext{
-        .stream = accepted,
-        .io = io,
-    };
-    const interrupt = HttpConnectionInterrupt{
-        .context = &interrupt_ctx,
-        .callback = &interruptAcceptedHttpConnection,
-    };
-
-    if (tls_config) |cfg| {
-        var tconn: TlsServerConn = .{};
-        tconn.handshake(accepted, cfg) catch return unread;
-        defer tconn.conn.close() catch {};
-        var input = streams.InputStream.fromTlsConn(&tconn.conn);
-        var output = streams.OutputStream.toTlsConn(&tconn.conn);
-        adapter.serveOneHttpConnectionStreamInterruptible(
-            inst,
-            handler_name,
-            &input,
-            &output,
-            interrupt,
-            &unread,
-        );
-        return unread;
-    }
-
-    var input = streams.InputStream.fromTcpStream(accepted.socket.handle);
-    var output = streams.OutputStream.toTcpStream(accepted.socket.handle);
-    adapter.serveOneHttpConnectionStreamInterruptible(
-        inst,
-        handler_name,
-        &input,
-        &output,
-        interrupt,
-        &unread,
-    );
-    return unread;
-}
-
-const HttpAcceptedInterruptContext = struct {
-    stream: std.Io.net.Stream,
-    io: std.Io,
-};
-
-fn interruptAcceptedHttpConnection(ctx_opaque: ?*anyopaque) void {
-    const ctx: *HttpAcceptedInterruptContext =
-        @ptrCast(@alignCast(ctx_opaque.?));
-    ctx.stream.shutdown(ctx.io, .both) catch {};
-}
-
-/// P3 (`@0.3.x`) variant of `serveOneHttpConnection`. Dispatches
-/// `wasi:http/incoming-handler@0.3.0.handle` through the async-lifted
-/// canonical ABI and writes the resulting `result<response,
-/// error-code>` back to the socket. Connection is closed by the
-/// caller (`defer accepted.close(io)` in `serveLoadedHttpComponent`)
-/// once this function returns. Honors HTTP/1.1 keep-alive — the
-/// inner `serveOneHttpConnectionP3Stream` loops over multiple
-/// requests until a `Connection: close` is negotiated, the client
-/// closes cleanly, or `SO_RCVTIMEO` fires. (#570 / #583 A5)
-///
-/// When `tls_config` is non-null, the connection is first upgraded to a
-/// server-side TLS session (HTTPS termination, #609); the HTTP/1.1 parser
-/// then runs unchanged over the decrypted stream. A failed handshake closes
-/// the connection (the TLS library has already emitted an alert).
-pub fn serveOneHttpConnectionP3(
-    adapter: *WasiCliAdapter,
-    inst: *ComponentInstance,
-    handler_name: []const u8,
-    accepted: std.Io.net.Stream,
-    tls_config: ?*HttpsTlsConfig,
-) bool {
-    var unread = true;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var interrupt_ctx = HttpAcceptedInterruptContext{
-        .stream = accepted,
-        .io = io,
-    };
-    const interrupt = HttpConnectionInterrupt{
-        .context = &interrupt_ctx,
-        .callback = &interruptAcceptedHttpConnection,
-    };
-
-    if (tls_config) |cfg| {
-        // `TlsServerConn` must be pinned (the TLS connection holds pointers
-        // into its reader/writer), so build it in place on this frame and
-        // never move it. ~50 KiB of record buffers live here for the
-        // duration of the connection.
-        var tconn: TlsServerConn = .{};
-        tconn.handshake(accepted, cfg) catch return unread;
-        // Best-effort `close_notify` on the way out.
-        defer tconn.conn.close() catch {};
-        var input = streams.InputStream.fromTlsConn(&tconn.conn);
-        input.read_timeout_ms = http_p3_keep_alive_idle_ms;
-        input.tls_fd = accepted.socket.handle;
-        var output = streams.OutputStream.toTlsConn(&tconn.conn);
-        adapter.serveOneHttpConnectionP3StreamInterruptible(
-            inst,
-            handler_name,
-            &input,
-            &output,
-            interrupt,
-            &unread,
-        );
-        return unread;
-    }
-
-    var input = streams.InputStream.fromTcpStream(accepted.socket.handle);
-    input.read_timeout_ms = http_p3_keep_alive_idle_ms;
-    var output = streams.OutputStream.toTcpStream(accepted.socket.handle);
-    adapter.serveOneHttpConnectionP3StreamInterruptible(
-        inst,
-        handler_name,
-        &input,
-        &output,
-        interrupt,
-        &unread,
-    );
-    return unread;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -45530,6 +45075,8 @@ test {
     _ = @import("http_close.zig");
     _ = @import("transfer_codings.zig");
     _ = @import("job_threads.zig");
+    _ = @import("run_queue.zig");
+    _ = @import("http_poller.zig");
 }
 
 test "filesystem #571: kernel-errno → 0.3 variant — absolute path is not-permitted" {
@@ -53491,33 +53038,46 @@ const LiveHttpTestSink = struct {
 
     fn write(ctx_opaque: ?*anyopaque, data: []const u8) streams.StreamResult {
         const self: *LiveHttpTestSink = @ptrCast(@alignCast(ctx_opaque.?));
-        const is_head = std.mem.startsWith(u8, data, "HTTP/1.1 ");
-        if (is_head) self.head_seen.store(true, .release);
-        const is_body = self.head_seen.load(.acquire) and !is_head;
+        if (std.mem.startsWith(u8, data, "HTTP/1.1 ")) {
+            self.head_seen.store(true, .release);
+            // The first body bytes can come in the same write as the head.
+            const end = if (std.mem.indexOf(u8, data, "\r\n\r\n")) |at| at + 4 else data.len;
+            const head = self.record(data[0..end]);
+            if (head != .ok or end == data.len) return head;
+            return switch (self.writeBody(data[end..])) {
+                .ok => .{ .ok = data.len },
+                else => |failed| failed,
+            };
+        }
+        if (!self.head_seen.load(.acquire)) return self.record(data);
+        return self.writeBody(data);
+    }
 
-        if (is_body) {
-            switch (self.failure) {
-                .none => {},
-                .closed => return .{ .closed = {} },
-                .io_error => return .{ .err = .io_error },
-            }
-            if (self.block_body) {
-                self.blocked.store(true, .release);
-                while (!self.release.load(.acquire)) platform.usleep(100);
-            }
-            if (self.slow_body_us != 0) platform.usleep(self.slow_body_us);
-            if (std.mem.indexOf(u8, data, "first") != null) {
-                self.first_seen.store(true, .release);
-                const returned = if (self.handler_returned) |flag|
-                    flag.load(.acquire)
-                else
-                    false;
-                if (!returned) {
-                    self.first_before_handler_return.store(true, .release);
-                }
+    fn writeBody(self: *LiveHttpTestSink, data: []const u8) streams.StreamResult {
+        switch (self.failure) {
+            .none => {},
+            .closed => return .{ .closed = {} },
+            .io_error => return .{ .err = .io_error },
+        }
+        if (self.block_body) {
+            self.blocked.store(true, .release);
+            while (!self.release.load(.acquire)) platform.usleep(100);
+        }
+        if (self.slow_body_us != 0) platform.usleep(self.slow_body_us);
+        if (std.mem.indexOf(u8, data, "first") != null) {
+            self.first_seen.store(true, .release);
+            const returned = if (self.handler_returned) |flag|
+                flag.load(.acquire)
+            else
+                false;
+            if (!returned) {
+                self.first_before_handler_return.store(true, .release);
             }
         }
+        return self.record(data);
+    }
 
+    fn record(self: *LiveHttpTestSink, data: []const u8) streams.StreamResult {
         if (!self.discard) {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -53659,7 +53219,7 @@ const P3FallbackShutdownTrigger = struct {
 
     fn run(self: P3FallbackShutdownTrigger) void {
         platform.usleep(self.delay_us);
-        http_shutdown_requested.store(true, .release);
+        http_shutdown.requested.store(true, .release);
     }
 };
 
@@ -53675,7 +53235,7 @@ const P3FallbackCloseShutdownRace = struct {
             stream_lease.value().write_closed = true;
             stream_lease.release();
         }
-        http_shutdown_requested.store(true, .release);
+        http_shutdown.requested.store(true, .release);
     }
 };
 
@@ -57740,8 +57300,8 @@ test "wasi:http #970 review: fallback shutdown interrupts progressing producer" 
     };
     try watchdog.start();
     defer watchdog.stop();
-    const previous_shutdown = http_shutdown_requested.swap(false, .acq_rel);
-    defer http_shutdown_requested.store(previous_shutdown, .release);
+    const previous_shutdown = http_shutdown.requested.swap(false, .acq_rel);
+    defer http_shutdown.requested.store(previous_shutdown, .release);
 
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
@@ -57816,8 +57376,8 @@ test "wasi:http #970 review: silent fallback producer observes shutdown" {
     };
     try watchdog.start();
     defer watchdog.stop();
-    const previous_shutdown = http_shutdown_requested.swap(false, .acq_rel);
-    defer http_shutdown_requested.store(previous_shutdown, .release);
+    const previous_shutdown = http_shutdown.requested.swap(false, .acq_rel);
+    defer http_shutdown.requested.store(previous_shutdown, .release);
 
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();
@@ -57924,8 +57484,8 @@ test "wasi:http #970 review: fallback close and shutdown race settles once" {
     };
     try watchdog.start();
     defer watchdog.stop();
-    const previous_shutdown = http_shutdown_requested.swap(false, .acq_rel);
-    defer http_shutdown_requested.store(previous_shutdown, .release);
+    const previous_shutdown = http_shutdown.requested.swap(false, .acq_rel);
+    defer http_shutdown.requested.store(previous_shutdown, .release);
 
     var adapter = WasiCliAdapter.init(testing.allocator);
     defer adapter.deinit();

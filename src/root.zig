@@ -188,6 +188,7 @@ pub const component_handles = @import("component/handles.zig");
 pub const component_http_instance = @import("component/http_instance.zig");
 pub const component_instance_memory = @import("component/instance_memory.zig");
 pub const http_message_ends = @import("component/http_message_ends.zig");
+pub const http_poller = @import("component/http_poller.zig");
 pub const http_test_support = @import("component/http_test_support.zig");
 pub const component_lift = @import("component/lift.zig");
 pub const component_transfer = @import("component/transfer.zig");
@@ -234,6 +235,7 @@ pub const wasi_p2_core = @import("wasi/preview2/core.zig");
 
 /// WASI Preview 2 I/O streams and poll.
 pub const wasi_p2_streams = @import("wasi/preview2/streams.zig");
+pub const net_io = @import("wasi/net_io.zig");
 
 /// WASI Preview 2 sockets (TCP, UDP, name lookup).
 pub const wasi_p2_sockets = @import("wasi/preview2/sockets.zig");
