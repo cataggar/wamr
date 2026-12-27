@@ -77,7 +77,17 @@ pub const Builder = struct {
                 try self.addUnknown(allocator, ie.sort);
             },
             .outer => |o| {
-                if (o.sort != .component and !isCoreModule(o.sort)) return;
+                // An outer alias names a component, a core module or a type, nothing else.
+                switch (o.sort) {
+                    .component => {},
+                    .type => return,
+                    .core => |core| switch (core) {
+                        .module => {},
+                        .type => return,
+                        else => return error.InvalidEncoding,
+                    },
+                    else => return error.InvalidEncoding,
+                }
                 var target = self.scope(outer);
                 for (0..o.outer_count) |_| target = (target.outer orelse return error.InvalidEncoding).*;
                 // With a count of 0 the target is this component: copy before `append` moves it.

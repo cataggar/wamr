@@ -97,6 +97,17 @@ test "an alias or export of an index that does not exist is refused" {
     }
 }
 
+test "an outer alias of a function or an instance is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Sort (func, value, instance, core func), then `outer 0 0`.
+    for ([_][]const u8{ "\x01", "\x02", "\x05", "\x00\x00" }) |sort| {
+        const body = try std.mem.concat(arena.allocator(), u8, &.{ "\x01", sort, "\x02\x00\x00" });
+        const bytes = try std.mem.concat(arena.allocator(), u8, &.{ "\x00asm\x0d\x00\x01\x00\x06", &.{@intCast(body.len)}, body });
+        try std.testing.expectError(error.InvalidEncoding, wamr.component_loader.load(bytes, arena.allocator()));
+    }
+}
+
 test "functions of the host are passed to nested components" {
     const instance_mod = wamr.component_instance;
     const Host = struct {
