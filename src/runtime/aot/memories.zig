@@ -27,6 +27,16 @@ pub const MemoryInfo = extern struct {
     }
 };
 
+/// Code compiled for a host with guard pages reaches memory 0 without bounds
+/// checks, unless the module has a memory64 or shared memory. Refuse a memory 0
+/// without them, which a failed address-space reservation leaves: such code
+/// would read and write what lies behind it.
+pub fn requireGuardPages(memories: []const *types.MemoryInstance) error{OutOfMemory}!void {
+    if (!types.MemoryInstance.guard_pages_supported or memories.len == 0) return;
+    for (memories) |mem| if (mem.memory_type.is_memory64 or mem.memory_type.is_shared) return;
+    if (!memories[0].has_guard_pages) return error.OutOfMemory;
+}
+
 fn refreshInfo(info: *MemoryInfo, mem: *types.MemoryInstance) void {
     info.base = @intFromPtr(mem.data.ptr);
     @atomicStore(usize, &info.byte_len, mem.byteLen(), .release);
@@ -178,4 +188,20 @@ pub fn copyIndexedHelper(
         @memmove(dst_slice, src_slice)
     else
         @memcpy(dst_slice, src_slice);
+}
+
+test "a memory 0 without guard pages is refused where code relies on them" {
+    if (!types.MemoryInstance.guard_pages_supported) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const guarded = types.MemoryInstance.createReserved(.{ .limits = .{ .min = 1, .max = 1 } }, 1, 1, allocator) orelse
+        return error.SkipZigTest;
+    defer guarded.release(allocator);
+    var plain: types.MemoryInstance = .{ .memory_type = .{ .limits = .{ .min = 0, .max = 0 } }, .data = &.{}, .current_pages = 0, .max_pages = 0 };
+    var wide: types.MemoryInstance = .{ .memory_type = .{ .limits = .{ .min = 0, .max = 0 }, .is_memory64 = true }, .data = &.{}, .current_pages = 0, .max_pages = 0 };
+
+    try requireGuardPages(&.{});
+    try requireGuardPages(&.{ guarded, &plain });
+    try std.testing.expectError(error.OutOfMemory, requireGuardPages(&.{ &plain, guarded }));
+    // Code of a module with a memory64 checks every access.
+    try requireGuardPages(&.{ &plain, &wide });
 }

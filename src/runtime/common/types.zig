@@ -574,6 +574,10 @@ pub const MemoryInstance = struct {
         return slice.ptr;
     }
 
+    /// Whether a 32-bit memory gets guard pages behind its 4 GiB.
+    pub const guard_pages_supported = platform.supports_reserved_memory and @sizeOf(usize) == 8 and
+        builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
+
     /// Allocate a `MemoryInstance` with **stable-address backing** when the
     /// host supports it. The memory's `data.ptr` is pinned to a virtual
     /// address reservation of `cap_pages * 64 KiB` (or 8 GiB with guard
@@ -595,8 +599,7 @@ pub const MemoryInstance = struct {
     ) ?*MemoryInstance {
         if (mem_type.is_shared) return null;
         if (!platform.supports_reserved_memory) return null;
-        const can_use_guard_pages = !mem_type.is_memory64 and @sizeOf(usize) == 8 and
-            builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
+        const can_use_guard_pages = !mem_type.is_memory64 and guard_pages_supported;
         if (cap_pages == 0 and !can_use_guard_pages) return null;
         const cap_reserved_size = byteSizeForPages(cap_pages) orelse return null;
 

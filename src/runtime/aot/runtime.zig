@@ -2496,6 +2496,7 @@ pub fn instantiateWithOverridesAndLimits(
     inst.memories = mem_alloc.memories;
     inst.memories_owned = mem_alloc.owned;
     errdefer freeMemories(inst.memories, inst.memories_owned, allocator);
+    try memories_mod.requireGuardPages(inst.memories);
     if (inst.memories.len > 0) {
         inst.memories_info = allocator.alloc(MemoryInfo, inst.memories.len) catch return error.OutOfMemory;
         @memset(inst.memories_info, .{});
