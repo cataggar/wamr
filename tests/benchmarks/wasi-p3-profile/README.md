@@ -5,7 +5,7 @@ native macOS and Linux ARM64. It runs ReleaseSafe AOT and supported in-process
 JIT modes, with 5 cold and 10 warm unfiltered samples per mode/platform.
 Every retained sample must pass 41/41.
 
-`WAMR_PROFILE_TIMINGS` opts into JSONL phase events. The adapter records
+`ZAMR_PROFILE_TIMINGS` opts into JSONL phase events. The adapter records
 component/core precompile time and cache state; the in-tree runner launcher
 records guest-process execution without wrapping or changing guest streams.
 Normal conformance runs are unchanged when the variable is absent.

@@ -3,20 +3,20 @@
 //! Drives the new `instantiateWithOptions` API end-to-end against a
 //! tiny core module precompiled in-process via `aot_harness`. Lives in
 //! its own test step because `aot_harness.zig` is owned by the
-//! test-runner module — importing it from inside `wamr` would trigger
+//! test-runner module — importing it from inside `zamr` would trigger
 //! Zig 0.16's "file exists in modules X and Y" error (cf. the
 //! `differential.zig` comment in `build.zig`).
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 
-const instance = wamr.component_instance;
-const ctypes = wamr.component_types;
-const core_types = wamr.types;
-const aot_loader_mod = wamr.aot_loader;
-const aot_runtime_mod = wamr.aot_runtime;
+const instance = zamr.component_instance;
+const ctypes = zamr.component_types;
+const core_types = zamr.types;
+const aot_loader_mod = zamr.aot_loader;
+const aot_runtime_mod = zamr.aot_runtime;
 
 test "#649 phase 1: AOT loader retains imported table descriptors" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;

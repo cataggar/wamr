@@ -234,7 +234,7 @@ pub const RIFLAGS_ALL: u16 = RIFLAGS_RECV_PEEK | RIFLAGS_RECV_WAITALL;
 
 // ── sock_recv roflags ───────────────────────────────────────────────────
 // Currently only `DATA_TRUNCATED` is defined (set when the host kernel
-// reports `MSG_TRUNC`). wamr's `sock_recv` does not surface this yet —
+// reports `MSG_TRUNC`). zamr's `sock_recv` does not surface this yet —
 // the bit is defined for forward compatibility and for the guest-side
 // header layout.
 pub const ROFLAGS_RECV_DATA_TRUNCATED: u16 = 0x0001;

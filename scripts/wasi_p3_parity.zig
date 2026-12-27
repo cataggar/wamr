@@ -90,17 +90,17 @@ fn run(init: std.process.Init, options: Options) !u8 {
     const allocator = init.arena.allocator();
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(init.io, options.output_dir);
-    const wamr = try std.fs.path.join(allocator, &.{ options.output_dir, "wamr-p3.json" });
+    const zamr = try std.fs.path.join(allocator, &.{ options.output_dir, "zamr-p3.json" });
     const wasmtime = try std.fs.path.join(allocator, &.{ options.output_dir, "wasmtime-p3.json" });
     const summary = try std.fs.path.join(allocator, &.{ options.output_dir, "wasi-p3-parity.json" });
     const skip = try std.fs.path.resolve(allocator, &.{ options.root, "tests/wasi-p3-parity-skip.json" });
 
-    const wamr_term = try runSuite(init, options, "wamr", "wamr-zig", wamr);
+    const zamr_term = try runSuite(init, options, "zamr", "zamr-zig", zamr);
     const wasmtime_term = try runSuite(init, options, "wasmtime", "wasmtime", wasmtime);
-    cwd.access(init.io, wamr, .{}) catch |err| switch (err) {
+    cwd.access(init.io, zamr, .{}) catch |err| switch (err) {
         error.FileNotFound => {
-            std.debug.print("error: wamr report missing at {s} (runner exit {f}); aborting parity diff.\n", .{ wamr, wamr_term });
-            return missingReportStatus(wamr_term);
+            std.debug.print("error: zamr report missing at {s} (runner exit {f}); aborting parity diff.\n", .{ zamr, zamr_term });
+            return missingReportStatus(zamr_term);
         },
         else => return err,
     };
@@ -113,7 +113,7 @@ fn run(init: std.process.Init, options: Options) !u8 {
     };
     try std.Io.File.stdout().writeStreamingAll(init.io, "\n=== diff ===\n");
     const failed = try diff.run(init, .{
-        .report_a = wamr,
+        .report_a = zamr,
         .report_b = wasmtime,
         .skip = skip,
         .output = summary,

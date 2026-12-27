@@ -9,7 +9,7 @@
 //!   higher layer — so, e.g., `compiler-aarch64` and `compiler-x86_64` cannot
 //!   import each other and `runtime-*` cannot import `compiler*`;
 //! * the non-test import closure of each `closure_rules` root must not reach
-//!   its forbidden prefix (the compiler-free `wamr-aot` library never pulls in
+//!   its forbidden prefix (the compiler-free `zamr-aot` library never pulls in
 //!   `src/compiler/`).
 //!
 //! Imports inside `test` declarations are exempt: test code is only compiled
@@ -82,10 +82,10 @@ pub const layers = [_]Layer{
 /// Check every possible source root, including both bindings of `guest`
 /// in build/native_jit.zig, regardless of the active build profile.
 pub const named_modules = [_]struct { name: []const u8, paths: []const []const u8 }{
-    .{ .name = "wamr", .paths = &.{"src/root.zig"} },
-    .{ .name = "wamr-aot", .paths = &.{"src/aot_native.zig"} },
-    .{ .name = "wamr-jit", .paths = &.{"src/jit_native.zig"} },
-    .{ .name = "wamr-jit-aot-sample", .paths = &.{"src/jit_compare_native.zig"} },
+    .{ .name = "zamr", .paths = &.{"src/root.zig"} },
+    .{ .name = "zamr-aot", .paths = &.{"src/aot_native.zig"} },
+    .{ .name = "zamr-jit", .paths = &.{"src/jit_native.zig"} },
+    .{ .name = "zamr-jit-aot-sample", .paths = &.{"src/jit_compare_native.zig"} },
     .{ .name = "guest", .paths = &.{ "src/jit_native.zig", "src/jit_compare_native.zig" } },
     .{ .name = "minimal-wasi", .paths = &.{"src/wasi/minimal.zig"} },
     .{ .name = "native-wasi", .paths = &.{"src/wasi/native_aot.zig"} },
@@ -113,7 +113,7 @@ const non_source_modules = [_][]const u8{
     "jit_bench_fixture",
     "jit_fixture",
     "native_fixture",
-    "wamr-jit-workload",
+    "zamr-jit-workload",
 };
 
 pub const ClosureRule = struct {
@@ -126,7 +126,7 @@ pub const closure_rules = [_]ClosureRule{
     .{
         .root = "src/aot_native.zig",
         .forbidden = "src/compiler/",
-        .description = "the compiler-free native AOT library (wamr-aot)",
+        .description = "the compiler-free native AOT library (zamr-aot)",
     },
 };
 
@@ -645,7 +645,7 @@ test "unregistered build aliases cannot silently hide source dependencies" {
     for ([_][]const u8{ "std", "config", "tls", "temp_root", "native_fixture" }) |name| {
         try std.testing.expectEqual(0, (try resolveNamedModule(name)).len);
     }
-    try std.testing.expectEqualStrings("src/root.zig", (try resolveNamedModule("wamr"))[0]);
+    try std.testing.expectEqualStrings("src/root.zig", (try resolveNamedModule("zamr"))[0]);
     const guest = try resolveNamedModule("guest");
     try std.testing.expectEqual(2, guest.len);
     try std.testing.expectEqualStrings("src/jit_native.zig", guest[0]);

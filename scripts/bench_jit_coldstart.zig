@@ -448,16 +448,16 @@ fn benchmark(init: std.process.Init, options: Options) !void {
     try env.put("ZIG_GLOBAL_CACHE_DIR", cache);
     var full_env = try env.clone(allocator);
     defer full_env.deinit();
-    try full_env.put("WAMR_JIT_FULL_OPT", "1");
+    try full_env.put("ZAMR_JIT_FULL_OPT", "1");
 
-    std.debug.print("[harness] building wamr/wamrc (-Djit=true -Doptimize=fast)\n", .{});
+    std.debug.print("[harness] building zamr/zamrc (-Djit=true -Doptimize=fast)\n", .{});
     const build_output = try runCommand(init.gpa, io, root, &env, &.{ "zig", "build", "-Djit=true", "-Doptimize=fast" });
     init.gpa.free(build_output);
     const ext = if (@import("builtin").os.tag == .windows) ".exe" else "";
-    const wamr = try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/wamr{s}", .{ root, ext });
-    const wamrc = try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/wamrc{s}", .{ root, ext });
-    try cwd.access(io, wamr, .{});
-    try cwd.access(io, wamrc, .{});
+    const zamr = try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/zamr{s}", .{ root, ext });
+    const zamrc = try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/zamrc{s}", .{ root, ext });
+    try cwd.access(io, zamr, .{});
+    try cwd.access(io, zamrc, .{});
 
     const scratch = try Scratch.create(allocator, io, root);
     var cleanup_pending = true;
@@ -467,30 +467,30 @@ fn benchmark(init: std.process.Init, options: Options) !void {
     const compiled = try std.fs.path.join(allocator, &.{ scratch.path, "noop.cwasm" });
     const cold = try std.fs.path.join(allocator, &.{ scratch.path, "noop_cold.cwasm" });
     try cwd.copyFile(noop_source, cwd, noop, io, .{});
-    const prepare_output = try runCommand(init.gpa, io, scratch.path, &env, &.{ wamrc, "compile", noop, "-o", compiled });
+    const prepare_output = try runCommand(init.gpa, io, scratch.path, &env, &.{ zamrc, "compile", noop, "-o", compiled });
     init.gpa.free(prepare_output);
     std.debug.print("[harness] timing cold-start ({d} samples, {d} warmup)...\n", .{ options.samples, options.warmup });
     var samples: std.ArrayList(Sample) = .empty;
-    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "AOT cold (wamrc compile + wamr run, no cache)", &.{
-        &.{ wamrc, "compile", noop, "-o", cold }, &.{ wamr, "run", cold },
+    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "AOT cold (zamrc compile + zamr run, no cache)", &.{
+        &.{ zamrc, "compile", noop, "-o", cold }, &.{ zamr, "run", cold },
     }, options.samples, options.warmup));
-    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "AOT warm (wamr run, precompiled .cwasm)", &.{
-        &.{ wamr, "run", compiled },
+    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "AOT warm (zamr run, precompiled .cwasm)", &.{
+        &.{ zamr, "run", compiled },
     }, options.samples, options.warmup));
-    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "wamrc run (one-step compile+execute, no persistent cache)", &.{
-        &.{ wamrc, "run", noop },
+    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "zamrc run (one-step compile+execute, no persistent cache)", &.{
+        &.{ zamrc, "run", noop },
     }, options.samples, options.warmup));
     try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "in-process JIT (default)", &.{
-        &.{ wamr, "run", noop },
+        &.{ zamr, "run", noop },
     }, options.samples, options.warmup));
-    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &full_env, "in-process JIT, WAMR_JIT_FULL_OPT=1", &.{
-        &.{ wamr, "run", noop },
+    try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &full_env, "in-process JIT, ZAMR_JIT_FULL_OPT=1", &.{
+        &.{ zamr, "run", noop },
     }, options.samples, options.warmup));
     // #1141: repeat runs served from the content-keyed `.cwasm` cache.
     const cache_dir = try std.fs.path.join(allocator, &.{ scratch.path, "cwasm-cache" });
     const cache_flag = try std.fmt.allocPrint(allocator, "--cache={s}", .{cache_dir});
-    try samples.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &env, "in-process JIT, --cache hit (repeat run)", &.{ wamr, "run", cache_flag, noop }, options));
-    try samples.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &full_env, "in-process JIT, WAMR_JIT_FULL_OPT=1, --cache hit (repeat run)", &.{ wamr, "run", cache_flag, noop }, options));
+    try samples.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &env, "in-process JIT, --cache hit (repeat run)", &.{ zamr, "run", cache_flag, noop }, options));
+    try samples.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &full_env, "in-process JIT, ZAMR_JIT_FULL_OPT=1, --cache hit (repeat run)", &.{ zamr, "run", cache_flag, noop }, options));
     if (wasmtime) |exe| try samples.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "wasmtime run (default JIT)", &.{
         &.{ exe, "run", noop },
     }, options.samples, options.warmup));
@@ -499,28 +499,28 @@ fn benchmark(init: std.process.Init, options: Options) !void {
     // so wall time is dominated by compilation unless the cache serves it.
     const wasm = try std.fs.path.join(allocator, &.{ root, "tests/benchmarks/coremark/coremark_wasi.wasm" });
     const artifact = try std.fs.path.join(allocator, &.{ scratch.path, "coremark.cwasm" });
-    const artifact_output = try runCommand(init.gpa, io, scratch.path, &env, &.{ wamrc, "compile", wasm, "-o", artifact });
+    const artifact_output = try runCommand(init.gpa, io, scratch.path, &env, &.{ zamrc, "compile", wasm, "-o", artifact });
     init.gpa.free(artifact_output);
     std.debug.print("[harness] timing CoreMark repeat-run latency ({d} samples, {d} warmup)...\n", .{ options.samples, options.warmup });
     var repeat: std.ArrayList(Sample) = .empty;
-    try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "AOT warm (wamr run, precompiled .cwasm)", &.{
-        &.{ wamr, "run", artifact, "0", "0", "0x66", "1" },
+    try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "AOT warm (zamr run, precompiled .cwasm)", &.{
+        &.{ zamr, "run", artifact, "0", "0", "0x66", "1" },
     }, options.samples, options.warmup));
     try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &env, "in-process JIT, no cache", &.{
-        &.{ wamr, "run", wasm, "0", "0", "0x66", "1" },
+        &.{ zamr, "run", wasm, "0", "0", "0x66", "1" },
     }, options.samples, options.warmup));
-    try repeat.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &env, "in-process JIT, --cache hit", &.{ wamr, "run", cache_flag, wasm, "0", "0", "0x66", "1" }, options));
-    try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &full_env, "in-process JIT, WAMR_JIT_FULL_OPT=1, no cache", &.{
-        &.{ wamr, "run", wasm, "0", "0", "0x66", "1" },
+    try repeat.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &env, "in-process JIT, --cache hit", &.{ zamr, "run", cache_flag, wasm, "0", "0", "0x66", "1" }, options));
+    try repeat.append(allocator, try timeCommands(init.gpa, io, scratch.path, &full_env, "in-process JIT, ZAMR_JIT_FULL_OPT=1, no cache", &.{
+        &.{ zamr, "run", wasm, "0", "0", "0x66", "1" },
     }, options.samples, options.warmup));
-    try repeat.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &full_env, "in-process JIT, WAMR_JIT_FULL_OPT=1, --cache hit", &.{ wamr, "run", cache_flag, wasm, "0", "0", "0x66", "1" }, options));
+    try repeat.append(allocator, try timeCachedCommand(init.gpa, io, scratch.path, &full_env, "in-process JIT, ZAMR_JIT_FULL_OPT=1, --cache hit", &.{ zamr, "run", cache_flag, wasm, "0", "0", "0x66", "1" }, options));
 
     var rates: std.ArrayList(Throughput) = .empty;
     if (!options.skip_coremark) {
         std.debug.print("[harness] timing CoreMark throughput ({d} runs per mode)...\n", .{options.coremark_runs});
-        try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, "AOT (precompiled .cwasm)", &.{ wamr, "run", artifact }, options.coremark_runs));
-        try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, "in-process JIT (default)", &.{ wamr, "run", wasm }, options.coremark_runs));
-        try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &full_env, "in-process JIT, WAMR_JIT_FULL_OPT=1", &.{ wamr, "run", wasm }, options.coremark_runs));
+        try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, "AOT (precompiled .cwasm)", &.{ zamr, "run", artifact }, options.coremark_runs));
+        try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, "in-process JIT (default)", &.{ zamr, "run", wasm }, options.coremark_runs));
+        try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &full_env, "in-process JIT, ZAMR_JIT_FULL_OPT=1", &.{ zamr, "run", wasm }, options.coremark_runs));
         if (wasmtime) |exe| try rates.append(allocator, try measureCoreMark(init.gpa, io, scratch.path, &env, "wasmtime (default JIT)", &.{ exe, "run", wasm }, options.coremark_runs));
     }
     const host = try hostInfo(allocator, io, &env);

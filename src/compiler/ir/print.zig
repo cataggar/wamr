@@ -2,7 +2,7 @@
 //!
 //! Produces a human-readable text rendering of `IrFunction` /
 //! `IrModule` values, used for debugging optimisation pipeline behaviour
-//! (e.g. `wamrc --dump-ir-after=<pass>`) and unit tests.
+//! (e.g. `zamrc --dump-ir-after=<pass>`) and unit tests.
 //!
 //! Output sketch:
 //!

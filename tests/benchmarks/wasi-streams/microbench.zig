@@ -46,18 +46,18 @@
 //! through each side.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const async_mod = wamr.component_async;
-const ctypes = wamr.component_types;
-const instance_mod = wamr.component_instance;
-const executor = wamr.component_executor;
-const core_types_mod = wamr.types;
-const inst_mod_core = wamr.instance;
-const ExecEnv = wamr.exec_env.ExecEnv;
+const async_mod = zamr.component_async;
+const ctypes = zamr.component_types;
+const instance_mod = zamr.component_instance;
+const executor = zamr.component_executor;
+const core_types_mod = zamr.types;
+const inst_mod_core = zamr.instance;
+const ExecEnv = zamr.exec_env.ExecEnv;
 
 fn nowNs() u64 {
-    return wamr.platform.timeGetBootUs() * std.time.ns_per_us;
+    return zamr.platform.timeGetBootUs() * std.time.ns_per_us;
 }
 
 /// CountingAllocator wraps another allocator and tracks number of

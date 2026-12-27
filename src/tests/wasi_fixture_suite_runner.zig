@@ -226,7 +226,7 @@ test "timing records AOT cache decisions and fixture waits" {
     const cases = [_]suite.Case{.{ .name = "fixture", .path = path, .config = .{ .operations = &operations } }};
     const discovered: suite.Suite = .{ .manifest = .{ .name = "suite", .version = .wasip1 }, .cases = &cases };
     var options: Options = .{
-        .adapter = .wamr,
+        .adapter = .zamr,
         // macOS has no /bin/true.
         .executable = &.{ "/bin/sh", "-c", ":", "sh" },
         .compiler = &.{ "/bin/sh", "-c", ":", "sh" },

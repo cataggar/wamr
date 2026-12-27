@@ -2,15 +2,15 @@
 
 Tier-1 promotion (#1138) replaces a function's entry point, so it only helps later calls. A program that spends its life in one long call, such as a benchmark's `_start` or a batch job's main loop, stayed in Tier-0 baseline code until that call returned. On-stack replacement (OSR) lets the running activation continue in optimized code from a loop header.
 
-OSR exists only where the baseline tier does: x86_64, `-Djit=true`, `WAMR_JIT_TIER=tiered` (the default), and modules without imported or exported tables.
+OSR exists only where the baseline tier does: x86_64, `-Djit=true`, `ZAMR_JIT_TIER=tiered` (the default), and modules without imported or exported tables.
 
 ## Switch
 
-| `WAMR_JIT_OSR` | Effect |
+| `ZAMR_JIT_OSR` | Effect |
 |---|---|
 | unset, `on`, `1`, `true` | on |
 | `off`, `0`, `false`, empty | off: the pre-OSR shared hotness counter at outermost loop headers |
-| `force` | testing aid: every activation blocks at its `WAMR_JIT_TIER1_THRESHOLD`-th loop header until the variant is compiled, then transfers unless it is too deep (see [Native stack](#native-stack)); whole functions are never promoted |
+| `force` | testing aid: every activation blocks at its `ZAMR_JIT_TIER1_THRESHOLD`-th loop header until the variant is compiled, then transfers unless it is too deep (see [Native stack](#native-stack)); whole functions are never promoted |
 
 Values are case-insensitive. Anything else prints a warning and means the default.
 

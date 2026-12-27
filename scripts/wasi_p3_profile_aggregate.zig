@@ -448,7 +448,7 @@ test "aggregate complete matched runs and reject budgeted microbenchmarks" {
                 \\{{"schema_version":1,"kind":"wasi-p3-profile-runs",
                 \\ "metadata":{{"mode":"{s}","platform_id":"{s}","commit":"abc",
                 \\ "optimize":"ReleaseSafe","host":{{"machine":"arm64","system":"{s}"}},
-                \\ "tools":{{"zig":"z","wamr":"w","wamrc":"c"}},"cache":{{}}}},"samples":[]}}
+                \\ "tools":{{"zig":"z","zamr":"w","zamrc":"c"}},"cache":{{}}}},"samples":[]}}
             , .{ mode, platform, system });
             var document = try std.json.parseFromSliceLeaky(Value, allocator, document_json, .{});
             const samples = &document.object.getPtr("samples").?.array;

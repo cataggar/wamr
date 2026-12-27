@@ -4575,7 +4575,7 @@ const WindowsPollTestPipe = if (builtin.os.tag == .windows) struct {
 
 const WindowsMessagePipe = if (builtin.os.tag == .windows) struct {
     const name = std.unicode.utf8ToUtf16LeStringLiteral(
-        "\\\\.\\pipe\\wamr-978-more-data",
+        "\\\\.\\pipe\\zamr-978-more-data",
     );
     const pipe_access_inbound: u32 = 0x0000_0001;
     const pipe_type_message: u32 = 0x0000_0004;

@@ -21,7 +21,7 @@ pub const Invocation = struct {
 
 pub const Report = struct {
     schema_version: u32 = 1,
-    kind: []const u8 = "wamr-native-jit-sample",
+    kind: []const u8 = "zamr-native-jit-sample",
     qualification: []const u8 = "requires-independent-image-and-deployment-evidence",
     request_sha256: []const u8,
     mode: []const u8,

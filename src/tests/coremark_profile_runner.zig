@@ -27,9 +27,9 @@ const builtin = @import("builtin");
 const aot_harness = @import("aot_harness.zig");
 const sigprof = @import("profile/sigprof.zig");
 
-const wamr = @import("wamr");
-const aot_runtime = wamr.aot_runtime;
-const name_section_mod = wamr.name_section;
+const zamr = @import("zamr");
+const aot_runtime = zamr.aot_runtime;
+const name_section_mod = zamr.name_section;
 
 const TopN: usize = 10;
 const HotDisassemble: usize = 3;

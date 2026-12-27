@@ -1364,7 +1364,7 @@ pub const AsyncStream = struct {
     /// forwarded directly to the host (via `on_write` / `on_read`)
     /// instead of being buffered. This is how
     /// `wasi:cli/{stdout,stderr,stdin}@0.3.x.{write,read}-via-stream`
-    /// keep WAMR's single-threaded synchronous model in sync with the
+    /// keep Zamr's single-threaded synchronous model in sync with the
     /// guest's `futures::join!` style concurrent writers — the host
     /// effectively stays "parked" on its end indefinitely, draining /
     /// producing synchronously at every guest op.

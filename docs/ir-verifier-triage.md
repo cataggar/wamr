@@ -1,7 +1,7 @@
 # IR verifier — differential corpus triage (issue #627)
 
-The IR verifier landed in [#626](https://github.com/cataggar/wamr/pull/626) /
-[#624](https://github.com/cataggar/wamr/issues/624) is currently opt-in for the
+The IR verifier landed in [#626](https://github.com/wazig-dev/zamr/pull/626) /
+[#624](https://github.com/wazig-dev/zamr/issues/624) is currently opt-in for the
 differential test suite (`InitOptions.verify_ir = false`). Flipping the default
 to `true` requires that every test currently passing under the legacy
 (verifier-off) pipeline also pass under verification. This page records the
@@ -30,9 +30,9 @@ file's "currently failing" caveat. That is the closing task of #627.
 
 | # | Failing pass | Invariant | Tests | Sub-issue |
 |---|--------------|-----------|-------|-----------|
-| 1 | `inlineSmallFunctions` | `MissingPredecessor` | 8 SIMD param/result tests | [#630](https://github.com/cataggar/wamr/issues/630) |
-| 2 | `inlineSmallFunctions` | `MultipleTerminators` | `two-function linked list (build + traverse)` | [#631](https://github.com/cataggar/wamr/issues/631) |
-| 3 | `promoteLocalsToSSA`   | `MissingPredecessor` | `crcu8 CoreMark CRC kernel`, `linked list traversal in memory` | [#632](https://github.com/cataggar/wamr/issues/632) |
+| 1 | `inlineSmallFunctions` | `MissingPredecessor` | 8 SIMD param/result tests | [#630](https://github.com/wazig-dev/zamr/issues/630) |
+| 2 | `inlineSmallFunctions` | `MultipleTerminators` | `two-function linked list (build + traverse)` | [#631](https://github.com/wazig-dev/zamr/issues/631) |
+| 3 | `promoteLocalsToSSA`   | `MissingPredecessor` | `crcu8 CoreMark CRC kernel`, `linked list traversal in memory` | [#632](https://github.com/wazig-dev/zamr/issues/632) |
 
 Verifier messages (verbatim):
 

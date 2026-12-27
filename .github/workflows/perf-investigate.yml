@@ -17,7 +17,7 @@ name: Perf Investigate
 #      "already attempted", and emits `skip=true` (gating issue creation
 #      below) when no un-attempted idea remains — rather than cycling back
 #      and filing a duplicate.  The `gh` lookups fail loudly instead of
-#      silently re-picking the first idea (regression cataggar/wamr#841).
+#      silently re-picking the first idea (regression wazig-dev/zamr#841).
 #
 # To assign the created issue to Copilot automatically, enable Copilot
 # coding agent for this repository and configure it to watch the

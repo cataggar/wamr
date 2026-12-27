@@ -162,7 +162,7 @@ pub fn parseCpuClassAssignments(
 }
 
 pub const DispatchArgs = struct {
-    repository: []const u8 = "cataggar/wamr",
+    repository: []const u8 = "wazig-dev/zamr",
     workflow: []const u8 = "wasi-thread-bench.yml",
     workflow_ref: []const u8 = "main",
     baseline_sha: []const u8 = "",

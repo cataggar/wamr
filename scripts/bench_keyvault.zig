@@ -245,7 +245,7 @@ pub fn loadManifest(
 
     const tools_raw = try requireObject(allocator, root.get("tools"), "tools", diag);
     var tools: std.StringArrayHashMapUnmanaged(Tool) = .empty;
-    for ([_][]const u8{ "wamr", "wamrc", "wasmtime" }) |tool_name| {
+    for ([_][]const u8{ "zamr", "zamrc", "wasmtime" }) |tool_name| {
         const label = try std.fmt.allocPrint(allocator, "tools.{s}", .{tool_name});
         const sha_label = try std.fmt.allocPrint(allocator, "tools.{s}.sha256", .{tool_name});
         const item = try requireObject(allocator, tools_raw.get(tool_name), label, diag);
@@ -359,8 +359,8 @@ pub fn loadManifest(
                 .{},
             );
         }
-        if (std.mem.eql(u8, key, "WAMR_KEYVAULT_HARNESS")) {
-            return diag.fail(allocator, "workload.env reserves WAMR_KEYVAULT_HARNESS", .{});
+        if (std.mem.eql(u8, key, "ZAMR_KEYVAULT_HARNESS")) {
+            return diag.fail(allocator, "workload.env reserves ZAMR_KEYVAULT_HARNESS", .{});
         }
         try guest_env.append(allocator, .{
             .key = try allocator.dupe(u8, key),
@@ -989,9 +989,9 @@ pub fn validateConfig(
 }
 
 pub const PrecompileCommands = struct {
-    wamr: []const []const u8,
+    zamr: []const []const u8,
     wasmtime: []const []const u8,
-    wamr_manifest: []const u8,
+    zamr_manifest: []const u8,
     wasmtime_cwasm: []const u8,
 };
 
@@ -1000,18 +1000,18 @@ pub fn precompileCommands(
     config: Config,
     artifact_dir: []const u8,
 ) !PrecompileCommands {
-    const wamr_manifest = try std.fs.path.join(allocator, &.{ artifact_dir, "keyvault.cwasm.json" });
+    const zamr_manifest = try std.fs.path.join(allocator, &.{ artifact_dir, "keyvault.cwasm.json" });
     const wasmtime_cwasm = try std.fs.path.join(allocator, &.{ artifact_dir, "keyvault.wasmtime.cwasm" });
-    const wamrc_path = config.tools.get("wamrc").?.path;
+    const zamrc_path = config.tools.get("zamrc").?.path;
     const wasmtime_path = config.tools.get("wasmtime").?.path;
 
-    const wamr = try allocator.dupe([]const u8, &.{
-        wamrc_path,
+    const zamr = try allocator.dupe([]const u8, &.{
+        zamrc_path,
         "compile-component",
         "--target=x86_64",
         config.component,
         "-o",
-        wamr_manifest,
+        zamr_manifest,
     });
     const wasmtime = try allocator.dupe([]const u8, &.{
         wasmtime_path,
@@ -1025,9 +1025,9 @@ pub fn precompileCommands(
         wasmtime_cwasm,
     });
     return .{
-        .wamr = wamr,
+        .zamr = zamr,
         .wasmtime = wasmtime,
-        .wamr_manifest = wamr_manifest,
+        .zamr_manifest = zamr_manifest,
         .wasmtime_cwasm = wasmtime_cwasm,
     };
 }
@@ -1038,12 +1038,12 @@ pub fn runtimeCommand(
     config: Config,
     runtime: []const u8,
     output_dir: []const u8,
-    wamr_manifest: []const u8,
+    zamr_manifest: []const u8,
     wasmtime_cwasm: []const u8,
     diag: *Diagnostic,
 ) HarnessError![]const []const u8 {
     var env_entries: std.ArrayList(EnvEntry) = .empty;
-    try env_entries.append(allocator, .{ .key = "WAMR_KEYVAULT_HARNESS", .value = "1" });
+    try env_entries.append(allocator, .{ .key = "ZAMR_KEYVAULT_HARNESS", .value = "1" });
     for (config.guest_env) |entry| {
         try env_entries.append(allocator, entry);
     }
@@ -1057,13 +1057,13 @@ pub fn runtimeCommand(
     const resolved_out = try resolvePath(allocator, io, cwd_real, output_dir);
     var command: std.ArrayList([]const u8) = .empty;
 
-    if (std.mem.eql(u8, runtime, "wamr")) {
-        const wamr_path = config.tools.get("wamr").?.path;
+    if (std.mem.eql(u8, runtime, "zamr")) {
+        const zamr_path = config.tools.get("zamr").?.path;
         try command.appendSlice(allocator, &.{
-            wamr_path,
+            zamr_path,
             "run",
             "--precompiled-manifest",
-            wamr_manifest,
+            zamr_manifest,
         });
         for (env_entries.items) |entry| {
             try command.appendSlice(allocator, &.{
@@ -1295,7 +1295,7 @@ fn cleanDirectoryContents(allocator: Allocator, io: Io, dir_path: []const u8) !v
 }
 
 pub const PrecompileResult = struct {
-    wamr_manifest: []const u8,
+    zamr_manifest: []const u8,
     wasmtime_cwasm: []const u8,
     report: Value,
 };
@@ -1327,31 +1327,31 @@ pub fn precompile(
         };
         const prefix = try std.fs.path.join(allocator, &.{ frame_dir, "keyvault" });
         frame_env = try allocator.dupe(EnvEntry, &.{
-            .{ .key = "WAMR_AOT_FRAME_ATTRIBUTION", .value = prefix },
+            .{ .key = "ZAMR_AOT_FRAME_ATTRIBUTION", .value = prefix },
             .{
-                .key = "WAMR_AOT_FRAME_ATTRIBUTION_MODULE",
+                .key = "ZAMR_AOT_FRAME_ATTRIBUTION_MODULE",
                 .value = try std.fmt.allocPrint(allocator, "{d}", .{config.perf.core_index}),
             },
             .{
-                .key = "WAMR_AOT_FRAME_ATTRIBUTION_FUNC",
+                .key = "ZAMR_AOT_FRAME_ATTRIBUTION_FUNC",
                 .value = try std.fmt.allocPrint(allocator, "{d}", .{config.perf.hot_func.?}),
             },
         });
     }
 
-    const wamr_start = Io.Timestamp.now(io, .awake);
+    const zamr_start = Io.Timestamp.now(io, .awake);
     _ = try runChecked(
         allocator,
         io,
-        cmds.wamr,
+        cmds.zamr,
         timeout_seconds,
-        "WAMR precompile",
+        "Zamr precompile",
         frame_env,
         hooks,
         diag,
     );
-    const wamr_ns = wamr_start.untilNow(io, .awake).toNanoseconds();
-    const wamr_seconds: f64 = @as(f64, @floatFromInt(@max(wamr_ns, 1))) / 1e9;
+    const zamr_ns = zamr_start.untilNow(io, .awake).toNanoseconds();
+    const zamr_seconds: f64 = @as(f64, @floatFromInt(@max(zamr_ns, 1))) / 1e9;
 
     const wasmtime_start = Io.Timestamp.now(io, .awake);
     _ = try runChecked(
@@ -1367,7 +1367,7 @@ pub fn precompile(
     const wasmtime_ns = wasmtime_start.untilNow(io, .awake).toNanoseconds();
     const wasmtime_seconds: f64 = @as(f64, @floatFromInt(@max(wasmtime_ns, 1))) / 1e9;
 
-    if (!isRegularFile(io, cmds.wamr_manifest) or !isRegularFile(io, cmds.wasmtime_cwasm)) {
+    if (!isRegularFile(io, cmds.zamr_manifest) or !isRegularFile(io, cmds.wasmtime_cwasm)) {
         return diag.fail(allocator, "precompile completed without producing both artifacts", .{});
     }
 
@@ -1405,12 +1405,12 @@ pub fn precompile(
         try artifacts_arr.append(.{ .object = a_obj });
     }
 
-    var wamr_cmd_arr = Array.init(allocator);
-    for (cmds.wamr) |arg| try wamr_cmd_arr.append(.{ .string = arg });
+    var zamr_cmd_arr = Array.init(allocator);
+    for (cmds.zamr) |arg| try zamr_cmd_arr.append(.{ .string = arg });
     var wasmtime_cmd_arr = Array.init(allocator);
     for (cmds.wasmtime) |arg| try wasmtime_cmd_arr.append(.{ .string = arg });
     var cmds_obj: ObjectMap = .empty;
-    try cmds_obj.put(allocator, "wamr", .{ .array = wamr_cmd_arr });
+    try cmds_obj.put(allocator, "zamr", .{ .array = zamr_cmd_arr });
     try cmds_obj.put(allocator, "wasmtime", .{ .array = wasmtime_cmd_arr });
 
     var rep: ObjectMap = .empty;
@@ -1418,11 +1418,11 @@ pub fn precompile(
     try rep.put(allocator, "commands", .{ .object = cmds_obj });
     try rep.put(allocator, "excluded_from_measurement", .{ .bool = true });
     try rep.put(allocator, "frame_attribution", frame_artifact);
-    try rep.put(allocator, "wamr_seconds", .{ .float = wamr_seconds });
+    try rep.put(allocator, "zamr_seconds", .{ .float = zamr_seconds });
     try rep.put(allocator, "wasmtime_seconds", .{ .float = wasmtime_seconds });
 
     return .{
-        .wamr_manifest = cmds.wamr_manifest,
+        .zamr_manifest = cmds.zamr_manifest,
         .wasmtime_cwasm = cmds.wasmtime_cwasm,
         .report = .{ .object = rep },
     };
@@ -1436,7 +1436,7 @@ pub fn runOne(
     phase: []const u8,
     index: usize,
     output_root: []const u8,
-    wamr_manifest: []const u8,
+    zamr_manifest: []const u8,
     wasmtime_cwasm: []const u8,
     timeout_seconds: f64,
     hooks: Hooks,
@@ -1454,7 +1454,7 @@ pub fn runOne(
         config,
         runtime,
         output_dir,
-        wamr_manifest,
+        zamr_manifest,
         wasmtime_cwasm,
         diag,
     );
@@ -1734,7 +1734,7 @@ pub fn runPerf(
     io: Io,
     config: Config,
     work_dir: []const u8,
-    wamr_manifest: []const u8,
+    zamr_manifest: []const u8,
     wasmtime_cwasm: []const u8,
     timeout_seconds: f64,
     reference_output: Value,
@@ -1787,13 +1787,13 @@ pub fn runPerf(
         allocator,
         io,
         config,
-        "wamr",
+        "zamr",
         output_dir,
-        wamr_manifest,
+        zamr_manifest,
         wasmtime_cwasm,
         diag,
     );
-    const perf_data = try std.fs.path.join(allocator, &.{ perf_dir, "wamr.perf.data" });
+    const perf_data = try std.fs.path.join(allocator, &.{ perf_dir, "zamr.perf.data" });
     var command: std.ArrayList([]const u8) = .empty;
     try command.appendSlice(allocator, &.{
         "perf",
@@ -1815,7 +1815,7 @@ pub fn runPerf(
         io,
         command.items,
         timeout_seconds,
-        "WAMR perf capture",
+        "Zamr perf capture",
         null,
         hooks,
         diag,
@@ -1827,7 +1827,7 @@ pub fn runPerf(
     if (response_bytes != config.expected_response_bytes or
         !(try canonicalJsonEquals(allocator, current_output, reference_output)))
     {
-        return diag.fail(allocator, "profiled WAMR run was not semantically equivalent", .{});
+        return diag.fail(allocator, "profiled Zamr run was not semantically equivalent", .{});
     }
 
     const artifacts_dir = try std.fs.path.join(allocator, &.{ work_dir, "artifacts" });
@@ -1836,7 +1836,7 @@ pub fn runPerf(
     if (!isRegularFile(io, core)) {
         return diag.fail(
             allocator,
-            "configured perf core artifact is absent: {s}; check perf.core_index and the WAMR manifest",
+            "configured perf core artifact is absent: {s}; check perf.core_index and the Zamr manifest",
             .{core},
         );
     }
@@ -1997,7 +1997,7 @@ pub fn renderMarkdown(allocator: Allocator, report: Value) ![]const u8 {
 
     const root = report.object;
     const timing = root.get("timing").?.object;
-    const wamr = timing.get("wamr").?.object;
+    const zamr = timing.get("zamr").?.object;
     const wasmtime = timing.get("wasmtime").?.object;
     const host = root.get("host").?.object;
     const plan = root.get("plan").?.object;
@@ -2023,10 +2023,10 @@ pub fn renderMarkdown(allocator: Allocator, report: Value) ![]const u8 {
     try w.writeAll("|---|---|---:|---:|---:|---:|---:|\n");
 
     inline for ([_]struct { label: []const u8, key: []const u8 }{
-        .{ .label = "WAMR", .key = "wamr" },
+        .{ .label = "Zamr", .key = "zamr" },
         .{ .label = "Wasmtime", .key = "wasmtime" },
     }) |rt_info| {
-        const rt_obj = if (std.mem.eql(u8, rt_info.key, "wamr")) wamr else wasmtime;
+        const rt_obj = if (std.mem.eql(u8, rt_info.key, "zamr")) zamr else wasmtime;
         var samples_buf: Io.Writer.Allocating = .init(allocator);
         for (rt_obj.get("samples_seconds").?.array.items, 0..) |sv, idx| {
             if (idx > 0) try samples_buf.writer.writeAll(", ");
@@ -2047,8 +2047,8 @@ pub fn renderMarkdown(allocator: Allocator, report: Value) ![]const u8 {
     }
 
     try w.print(
-        "\n**Wasmtime-time/WAMR-time ratio: {d:.4}×**\n\n",
-        .{jsonFloat(timing.get("wasmtime_time_over_wamr_time").?)},
+        "\n**Wasmtime-time/Zamr-time ratio: {d:.4}×**\n\n",
+        .{jsonFloat(timing.get("wasmtime_time_over_zamr_time").?)},
     );
     try w.writeAll("## Semantic equivalence\n\n");
     try w.print("- `tcgc.compile` bytes: {d}\n", .{equivalence.get("tcgc_response_bytes").?.integer});
@@ -2230,7 +2230,7 @@ pub fn execute(
     var w_idx: usize = 1;
     const warmup_count: usize = @intCast(options.warmups);
     while (w_idx <= warmup_count) : (w_idx += 1) {
-        for ([_][]const u8{ "wamr", "wasmtime" }) |rt| {
+        for ([_][]const u8{ "zamr", "wasmtime" }) |rt| {
             const rec = try runOne(
                 allocator,
                 io,
@@ -2239,7 +2239,7 @@ pub fn execute(
                 "warmup",
                 w_idx,
                 outputs_dir,
-                precompiled.wamr_manifest,
+                precompiled.zamr_manifest,
                 precompiled.wasmtime_cwasm,
                 options.run_timeout,
                 hooks,
@@ -2252,9 +2252,9 @@ pub fn execute(
     var m_idx: usize = 1;
     while (m_idx <= options.runs) : (m_idx += 1) {
         const order = if (m_idx % 2 == 1)
-            [_][]const u8{ "wamr", "wasmtime" }
+            [_][]const u8{ "zamr", "wasmtime" }
         else
-            [_][]const u8{ "wasmtime", "wamr" };
+            [_][]const u8{ "wasmtime", "zamr" };
         for (order) |rt| {
             const rec = try runOne(
                 allocator,
@@ -2264,7 +2264,7 @@ pub fn execute(
                 "measure",
                 m_idx,
                 outputs_dir,
-                precompiled.wamr_manifest,
+                precompiled.zamr_manifest,
                 precompiled.wasmtime_cwasm,
                 options.run_timeout,
                 hooks,
@@ -2275,17 +2275,17 @@ pub fn execute(
     }
 
     const equivalence = try verifyEquivalence(allocator, records.items, diag);
-    const wamr_samples = try parseTimingSamples(allocator, records.items, "wamr", diag);
+    const zamr_samples = try parseTimingSamples(allocator, records.items, "zamr", diag);
     const wasmtime_samples = try parseTimingSamples(allocator, records.items, "wasmtime", diag);
-    const wamr_stats = try sampleStats(allocator, wamr_samples);
+    const zamr_stats = try sampleStats(allocator, zamr_samples);
     const wasmtime_stats = try sampleStats(allocator, wasmtime_samples);
     const ratio = jsonFloat(wasmtime_stats.object.get("mean_seconds").?) /
-        jsonFloat(wamr_stats.object.get("mean_seconds").?);
+        jsonFloat(zamr_stats.object.get("mean_seconds").?);
 
     var timing_obj: ObjectMap = .empty;
-    try timing_obj.put(allocator, "wamr", wamr_stats);
+    try timing_obj.put(allocator, "zamr", zamr_stats);
     try timing_obj.put(allocator, "wasmtime", wasmtime_stats);
-    try timing_obj.put(allocator, "wasmtime_time_over_wamr_time", .{ .float = ratio });
+    try timing_obj.put(allocator, "wasmtime_time_over_zamr_time", .{ .float = ratio });
 
     var measured_reference: ?Value = null;
     for (records.items) |rec_val| {
@@ -2301,7 +2301,7 @@ pub fn execute(
             io,
             config,
             work_dir,
-            precompiled.wamr_manifest,
+            precompiled.zamr_manifest,
             precompiled.wasmtime_cwasm,
             options.run_timeout,
             measured_reference.?,
@@ -2633,7 +2633,7 @@ const TestFixture = struct {
         const tool_sha = try sha256File(allocator, io, self.tool, &diag);
 
         var tools_obj: ObjectMap = .empty;
-        for ([_][]const u8{ "wamr", "wamrc", "wasmtime" }) |name| {
+        for ([_][]const u8{ "zamr", "zamrc", "wasmtime" }) |name| {
             var t: ObjectMap = .empty;
             try t.put(allocator, "path", .{ .string = self.tool });
             try t.put(allocator, "sha256", .{ .string = tool_sha });
@@ -2755,7 +2755,7 @@ test "manifest rejects placeholders and short revisions" {
 
     var diag: Diagnostic = .{};
     var doc = try fx.manifestDocument(allocator, io);
-    try doc.object.getPtr("tools").?.object.getPtr("wamr").?.object.put(
+    try doc.object.getPtr("tools").?.object.getPtr("zamr").?.object.put(
         allocator,
         "sha256",
         .{ .string = "0000000000000000000000000000000000000000000000000000000000000000" },
@@ -2766,7 +2766,7 @@ test "manifest rejects placeholders and short revisions" {
     try std.testing.expectError(error.HarnessFailed, loadManifest(allocator, io, fx.manifest, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "non-zero") != null);
 
-    try doc.object.getPtr("tools").?.object.getPtr("wamr").?.object.put(
+    try doc.object.getPtr("tools").?.object.getPtr("zamr").?.object.put(
         allocator,
         "sha256",
         .{ .string = try sha256File(allocator, io, fx.tool, &diag) },
@@ -2847,20 +2847,20 @@ test "command construction precompiles then runs artifacts" {
     const artifacts = try std.fs.path.join(allocator, &.{ fx.scratch, "artifacts" });
     const cmds = try precompileCommands(allocator, config, artifacts);
 
-    try std.testing.expectEqualStrings("compile-component", cmds.wamr[1]);
-    try std.testing.expectEqualStrings("--target=x86_64", cmds.wamr[2]);
-    try std.testing.expectEqualStrings(config.component, cmds.wamr[3]);
+    try std.testing.expectEqualStrings("compile-component", cmds.zamr[1]);
+    try std.testing.expectEqualStrings("--target=x86_64", cmds.zamr[2]);
+    try std.testing.expectEqualStrings(config.component, cmds.zamr[3]);
     try std.testing.expectEqualStrings("-o", cmds.wasmtime[cmds.wasmtime.len - 2]);
     try std.testing.expectEqualStrings(cmds.wasmtime_cwasm, cmds.wasmtime[cmds.wasmtime.len - 1]);
 
     const out = try std.fs.path.join(allocator, &.{ fx.scratch, "out" });
-    const wamr_run = try runtimeCommand(
+    const zamr_run = try runtimeCommand(
         allocator,
         io,
         config,
-        "wamr",
+        "zamr",
         out,
-        cmds.wamr_manifest,
+        cmds.zamr_manifest,
         cmds.wasmtime_cwasm,
         &diag,
     );
@@ -2870,20 +2870,20 @@ test "command construction precompiles then runs artifacts" {
         config,
         "wasmtime",
         out,
-        cmds.wamr_manifest,
+        cmds.zamr_manifest,
         cmds.wasmtime_cwasm,
         &diag,
     );
 
-    const wamr_joined = try std.mem.join(allocator, " ", wamr_run);
+    const zamr_joined = try std.mem.join(allocator, " ", zamr_run);
     const wasmtime_joined = try std.mem.join(allocator, " ", wasmtime_run);
-    try std.testing.expect(std.mem.indexOf(u8, wamr_joined, "--precompiled-manifest") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wamr_joined, cmds.wamr_manifest) != null);
-    try std.testing.expect(std.mem.indexOf(u8, wamr_joined, "WAMR_KEYVAULT_HARNESS=1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wamr_joined, "compile-component") == null);
+    try std.testing.expect(std.mem.indexOf(u8, zamr_joined, "--precompiled-manifest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zamr_joined, cmds.zamr_manifest) != null);
+    try std.testing.expect(std.mem.indexOf(u8, zamr_joined, "ZAMR_KEYVAULT_HARNESS=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zamr_joined, "compile-component") == null);
     try std.testing.expect(std.mem.indexOf(u8, wasmtime_joined, "--allow-precompiled") != null);
     try std.testing.expect(std.mem.indexOf(u8, wasmtime_joined, cmds.wasmtime_cwasm) != null);
-    try std.testing.expect(std.mem.indexOf(u8, wasmtime_joined, "WAMR_KEYVAULT_HARNESS=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wasmtime_joined, "ZAMR_KEYVAULT_HARNESS=1") != null);
 }
 
 test "timing and tcgc output parsing" {
@@ -2904,14 +2904,14 @@ test "timing and tcgc output parsing" {
     var records = Array.init(allocator);
     for ([_]f64{ 5.1, 5.2, 5.3, 5.4, 5.5 }) |v| {
         var r: ObjectMap = .empty;
-        try r.put(allocator, "runtime", .{ .string = "wamr" });
+        try r.put(allocator, "runtime", .{ .string = "zamr" });
         try r.put(allocator, "phase", .{ .string = "measure" });
         try r.put(allocator, "elapsed_seconds", .{ .float = v });
         try records.append(.{ .object = r });
     }
-    const samples = try parseTimingSamples(allocator, records.items, "wamr", &diag);
+    const samples = try parseTimingSamples(allocator, records.items, "zamr", &diag);
     try std.testing.expectApproxEqAbs(@as(f64, 5.3), samples[2], 1e-9);
-    try std.testing.expectError(error.HarnessFailed, parseTimingSamples(allocator, records.items[0..4], "wamr", &diag));
+    try std.testing.expectError(error.HarnessFailed, parseTimingSamples(allocator, records.items[0..4], "zamr", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "at least 5") != null);
 }
 
@@ -2934,7 +2934,7 @@ test "equivalence detects 58187 58188 and file hash drift" {
     try out_obj.put(allocator, "files", .{ .array = files_arr });
 
     var base: ObjectMap = .empty;
-    try base.put(allocator, "runtime", .{ .string = "wamr" });
+    try base.put(allocator, "runtime", .{ .string = "zamr" });
     try base.put(allocator, "phase", .{ .string = "measure" });
     try base.put(allocator, "index", .{ .integer = 1 });
     try base.put(allocator, "tcgc_response_bytes", .{ .integer = 58187 });
@@ -2976,7 +2976,7 @@ test "missing prerequisite is actionable" {
     const config = try loadManifest(allocator, io, fx.manifest, &diag);
     try Io.Dir.cwd().deleteFile(io, fx.tool);
     try std.testing.expectError(error.HarnessFailed, validateConfig(allocator, io, config, .{}, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message, "required wamr binary is absent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "required zamr binary is absent") != null);
 }
 
 test "profile mode never falls back when unsupported" {
@@ -3185,12 +3185,12 @@ test "profile precompile requires selected sidecar" {
             _: *Diagnostic,
         ) HarnessError!CompletedProcess {
             const self: *const @This() = @ptrCast(@alignCast(raw_ctx.?));
-            if (std.mem.eql(u8, label, "WAMR precompile")) {
+            if (std.mem.eql(u8, label, "Zamr precompile")) {
                 const expected_prefix = std.fs.path.join(alloc, &.{ self.artifacts, "frame", "keyvault" }) catch return error.OutOfMemory;
                 var found = false;
                 if (extra_env) |entries| {
                     for (entries) |e| {
-                        if (std.mem.eql(u8, e.key, "WAMR_AOT_FRAME_ATTRIBUTION") and std.mem.eql(u8, e.value, expected_prefix)) {
+                        if (std.mem.eql(u8, e.key, "ZAMR_AOT_FRAME_ATTRIBUTION") and std.mem.eql(u8, e.value, expected_prefix)) {
                             found = true;
                         }
                     }
@@ -3272,7 +3272,7 @@ test "profile reports matching sidecar and rejects wrong identity" {
             if (std.mem.eql(u8, label, "exact-image frame metadata validation")) {
                 return defaultRunChecked(alloc, call_io, command, timeout_seconds, label, extra_env, call_diag);
             }
-            if (std.mem.eql(u8, label, "WAMR perf capture")) {
+            if (std.mem.eql(u8, label, "Zamr perf capture")) {
                 const gen_file = std.fs.path.join(alloc, &.{ self.scratch, "perf", "output", "generated.zig" }) catch return error.OutOfMemory;
                 Io.Dir.cwd().writeFile(call_io, .{ .sub_path = gen_file, .data = "same\n" }) catch return error.HarnessFailed;
                 return .{ .stdout = "got 58187 bytes back from tcgc.compile" };
@@ -3429,7 +3429,7 @@ test "controlled end to end smoke" {
     var diag: Diagnostic = .{};
     var doc = try fx.manifestDocument(allocator, io);
     const current_sha = try sha256File(allocator, io, fx.tool, &diag);
-    for ([_][]const u8{ "wamr", "wamrc", "wasmtime" }) |t_name| {
+    for ([_][]const u8{ "zamr", "zamrc", "wasmtime" }) |t_name| {
         try doc.object.getPtr("tools").?.object.getPtr(t_name).?.object.put(allocator, "sha256", .{ .string = current_sha });
     }
     try fx.writeManifest(allocator, io, doc);
@@ -3451,10 +3451,10 @@ test "controlled end to end smoke" {
     }, .{}, &diag);
 
     const timing = report.object.get("timing").?.object;
-    try std.testing.expectEqual(@as(i64, 5), timing.get("wamr").?.object.get("runs").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), timing.get("zamr").?.object.get("runs").?.integer);
     try std.testing.expectEqual(@as(i64, 5), timing.get("wasmtime").?.object.get("runs").?.integer);
     try std.testing.expect(report.object.get("equivalence").?.object.get("cross_runtime_exact_match").?.bool);
     try std.testing.expect(isRegularFile(io, report_json));
     const md_text = try Io.Dir.cwd().readFileAlloc(io, report_markdown, allocator, .limited(1024 * 1024));
-    try std.testing.expect(std.mem.indexOf(u8, md_text, "Wasmtime-time/WAMR-time ratio") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_text, "Wasmtime-time/Zamr-time ratio") != null);
 }

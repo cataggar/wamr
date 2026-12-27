@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/cataggar/wamr/tests/benchmarks/wasi-threads/report.schema.json",
-  "title": "Paired-revision WAMR WASI thread benchmark report",
+  "$id": "https://github.com/wazig-dev/zamr/tests/benchmarks/wasi-threads/report.schema.json",
+  "title": "Paired-revision Zamr WASI thread benchmark report",
   "type": "object",
   "additionalProperties": false,
   "required": [

@@ -1,7 +1,7 @@
 //! Threads that are kept after a job and run the next one.
 //!
 //! A new thread costs more than a short job: the standard library zeroes and
-//! faults in a 256 KiB thread-local signal stack for each one, and `wamr serve`
+//! faults in a 256 KiB thread-local signal stack for each one, and `zamr serve`
 //! started a thread for every HTTP response it wrote.
 
 const std = @import("std");

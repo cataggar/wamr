@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     var module = try zabt.text.Parser.parseModule(allocator, source);
     defer module.deinit();
     // The pinned Zabt validator rejects its own null-funcref sentinel.
-    // The matching wamrc loader validates the emitted wasm instead.
+    // The matching zamrc loader validates the emitted wasm instead.
     const bytes = try zabt.binary.writer.writeModule(allocator, &module);
     defer allocator.free(bytes);
     try cwd.writeFile(init.io, .{ .sub_path = args[2], .data = bytes });

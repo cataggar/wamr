@@ -1,6 +1,6 @@
 //! Component / core-module AOT precompilation (compile-only half).
 //!
-//! Split out of `src/component/aot.zig` so the runtime CLI (`wamr`)
+//! Split out of `src/component/aot.zig` so the runtime CLI (`zamr`)
 //! can link against the manifest loader without dragging in the
 //! compiler crate. The runtime-only declarations
 //! (`LoadedManifest`, `loadManifest`, `defaultManifestPathFor`,
@@ -106,7 +106,7 @@ pub const PrecompileOptions = struct {
         .aarch64 => .aarch64,
         else => .x86_64,
     },
-    /// When false, skip IR optimization passes (mirrors `wamrc compile -O0`).
+    /// When false, skip IR optimization passes (mirrors `zamrc compile -O0`).
     /// Useful for #743-style AOT-codegen bisection: if a bug disappears at
     /// `-O0` we know it's in the optimization pipeline; if it persists the
     /// bug is in the frontend / SSA / codegen.
@@ -125,23 +125,23 @@ pub const PrecompileOptions = struct {
     /// #743 / #761: per-core module index used by `:mod=N` bisect
     /// filters. The component driver sets this to the per-core index
     /// before each `compileCoreWasm` call; the single-module
-    /// `wamrc compile` path leaves it at the default 0 (which still
+    /// `zamrc compile` path leaves it at the default 0 (which still
     /// matches `:mod=0` filters, as intended).
     module_idx: u32 = 0,
     /// Optional pass-loop timing/progress diagnostics, normally parsed by
-    /// `wamrc` from `WAMR_AOT_PASS_TIMING*`.
+    /// `zamrc` from `ZAMR_AOT_PASS_TIMING*`.
     pass_timing: passes.PassTimingOptions = .{},
     /// Optional analysis recomputation diagnostics, normally parsed by
-    /// `wamrc` from `WAMR_AOT_ANALYSIS_TIMING*`.
+    /// `zamrc` from `ZAMR_AOT_ANALYSIS_TIMING*`.
     analysis_timing: passes.AnalysisTimingOptions = .{},
     /// Optional native-codegen timing diagnostics (#778), normally parsed
-    /// by `wamrc` from `WAMR_AOT_CODEGEN_TIMING*`.
+    /// by `zamrc` from `ZAMR_AOT_CODEGEN_TIMING*`.
     codegen_timing: passes.CodegenTimingOptions = .{},
     /// Optional per-function spill-cost diagnostics (#808 Lever 1),
-    /// normally parsed by `wamrc` from `WAMR_AOT_SPILL_METRIC*`.
+    /// normally parsed by `zamrc` from `ZAMR_AOT_SPILL_METRIC*`.
     spill_metric: passes.SpillMetricOptions = .{},
     /// Optional versioned x86 frame-origin sidecars, normally parsed by
-    /// `wamrc` from `WAMR_AOT_FRAME_ATTRIBUTION*`.
+    /// `zamrc` from `ZAMR_AOT_FRAME_ATTRIBUTION*`.
     frame_attribution: passes.FrameAttributionOptions = .{},
     /// Tail-duplication compile-time guard/cap options.
     tail_duplication: passes.TailDuplicationOptions = .{},
@@ -172,7 +172,7 @@ pub const PrecompileOptions = struct {
     cancel_points: bool = false,
     /// Emit deterministic fuel-decrement polls on VmCtx.cancel_flag.
     fuel_points: bool = false,
-    /// JIT execution tier selection: `.ssa` (default, unchanged for `wamrc`),
+    /// JIT execution tier selection: `.ssa` (default, unchanged for `zamrc`),
     /// `.baseline` (fast single-pass Tier-0), or `.tiered` (Tier-0 + background Tier-1 `.full`).
     jit_tier: JitTier = .ssa,
     /// Hotness counter threshold before enqueueing background Tier-1 promotion.
@@ -212,7 +212,7 @@ pub const LazyJitOut = struct {
     /// stashes it in an `InMemoryPrecompiled.lazy_sidecars` entry,
     /// which `setupLazyJit`/`LazyCompileDriver` may later attach using
     /// a *different* allocator supplied by whatever instantiates the
-    /// component (e.g. the `wamr` CLI's per-run `ArenaAllocator`, see
+    /// component (e.g. the `zamr` CLI's per-run `ArenaAllocator`, see
     /// `main.zig`'s `runComponent`). Freeing these slices with that
     /// instantiation-time allocator instead of the one that actually
     /// produced them silently leaks them (an `ArenaAllocator.free()`
@@ -331,7 +331,7 @@ pub fn compileCoreWasmCached(
     }
     if (opts.control) |c| try c.poll();
     var phase_start = try phaseNow(opts);
-    // Lifetime split mirrors `src/compiler/main.zig` (`wamrc compile`)
+    // Lifetime split mirrors `src/compiler/main.zig` (`zamrc compile`)
     // to bound peak memory on large modules (issue #640). The parsed
     // module lives in a transient `module_arena`; IR + passes +
     // codegen go on the outer GPA so per-function intermediates are
@@ -438,7 +438,7 @@ pub fn compileCoreWasmCached(
             allocator,
             .{
                 // The default `opts.verify_mode` matches single-module
-                // `wamrc compile`: run the IR verifier after every pass in
+                // `zamrc compile`: run the IR verifier after every pass in
                 // safe builds, and keep it off in release unless requested.
                 // Components are heavy
                 // (the StarlingMonkey-bundled wasms used by jco have
@@ -446,7 +446,7 @@ pub fn compileCoreWasmCached(
                 // — operand-type-mismatch on `select` propagating
                 // through chained selects — are silent miscompiles
                 // that cost far more to debug at runtime than to catch
-                // here, but `wamrc compile-component --verify-ir=off` can
+                // here, but `zamrc compile-component --verify-ir=off` can
                 // force it off for compile-time triage.
                 //
                 // Note: `-O0` (this branch's else arm) intentionally
@@ -461,7 +461,7 @@ pub fn compileCoreWasmCached(
                 .verify_mode = opts.verify_mode,
                 .control = opts.control,
                 // #761 / #743: thread the global bisect spec through
-                // so `WAMR_AOT_SKIP_PASS=...:fn=<idx>` narrows the
+                // so `ZAMR_AOT_SKIP_PASS=...:fn=<idx>` narrows the
                 // partial pipeline to one suspect function. The pass
                 // loop forces verify off per-function for any function
                 // affected by the spec to keep partial-pipeline IR
@@ -485,7 +485,7 @@ pub fn compileCoreWasmCached(
     }
     // #540/#1144: Apply the same post-optimization codegen lowering
     // (`coalescePhiLocalsToParallelCopy` on both aarch64 and x86_64) that
-    // `wamrc compile` runs, skipping deferred lazy-JIT functions whose
+    // `zamrc compile` runs, skipping deferred lazy-JIT functions whose
     // per-function pipeline runs on first call in `LazyCompileDriver`.
     try passes.applyPostOptCodegenLoweringWithSkipControlled(
         &ir_module,
@@ -500,7 +500,7 @@ pub fn compileCoreWasmCached(
     // #761 Phase 2: drive codegen through the cache-aware path so a
     // caller-provided `reuse` short-circuits per-function compile for
     // matching IR hashes, and the freshly-built cache can be moved
-    // back to the caller (typically the `wamrc compile-component
+    // back to the caller (typically the `zamrc compile-component
     // --cache-dir <dir>` driver, which then persists one file per
     // core). When `cache_ctx.reuse == null` and `cache_ctx.produced
     // == null` the behaviour is identical to the historical
@@ -508,7 +508,7 @@ pub fn compileCoreWasmCached(
     // free it on return.
     const target_abi = codegen_cache.TargetAbi.forHost(opts.target_arch);
     const epoch_inputs: codegen_cache.ModuleEpochInputs = .{
-        .wamr_build_id = config.version,
+        .zamr_build_id = config.version,
         .target_arch = opts.target_arch,
         .target_abi = target_abi,
         .import_count = ir_module.import_count,
@@ -595,7 +595,7 @@ pub fn compileCoreWasmCached(
         const build_id_dup = allocator.dupe(u8, config.version) catch return error.OutOfMemory;
         errdefer allocator.free(build_id_dup);
         dst.* = codegen_cache.Cache{
-            .wamr_build_id = build_id_dup,
+            .zamr_build_id = build_id_dup,
             .target_arch = opts.target_arch,
             .target_abi = target_abi,
             .module_epoch = module_epoch,
@@ -1118,7 +1118,7 @@ pub fn precompileComponent(
         // capture the freshly-built cache to persist back. Header
         // mismatches are NOT errors — they just yield a warning + a
         // full recompile for that core, matching the single-module
-        // `wamrc compile --cache` behaviour.
+        // `zamrc compile --cache` behaviour.
         var per_core_cache_path: ?[]u8 = null;
         defer if (per_core_cache_path) |p| allocator.free(p);
         var loaded_cache: ?codegen_cache.Cache = null;
@@ -1196,7 +1196,7 @@ pub fn precompileComponent(
 
     const manifest = Manifest{
         .version = manifest_format_version,
-        .wamr_build_id = build_id,
+        .zamr_build_id = build_id,
         .component_digest = component_digest,
         .component_sha256 = component_sha256,
         .modules = entries.items,
@@ -1220,7 +1220,7 @@ pub fn precompileComponent(
 /// core-module walk and per-core `compileCoreWasm` calls, but with no
 /// filesystem I/O at all — no manifest JSON, no per-core `.cwasm`
 /// files, no per-core codegen cache directory. Used by the in-process
-/// JIT path so `wamr run some_component.wasm` (no sibling
+/// JIT path so `zamr run some_component.wasm` (no sibling
 /// `.cwasm.json`) can compile and instantiate in one process.
 ///
 /// Each returned `PrecompiledCore.core_wasm` borrows directly from

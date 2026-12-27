@@ -55,7 +55,7 @@
 //!
 //! Paranoid checks re-derive analyses (dom, loops, liveness) for every
 //! invocation, so they're intentionally opt-in: even safety builds default
-//! to `after_each_pass` and only `wamrc --verify-ir=paranoid` (or a fuzz
+//! to `after_each_pass` and only `zamrc --verify-ir=paranoid` (or a fuzz
 //! lane) flips them on. The `.load_forwarding` mode runs the base checks plus
 //! only check 11, so a corpus CI gate can exercise load-forwarding soundness
 //! without the stricter operand-width / dom-tree re-derivations.
@@ -127,7 +127,7 @@ pub const VerifyError = error{
 
 /// Information about the most-recent verifier failure. Populated as a
 /// best-effort companion to the returned `VerifyError` so callers (the
-/// `runPasses` wrapper + the `wamrc` CLI) can produce a meaningful
+/// `runPasses` wrapper + the `zamrc` CLI) can produce a meaningful
 /// "pass X broke invariant Y in func #N block #B" diagnostic without
 /// hand-decoding the error.
 ///

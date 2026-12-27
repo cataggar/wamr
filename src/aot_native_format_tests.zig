@@ -24,7 +24,7 @@ test "native platform: saturated monotonic clocks return an explicit error" {
     try std.testing.expectError(error.ClockFailed, platform.monotonicNs());
 }
 
-test "native format: matching host-wamrc fixture metadata is checked" {
+test "native format: matching host-zamrc fixture metadata is checked" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const module = try format.load(fixture, arena.allocator(), format.abi.cpu_features);
@@ -57,7 +57,7 @@ test "native format: null funcref sentinel is not an out of range function index
     module.elements = &.{invalid};
     try std.testing.expectError(error.InvalidIndex, module.validate());
 }
-test "native format: globals have the values that wamrc computed" {
+test "native format: globals have the values that zamrc computed" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const module = try format.load(@import("native_fixture").tables, arena.allocator(), format.abi.cpu_features);

@@ -117,10 +117,10 @@ test "wasm-c-api: the host grows one of two memories while compiled code runs" {
     const aot_compile = @import("../../component/aot_compile.zig");
     const cwasm = try aot_compile.compileCoreWasm(testing.allocator, &two_memories_wasm, .{});
     defer testing.allocator.free(cwasm);
-    for ([_]c_types.WamrBackend{ .aot, .jit }) |backend| {
+    for ([_]c_types.ZamrBackend{ .aot, .jit }) |backend| {
         if (backend == .jit and !config.jit) continue;
         const cfg = engine.wasm_config_new() orelse return error.TestUnexpectedResult;
-        ext.wamr_config_set_backend(cfg, @backingInt(backend));
+        ext.zamr_config_set_backend(cfg, @backingInt(backend));
         const eng = engine.wasm_engine_new_with_config(cfg) orelse return error.TestUnexpectedResult;
         defer engine.wasm_engine_delete(eng);
         const store = engine.wasm_store_new(eng) orelse return error.TestUnexpectedResult;
@@ -129,7 +129,7 @@ test "wasm-c-api: the host grows one of two memories while compiled code runs" {
         var bytes: c_types.WasmByteVec = .{};
         if (backend == .aot) vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr) else vec.wasm_byte_vec_new(&bytes, two_memories_wasm.len, &two_memories_wasm);
         defer vec.wasm_byte_vec_delete(&bytes);
-        const mod = (if (backend == .aot) ext.wamr_module_new_precompiled(store, &bytes) else module.wasm_module_new(store, &bytes)) orelse
+        const mod = (if (backend == .aot) ext.zamr_module_new_precompiled(store, &bytes) else module.wasm_module_new(store, &bytes)) orelse
             return error.TestUnexpectedResult;
         defer refs.wasm_module_delete(mod);
 
@@ -186,7 +186,7 @@ test "wasm-c-api: an interpreted grow reaches compiled code that imports the mem
     defer vec.wasm_byte_vec_delete(&owner_bytes);
     const owner_mod = module.wasm_module_new(store, &owner_bytes) orelse return error.TestUnexpectedResult;
     defer refs.wasm_module_delete(owner_mod);
-    if (!config.jit) try testing.expectEqual(@backingInt(c_types.WamrBackend.interp), ext.wamr_module_backend(owner_mod));
+    if (!config.jit) try testing.expectEqual(@backingInt(c_types.ZamrBackend.interp), ext.zamr_module_backend(owner_mod));
     var empty = c_types.WasmExternVec{};
     var trap: ?*c_types.WasmTrap = null;
     const owner = instance.wasm_instance_new(store, owner_mod, &empty, &trap) orelse return error.TestUnexpectedResult;
@@ -198,7 +198,7 @@ test "wasm-c-api: an interpreted grow reaches compiled code that imports the mem
     var aot_bytes: c_types.WasmByteVec = .{};
     vec.wasm_byte_vec_new(&aot_bytes, cwasm.len, cwasm.ptr);
     defer vec.wasm_byte_vec_delete(&aot_bytes);
-    const user_mod = ext.wamr_module_new_precompiled(store, &aot_bytes) orelse return error.TestUnexpectedResult;
+    const user_mod = ext.zamr_module_new_precompiled(store, &aot_bytes) orelse return error.TestUnexpectedResult;
     defer refs.wasm_module_delete(user_mod);
     var imports_arr = [_]?*c_types.WasmExtern{ owner_exps.data.?[1], owner_exps.data.?[0], owner_exps.data.?[0] };
     var imports = c_types.WasmExternVec{ .size = 3, .data = &imports_arr };

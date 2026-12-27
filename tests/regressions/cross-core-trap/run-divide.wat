@@ -1,4 +1,4 @@
-;; `wamr run` must report the division by zero in $A, not that the calls in $B and $C
+;; `zamr run` must report the division by zero in $A, not that the calls in $B and $C
 ;; failed, and exit with an error.
 (component
   (core module $A (func (export "f") (result i32) (i32.div_s (i32.const 1) (i32.const 0))))

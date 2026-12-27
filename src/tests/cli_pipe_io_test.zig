@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
 const testing = std.testing;
 const byte_count = 1024 * 1024;
@@ -105,12 +105,12 @@ fn waitForTransferSignal(fd: std.posix.fd_t) !void {
 
 fn runTransfer(
     io: std.Io,
-    wamr_bin: []const u8,
+    zamr_bin: []const u8,
     target: []const u8,
     direction: Direction,
 ) !void {
     var child = try std.process.spawn(io, .{
-        .argv = &.{ wamr_bin, "run", target },
+        .argv = &.{ zamr_bin, "run", target },
         .stdin = if (direction == .read) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = if (direction == .write) .pipe else .inherit,
@@ -145,7 +145,7 @@ fn getFlags(fd: std.posix.fd_t) !usize {
 
 fn runFlagOutcome(
     io: std.Io,
-    wamr_bin: []const u8,
+    zamr_bin: []const u8,
     target: []const u8,
     export_name: ?[]const u8,
     expected_exit: u8,
@@ -171,8 +171,8 @@ fn runFlagOutcome(
     const stdin_file: std.Io.File = .{ .handle = input[0], .flags = .{ .nonblocking = false } };
     const stdout_file: std.Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
     const stderr_file: std.Io.File = .{ .handle = errors[1], .flags = .{ .nonblocking = false } };
-    const with_invoke = [_][]const u8{ wamr_bin, "run", "--invoke", export_name orelse "", target };
-    const ordinary = [_][]const u8{ wamr_bin, "run", target };
+    const with_invoke = [_][]const u8{ zamr_bin, "run", "--invoke", export_name orelse "", target };
+    const ordinary = [_][]const u8{ zamr_bin, "run", target };
     const argv: []const []const u8 = if (export_name == null) &ordinary else &with_invoke;
     var child = try std.process.spawn(io, .{
         .argv = argv,
@@ -195,11 +195,11 @@ test "nonblocking Preview 1 pipes preserve bytes and host flags" {
     const io = testing.io;
     var env = try testing.environ.createMap(testing.allocator);
     defer env.deinit();
-    const wamr_bin = env.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    const zamr_bin = env.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
 
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
     if (!can_run_core_wasm and !has_aot) return;
 
     const write_wasm = fixture_dir ++ "write.wasm";
@@ -219,7 +219,7 @@ test "nonblocking Preview 1 pipes preserve bytes and host flags" {
             .{ read_wasm, read_aot },
             .{ flags_wasm, flags_aot },
         }) |paths| {
-            const result = try runBin(io, &.{ wamrc_bin, "compile", paths[0], "-o", paths[1] });
+            const result = try runBin(io, &.{ zamrc_bin, "compile", paths[0], "-o", paths[1] });
             defer result.deinit();
             try testing.expectEqual(@as(u8, 0), result.code);
         }
@@ -230,11 +230,11 @@ test "nonblocking Preview 1 pipes preserve bytes and host flags" {
         std.Io.Dir.cwd().deleteFile(io, flags_aot) catch {};
     };
 
-    try runTransfer(io, wamr_bin, write_target, .write);
-    try runTransfer(io, wamr_bin, read_target, .read);
-    try runFlagOutcome(io, wamr_bin, flags_target, null, 0);
-    try runFlagOutcome(io, wamr_bin, flags_target, "trap", 1);
-    try runFlagOutcome(io, wamr_bin, flags_target, "exit", 7);
+    try runTransfer(io, zamr_bin, write_target, .write);
+    try runTransfer(io, zamr_bin, read_target, .read);
+    try runFlagOutcome(io, zamr_bin, flags_target, null, 0);
+    try runFlagOutcome(io, zamr_bin, flags_target, "trap", 1);
+    try runFlagOutcome(io, zamr_bin, flags_target, "exit", 7);
 }
 
 test "timeout interrupts blocking fd_write on a nonblocking host pipe" {
@@ -242,10 +242,10 @@ test "timeout interrupts blocking fd_write on a nonblocking host pipe" {
     const io = testing.io;
     var env = try testing.environ.createMap(testing.allocator);
     defer env.deinit();
-    const wamr_bin = env.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const has_aot = wamr.config.aot and can_exec_aot;
+    const zamr_bin = env.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
     if (!can_run_core_wasm and !has_aot) return;
 
     const wasm_path = fixture_dir ++ "timeout-write.wasm";
@@ -254,7 +254,7 @@ test "timeout interrupts blocking fd_write on a nonblocking host pipe" {
     const target = if (can_run_core_wasm) wasm_path else blk: {
         const result = try runBin(
             io,
-            &.{ wamrc_bin, "compile", "--cancel-points", wasm_path, "-o", aot_path },
+            &.{ zamrc_bin, "compile", "--cancel-points", wasm_path, "-o", aot_path },
         );
         defer result.deinit();
         try testing.expectEqual(@as(u8, 0), result.code);
@@ -278,7 +278,7 @@ test "timeout interrupts blocking fd_write on a nonblocking host pipe" {
     };
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ wamr_bin, "run", "--timeout=100", target },
+        .argv = &.{ zamr_bin, "run", "--timeout=100", target },
         .stdout = .{ .file = stdout_file },
         .stderr = .pipe,
     });
@@ -311,34 +311,34 @@ test "timeout interrupts blocking fd_write on a nonblocking host pipe" {
 
 test "WasiCliAdapter: component writes all bytes to slow nonblocking stdout" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    const executor = wamr.component_executor;
-    const abi_mod = wamr.canonical_abi;
+    const executor = zamr.component_executor;
+    const abi_mod = zamr.canonical_abi;
     const linux = std.os.linux;
     const RES_TYPE_IDX: u32 = 100;
 
-    const core_modules = [_]wamr.component_types.CoreModule{
+    const core_modules = [_]zamr.component_types.CoreModule{
         .{ .data = @embedFile("fixtures/pipe-output.wasm") },
     };
-    const write_params = [_]wamr.component_types.NamedValType{
+    const write_params = [_]zamr.component_types.NamedValType{
         .{ .name = "this", .type = .{ .borrow = RES_TYPE_IDX } },
         .{ .name = "data", .type = .{ .list = 6 } },
     };
-    const check_params = [_]wamr.component_types.NamedValType{
+    const check_params = [_]zamr.component_types.NamedValType{
         .{ .name = "this", .type = .{ .borrow = RES_TYPE_IDX } },
     };
-    const drop_params = [_]wamr.component_types.NamedValType{
+    const drop_params = [_]zamr.component_types.NamedValType{
         .{ .name = "this", .type = .{ .own = RES_TYPE_IDX } },
     };
-    const stdout_decls = [_]wamr.component_types.Decl{
+    const stdout_decls = [_]zamr.component_types.Decl{
         .{ .@"export" = .{ .name = "get-stdout", .desc = .{ .func = 0 } } },
     };
-    const streams_decls = [_]wamr.component_types.Decl{
+    const streams_decls = [_]zamr.component_types.Decl{
         .{ .@"export" = .{ .name = "[method]output-stream.blocking-write-and-flush", .desc = .{ .func = 1 } } },
         .{ .@"export" = .{ .name = "[method]output-stream.check-write", .desc = .{ .func = 2 } } },
         .{ .@"export" = .{ .name = "[method]output-stream.write", .desc = .{ .func = 3 } } },
         .{ .@"export" = .{ .name = "[resource-drop]output-stream", .desc = .{ .func = 4 } } },
     };
-    const type_defs = [_]wamr.component_types.TypeDef{
+    const type_defs = [_]zamr.component_types.TypeDef{
         .{ .func = .{
             .params = &.{},
             .results = .{ .unnamed = .{ .own = RES_TYPE_IDX } },
@@ -366,11 +366,11 @@ test "WasiCliAdapter: component writes all bytes to slow nonblocking stdout" {
         .{ .instance = .{ .decls = &stdout_decls } },
         .{ .instance = .{ .decls = &streams_decls } },
     };
-    const imports_decl = [_]wamr.component_types.ImportDecl{
+    const imports_decl = [_]zamr.component_types.ImportDecl{
         .{ .name = "wasi:cli/stdout", .desc = .{ .instance = 9 } },
         .{ .name = "wasi:io/streams", .desc = .{ .instance = 10 } },
     };
-    const aliases_decl = [_]wamr.component_types.Alias{
+    const aliases_decl = [_]zamr.component_types.Alias{
         .{ .instance_export = .{ .sort = .func, .instance_idx = 0, .name = "get-stdout" } },
         .{ .instance_export = .{ .sort = .func, .instance_idx = 1, .name = "[method]output-stream.blocking-write-and-flush" } },
         .{ .instance_export = .{ .sort = .func, .instance_idx = 1, .name = "[method]output-stream.check-write" } },
@@ -380,8 +380,8 @@ test "WasiCliAdapter: component writes all bytes to slow nonblocking stdout" {
         .{ .instance_export = .{ .sort = .{ .core = .func }, .instance_idx = 1, .name = "checked" } },
         .{ .instance_export = .{ .sort = .{ .core = .memory }, .instance_idx = 1, .name = "memory" } },
     };
-    const memory_opts = [_]wamr.component_types.CanonOpt{.{ .memory = 0 }};
-    const canons = [_]wamr.component_types.Canon{
+    const memory_opts = [_]zamr.component_types.CanonOpt{.{ .memory = 0 }};
+    const canons = [_]zamr.component_types.Canon{
         .{ .lower = .{ .func_idx = 0, .opts = &.{} } },
         .{ .lower = .{ .func_idx = 1, .opts = &.{} } },
         .{ .lower = .{ .func_idx = 2, .opts = &memory_opts } },
@@ -390,25 +390,25 @@ test "WasiCliAdapter: component writes all bytes to slow nonblocking stdout" {
         .{ .lift = .{ .core_func_idx = 5, .type_idx = 5, .opts = &.{} } },
         .{ .lift = .{ .core_func_idx = 6, .type_idx = 5, .opts = &.{} } },
     };
-    const inline_exports = [_]wamr.component_types.CoreInlineExport{
+    const inline_exports = [_]zamr.component_types.CoreInlineExport{
         .{ .name = "get_stdout", .sort_idx = .{ .sort = .func, .idx = 0 } },
         .{ .name = "blocking_write", .sort_idx = .{ .sort = .func, .idx = 1 } },
         .{ .name = "check_write", .sort_idx = .{ .sort = .func, .idx = 2 } },
         .{ .name = "write", .sort_idx = .{ .sort = .func, .idx = 3 } },
         .{ .name = "drop_stream", .sort_idx = .{ .sort = .func, .idx = 4 } },
     };
-    const inst_args = [_]wamr.component_types.CoreInstantiateArg{
+    const inst_args = [_]zamr.component_types.CoreInstantiateArg{
         .{ .name = "host", .instance_idx = 0 },
     };
-    const core_insts = [_]wamr.component_types.CoreInstanceExpr{
+    const core_insts = [_]zamr.component_types.CoreInstanceExpr{
         .{ .exports = &inline_exports },
         .{ .instantiate = .{ .module_idx = 0, .args = &inst_args } },
     };
-    const exports_decl = [_]wamr.component_types.ExportDecl{
+    const exports_decl = [_]zamr.component_types.ExportDecl{
         .{ .name = "blocking", .desc = .{ .func = 5 }, .sort_idx = .{ .sort = .func, .idx = 5 } },
         .{ .name = "checked", .desc = .{ .func = 6 }, .sort_idx = .{ .sort = .func, .idx = 6 } },
     };
-    const component = wamr.component_types.Component{
+    const component = zamr.component_types.Component{
         .core_modules = &core_modules,
         .core_instances = &core_insts,
         .core_types = &.{},
@@ -420,7 +420,7 @@ test "WasiCliAdapter: component writes all bytes to slow nonblocking stdout" {
         .imports = &imports_decl,
         .exports = &exports_decl,
     };
-    const inst = try wamr.component_instance.instantiate(&component, testing.allocator);
+    const inst = try zamr.component_instance.instantiate(&component, testing.allocator);
     defer inst.deinit();
 
     var pipe: [2]i32 = undefined;
@@ -470,14 +470,14 @@ test "WasiCliAdapter: component writes all bytes to slow nonblocking stdout" {
         reader_thread.join();
     };
 
-    var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.initWithHostStdioFds(
+    var adapter = zamr.wasi_cli_adapter.WasiCliAdapter.initWithHostStdioFds(
         testing.allocator,
         std.Io.File.stdin().handle,
         pipe[1],
         std.Io.File.stderr().handle,
     );
     defer adapter.deinit();
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(testing.allocator);
     try adapter.populateWasiCliRun(&providers, "wasi:cli/stdout", "wasi:io/streams");
     try inst.linkImports(providers);

@@ -88,16 +88,16 @@ jobs:
         id: measure
         continue-on-error: true
         env:
-          WAMR: ${{ github.workspace }}/zig-out/bin/wamr
-          WAMRC: ${{ github.workspace }}/zig-out/bin/wamrc
+          ZAMR: ${{ github.workspace }}/zig-out/bin/zamr
+          ZAMRC: ${{ github.workspace }}/zig-out/bin/zamrc
           # Match `build.zig`'s unfiltered P3 gates. Without this the adapter
           # falls back to its 5s default, which is far tighter than the gate
           # these measurements are meant to mirror. JIT recompiles every
           # fixture in-process with no cross-process cache, so it needs more.
-          WAMR_TESTSUITE_TIMEOUT: ${{ matrix.mode == 'jit' && '120' || '30' }}
-          # Bound adapter-side `wamrc` precompilation, which runs before the
+          ZAMR_TESTSUITE_TIMEOUT: ${{ matrix.mode == 'jit' && '120' || '30' }}
+          # Bound adapter-side `zamrc` precompilation, which runs before the
           # guest process exists and is therefore not covered above.
-          WAMR_COMPILE_TIMEOUT: "600"
+          ZAMR_COMPILE_TIMEOUT: "600"
         run: |
           ./zig-out/bin/wasi-p3-profile run \
             --mode '${{ matrix.mode }}' \
@@ -222,8 +222,8 @@ jobs:
 
       - name: Build and profile ReleaseSafe AOT phases
         env:
-          WAMR: ${{ github.workspace }}/zig-out/bin/wamr
-          WAMRC: ${{ github.workspace }}/zig-out/bin/wamrc
+          ZAMR: ${{ github.workspace }}/zig-out/bin/zamr
+          ZAMRC: ${{ github.workspace }}/zig-out/bin/zamrc
         run: |
           zig build -Doptimize=safe
           zig build build-wasi-p3-unfiltered build-wasi-p3-profile
@@ -234,8 +234,8 @@ jobs:
 
       - name: Build and profile ReleaseSafe JIT phases
         env:
-          WAMR: ${{ github.workspace }}/zig-out/bin/wamr
-          WAMRC: ${{ github.workspace }}/zig-out/bin/wamrc
+          ZAMR: ${{ github.workspace }}/zig-out/bin/zamr
+          ZAMRC: ${{ github.workspace }}/zig-out/bin/zamrc
         run: |
           zig build -Doptimize=safe -Djit=true
           zig build build-wasi-p3-unfiltered build-wasi-p3-profile

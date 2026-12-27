@@ -1,6 +1,6 @@
 //! AOT Binary File Emitter
 //!
-//! Produces WAMR AOT binary files from compiled native code and metadata.
+//! Produces Zamr AOT binary files from compiled native code and metadata.
 //! The output format matches what `runtime/aot/loader.zig` expects:
 //!
 //!   [4 bytes] magic (0x746f6100)
@@ -63,7 +63,7 @@ pub const TargetInfoKind = enum {
 };
 
 /// Populate target-info using the same ELF/COFF class and machine identifiers
-/// as upstream WAMR object inspection. `abi_type` remains the object OS-ABI
+/// as upstream Zamr object inspection. `abi_type` remains the object OS-ABI
 /// field; the native calling ABI is derived from the validated
 /// format/machine tuple instead of inventing host-specific values.
 pub fn targetInfoOptions(kind: TargetInfoKind) AotEmitOptions {

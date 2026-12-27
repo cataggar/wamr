@@ -126,7 +126,7 @@ fn execute(allocator: Allocator, io: std.Io, env: *const std.process.Environ.Map
     const target = cleanup.target.?;
     var measurements: [core.fixtures.len][2][]const f64 = undefined;
     for (core.fixtures, 0..) |fixture, index| {
-        const result = try core.measureFixture(allocator, io, .{ .cwd = baseline.path, .wamr = baseline.wamr, .artifact = baseline.artifacts[index] }, .{ .cwd = target.path, .wamr = target.wamr, .artifact = target.artifacts[index] }, fixture.name, warmups, runs);
+        const result = try core.measureFixture(allocator, io, .{ .cwd = baseline.path, .zamr = baseline.zamr, .artifact = baseline.artifacts[index] }, .{ .cwd = target.path, .zamr = target.zamr, .artifact = target.artifacts[index] }, fixture.name, warmups, runs);
         measurements[index] = .{ result.baseline, result.target };
     }
     const report = try core.renderReport(allocator, .{
@@ -221,9 +221,9 @@ test "benchmark CLI builds, measures, writes reports, and enforces thresholds" {
         \\if [ "$2" = add ]; then
         \\  mkdir -p "$4/zig-out/bin"
         \\  printf '.minimum_zig_version = "0.17.0"' > "$4/build.zig.zon"
-        \\  cp fake-wamrc fake-wamr "$4/zig-out/bin/"
-        \\  mv "$4/zig-out/bin/fake-wamrc" "$4/zig-out/bin/wamrc"
-        \\  mv "$4/zig-out/bin/fake-wamr" "$4/zig-out/bin/wamr"
+        \\  cp fake-zamrc fake-zamr "$4/zig-out/bin/"
+        \\  mv "$4/zig-out/bin/fake-zamrc" "$4/zig-out/bin/zamrc"
+        \\  mv "$4/zig-out/bin/fake-zamr" "$4/zig-out/bin/zamr"
         \\  printf 'add\n' >> actions
         \\  exit
         \\fi
@@ -241,13 +241,13 @@ test "benchmark CLI builds, measures, writes reports, and enforces thresholds" {
         \\[ -z "$ZIG_LOCAL_CACHE_DIR" ] && [ "$ZIG_GLOBAL_CACHE_DIR" = "$PWD/.zig-global-cache" ]
         \\
     });
-    try temp.dir.writeFile(io, .{ .sub_path = "fake-wamrc", .data =
+    try temp.dir.writeFile(io, .{ .sub_path = "fake-zamrc", .data =
         \\#!/bin/sh
         \\printf '\000aot\001\000\000\000\002\000\000\000\001\000\000\000x' > "$4"
         \\
     });
-    try temp.dir.writeFile(io, .{ .sub_path = "fake-wamr", .data = "#!/bin/sh\nexit 0\n" });
-    for ([_][]const u8{ "fake-git", "fake-zig", "fake-wamrc", "fake-wamr" }) |name| {
+    try temp.dir.writeFile(io, .{ .sub_path = "fake-zamr", .data = "#!/bin/sh\nexit 0\n" });
+    for ([_][]const u8{ "fake-git", "fake-zig", "fake-zamrc", "fake-zamr" }) |name| {
         const file = try temp.dir.openFile(io, name, .{});
         defer file.close(io);
         try file.setPermissions(io, .executable_file);

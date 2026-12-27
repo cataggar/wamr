@@ -1,4 +1,4 @@
-//! The component instance behind `wamr serve`.
+//! The component instance behind `zamr serve`.
 //!
 //! One instance answers many requests. A trap ends its life, because no component
 //! may be entered again after one, so the server then continues with a new

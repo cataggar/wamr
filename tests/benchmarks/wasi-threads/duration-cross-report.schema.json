@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/cataggar/wamr/tests/benchmarks/wasi-threads/duration-cross-report.schema.json",
+  "$id": "https://github.com/wazig-dev/zamr/tests/benchmarks/wasi-threads/duration-cross-report.schema.json",
   "title": "WASI thread duration-cross diagnostic report",
   "type": "object",
   "required": [

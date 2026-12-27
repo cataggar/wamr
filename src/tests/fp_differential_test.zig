@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 
@@ -17,13 +17,13 @@ const testing = std.testing;
 fn runInterp(allocator: std.mem.Allocator, wasm: []const u8) !i64 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const module = try wamr.loader.load(wasm, arena.allocator());
-    const inst = try wamr.instance.instantiate(&module, allocator);
-    defer wamr.instance.destroy(inst);
+    const module = try zamr.loader.load(wasm, arena.allocator());
+    const inst = try zamr.instance.instantiate(&module, allocator);
+    defer zamr.instance.destroy(inst);
     const exp = inst.module.findExport("run", .function) orelse return error.FunctionNotFound;
-    var env = try wamr.exec_env.ExecEnv.create(inst, 4096, allocator);
+    var env = try zamr.exec_env.ExecEnv.create(inst, 4096, allocator);
     defer env.destroy();
-    try wamr.interp.executeFunction(env, exp.index);
+    try zamr.interp.executeFunction(env, exp.index);
     return env.popI64();
 }
 
@@ -33,7 +33,7 @@ fn runAot(allocator: std.mem.Allocator, wasm: []const u8, guard_pages: bool) !i6
     });
     defer h.deinit();
     const func_idx = h.findFuncExport("run") orelse return error.FunctionNotFound;
-    var results: [1]wamr.aot_runtime.ScalarResult = undefined;
+    var results: [1]zamr.aot_runtime.ScalarResult = undefined;
     const actual = try h.callScalar(func_idx, &.{}, &results);
     return actual[0].i64;
 }

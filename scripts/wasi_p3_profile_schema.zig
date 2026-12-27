@@ -151,7 +151,7 @@ pub fn validatePlan(documents: []const Value) ![]const u8 {
             return error.InvalidPlanHost;
         if (!equals(field(host, "system"), if (platform_index == 0) "Linux" else "Darwin"))
             return error.InvalidPlanHost;
-        for ([_][]const u8{ "zig", "wamr", "wamrc" }) |name|
+        for ([_][]const u8{ "zig", "zamr", "zamrc" }) |name|
             if (!try truthy(field(tools, name))) return error.InvalidPlanTools;
         const cell = platform_index * 2 + mode_index;
         if (seen[cell]) return error.DuplicatePlanCell;
@@ -241,7 +241,7 @@ test "aggregation requires all four matched complete and valid cells" {
             \\{{"schema_version":1,"kind":"wasi-p3-profile-runs",
             \\ "metadata":{{"mode":"{s}","platform_id":"{s}","commit":"abc",
             \\ "optimize":"ReleaseSafe","host":{{"machine":"arm64","system":"{s}"}},
-            \\ "tools":{{"zig":"z","wamr":"w","wamrc":"c"}},"cache":{{}}}},"samples":[]}}
+            \\ "tools":{{"zig":"z","zamr":"w","zamrc":"c"}},"cache":{{}}}},"samples":[]}}
         , .{ mode, platform, system });
         documents[index] = try std.json.parseFromSliceLeaky(Value, allocator, json, .{});
         const samples = &documents[index].object.getPtr("samples").?.array;

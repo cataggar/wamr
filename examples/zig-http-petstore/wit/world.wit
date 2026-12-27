@@ -1,7 +1,7 @@
 // World for the keyvalue-backed Zig petstore. It imports the
 // **canonical** (full, unmodified) `wasi:http` / `wasi:io` /
 // `wasi:clocks` interfaces, so the component's types match exactly what
-// `wasmtime serve` provides — letting the same binary run on both wamr
+// `wasmtime serve` provides — letting the same binary run on both zamr
 // and wasmtime. Those canonical interfaces resolve from wazig-dev/zabt's
 // embedded `wasi-canon` fallback (>= v1.0.0-beta.1, #256/#257), so only
 // the non-canonical `wasi:keyvalue` package still needs a vendored

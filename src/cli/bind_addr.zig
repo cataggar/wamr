@@ -1,4 +1,4 @@
-//! `wamr serve --addr <ip:port>` bind-address parsing.
+//! `zamr serve --addr <ip:port>` bind-address parsing.
 
 const std = @import("std");
 

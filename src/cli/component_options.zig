@@ -1,12 +1,12 @@
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const sandbox = @import("sandbox.zig");
 
 pub const RunOptions = struct {
     fuel: ?u32,
-    log_level: ?wamr.wasi_cli_adapter.WasiLogLevel,
-    log_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
-    config_entries: []wamr.wasi_cli_adapter.ConfigEntry,
+    log_level: ?zamr.wasi_cli_adapter.WasiLogLevel,
+    log_format: ?zamr.wasi_cli_adapter.WasiLogFormat,
+    config_entries: []zamr.wasi_cli_adapter.ConfigEntry,
 };
 
 /// The options, or the exit code after a message about a wrong one.
@@ -15,14 +15,14 @@ pub const Validation = union(enum) {
     exit_code: u8,
 };
 
-/// Check the options of `wamr run` for a component before anything is loaded, so that a wrong
+/// Check the options of `zamr run` for a component before anything is loaded, so that a wrong
 /// option is reported before a problem with a file. `arena` owns the strings of the result.
 pub fn validate(
     arena: std.mem.Allocator,
     environ_map: *const std.process.Environ.Map,
     invoke: bool,
-    log_level: ?wamr.wasi_cli_adapter.WasiLogLevel,
-    log_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
+    log_level: ?zamr.wasi_cli_adapter.WasiLogLevel,
+    log_format: ?zamr.wasi_cli_adapter.WasiLogFormat,
     config_path: ?[]const u8,
     sandbox_flags: sandbox.SandboxFlags,
 ) Validation {
@@ -34,15 +34,15 @@ pub fn validate(
         std.debug.print("error: --fuel value exceeds AOT/JIT u32 fuel limit (4294967295)\n", .{});
         return .{ .exit_code = 2 };
     };
-    // `WAMR_LOG_LEVEL` is consulted only when `--log-level` was
+    // `ZAMR_LOG_LEVEL` is consulted only when `--log-level` was
     // not passed on the command line; the CLI flag wins. Mirrors
     // RUST_LOG / similar conventions. (#583 B5)
-    const effective_log_level: ?wamr.wasi_cli_adapter.WasiLogLevel = log_level orelse blk: {
-        const raw = environ_map.get("WAMR_LOG_LEVEL") orelse break :blk null;
+    const effective_log_level: ?zamr.wasi_cli_adapter.WasiLogLevel = log_level orelse blk: {
+        const raw = environ_map.get("ZAMR_LOG_LEVEL") orelse break :blk null;
         if (raw.len == 0) break :blk null;
-        const parsed = wamr.wasi_cli_adapter.WasiLogLevel.fromString(raw) orelse {
+        const parsed = zamr.wasi_cli_adapter.WasiLogLevel.fromString(raw) orelse {
             std.debug.print(
-                "warning: WAMR_LOG_LEVEL='{s}' is not one of trace|debug|info|warn|error|critical; ignoring\n",
+                "warning: ZAMR_LOG_LEVEL='{s}' is not one of trace|debug|info|warn|error|critical; ignoring\n",
                 .{raw},
             );
             break :blk null;
@@ -51,8 +51,8 @@ pub fn validate(
     };
     const effective_log_format = resolveLogFormat(log_format, environ_map) catch {
         std.debug.print(
-            "error: WAMR_LOG_FORMAT='{s}' is not one of text|json\n",
-            .{environ_map.get("WAMR_LOG_FORMAT") orelse ""},
+            "error: ZAMR_LOG_FORMAT='{s}' is not one of text|json\n",
+            .{environ_map.get("ZAMR_LOG_FORMAT") orelse ""},
         );
         return .{ .exit_code = 1 };
     };
@@ -72,11 +72,11 @@ pub fn validate(
 /// from two layered sources (#583 B6):
 ///
 ///   1. **Env-var layer** — every host process env var whose name
-///      begins with `WAMR_CONFIG_`. The prefix is stripped and the
+///      begins with `ZAMR_CONFIG_`. The prefix is stripped and the
 ///      remainder is **lower-cased ASCII-only** (so
-///      `WAMR_CONFIG_API_KEY=secret` becomes
+///      `ZAMR_CONFIG_API_KEY=secret` becomes
 ///      `ConfigEntry{ name = "api_key", value = "secret" }`). The
-///      value is taken verbatim. Empty keys (`WAMR_CONFIG_=`) are
+///      value is taken verbatim. Empty keys (`ZAMR_CONFIG_=`) are
 ///      skipped.
 ///   2. **File layer** — if `config_path` is non-null, the JSON file
 ///      at that path is parsed as a flat `{ "key": "value", ... }`
@@ -99,9 +99,9 @@ pub fn loadConfigStore(
     arena: std.mem.Allocator,
     environ_map: *const std.process.Environ.Map,
     config_path: ?[]const u8,
-) ![]wamr.wasi_cli_adapter.ConfigEntry {
-    const prefix = "WAMR_CONFIG_";
-    var file_entries: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.ConfigEntry) = .empty;
+) ![]zamr.wasi_cli_adapter.ConfigEntry {
+    const prefix = "ZAMR_CONFIG_";
+    var file_entries: std.ArrayListUnmanaged(zamr.wasi_cli_adapter.ConfigEntry) = .empty;
     var file_keys: std.StringHashMapUnmanaged(void) = .empty;
     if (config_path) |path| {
         const cwd = std.Io.Dir.cwd();
@@ -133,7 +133,7 @@ pub fn loadConfigStore(
         }
     }
 
-    var env_entries: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.ConfigEntry) = .empty;
+    var env_entries: std.ArrayListUnmanaged(zamr.wasi_cli_adapter.ConfigEntry) = .empty;
     var iterator = environ_map.array_hash_map.iterator();
     while (iterator.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -148,7 +148,7 @@ pub fn loadConfigStore(
         });
     }
 
-    var merged: std.ArrayListUnmanaged(wamr.wasi_cli_adapter.ConfigEntry) = .empty;
+    var merged: std.ArrayListUnmanaged(zamr.wasi_cli_adapter.ConfigEntry) = .empty;
     try merged.ensureTotalCapacity(arena, file_entries.items.len + env_entries.items.len);
     try merged.appendSlice(arena, file_entries.items);
     try merged.appendSlice(arena, env_entries.items);
@@ -156,11 +156,11 @@ pub fn loadConfigStore(
 }
 
 pub fn resolveLogFormat(
-    cli_format: ?wamr.wasi_cli_adapter.WasiLogFormat,
+    cli_format: ?zamr.wasi_cli_adapter.WasiLogFormat,
     env: *const std.process.Environ.Map,
-) error{InvalidLogFormat}!?wamr.wasi_cli_adapter.WasiLogFormat {
+) error{InvalidLogFormat}!?zamr.wasi_cli_adapter.WasiLogFormat {
     if (cli_format) |format| return format;
-    const raw = env.get("WAMR_LOG_FORMAT") orelse return null;
+    const raw = env.get("ZAMR_LOG_FORMAT") orelse return null;
     if (raw.len == 0) return null;
-    return wamr.wasi_cli_adapter.WasiLogFormat.fromName(raw) orelse error.InvalidLogFormat;
+    return zamr.wasi_cli_adapter.WasiLogFormat.fromName(raw) orelse error.InvalidLogFormat;
 }

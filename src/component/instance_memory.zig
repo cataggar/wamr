@@ -1,5 +1,5 @@
 //! Memory for a component instance that runs for a long time: an instance of
-//! `wamr serve`, which answers requests until it traps, or the instance of `wamr run`.
+//! `zamr serve`, which answers requests until it traps, or the instance of `zamr run`.
 //! An arena would keep every allocation until the instance ends, also those that
 //! each call or request frees again.
 

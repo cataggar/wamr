@@ -4,14 +4,14 @@
 //!
 //! Modeled after `build/native_aot.zig`. Host applications can either:
 //!   1. Call `createEmbeddedComponentModule` to copy a `.wasm` component
-//!      into a `WriteFile` step (and optionally invoke `wamrc compile-component`
+//!      into a `WriteFile` step (and optionally invoke `zamrc compile-component`
 //!      at build time to emit `<name>.cwasm.json` alongside it), or
 //!   2. Call `createEmbeddedComponentModuleFromPrecompiled` with explicit
 //!      `.cwasm` `LazyPath` outputs to embed the component, optional
 //!      manifest sidecar, and every precompiled core into a single
 //!      importable Zig module for zero-filesystem runtime instantiation
-//!      via `wamr.component_aot.resolveEmbeddedCores` /
-//!      `wamr.component_aot.loadEmbeddedManifest`.
+//!      via `zamr.component_aot.resolveEmbeddedCores` /
+//!      `zamr.component_aot.loadEmbeddedManifest`.
 
 const std = @import("std");
 
@@ -124,10 +124,10 @@ pub fn generateEmbeddedComponentSource(
 
 /// Create an anonymous build module that embeds `opts.component_file` as
 /// `"component.wasm"` and (when `opts.aot` is enabled) either runs
-/// `wamrc compile-component` or embeds the supplied precompiled artifacts.
+/// `zamrc compile-component` or embeds the supplied precompiled artifacts.
 pub fn createEmbeddedComponentModule(
     b: *std.Build,
-    wamrc: ?*std.Build.Step.Compile,
+    zamrc: ?*std.Build.Step.Compile,
     opts: EmbedComponentOptions,
 ) EmbeddedComponentModule {
     const write_files = b.addWriteFiles();
@@ -135,8 +135,8 @@ pub fn createEmbeddedComponentModule(
 
     var resolved_manifest: ?std.Build.LazyPath = opts.manifest_file;
     var effective_core_count: usize = opts.cwasm_files.len;
-    if (opts.aot and wamrc != null and resolved_manifest == null) {
-        const compile = b.addRunArtifact(wamrc.?);
+    if (opts.aot and zamrc != null and resolved_manifest == null) {
+        const compile = b.addRunArtifact(zamrc.?);
         compile.addArg("compile-component");
         if (opts.target_arch) |arch| {
             compile.addArg(b.fmt("--target={s}", .{arch}));
@@ -174,7 +174,7 @@ pub fn createEmbeddedComponentModule(
         _ = write_files.addCopyFile(cwasm_file, b.fmt("core_{d}.cwasm", .{i}));
     }
 
-    const aot_enabled = opts.aot and (wamrc != null or resolved_manifest != null or effective_core_count > 0);
+    const aot_enabled = opts.aot and (zamrc != null or resolved_manifest != null or effective_core_count > 0);
     const generated_src = generateEmbeddedComponentSource(
         b.allocator,
         opts.name,

@@ -17,7 +17,7 @@ const Allocator = std.mem.Allocator;
 const usage = "usage: wasi-suite-runner -t SUITE [SUITE ...] -r ADAPTER [-e EXPECTATIONS ...] [--json-output-location FILE] [--disable-colors]\n";
 
 fn adapterKind(path: []const u8) !runtime.Runtime {
-    if (std.mem.eql(u8, path, "wamr") or std.mem.eql(u8, path, "wamr-zig")) return .wamr;
+    if (std.mem.eql(u8, path, "zamr") or std.mem.eql(u8, path, "zamr-zig")) return .zamr;
     if (std.mem.eql(u8, path, "wasmtime")) return .wasmtime;
     return error.UnsupportedRuntimeAdapter;
 }
@@ -31,11 +31,11 @@ fn command(allocator: Allocator, value: []const u8) ![]const []const u8 {
 }
 
 fn compilerCommand(allocator: Allocator, io: std.Io, env: *const std.process.Environ.Map, executable: []const []const u8) ![]const []const u8 {
-    if (env.get("WAMRC")) |value| if (value.len != 0) return command(allocator, value);
+    if (env.get("ZAMRC")) |value| if (value.len != 0) return command(allocator, value);
     const path = try std.fs.path.resolve(allocator, &.{executable[0]});
     const sibling = try std.fs.path.join(allocator, &.{
         std.fs.path.dirname(path) orelse ".",
-        if (@import("builtin").os.tag == .windows) "wamrc.exe" else "wamrc",
+        if (@import("builtin").os.tag == .windows) "zamrc.exe" else "zamrc",
     });
     const exists = if (std.Io.Dir.cwd().statFile(io, sibling, .{})) |_|
         true
@@ -43,7 +43,7 @@ fn compilerCommand(allocator: Allocator, io: std.Io, env: *const std.process.Env
         error.FileNotFound, error.NotDir => false,
         else => return err,
     };
-    return allocator.dupe([]const u8, &.{if (exists) sibling else "wamrc"});
+    return allocator.dupe([]const u8, &.{if (exists) sibling else "zamrc"});
 }
 
 fn compilerMtime(io: std.Io, args: []const []const u8) !i128 {
@@ -98,9 +98,9 @@ fn run(init: std.process.Init, options: options_parser.Options) !bool {
     const allocator = init.arena.allocator();
     const io = init.io;
     const env = init.environ_map;
-    const jit = if (env.get("WAMR_JIT_TESTSUITE")) |value| value.len != 0 else false;
+    const jit = if (env.get("ZAMR_JIT_TESTSUITE")) |value| value.len != 0 else false;
     var timing_writer: ?profile.JsonlWriter = null;
-    if (env.get("WAMR_PROFILE_TIMINGS")) |path| {
+    if (env.get("ZAMR_PROFILE_TIMINGS")) |path| {
         if (path.len != 0) {
             if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos)
                 return error.ProfilingAppendUnsupported;
@@ -108,8 +108,8 @@ fn run(init: std.process.Init, options: options_parser.Options) !bool {
                 .allocator = allocator,
                 .io = io,
                 .path = path,
-                .run_id = env.get("WAMR_PROFILE_RUN_ID") orelse "",
-                .mode = env.get("WAMR_PROFILE_MODE") orelse if (jit) "jit" else "aot",
+                .run_id = env.get("ZAMR_PROFILE_RUN_ID") orelse "",
+                .mode = env.get("ZAMR_PROFILE_MODE") orelse if (jit) "jit" else "aot",
                 .pid = @intCast(std.posix.system.getpid()),
             };
         }
@@ -117,26 +117,26 @@ fn run(init: std.process.Init, options: options_parser.Options) !bool {
     const start = try report.timestamp(allocator, std.Io.Clock.real.now(io).nanoseconds);
     const adapter = try adapterKind(options.adapter);
     var sampler: ?sampling.Sampling = null;
-    const selection = env.get("WAMR_PROFILE_SELECTION") orelse "";
-    const output_dir = env.get("WAMR_PROFILE_OUTPUT_DIR") orelse "";
-    if (adapter == .wamr and selection.len != 0 and output_dir.len != 0) {
+    const selection = env.get("ZAMR_PROFILE_SELECTION") orelse "";
+    const output_dir = env.get("ZAMR_PROFILE_OUTPUT_DIR") orelse "";
+    if (adapter == .zamr and selection.len != 0 and output_dir.len != 0) {
         if (@import("builtin").os.tag != .macos) return error.SamplingRequiresMacOS;
-        const launcher = env.get("WAMR_PROFILE_LAUNCHER") orelse return error.MissingSampleLauncher;
+        const launcher = env.get("ZAMR_PROFILE_LAUNCHER") orelse return error.MissingSampleLauncher;
         if (launcher.len == 0) return error.MissingSampleLauncher;
         sampler = .{
             .selection = selection,
             .output_dir = output_dir,
-            .mode = env.get("WAMR_PROFILE_MODE") orelse "aot",
+            .mode = env.get("ZAMR_PROFILE_MODE") orelse "aot",
             .launcher = launcher,
         };
     }
     const raw = switch (adapter) {
-        .wamr => env.get("WAMR") orelse "wamr",
+        .zamr => env.get("ZAMR") orelse "zamr",
         .wasmtime => env.get("WASMTIME") orelse "wasmtime",
     };
     const executable = try command(allocator, raw);
-    const compiler = if (adapter == .wamr) try compilerCommand(allocator, io, env, executable) else &.{};
-    const mtime = if (adapter == .wamr) try compilerMtime(io, compiler) else 0;
+    const compiler = if (adapter == .zamr) try compilerCommand(allocator, io, env, executable) else &.{};
+    const mtime = if (adapter == .zamr) try compilerMtime(io, compiler) else 0;
     const timeouts = try runtime_env.timeouts(env, adapter);
     const version = try runtime_meta.version(allocator, io, adapter, executable, timeouts.wait_ms);
     const temp_path = try temp_root.select(allocator, io, env);
@@ -229,8 +229,8 @@ test "runner selects supported runtime adapters and splits runtime commands" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    try std.testing.expectEqual(runtime.Runtime.wamr, try adapterKind("wamr"));
-    try std.testing.expectEqual(runtime.Runtime.wamr, try adapterKind("wamr-zig"));
+    try std.testing.expectEqual(runtime.Runtime.zamr, try adapterKind("zamr"));
+    try std.testing.expectEqual(runtime.Runtime.zamr, try adapterKind("zamr-zig"));
     try std.testing.expectEqual(runtime.Runtime.wasmtime, try adapterKind("wasmtime"));
     try std.testing.expectError(error.UnsupportedRuntimeAdapter, adapterKind("README.md"));
     try std.testing.expectEqualDeep(&[_][]const u8{ "/path with spaces/wasmtime", "-Wflag" }, try command(allocator, "'/path with spaces/wasmtime' -Wflag"));

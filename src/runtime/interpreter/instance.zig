@@ -1632,7 +1632,7 @@ test "attachHostFuncEntries: null entry falls through to legacy host_functions" 
 
 test "instantiate: cross_instance_mask gates WASI auto-resolution (#448)" {
     // A core module that imports `wasi_snapshot_preview1.proc_exit` —
-    // a name wamr's WASI auto-resolver normally recognises and wires
+    // a name zamr's WASI auto-resolver normally recognises and wires
     // to `wasiProcExit`. The component layer reports the slot as
     // cross-instance (e.g. bound to the wasm-tools adapter's exported
     // `proc_exit`), so `instantiateImpl` must leave

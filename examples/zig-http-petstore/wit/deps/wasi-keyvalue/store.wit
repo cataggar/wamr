@@ -3,7 +3,7 @@
 // first (and only) in this directory so it carries the package
 // declaration.
 //
-// The version (`@0.2.0-draft2`) matches what wamr's host adapter and
+// The version (`@0.2.0-draft2`) matches what zamr's host adapter and
 // `wasmtime serve -S keyvalue` both implement. We omit `list-keys`
 // (and its `key-response` record), the `atomics` and `batch`
 // interfaces, and the `cursor` pagination — the handler maintains its

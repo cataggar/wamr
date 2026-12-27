@@ -1,4 +1,4 @@
-//! Which import of a component could not be linked, so that `wamr run` and `wamr serve` can name it.
+//! Which import of a component could not be linked, so that `zamr run` and `zamr serve` can name it.
 
 const std = @import("std");
 

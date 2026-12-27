@@ -11,7 +11,7 @@ const source_names = [_][]const u8{ "LICENSE", "README.md", "build.zig" };
 /// The three expected contents must come from the checkout being released.
 pub fn inspect(tar: []const u8, version: []const u8, source_sha: []const u8, expected: [source_names.len][]const u8) !void {
     var root_buffer: [512]u8 = undefined;
-    const root = std.fmt.bufPrint(&root_buffer, "wamr-{s}/", .{version}) catch return error.ReleaseVersionTooLong;
+    const root = std.fmt.bufPrint(&root_buffer, "zamr-{s}/", .{version}) catch return error.ReleaseVersionTooLong;
     var iterator = tar_format.Iterator.init(tar);
     var actual: [source_names.len]?[]const u8 = @splat(null);
     var valid_kind: [source_names.len]bool = @splat(false);
@@ -57,9 +57,9 @@ test "source archive requires global commit and exact source members" {
     defer output.deinit();
     try addTestPax(&output.writer, 'g', "15 comment=abc\n");
     var tar: std.tar.Writer = .{ .underlying_writer = &output.writer };
-    try tar.writeFileBytes("wamr-1/LICENSE", "license\n", .{});
-    try tar.writeFileBytes("wamr-1/README.md", "readme\n", .{});
-    try tar.writeFileBytes("wamr-1/build.zig", "build\n", .{});
+    try tar.writeFileBytes("zamr-1/LICENSE", "license\n", .{});
+    try tar.writeFileBytes("zamr-1/README.md", "readme\n", .{});
+    try tar.writeFileBytes("zamr-1/build.zig", "build\n", .{});
     try tar.finishPedantically();
     const contents = [_][]const u8{ "license\n", "readme\n", "build\n" };
     try inspect(output.written(), "1", "abc", contents);
@@ -78,16 +78,16 @@ test "local PAX path overrides and duplicate source members follow archive order
     defer output.deinit();
     try addTestPax(&output.writer, 'g', "15 comment=abc\n");
     var tar: std.tar.Writer = .{ .underlying_writer = &output.writer };
-    try tar.writeFileBytes("wamr-1/LICENSE", "wrong", .{});
-    try addTestPax(&output.writer, 'x', "23 path=wamr-1/LICENSE\n");
+    try tar.writeFileBytes("zamr-1/LICENSE", "wrong", .{});
+    try addTestPax(&output.writer, 'x', "23 path=zamr-1/LICENSE\n");
     try tar.writeFileBytes("placeholder", "license", .{});
-    try tar.writeFileBytes("wamr-1/README.md", "readme", .{});
-    try tar.writeFileBytes("wamr-1/build.zig", "build", .{});
+    try tar.writeFileBytes("zamr-1/README.md", "readme", .{});
+    try tar.writeFileBytes("zamr-1/build.zig", "build", .{});
     try tar.finishPedantically();
     try inspect(output.written(), "1", "abc", .{ "license", "readme", "build" });
     try std.testing.expectError(error.SourceMemberMismatch, inspect(output.written(), "1", "abc", .{ "wrong", "readme", "build" }));
     try std.testing.expectError(error.TruncatedTar, inspect(output.written()[0 .. block_size * 3 + 5], "1", "abc", .{ "license", "readme", "build" }));
-    try tar.writeDir("wamr-1/LICENSE/", .{});
+    try tar.writeDir("zamr-1/LICENSE/", .{});
     // Replace the previous end markers so that the later directory is visible.
     const written = output.written();
     @memcpy(written[written.len - block_size * 3 ..][0..block_size], written[written.len - block_size ..]);
@@ -106,9 +106,9 @@ test "XZ source archive integrity and output limits are enforced" {
     defer output.deinit();
     try addTestPax(&output.writer, 'g', "15 comment=abc\n");
     var tar: std.tar.Writer = .{ .underlying_writer = &output.writer };
-    try tar.writeFileBytes("wamr-1/LICENSE", "license", .{});
-    try tar.writeFileBytes("wamr-1/README.md", "readme", .{});
-    try tar.writeFileBytes("wamr-1/build.zig", "build", .{});
+    try tar.writeFileBytes("zamr-1/LICENSE", "license", .{});
+    try tar.writeFileBytes("zamr-1/README.md", "readme", .{});
+    try tar.writeFileBytes("zamr-1/build.zig", "build", .{});
     try tar.finishPedantically();
     try temp.dir.writeFile(io, .{ .sub_path = "source.tar", .data = output.written() });
     const tar_path = try std.fs.path.join(allocator, &.{ root, "source.tar" });

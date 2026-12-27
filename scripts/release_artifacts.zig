@@ -8,7 +8,7 @@ const manifest = @import("release_manifest.zig");
 const usage =
     \\usage: release-artifacts version VERSION
     \\       release-artifacts verify --version VERSION --source-sha SHA --platform NAME
-    \\           --archive FILE --work-dir DIR --output FILE [--require-smoke] [--require-signature]
+    \\           --archive FILE --work-dir DIR --output FILE [--require-smoke]
     \\       release-artifacts manifest --version VERSION --source-sha SHA --directory DIR
     \\Options: --repo-root DIR (default: current directory)
     \\         --max-expanded-bytes N (default: 536870912)
@@ -28,7 +28,6 @@ const Args = struct {
     repo_root: []const u8 = ".",
     max_expanded_bytes: usize = 512 * 1024 * 1024,
     require_smoke: bool = false,
-    require_signature: bool = false,
 };
 
 fn parse(args: []const []const u8) !Args {
@@ -54,10 +53,6 @@ fn parse(args: []const []const u8) !Args {
         if (std.mem.eql(u8, raw, "-h") or std.mem.eql(u8, raw, "--help")) return error.HelpRequested;
         if (std.mem.eql(u8, raw, "--require-smoke") and command == .verify) {
             result.require_smoke = true;
-            continue;
-        }
-        if (std.mem.eql(u8, raw, "--require-signature") and command == .verify) {
-            result.require_signature = true;
             continue;
         }
         const split = std.mem.indexOfScalar(u8, raw, '=');
@@ -108,7 +103,7 @@ fn execute(init: std.process.Init, args: Args) !void {
     const repo = try std.Io.Dir.cwd().realPathFileAlloc(init.io, args.repo_root, allocator);
     if (args.command == .verify) {
         const target = binary.target(args.platform.?) orelse return error.InvalidReleaseTarget;
-        const report = try verify.verify(init.gpa, init.io, init.environ_map, .{
+        const report = try verify.verify(init.gpa, init.io, .{
             .repo = repo,
             .work_dir = args.work_dir.?,
             .archive_path = args.archive_path.?,
@@ -116,7 +111,6 @@ fn execute(init: std.process.Init, args: Args) !void {
             .source_sha = args.source_sha.?,
             .target = target,
             .require_smoke = args.require_smoke,
-            .require_signature = args.require_signature,
             .max_expanded_bytes = args.max_expanded_bytes,
         });
         defer init.gpa.free(report);

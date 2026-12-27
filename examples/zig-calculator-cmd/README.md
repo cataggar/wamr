@@ -64,8 +64,8 @@ Zig adder linked in.
 ## Runtime status
 
 The composed component validates with `zabt validate` and runs in both
-[Wasmtime][wasmtime] and wamr. `zig build examples-run` runs
-this example end-to-end through `./zig-out/bin/wamr` and asserts the
+[Wasmtime][wasmtime] and zamr. `zig build examples-run` runs
+this example end-to-end through `./zig-out/bin/zamr` and asserts the
 expected two-line output.
 
 [wasmtime]: https://wasmtime.dev/
@@ -74,10 +74,10 @@ expected two-line output.
 
 - We deliberately use a hand-rolled `_start` (instead of `pub fn main`)
   for the same reason as [`../zig-hello`](../zig-hello) — to avoid a
-  preview1 `proc_exit` call that would surface as a trap until wamr's
+  preview1 `proc_exit` call that would surface as a trap until zamr's
   exit-code path is complete.
 - Argument parsing is omitted; the example focuses on the import linkage.
   A future variant could parse `argv` via `std.os.wasi.args_sizes_get` /
   `args_get` to match the BCA tutorial's `1 2 add → "1 + 2 = 3"` shape.
 - `zabt component compose` and `wac` produce equivalent component
-  shapes for this example; wamr's component loader accepts both.
+  shapes for this example; zamr's component loader accepts both.

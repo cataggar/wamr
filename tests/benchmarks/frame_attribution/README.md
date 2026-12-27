@@ -4,12 +4,12 @@
 It keeps a lowered loop local in the frame and holds twenty loaded values
 across a WASI call, forcing deterministic allocator spill stores/reloads.
 
-`scripts/aot_jit_attr.zig --wamrc <path>` compiles it with
-`WAMR_AOT_FRAME_ATTRIBUTION*` for x86_64 and AArch64, verifies diagnostic-on
+`scripts/aot_jit_attr.zig --zamrc <path>` compiles it with
+`ZAMR_AOT_FRAME_ATTRIBUTION*` for x86_64 and AArch64, verifies diagnostic-on
 and diagnostic-off `.cwasm` byte identity, validates each sidecar against the
 final emitted instructions, and reconciles allocator accesses with
-`WAMR_AOT_SPILL_METRIC`. It executes the host-architecture module when the
-sibling `wamr` binary is available; the other architecture is cross-compiled
+`ZAMR_AOT_SPILL_METRIC`. It executes the host-architecture module when the
+sibling `zamr` binary is available; the other architecture is cross-compiled
 and statically validated when a matching `objdump` is installed.
 
 The same test builds a real AArch64 `return_call` module and verifies that its

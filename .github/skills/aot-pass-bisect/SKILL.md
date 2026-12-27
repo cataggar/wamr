@@ -1,6 +1,6 @@
 ---
 name: aot-pass-bisect
-description: Localize which IR optimization pass introduces an AOT codegen miscompile in a specific function. Use after the aot-diff-debug skill has narrowed the bug to a known function index but the responsible IR pass is unknown. Combines WAMR_AOT_SKIP_PASS env knobs (#762) with --cache / --cache-dir codegen reuse (#763) so each bisect cycle re-codegens only the suspect function and finishes in seconds instead of minutes.
+description: Localize which IR optimization pass introduces an AOT codegen miscompile in a specific function. Use after the aot-diff-debug skill has narrowed the bug to a known function index but the responsible IR pass is unknown. Combines ZAMR_AOT_SKIP_PASS env knobs (#762) with --cache / --cache-dir codegen reuse (#763) so each bisect cycle re-codegens only the suspect function and finishes in seconds instead of minutes.
 ---
 # AOT IR-Pass Bisection
 
@@ -17,7 +17,7 @@ Use this skill when ALL of the following hold:
 - An AOT-compiled program produces wrong output (caught by
   `aot-diff-debug` or by failing test output).
 - The bug **goes away with `-O0`** (single-module) or
-  `WAMR_AOT_PASSES_LIMIT=0` (any path) — proving the bug is in the
+  `ZAMR_AOT_PASSES_LIMIT=0` (any path) — proving the bug is in the
   optimization pipeline, not the frontend / SSA / codegen.
 - You know (from `aot-diff-debug` Phase 3 or runtime `local_func[N]`
   trap output) WHICH function carries the bug, but not WHICH pass
@@ -41,7 +41,7 @@ skill first to narrow to a specific `local_func[N]`. Pass indices
 without a target function are still useful but produce many false
 positives across the module's 12 k functions.
 
-When wamr's AOT runtime traps it prints a `local_func[N]` decoration
+When zamr's AOT runtime traps it prints a `local_func[N]` decoration
 on the stack trace. Save that N — it's the bisect target.
 
 ## Workflow
@@ -53,12 +53,12 @@ not somewhere else. Two cheap probes:
 
 ```sh
 # Probe 1: does -O0 fix it?  If yes → bug is in optimization passes.
-wamrc compile-component -O0 input.wasm -o out.cwasm.json
-wamr <out> | check-output  # expect: bug gone
+zamrc compile-component -O0 input.wasm -o out.cwasm.json
+zamr <out> | check-output  # expect: bug gone
 
 # Probe 2: does limiting to 0 passes fix it?  Same answer.
-WAMR_AOT_PASSES_LIMIT=0 wamrc compile-component input.wasm -o out.cwasm.json
-wamr <out> | check-output  # expect: bug gone
+ZAMR_AOT_PASSES_LIMIT=0 zamrc compile-component input.wasm -o out.cwasm.json
+zamr <out> | check-output  # expect: bug gone
 ```
 
 If both probes still reproduce the bug, the responsible code is NOT
@@ -74,13 +74,13 @@ change re-codegens — every other function reuses its cached bytes.
 ```sh
 # Single-module compile path.
 mkdir -p /tmp/bisect-cache
-wamrc compile --cache /tmp/bisect-cache/foo.cache \
+zamrc compile --cache /tmp/bisect-cache/foo.cache \
   input.wasm -o out.cwasm
 # Output line: "Codegen cache: 0 reused, K recompiled (of K functions)"
 
 # Component compile path (recommended for the #743 keyvault shape).
 mkdir -p /tmp/bisect-cache
-wamrc compile-component --cache-dir /tmp/bisect-cache \
+zamrc compile-component --cache-dir /tmp/bisect-cache \
   input.wasm -o out.cwasm.json
 # Per-core cache files written as /tmp/bisect-cache/core0.cache etc.
 ```
@@ -88,9 +88,9 @@ wamrc compile-component --cache-dir /tmp/bisect-cache \
 The first invocation is full-cost (populates the cache). Every
 invocation after that with the same `--cache-dir` runs in
 seconds-per-bisect-cycle territory IF you only narrow the pipeline
-for one function via `WAMR_AOT_SKIP_PASS=...:fn=<N>`.
+for one function via `ZAMR_AOT_SKIP_PASS=...:fn=<N>`.
 
-Cache mismatches (different wamrc build, different `--target`,
+Cache mismatches (different zamrc build, different `--target`,
 changed module structure) are detected via header checks and degrade
 to a clean "full recompile" with a warning. They're never errors —
 safe to leave `--cache-dir` set across unrelated runs.
@@ -101,7 +101,7 @@ safe to leave `--cache-dir` set across unrelated runs.
 # Look up how many passes the current target has.
 grep -nE "pub fn defaultPassesForTarget" src/compiler/ir/passes.zig
 # Then count entries in `default_passes` / `x86_64_default_passes` (or
-# read off the warning text wamrc emits when WAMR_AOT_PASSES_LIMIT is
+# read off the warning text zamrc emits when ZAMR_AOT_PASSES_LIMIT is
 # overshot).
 ```
 
@@ -110,7 +110,7 @@ stable index in the slice returned by `defaultPassesForTarget`.
 
 ### Step 4: Binary-search the responsible pass
 
-Use `WAMR_AOT_SKIP_PASS=<idx>:fn=<N>` to drop pass `<idx>` ONLY for
+Use `ZAMR_AOT_SKIP_PASS=<idx>:fn=<N>` to drop pass `<idx>` ONLY for
 the suspect function. Every other function keeps the full pipeline,
 so the rest of the module remains correct. Combined with
 `--cache-dir`, each cycle only re-codegens function N (≈ 1 second).
@@ -118,13 +118,13 @@ so the rest of the module remains correct. Combined with
 Two-question binary search per round:
 
 ```sh
-# Helper macro: each cycle is one wamrc invocation + one wamr run.
+# Helper macro: each cycle is one zamrc invocation + one zamr run.
 bisect_cycle() {
   local pass_idx="$1"
-  WAMR_AOT_SKIP_PASS="${pass_idx}:fn=11040" \
-    wamrc compile-component --cache-dir /tmp/bisect-cache \
+  ZAMR_AOT_SKIP_PASS="${pass_idx}:fn=11040" \
+    zamrc compile-component --cache-dir /tmp/bisect-cache \
     input.wasm -o out.cwasm.json 2>&1 | grep "bisect\|reused"
-  wamr out.cwasm.json | check-output
+  zamr out.cwasm.json | check-output
 }
 
 # Round 1 — narrow to first or second half of the pipeline.
@@ -142,12 +142,12 @@ range. A "bug STILL REPRODUCES" cycle confirms it's elsewhere.
 Single-pass spec form (the final localization step):
 
 ```sh
-WAMR_AOT_SKIP_PASS="15:fn=11040" wamrc compile-component --cache-dir ...
+ZAMR_AOT_SKIP_PASS="15:fn=11040" zamrc compile-component --cache-dir ...
 ```
 
 If the bug disappears with exactly one pass skipped, that pass is
 the culprit. Confirm by reading the pass name from the warning
-wamrc emits at startup:
+zamrc emits at startup:
 
 ```
 warning: [#761 bisect] SKIP pass 15 for 1 func(s)
@@ -164,7 +164,7 @@ Once you've named the pass:
 
 1. Dump pre-pass and post-pass IR for the suspect function:
    ```sh
-   wamrc compile --dump-ir-after=initial \
+   zamrc compile --dump-ir-after=initial \
      --dump-ir-after=<bad_pass_name> \
      --dump-ir-functions='func11040*' \
      --dump-ir-out=/tmp/ir-dumps \
@@ -173,7 +173,7 @@ Once you've named the pass:
 2. Diff the two snapshots — the rewrite the pass performed on
    function 11040 IS the bug (or at least sets up the bug).
 3. Hand the diff + the bisect spec
-   (`WAMR_AOT_SKIP_PASS=15:fn=11040` makes the bug go away) to a
+   (`ZAMR_AOT_SKIP_PASS=15:fn=11040` makes the bug go away) to a
    maintainer or use it to build a unit test for the
    passes_<pass_name>_test.zig sibling.
 
@@ -181,25 +181,25 @@ Once you've named the pass:
 
 ```sh
 # Single pass index.
-WAMR_AOT_SKIP_PASS=15
+ZAMR_AOT_SKIP_PASS=15
 
 # Pass index + function filter.
-WAMR_AOT_SKIP_PASS=15:fn=11040
+ZAMR_AOT_SKIP_PASS=15:fn=11040
 
 # Multiple functions for the same pass.
-WAMR_AOT_SKIP_PASS=15:fn=11040,11041,11050-11055
+ZAMR_AOT_SKIP_PASS=15:fn=11040,11041,11050-11055
 
 # Inclusive pass-index range (skip 15 through 19 inclusive).
-WAMR_AOT_SKIP_PASS=15-19:fn=11040
+ZAMR_AOT_SKIP_PASS=15-19:fn=11040
 
 # Several independent skips (use the plural form, ';'-separated).
-WAMR_AOT_SKIP_PASSES="15;17:fn=11040;12-15"
+ZAMR_AOT_SKIP_PASSES="15;17:fn=11040;12-15"
 
 # Cap the per-function pipeline at the first N passes.
-WAMR_AOT_PASSES_LIMIT=30:fn=11040
+ZAMR_AOT_PASSES_LIMIT=30:fn=11040
 ```
 
-Atomic parsing: a typo anywhere in a `WAMR_AOT_SKIP_PASSES` spec
+Atomic parsing: a typo anywhere in a `ZAMR_AOT_SKIP_PASSES` spec
 discards the entire spec with a one-line warning and falls back to
 the full pipeline. No silent partial application.
 
@@ -231,13 +231,13 @@ time). Full pass-bisection across 25 cycles: ~3-17 hours → ~30 min
 | Bisecting without `:fn=<N>` | Module-global skips can mask the bug behind unrelated false negatives or trip other functions | Always scope the skip to the suspect function |
 | Skimming the cwasm bytes for clues | Codegen output is opaque post-regalloc | Dump IR before/after the suspect pass via `--dump-ir-after` |
 | Re-running a failing cycle "to make sure" | Bisect knobs are deterministic | Trust the result; spend the cycle on the next subdivision |
-| Stashing `WAMR_AOT_SKIP_PASS` in your shell rc | The next unrelated `wamrc` invocation will silently apply it | Use a one-shot `WAMR_AOT_SKIP_PASS=... wamrc ...` form per cycle |
+| Stashing `ZAMR_AOT_SKIP_PASS` in your shell rc | The next unrelated `zamrc` invocation will silently apply it | Use a one-shot `ZAMR_AOT_SKIP_PASS=... zamrc ...` form per cycle |
 | Verifying pass-by-pass without first confirming `-O0` reproduces a fix | Bug might be in frontend or codegen; bisect won't converge | Always run Step 1 first |
 
 ## References
 
-- `docs/wamrc-bisect.md` — full reference for the `WAMR_AOT_SKIP_PASS{,ES}`
-  / `WAMR_AOT_PASSES_LIMIT` knobs (syntax, semantics, verifier
+- `docs/zamrc-bisect.md` — full reference for the `ZAMR_AOT_SKIP_PASS{,ES}`
+  / `ZAMR_AOT_PASSES_LIMIT` knobs (syntax, semantics, verifier
   suppression, inlining-round caveat).
 - `src/compiler/ir/passes.zig` — `defaultPassesForTarget` is the
   source of truth for pass indices; the per-function fixpoint in

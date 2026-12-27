@@ -7,7 +7,7 @@
 //! codegen-bisection spec) — plus two more in
 //! `src/component/core_backend.zig`: `aot_debug_enabled` and
 //! `trap_cross_memory_enabled`. All three are diagnostic/debug-only
-//! toggles that both shipped CLIs (`wamr`, `wamrc`) set exactly once,
+//! toggles that both shipped CLIs (`zamr`, `zamrc`) set exactly once,
 //! at startup, from an env var, before any compile or run activity
 //! begins — never touched again during the process lifetime. Every
 //! other piece of per-compile state (IR module, pass pipeline,
@@ -29,11 +29,11 @@
 //! for its own distinct input.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const aot_loader_mod = wamr.aot_loader;
-const aot_runtime_mod = wamr.aot_runtime;
-const component_aot_compile = wamr.component_aot_compile;
+const aot_loader_mod = zamr.aot_loader;
+const aot_runtime_mod = zamr.aot_runtime;
+const component_aot_compile = zamr.component_aot_compile;
 
 const can_exec_aot = switch (@import("builtin").cpu.arch) {
     .x86_64, .aarch64 => true,

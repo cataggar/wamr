@@ -610,7 +610,7 @@ pub const ComponentInstance = struct {
     /// Arena used for core-module loader allocations. Core wasm binaries
     /// parsed from this component have their types/imports/exports/etc.
     /// arrays allocated into this arena, which is destroyed as one unit on
-    /// `deinit`. Mirrors the pattern `api/wamr.zig` uses for top-level
+    /// `deinit`. Mirrors the pattern `api/zamr.zig` uses for top-level
     /// module loads.
     module_arena: std.heap.ArenaAllocator,
     /// Canon-lower trampoline contexts owned by this instance. Each entry
@@ -848,7 +848,7 @@ pub const ComponentInstance = struct {
 
     /// Cached `ExecEnv` for `cabi_realloc` (#538). The wasi:http@0.3.0
     /// fixtures allocate guest-side scratch buffers many thousand
-    /// times per `wamr run`; recreating a 96 KiB `ExecEnv` on every
+    /// times per `zamr run`; recreating a 96 KiB `ExecEnv` on every
     /// `hostAllocGuest` pushed Debug-build `http-fields` past the
     /// wasi-p3-testsuite runner's 5-second wait timeout. Lazy-created
     /// on first use and freed in `deinit`. `realloc_env_owner` keeps
@@ -1256,7 +1256,7 @@ pub const ComponentInstance = struct {
     ///   * `.local` — backed by a `canon.lift` inside this very
     ///     component, executable directly against `core_instances[…]`.
     ///   * `.forwarded` — a re-publication of another
-    ///     `ComponentInstance`'s export, used when wamr instantiates a
+    ///     `ComponentInstance`'s export, used when zamr instantiates a
     ///     sub-component (e.g. inside a `wasm-tools compose`d wrapper)
     ///     and then exposes the child's `wasi:cli/run` instance through
     ///     an `(alias export …)` chain. Indices in the `Local` variant
@@ -2709,7 +2709,7 @@ pub const InstantiationError = error{
     /// `Options.aot_only` was set, but at least one core has an
     /// import or instantiation step the AOT runtime cannot satisfy
     /// today. The matching `[aot reject] ...` log line names the
-    /// failing core + import. Surfaced by `wamr run` as a clear
+    /// failing core + import. Surfaced by `zamr run` as a clear
     /// "AOT cannot run this component" error. Library callers
     /// that don't set `aot_only` keep the silent interp fallback.
     /// See issue #644.
@@ -2887,7 +2887,7 @@ fn instantiateIn(
         // but the tiny shim core has no imports and looks AOT-
         // safe in isolation.
         //
-        // When `options.aot_only` is set (the `wamr run` CLI
+        // When `options.aot_only` is set (the `zamr run` CLI
         // mode), the silent fallback is OFF: any AOT-unresolvable
         // core surfaces as `error.AotImportUnresolvable` so the
         // caller can produce a clear "AOT cannot run this
@@ -2937,7 +2937,7 @@ fn instantiateIn(
                 const core_mod = component.coreModuleAt(ie.module_idx) orelse continue;
                 const entry = inst.options.findPrecompiledEntry(core_mod.data, ie.module_idx) orelse {
                     std.log.warn(
-                        "[aot reject] core module {d} has no precompiled artifact; `wamr` is AOT-only (#644)",
+                        "[aot reject] core module {d} has no precompiled artifact; `zamr` is AOT-only (#644)",
                         .{ie.module_idx},
                     );
                     return error.AotImportUnresolvable;
@@ -4531,7 +4531,7 @@ fn resolveAotImportedFunctionOverrides(
         // Leave the override `null` so the AOT runtime fills it from
         // `host_bridge` at resolve time (matches pre-#662 behaviour;
         // `aot_inst.wasi_ctx` gets wired by `main.runRun` for the
-        // standalone `wamr run hello.wasm` path).
+        // standalone `zamr run hello.wasm` path).
         if (source_inst_idx == std.math.maxInt(u32)) {
             if (aot_host_bridge.isWasiModule(imp.module_name)) continue;
             if (aot_host_bridge.isSpectestModule(imp.module_name)) continue;
@@ -4863,7 +4863,7 @@ fn buildLoweredComponentTrampolineCtx(
 /// sibling source is a `canon.lower` contributor (the wit-component
 /// adapter pattern). Builds a `ComponentTrampolineCtx` keyed off the
 /// canon-lower's component-func index and allocates a pool slot that
-/// dispatches via `wamrAotDispatchComponentTrampoline` →
+/// dispatches via `zamrAotDispatchComponentTrampoline` →
 /// `dispatchAotComponentTrampoline`. The dispatcher invokes the bound
 /// `HostFunc` directly, so the standard WASIp2 host implementations work
 /// without any further bridge.
@@ -6981,7 +6981,7 @@ test "instantiate: dropping component frees shared canon-builtin ctx exactly onc
 // own module/test step rather than here because `aot_harness.zig` is
 // owned by the test-runner module and Zig 0.16 rejects a file existing
 // in two modules; importing it from `instance.zig` would pull
-// `aot_harness.zig` into the `wamr` lib module and break the
+// `aot_harness.zig` into the `zamr` lib module and break the
 // `differential.zig` and `run_spec_tests.zig` test runners that also
 // import it.)
 

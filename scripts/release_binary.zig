@@ -13,7 +13,7 @@ pub const Target = struct {
 pub const targets = [_]Target{
     .{ .name = "linux-x64", .system = .linux, .arch = .x86_64, .required_native = true },
     .{ .name = "linux-arm64", .system = .linux, .arch = .aarch64, .required_native = true },
-    .{ .name = "macos-arm64", .system = .macos, .arch = .aarch64, .required_native = true },
+    .{ .name = "macos-arm64", .system = .macos, .arch = .aarch64 },
     .{ .name = "windows-x64", .system = .windows, .arch = .x86_64, .required_native = true },
     .{ .name = "macos-x64", .system = .macos, .arch = .x86_64 },
     .{ .name = "linux-musl-x64", .system = .linux, .arch = .x86_64 },

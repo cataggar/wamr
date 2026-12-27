@@ -8,15 +8,15 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 const program_gen = @import("osr_program_gen.zig");
 
-const aot_loader = wamr.aot_loader;
-const aot_runtime = wamr.aot_runtime;
-const aot_compile = wamr.component_aot_compile;
-const jit_tiering = wamr.component_jit_tiering;
-const types = wamr.types;
+const aot_loader = zamr.aot_loader;
+const aot_runtime = zamr.aot_runtime;
+const aot_compile = zamr.component_aot_compile;
+const jit_tiering = zamr.component_jit_tiering;
+const types = zamr.types;
 
 const supported = builtin.cpu.arch == .x86_64;
 const gpa = std.testing.allocator;
@@ -73,12 +73,12 @@ const Outcome = ?[max_results]u64;
 fn interpret(wasm: []const u8, name: []const u8, args: []const types.Value) !Outcome {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const module = try wamr.loader.load(wasm, arena.allocator());
-    const inst = try wamr.instance.instantiate(&module, arena.allocator());
+    const module = try zamr.loader.load(wasm, arena.allocator());
+    const inst = try zamr.instance.instantiate(&module, arena.allocator());
     const exp = module.findExport(name, .function) orelse return error.ExportNotFound;
-    const env = try wamr.exec_env.ExecEnv.create(inst, 65536, arena.allocator());
+    const env = try zamr.exec_env.ExecEnv.create(inst, 65536, arena.allocator());
     for (args) |arg| try env.push(arg);
-    wamr.interp.executeFunction(env, exp.index) catch return null;
+    zamr.interp.executeFunction(env, exp.index) catch return null;
     const results = module.getFuncType(exp.index).?.results;
     var out: [max_results]u64 = @splat(0);
     var i = results.len;
@@ -98,7 +98,7 @@ fn interpret(wasm: []const u8, name: []const u8, args: []const types.Value) !Out
 fn execute(inst: *aot_runtime.AotInstance, wasm: []const u8, name: []const u8, args: []const types.Value) !Outcome {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const module = try wamr.loader.load(wasm, arena.allocator());
+    const module = try zamr.loader.load(wasm, arena.allocator());
     const exp = module.findExport(name, .function) orelse return error.ExportNotFound;
     const ft = module.getFuncType(exp.index).?;
     var raw: [max_results]aot_runtime.ScalarResult = undefined;
@@ -356,7 +356,7 @@ test "OSR rebases br, br_if and br_table out of peeled loops" {
 fn expectNoFallback(wasm: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const module = try wamr.loader.load(wasm, arena.allocator());
+    const module = try zamr.loader.load(wasm, arena.allocator());
     const result = try jit_tiering.compileModuleBaseline(arena.allocator(), &module, .{ .jit_tier = .tiered, .osr = true });
     try std.testing.expectEqual(0, result.ssa_fallback_count);
 }
@@ -454,7 +454,7 @@ test "functions the baseline refuses keep their place at any number of compile t
     }
     try wat.print(a, "(export \"run\" (func $f{d})))", .{last});
     const wasm = try assembleIn(a, wat.items);
-    const module = try wamr.loader.load(wasm, a);
+    const module = try zamr.loader.load(wasm, a);
 
     var one = try jit_tiering.compileModuleBaseline(gpa, &module, .{ .jit_tier = .baseline });
     defer one.deinit(gpa);
@@ -797,7 +797,7 @@ test "OSR variants are shared by threads racing through the same loop" {
 
         fn main(self: *@This()) void {
             // Without a context of its own a thread borrows the instance's.
-            var context: wamr.execution_context.ThreadExecutionContext = .{};
+            var context: zamr.execution_context.ThreadExecutionContext = .{};
             const scope = context.enter();
             defer scope.deinit();
             for (0..8) |round| {
@@ -917,7 +917,7 @@ test "forced OSR waits for the compile of another loop in the same function" {
         ok: bool = false,
 
         fn main(self: *@This()) void {
-            var context: wamr.execution_context.ThreadExecutionContext = .{};
+            var context: zamr.execution_context.ThreadExecutionContext = .{};
             const scope = context.enter();
             defer scope.deinit();
             const got = execute(self.inst, self.wasm, "run", &.{.{ .i32 = self.which }}) catch return;
@@ -947,15 +947,15 @@ test "OSR reserves nothing in a function without loops" {
     defer gpa.free(wasm);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const module = try wamr.loader.load(wasm, arena.allocator());
+    const module = try zamr.loader.load(wasm, arena.allocator());
     var code: [2][]const u8 = undefined;
     for (&code, [_]bool{ false, true }) |*bytes, osr| {
-        bytes.* = (try wamr.baseline_x86_64.compileFunction(&module, 0, &.{}, arena.allocator(), .{ .osr = osr })).code;
+        bytes.* = (try zamr.baseline_x86_64.compileFunction(&module, 0, &.{}, arena.allocator(), .{ .osr = osr })).code;
     }
     try std.testing.expectEqualSlices(u8, code[0], code[1]);
 }
 
-test "WAMR_JIT_OSR selects the OSR mode" {
+test "ZAMR_JIT_OSR selects the OSR mode" {
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
     const default = jit_tiering.osrModeFromEnv(&env);
@@ -965,7 +965,7 @@ test "WAMR_JIT_OSR selects the OSR mode" {
         .{ "False", .off }, .{ "", .off },        .{ "Force", .force }, .{ "force", .force },
         .{ "2", default },  .{ "offf", default },
     }) |case| {
-        try env.put("WAMR_JIT_OSR", case[0]);
+        try env.put("ZAMR_JIT_OSR", case[0]);
         try std.testing.expectEqual(case[1], jit_tiering.osrModeFromEnv(&env));
     }
 }

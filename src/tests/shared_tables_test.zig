@@ -1,7 +1,7 @@
 //! Function references keep the core instance that owns their code.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 const component_fixture = @import("component_fixture.zig");
 
@@ -61,12 +61,12 @@ test "shared table nulls, wrong signatures and callee traps end the call" {
     }
 }
 
-fn callCore(entry: wamr.component_instance.ComponentInstance.CoreInstanceEntry, name: []const u8) !i32 {
+fn callCore(entry: zamr.component_instance.ComponentInstance.CoreInstanceEntry, name: []const u8) !i32 {
     if (entry.aot_inst) |inst| {
-        var buffer: [1]wamr.aot_runtime.ScalarResult = undefined;
-        const results = try wamr.aot_runtime.callFuncScalar(
+        var buffer: [1]zamr.aot_runtime.ScalarResult = undefined;
+        const results = try zamr.aot_runtime.callFuncScalar(
             inst,
-            wamr.aot_runtime.findExportFunc(inst, name).?,
+            zamr.aot_runtime.findExportFunc(inst, name).?,
             &.{},
             &.{.i32},
             &.{},
@@ -75,9 +75,9 @@ fn callCore(entry: wamr.component_instance.ComponentInstance.CoreInstanceEntry, 
         return results[0].i32;
     }
     const inst = entry.module_inst.?;
-    const env = try wamr.exec_env.ExecEnv.create(inst, 4096, std.testing.allocator);
+    const env = try zamr.exec_env.ExecEnv.create(inst, 4096, std.testing.allocator);
     defer env.destroy();
-    try wamr.interp.executeFunction(env, inst.module.findExport(name, .function).?.index);
+    try zamr.interp.executeFunction(env, inst.module.findExport(name, .function).?.index);
     return (try env.pop()).i32;
 }
 

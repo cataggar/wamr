@@ -43,40 +43,40 @@ zig build fuzz -Doptimize=safe
 Run a short smoke over the malformed corpus:
 
 ```sh
-rm -rf /tmp/wamr-fuzz-crashes
-mkdir -p /tmp/wamr-fuzz-crashes
-./zig-out/bin/fuzz-loader --corpus tests/malformed/fuzz --crashes /tmp/wamr-fuzz-crashes --duration 5
-./zig-out/bin/fuzz-component-loader --corpus tests/malformed/fuzz --crashes /tmp/wamr-fuzz-crashes --duration 5
+rm -rf /tmp/zamr-fuzz-crashes
+mkdir -p /tmp/zamr-fuzz-crashes
+./zig-out/bin/fuzz-loader --corpus tests/malformed/fuzz --crashes /tmp/zamr-fuzz-crashes --duration 5
+./zig-out/bin/fuzz-component-loader --corpus tests/malformed/fuzz --crashes /tmp/zamr-fuzz-crashes --duration 5
 ```
 
 For component-loader smoke with at least one valid component seed:
 
 ```sh
-rm -rf /tmp/wamr-component-corpus /tmp/wamr-fuzz-crashes
-mkdir -p /tmp/wamr-component-corpus /tmp/wamr-fuzz-crashes
-printf '\000asm\015\000\001\000' > /tmp/wamr-component-corpus/minimal-component.wasm
-./zig-out/bin/fuzz-component-loader --corpus /tmp/wamr-component-corpus --crashes /tmp/wamr-fuzz-crashes --duration 5
+rm -rf /tmp/zamr-component-corpus /tmp/zamr-fuzz-crashes
+mkdir -p /tmp/zamr-component-corpus /tmp/zamr-fuzz-crashes
+printf '\000asm\015\000\001\000' > /tmp/zamr-component-corpus/minimal-component.wasm
+./zig-out/bin/fuzz-component-loader --corpus /tmp/zamr-component-corpus --crashes /tmp/zamr-fuzz-crashes --duration 5
 ```
 
 For interpreter invocation smoke with at least one valid nullary export:
 
 ```sh
-rm -rf /tmp/wamr-interp-corpus /tmp/wamr-fuzz-crashes
-mkdir -p /tmp/wamr-interp-corpus /tmp/wamr-fuzz-crashes
-printf '\000asm\001\000\000\000\001\005\001\140\000\001\177\003\002\001\000\007\007\001\003run\000\000\012\006\001\004\000\101\052\013' > /tmp/wamr-interp-corpus/minimal-interp-run.wasm
-./zig-out/bin/fuzz-interp --corpus /tmp/wamr-interp-corpus --crashes /tmp/wamr-fuzz-crashes --duration 5 --fuel 100000
+rm -rf /tmp/zamr-interp-corpus /tmp/zamr-fuzz-crashes
+mkdir -p /tmp/zamr-interp-corpus /tmp/zamr-fuzz-crashes
+printf '\000asm\001\000\000\000\001\005\001\140\000\001\177\003\002\001\000\007\007\001\003run\000\000\012\006\001\004\000\101\052\013' > /tmp/zamr-interp-corpus/minimal-interp-run.wasm
+./zig-out/bin/fuzz-interp --corpus /tmp/zamr-interp-corpus --crashes /tmp/zamr-fuzz-crashes --duration 5 --fuel 100000
 ```
 
 For `fuzz-canon` smoke (pointer/length and string-codec exercise):
 
 ```sh
-rm -rf /tmp/wamr-canon-corpus /tmp/wamr-fuzz-crashes
-mkdir -p /tmp/wamr-canon-corpus /tmp/wamr-fuzz-crashes
+rm -rf /tmp/zamr-canon-corpus /tmp/zamr-fuzz-crashes
+mkdir -p /tmp/zamr-canon-corpus /tmp/zamr-fuzz-crashes
 # mode=load_primitive, prim=string, ptr=0, len=8, body 16B.
-printf '\x00\x0e\x00\x00\x00\x00\x08\x00\x00\x00Hello, world!\x00\x00\x00' > /tmp/wamr-canon-corpus/seed-load-string.wasm
+printf '\x00\x0e\x00\x00\x00\x00\x08\x00\x00\x00Hello, world!\x00\x00\x00' > /tmp/zamr-canon-corpus/seed-load-string.wasm
 # mode=validate_utf8, ptr=0, len=11, body "hello world".
-printf '\x01\x00\x00\x00\x00\x00\x0b\x00\x00\x00hello world' > /tmp/wamr-canon-corpus/seed-validate-utf8.wasm
-./zig-out/bin/fuzz-canon --corpus /tmp/wamr-canon-corpus --crashes /tmp/wamr-fuzz-crashes --duration 5
+printf '\x01\x00\x00\x00\x00\x00\x0b\x00\x00\x00hello world' > /tmp/zamr-canon-corpus/seed-validate-utf8.wasm
+./zig-out/bin/fuzz-canon --corpus /tmp/zamr-canon-corpus --crashes /tmp/zamr-fuzz-crashes --duration 5
 ```
 
 `fuzz-canon` reads a small fixed header from each input (`mode`, primitive
@@ -95,13 +95,13 @@ reported separately from a guest `unreachable` trap.
 For `fuzz-wasi` smoke (host-binding command model — no guest wasm executed):
 
 ```sh
-rm -rf /tmp/wamr-wasi-corpus /tmp/wamr-fuzz-crashes
-mkdir -p /tmp/wamr-wasi-corpus /tmp/wamr-fuzz-crashes
+rm -rf /tmp/zamr-wasi-corpus /tmp/zamr-fuzz-crashes
+mkdir -p /tmp/zamr-wasi-corpus /tmp/zamr-fuzz-crashes
 # op=validate-sandbox-path (0x08), len=9, "../escape".
-printf '\x08\x09../escape' > /tmp/wamr-wasi-corpus/seed-sandbox.wasm
+printf '\x08\x09../escape' > /tmp/zamr-wasi-corpus/seed-sandbox.wasm
 # op=get-directories (0x07).
-printf '\x07' > /tmp/wamr-wasi-corpus/seed-get-dirs.wasm
-./zig-out/bin/fuzz-wasi --corpus /tmp/wamr-wasi-corpus --crashes /tmp/wamr-fuzz-crashes --duration 5
+printf '\x07' > /tmp/zamr-wasi-corpus/seed-get-dirs.wasm
+./zig-out/bin/fuzz-wasi --corpus /tmp/zamr-wasi-corpus --crashes /tmp/zamr-fuzz-crashes --duration 5
 ```
 
 `fuzz-wasi` decodes each input as a stream of bounded ops (op byte modulo
@@ -116,10 +116,10 @@ cannot mask use-after-free or table-leak bugs.
 For `fuzz-diff` smoke with the same minimal seed:
 
 ```sh
-rm -rf /tmp/wamr-diff-corpus /tmp/wamr-fuzz-crashes
-mkdir -p /tmp/wamr-diff-corpus /tmp/wamr-fuzz-crashes
-printf '\000asm\001\000\000\000\001\005\001\140\000\001\177\003\002\001\000\007\007\001\003run\000\000\012\006\001\004\000\101\052\013' > /tmp/wamr-diff-corpus/minimal-interp-run.wasm
-./zig-out/bin/fuzz-diff --corpus /tmp/wamr-diff-corpus --crashes /tmp/wamr-fuzz-crashes --duration 5 --fuel 100000
+rm -rf /tmp/zamr-diff-corpus /tmp/zamr-fuzz-crashes
+mkdir -p /tmp/zamr-diff-corpus /tmp/zamr-fuzz-crashes
+printf '\000asm\001\000\000\000\001\005\001\140\000\001\177\003\002\001\000\007\007\001\003run\000\000\012\006\001\004\000\101\052\013' > /tmp/zamr-diff-corpus/minimal-interp-run.wasm
+./zig-out/bin/fuzz-diff --corpus /tmp/zamr-diff-corpus --crashes /tmp/zamr-fuzz-crashes --duration 5 --fuel 100000
 ```
 
 ## Crash artifacts and reproduction

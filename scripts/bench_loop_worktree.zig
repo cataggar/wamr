@@ -15,14 +15,14 @@ pub const Build = struct {
     reference: []const u8,
     sha: []const u8,
     path: []const u8,
-    wamr: []const u8,
+    zamr: []const u8,
     artifacts: [core.fixtures.len][]const u8,
     sizes: [core.fixtures.len]core.AotSize,
 
     pub fn deinit(self: Build, allocator: Allocator) void {
         allocator.free(self.sha);
         allocator.free(self.path);
-        allocator.free(self.wamr);
+        allocator.free(self.zamr);
         for (self.artifacts) |artifact| allocator.free(artifact);
     }
 };
@@ -86,10 +86,10 @@ pub fn build(
     const build_output = try run(allocator, io, path, &env, &command);
     allocator.free(build_output);
 
-    const wamr = try std.fs.path.join(allocator, &.{ path, "zig-out/bin/wamr" });
-    errdefer allocator.free(wamr);
-    const wamrc = try std.fs.path.join(allocator, &.{ path, "zig-out/bin/wamrc" });
-    defer allocator.free(wamrc);
+    const zamr = try optimize.builtTool(allocator, io, path, "zamr");
+    errdefer allocator.free(zamr);
+    const zamrc = try optimize.builtTool(allocator, io, path, "zamrc");
+    defer allocator.free(zamrc);
     var artifacts: [core.fixtures.len][]const u8 = undefined;
     var initialized: usize = 0;
     errdefer for (artifacts[0..initialized]) |artifact| allocator.free(artifact);
@@ -101,7 +101,7 @@ pub fn build(
         defer allocator.free(artifact_name);
         const artifact = try std.fs.path.join(allocator, &.{ path, artifact_name });
         errdefer allocator.free(artifact);
-        const output = try run(allocator, io, path, &env, &.{ wamrc, "compile", fixture_path, "-o", artifact });
+        const output = try run(allocator, io, path, &env, &.{ zamrc, "compile", fixture_path, "-o", artifact });
         allocator.free(output);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, artifact, allocator, .unlimited);
         defer allocator.free(bytes);
@@ -109,7 +109,7 @@ pub fn build(
         artifacts[index] = artifact;
         initialized += 1;
     }
-    return .{ .label = label, .reference = reference, .sha = sha, .path = path, .wamr = wamr, .artifacts = artifacts, .sizes = sizes };
+    return .{ .label = label, .reference = reference, .sha = sha, .path = path, .zamr = zamr, .artifacts = artifacts, .sizes = sizes };
 }
 
 test "builds each reference in an isolated worktree and cleans up failures" {
@@ -139,7 +139,7 @@ test "builds each reference in an isolated worktree and cleans up failures" {
         \\  else
         \\    printf '.minimum_zig_version = "0.17.0"' > "$4/build.zig.zon"
         \\  fi
-        \\  cp fake-wamrc "$4/zig-out/bin/wamrc"
+        \\  cp fake-zamrc "$4/zig-out/bin/zamrc"
         \\  printf 'add\n' >> actions
         \\  exit
         \\fi
@@ -157,12 +157,12 @@ test "builds each reference in an isolated worktree and cleans up failures" {
         \\[ "$2" = "-Doptimize=ReleaseFast" ] && [ -z "$ZIG_LOCAL_CACHE_DIR" ] && [ "$ZIG_GLOBAL_CACHE_DIR" = "$PWD/.zig-global-cache" ]
         \\
     });
-    try temp.dir.writeFile(io, .{ .sub_path = "fake-wamrc", .data =
+    try temp.dir.writeFile(io, .{ .sub_path = "fake-zamrc", .data =
         \\#!/bin/sh
         \\printf '\000aot\001\000\000\000\002\000\000\000\001\000\000\000x' > "$4"
         \\
     });
-    for ([_][]const u8{ "fake-git", "fake-zig", "fake-zig016", "fake-wamrc" }) |name| {
+    for ([_][]const u8{ "fake-git", "fake-zig", "fake-zig016", "fake-zamrc" }) |name| {
         const file = try temp.dir.openFile(io, name, .{});
         defer file.close(io);
         try file.setPermissions(io, .executable_file);

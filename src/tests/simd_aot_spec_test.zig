@@ -19,13 +19,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 const wast_runner = @import("wast_runner.zig");
 const aot_harness = @import("aot_harness.zig");
 
-const types = wamr.types;
-const ir = wamr.ir;
+const types = zamr.types;
+const ir = zamr.ir;
 const testing = std.testing;
 
 const single_memory_simd_wast_files = [_][]const u8{
@@ -135,14 +135,14 @@ fn runX86Aot(
 
     var load_arena = std.heap.ArenaAllocator.init(allocator);
     defer load_arena.deinit();
-    var wasm_mod = try wamr.loader.load(wasm, load_arena.allocator());
-    var ir_mod = try wamr.frontend.lowerModule(&wasm_mod, allocator);
+    var wasm_mod = try zamr.loader.load(wasm, load_arena.allocator());
+    var ir_mod = try zamr.frontend.lowerModule(&wasm_mod, allocator);
     defer ir_mod.deinit();
-    _ = try wamr.passes.runPasses(&ir_mod, wamr.passes.default_passes, allocator);
-    try wamr.passes.applyPostOptCodegenLowering(&ir_mod, .x86_64, allocator);
+    _ = try zamr.passes.runPasses(&ir_mod, zamr.passes.default_passes, allocator);
+    try zamr.passes.applyPostOptCodegenLowering(&ir_mod, .x86_64, allocator);
 
     const code, const offsets = if (cached) blk: {
-        const result = try wamr.x86_64_compile.compileModuleCachedWithOptions(&ir_mod, null, allocator, .{});
+        const result = try zamr.x86_64_compile.compileModuleCachedWithOptions(&ir_mod, null, allocator, .{});
         for (result.cache_functions) |cache_func| {
             allocator.free(cache_func.code);
             allocator.free(cache_func.call_patches);
@@ -150,7 +150,7 @@ fn runX86Aot(
         allocator.free(result.cache_functions);
         break :blk .{ result.code, result.offsets };
     } else blk: {
-        const result = try wamr.x86_64_compile.compileModule(&ir_mod, allocator);
+        const result = try zamr.x86_64_compile.compileModule(&ir_mod, allocator);
         break :blk .{ result.code, result.offsets };
     };
     defer allocator.free(code);
@@ -165,13 +165,13 @@ fn runX86Aot(
     }
     const fidx = target_idx orelse return error.ExportNotFound;
 
-    const exp_entries = [_]wamr.emit_aot.ExportEntry{.{ .name = export_name, .kind = .function, .index = fidx }};
-    const cwasm = try wamr.emit_aot.emit(
+    const exp_entries = [_]zamr.emit_aot.ExportEntry{.{ .name = export_name, .kind = .function, .index = fidx }};
+    const cwasm = try zamr.emit_aot.emit(
         allocator,
         code,
         offsets,
         &exp_entries,
-        wamr.emit_aot.targetInfoOptions(if (builtin.os.tag == .windows) .x86_64_win64 else .x86_64_sysv),
+        zamr.emit_aot.targetInfoOptions(if (builtin.os.tag == .windows) .x86_64_win64 else .x86_64_sysv),
         null,
         null,
         null,
@@ -188,13 +188,13 @@ fn runX86Aot(
 
     var aot_arena = std.heap.ArenaAllocator.init(allocator);
     defer aot_arena.deinit();
-    var aot_mod = try wamr.aot_loader.load(cwasm, aot_arena.allocator());
-    const inst = try wamr.aot_runtime.instantiate(&aot_mod, allocator);
-    defer wamr.aot_runtime.destroy(inst);
-    try wamr.aot_runtime.mapCodeExecutable(inst);
+    var aot_mod = try zamr.aot_loader.load(cwasm, aot_arena.allocator());
+    const inst = try zamr.aot_runtime.instantiate(&aot_mod, allocator);
+    defer zamr.aot_runtime.destroy(inst);
+    try zamr.aot_runtime.mapCodeExecutable(inst);
 
     var actual_buf: [16]types.Value = undefined;
-    const actual = try wamr.aot_runtime.v128_call.callFuncValues(inst, fidx, param_types, result_types, args, &actual_buf);
+    const actual = try zamr.aot_runtime.v128_call.callFuncValues(inst, fidx, param_types, result_types, args, &actual_buf);
     try testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |exp, act| {
         try testing.expectEqual(exp, act);
@@ -399,7 +399,7 @@ test "native AOT SIMD-128: 0x40 multi-memory SIMD memarg and lane index validati
     };
     var bad_arena = std.heap.ArenaAllocator.init(allocator);
     defer bad_arena.deinit();
-    try testing.expectError(error.UnknownMemory, wamr.loader.load(&bad_memidx_wasm, bad_arena.allocator()));
+    try testing.expectError(error.UnknownMemory, zamr.loader.load(&bad_memidx_wasm, bad_arena.allocator()));
 
     // 2. Two-memory module with mem_idx = 1 -> loader and AOT frontend retain the index.
     const two_mem_wasm = [_]u8{
@@ -413,8 +413,8 @@ test "native AOT SIMD-128: 0x40 multi-memory SIMD memarg and lane index validati
     };
     var two_arena = std.heap.ArenaAllocator.init(allocator);
     defer two_arena.deinit();
-    var two_mem_mod = try wamr.loader.load(&two_mem_wasm, two_arena.allocator());
-    var lowered = try wamr.frontend.lowerModule(&two_mem_mod, allocator);
+    var two_mem_mod = try zamr.loader.load(&two_mem_wasm, two_arena.allocator());
+    var lowered = try zamr.frontend.lowerModule(&two_mem_mod, allocator);
     defer lowered.deinit();
     const insts = lowered.functions.items[0].blocks.items[0].instructions.items;
     var found = false;
@@ -439,7 +439,7 @@ test "native AOT SIMD-128: 0x40 multi-memory SIMD memarg and lane index validati
         0x1A, // drop
         0x0B,
     };
-    try testing.expectError(error.IllegalOpcode, wamr.loader.load(&bad_lane_wasm, bad_arena.allocator()));
+    try testing.expectError(error.IllegalOpcode, zamr.loader.load(&bad_lane_wasm, bad_arena.allocator()));
 }
 
 test "native AOT SIMD-128: scalar callers dropping v128 multi-value results (DCE) keep stack & offsets valid" {
@@ -509,7 +509,7 @@ test "native AOT SIMD-128: x86_64 global.set rejects v128 store into scalar glob
     const global_types = [_]ir.IrType{.i64};
     try testing.expectError(
         error.GlobalTypeMismatch,
-        wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{.private(0)}, allocator, .{
+        zamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{.private(0)}, allocator, .{
             .global_types = &global_types,
         }),
     );
@@ -528,7 +528,7 @@ test "native AOT SIMD-128: x86_64 present empty global metadata rejects access" 
         try func.getBlock(b0).append(.{ .op = .{ .ret = null } });
         try testing.expectError(
             error.GlobalIndexOutOfRange,
-            wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
+            zamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
                 .global_types = empty_globals,
             }),
         );
@@ -544,7 +544,7 @@ test "native AOT SIMD-128: x86_64 present empty global metadata rejects access" 
         try func.getBlock(b0).append(.{ .op = .{ .ret = null } });
         try testing.expectError(
             error.GlobalIndexOutOfRange,
-            wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
+            zamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
                 .global_types = empty_globals,
             }),
         );
@@ -562,14 +562,14 @@ test "native AOT SIMD-128: x86_64 rejects declared scalar return for vector valu
 
     try testing.expectError(
         error.ReturnTypeMismatch,
-        wamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
+        zamr.x86_64_compile.compileFunctionRAWithGlobalOffsetsPublic(&func, 0, &.{}, allocator, .{
             .declared_results = &.{.i32},
         }),
     );
 }
 
 test "native AOT SIMD-128: tiered lazy entry stub preserves XMM arguments" {
-    const stub = try wamr.x86_64_compile.compileLazyEntryStub(0, true, testing.allocator);
+    const stub = try zamr.x86_64_compile.compileLazyEntryStub(0, true, testing.allocator);
     defer testing.allocator.free(stub);
     try testing.expect(std.mem.indexOf(u8, stub, &.{ 0xF3, 0x0F, 0x7F }) != null);
     try testing.expect(std.mem.indexOf(u8, stub, &.{ 0xF3, 0x0F, 0x6F }) != null);
@@ -587,7 +587,7 @@ test "native AOT SIMD-128: overflowing memarg LEB is rejected by loader and fron
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    try testing.expectError(error.Overflow, wamr.loader.load(&malformed, arena.allocator()));
+    try testing.expectError(error.Overflow, zamr.loader.load(&malformed, arena.allocator()));
 
     const valid_stub = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
@@ -595,13 +595,13 @@ test "native AOT SIMD-128: overflowing memarg LEB is rejected by loader and fron
         0x01, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x0A,
         0x04, 0x01, 0x02, 0x00, 0x0B,
     };
-    var stub_module = try wamr.loader.load(&valid_stub, arena.allocator());
+    var stub_module = try zamr.loader.load(&valid_stub, arena.allocator());
     const bad_body = [_]u8{ 0x41, 0x00, 0xFD, 0x00, 0xC5, 0xC5, 0xC5, 0xC5, 0x1A, 0x01, 0x1A, 0x0B };
     var bad_func = stub_module.functions[0];
     bad_func.code = &bad_body;
     const bad_functions = [_]types.WasmFunction{bad_func};
     stub_module.functions = &bad_functions;
-    try testing.expectError(error.InvalidBytecode, wamr.frontend.lowerModule(&stub_module, allocator));
+    try testing.expectError(error.InvalidBytecode, zamr.frontend.lowerModule(&stub_module, allocator));
 }
 
 test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect operands and never fuses multiply-add" {
@@ -663,7 +663,7 @@ test "native AOT SIMD-128: AArch64 dirty cache pressure preserves bitselect oper
     try func.getBlock(block).append(.{ .op = .{ .ret = null } });
     _ = try ir_mod.addFunction(func);
 
-    const compiled = try wamr.aarch64_compile.compileModule(&ir_mod, allocator);
+    const compiled = try zamr.aarch64_compile.compileModule(&ir_mod, allocator);
     defer allocator.free(compiled.code);
     defer allocator.free(compiled.offsets);
 
@@ -703,7 +703,7 @@ test "native AOT SIMD-128: AArch64 relaxed ternary a==b==c with spilled dest and
         });
         try func.getBlock(b0).append(.{ .op = .{ .ret = null } });
 
-        const code = try wamr.aarch64_compile.compileFunctionWithOptions(&func, allocator, .{
+        const code = try zamr.aarch64_compile.compileFunctionWithOptions(&func, allocator, .{
             .enable_vreg_alloc = false,
             .enable_scheduler = false,
         });
@@ -742,7 +742,7 @@ test "native AOT SIMD-128: AArch64 relaxed ternary a==b==c with spilled dest and
         try func.getBlock(b0).append(.{ .op = .{ .ret = null } });
         _ = try ir_mod.addFunction(func);
 
-        const compiled = try wamr.aarch64_compile.compileModule(&ir_mod, allocator);
+        const compiled = try zamr.aarch64_compile.compileModule(&ir_mod, allocator);
         defer allocator.free(compiled.code);
         defer allocator.free(compiled.offsets);
 
@@ -816,17 +816,17 @@ test "native AOT SIMD-128: direct IR x86_64 execution of 14-way cyclic v128 para
     try func.getBlock(b2).append(.{ .op = .{ .ret_multi = ret_vregs }, .type = .void });
 
     _ = try ir_mod.addFunction(func);
-    const compiled = try wamr.x86_64_compile.compileModule(&ir_mod, allocator);
+    const compiled = try zamr.x86_64_compile.compileModule(&ir_mod, allocator);
     defer allocator.free(compiled.code);
     defer allocator.free(compiled.offsets);
 
-    const exp_entries = [_]wamr.emit_aot.ExportEntry{.{ .name = "rot14", .kind = .function, .index = 0 }};
-    const cwasm = try wamr.emit_aot.emit(
+    const exp_entries = [_]zamr.emit_aot.ExportEntry{.{ .name = "rot14", .kind = .function, .index = 0 }};
+    const cwasm = try zamr.emit_aot.emit(
         allocator,
         compiled.code,
         compiled.offsets,
         &exp_entries,
-        wamr.emit_aot.targetInfoOptions(if (builtin.os.tag == .windows) .x86_64_win64 else .x86_64_sysv),
+        zamr.emit_aot.targetInfoOptions(if (builtin.os.tag == .windows) .x86_64_win64 else .x86_64_sysv),
         null,
         null,
         null,
@@ -843,13 +843,13 @@ test "native AOT SIMD-128: direct IR x86_64 execution of 14-way cyclic v128 para
 
     var aot_arena = std.heap.ArenaAllocator.init(allocator);
     defer aot_arena.deinit();
-    var aot_mod = try wamr.aot_loader.load(cwasm, aot_arena.allocator());
-    const inst = try wamr.aot_runtime.instantiate(&aot_mod, allocator);
-    defer wamr.aot_runtime.destroy(inst);
-    try wamr.aot_runtime.mapCodeExecutable(inst);
+    var aot_mod = try zamr.aot_loader.load(cwasm, aot_arena.allocator());
+    const inst = try zamr.aot_runtime.instantiate(&aot_mod, allocator);
+    defer zamr.aot_runtime.destroy(inst);
+    try zamr.aot_runtime.mapCodeExecutable(inst);
 
     var actual_buf: [4]types.Value = undefined;
-    const actual = try wamr.aot_runtime.v128_call.callFuncValues(inst, 0, &.{}, &.{ .v128, .v128 }, &.{}, &actual_buf);
+    const actual = try zamr.aot_runtime.v128_call.callFuncValues(inst, 0, &.{}, &.{ .v128, .v128 }, &.{}, &actual_buf);
     try testing.expectEqual(@as(usize, 2), actual.len);
     try testing.expectEqual(types.Value{ .v128 = expected_vals[3] }, actual[0]);
     try testing.expectEqual(types.Value{ .v128 = expected_vals[2] }, actual[1]);

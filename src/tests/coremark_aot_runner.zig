@@ -6,7 +6,7 @@
 //!
 //! Provides a `coremark-aot` build step so CoreMark gates the AArch64
 //! (and x86-64) Zig AOT backend directly — no dependency on the C
-//! `iwasm`/`wamrc` binaries.
+//! `iwasm`/`zamrc` binaries.
 //!
 //! Usage:
 //!     zig build coremark-aot
@@ -75,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
     defer h.deinit();
 
     if (h.findFuncExport("_start")) |start_idx| {
-        const aot_runtime = @import("wamr").aot_runtime;
+        const aot_runtime = @import("zamr").aot_runtime;
         var results: [1]aot_runtime.ScalarResult = undefined;
         const ft = h.getFuncType(start_idx) orelse {
             std.debug.print("coremark-aot-runner: _start has no type info\n", .{});

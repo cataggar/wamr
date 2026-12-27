@@ -4,10 +4,10 @@
 //! instantiation frees everything it made. Core modules that no core instance names are not made.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 
-const instance = wamr.component_instance;
+const instance = zamr.component_instance;
 const allocator = std.testing.allocator;
 
 fn writeLeb(out: *std.ArrayList(u8), v: u32) !void {
@@ -75,13 +75,13 @@ fn component(module: []const u8, cores: u32, sub: []const u8, subs: u32) ![]u8 {
 fn instantiate(bytes: []const u8, aot: bool) !usize {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const loaded = try wamr.component_loader.load(bytes, arena.allocator());
+    const loaded = try zamr.component_loader.load(bytes, arena.allocator());
     if (!aot) {
         const inst = try instance.instantiate(&loaded, allocator);
         defer inst.deinit();
         return inst.core_instances.len;
     }
-    var in_mem = try wamr.component_aot_compile.precompileComponentInMemory(allocator, bytes, .{});
+    var in_mem = try zamr.component_aot_compile.precompileComponentInMemory(allocator, bytes, .{});
     defer in_mem.deinit();
     const inst = try instance.instantiateWithOptions(&loaded, allocator, in_mem.instantiationOptions());
     defer inst.deinit();

@@ -4,15 +4,15 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 
-const aot_compile = wamr.component_aot_compile;
-const aot_runtime = wamr.aot_runtime;
-const config = wamr.config;
-const executor = wamr.component_executor;
-const ComponentInstance = wamr.component_instance.ComponentInstance;
-const InterfaceValue = wamr.canonical_abi.InterfaceValue;
+const aot_compile = zamr.component_aot_compile;
+const aot_runtime = zamr.aot_runtime;
+const config = zamr.config;
+const executor = zamr.component_executor;
+const ComponentInstance = zamr.component_instance.ComponentInstance;
+const InterfaceValue = zamr.canonical_abi.InterfaceValue;
 const TrapReason = aot_runtime.TrapReason;
 
 const cores_wasm = @embedFile("cross_core_trap_cores");
@@ -28,7 +28,7 @@ const modes = [_]Mode{
     // Every loop moves into optimized code when it starts.
     .{ .name = "osr", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1, .osr = .force } },
 } else [_]Mode{}) ++
-    // Like `wamr run`, which compiles components lazily on x86_64 only.
+    // Like `zamr run`, which compiles components lazily on x86_64 only.
     (if (config.lazy_jit and builtin.cpu.arch == .x86_64) [_]Mode{
         .{ .name = "lazy", .options = .{ .pass_preset = .fast, .lazy_jit = true } },
     } else [_]Mode{});
@@ -58,14 +58,14 @@ const Fixture = struct {
             .inst = undefined,
         };
         errdefer if (self.precompiled) |*p| p.deinit();
-        const component = try arena.allocator().create(wamr.component_types.Component);
-        component.* = try wamr.component_loader.load(bytes, arena.allocator());
-        var instantiation: wamr.component_core_backend.Options = .{};
+        const component = try arena.allocator().create(zamr.component_types.Component);
+        component.* = try zamr.component_loader.load(bytes, arena.allocator());
+        var instantiation: zamr.component_core_backend.Options = .{};
         if (self.precompiled) |*p| {
             instantiation = p.instantiationOptions();
             instantiation.aot_only = true;
         }
-        self.inst = try wamr.component_instance.instantiateWithOptions(component, gpa, instantiation);
+        self.inst = try zamr.component_instance.instantiateWithOptions(component, gpa, instantiation);
         return self;
     }
 
@@ -108,7 +108,7 @@ fn expectNoActiveCall(inst: *const ComponentInstance) !void {
         try std.testing.expect(child.may_leave);
         try expectNoActiveCall(child);
     };
-    try std.testing.expect(wamr.execution_context.current() == null);
+    try std.testing.expect(zamr.execution_context.current() == null);
 }
 
 fn expectTrap(fixture: *Fixture, name: []const u8, reason: TrapReason) !void {
@@ -259,10 +259,10 @@ test "the host does not run guest code of a trapped component" {
             return error.OutOfMemory;
         }
     };
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     try host.members.put(gpa, "strings", .{ .func = .{ .call = &Host.strings } });
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
 
@@ -296,7 +296,7 @@ test "a component whose start function traps cannot be used" {
     var fixture = try Fixture.load(@embedFile("cross_core_trap_reenter"), null);
     defer fixture.deinit();
     const core = fixture.inst.core_instances[0].module_inst.?.module;
-    const component: *wamr.component_types.Component = @constCast(fixture.inst.component);
+    const component: *zamr.component_types.Component = @constCast(fixture.inst.component);
     component.canons = &.{.{ .lift = .{ .core_func_idx = core.findExport("trap", .function).?.index, .type_idx = 0, .opts = &.{} } }};
     component.start = .{ .func_idx = 0, .args = &.{}, .results = 0 };
     try std.testing.expectError(error.StartFunctionFailed, fixture.inst.executeStart());
@@ -313,7 +313,7 @@ test "an async lift that fails between two callbacks counts as a trap" {
             errdefer std.debug.print("export {s}\n", .{name});
             var fixture = try Fixture.init(@embedFile("cross_core_trap_async"), if (mode) |m| m.options else null);
             defer fixture.deinit();
-            var tasks: wamr.component_async.TaskManager = .{};
+            var tasks: zamr.component_async.TaskManager = .{};
             defer tasks.deinit(gpa);
             if (std.mem.eql(u8, name, "time")) fixture.inst.requestSandboxCancel();
             const task = executor.callComponentFuncAsync(fixture.inst, if (std.mem.eql(u8, name, "time")) "wait" else name, &.{}, &tasks, null, gpa);
@@ -331,7 +331,7 @@ test "an async lift that fails between two callbacks counts as a trap" {
 test "the host can catch the exit of a component but not enter it again" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const adapter_mod = wamr.wasi_cli_adapter;
+    const adapter_mod = zamr.wasi_cli_adapter;
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
         const options = if (mode) |m| m.options else null;
@@ -341,12 +341,12 @@ test "the host can catch the exit of a component but not enter it again" {
             defer adapter.deinit();
             var fixture = try Fixture.load(@embedFile("cross_core_trap_exit"), options);
             defer fixture.deinit();
-            var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+            var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
             defer providers.deinit(gpa);
             try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
             try fixture.inst.linkImports(providers);
             try std.testing.expectEqual(7, try fixture.call("ok"));
-            var tasks: wamr.component_async.TaskManager = .{};
+            var tasks: zamr.component_async.TaskManager = .{};
             defer tasks.deinit(gpa);
             try std.testing.expectError(error.WasiExit, if (std.mem.eql(u8, name, "async"))
                 executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa)
@@ -362,7 +362,7 @@ test "the host can catch the exit of a component but not enter it again" {
             defer adapter.deinit();
             var fixture = try Fixture.load(bytes, options);
             defer fixture.deinit();
-            const instantiation: wamr.component_core_backend.Options = if (fixture.precompiled) |*p| p.instantiationOptions() else .{};
+            const instantiation: zamr.component_core_backend.Options = if (fixture.precompiled) |*p| p.instantiationOptions() else .{};
             const outcome = try adapter_mod.runLoadedComponent(fixture.inst.component, gpa, &adapter, instantiation);
             try std.testing.expectEqual(code, outcome.exit_code);
         }
@@ -377,11 +377,11 @@ test "a component cannot pass on an invalid value" {
             results[0] = .{ .u32 = 0 };
         }
     };
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     for ([_][]const u8{ "char", "string", "chars", "nest", "async-nest", "wide", "sum" }) |name|
         try host.members.put(gpa, name, .{ .func = .{ .call = &Host.accept } });
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
 
@@ -408,7 +408,7 @@ test "a component cannot pass on an invalid value" {
                 }
                 var results: [1]InterfaceValue = undefined;
                 if (std.mem.indexOf(u8, name, "/t-") != null) {
-                    var tasks: wamr.component_async.TaskManager = .{};
+                    var tasks: zamr.component_async.TaskManager = .{};
                     defer tasks.deinit(gpa);
                     const task = executor.callComponentFuncAsync(fixture.inst, name, args[0..count], &tasks, null, gpa);
                     if (valid) _ = try task else try std.testing.expect(std.meta.isError(task));
@@ -435,7 +435,7 @@ test "a component cannot pass on an invalid value" {
 
 /// The functions of $h in strings.wat, which do the same as those of $K.
 const StringHost = struct {
-    const WitString = wamr.component_canon_comptime.WitString;
+    const WitString = zamr.component_canon_comptime.WitString;
     const PtrLen = InterfaceValue.PtrLen;
 
     fn digest(start: u64, text: []const u8) u64 {
@@ -477,8 +477,8 @@ const StringHost = struct {
         const fields = try allocator.dupe(InterfaceValue, &.{ .{ .u64 = sum }, .{ .result_val = .{ .is_ok = true, .payload = strings } } });
         results[0] = .{ .tuple_val = fields };
     }
-    fn provide(host: *wamr.component_instance.HostInstance, gpa: std.mem.Allocator) !void {
-        try host.members.put(gpa, "see", .{ .func = wamr.component_canon_comptime.makeHostFunc(see) });
+    fn provide(host: *zamr.component_instance.HostInstance, gpa: std.mem.Allocator) !void {
+        try host.members.put(gpa, "see", .{ .func = zamr.component_canon_comptime.makeHostFunc(see) });
         inline for (.{ "echo", "many", "nest" }) |name| try host.members.put(gpa, name, .{ .func = .{ .call = &@field(StringHost, name) } });
     }
 };
@@ -486,10 +486,10 @@ const StringHost = struct {
 test "both sides of a call choose where strings go and their encoding" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     try StringHost.provide(&host, gpa);
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "h", .{ .host_instance = &host });
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
@@ -525,19 +525,19 @@ test "both sides of a call choose where strings go and their encoding" {
     }
 }
 
-test "calls leave nothing behind in the memory of `wamr run`" {
+test "calls leave nothing behind in the memory of `zamr run`" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     try StringHost.provide(&host, gpa);
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "h", .{ .host_instance = &host });
     for ([_]?Mode{ modes[0], modes[1] } ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
-        // The component and its instance live in it, as in `wamr run`.
-        const memory = try wamr.component_instance_memory.Memory.create(gpa);
+        // The component and its instance live in it, as in `zamr run`.
+        const memory = try zamr.component_instance_memory.Memory.create(gpa);
         defer memory.destroy();
         const allocator = memory.allocator();
         var instances: [2]*ComponentInstance = undefined;
@@ -545,14 +545,14 @@ test "calls leave nothing behind in the memory of `wamr run`" {
         defer for (&compiled) |*code| if (code.*) |*c| c.deinit();
         for ([_][]const u8{ @embedFile("cross_core_trap_strings"), @embedFile("cross_core_trap_memory") }, &instances, &compiled) |bytes, *inst, *code| {
             if (mode) |m| code.* = try aot_compile.precompileComponentInMemory(gpa, bytes, m.options);
-            const component = try allocator.create(wamr.component_types.Component);
-            component.* = try wamr.component_loader.load(bytes, allocator);
-            var instantiation: wamr.component_core_backend.Options = .{};
+            const component = try allocator.create(zamr.component_types.Component);
+            component.* = try zamr.component_loader.load(bytes, allocator);
+            var instantiation: zamr.component_core_backend.Options = .{};
             if (code.*) |*c| {
                 instantiation = c.instantiationOptions();
                 instantiation.aot_only = true;
             }
-            inst.* = try wamr.component_instance.instantiateWithOptions(component, allocator, instantiation);
+            inst.* = try zamr.component_instance.instantiateWithOptions(component, allocator, instantiation);
             try inst.*.linkImports(providers);
         }
         defer for (instances) |inst| inst.deinit();
@@ -658,27 +658,27 @@ test "the host and the instance free only their own memory" {
     const bytes = @embedFile("cross_core_trap_stdio");
     for ([_]?Mode{ modes[0], modes[1] } ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
-        // As in `wamr run`: the instance has its own memory, and the adapter has the
+        // As in `zamr run`: the instance has its own memory, and the adapter has the
         // allocator of the program.
-        const memory = try wamr.component_instance_memory.Memory.create(gpa);
+        const memory = try zamr.component_instance_memory.Memory.create(gpa);
         defer memory.destroy();
         var instance: Owned = .{ .child = memory.allocator() };
         defer instance.deinit();
         var host: Owned = .{ .child = gpa };
         defer host.deinit();
-        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(host.allocator());
+        var adapter = zamr.wasi_cli_adapter.WasiCliAdapter.init(host.allocator());
         defer adapter.deinit();
         adapter.setStdinBytes("input");
         var code = if (mode) |m| try aot_compile.precompileComponentInMemory(gpa, bytes, m.options) else null;
         defer if (code) |*c| c.deinit();
-        const component = try instance.allocator().create(wamr.component_types.Component);
-        component.* = try wamr.component_loader.load(bytes, instance.allocator());
-        var instantiation: wamr.component_core_backend.Options = .{};
+        const component = try instance.allocator().create(zamr.component_types.Component);
+        component.* = try zamr.component_loader.load(bytes, instance.allocator());
+        var instantiation: zamr.component_core_backend.Options = .{};
         if (code) |*c| {
             instantiation = c.instantiationOptions();
             instantiation.aot_only = true;
         }
-        const outcome = try wamr.wasi_cli_adapter.runLoadedComponentP3(component, instance.allocator(), &adapter, instantiation);
+        const outcome = try zamr.wasi_cli_adapter.runLoadedComponentP3(component, instance.allocator(), &adapter, instantiation);
         try std.testing.expect(outcome.is_ok);
         try std.testing.expectEqualStrings("early late\n", adapter.getStdoutBytes());
         try std.testing.expectEqualStrings("early late\n", adapter.getStderrBytes());
@@ -730,11 +730,11 @@ const NumberHost = struct {
 test "numbers of every width keep their value" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     inline for ([_][]const u8{ "mix", "narrow", "long", "double", "single", "boxed" }) |name|
         try host.members.put(gpa, name, .{ .func = .{ .call = &@field(NumberHost, name) } });
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "t:h/n", .{ .host_instance = &host });
 
@@ -766,7 +766,7 @@ test "numbers of every width keep their value" {
             var path: [32]u8 = undefined;
             const name = try std.fmt.bufPrint(&path, "{s}/{s}", .{ provider, case[0] });
             // Both ways to call an export: with values, and as a task that keeps the core values.
-            var tasks: wamr.component_async.TaskManager = .{};
+            var tasks: zamr.component_async.TaskManager = .{};
             defer tasks.deinit(gpa);
             const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa) catch |err| {
                 std.debug.print("mode {s}, {s}: {s}\n", .{ mode_name, name, @errorName(err) });
@@ -822,13 +822,13 @@ const WrongNumberHost = struct {
 test "a host function whose result has another kind than its type traps" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     inline for ([_][]const u8{ "narrow", "long", "double", "single" }) |name|
         try host.members.put(gpa, name, .{ .func = .{ .call = &@field(NumberHost, name) } });
     inline for ([_][]const u8{ "mix", "boxed" }) |name|
         try host.members.put(gpa, name, .{ .func = .{ .call = &@field(WrongNumberHost, name) } });
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "t:h/n", .{ .host_instance = &host });
 
@@ -945,11 +945,11 @@ test "a component can only pass on the handles that it has" {
     const gpa = std.testing.allocator;
     var resources: ResourceHost = .{};
     defer resources.numbers.deinit(gpa);
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     inline for ([_][]const u8{ "make", "make-s", "get", "take", "both", "sum", "take-all", "nest", "wide", "make-all", "make-pair", "make-maybe" }) |name|
         try host.members.put(gpa, name, .{ .func = .{ .context = &resources, .call = &ResourceHost.Function(name).call } });
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "t:h/r", .{ .host_instance = &host });
 
@@ -972,7 +972,7 @@ test "a component can only pass on the handles that it has" {
                 try fixture.inst.linkImports(providers);
                 var buffer: [16]u8 = undefined;
                 const actual = if (std.mem.indexOf(u8, name, "/return") != null) blk: {
-                    var tasks: wamr.component_async.TaskManager = .{};
+                    var tasks: zamr.component_async.TaskManager = .{};
                     defer tasks.deinit(gpa);
                     break :blk if (executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa)) |_| "ok" else |_| "bad";
                 } else if (fixture.call(name)) |result| try std.fmt.bufPrint(&buffer, "{d}", .{result}) else |_| "bad";
@@ -987,7 +987,7 @@ test "a component can only pass on the handles that it has" {
         var fixture = try Fixture.load(@embedFile("cross_core_trap_resources"), options);
         defer fixture.deinit();
         try fixture.inst.linkImports(providers);
-        var tasks: wamr.component_async.TaskManager = .{};
+        var tasks: zamr.component_async.TaskManager = .{};
         defer tasks.deinit(gpa);
         const task = try executor.callComponentFuncAsync(fixture.inst, "t:c/definer/make-async", &.{.{ .u32 = 70 }}, &tasks, null, gpa);
         const values = (try tasks.copyReturnValues(task, gpa)).?;
@@ -1000,14 +1000,14 @@ test "a component can only pass on the handles that it has" {
 test "poll waits for the pollables in the list" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const adapter_mod = wamr.wasi_cli_adapter;
+    const adapter_mod = zamr.wasi_cli_adapter;
     for (modes ++ (if (config.interp) [_]?Mode{null} else [_]?Mode{})) |mode| {
         errdefer std.debug.print("mode {s}\n", .{if (mode) |m| m.name else "interpreter"});
         var adapter = adapter_mod.WasiCliAdapter.init(gpa);
         defer adapter.deinit();
         var fixture = try Fixture.load(@embedFile("cross_core_trap_poll"), if (mode) |m| m.options else null);
         defer fixture.deinit();
-        var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+        var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
         defer providers.deinit(gpa);
         try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
         try fixture.inst.linkImports(providers);
@@ -1021,14 +1021,14 @@ test "cancelling a task leaves the component usable only if the guest returns" {
     const gpa = std.testing.allocator;
     const Host = struct {
         fn cancel(_: ?*anyopaque, _: *ComponentInstance, _: []const InterfaceValue, _: []InterfaceValue, _: std.mem.Allocator) anyerror!void {
-            const tasks = wamr.execution_context.current().?.taskManager(wamr.component_async.TaskManager).?;
+            const tasks = zamr.execution_context.current().?.taskManager(zamr.component_async.TaskManager).?;
             try std.testing.expect(tasks.tryCancelTask(tasks.currentTask().?));
         }
     };
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     try host.members.put(gpa, "cancel", .{ .func = .{ .call = &Host.cancel } });
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "t:h/h", .{ .host_instance = &host });
 
@@ -1039,7 +1039,7 @@ test "cancelling a task leaves the component usable only if the guest returns" {
             var fixture = try Fixture.load(@embedFile("cross_core_trap_cancel"), if (mode) |m| m.options else null);
             defer fixture.deinit();
             try fixture.inst.linkImports(providers);
-            var tasks: wamr.component_async.TaskManager = .{};
+            var tasks: zamr.component_async.TaskManager = .{};
             defer tasks.deinit(gpa);
             const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
             const returned = !std.meta.isError(task);
@@ -1066,7 +1066,7 @@ test "a trap in another thread of the component counts, also after the first one
             var fixture = try Fixture.init(@embedFile("cross_core_trap_thread"), if (mode) |m| m.options else null);
             defer fixture.deinit();
             try std.testing.expectEqual(7, try fixture.call("ok"));
-            var tasks: wamr.component_async.TaskManager = .{};
+            var tasks: zamr.component_async.TaskManager = .{};
             defer tasks.deinit(gpa);
             const task = executor.callComponentFuncAsync(fixture.inst, name, &.{}, &tasks, null, gpa);
             if (std.mem.eql(u8, name, "waits")) try std.testing.expect(std.meta.isError(task));
@@ -1111,7 +1111,7 @@ test "the host gets results before their post-return function frees them" {
             errdefer std.debug.print("export {s}\n", .{name});
             var fixture = try Fixture.init(@embedFile("cross_core_trap_post-return"), if (mode) |m| m.options else null);
             defer fixture.deinit();
-            var memory: wamr.component_transfer.HostMemory = .{ .allocator = gpa };
+            var memory: zamr.component_transfer.HostMemory = .{ .allocator = gpa };
             defer memory.deinit();
             var path: [32]u8 = undefined;
             var results: [1]InterfaceValue = undefined;
@@ -1147,7 +1147,7 @@ fn storedString(memory: []const u8, at: u32) ![]const u8 {
 test "GOAWAY after a trap tells which HTTP/2 requests the component did not see" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const adapter_mod = wamr.wasi_cli_adapter;
+    const adapter_mod = zamr.wasi_cli_adapter;
     const http2 = adapter_mod.http2;
     // A stream opens without its end. It ends with DATA, or with a trailer block that
     // is one HEADERS frame or continues in a second one.
@@ -1165,7 +1165,7 @@ test "GOAWAY after a trap tells which HTTP/2 requests the component did not see"
         defer adapter.deinit();
         var fixture = try Fixture.load(@embedFile("cross_core_trap_http"), .{});
         defer fixture.deinit();
-        var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+        var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
         defer providers.deinit(gpa);
         try adapter_mod.populateWasiProviders(&adapter, fixture.inst.component, &providers);
         try fixture.inst.linkImports(providers);
@@ -1190,8 +1190,8 @@ test "GOAWAY after a trap tells which HTTP/2 requests the component did not see"
         // The connection must end before this one.
         try wire.appendSlice(arena, try http2.encodeDataFrame(arena, 7, "late", false));
 
-        var input = wamr.wasi_p2_streams.InputStream.fromBuffer(wire.items);
-        var output = wamr.wasi_p2_streams.OutputStream.toBuffer();
+        var input = zamr.wasi_p2_streams.InputStream.fromBuffer(wire.items);
+        var output = zamr.wasi_p2_streams.OutputStream.toBuffer();
         defer output.deinit(gpa);
         adapter.serveOneHttpConnectionStream(fixture.inst, "wasi:http/incoming-handler@0.2.6/handle", &input, &output);
 
@@ -1217,7 +1217,7 @@ test "GOAWAY after a trap tells which HTTP/2 requests the component did not see"
     }
 }
 
-/// `wamr serve` with the component http.wasm in a thread.
+/// `zamr serve` with the component http.wasm in a thread.
 const Server = struct {
     address: std.Io.net.IpAddress,
     precompiled: aot_compile.InMemoryPrecompiled,
@@ -1248,11 +1248,11 @@ const Server = struct {
     fn run(self: *Server) void {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        var adapter = wamr.wasi_cli_adapter.WasiCliAdapter.init(self.allocator);
+        var adapter = zamr.wasi_cli_adapter.WasiCliAdapter.init(self.allocator);
         defer adapter.deinit();
         var options = self.precompiled.instantiationOptions();
         options.aot_only = true;
-        self.result = wamr.wasi_cli_adapter.serveHttpComponentBytes(wasm, arena.allocator(), &adapter, .{
+        self.result = zamr.wasi_cli_adapter.serveHttpComponentBytes(wasm, arena.allocator(), &adapter, .{
             .listen_address = self.address,
             .max_requests = self.requests,
         }, options);
@@ -1284,7 +1284,7 @@ test "serve continues with a new instance after a trap" {
 
 test "serve returns the memory of a replaced instance to the system" {
     if (comptime !aot_harness.can_exec_aot or builtin.os.tag == .windows) return error.SkipZigTest;
-    // The allocator of `wamr` does not reuse all memory that it gets back. This one
+    // The allocator of `zamr` does not reuse all memory that it gets back. This one
     // reuses nothing, so its size is all that the server ever took from it.
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();

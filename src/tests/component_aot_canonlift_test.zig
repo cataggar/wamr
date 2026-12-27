@@ -14,13 +14,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 
-const instance = wamr.component_instance;
-const ctypes = wamr.component_types;
-const executor = wamr.component_executor;
-const abi = wamr.canonical_abi;
+const instance = zamr.component_instance;
+const ctypes = zamr.component_types;
+const executor = zamr.component_executor;
+const abi = zamr.canonical_abi;
 
 const core_wasm = [_]u8{
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,

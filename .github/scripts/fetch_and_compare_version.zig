@@ -13,9 +13,9 @@ fn digits(text: []const u8) ?[]const u8 {
 
 fn versionFromHeader(header: []const u8) !Version {
     const names = [3][]const u8{
-        "WAMR_VERSION_MAJOR ",
-        "WAMR_VERSION_MINOR ",
-        "WAMR_VERSION_PATCH ",
+        "ZAMR_VERSION_MAJOR ",
+        "ZAMR_VERSION_MINOR ",
+        "ZAMR_VERSION_PATCH ",
     };
     var values: [3]?[]const u8 = .{ null, null, null };
     var lines = std.mem.splitScalar(u8, header, '\n');
@@ -34,8 +34,8 @@ fn versionFromHeader(header: []const u8) !Version {
 }
 
 fn versionFromTag(tag: []const u8) !Version {
-    if (!std.mem.startsWith(u8, tag, "WAMR-")) return error.InvalidTag;
-    var tail = tag["WAMR-".len..];
+    if (!std.mem.startsWith(u8, tag, "ZAMR-")) return error.InvalidTag;
+    var tail = tag["ZAMR-".len..];
     var version: Version = undefined;
     for (0..3) |i| {
         version[i] = digits(tail) orelse return error.InvalidTag;
@@ -91,14 +91,14 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test "header and tag parsing" {
-    const header = "#define WAMR_VERSION_MAJOR 01\n#define WAMR_VERSION_MINOR 2\n#define WAMR_VERSION_PATCH 34\n";
+    const header = "#define ZAMR_VERSION_MAJOR 01\n#define ZAMR_VERSION_MINOR 2\n#define ZAMR_VERSION_PATCH 34\n";
     const parsed = try versionFromHeader(header);
     try std.testing.expectEqualStrings("01", parsed[0]);
     try std.testing.expectEqualStrings("2", parsed[1]);
     try std.testing.expectEqualStrings("34", parsed[2]);
     try std.testing.expectError(error.MissingVersion, versionFromHeader(header[0..30]));
     try std.testing.expectError(error.InvalidTag, versionFromTag("v1.2.3"));
-    try std.testing.expectEqualStrings("3", (try versionFromTag("WAMR-1.2.3-rc1"))[2]);
+    try std.testing.expectEqualStrings("3", (try versionFromTag("ZAMR-1.2.3-rc1"))[2]);
 }
 
 test "version output preserves comparison and change type" {

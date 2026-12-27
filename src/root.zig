@@ -1,4 +1,4 @@
-//! WebAssembly Micro Runtime (WAMR) - Zig Implementation
+//! WebAssembly runtime (Zamr) - Zig Implementation
 //!
 //! A lightweight standalone WebAssembly runtime with support for
 //! interpreter, AOT, and JIT execution modes.
@@ -12,11 +12,11 @@ pub const native_profile = @import("compiler/native_profile.zig");
 /// C-compatible API for embedding (matches wasm_export.h).
 pub const c_api = @import("api/c_api.zig");
 
-/// Standard WebAssembly C API (`include/wasm.h` + `include/wasi.h` + `include/wamr_ext.h`).
+/// Standard WebAssembly C API (`include/wasm.h` + `include/wasi.h` + `include/zamr_ext.h`).
 pub const wasm_c_api = @import("api/wasm_c_api/root.zig");
 
 /// Idiomatic Zig embedding API.
-pub const wamr = @import("api/wamr.zig");
+pub const zamr = @import("api/zamr.zig");
 
 /// Host function registration (comptime-typed native function imports).
 pub const host = @import("api/host.zig");
@@ -82,9 +82,9 @@ pub const aot_tiering = @import("runtime/aot/tiering.zig");
 /// AOT ↔ WASI host function bridge.
 pub const aot_host_bridge = @import("runtime/aot/host_bridge.zig");
 
-/// AOT host-import trampoline pool (#662, #756). Exposed so `wamr
+/// AOT host-import trampoline pool (#662, #756). Exposed so `zamr
 /// run` can tune the per-pool slot cap via the
-/// `WAMR_MAX_TRAMPOLINE_SLOTS` env var.
+/// `ZAMR_MAX_TRAMPOLINE_SLOTS` env var.
 pub const host_trampolines = @import("runtime/aot/host_trampolines.zig");
 
 /// WASI core logic (pure functions, shared by interpreter and AOT).
@@ -94,7 +94,7 @@ pub const wasi_core = @import("wasi/wasi_core.zig");
 /// Compiler IR (SSA-form intermediate representation).
 pub const ir = @import("compiler/ir/ir.zig");
 
-/// IR pretty-printer (used by `wamrc --dump-ir-after=…`).
+/// IR pretty-printer (used by `zamrc --dump-ir-after=…`).
 pub const ir_print = @import("compiler/ir/print.zig");
 
 /// Wasm → IR frontend (lowering).
@@ -158,7 +158,7 @@ pub const spec_runner = @import("tests/spec_runner.zig");
 
 // `differential.zig` is deliberately NOT exported here: it belongs to its
 // own test module in build.zig (which also brings `aot_harness.zig` with
-// it). Re-exporting would duplicate `aot_harness.zig` into both the `wamr`
+// it). Re-exporting would duplicate `aot_harness.zig` into both the `zamr`
 // module AND the standalone `aot_harness` module used by the fuzz targets,
 // which Zig rejects.
 
@@ -274,7 +274,7 @@ pub const stable_resource = @import("shared/stable_resource.zig");
 /// Cryptographic hashing (SHA-256, replaces BoringSSL).
 pub const crypto = @import("shared/utils/crypto.zig");
 
-/// WAMR version information.
+/// Zamr version information.
 pub const version = .{
     .major = 0,
     .minor = 1,

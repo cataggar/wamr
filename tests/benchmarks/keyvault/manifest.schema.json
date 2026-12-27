@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/cataggar/wamr/tests/benchmarks/keyvault/manifest.schema.json",
+  "$id": "https://github.com/wazig-dev/zamr/tests/benchmarks/keyvault/manifest.schema.json",
   "title": "Pinned keyvault/TCGC benchmark manifest",
   "type": "object",
   "additionalProperties": false,
@@ -10,10 +10,10 @@
     "tools": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["wamr", "wamrc", "wasmtime"],
+      "required": ["zamr", "zamrc", "wasmtime"],
       "properties": {
-        "wamr": { "$ref": "#/$defs/tool" },
-        "wamrc": { "$ref": "#/$defs/tool" },
+        "zamr": { "$ref": "#/$defs/tool" },
+        "zamrc": { "$ref": "#/$defs/tool" },
         "wasmtime": { "$ref": "#/$defs/tool" }
       }
     },

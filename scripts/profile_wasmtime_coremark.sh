@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Profile the CoreMark wasm under Wasmtime, mirroring `zig build coremark-profile`
-# on the wamr side. Produces a top-N hot-function report from `perf record` and
+# on the zamr side. Produces a top-N hot-function report from `perf record` and
 # the disassembly of the top function via `llvm-objdump` on the precompiled
 # `.cwasm` ELF.
 #

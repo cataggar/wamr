@@ -355,16 +355,16 @@ test "native C ABI accepts empty null arrays for the no-import fixture" {
     const config = state.config();
     const no_imports = @import("native_fixture").no_imports;
     var handle: ?*c_api.Handle = null;
-    try equal(@as(u32, 0), c_api.wamr_aot_load(&config, no_imports.ptr, no_imports.len, null, 0, &handle).kind);
-    const result = c_api.wamr_aot_call(handle.?, "_start", 6, null, 0, null, 0);
+    try equal(@as(u32, 0), c_api.zamr_aot_load(&config, no_imports.ptr, no_imports.len, null, 0, &handle).kind);
+    const result = c_api.zamr_aot_call(handle.?, "_start", 6, null, 0, null, 0);
     try equal(@as(u32, 0), result.kind);
     try equal(@as(usize, 0), result.count);
-    const invalid = c_api.wamr_aot_call(handle.?, "_start", 6, null, 1, null, 0);
+    const invalid = c_api.zamr_aot_call(handle.?, "_start", 6, null, 1, null, 0);
     try equal(@as(u32, 4), invalid.kind);
     try std.testing.expectEqualStrings("InvalidArgument", std.mem.span(invalid.error_name.?));
-    c_api.wamr_aot_destroy(handle.?);
+    c_api.zamr_aot_destroy(handle.?);
     try equal(@as(usize, 0), state.pages.live);
-    try equal(@as(u32, 4), c_api.wamr_aot_load(&config, null, 1, null, 0, &handle).kind);
+    try equal(@as(u32, 4), c_api.zamr_aot_load(&config, null, 1, null, 0, &handle).kind);
     try equal(@as(?*c_api.Handle, null), handle);
 }
 
@@ -387,24 +387,24 @@ test "native C ABI executes exact typed result and retains copied artifact owner
     const owned = try std.testing.allocator.dupe(u8, fixture);
     defer std.testing.allocator.free(owned);
     var handle: ?*c_api.Handle = null;
-    try equal(@as(u32, 0), c_api.wamr_aot_load(&config, owned.ptr, owned.len, &c_imports, 3, &handle).kind);
+    try equal(@as(u32, 0), c_api.zamr_aot_load(&config, owned.ptr, owned.len, &c_imports, 3, &handle).kind);
     @memset(owned, 0);
     const args = [_]c_api.CValue{ .{ .kind = 0x7f, .bits = 40 }, .{ .kind = 0x7f, .bits = 2 } };
     var results: [1]c_api.CValue = undefined;
-    const returned = c_api.wamr_aot_call(handle.?, "call_host", 9, &args, 2, &results, 1);
+    const returned = c_api.zamr_aot_call(handle.?, "call_host", 9, &args, 2, &results, 1);
     try equal(@as(u32, 0), returned.kind);
     try equal(@as(usize, 1), returned.count);
     try equal(@as(u32, 0x7f), results[0].kind);
     try equal(@as(u64, 42), results[0].bits);
-    c_api.wamr_aot_destroy(handle.?);
+    c_api.zamr_aot_destroy(handle.?);
     try equal(@as(usize, 0), state.pages.live);
     state.pages.clock_step = 100;
     var timings: api.LoadTimings = .{};
-    try equal(@as(u32, 0), c_api.wamr_aot_load_timed(&config, fixture.ptr, fixture.len, &c_imports, 3, &handle, &timings).kind);
+    try equal(@as(u32, 0), c_api.zamr_aot_load_timed(&config, fixture.ptr, fixture.len, &c_imports, 3, &handle, &timings).kind);
     try equal(@as(u32, 3), timings.completed);
     try equal(@as(u64, 100), timings.load_ns);
     try equal(@as(u64, 100), timings.instantiate_ns);
-    c_api.wamr_aot_destroy(handle.?);
+    c_api.zamr_aot_destroy(handle.?);
     try equal(@as(usize, 0), state.pages.live);
 }
 test "native AOT real API: bulk memory.copy and memory.fill overlap, boundaries, and wraparound traps" {

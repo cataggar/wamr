@@ -79,7 +79,7 @@ test "native JIT guest sampler owns identities and tears down both presets befor
         var buffer: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try capture.writeRecord(&writer);
-        try expect(std.mem.startsWith(u8, writer.buffered(), "WAMR_JIT_SAMPLE="));
+        try expect(std.mem.startsWith(u8, writer.buffered(), "ZAMR_JIT_SAMPLE="));
         try expect(std.mem.endsWith(u8, writer.buffered(), "\n"));
         try expect(std.mem.indexOf(u8, writer.buffered(), "\"request_sha256\":\"" ++ &@as([64:0]u8, @splat("a"[0])) ++ "\"") != null);
     }

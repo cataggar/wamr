@@ -11,7 +11,7 @@ routes on the path, returns JSON, and **persists pets in a host-backed
 `wasi:keyvalue` store**. Like `zig-http`, it targets the **canonical**
 `wasi:http` / `wasi:io` / `wasi:clocks` WIT — resolved from zabt's
 embedded `wasi-canon` fallback rather than a vendored `wit/deps/` copy —
-so the same binary is intended to run on both wamr and `wasmtime serve`
+so the same binary is intended to run on both zamr and `wasmtime serve`
 (see [Runtime status](#runtime-status)). Only the non-canonical
 `wasi:keyvalue` package is still vendored under `wit/deps/`.
 
@@ -43,17 +43,17 @@ The store is seeded with two pets (`Fluffy` / `Rex`) and three toys.
 Pets live in a `wasi:keyvalue` bucket (keys `next_id`, `ids`, `pet:<id>`),
 not in guest globals — so `POST` / `DELETE` mutations persist across
 requests **even on runtimes that re-instantiate the component per
-request** (`wasmtime serve` does; wamr's serial loop reuses one
+request** (`wasmtime serve` does; zamr's serial loop reuses one
 instance). Toys are static read-only seed data.
 
 ## Run
 
-### wamr
+### zamr
 
 Keyvalue is in-memory (persists for the server-process lifetime).
 
 ```console
-$ ./zig-out/bin/wamrc serve --addr 127.0.0.1:8080 \
+$ ./zig-out/bin/zamrc serve --addr 127.0.0.1:8080 \
         zig-out/examples/zig-http-petstore.wasm &
 
 $ curl -s http://127.0.0.1:8080/pets
@@ -73,7 +73,7 @@ $ curl -s 'http://127.0.0.1:8080/pets/1/toys?nameFilter=Mouse'
 wasmtime serve -S keyvalue zig-out/examples/zig-http-petstore.wasm
 ```
 
-The repo's root `build.zig` automates the wamr build:
+The repo's root `build.zig` automates the zamr build:
 
 ```sh
 zig build examples       # build + validate
@@ -84,13 +84,13 @@ zig build examples-run   # build + spin-up + smoke (Linux)
 
 | Runtime | Status |
 | --- | --- |
-| wamr (Linux) | HTTP + keyvalue work (CI serve-smoke). |
-| wamr (Windows, AOT) | HTTP works; **keyvalue is not bridged under the Windows AOT host path** — pets read back empty. |
+| zamr (Linux) | HTTP + keyvalue work (CI serve-smoke). |
+| zamr (Windows, AOT) | HTTP works; **keyvalue is not bridged under the Windows AOT host path** — pets read back empty. |
 | `wasmtime serve` | **Currently blocked** by a wazig-dev/zabt encoder discrepancy: zabt flattens the `wasi:http` `error-code` variant with an `i64` (from `HTTP-request-body-size(option<u64>)`) at one `response-outparam.set` result slot, where wasmtime expects `i32`. The component otherwise targets the canonical world wasmtime provides. |
 
 The keyvalue ABI and canonical world are validated structurally (the
 component links past keyvalue under wasmtime and runs the HTTP path on
-wamr); the blockers above are in the toolchain/host, not this example.
+zamr); the blockers above are in the toolchain/host, not this example.
 
 ## WIT layout
 
@@ -108,7 +108,7 @@ The `wasi:http` / `wasi:io` / `wasi:clocks` deps are the **canonical,
 unmodified** upstream WIT (vendored from the in-repo `wasi-canon` tree),
 so the component's types match exactly what `wasmtime serve` provides.
 This differs from `zig-http`, which trims those interfaces down for a
-wamr-only, minimal-import build. The keyvalue dep is trimmed to the
+zamr-only, minimal-import build. The keyvalue dep is trimmed to the
 `open` + `bucket.{get,set,delete,exists}` subset the handler uses.
 
 World-import order matters: `wasi:io/streams` is imported **before**

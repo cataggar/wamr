@@ -1,8 +1,8 @@
-//! WAMR — Idiomatic Zig embedding API.
+//! Zamr — Idiomatic Zig embedding API.
 //!
 //! Usage:
-//!   const wamr = @import("wamr");
-//!   var runtime = wamr.Runtime.init(allocator);
+//!   const zamr = @import("zamr");
+//!   var runtime = zamr.Runtime.init(allocator);
 //!   defer runtime.deinit();
 //!   var module = try runtime.loadModule(wasm_bytes);
 //!   defer module.deinit();
@@ -24,7 +24,7 @@ const canon_comptime = @import("../component/canon_comptime.zig");
 const core_backend = @import("../component/core_backend.zig");
 const comp_aot = @import("../component/aot.zig");
 
-/// Comptime Canonical ABI reflection and WAMR host/guest binding engine.
+/// Comptime Canonical ABI reflection and Zamr host/guest binding engine.
 pub const canon = canon_comptime;
 
 /// Named component import binding entry for `ComponentInstance.linkImports`.
@@ -80,7 +80,7 @@ pub const SandboxOptions = struct {
     }
 };
 
-/// The WAMR runtime — manages the lifecycle of modules and instances.
+/// The Zamr runtime — manages the lifecycle of modules and instances.
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
 
@@ -424,7 +424,7 @@ test {
     testing.refAllDecls(canon_comptime);
 }
 
-test "wamr: load and instantiate empty module" {
+test "zamr: load and instantiate empty module" {
     var runtime = Runtime.init(testing.allocator);
     defer runtime.deinit();
     const data = [_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 };
@@ -434,7 +434,7 @@ test "wamr: load and instantiate empty module" {
     defer instance.deinit();
 }
 
-test "wamr: call exported i32.add function" {
+test "zamr: call exported i32.add function" {
     // (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
     const wasm = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
@@ -464,7 +464,7 @@ test "wamr: call exported i32.add function" {
     try testing.expectEqual(@as(i32, 7), result);
 }
 
-test "wamr: callI32 returns FunctionNotFound for missing export" {
+test "zamr: callI32 returns FunctionNotFound for missing export" {
     var runtime = Runtime.init(testing.allocator);
     defer runtime.deinit();
     const data = [_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 };
@@ -475,7 +475,7 @@ test "wamr: callI32 returns FunctionNotFound for missing export" {
     try testing.expectError(error.FunctionNotFound, instance.callI32("nope", &.{}));
 }
 
-test "wamr: findExport on loaded module" {
+test "zamr: findExport on loaded module" {
     const wasm = [_]u8{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
         // type section
@@ -504,7 +504,7 @@ test "wamr: findExport on loaded module" {
     try testing.expect(module.findExport("missing", .function) == null);
 }
 
-test "wamr: load empty component" {
+test "zamr: load empty component" {
     var runtime = Runtime.init(testing.allocator);
     defer runtime.deinit();
     // Component preamble: magic + version=0x0d + layer=0x01
@@ -518,14 +518,14 @@ test "wamr: load empty component" {
     try testing.expect(instance.getExport("missing") == null);
 }
 
-test "wamr: loadModule rejects component binary" {
+test "zamr: loadModule rejects component binary" {
     var runtime = Runtime.init(testing.allocator);
     defer runtime.deinit();
     const data = [_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x0d, 0x00, 0x01, 0x00 };
     try testing.expectError(error.IsComponent, runtime.loadModule(&data));
 }
 
-test "wamr: host function add via HostImports" {
+test "zamr: host function add via HostImports" {
     // Wasm module that imports (env, add) and exports "call_add":
     //   (import "env" "add" (func $add (param i32 i32) (result i32)))
     //   (func (export "call_add") (result i32)
@@ -581,7 +581,7 @@ test "wamr: host function add via HostImports" {
     try testing.expectEqual(@as(i32, 7), result);
 }
 
-test "wamr: host function reads memory" {
+test "zamr: host function reads memory" {
     // Wasm module with memory that imports (env, sum_bytes):
     //   (memory 1)
     //   (import "env" "sum_bytes" (func $sum (param i32 i32) (result i32)))
@@ -649,7 +649,7 @@ test "wamr: host function reads memory" {
     try testing.expectEqual(@as(i32, 60), result); // 10 + 20 + 30
 }
 
-test "wamr: ComponentInstance callTyped and linkImports via canon.makeHostFunc" {
+test "zamr: ComponentInstance callTyped and linkImports via canon.makeHostFunc" {
     const core_wasm = [_]u8{
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
         // Type section: (i32, i32) -> i32
@@ -747,7 +747,7 @@ test "wamr: ComponentInstance callTyped and linkImports via canon.makeHostFunc" 
     try testing.expectEqual(@as(i32, 77), out2);
 }
 
-test "wamr: SandboxOptions.safe_default vs unmetered enforces fuel, memory, and table limits" {
+test "zamr: SandboxOptions.safe_default vs unmetered enforces fuel, memory, and table limits" {
     try testing.expect(SandboxOptions.safe_default.fuel != null);
     try testing.expect(SandboxOptions.safe_default.max_memory_bytes != null);
     try testing.expect(SandboxOptions.safe_default.max_table_elements != null);

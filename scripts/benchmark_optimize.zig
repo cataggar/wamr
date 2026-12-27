@@ -32,6 +32,23 @@ pub fn formatRatio(allocator: Allocator, numerator: ?f64, denominator: ?f64) ![]
     return std.fmt.allocPrint(allocator, "\xc3\x97{s}{s}", .{ if (negative) "-" else "", magnitude });
 }
 
+/// Path of the zamr or zamrc built in `root`. Refs from before the project was
+/// renamed build wamr and wamrc instead.
+pub fn builtTool(allocator: Allocator, io: std.Io, root: []const u8, comptime name: []const u8) ![]u8 {
+    const extension = if (@import("builtin").os.tag == .windows) ".exe" else "";
+    const path = try std.fs.path.join(allocator, &.{ root, "zig-out/bin/" ++ name ++ extension });
+    errdefer allocator.free(path);
+    std.Io.Dir.cwd().access(io, path, .{}) catch {
+        const old = try std.fs.path.join(allocator, &.{ root, "zig-out/bin/w" ++ name[1..] ++ extension });
+        errdefer allocator.free(old);
+        if (std.Io.Dir.cwd().access(io, old, .{})) |_| {
+            allocator.free(path);
+            return old;
+        } else |_| allocator.free(old);
+    };
+    return path;
+}
+
 fn skipWhitespace(text: []const u8, start: usize) usize {
     var index = start;
     while (index < text.len) {
@@ -143,4 +160,23 @@ test "benchmark mode selection, slugs, and ratio rendering" {
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(item.expected, actual);
     }
+}
+
+test "built tools are found under the name their ref gives them" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try temp.dir.createDirPath(io, "zig-out/bin");
+    const extension = if (@import("builtin").os.tag == .windows) ".exe" else "";
+    try temp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/wamrc" ++ extension, .data = "" });
+    const old = try builtTool(allocator, io, root, "zamrc");
+    defer allocator.free(old);
+    try std.testing.expectEqualStrings("wamrc" ++ extension, std.fs.path.basename(old));
+    try temp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/zamrc" ++ extension, .data = "" });
+    const new = try builtTool(allocator, io, root, "zamrc");
+    defer allocator.free(new);
+    try std.testing.expectEqualStrings("zamrc" ++ extension, std.fs.path.basename(new));
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/cataggar/wamr/tests/benchmarks/leaf-cancel-cost/report.schema.json",
-  "title": "WAMR issue 963 leaf-call cancel-poll cost report",
+  "$id": "https://github.com/wazig-dev/zamr/tests/benchmarks/leaf-cancel-cost/report.schema.json",
+  "title": "Zamr issue 963 leaf-call cancel-poll cost report",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -205,16 +205,16 @@
       "required": [
         "build_command",
         "cache_key",
-        "wamrc_path",
-        "wamrc_sha256",
-        "wamrc_version"
+        "zamrc_path",
+        "zamrc_sha256",
+        "zamrc_version"
       ],
       "properties": {
         "build_command": { "$ref": "#/$defs/command" },
         "cache_key": { "$ref": "#/$defs/sha256" },
-        "wamrc_path": { "type": "string", "minLength": 1 },
-        "wamrc_sha256": { "$ref": "#/$defs/sha256" },
-        "wamrc_version": { "type": "string", "minLength": 1 }
+        "zamrc_path": { "type": "string", "minLength": 1 },
+        "zamrc_sha256": { "$ref": "#/$defs/sha256" },
+        "zamrc_version": { "type": "string", "minLength": 1 }
       }
     },
     "runtime_tool": {
@@ -223,16 +223,16 @@
       "required": [
         "build_command",
         "cache_key",
-        "wamr_path",
-        "wamr_sha256",
-        "wamr_version"
+        "zamr_path",
+        "zamr_sha256",
+        "zamr_version"
       ],
       "properties": {
         "build_command": { "$ref": "#/$defs/command" },
         "cache_key": { "$ref": "#/$defs/sha256" },
-        "wamr_path": { "type": "string", "minLength": 1 },
-        "wamr_sha256": { "$ref": "#/$defs/sha256" },
-        "wamr_version": { "type": "string", "minLength": 1 }
+        "zamr_path": { "type": "string", "minLength": 1 },
+        "zamr_sha256": { "$ref": "#/$defs/sha256" },
+        "zamr_version": { "type": "string", "minLength": 1 }
       }
     },
     "tools": {

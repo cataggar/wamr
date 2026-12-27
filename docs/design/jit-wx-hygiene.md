@@ -2,7 +2,7 @@
 
 Status: **IMPLEMENTED** (see `platform.mapExecutableCode`, `src/platform/platform.zig`).
 
-Tracking: [#858](https://github.com/cataggar/wamr/issues/858) (part of the in-process JIT plan, [#863](https://github.com/cataggar/wamr/issues/863)).
+Tracking: [#858](https://github.com/wazig-dev/zamr/issues/858) (part of the in-process JIT plan, [#863](https://github.com/wazig-dev/zamr/issues/863)).
 
 ## Scope
 
@@ -13,7 +13,7 @@ simultaneously writable **and** executable (W^X) — and, on Apple
 Silicon, without violating macOS's `MAP_JIT` requirements for
 JIT-compiled code. This note documents the guarantee for the one call
 site that matters for the in-process JIT: `runtime.zig:mapCodeExecutable`,
-which every `wamr run`/`wamr serve` JIT compile (core wasm or
+which every `zamr run`/`zamr serve` JIT compile (core wasm or
 per-component core) and every `.cwasm`-file load routes through.
 
 The host-import trampoline pool (`src/runtime/aot/host_trampolines.zig`)
@@ -102,7 +102,7 @@ canon-lower dispatch).
 | Linux aarch64 | CI (`linux-arm64` self-hosted runner); same unit test, plus the aarch64 `icacheFlush` d-cache/i-cache line invalidation path. |
 | Windows x86_64 | CI (`windows-x64` job); same unit test (NT API `mmap`/`mprotect` path, shared with the non-macOS-JIT branch since Windows isn't `macos_jit`). |
 | macOS x86_64 | **Not covered by CI** (no macOS runner in `.github/workflows/ci.yml`) — but this target isn't `macos_jit`, so it takes the same well-covered RW→RX `mprotect` path as Linux/Windows. Low risk. |
-| macOS aarch64 (Apple Silicon) | **Not covered by CI or local testing** — no macOS hardware was available to implement this. The `MAP_JIT` + `jitWriteProtect` code path is new for `mapCodeExecutable` (though the same primitives are already exercised in production by `host_trampolines.zig`'s trampoline pool, which every AOT component end-to-end test exercises indirectly). **Follow-up filed**: [#874](https://github.com/cataggar/wamr/issues/874) asks a maintainer with Apple Silicon hardware to validate `wamr run <core.wasm>` / `wamr serve <component.wasm>` on a `-Djit=true` macOS aarch64 build and confirm no `MAP_JIT`-related crash or trap, rather than leaving this a silent gap. |
+| macOS aarch64 (Apple Silicon) | **Not covered by CI or local testing** — no macOS hardware was available to implement this. The `MAP_JIT` + `jitWriteProtect` code path is new for `mapCodeExecutable` (though the same primitives are already exercised in production by `host_trampolines.zig`'s trampoline pool, which every AOT component end-to-end test exercises indirectly). **Follow-up filed**: [#874](https://github.com/wazig-dev/zamr/issues/874) asks a maintainer with Apple Silicon hardware to validate `zamr run <core.wasm>` / `zamr serve <component.wasm>` on a `-Djit=true` macOS aarch64 build and confirm no `MAP_JIT`-related crash or trap, rather than leaving this a silent gap. |
 
 ## Why `host_trampolines.zig` wasn't refactored
 
@@ -133,4 +133,4 @@ own allocation shape.
 - `src/platform/platform.zig` — `mapExecutableCode`, `jitWriteProtect`, `macos_jit`.
 - `src/runtime/aot/runtime.zig` — `mapCodeExecutable` (the JIT/AOT call site this note covers).
 - `src/runtime/aot/host_trampolines.zig` — the pre-existing, differently-shaped W^X handling for the host-import trampoline pool.
-- [#857](https://github.com/cataggar/wamr/issues/857) — `JitCodeCache` registry (tracks/bounds resident JIT code across repeated compiles; orthogonal to this note's mapping-strategy concern).
+- [#857](https://github.com/wazig-dev/zamr/issues/857) — `JitCodeCache` registry (tracks/bounds resident JIT code across repeated compiles; orthogonal to this note's mapping-strategy concern).

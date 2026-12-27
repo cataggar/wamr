@@ -9,8 +9,8 @@
 //! programs at the IR level.
 
 const std = @import("std");
-const wamr = @import("wamr");
-const aot_runtime = wamr.aot_runtime;
+const zamr = @import("zamr");
+const aot_runtime = zamr.aot_runtime;
 const aot_harness = @import("aot_harness.zig");
 const spec_json_runner = @import("spec_json_runner.zig");
 const wast_runner = @import("wast_runner.zig");

@@ -46,7 +46,7 @@ pub const STUB_BYTES: usize = switch (builtin.cpu.arch) {
 ///     workload, per-instance):                    130 + 168 slots
 ///
 /// `4096` gives ~9× headroom over the observed worst case. Override at runtime
-/// via `WAMR_MAX_TRAMPOLINE_SLOTS=<N>` or `wamr run
+/// via `ZAMR_MAX_TRAMPOLINE_SLOTS=<N>` or `zamr run
 /// --max-trampoline-slots <N>` — `MAX_SLOTS_HARD` is the comptime
 /// ceiling that prevents accidental DoS via huge tuning values.
 ///
@@ -66,8 +66,8 @@ pub const DEFAULT_MAX_SLOTS: u32 = 4096;
 /// 64 K imports per component instance.
 pub const MAX_SLOTS_HARD: u32 = 65536;
 
-/// Process-wide runtime cap, mutable so embedders / `wamr run`'s
-/// `WAMR_MAX_TRAMPOLINE_SLOTS` knob can adjust it before any
+/// Process-wide runtime cap, mutable so embedders / `zamr run`'s
+/// `ZAMR_MAX_TRAMPOLINE_SLOTS` knob can adjust it before any
 /// `TrampolinePool.init()` runs. New pools created after the change
 /// pick up the new cap; existing pools keep their original size.
 /// Clamped to `MAX_SLOTS_HARD` by `TrampolinePool.init`.
@@ -98,7 +98,7 @@ pub const DispatchResult = extern struct {
     err_name: ?[*:0]const u8 = null,
 };
 
-extern fn wamrAotDispatchComponentTrampoline(
+extern fn zamrAotDispatchComponentTrampoline(
     ctx_opaque: *anyopaque,
     lowered_sig: *const LoweredSig,
     a0: u64,
@@ -113,12 +113,12 @@ extern fn wamrAotDispatchComponentTrampoline(
     a9: u64,
 ) callconv(.c) DispatchResult;
 
-/// AOT-codegen-flavoured wrapper around `wamrAotDispatchComponentTrampoline`
+/// AOT-codegen-flavoured wrapper around `zamrAotDispatchComponentTrampoline`
 /// for canon.lower imports of an AOT core module. AOT-emitted host-import
 /// call sites pass the importer's vmctx as the first arg, so `a0` here is
 /// vmctx (which the host trampoline ignores) and `a1..a8` are the lowered
 /// wasm args. (#687, widened in #689.)
-extern fn wamrAotDispatchComponentTrampolineAot(
+extern fn zamrAotDispatchComponentTrampolineAot(
     ctx_opaque: *anyopaque,
     lowered_sig: *const LoweredSig,
     a0: u64,
@@ -135,7 +135,7 @@ extern fn wamrAotDispatchComponentTrampolineAot(
 
 /// Wide AOT canon-lower dispatcher for lowered record/variant signatures
 /// whose explicit params plus retptr exceed the normal nine-slot relay.
-extern fn wamrAotDispatchComponentTrampolineAotWide(
+extern fn zamrAotDispatchComponentTrampolineAotWide(
     ctx_opaque: *anyopaque,
     lowered_sig: *const LoweredSig,
     a0: u64,
@@ -160,7 +160,7 @@ extern fn wamrAotDispatchComponentTrampolineAotWide(
 /// `src/component/executor.zig`. The first slot (`a0`) is the importer's
 /// vmctx, which the dispatcher ignores; `a1..a9` are the lowered wasm args
 /// per the AOT codegen calling convention.
-extern fn wamrAotDispatchCrossInstance(
+extern fn zamrAotDispatchCrossInstance(
     ctx_opaque: *anyopaque,
     lowered_sig: *const LoweredSig,
     a0: u64,
@@ -178,7 +178,7 @@ extern fn wamrAotDispatchCrossInstance(
 /// Wide sibling-core dispatcher for scalar imports with 10–15 wasm params.
 /// This has its own native relay because the regular dispatcher only carries
 /// nine wasm args after the importer's vmctx.
-extern fn wamrAotDispatchCrossInstanceWide(
+extern fn zamrAotDispatchCrossInstanceWide(
     ctx_opaque: *anyopaque,
     lowered_sig: *const LoweredSig,
     a0: u64,
@@ -205,7 +205,7 @@ extern fn wamrAotDispatchCrossInstanceWide(
 /// as the other `*Aot` dispatchers — `a0` is the importer's vmctx (ignored),
 /// `a1` is the wasm-level handle / rep. Implemented in
 /// `src/component/executor.zig`. (#701, follow-up to #687.)
-extern fn wamrAotDispatchCanonBuiltin(
+extern fn zamrAotDispatchCanonBuiltin(
     ctx_opaque: *anyopaque,
     lowered_sig: *const LoweredSig,
     a0: u64,
@@ -224,7 +224,7 @@ extern fn wamrAotDispatchCanonBuiltin(
 /// other AOT-flavoured dispatchers, `a0` is the caller's vmctx and `a1..a9`
 /// are the lowered wasm args; `local_func_idx` names the deferred LOCAL
 /// function whose stable trampoline slot this stub belongs to.
-extern fn wamrAotDispatchLazyLocalAot(
+extern fn zamrAotDispatchLazyLocalAot(
     ctx_opaque: *anyopaque,
     lowered_sig: *const LoweredSig,
     local_func_idx: u32,
@@ -331,13 +331,13 @@ pub fn genericDispatcher(packed_id: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4:
     const entry = lookupSlot(packed_id) catch |err| trapGuest(packed_id, null, @errorName(err));
     const ctx = entry.ctx orelse trapGuest(packed_id, entry.dispatch_kind, "null context");
     const dispatched = switch (entry.dispatch_kind) {
-        .canon_lower => wamrAotDispatchComponentTrampoline(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
-        .canon_lower_aot => wamrAotDispatchComponentTrampolineAot(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
+        .canon_lower => zamrAotDispatchComponentTrampoline(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
+        .canon_lower_aot => zamrAotDispatchComponentTrampolineAot(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .canon_lower_aot_wide => DispatchResult{ .status = 1, .value = 0, .err_name = "wide dispatcher routed through regular stub".ptr },
-        .cross_instance => wamrAotDispatchCrossInstance(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
+        .cross_instance => zamrAotDispatchCrossInstance(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .cross_instance_wide => DispatchResult{ .status = 1, .value = 0, .err_name = "wide dispatcher routed through regular stub".ptr },
-        .canon_builtin_aot => wamrAotDispatchCanonBuiltin(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
-        .lazy_local_aot => wamrAotDispatchLazyLocalAot(ctx, &entry.lowered_sig, entry.local_func_idx, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
+        .canon_builtin_aot => zamrAotDispatchCanonBuiltin(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
+        .lazy_local_aot => zamrAotDispatchLazyLocalAot(ctx, &entry.lowered_sig, entry.local_func_idx, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9),
         .direct_callback => if (entry.direct_fn) |cb|
             cb(ctx, &entry.lowered_sig, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)
         else
@@ -375,7 +375,7 @@ pub fn genericDispatcherWide(
     const ctx = entry.ctx orelse trapGuest(packed_id, entry.dispatch_kind, "null context");
 
     const dispatched = switch (entry.dispatch_kind) {
-        .cross_instance_wide => wamrAotDispatchCrossInstanceWide(
+        .cross_instance_wide => zamrAotDispatchCrossInstanceWide(
             ctx,
             &entry.lowered_sig,
             a0,
@@ -395,7 +395,7 @@ pub fn genericDispatcherWide(
             a14,
             a15,
         ),
-        .canon_lower_aot_wide => wamrAotDispatchComponentTrampolineAotWide(
+        .canon_lower_aot_wide => zamrAotDispatchComponentTrampolineAotWide(
             ctx,
             &entry.lowered_sig,
             a0,
@@ -529,7 +529,7 @@ pub const DirectSlot = struct {
 };
 
 /// Standalone dispatcher for `.direct_callback` slots. Deliberately avoids
-/// referencing component-model `extern fn wamrAotDispatch*` symbols.
+/// referencing component-model `extern fn zamrAotDispatch*` symbols.
 pub fn directDispatcher(
     packed_id: u64,
     a0: u64,
@@ -612,7 +612,7 @@ pub const TrampolinePool = struct {
     /// Per-pool slot cap. Snapshot of `current_max_slots` at `init`
     /// time, clamped to `MAX_SLOTS_HARD`. Used by `allocSlot*`
     /// instead of the legacy comptime `MAX_SLOTS` so embedders can
-    /// tune via `WAMR_MAX_TRAMPOLINE_SLOTS` without rebuilding.
+    /// tune via `ZAMR_MAX_TRAMPOLINE_SLOTS` without rebuilding.
     cap: u32,
     next_slot: u32 = 0,
     /// Set once the pool first refuses an allocation. Suppresses
@@ -694,7 +694,7 @@ pub const TrampolinePool = struct {
             self.last_refused_field = self.next_import_field;
             std.log.err(
                 "[aot trampoline-pool] exhausted at {d}/{d} slots; first refused import: '{f}.{f}'.\n" ++
-                    "  hint: set WAMR_MAX_TRAMPOLINE_SLOTS=<N> (or compile a build with a larger\n" ++
+                    "  hint: set ZAMR_MAX_TRAMPOLINE_SLOTS=<N> (or compile a build with a larger\n" ++
                     "        host_trampolines.DEFAULT_MAX_SLOTS); or compose this component against\n" ++
                     "        a host adapter so wasi:* imports route through the canon-lower-aot fast\n" ++
                     "        path (which does not consume a trampoline slot).",
@@ -783,7 +783,7 @@ pub const TrampolinePool = struct {
 
     /// Allocate a slot for a canon-lower-backed cross-instance thunk where
     /// the *importer* is an AOT-compiled core module. Same shape as
-    /// `allocSlotWithCtx` but routes through `wamrAotDispatchComponentTrampolineAot`
+    /// `allocSlotWithCtx` but routes through `zamrAotDispatchComponentTrampolineAot`
     /// so the dispatcher skips the AOT codegen's leading vmctx argument
     /// before treating the remaining registers as lowered wasm args. Wide
     /// canon-lower signatures use the 15-slot relay. (#687.)
@@ -819,7 +819,7 @@ pub const TrampolinePool = struct {
 
     /// Allocate a slot for a canon-builtin (`resource.{drop,new,rep}`, etc.)
     /// imported by an AOT-compiled core module. Routes through
-    /// `wamrAotDispatchCanonBuiltin`, which switches on the `CanonBuiltinTrampolineCtx`
+    /// `zamrAotDispatchCanonBuiltin`, which switches on the `CanonBuiltinTrampolineCtx`
     /// to invoke the right pure helper against the component's resource
     /// table. (#701, follow-up to #687.)
     pub fn allocCanonBuiltinAotSlot(self: *TrampolinePool, ctx: *anyopaque, lowered_sig: LoweredSig) !StubFn {

@@ -177,7 +177,7 @@ test "compileAhead hands out every body once and reuses cached ones" {
     var cached: [40]CachedFunction = @splat(empty);
     cached[12].ir_sha256 = codegen_cache.hashFunction(&module.functions.items[12]);
     const reuse: codegen_cache.Cache = .{
-        .wamr_build_id = "",
+        .zamr_build_id = "",
         .target_arch = .x86_64,
         .target_abi = .x86_64_sysv,
         .module_epoch = @splat(0),

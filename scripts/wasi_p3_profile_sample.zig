@@ -196,11 +196,11 @@ pub fn run(allocator: Allocator, io: std.Io, base_env: *const std.process.Enviro
     if (opts.mode == .jit or opts.temperature == .cold) try removeSidecars(io, opts.suite, opts.mode == .jit);
     var env = try base_env.clone(allocator);
     defer env.deinit();
-    try env.put("WAMR_PROFILE_TIMINGS", timing);
-    try env.put("WAMR_PROFILE_RUN_ID", id);
-    try env.put("WAMR_PROFILE_MODE", @tagName(opts.mode));
-    try env.put("WAMR_P3_REPORT", report);
-    if (opts.mode == .jit) try env.put("WAMR_JIT_TESTSUITE", "1") else _ = env.swapRemove("WAMR_JIT_TESTSUITE");
+    try env.put("ZAMR_PROFILE_TIMINGS", timing);
+    try env.put("ZAMR_PROFILE_RUN_ID", id);
+    try env.put("ZAMR_PROFILE_MODE", @tagName(opts.mode));
+    try env.put("ZAMR_P3_REPORT", report);
+    if (opts.mode == .jit) try env.put("ZAMR_JIT_TESTSUITE", "1") else _ = env.swapRemove("ZAMR_JIT_TESTSUITE");
     const argv = try allocator.alloc([]const u8, opts.runner.len + 2);
     @memcpy(argv[0..opts.runner.len], opts.runner);
     argv[opts.runner.len] = "--json-output-location";
@@ -263,20 +263,20 @@ test "sample execution records validated results and resets cold sidecars" {
     try temp.dir.writeFile(io, .{ .sub_path = "suite/keep.wasm", .data = "" });
     try temp.dir.writeFile(io, .{ .sub_path = "runner", .data =
         \\#!/bin/sh
-        \\[ "$1" = --json-output-location ] && [ "$2" = "$WAMR_P3_REPORT" ] || exit 8
-        \\case "$WAMR_PROFILE_MODE:$WAMR_JIT_TESTSUITE" in aot:) cache=miss;; jit:1) cache=bypass;; *) exit 9;; esac
-        \\printf '{"results":[{"tests":[' > "$WAMR_P3_REPORT"
+        \\[ "$1" = --json-output-location ] && [ "$2" = "$ZAMR_P3_REPORT" ] || exit 8
+        \\case "$ZAMR_PROFILE_MODE:$ZAMR_JIT_TESTSUITE" in aot:) cache=miss;; jit:1) cache=bypass;; *) exit 9;; esac
+        \\printf '{"results":[{"tests":[' > "$ZAMR_P3_REPORT"
         \\i=0
         \\while [ "$i" -lt 41 ]; do
-        \\  [ "$i" -eq 0 ] || printf ',' >> "$WAMR_P3_REPORT"
-        \\  printf '{"executed":true,"failures":[]}' >> "$WAMR_P3_REPORT"
+        \\  [ "$i" -eq 0 ] || printf ',' >> "$ZAMR_P3_REPORT"
+        \\  printf '{"executed":true,"failures":[]}' >> "$ZAMR_P3_REPORT"
         \\  for phase in fixture_execution core_precompile; do
         \\    c="$cache"; [ "$phase" != fixture_execution ] || c=n/a
-        \\    printf '{"schema_version":1,"event":"phase_timing","mode":"%s","fixture":"f%s","phase":"%s","artifact_kind":"core","cache":"%s","duration_ns":1}\n' "$WAMR_PROFILE_MODE" "$i" "$phase" "$c" >> "$WAMR_PROFILE_TIMINGS"
+        \\    printf '{"schema_version":1,"event":"phase_timing","mode":"%s","fixture":"f%s","phase":"%s","artifact_kind":"core","cache":"%s","duration_ns":1}\n' "$ZAMR_PROFILE_MODE" "$i" "$phase" "$c" >> "$ZAMR_PROFILE_TIMINGS"
         \\  done
         \\  i=$((i + 1))
         \\done
-        \\printf ']}]}' >> "$WAMR_P3_REPORT"
+        \\printf ']}]}' >> "$ZAMR_P3_REPORT"
         \\printf output
         \\printf error >&2
         \\
@@ -285,7 +285,7 @@ test "sample execution records validated results and resets cold sidecars" {
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
-    try env.put("WAMR_JIT_TESTSUITE", "stale");
+    try env.put("ZAMR_JIT_TESTSUITE", "stale");
     var opts: Options = .{ .repo = root, .suite = suite, .output_dir = output, .runner = &.{runner}, .mode = .aot, .temperature = .cold, .index = 1 };
     const aot = try run(allocator, io, &env, opts);
     try std.testing.expect(aot.valid and !aot.timed_out);
@@ -451,9 +451,9 @@ fn realCorpusTest(mode: collect.Mode) !void {
         return error.ProfileFixtureCopyFailed;
     }
     const runner = try std.fs.path.join(allocator, &.{ repo, "zig-out/bin/wasi-suite-runner" });
-    const bin = if (mode == .jit) ".zig-cache/tmp/wamr-jit/bin" else "zig-out/bin";
-    const wamr = try std.fs.path.join(allocator, &.{ repo, bin, "wamr" });
-    const wamrc = try std.fs.path.join(allocator, &.{ repo, bin, "wamrc" });
+    const bin = if (mode == .jit) ".zig-cache/tmp/zamr-jit/bin" else "zig-out/bin";
+    const zamr = try std.fs.path.join(allocator, &.{ repo, bin, "zamr" });
+    const zamrc = try std.fs.path.join(allocator, &.{ repo, bin, "zamrc" });
     const output = try std.fs.path.join(allocator, &.{ root, "output" });
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
@@ -461,14 +461,14 @@ fn realCorpusTest(mode: collect.Mode) !void {
     try env.put("HOME", root);
     try env.put("XDG_CACHE_HOME", root);
     try env.put("TMPDIR", root);
-    try env.put("WAMR", wamr);
-    try env.put("WAMRC", wamrc);
+    try env.put("ZAMR", zamr);
+    try env.put("ZAMRC", zamrc);
     for (if (mode == .aot) &[_]collect.Temperature{ .cold, .warm } else &[_]collect.Temperature{.cold}) |temperature| {
         const sample = try run(allocator, io, &env, .{
             .repo = repo,
             .suite = suite,
             .output_dir = output,
-            .runner = &.{ runner, "-t", suite, "-r", "wamr-zig", "--disable-colors" },
+            .runner = &.{ runner, "-t", suite, "-r", "zamr-zig", "--disable-colors" },
             .mode = mode,
             .temperature = temperature,
             .index = 1,
@@ -487,11 +487,11 @@ fn realCorpusTest(mode: collect.Mode) !void {
 }
 
 test "real P3 JIT sample executes every fixture" {
-    if (std.c.getenv("WAMR_PROFILE_REAL_TEST") == null) return error.SkipZigTest;
+    if (std.c.getenv("ZAMR_PROFILE_REAL_TEST") == null) return error.SkipZigTest;
     try realCorpusTest(.jit);
 }
 
 test "real P3 AOT cold and warm samples execute every fixture" {
-    if (std.c.getenv("WAMR_PROFILE_REAL_AOT_TEST") == null) return error.SkipZigTest;
+    if (std.c.getenv("ZAMR_PROFILE_REAL_AOT_TEST") == null) return error.SkipZigTest;
     try realCorpusTest(.aot);
 }

@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 
 pub fn name(adapter: runtime.Runtime) []const u8 {
     return switch (adapter) {
-        .wamr => "wamr-zig",
+        .zamr => "zamr-zig",
         .wasmtime => "wasmtime",
     };
 }
@@ -22,7 +22,7 @@ fn versionArgs(allocator: Allocator, adapter: runtime.Runtime, executable: []con
     const prefix = if (adapter == .wasmtime) executable[0..1] else executable;
     const result = try allocator.alloc([]const u8, prefix.len + 1);
     @memcpy(result[0..prefix.len], prefix);
-    result[prefix.len] = if (adapter == .wamr) "version" else "--version";
+    result[prefix.len] = if (adapter == .zamr) "version" else "--version";
     return result;
 }
 
@@ -59,25 +59,25 @@ test "version commands and supported WASI versions match the adapters" {
     _ = @import("wasi_runtime_env.zig");
     _ = @import("wasi_runtime_prepare.zig");
     const allocator = std.testing.allocator;
-    const wamr = try versionArgs(allocator, .wamr, &.{ "wamr", "--flag" });
-    defer allocator.free(wamr);
-    try std.testing.expectEqualDeep(&[_][]const u8{ "wamr", "--flag", "version" }, wamr);
+    const zamr = try versionArgs(allocator, .zamr, &.{ "zamr", "--flag" });
+    defer allocator.free(zamr);
+    try std.testing.expectEqualDeep(&[_][]const u8{ "zamr", "--flag", "version" }, zamr);
     const wasmtime = try versionArgs(allocator, .wasmtime, &.{ "wasmtime", "-Wflag" });
     defer allocator.free(wasmtime);
     try std.testing.expectEqualDeep(&[_][]const u8{ "wasmtime", "--version" }, wasmtime);
-    try std.testing.expect(supports(.wamr, .wasip3, .http_service));
+    try std.testing.expect(supports(.zamr, .wasip3, .http_service));
     try std.testing.expect(!supports(.wasmtime, .wasip2, .cli_command));
     try std.testing.expectEqualStrings("50.0.1", try parseVersion("wasmtime 50.0.1 (build)\n"));
     try std.testing.expectError(error.InvalidRuntimeVersion, parseVersion("malformed"));
-    try std.testing.expectError(error.InvalidRuntimeVersion, parseVersion("wamr \xff"));
+    try std.testing.expectError(error.InvalidRuntimeVersion, parseVersion("zamr \xff"));
 }
 
 test "runtime version command is bounded and returns its version" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const result = try version(allocator, io, .wamr, &.{ "/bin/sh", "-c", "printf 'wamr 1.2.3\\n'" }, 5000);
+    const result = try version(allocator, io, .zamr, &.{ "/bin/sh", "-c", "printf 'zamr 1.2.3\\n'" }, 5000);
     defer allocator.free(result);
     try std.testing.expectEqualStrings("1.2.3", result);
-    try std.testing.expectError(error.Timeout, version(allocator, io, .wamr, &.{ "/bin/sh", "-c", "while :; do :; done" }, 100));
+    try std.testing.expectError(error.Timeout, version(allocator, io, .zamr, &.{ "/bin/sh", "-c", "while :; do :; done" }, 100));
 }

@@ -1,6 +1,6 @@
-//! Comptime Canonical ABI Reflection, Lowering, Lifting & WAMR Binding Engine
+//! Comptime Canonical ABI Reflection, Lowering, Lifting & Zamr Binding Engine
 //!
-//! Ported from `wit-zigar`'s `src/canon.zig` and integrated with WAMR's
+//! Ported from `wit-zigar`'s `src/canon.zig` and integrated with Zamr's
 //! `ComponentInstance` and `CallFrame` (`InterpFrame` / `AotFrame`).
 //!
 //! Supports both `wasm32` (`u32` addresses/lengths) and `wasm64` (`memory64`,
@@ -812,7 +812,7 @@ pub const MemoryContext = struct {
     validate_utf8: bool = true,
     /// When true, also enforce UTF-8 validation on bare `[]const u8` slices.
     strict_utf8_on_u8_slices: bool = false,
-    /// Optional pointer to the owning WAMR `ComponentInstance`.
+    /// Optional pointer to the owning Zamr `ComponentInstance`.
     instance: ?*comp_instance.ComponentInstance = null,
     /// Optional counter incremented on every `realloc` invocation.
     realloc_counter: ?*usize = null,
@@ -2661,7 +2661,7 @@ pub fn CanonLift(comptime FnType: type, comptime opts_or_mem64: anytype) type {
 }
 
 // ============================================================================
-// Section 9: WAMR ComponentInstance & CallFrame Integration
+// Section 9: Zamr ComponentInstance & CallFrame Integration
 // ============================================================================
 
 /// Returns the active linear memory slice for `ci`, checking:

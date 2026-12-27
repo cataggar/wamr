@@ -1,4 +1,4 @@
-# Handlers for `wamr serve`
+# Handlers for `zamr serve`
 
 `src/tests/serve_p3_test.zig` and `zig build test-serve-p3` run these components:
 

@@ -114,7 +114,7 @@ pub const PreparedEngine = struct {
     cwd: []const u8,
     env: ?*const std.process.Environ.Map = null,
     expected_iterations: i64 = expected_iterations,
-    retry_wamr_flake: bool = false,
+    retry_zamr_flake: bool = false,
     identity: Value = .{ .object = .empty },
 };
 
@@ -218,7 +218,7 @@ pub fn requireDigest(text: []const u8, expected_len: usize) ![]const u8 {
     return text;
 }
 
-pub fn makeWamrIdentity(
+pub fn makeZamrIdentity(
     allocator: Allocator,
     io: std.Io,
     opts: struct {
@@ -237,12 +237,12 @@ pub fn makeWamrIdentity(
     try source_obj.put(allocator, "sha", .{ .string = try allocator.dupe(u8, opts.source_sha) });
 
     var runtime_obj: std.json.ObjectMap = .empty;
-    try runtime_obj.put(allocator, "name", .{ .string = "wamr" });
+    try runtime_obj.put(allocator, "name", .{ .string = "zamr" });
     try runtime_obj.put(allocator, "path", .{ .string = try allocator.dupe(u8, opts.runtime_path) });
     try runtime_obj.put(allocator, "sha256", .{ .string = try sha256File(allocator, io, opts.runtime_path) });
 
     var compiler_obj: std.json.ObjectMap = .empty;
-    try compiler_obj.put(allocator, "name", .{ .string = "wamrc" });
+    try compiler_obj.put(allocator, "name", .{ .string = "zamrc" });
     try compiler_obj.put(allocator, "path", .{ .string = try allocator.dupe(u8, opts.compiler_path) });
     try compiler_obj.put(allocator, "sha256", .{ .string = try sha256File(allocator, io, opts.compiler_path) });
 
@@ -252,7 +252,7 @@ pub fn makeWamrIdentity(
     try module_obj.put(allocator, "sha256", .{ .string = try sha256File(allocator, io, opts.module_path) });
 
     var id_obj: std.json.ObjectMap = .empty;
-    try id_obj.put(allocator, "type", .{ .string = "wamr" });
+    try id_obj.put(allocator, "type", .{ .string = "zamr" });
     try id_obj.put(allocator, "source", .{ .object = source_obj });
     try id_obj.put(allocator, "optimize", .{ .string = try allocator.dupe(u8, opts.optimize) });
     try id_obj.put(allocator, "runtime", .{ .object = runtime_obj });
@@ -302,11 +302,11 @@ pub fn validateEngineIdentity(identity_val: ?Value, role: []const u8) !std.json.
     if (runtime_val != .object) return error.MissingRuntimeIdentity;
     _ = try requireDigestValue(runtime_val.object.get("sha256"), 64);
 
-    if (std.mem.eql(u8, id_type_val.string, "wamr")) {
-        const source_val = obj.get("source") orelse return error.MissingWamrSourceIdentity;
-        if (source_val != .object) return error.MissingWamrSourceIdentity;
-        const ref_val = source_val.object.get("ref") orelse return error.MissingWamrSourceIdentity;
-        if (ref_val != .string or ref_val.string.len == 0) return error.MissingWamrSourceIdentity;
+    if (std.mem.eql(u8, id_type_val.string, "zamr")) {
+        const source_val = obj.get("source") orelse return error.MissingZamrSourceIdentity;
+        if (source_val != .object) return error.MissingZamrSourceIdentity;
+        const ref_val = source_val.object.get("ref") orelse return error.MissingZamrSourceIdentity;
+        if (ref_val != .string or ref_val.string.len == 0) return error.MissingZamrSourceIdentity;
         _ = try requireDigestValue(source_val.object.get("sha"), 40);
 
         const compiler_val = obj.get("compiler") orelse return error.MissingCompilerIdentity;
@@ -320,9 +320,9 @@ pub fn validateEngineIdentity(identity_val: ?Value, role: []const u8) !std.json.
             if (simd_val != .object) return error.InvalidSimdRunnerIdentity;
             _ = try requireDigestValue(simd_val.object.get("sha256"), 64);
         }
-        const opt_val = obj.get("optimize") orelse return error.UnsupportedWamrOptimizeMode;
+        const opt_val = obj.get("optimize") orelse return error.UnsupportedZamrOptimizeMode;
         if (opt_val != .string or (!std.mem.eql(u8, opt_val.string, "ReleaseFast") and !std.mem.eql(u8, opt_val.string, "ReleaseSafe"))) {
-            return error.UnsupportedWamrOptimizeMode;
+            return error.UnsupportedZamrOptimizeMode;
         }
     } else if (std.mem.eql(u8, id_type_val.string, "wasmtime")) {
         const ver_val = obj.get("version") orelse return error.MissingWasmtimeReleaseIdentity;
@@ -383,19 +383,19 @@ pub fn jsonValuesEqual(a: Value, b: Value) bool {
     };
 }
 
-pub fn retainWamrArtifactHandoff(
+pub fn retainZamrArtifactHandoff(
     allocator: Allocator,
     io: std.Io,
     prepared: PreparedEngine,
     artifact_dir_raw: []const u8,
     role: []const u8,
 ) !Value {
-    if (!std.mem.eql(u8, role, "wamr-baseline") and !std.mem.eql(u8, role, "wamr-target")) {
-        return error.UnsupportedWamrArtifactRole;
+    if (!std.mem.eql(u8, role, "zamr-baseline") and !std.mem.eql(u8, role, "zamr-target")) {
+        return error.UnsupportedZamrArtifactRole;
     }
     const identity = try validateEngineIdentity(prepared.identity, role);
-    if (!std.mem.eql(u8, identity.get("type").?.string, "wamr")) {
-        return error.OnlyWamrArtifactsCanBeRetained;
+    if (!std.mem.eql(u8, identity.get("type").?.string, "zamr")) {
+        return error.OnlyZamrArtifactsCanBeRetained;
     }
     if (std.Io.Dir.cwd().statFile(io, artifact_dir_raw, .{})) |_| {
         return error.FileExists;
@@ -409,8 +409,8 @@ pub fn retainWamrArtifactHandoff(
     const ArtifactPair = struct { key: []const u8, name: []const u8 };
     var pairs: std.ArrayList(ArtifactPair) = .empty;
     try pairs.appendSlice(allocator, &.{
-        .{ .key = "runtime", .name = "wamr" },
-        .{ .key = "compiler", .name = "wamrc" },
+        .{ .key = "runtime", .name = "zamr" },
+        .{ .key = "compiler", .name = "zamrc" },
         .{ .key = "module", .name = "coremark.cwasm" },
     });
     if (identity.contains("simd_runner")) {
@@ -431,7 +431,7 @@ pub fn retainWamrArtifactHandoff(
 
     var manifest_obj: std.json.ObjectMap = .empty;
     try manifest_obj.put(allocator, "schema_version", .{ .integer = handoff_schema_version });
-    try manifest_obj.put(allocator, "kind", .{ .string = "coremark-wamr-artifact-handoff" });
+    try manifest_obj.put(allocator, "kind", .{ .string = "coremark-zamr-artifact-handoff" });
     try manifest_obj.put(allocator, "role", .{ .string = try allocator.dupe(u8, role) });
     try manifest_obj.put(allocator, "identity", retained_val);
 
@@ -445,15 +445,15 @@ pub fn retainWamrArtifactHandoff(
     return retained_val;
 }
 
-pub fn loadWamrArtifactHandoff(
+pub fn loadZamrArtifactHandoff(
     allocator: Allocator,
     io: std.Io,
     artifact_dir_raw: []const u8,
     expected_identity: Value,
     role: []const u8,
 ) !std.StringHashMap([]const u8) {
-    if (!std.mem.eql(u8, role, "wamr-baseline") and !std.mem.eql(u8, role, "wamr-target")) {
-        return error.UnsupportedWamrArtifactRole;
+    if (!std.mem.eql(u8, role, "zamr-baseline") and !std.mem.eql(u8, role, "zamr-target")) {
+        return error.UnsupportedZamrArtifactRole;
     }
     const artifact_dir = std.Io.Dir.cwd().realPathFileAlloc(io, artifact_dir_raw, allocator) catch {
         return error.CannotReadArtifactHandoff;
@@ -472,13 +472,13 @@ pub fn loadWamrArtifactHandoff(
         return error.UnsupportedHandoffManifest;
     }
     const kind_val = m_obj.get("kind") orelse return error.UnsupportedHandoffManifest;
-    if (kind_val != .string or !std.mem.eql(u8, kind_val.string, "coremark-wamr-artifact-handoff")) {
+    if (kind_val != .string or !std.mem.eql(u8, kind_val.string, "coremark-zamr-artifact-handoff")) {
         return error.UnsupportedHandoffManifest;
     }
     if (schema_val.integer == 1) {
         const m_role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "") else role;
-        if (!std.mem.eql(u8, role, "wamr-target") or !std.mem.eql(u8, m_role, role)) {
-            return error.LegacyHandoffOnlySupportsWamrTarget;
+        if (!std.mem.eql(u8, role, "zamr-target") or !std.mem.eql(u8, m_role, role)) {
+            return error.LegacyHandoffOnlySupportsZamrTarget;
         }
     } else {
         const m_role = m_obj.get("role") orelse return error.HandoffRoleMismatch;
@@ -488,8 +488,8 @@ pub fn loadWamrArtifactHandoff(
     }
 
     const identity = try validateEngineIdentity(m_obj.get("identity"), role);
-    if (!std.mem.eql(u8, identity.get("type").?.string, "wamr")) {
-        return error.HandoffMustIdentifyWamr;
+    if (!std.mem.eql(u8, identity.get("type").?.string, "zamr")) {
+        return error.HandoffMustIdentifyZamr;
     }
     if (!jsonValuesEqual(.{ .object = identity }, expected_identity)) {
         return error.HandoffIdentityMismatch;
@@ -498,8 +498,8 @@ pub fn loadWamrArtifactHandoff(
     const ArtifactPair = struct { key: []const u8, name: []const u8 };
     var pairs: std.ArrayList(ArtifactPair) = .empty;
     try pairs.appendSlice(allocator, &.{
-        .{ .key = "runtime", .name = "wamr" },
-        .{ .key = "compiler", .name = "wamrc" },
+        .{ .key = "runtime", .name = "zamr" },
+        .{ .key = "compiler", .name = "zamrc" },
         .{ .key = "module", .name = "coremark.cwasm" },
     });
     if (identity.contains("simd_runner")) {
@@ -954,7 +954,7 @@ pub fn isTrapFlake(output: []const u8) bool {
     return false;
 }
 
-pub fn runWamrWithRetry(
+pub fn runZamrWithRetry(
     allocator: Allocator,
     io: std.Io,
     cmd: []const []const u8,
@@ -991,7 +991,7 @@ pub fn measureCommand(
         env: ?*const std.process.Environ.Map = null,
         warmups: usize,
         runs: usize,
-        retry_wamr_flake: bool = false,
+        retry_zamr_flake: bool = false,
         affinity: ?AffinityInfo = null,
         expected_iterations: i64 = expected_iterations,
         runner_ctx: ?*anyopaque = null,
@@ -1002,8 +1002,8 @@ pub fn measureCommand(
     const total = opts.warmups + opts.runs;
     const effective_cmd = try applyAffinity(allocator, opts.cmd, opts.affinity);
     for (0..total) |i| {
-        const output = if (opts.retry_wamr_flake)
-            try runWamrWithRetry(allocator, io, effective_cmd, opts.cwd, opts.env, i, total, opts.runner_ctx, opts.runner)
+        const output = if (opts.retry_zamr_flake)
+            try runZamrWithRetry(allocator, io, effective_cmd, opts.cwd, opts.env, i, total, opts.runner_ctx, opts.runner)
         else
             try opts.runner(opts.runner_ctx, allocator, io, effective_cmd, opts.cwd, opts.env);
         const parsed = try parseCoremarkOutput(output, opts.engine, opts.expected_iterations);
@@ -1065,8 +1065,8 @@ pub fn measurePreparedEngines(
             const cmd = try applyAffinity(allocator, engine.cmd, opts.affinity);
             const started_at = try formatUtcIsoTimestamp(allocator, io);
             const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
-            const output = if (engine.retry_wamr_flake)
-                try runWamrWithRetry(allocator, io, cmd, engine.cwd, engine.env, ordinal - 1, phase_info.count, opts.runner_ctx, opts.runner)
+            const output = if (engine.retry_zamr_flake)
+                try runZamrWithRetry(allocator, io, cmd, engine.cwd, engine.env, ordinal - 1, phase_info.count, opts.runner_ctx, opts.runner)
             else
                 try opts.runner(opts.runner_ctx, allocator, io, cmd, engine.cwd, engine.env);
             const end_ns = std.Io.Clock.awake.now(io).nanoseconds;
@@ -1138,7 +1138,7 @@ pub fn zigBuildCommand(allocator: Allocator, io: std.Io, wt: []const u8, optimiz
     }
 }
 
-pub fn prepareWamr(
+pub fn prepareZamr(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
@@ -1158,24 +1158,24 @@ pub fn prepareWamr(
     const build_cmd = try zigBuildCommand(allocator, io, wt, optimize);
     _ = try runner(runner_ctx, allocator, io, build_cmd, wt, env_ptr);
 
-    const wamrc = try std.fs.path.join(allocator, &.{ wt, "zig-out/bin/wamrc" });
-    const wamr = try std.fs.path.join(allocator, &.{ wt, "zig-out/bin/wamr" });
+    const zamrc = try benchmark_optimize.builtTool(allocator, io, wt, "zamrc");
+    const zamr = try benchmark_optimize.builtTool(allocator, io, wt, "zamr");
     const simd_runner = try std.fs.path.join(allocator, &.{ wt, "zig-out/bin/simd-bench-runner" });
     const cwasm = try std.fs.path.join(allocator, &.{ wt, ".bench-coremark.cwasm" });
-    _ = try runner(runner_ctx, allocator, io, &.{ wamrc, "compile", fixture, "-o", cwasm }, wt, env_ptr);
+    _ = try runner(runner_ctx, allocator, io, &.{ zamrc, "compile", fixture, "-o", cwasm }, wt, env_ptr);
 
     var cmd_list: std.ArrayList([]const u8) = .empty;
-    try cmd_list.appendSlice(allocator, &.{ wamr, "run", cwasm });
+    try cmd_list.appendSlice(allocator, &.{ zamr, "run", cwasm });
     try cmd_list.appendSlice(allocator, guest_args);
 
     const has_simd = if (std.Io.Dir.cwd().statFile(io, simd_runner, .{})) |st| st.kind == .file else |_| false;
     const identity: Value = if (runner == defaultRunCommand)
-        try makeWamrIdentity(allocator, io, .{
+        try makeZamrIdentity(allocator, io, .{
             .ref = ref,
             .source_sha = sha,
             .optimize = optimize,
-            .runtime_path = wamr,
-            .compiler_path = wamrc,
+            .runtime_path = zamr,
+            .compiler_path = zamrc,
             .module_path = cwasm,
             .simd_runner_path = if (has_simd) simd_runner else null,
         })
@@ -1183,15 +1183,15 @@ pub fn prepareWamr(
         .{ .object = .empty };
 
     return .{
-        .key = try std.fmt.allocPrint(allocator, "wamr:{s}:{s}", .{ sha, optimize }),
-        .engine = try std.fmt.allocPrint(allocator, "WAMR {s}", .{ref}),
+        .key = try std.fmt.allocPrint(allocator, "zamr:{s}:{s}", .{ sha, optimize }),
+        .engine = try std.fmt.allocPrint(allocator, "Zamr {s}", .{ref}),
         .version = try std.fmt.allocPrint(allocator, "{s} ({s})", .{ ref, sha }),
         .optimize = try allocator.dupe(u8, optimize),
         .cmd = try cmd_list.toOwnedSlice(allocator),
         .cwd = try allocator.dupe(u8, wt),
         .env = env_ptr,
         .expected_iterations = expected_iters,
-        .retry_wamr_flake = true,
+        .retry_zamr_flake = true,
         .identity = identity,
     };
 }
@@ -1674,7 +1674,7 @@ pub fn renderTable(
         "- Fixed guest args: `{s}`; required `Iterations: {d}` and `{s}`\n",
         .{ guest_joined, opts.expected_iterations, performance_marker },
     );
-    try w.print("- WAMR optimize mode: `{s}`; Wasmtime mode: `default JIT`\n", .{target.optimize});
+    try w.print("- Zamr optimize mode: `{s}`; Wasmtime mode: `default JIT`\n", .{target.optimize});
     try w.print(
         "- CRC validation: all {d} invocations per measured engine produced exactly one `{s}`, the fixed iteration count, and no CoreMark CRC error; warmups were discarded\n",
         .{ opts.warmups + opts.runs, validation_text },
@@ -1697,7 +1697,7 @@ pub fn renderTable(
     }
 
     const delta_s = try decimal_format.fixed(allocator, @abs(delta_pct), 2);
-    try w.print("\n**WAMR target vs baseline:** {s}{s}%\n", .{ sign, delta_s });
+    try w.print("\n**Zamr target vs baseline:** {s}{s}%\n", .{ sign, delta_s });
 
     const wasmtime_results = results[2..];
     if (wasmtime_results.len != 0) {
@@ -1708,7 +1708,7 @@ pub fn renderTable(
             const med_r = try decimal_format.fixed(allocator, rstats.median_ratio, 6);
             const mean_r = try decimal_format.fixed(allocator, rstats.mean_ratio, 6);
             try w.print(
-                "| WAMR target / {s} `{s}` | {s}× | {s}× |\n",
+                "| Zamr target / {s} `{s}` | {s}× | {s}× |\n",
                 .{ result.engine, result.version, med_r, mean_r },
             );
         }
@@ -1777,9 +1777,9 @@ pub fn buildJsonReport(
     for (results, 0..) |result, index| {
         const stats = try fmtStats(allocator, result.values);
         const role = if (index == 0)
-            "wamr-baseline"
+            "zamr-baseline"
         else if (index == 1)
-            "wamr-target"
+            "zamr-target"
         else blk: {
             if (result.identity == .object) {
                 if (result.identity.object.get("channel")) |ch| {
@@ -1858,8 +1858,8 @@ pub fn buildJsonReport(
     }
 
     var cmp_obj: std.json.ObjectMap = .empty;
-    try cmp_obj.put(allocator, "baseline_role", .{ .string = "wamr-baseline" });
-    try cmp_obj.put(allocator, "target_role", .{ .string = "wamr-target" });
+    try cmp_obj.put(allocator, "baseline_role", .{ .string = "zamr-baseline" });
+    try cmp_obj.put(allocator, "target_role", .{ .string = "zamr-target" });
     try cmp_obj.put(allocator, "mean_delta_pct", .{ .float = try computeDeltaPct(allocator, results[0].values, results[1].values) });
     try cmp_obj.put(allocator, "median_delta_pct", .{ .float = try computeMedianDeltaPct(allocator, results[0].values, results[1].values) });
 
@@ -1881,7 +1881,7 @@ pub fn buildJsonReport(
     try report_obj.put(allocator, "schedule", .{ .array = sched_arr });
     try report_obj.put(allocator, "engines", .{ .array = engines_arr });
     try report_obj.put(allocator, "ratios", .{ .array = ratios_arr });
-    try report_obj.put(allocator, "wamr_comparison", .{ .object = cmp_obj });
+    try report_obj.put(allocator, "zamr_comparison", .{ .object = cmp_obj });
 
     const report_val: Value = .{ .object = report_obj };
     const auth_counts = profileCounts("authoritative").?;
@@ -2041,13 +2041,13 @@ pub fn validateAuthoritativeBenchmarkReport(allocator: Allocator, report_val: Va
         const role_val = eng.get("role") orelse return error.InvalidEngineEntry;
         if (role_val != .string) return error.InvalidEngineEntry;
         const role = role_val.string;
-        if (std.mem.eql(u8, role, "wamr-baseline")) baseline_count += 1;
-        if (std.mem.eql(u8, role, "wamr-target")) target_count += 1;
+        if (std.mem.eql(u8, role, "zamr-baseline")) baseline_count += 1;
+        if (std.mem.eql(u8, role, "zamr-target")) target_count += 1;
 
         const identity = try validateEngineIdentity(eng.get("identity"), role);
         const id_type = identity.get("type").?.string;
-        if (std.mem.startsWith(u8, role, "wamr-") and !std.mem.eql(u8, id_type, "wamr")) {
-            return error.InvalidWamrRoleIdentity;
+        if (std.mem.startsWith(u8, role, "zamr-") and !std.mem.eql(u8, id_type, "zamr")) {
+            return error.InvalidZamrRoleIdentity;
         }
         if (std.mem.startsWith(u8, role, "wasmtime-") and !std.mem.eql(u8, id_type, "wasmtime")) {
             return error.InvalidWasmtimeRoleIdentity;
@@ -2061,37 +2061,37 @@ pub fn validateAuthoritativeBenchmarkReport(allocator: Allocator, report_val: Va
         for (values_val.array.items, 0..) |v, idx| {
             parsed_vals[idx] = positiveFiniteNumber(v) orelse return error.InvalidMeasuredSamples;
         }
-        if (std.mem.eql(u8, role, "wamr-baseline")) baseline_vals = parsed_vals;
-        if (std.mem.eql(u8, role, "wamr-target")) target_vals = parsed_vals;
+        if (std.mem.eql(u8, role, "zamr-baseline")) baseline_vals = parsed_vals;
+        if (std.mem.eql(u8, role, "zamr-target")) target_vals = parsed_vals;
     }
 
-    if (baseline_count != 1 or target_count != 1) return error.MissingWamrBaselineOrTarget;
+    if (baseline_count != 1 or target_count != 1) return error.MissingZamrBaselineOrTarget;
 
-    if (report.get("wamr_comparison")) |cmp_val| {
+    if (report.get("zamr_comparison")) |cmp_val| {
         if (cmp_val != .null) {
-            if (cmp_val != .object) return error.InvalidWamrComparison;
+            if (cmp_val != .object) return error.InvalidZamrComparison;
             const cmp = cmp_val.object;
-            const b_role = cmp.get("baseline_role") orelse return error.InvalidWamrComparisonRoles;
-            const t_role = cmp.get("target_role") orelse return error.InvalidWamrComparisonRoles;
-            if (b_role != .string or !std.mem.eql(u8, b_role.string, "wamr-baseline") or
-                t_role != .string or !std.mem.eql(u8, t_role.string, "wamr-target"))
+            const b_role = cmp.get("baseline_role") orelse return error.InvalidZamrComparisonRoles;
+            const t_role = cmp.get("target_role") orelse return error.InvalidZamrComparisonRoles;
+            if (b_role != .string or !std.mem.eql(u8, b_role.string, "zamr-baseline") or
+                t_role != .string or !std.mem.eql(u8, t_role.string, "zamr-target"))
             {
-                return error.InvalidWamrComparisonRoles;
+                return error.InvalidZamrComparisonRoles;
             }
-            const mean_delta: f64 = switch (cmp.get("mean_delta_pct") orelse return error.WamrComparisonDisagreesWithSamples) {
+            const mean_delta: f64 = switch (cmp.get("mean_delta_pct") orelse return error.ZamrComparisonDisagreesWithSamples) {
                 .float => |f| f,
                 .integer => |i| @floatFromInt(i),
-                else => return error.WamrComparisonDisagreesWithSamples,
+                else => return error.ZamrComparisonDisagreesWithSamples,
             };
-            const median_delta: f64 = switch (cmp.get("median_delta_pct") orelse return error.WamrComparisonDisagreesWithSamples) {
+            const median_delta: f64 = switch (cmp.get("median_delta_pct") orelse return error.ZamrComparisonDisagreesWithSamples) {
                 .float => |f| f,
                 .integer => |i| @floatFromInt(i),
-                else => return error.WamrComparisonDisagreesWithSamples,
+                else => return error.ZamrComparisonDisagreesWithSamples,
             };
             const exp_mean = try computeDeltaPct(allocator, baseline_vals, target_vals);
             const exp_median = try computeMedianDeltaPct(allocator, baseline_vals, target_vals);
             if (@abs(mean_delta - exp_mean) > 1e-12 or @abs(median_delta - exp_median) > 1e-12) {
-                return error.WamrComparisonDisagreesWithSamples;
+                return error.ZamrComparisonDisagreesWithSamples;
             }
         }
     }
@@ -2151,17 +2151,17 @@ pub fn validateBenchmarkProfileMatch(
         fixture_sha: []const u8,
         host: HostIdentity,
         affinity: AffinityInfo,
-        wamr_source_sha: []const u8,
-        wamr_optimize: []const u8,
-        wamr_runtime_sha: []const u8,
-        wamr_compiler_sha: []const u8,
-        wamr_module_sha: []const u8,
+        zamr_source_sha: []const u8,
+        zamr_optimize: []const u8,
+        zamr_runtime_sha: []const u8,
+        zamr_compiler_sha: []const u8,
+        zamr_module_sha: []const u8,
         wasmtime_version_value: []const u8,
         wasmtime_runtime_sha: []const u8,
         producer_source_sha: []const u8,
         producer_script_sha: []const u8,
         current_execution: Value,
-        benchmark_role: []const u8 = "wamr-target",
+        benchmark_role: []const u8 = "zamr-target",
     },
 ) !Value {
     try validateAuthoritativeBenchmarkReport(allocator, report_val);
@@ -2200,25 +2200,25 @@ pub fn validateBenchmarkProfileMatch(
         return error.BenchmarkAffinityMismatch;
     }
 
-    if (!std.mem.eql(u8, opts.benchmark_role, "wamr-baseline") and !std.mem.eql(u8, opts.benchmark_role, "wamr-target")) {
+    if (!std.mem.eql(u8, opts.benchmark_role, "zamr-baseline") and !std.mem.eql(u8, opts.benchmark_role, "zamr-target")) {
         return error.UnsupportedBenchmarkRole;
     }
     const selected = try engineWithRole(report, opts.benchmark_role);
     const sel_id = selected.object.get("identity").?.object;
-    if (!std.mem.eql(u8, sel_id.get("source").?.object.get("sha").?.string, opts.wamr_source_sha)) {
-        return error.WamrSourceShaMismatch;
+    if (!std.mem.eql(u8, sel_id.get("source").?.object.get("sha").?.string, opts.zamr_source_sha)) {
+        return error.ZamrSourceShaMismatch;
     }
-    if (!std.mem.eql(u8, sel_id.get("runtime").?.object.get("sha256").?.string, opts.wamr_runtime_sha)) {
-        return error.WamrRuntimeShaMismatch;
+    if (!std.mem.eql(u8, sel_id.get("runtime").?.object.get("sha256").?.string, opts.zamr_runtime_sha)) {
+        return error.ZamrRuntimeShaMismatch;
     }
-    if (!std.mem.eql(u8, sel_id.get("compiler").?.object.get("sha256").?.string, opts.wamr_compiler_sha)) {
-        return error.WamrCompilerShaMismatch;
+    if (!std.mem.eql(u8, sel_id.get("compiler").?.object.get("sha256").?.string, opts.zamr_compiler_sha)) {
+        return error.ZamrCompilerShaMismatch;
     }
-    if (!std.mem.eql(u8, sel_id.get("module").?.object.get("sha256").?.string, opts.wamr_module_sha)) {
-        return error.WamrModuleShaMismatch;
+    if (!std.mem.eql(u8, sel_id.get("module").?.object.get("sha256").?.string, opts.zamr_module_sha)) {
+        return error.ZamrModuleShaMismatch;
     }
-    if (!std.mem.eql(u8, sel_id.get("optimize").?.string, opts.wamr_optimize)) {
-        return error.WamrOptimizeModeMismatch;
+    if (!std.mem.eql(u8, sel_id.get("optimize").?.string, opts.zamr_optimize)) {
+        return error.ZamrOptimizeModeMismatch;
     }
 
     const wasmtime = try engineWithRole(report, "wasmtime-baseline");
@@ -2249,8 +2249,8 @@ pub fn validateBenchmarkProfileMatch(
     if (schedule_val != .array) return error.IncompletePairedSchedule;
     const schedule = schedule_val.array.items;
 
-    const baseline = try engineWithRole(report, "wamr-baseline");
-    const target = try engineWithRole(report, "wamr-target");
+    const baseline = try engineWithRole(report, "zamr-baseline");
+    const target = try engineWithRole(report, "zamr-target");
     var participants: std.ArrayList(Value) = .empty;
     try participants.appendSlice(allocator, &.{ baseline, target, wasmtime });
 
@@ -2371,9 +2371,9 @@ pub fn validateBenchmarkProfileMatch(
     try out.put(allocator, "execution", benchmark_execution);
     try out.put(allocator, "producer", prov_obj.get("producer").?);
     try out.put(allocator, "selected_role", .{ .string = opts.benchmark_role });
-    try out.put(allocator, "selected_wamr", selected);
+    try out.put(allocator, "selected_zamr", selected);
     try out.put(allocator, "wasmtime_baseline", wasmtime);
-    if (std.mem.eql(u8, opts.benchmark_role, "wamr-target")) {
+    if (std.mem.eql(u8, opts.benchmark_role, "zamr-target")) {
         try out.put(allocator, "target", selected);
     }
     return .{ .object = out };
@@ -2686,7 +2686,7 @@ pub fn runCli(
                 work_root,
                 try std.fmt.allocPrint(allocator, "target-{s}", .{mode_slug}),
             );
-            if (prepareWamr(allocator, io, environ_map, wt_info.path, target, wt_info.sha, resolved_fixture.path, mode_name, guest_args, exp_iters, null, defaultRunCommand)) |prep| {
+            if (prepareZamr(allocator, io, environ_map, wt_info.path, target, wt_info.sha, resolved_fixture.path, mode_name, guest_args, exp_iters, null, defaultRunCommand)) |prep| {
                 if (measureCommand(allocator, io, .{
                     .engine = prep.engine,
                     .cmd = prep.cmd,
@@ -2694,7 +2694,7 @@ pub fn runCli(
                     .env = prep.env,
                     .warmups = counts.warmups,
                     .runs = counts.runs,
-                    .retry_wamr_flake = true,
+                    .retry_zamr_flake = true,
                     .affinity = affinity,
                     .expected_iterations = exp_iters,
                 })) |vals| {
@@ -2726,14 +2726,14 @@ pub fn runCli(
             var target_prepared: PreparedEngine = undefined;
             if (std.mem.eql(u8, baseline_sha, target_sha)) {
                 const target_wt = try makeWorktree(allocator, io, repo, target, work_root, "target");
-                target_prepared = try prepareWamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
+                target_prepared = try prepareZamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
                 try prepared.append(allocator, target_prepared);
                 baseline_prepared = target_prepared;
             } else {
                 const baseline_wt = try makeWorktree(allocator, io, repo, baseline, work_root, "baseline");
                 const target_wt = try makeWorktree(allocator, io, repo, target, work_root, "target");
-                baseline_prepared = try prepareWamr(allocator, io, environ_map, baseline_wt.path, baseline, baseline_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
-                target_prepared = try prepareWamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
+                baseline_prepared = try prepareZamr(allocator, io, environ_map, baseline_wt.path, baseline, baseline_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
+                target_prepared = try prepareZamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
                 try prepared.appendSlice(allocator, &.{ baseline_prepared, target_prepared });
             }
 
@@ -2772,7 +2772,7 @@ pub fn runCli(
             const target_measured = measured_res.results.get(target_prepared.key).?;
             var target_identity = target_prepared.identity;
             if (retain_target_artifacts) |rta| {
-                target_identity = try retainWamrArtifactHandoff(allocator, io, target_prepared, rta, "wamr-target");
+                target_identity = try retainZamrArtifactHandoff(allocator, io, target_prepared, rta, "zamr-target");
             }
             var baseline_identity = baseline_prepared.identity;
             if (retain_baseline_artifacts) |rba| {
@@ -2782,11 +2782,11 @@ pub fn runCli(
                     try id_copy.object.getPtr("source").?.object.put(allocator, "ref", .{ .string = baseline });
                     base_prep.identity = id_copy;
                 }
-                baseline_identity = try retainWamrArtifactHandoff(allocator, io, base_prep, rba, "wamr-baseline");
+                baseline_identity = try retainZamrArtifactHandoff(allocator, io, base_prep, rba, "zamr-baseline");
             }
 
             const target_result: EngineResult = .{
-                .engine = "WAMR",
+                .engine = "Zamr",
                 .version = target_prepared.version,
                 .optimize = optimize_name,
                 .values = target_measured.values,
@@ -2800,7 +2800,7 @@ pub fn runCli(
                     baseline_identity = id_copy;
                 }
                 break :blk .{
-                    .engine = "WAMR",
+                    .engine = "Zamr",
                     .version = try std.fmt.allocPrint(allocator, "{s} ({s})", .{ baseline, baseline_sha }),
                     .optimize = optimize_name,
                     .values = try allocator.dupe(f64, target_result.values),
@@ -2810,7 +2810,7 @@ pub fn runCli(
             } else blk: {
                 const base_measured = measured_res.results.get(baseline_prepared.key).?;
                 break :blk .{
-                    .engine = "WAMR",
+                    .engine = "Zamr",
                     .version = baseline_prepared.version,
                     .optimize = optimize_name,
                     .values = base_measured.values,
@@ -2838,7 +2838,7 @@ pub fn runCli(
             var res_list: std.ArrayList(EngineResult) = .empty;
             if (std.mem.eql(u8, baseline_sha, target_sha)) {
                 const target_wt = try makeWorktree(allocator, io, repo, target, work_root, "target");
-                const prep = try prepareWamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
+                const prep = try prepareZamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
                 const vals = try measureCommand(allocator, io, .{
                     .engine = prep.engine,
                     .cmd = prep.cmd,
@@ -2846,12 +2846,12 @@ pub fn runCli(
                     .env = prep.env,
                     .warmups = counts.warmups,
                     .runs = counts.runs,
-                    .retry_wamr_flake = true,
+                    .retry_zamr_flake = true,
                     .affinity = affinity,
                     .expected_iterations = exp_iters,
                 });
                 const target_result: EngineResult = .{
-                    .engine = "WAMR",
+                    .engine = "Zamr",
                     .version = prep.version,
                     .optimize = optimize_name,
                     .values = vals,
@@ -2860,7 +2860,7 @@ pub fn runCli(
                 var base_id = try cloneJsonValue(allocator, prep.identity);
                 try base_id.object.getPtr("source").?.object.put(allocator, "ref", .{ .string = baseline });
                 const baseline_result: EngineResult = .{
-                    .engine = "WAMR",
+                    .engine = "Zamr",
                     .version = try std.fmt.allocPrint(allocator, "{s} ({s})", .{ baseline, baseline_sha }),
                     .optimize = optimize_name,
                     .values = try allocator.dupe(f64, vals),
@@ -2870,7 +2870,7 @@ pub fn runCli(
             } else {
                 const baseline_wt = try makeWorktree(allocator, io, repo, baseline, work_root, "baseline");
                 const target_wt = try makeWorktree(allocator, io, repo, target, work_root, "target");
-                const base_prep = try prepareWamr(allocator, io, environ_map, baseline_wt.path, baseline, baseline_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
+                const base_prep = try prepareZamr(allocator, io, environ_map, baseline_wt.path, baseline, baseline_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
                 const base_vals = try measureCommand(allocator, io, .{
                     .engine = base_prep.engine,
                     .cmd = base_prep.cmd,
@@ -2878,11 +2878,11 @@ pub fn runCli(
                     .env = base_prep.env,
                     .warmups = counts.warmups,
                     .runs = counts.runs,
-                    .retry_wamr_flake = true,
+                    .retry_zamr_flake = true,
                     .affinity = affinity,
                     .expected_iterations = exp_iters,
                 });
-                const targ_prep = try prepareWamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
+                const targ_prep = try prepareZamr(allocator, io, environ_map, target_wt.path, target, target_wt.sha, resolved_fixture.path, optimize_name, guest_args, exp_iters, null, defaultRunCommand);
                 const targ_vals = try measureCommand(allocator, io, .{
                     .engine = targ_prep.engine,
                     .cmd = targ_prep.cmd,
@@ -2890,13 +2890,13 @@ pub fn runCli(
                     .env = targ_prep.env,
                     .warmups = counts.warmups,
                     .runs = counts.runs,
-                    .retry_wamr_flake = true,
+                    .retry_zamr_flake = true,
                     .affinity = affinity,
                     .expected_iterations = exp_iters,
                 });
                 try res_list.appendSlice(allocator, &.{
-                    .{ .engine = "WAMR", .version = base_prep.version, .optimize = optimize_name, .values = base_vals, .identity = base_prep.identity },
-                    .{ .engine = "WAMR", .version = targ_prep.version, .optimize = optimize_name, .values = targ_vals, .identity = targ_prep.identity },
+                    .{ .engine = "Zamr", .version = base_prep.version, .optimize = optimize_name, .values = base_vals, .identity = base_prep.identity },
+                    .{ .engine = "Zamr", .version = targ_prep.version, .optimize = optimize_name, .values = targ_vals, .identity = targ_prep.identity },
                 });
             }
             report_results = try res_list.toOwnedSlice(allocator);
@@ -2994,12 +2994,12 @@ const test_valid_output =
     "[0]crcfinal      : 0x33ff\n" ++
     "Correct operation validated. See README.md for run and reporting rules.\n";
 
-fn testWamrIdentity(allocator: Allocator, ref: []const u8, source_sha: []const u8, digest: []const u8) !Value {
+fn testZamrIdentity(allocator: Allocator, ref: []const u8, source_sha: []const u8, digest: []const u8) !Value {
     const json_str = try std.fmt.allocPrint(
         allocator,
-        "{{\"type\":\"wamr\",\"source\":{{\"ref\":\"{s}\",\"sha\":\"{s}\"}},\"optimize\":\"ReleaseFast\"," ++
-            "\"runtime\":{{\"name\":\"wamr\",\"path\":\"/wamr\",\"sha256\":\"{s}\"}}," ++
-            "\"compiler\":{{\"name\":\"wamrc\",\"path\":\"/wamrc\",\"sha256\":\"{s}\"}}," ++
+        "{{\"type\":\"zamr\",\"source\":{{\"ref\":\"{s}\",\"sha\":\"{s}\"}},\"optimize\":\"ReleaseFast\"," ++
+            "\"runtime\":{{\"name\":\"zamr\",\"path\":\"/zamr\",\"sha256\":\"{s}\"}}," ++
+            "\"compiler\":{{\"name\":\"zamrc\",\"path\":\"/zamrc\",\"sha256\":\"{s}\"}}," ++
             "\"module\":{{\"format\":\"cwasm\",\"path\":\"/coremark.cwasm\",\"sha256\":\"{s}\"}}}}",
         .{ ref, source_sha, digest, digest, digest },
     );
@@ -3050,7 +3050,7 @@ fn makeAuthoritativeReportFixture(allocator: Allocator) !AuthoritativeReportFixt
         .selected_cpu = 0,
         .taskset = "/usr/bin/taskset",
     };
-    const target_identity = try testWamrIdentity(allocator, "target", repeatByte('b', 40), repeatByte('2', 64));
+    const target_identity = try testZamrIdentity(allocator, "target", repeatByte('b', 40), repeatByte('2', 64));
 
     var records: std.ArrayList(SampleRecord) = .empty;
     var base_samples: std.ArrayList(SampleRecord) = .empty;
@@ -3081,7 +3081,7 @@ fn makeAuthoritativeReportFixture(allocator: Allocator) !AuthoritativeReportFixt
             };
             const rec: SampleRecord = .{
                 .engine_key = key,
-                .engine = if (std.mem.eql(u8, key, "wasmtime")) "Wasmtime" else try std.fmt.allocPrint(allocator, "WAMR {s}", .{key}),
+                .engine = if (std.mem.eql(u8, key, "wasmtime")) "Wasmtime" else try std.fmt.allocPrint(allocator, "Zamr {s}", .{key}),
                 .phase = ph.name,
                 .engine_ordinal = ord,
                 .schedule_position = position,
@@ -3104,15 +3104,15 @@ fn makeAuthoritativeReportFixture(allocator: Allocator) !AuthoritativeReportFixt
 
     const results = [_]EngineResult{
         .{
-            .engine = "WAMR",
+            .engine = "Zamr",
             .version = "baseline",
             .optimize = "ReleaseFast",
             .values = &@as([10]f64, @splat(100.0)),
             .samples = base_samples.items,
-            .identity = try testWamrIdentity(allocator, "baseline", repeatByte('a', 40), repeatByte('1', 64)),
+            .identity = try testZamrIdentity(allocator, "baseline", repeatByte('a', 40), repeatByte('1', 64)),
         },
         .{
-            .engine = "WAMR",
+            .engine = "Zamr",
             .version = "target",
             .optimize = "ReleaseFast",
             .values = &@as([10]f64, @splat(110.0)),
@@ -3214,9 +3214,9 @@ test "guest args affinity counterbalanced schedule and profile counts" {
             return a.dupe(u8, "");
         }
     }.run;
-    const wamr_prep = try prepareWamr(allocator, io, &base_env, root, "HEAD", repeatByte('a', 40), "/fixture.wasm", "ReleaseFast", &coremark_guest_args_default, expected_iterations, null, nopRunner);
+    const zamr_prep = try prepareZamr(allocator, io, &base_env, root, "HEAD", repeatByte('a', 40), "/fixture.wasm", "ReleaseFast", &coremark_guest_args_default, expected_iterations, null, nopRunner);
     const wt_prep = try prepareWasmtime(allocator, io, &base_env, "/wasmtime", "Wasmtime", "44.0.1", "/fixture.wasm", &coremark_guest_args_default, expected_iterations);
-    for (wamr_prep.cmd[wamr_prep.cmd.len - 5 ..], coremark_guest_args_default) |actual, exp| {
+    for (zamr_prep.cmd[zamr_prep.cmd.len - 5 ..], coremark_guest_args_default) |actual, exp| {
         try std.testing.expectEqualStrings(exp, actual);
     }
     for (wt_prep.cmd[wt_prep.cmd.len - 5 ..], coremark_guest_args_default) |actual, exp| {
@@ -3279,7 +3279,7 @@ test "schedule groups samples and table rendering" {
     };
     var mock_state: MockState = .{};
     const engines = [_]PreparedEngine{
-        .{ .key = "A", .engine = "WAMR", .version = "commit", .optimize = "ReleaseFast", .cmd = &.{"wamr"}, .cwd = "." },
+        .{ .key = "A", .engine = "Zamr", .version = "commit", .optimize = "ReleaseFast", .cmd = &.{"zamr"}, .cwd = "." },
         .{ .key = "B", .engine = "Wasmtime", .version = "44.0.1", .optimize = "default JIT", .cmd = &.{"wasmtime"}, .cwd = "." },
     };
     const measured = try measurePreparedEngines(allocator, io, &engines, .{
@@ -3319,8 +3319,8 @@ test "schedule groups samples and table rendering" {
     try std.testing.expectApproxEqAbs(@as(f64, 11.0 / 21.0), ratio, 1e-12);
 
     const table_results = [_]EngineResult{
-        .{ .engine = "WAMR", .version = "origin/main (aaaa)", .optimize = "ReleaseFast", .values = &.{ 50.0, 52.0 } },
-        .{ .engine = "WAMR", .version = "HEAD (bbbb)", .optimize = "ReleaseFast", .values = &.{ 60.0, 62.0 } },
+        .{ .engine = "Zamr", .version = "origin/main (aaaa)", .optimize = "ReleaseFast", .values = &.{ 50.0, 52.0 } },
+        .{ .engine = "Zamr", .version = "HEAD (bbbb)", .optimize = "ReleaseFast", .values = &.{ 60.0, 62.0 } },
         .{ .engine = "Wasmtime historical pin", .version = "44.0.1 (sha256:abc; /pinned/wasmtime)", .optimize = "default JIT", .values = &.{ 100.0, 102.0 } },
         .{ .engine = "Wasmtime caller-selected", .version = "48.0.1 (sha256:def; /current/wasmtime)", .optimize = "default JIT", .values = &.{ 120.0, 122.0 } },
     };
@@ -3336,8 +3336,8 @@ test "schedule groups samples and table rendering" {
     try std.testing.expect(std.mem.indexOf(u8, table, "50.0, 52.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, table, "44.0.1 (sha256:abc; /pinned/wasmtime)") != null);
     try std.testing.expect(std.mem.indexOf(u8, table, "48.0.1 (sha256:def; /current/wasmtime)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, table, "WAMR target / Wasmtime historical pin") != null);
-    try std.testing.expect(std.mem.indexOf(u8, table, "WAMR target / Wasmtime caller-selected") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "Zamr target / Wasmtime historical pin") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "Zamr target / Wasmtime caller-selected") != null);
     try std.testing.expect(std.mem.indexOf(u8, table, "Median iter/s ratio") != null);
     try std.testing.expect(std.mem.indexOf(u8, table, "0.603960×") != null);
     try std.testing.expect(std.mem.indexOf(u8, table, "CRC validation") != null);
@@ -3345,8 +3345,8 @@ test "schedule groups samples and table rendering" {
     try std.testing.expect(std.mem.indexOf(u8, table, "host fingerprint") != null);
 
     const neg_table = try renderTable(allocator, &.{
-        .{ .engine = "WAMR", .version = "origin/main (aaaa)", .optimize = "ReleaseFast", .values = &.{ 100.0, 100.0 } },
-        .{ .engine = "WAMR", .version = "HEAD (bbbb)", .optimize = "ReleaseFast", .values = &.{ 90.0, 90.0 } },
+        .{ .engine = "Zamr", .version = "origin/main (aaaa)", .optimize = "ReleaseFast", .values = &.{ 100.0, 100.0 } },
+        .{ .engine = "Zamr", .version = "HEAD (bbbb)", .optimize = "ReleaseFast", .values = &.{ 90.0, 90.0 } },
     }, .{
         .profile = "authoritative",
         .warmups = 2,
@@ -3355,7 +3355,7 @@ test "schedule groups samples and table rendering" {
         .fixture_sha = "abc",
         .host = host,
     });
-    try std.testing.expect(std.mem.indexOf(u8, neg_table, "**WAMR target vs baseline:** -10.00%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, neg_table, "**Zamr target vs baseline:** -10.00%") != null);
 
     // Full precision raw ratio check
     const raw_ratio: f64 = 0.48059510553690316;
@@ -3366,8 +3366,8 @@ test "schedule groups samples and table rendering" {
     try std.testing.expectError(
         error.UnexpectedMeasuredSampleCount,
         renderTable(allocator, &.{
-            .{ .engine = "WAMR", .version = "origin/main (aaaa)", .optimize = "ReleaseFast", .values = &.{50.0} },
-            .{ .engine = "WAMR", .version = "HEAD (bbbb)", .optimize = "ReleaseFast", .values = &.{ 60.0, 62.0 } },
+            .{ .engine = "Zamr", .version = "origin/main (aaaa)", .optimize = "ReleaseFast", .values = &.{50.0} },
+            .{ .engine = "Zamr", .version = "HEAD (bbbb)", .optimize = "ReleaseFast", .values = &.{ 60.0, 62.0 } },
         }, .{
             .profile = "authoritative",
             .warmups = 2,
@@ -3391,11 +3391,11 @@ test "benchmark profile identity validation and fail-closed mismatches" {
         .fixture_sha = repeatByte('f', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('b', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('2', 64),
-        .wamr_compiler_sha = repeatByte('2', 64),
-        .wamr_module_sha = repeatByte('2', 64),
+        .zamr_source_sha = repeatByte('b', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('2', 64),
+        .zamr_compiler_sha = repeatByte('2', 64),
+        .zamr_module_sha = repeatByte('2', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('3', 64),
         .producer_source_sha = repeatByte('c', 40),
@@ -3416,64 +3416,64 @@ test "benchmark profile identity validation and fail-closed mismatches" {
         .fixture_sha = repeatByte('f', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('a', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('1', 64),
-        .wamr_compiler_sha = repeatByte('1', 64),
-        .wamr_module_sha = repeatByte('1', 64),
+        .zamr_source_sha = repeatByte('a', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('1', 64),
+        .zamr_compiler_sha = repeatByte('1', 64),
+        .zamr_module_sha = repeatByte('1', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('3', 64),
         .producer_source_sha = repeatByte('c', 40),
         .producer_script_sha = repeatByte('d', 64),
         .current_execution = local_exec,
-        .benchmark_role = "wamr-baseline",
+        .benchmark_role = "zamr-baseline",
     });
-    try std.testing.expectEqualStrings("wamr-baseline", base_linkage.object.get("selected_role").?.string);
+    try std.testing.expectEqualStrings("zamr-baseline", base_linkage.object.get("selected_role").?.string);
     try std.testing.expect(!base_linkage.object.contains("target"));
 
     // Mismatches fail closed
-    try std.testing.expectError(error.WamrSourceShaMismatch, validateBenchmarkProfileMatch(allocator, fix.report, .{
+    try std.testing.expectError(error.ZamrSourceShaMismatch, validateBenchmarkProfileMatch(allocator, fix.report, .{
         .expected_arch = "aarch64",
         .fixture_sha = repeatByte('f', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('9', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('2', 64),
-        .wamr_compiler_sha = repeatByte('2', 64),
-        .wamr_module_sha = repeatByte('2', 64),
+        .zamr_source_sha = repeatByte('9', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('2', 64),
+        .zamr_compiler_sha = repeatByte('2', 64),
+        .zamr_module_sha = repeatByte('2', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('3', 64),
         .producer_source_sha = repeatByte('c', 40),
         .producer_script_sha = repeatByte('d', 64),
         .current_execution = local_exec,
     }));
-    try std.testing.expectError(error.WamrRuntimeShaMismatch, validateBenchmarkProfileMatch(allocator, fix.report, .{
+    try std.testing.expectError(error.ZamrRuntimeShaMismatch, validateBenchmarkProfileMatch(allocator, fix.report, .{
         .expected_arch = "aarch64",
         .fixture_sha = repeatByte('f', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('b', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('9', 64),
-        .wamr_compiler_sha = repeatByte('2', 64),
-        .wamr_module_sha = repeatByte('2', 64),
+        .zamr_source_sha = repeatByte('b', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('9', 64),
+        .zamr_compiler_sha = repeatByte('2', 64),
+        .zamr_module_sha = repeatByte('2', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('3', 64),
         .producer_source_sha = repeatByte('c', 40),
         .producer_script_sha = repeatByte('d', 64),
         .current_execution = local_exec,
     }));
-    try std.testing.expectError(error.WamrCompilerShaMismatch, validateBenchmarkProfileMatch(allocator, fix.report, .{
+    try std.testing.expectError(error.ZamrCompilerShaMismatch, validateBenchmarkProfileMatch(allocator, fix.report, .{
         .expected_arch = "aarch64",
         .fixture_sha = repeatByte('f', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('b', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('2', 64),
-        .wamr_compiler_sha = repeatByte('9', 64),
-        .wamr_module_sha = repeatByte('2', 64),
+        .zamr_source_sha = repeatByte('b', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('2', 64),
+        .zamr_compiler_sha = repeatByte('9', 64),
+        .zamr_module_sha = repeatByte('2', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('3', 64),
         .producer_source_sha = repeatByte('c', 40),
@@ -3485,11 +3485,11 @@ test "benchmark profile identity validation and fail-closed mismatches" {
         .fixture_sha = repeatByte('f', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('b', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('2', 64),
-        .wamr_compiler_sha = repeatByte('2', 64),
-        .wamr_module_sha = repeatByte('2', 64),
+        .zamr_source_sha = repeatByte('b', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('2', 64),
+        .zamr_compiler_sha = repeatByte('2', 64),
+        .zamr_module_sha = repeatByte('2', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('9', 64),
         .producer_source_sha = repeatByte('c', 40),
@@ -3501,11 +3501,11 @@ test "benchmark profile identity validation and fail-closed mismatches" {
         .fixture_sha = repeatByte('9', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('b', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('2', 64),
-        .wamr_compiler_sha = repeatByte('2', 64),
-        .wamr_module_sha = repeatByte('2', 64),
+        .zamr_source_sha = repeatByte('b', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('2', 64),
+        .zamr_compiler_sha = repeatByte('2', 64),
+        .zamr_module_sha = repeatByte('2', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('3', 64),
         .producer_source_sha = repeatByte('c', 40),
@@ -3517,11 +3517,11 @@ test "benchmark profile identity validation and fail-closed mismatches" {
         .fixture_sha = repeatByte('f', 64),
         .host = fix.host,
         .affinity = fix.affinity,
-        .wamr_source_sha = repeatByte('b', 40),
-        .wamr_optimize = "ReleaseFast",
-        .wamr_runtime_sha = repeatByte('2', 64),
-        .wamr_compiler_sha = repeatByte('2', 64),
-        .wamr_module_sha = repeatByte('2', 64),
+        .zamr_source_sha = repeatByte('b', 40),
+        .zamr_optimize = "ReleaseFast",
+        .zamr_runtime_sha = repeatByte('2', 64),
+        .zamr_compiler_sha = repeatByte('2', 64),
+        .zamr_module_sha = repeatByte('2', 64),
         .wasmtime_version_value = pinned_wasmtime_version,
         .wasmtime_runtime_sha = repeatByte('3', 64),
         .producer_source_sha = repeatByte('c', 40),
@@ -3561,39 +3561,39 @@ test "execution identity and artifact handoff retention" {
     const baseline_artifact_dir = try std.fs.path.join(allocator, &.{ root, "baseline-profile-artifacts" });
     try std.Io.Dir.cwd().createDirPath(io, source_dir);
 
-    const wamr = try std.fs.path.join(allocator, &.{ source_dir, "wamr" });
-    const wamrc = try std.fs.path.join(allocator, &.{ source_dir, "wamrc" });
+    const zamr = try std.fs.path.join(allocator, &.{ source_dir, "zamr" });
+    const zamrc = try std.fs.path.join(allocator, &.{ source_dir, "zamrc" });
     const simd_runner = try std.fs.path.join(allocator, &.{ source_dir, "simd-bench-runner" });
     const cwasm = try std.fs.path.join(allocator, &.{ root, "temporary-benchmark-worktree/.bench-coremark.cwasm" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wamr, .data = "wamr-with-build-path-a" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wamrc, .data = "wamrc-with-build-path-a" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = zamr, .data = "zamr-with-build-path-a" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = zamrc, .data = "zamrc-with-build-path-a" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = simd_runner, .data = "simd-runner-with-build-path-a" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cwasm, .data = "exact-cwasm" });
 
     const prepared: PreparedEngine = .{
         .key = "target",
-        .engine = "WAMR target",
+        .engine = "Zamr target",
         .version = "target",
         .optimize = "ReleaseFast",
-        .cmd = &.{ wamr, "run", cwasm },
+        .cmd = &.{ zamr, "run", cwasm },
         .cwd = source_dir,
-        .identity = try makeWamrIdentity(allocator, io, .{
+        .identity = try makeZamrIdentity(allocator, io, .{
             .ref = "target",
             .source_sha = repeatByte('b', 40),
             .optimize = "ReleaseFast",
-            .runtime_path = wamr,
-            .compiler_path = wamrc,
+            .runtime_path = zamr,
+            .compiler_path = zamrc,
             .module_path = cwasm,
             .simd_runner_path = simd_runner,
         }),
     };
-    const retained = try retainWamrArtifactHandoff(allocator, io, prepared, artifact_dir, "wamr-target");
-    try std.testing.expectError(error.FileExists, retainWamrArtifactHandoff(allocator, io, prepared, artifact_dir, "wamr-target"));
+    const retained = try retainZamrArtifactHandoff(allocator, io, prepared, artifact_dir, "zamr-target");
+    try std.testing.expectError(error.FileExists, retainZamrArtifactHandoff(allocator, io, prepared, artifact_dir, "zamr-target"));
 
     try std.Io.Dir.cwd().deleteTree(io, try std.fs.path.join(allocator, &.{ root, "temporary-benchmark-worktree" }));
-    const loaded = try loadWamrArtifactHandoff(allocator, io, artifact_dir, retained, "wamr-target");
+    const loaded = try loadZamrArtifactHandoff(allocator, io, artifact_dir, retained, "zamr-target");
     try std.testing.expectEqualStrings(
-        "wamr-with-build-path-a",
+        "zamr-with-build-path-a",
         try std.Io.Dir.cwd().readFileAlloc(io, loaded.get("runtime").?, allocator, .limited(1024)),
     );
     try std.testing.expectEqualStrings(
@@ -3605,12 +3605,12 @@ test "execution identity and artifact handoff retention" {
     try base_id.object.getPtr("source").?.object.put(allocator, "ref", .{ .string = "baseline" });
     var base_prepared = prepared;
     base_prepared.identity = base_id;
-    const base_retained = try retainWamrArtifactHandoff(allocator, io, base_prepared, baseline_artifact_dir, "wamr-baseline");
-    const base_loaded = try loadWamrArtifactHandoff(allocator, io, baseline_artifact_dir, base_retained, "wamr-baseline");
+    const base_retained = try retainZamrArtifactHandoff(allocator, io, base_prepared, baseline_artifact_dir, "zamr-baseline");
+    const base_loaded = try loadZamrArtifactHandoff(allocator, io, baseline_artifact_dir, base_retained, "zamr-baseline");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = base_loaded.get("simd_runner").?, .data = "tampered" });
     try std.testing.expectError(
         error.HandoffArtifactHashMismatch,
-        loadWamrArtifactHandoff(allocator, io, baseline_artifact_dir, base_retained, "wamr-baseline"),
+        loadZamrArtifactHandoff(allocator, io, baseline_artifact_dir, base_retained, "zamr-baseline"),
     );
 }
 
@@ -3664,6 +3664,6 @@ test "wasmtime version host validation and workflow contract" {
     try std.testing.expect(std.mem.indexOf(u8, workflow, "- paired-profile") != null);
     try std.testing.expect(std.mem.indexOf(u8, workflow, "19d046a5b23b9c39acf5f7062976f04c5ca8ca75") == null);
     try std.testing.expect(std.mem.indexOf(u8, workflow, "profile_sha=\"$(git rev-parse --verify --end-of-options \"${profile_ref}^{commit}\")\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, workflow, "--benchmark-role wamr-baseline") != null);
-    try std.testing.expect(std.mem.indexOf(u8, workflow, "--benchmark-role wamr-target") != null);
+    try std.testing.expect(std.mem.indexOf(u8, workflow, "--benchmark-role zamr-baseline") != null);
+    try std.testing.expect(std.mem.indexOf(u8, workflow, "--benchmark-role zamr-target") != null);
 }

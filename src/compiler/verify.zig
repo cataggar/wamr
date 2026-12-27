@@ -1,34 +1,34 @@
-//! `wamrc verify <wasm>` — differential testing harness (issue #757).
+//! `zamrc verify <wasm>` — differential testing harness (issue #757).
 //!
-//! Compiles the input wasm under wamr-AOT, runs it under both wamr
+//! Compiles the input wasm under zamr-AOT, runs it under both zamr
 //! (the subject) and wasmtime (the oracle), and diffs stdout (by
 //! default), stderr, and exit codes. Exits 0 on match, 1 on
 //! divergence, 2 on setup error.
 //!
-//! Why wasmtime as the oracle (and not wamr's interpreter): wamr's
+//! Why wasmtime as the oracle (and not zamr's interpreter): zamr's
 //! interp may be removed entirely in the future — building tooling
 //! on top of it is wasted work. Black-box differential against an
 //! external runtime also catches the bigger bug class: things both
-//! wamr engines share (canon-lift quirks, adapter bugs, …) that an
+//! zamr engines share (canon-lift quirks, adapter bugs, …) that an
 //! interp-vs-AOT diff would miss. wasmtime is already on every
-//! wamr dev box (`/home/g/.wasmtime/bin/wasmtime`) and CI runner.
+//! zamr dev box (`/home/g/.wasmtime/bin/wasmtime`) and CI runner.
 //!
-//! Why direct std.process subprocesses (and not re-using `wamrc run`
-//! recursively for the wamr arm): keeps the precompile step inside
+//! Why direct std.process subprocesses (and not re-using `zamrc run`
+//! recursively for the zamr arm): keeps the precompile step inside
 //! the same process so allocations and per-pass diagnostics stream
 //! through one allocator instead of two, and avoids the
 //! sibling-`.cwasm.json` discovery dance polluting the source tree
-//! (the temp staging dir under `/tmp/wamrc-verify-<pid>/` is wiped
+//! (the temp staging dir under `/tmp/zamrc-verify-<pid>/` is wiped
 //! on exit unless `--keep-cwasm`).
 //!
 //! Motivating use case: #754 took ~6 hours to bisect. The actual fix
 //! was 13 lines. The slow part was building probes to localize
-//! divergence between wamr-AOT and wasmtime. A one-line
-//! `wamrc verify` would have shortened that to ~30 minutes.
+//! divergence between zamr-AOT and wasmtime. A one-line
+//! `zamrc verify` would have shortened that to ~30 minutes.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const verify_args = @import("verify_args.zig");
 
 pub const Options = verify_args.Options;
@@ -74,7 +74,7 @@ const TermTag = enum {
     }
 };
 
-/// Public entry point. Returns the exit code `wamrc` should
+/// Public entry point. Returns the exit code `zamrc` should
 /// propagate; never calls `std.process.exit` itself so the caller
 /// (`main.zig:runVerify`) keeps responsibility for top-level
 /// process termination semantics.
@@ -94,7 +94,7 @@ pub fn run(
     };
     defer allocator.free(wasm_data);
 
-    const is_component = wamr.component_aot.isComponent(wasm_data) catch {
+    const is_component = zamr.component_aot.isComponent(wasm_data) catch {
         std.debug.print("[verify] error: '{s}' is not a valid wasm module or component\n", .{options.wasm_path});
         return 2;
     };
@@ -113,8 +113,8 @@ pub fn run(
     };
     defer allocator.free(wasmtime_bin);
 
-    const wamr_bin = try resolveWamrBinary(allocator, io, init.environ_map, options.wamr_bin);
-    defer allocator.free(wamr_bin);
+    const zamr_bin = try resolveZamrBinary(allocator, io, init.environ_map, options.zamr_bin);
+    defer allocator.free(zamr_bin);
 
     // 3. Stage AOT artifacts in a per-pid temp dir so the source
     //    tree stays clean. The dir holds the manifest sidecar +
@@ -136,7 +136,7 @@ pub fn run(
 
     // 4. AOT compile. Component path writes a sibling manifest +
     //    .N.cwasm files inside `stage.dir`; core wasm writes one
-    //    `program.cwasm`. The wamr arm consumes those via
+    //    `program.cwasm`. The zamr arm consumes those via
     //    `--precompiled-manifest=` so it never auto-probes next to
     //    the source.
     std.debug.print("[verify] compiling AOT...\n", .{});
@@ -147,7 +147,7 @@ pub fn run(
 
     if (is_component) {
         const mp = try std.fs.path.join(allocator, &.{ stage.dir, "manifest.cwasm.json" });
-        var result = wamr.component_aot_compile.precompileComponent(allocator, wasm_data, mp, .{}) catch |err| {
+        var result = zamr.component_aot_compile.precompileComponent(allocator, wasm_data, mp, .{}) catch |err| {
             std.debug.print("[verify] error: AOT precompile failed: {s}\n", .{@errorName(err)});
             allocator.free(mp);
             return 2;
@@ -156,7 +156,7 @@ pub fn run(
         precompiled_manifest_path = mp;
     } else {
         const cp = try std.fs.path.join(allocator, &.{ stage.dir, "program.cwasm" });
-        const cwasm_bytes = wamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{}) catch |err| {
+        const cwasm_bytes = zamr.component_aot_compile.compileCoreWasm(allocator, wasm_data, .{}) catch |err| {
             std.debug.print("[verify] error: AOT compile failed: {s}\n", .{@errorName(err)});
             allocator.free(cp);
             return 2;
@@ -177,18 +177,18 @@ pub fn run(
     reportSide("wasmtime (oracle)", &oracle);
     if (oracle.term_tag == .spawn_failed) return 2;
 
-    // 6. Run wamr (the subject).
-    var subject = try runWamr(
+    // 6. Run zamr (the subject).
+    var subject = try runZamr(
         allocator,
         io,
-        wamr_bin,
+        zamr_bin,
         options,
         precompiled_manifest_path,
         core_cwasm_path,
         is_component,
     );
     defer subject.deinit(allocator);
-    reportSide("wamr (subject)", &subject);
+    reportSide("zamr (subject)", &subject);
     if (subject.term_tag == .spawn_failed) return 2;
 
     // 7. Diff and report.
@@ -214,7 +214,7 @@ fn resolveWasmtimeBinary(
     return try allocator.dupe(u8, "wasmtime");
 }
 
-fn resolveWamrBinary(
+fn resolveZamrBinary(
     allocator: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
@@ -223,22 +223,22 @@ fn resolveWamrBinary(
     if (override) |p| {
         if (p.len > 0) return try allocator.dupe(u8, p);
     }
-    if (env.get("WAMR_BIN")) |p| {
+    if (env.get("ZAMR_BIN")) |p| {
         if (p.len > 0) return try allocator.dupe(u8, p);
     }
-    // Sibling-next-to-wamrc fallback mirrors `runRun`'s
-    // `findWamrBinary` in main.zig — keeps behaviour consistent so
-    // a `wamrc verify` works without explicit configuration on a
+    // Sibling-next-to-zamrc fallback mirrors `runRun`'s
+    // `findZamrBinary` in main.zig — keeps behaviour consistent so
+    // a `zamrc verify` works without explicit configuration on a
     // freshly-built tree.
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (std.process.executablePath(io, &exe_buf)) |n| {
         const exe_path = exe_buf[0..n];
         const dir = std.fs.path.dirname(exe_path) orelse "";
         if (dir.len > 0) {
-            return try std.fs.path.join(allocator, &.{ dir, "wamr" });
+            return try std.fs.path.join(allocator, &.{ dir, "zamr" });
         }
     } else |_| {}
-    return try allocator.dupe(u8, "wamr");
+    return try allocator.dupe(u8, "zamr");
 }
 
 // ── Subprocess invocations ──────────────────────────────────────────────
@@ -246,10 +246,10 @@ fn resolveWamrBinary(
 const StageInfo = struct { dir: []u8 };
 
 fn stageDir(allocator: std.mem.Allocator, io: std.Io) !StageInfo {
-    // `/tmp/wamrc-verify-<pid>` — the pid suffix prevents collisions
-    // between parallel `wamrc verify` invocations on the same box.
+    // `/tmp/zamrc-verify-<pid>` — the pid suffix prevents collisions
+    // between parallel `zamrc verify` invocations on the same box.
     const pid: i64 = @intCast(std.os.linux.getpid());
-    const dir = try std.fmt.allocPrint(allocator, "/tmp/wamrc-verify-{d}", .{pid});
+    const dir = try std.fmt.allocPrint(allocator, "/tmp/zamrc-verify-{d}", .{pid});
     errdefer allocator.free(dir);
     std.Io.Dir.cwd().createDirPath(io, dir) catch |err| switch (err) {
         else => return err,
@@ -269,10 +269,10 @@ fn runWasmtime(
     return spawnAndCapture(allocator, io, args.items, options.max_runtime_seconds);
 }
 
-fn runWamr(
+fn runZamr(
     allocator: std.mem.Allocator,
     io: std.Io,
-    wamr_bin: []const u8,
+    zamr_bin: []const u8,
     options: Options,
     precompiled_manifest_path: ?[]const u8,
     core_cwasm_path: ?[]const u8,
@@ -289,14 +289,14 @@ fn runWamr(
     var manifest_arg: ?[]u8 = null;
     defer if (manifest_arg) |m| allocator.free(m);
 
-    // wamr CLI: `wamr run [--precompiled-manifest=<p>] [--map-dir A::B]
+    // zamr CLI: `zamr run [--precompiled-manifest=<p>] [--map-dir A::B]
     //                     [--env K=V] <input> [-- guest-args...]`.
-    // Build it longhand here instead of calling verify_args.buildWamrArgs
+    // Build it longhand here instead of calling verify_args.buildZamrArgs
     // because we also need to inject `--precompiled-manifest` (when the
     // input is a component) or swap the input path for the precompiled
     // `.cwasm` (when it's a core module) — those are verify-specific
     // wirings, not shared with anything else.
-    try args.append(allocator, wamr_bin);
+    try args.append(allocator, zamr_bin);
     try args.append(allocator, "run");
     if (is_component) {
         if (precompiled_manifest_path) |p| {
@@ -463,7 +463,7 @@ fn emitHuman(
             try printDivergence("stdout", off, oracle.stdout, subject.stdout, options.hex_context);
         } else if (oracle.stdout.len != subject.stdout.len) {
             std.debug.print(
-                "[verify] stdout length mismatch: wasmtime={d}B wamr={d}B\n",
+                "[verify] stdout length mismatch: wasmtime={d}B zamr={d}B\n",
                 .{ oracle.stdout.len, subject.stdout.len },
             );
         }
@@ -473,7 +473,7 @@ fn emitHuman(
             try printDivergence("stderr", off, oracle.stderr, subject.stderr, options.hex_context);
         } else if (oracle.stderr.len != subject.stderr.len) {
             std.debug.print(
-                "[verify] stderr length mismatch: wasmtime={d}B wamr={d}B\n",
+                "[verify] stderr length mismatch: wasmtime={d}B zamr={d}B\n",
                 .{ oracle.stderr.len, subject.stderr.len },
             );
         }
@@ -484,7 +484,7 @@ fn emitHuman(
         const sc = if (subject.exit_code) |c| @as(i32, c) else -1;
         const kind: []const u8 = if (options.strict_exit) "DIVERGENCE" else "warning";
         std.debug.print(
-            "[verify] exit-code {s}: wasmtime={d} ({s}) wamr={d} ({s})\n",
+            "[verify] exit-code {s}: wasmtime={d} ({s}) zamr={d} ({s})\n",
             .{ kind, oc, oracle.term_tag.name(), sc, subject.term_tag.name() },
         );
     }
@@ -514,7 +514,7 @@ fn printDivergence(
 ) !void {
     std.debug.print("[verify] DIVERGENCE at {s} offset 0x{x} ({d} bytes in)\n", .{ stream, offset, offset });
     try printHexLine("  wasmtime: ", a, offset, hex_context);
-    try printHexLine("  wamr:     ", b, offset, hex_context);
+    try printHexLine("  zamr:     ", b, offset, hex_context);
 }
 
 fn printHexLine(
@@ -579,7 +579,7 @@ fn emitJson(
         },
     );
     try w.print(
-        ",\"wamr\":{{\"stdout_len\":{d},\"stderr_len\":{d},\"exit\":{d},\"term\":\"{s}\",\"elapsed_ms\":{d}}}",
+        ",\"zamr\":{{\"stdout_len\":{d},\"stderr_len\":{d},\"exit\":{d},\"term\":\"{s}\",\"elapsed_ms\":{d}}}",
         .{
             subject.stdout.len,                             subject.stderr.len,
             if (subject.exit_code) |c| @as(i32, c) else -1, subject.term_tag.name(),

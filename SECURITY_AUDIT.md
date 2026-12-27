@@ -1,6 +1,6 @@
 # Security Audit Checklist
 
-This checklist supports proactive reviews of sandbox-critical WAMR paths. It is
+This checklist supports proactive reviews of sandbox-critical Zamr paths. It is
 not the vulnerability reporting policy; see [SECURITY.md](SECURITY.md) for how
 to report security issues.
 
@@ -163,7 +163,7 @@ Reviewed files:
 
 Confirmed finding filed separately:
 
-- [#240](https://github.com/cataggar/wamr/issues/240): canonical ABI
+- [#240](https://github.com/wazig-dev/zamr/issues/240): canonical ABI
   guest-memory range checks could overflow on wrapping `u32` offsets.
 
 Potential follow-up audit areas:

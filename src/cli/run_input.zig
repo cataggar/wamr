@@ -1,11 +1,11 @@
-//! Opens a `wamr run` input once and preserves streaming inputs.
+//! Opens a `zamr run` input once and preserves streaming inputs.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
-const aot_file_loader = wamr.aot_file_loader;
-const anonymous_memory = wamr.anonymous_memory;
-const piece_digest = wamr.piece_digest;
+const zamr = @import("zamr");
+const aot_file_loader = zamr.aot_file_loader;
+const anonymous_memory = zamr.anonymous_memory;
+const piece_digest = zamr.piece_digest;
 
 const max_input_bytes = 256 * 1024 * 1024;
 const direct_aot_min_bytes = 1024 * 1024;
@@ -78,8 +78,8 @@ pub fn openPendingComponent(
     var prefix: [8]u8 = undefined;
     const got = file.readPositionalAll(io, &prefix, 0) catch return null;
     if (got != prefix.len or
-        std.mem.readInt(u32, prefix[0..4], .little) != wamr.types.wasm_magic or
-        std.mem.readInt(u32, prefix[4..8], .little) != wamr.types.component_version)
+        std.mem.readInt(u32, prefix[0..4], .little) != zamr.types.wasm_magic or
+        std.mem.readInt(u32, prefix[4..8], .little) != zamr.types.component_version)
         return null;
     keep_file = true;
     return .{ .io = io, .file = file, .stat = stat };

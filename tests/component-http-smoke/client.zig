@@ -1,6 +1,6 @@
-//! The HTTP/1.1 client of the serve smoke drivers: starts `wamr serve`, sends one
+//! The HTTP/1.1 client of the serve smoke drivers: starts `zamr serve`, sends one
 //! request per connection, and reads the response by its framing, as `wasmtime serve`
-//! and `wamr serve` send it: a body of unknown length is chunked.
+//! and `zamr serve` send it: a body of unknown length is chunked.
 
 const std = @import("std");
 
@@ -14,14 +14,14 @@ pub const Server = struct {
     child: std.process.Child,
     address: std.Io.net.IpAddress,
 
-    /// Serve `component`, compiled to `manifest`, with `wamr serve`.
-    pub fn start(io: std.Io, allocator: std.mem.Allocator, wamr: []const u8, manifest: []const u8, component: []const u8, port: u16) !Server {
+    /// Serve `component`, compiled to `manifest`, with `zamr serve`.
+    pub fn start(io: std.Io, allocator: std.mem.Allocator, zamr: []const u8, manifest: []const u8, component: []const u8, port: u16) !Server {
         const addr_arg = try std.fmt.allocPrint(allocator, "--addr=127.0.0.1:{d}", .{port});
         defer allocator.free(addr_arg);
         var self: Server = .{
             .io = io,
             .child = try std.process.spawn(io, .{
-                .argv = &.{ wamr, "serve", "--precompiled-manifest", manifest, addr_arg, component },
+                .argv = &.{ zamr, "serve", "--precompiled-manifest", manifest, addr_arg, component },
                 .stdin = .ignore,
                 .stdout = .inherit,
                 .stderr = .inherit,

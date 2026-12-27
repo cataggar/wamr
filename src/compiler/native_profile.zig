@@ -1,18 +1,18 @@
 //! Admission policy for --profile=unikraft-x86_64. This runs before optimization:
 //! unsupported operations cannot disappear and accidentally acquire a supported
 //! runtime-contract stamp. The runtime independently validates all metadata.
-const wamr = struct {
+const zamr = struct {
     pub const ir = @import("ir/ir.zig");
     pub const types = @import("../runtime/common/types.zig");
     pub const frontend = @import("frontend.zig");
 };
-const ir = wamr.ir;
+const ir = zamr.ir;
 const std = @import("std");
 
 test "native profile: rejects shared memory memory64 threads and non-scalar signatures" {
     var lowered = ir.IrModule.init(std.testing.allocator);
     defer lowered.deinit();
-    var module: wamr.types.WasmModule = .{};
+    var module: zamr.types.WasmModule = .{};
     try validate(&module, &lowered);
     lowered.has_shared_memory = true;
     try std.testing.expectError(error.UnsupportedNativeFeature, validate(&module, &lowered));
@@ -30,12 +30,12 @@ test "native profile: rejects shared memory memory64 threads and non-scalar sign
 }
 
 test "native profile: rejects ref.as_non_null including dead code" {
-    const signature: wamr.types.FuncType = .{ .params = &.{}, .results = &.{.i32} };
+    const signature: zamr.types.FuncType = .{ .params = &.{}, .results = &.{.i32} };
     for ([_][]const u8{
         &.{ 0xd0, 0x70, 0xd4, 0x1a, 0x41, 0x01, 0x0b },
         &.{ 0x00, 0xd0, 0x70, 0xd4, 0x1a, 0x41, 0x01, 0x0b },
     }) |code| {
-        const module: wamr.types.WasmModule = .{
+        const module: zamr.types.WasmModule = .{
             .types = &.{signature},
             .functions = &.{.{
                 .type_idx = 0,
@@ -45,13 +45,13 @@ test "native profile: rejects ref.as_non_null including dead code" {
                 .code = code,
             }},
         };
-        var lowered = try wamr.frontend.lowerModule(&module, std.testing.allocator);
+        var lowered = try zamr.frontend.lowerModule(&module, std.testing.allocator);
         defer lowered.deinit();
         try std.testing.expect(lowered.functions.items[0].has_ref_as_non_null);
         try std.testing.expectError(error.UnsupportedNativeFeature, validate(&module, &lowered));
     }
     // 0xd4 in an immediate is not a reference instruction.
-    const module: wamr.types.WasmModule = .{
+    const module: zamr.types.WasmModule = .{
         .types = &.{signature},
         .functions = &.{.{
             .type_idx = 0,
@@ -61,19 +61,19 @@ test "native profile: rejects ref.as_non_null including dead code" {
             .code = &.{ 0x41, 0xd4, 0x01, 0x0b },
         }},
     };
-    var lowered = try wamr.frontend.lowerModule(&module, std.testing.allocator);
+    var lowered = try zamr.frontend.lowerModule(&module, std.testing.allocator);
     defer lowered.deinit();
     try std.testing.expect(!lowered.functions.items[0].has_ref_as_non_null);
     try validate(&module, &lowered);
 }
 
 test "native profile: rejects omitted element segments before source indices change" {
-    const signature: wamr.types.FuncType = .{ .params = &.{}, .results = &.{} };
-    var segments = [_]wamr.types.ElemSegment{
+    const signature: zamr.types.FuncType = .{ .params = &.{}, .results = &.{} };
+    var segments = [_]zamr.types.ElemSegment{
         .{ .table_idx = 0, .offset = null, .kind = .func_ref, .func_indices = &.{0}, .is_declarative = true },
         .{ .table_idx = 0, .offset = null, .kind = .func_ref, .func_indices = &.{ null, 0 }, .is_passive = true },
     };
-    const module: wamr.types.WasmModule = .{
+    const module: zamr.types.WasmModule = .{
         .types = &.{signature},
         .tables = &.{.{ .elem_type = .funcref, .limits = .{ .min = 2 } }},
         .elements = &segments,
@@ -86,7 +86,7 @@ test "native profile: rejects omitted element segments before source indices cha
             .code = &.{ 0x41, 0, 0x41, 0, 0x41, 0, 0xfc, 0x0c, 1, 0, 0xfc, 0x0d, 1, 0x0b },
         }},
     };
-    var lowered = try wamr.frontend.lowerModule(&module, std.testing.allocator);
+    var lowered = try zamr.frontend.lowerModule(&module, std.testing.allocator);
     defer lowered.deinit();
     try std.testing.expectError(error.UnsupportedNativeFeature, validate(&module, &lowered));
     segments[0].is_declarative = false;
@@ -294,16 +294,16 @@ fn callDepth(module: *const ir.IrModule, index: usize, memo: []u8, level: usize)
 }
 
 test "native profile: rejects scalar ABI overflow before lowering" {
-    var module: wamr.types.WasmModule = .{};
-    module.types = &.{.{ .params = &(@as([17]wamr.types.ValType, @splat(.i32))), .results = &.{} }};
+    var module: zamr.types.WasmModule = .{};
+    module.types = &.{.{ .params = &(@as([17]zamr.types.ValType, @splat(.i32))), .results = &.{} }};
     try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
-    module.types = &.{.{ .params = &(@as([6]wamr.types.ValType, @splat(.i32))), .results = &.{} }};
+    module.types = &.{.{ .params = &(@as([6]zamr.types.ValType, @splat(.i32))), .results = &.{} }};
     module.imports = &.{.{ .module_name = "env", .field_name = "too_many", .kind = .function, .func_type_idx = 0 }};
     try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
 }
 
 test "native profile: rejects imported globals, which initial values could depend on" {
-    var module: wamr.types.WasmModule = .{};
+    var module: zamr.types.WasmModule = .{};
     module.imports = &.{.{ .module_name = "env", .field_name = "base", .kind = .global, .global_type = .{ .val_type = .i32, .mutability = .immutable } }};
     try std.testing.expectError(error.UnsupportedNativeFeature, validateModule(&module));
 }

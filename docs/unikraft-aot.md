@@ -16,15 +16,15 @@ zig build -Dprofile=unikraft-aot -Doptimize=safe -j2
 The default target for this profile is `x86_64-freestanding-none`. Other targets,
 libc, interpreter/JIT/compiler/component/thread feature flags are rejected.
 The early build-graph return precedes hosted dependencies and configuration.
-The installed artifacts are `lib/libwamr-aot.a` and `include/wamr_aot.h`.
-The exported Zig module is `wamr-aot`; its `aot` namespace provides the Zig API.
+The installed artifacts are `lib/libzamr-aot.a` and `include/zamr_aot.h`.
+The exported Zig module is `zamr-aot`; its `aot` namespace provides the Zig API.
 Both APIs reach the same implementation.
 The same module now optionally exposes `.benchmark` and `.runner` for the
 [bounded freestanding v2 guest producer](bench/native-guest-producer.md). Its
 Platform/Session/WASI types are shared, not copies imported through another root.
 The optional `minimal-wasi` context and `native-wasi` import adapter are also
 exported with the same freestanding module settings. They are not linked into
-`wamr-aot` unless the embedding application imports them; their hosted test
+`zamr-aot` unless the embedding application imports them; their hosted test
 artifacts are not constructed in this profile.
 
 The core runtime graph comprises `aot_native.zig`, `api/aot.zig`, `native_format.zig`,
@@ -61,7 +61,7 @@ The default install also runs `native-aot-guest-check`, a separate freestanding
 all-entry-path link audit of the optional request/result producer. It retains
 real `benchmark.run` and Session invocation/reset/evidence calls, including error
 paths. Both API/producer audits are PIE links. A third audit links the actual
-`libwamr-aot.a` into a freestanding PIE, so executable-side implicit PIC cannot
+`libzamr-aot.a` into a freestanding PIE, so executable-side implicit PIC cannot
 hide non-PIC archive objects. None is bootable or introduces a compiler.
 
 The separately selected `-Dprofile=unikraft-jit` is documented in
@@ -73,12 +73,12 @@ The separately selected `-Dprofile=unikraft-jit` is documented in
 # Run on a SysV host (Linux/macOS), not a Windows-built compiler.
 zig build native-aot-fixture -j2
 # For a caller's core wasm:
-zig-out/bin/wamrc compile --target=x86_64 \
+zig-out/bin/zamrc compile --target=x86_64 \
   --profile=unikraft-x86_64 input.wasm -o workload.cwasm
 ```
 
 `native-aot-fixture` builds `tests/unikraft-aot/fixture.zig` with the installed
-Zig, then invokes **this checkout's** host-side wamrc. It installs that compiler
+Zig, then invokes **this checkout's** host-side zamrc. It installs that compiler
 in `zig-out/bin/` and the original wasm and cwasm in `zig-out/fixtures/`, so their
 identities can be retained together. It does not copy a Linux artifact and
 change its target label. The explicit compiler profile checks the module and
@@ -92,7 +92,7 @@ change the element index space during emission. Active and passive funcref
 segments support both function indices and null entries.
 The same target also compiles the existing 36-byte `tests/coldstart/noop.wasm`
 as `native-noop.cwasm`, exercising the production C API without any imports.
-`tables.wat` uses the existing pinned Zabt assembler and matching wamrc to
+`tables.wat` uses the existing pinned Zabt assembler and matching zamrc to
 produce `native-tables.wasm`/`.cwasm` for reference-table regressions.
 
 Retain the source revision, `zig version`, host compiler hash/build options,
@@ -103,12 +103,12 @@ with downstream evidence, for example:
 git rev-parse HEAD
 zig version
 sha256sum tests/unikraft-aot/fixture.zig \
-  zig-out/bin/wamrc \
+  zig-out/bin/zamrc \
   zig-out/fixtures/native-fixture.wasm zig-out/fixtures/native-fixture.cwasm \
   tests/coldstart/noop.wasm zig-out/fixtures/native-noop.cwasm \
   tests/unikraft-aot/tables.wat zig-out/fixtures/native-tables.wasm \
   zig-out/fixtures/native-tables.cwasm \
-  zig-out/lib/libwamr-aot.a
+  zig-out/lib/libzamr-aot.a
 ```
 
 The native loader requires format version 14, the ELF64LE/x86_64/SysV target
@@ -121,7 +121,7 @@ Use only source-pinned artifacts from the matching compiler.
 
 ## Caller-owned platform
 
-`Platform`/`wamr_aot_config` are explicit capability contracts, not successful
+`Platform`/`zamr_aot_config` are explicit capability contracts, not successful
 stubs for unsupported system calls:
 
 * Allocation is entirely caller-owned. No page allocator, libc allocator or
@@ -266,7 +266,7 @@ and active/passive initialization support normal core scalar workloads.
 
 Generated bounds/arithmetic/unreachable helpers unwind through a per-instance
 assembly continuation, not signals or process exit. A host callback requesting
-`HostContext.terminate(code)` / `wamr_aot_host_exit` must then **return normally**:
+`HostContext.terminate(code)` / `zamr_aot_host_exit` must then **return normally**:
 host cleanup runs first and the dispatcher unwinds guest frames afterwards.
 Host errors use the same terminal boundary. No guest instruction following a
 terminal import executes. Instances must be serialized; same-instance reentry
@@ -282,7 +282,7 @@ adding compilation to the default guest graph.
 ### Honest phase instrumentation
 
 `Options.timings = &LoadTimings{}` enables three reads of the supplied monotonic
-clock at real internal boundaries; `wamr_aot_load_timed` exposes the same
+clock at real internal boundaries; `zamr_aot_load_timed` exposes the same
 implementation through C. Untimed calls make no clock reads:
 
 1. Load begins immediately before allocating/copying the owned input.

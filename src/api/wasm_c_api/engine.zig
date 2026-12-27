@@ -25,7 +25,7 @@ const alloc = c.allocator;
 // ---------------------------------------------------------------------------
 
 pub const ConfigData = struct {
-    backend: c.WamrBackend = .auto,
+    backend: c.ZamrBackend = .auto,
     fuel: u64 = 0,
     max_memory_pages: u32 = 0,
     max_table_elements: u32 = 0,

@@ -1,13 +1,13 @@
 const std = @import("std");
 
-pub fn addTests(b: *std.Build, wamrc: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
+pub fn addTests(b: *std.Build, zamrc: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
     const wasm = workload(b);
     const fixture_step = b.step("native-jit-fixture", "Install the deterministic no-import JIT workload");
     fixture_step.dependOn(&b.addInstallFile(wasm, "fixtures/native-jit.wasm").step);
     const files = b.addWriteFiles();
     _ = files.addCopyFile(wasm, "fixture.wasm");
     const fixture = files.add("fixture.zig", "pub const bytes = @embedFile(\"fixture.wasm\");\n");
-    addBenchmark(b, wamrc, wasm, optimize);
+    addBenchmark(b, zamrc, wasm, optimize);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/jit_native_tests.zig"),
@@ -48,8 +48,8 @@ fn workload(b: *std.Build) std.Build.LazyPath {
     return wasm.getEmittedBin();
 }
 
-fn addBenchmark(b: *std.Build, wamrc: *std.Build.Step.Compile, wasm: std.Build.LazyPath, optimize: std.builtin.OptimizeMode) void {
-    const compile = b.addRunArtifact(wamrc);
+fn addBenchmark(b: *std.Build, zamrc: *std.Build.Step.Compile, wasm: std.Build.LazyPath, optimize: std.builtin.OptimizeMode) void {
+    const compile = b.addRunArtifact(zamrc);
     compile.addArgs(&.{ "compile", "--target=x86_64", "--profile=unikraft-x86_64" });
     compile.addFileArg(wasm);
     compile.addArg("-o");
@@ -78,7 +78,7 @@ fn addBenchmark(b: *std.Build, wamrc: *std.Build.Step.Compile, wasm: std.Build.L
     });
     const step = b.step("native-jit-bench", "Build explicit fast/full sampler and separately compiler-free AOT comparator");
     inline for (.{ true, false }) |with_compiler| {
-        const name = if (with_compiler) "wamr-native-jit-bench" else "wamr-native-jit-aot-compare";
+        const name = if (with_compiler) "zamr-native-jit-bench" else "zamr-native-jit-aot-compare";
         var options = @import("native_aot.zig").moduleOptions(target, optimize);
         options.root_source_file = b.path(if (with_compiler) "src/native_jit_bench.zig" else "src/native_jit_aot_compare.zig");
         const module = b.createModule(options);
@@ -100,10 +100,10 @@ fn addBenchmark(b: *std.Build, wamrc: *std.Build.Step.Compile, wasm: std.Build.L
     });
     const tests = b.addRunArtifact(test_exe);
     tests.has_side_effects = true;
-    @import("environment.zig").setPath(tests, "WAMR_JIT_BENCH_AOT", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr-native-jit-aot-compare" } });
-    @import("environment.zig").setPath(tests, "WAMR_JIT_BENCH_JIT", .{ .relative = .{ .base = .install_bin, .sub_path = "wamr-native-jit-bench" } });
+    @import("environment.zig").setPath(tests, "ZAMR_JIT_BENCH_AOT", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr-native-jit-aot-compare" } });
+    @import("environment.zig").setPath(tests, "ZAMR_JIT_BENCH_JIT", .{ .relative = .{ .base = .install_bin, .sub_path = "zamr-native-jit-bench" } });
     if (b.graph.host.result.cpu.arch != .x86_64)
-        tests.setEnvironmentVariable("WAMR_JIT_BENCH_RUNNER", "qemu-x86_64 -cpu max");
+        tests.setEnvironmentVariable("ZAMR_JIT_BENCH_RUNNER", "qemu-x86_64 -cpu max");
     tests.step.dependOn(step);
     const test_step = b.step("test-native-jit-bench", "Validate real matched fast/full/AOT sampling and opt-in qualification gates");
     test_step.dependOn(&tests.step);
@@ -130,9 +130,9 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     var module_options = @import("native_aot.zig").moduleOptions(target, optimize);
     module_options.pic = true;
     module_options.root_source_file = b.path("src/jit_native.zig");
-    const module = b.addModule("wamr-jit", module_options);
+    const module = b.addModule("zamr-jit", module_options);
     configure(b, module);
-    const library = b.addLibrary(.{ .name = "wamr-jit", .linkage = .static, .root_module = module });
+    const library = b.addLibrary(.{ .name = "zamr-jit", .linkage = .static, .root_module = module });
     // The final image owns intrinsics; bundled hidden helpers can hide kernel helpers.
     library.bundle_compiler_rt = false;
     const install_library = b.addInstallArtifact(library, .{});
@@ -141,10 +141,10 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     link_options.root_source_file = null;
     const link_module = b.createModule(link_options);
     link_module.linkLibrary(library);
-    const check = b.addExecutable(.{ .name = "wamr-jit-link-check", .root_module = link_module });
+    const check = b.addExecutable(.{ .name = "zamr-jit-link-check", .root_module = link_module });
     check.bundle_compiler_rt = true;
     check.pie = true;
-    check.entry = .{ .symbol_name = "wamr_jit_link_check" };
+    check.entry = .{ .symbol_name = "zamr_jit_link_check" };
     check.rdynamic = true;
     _ = check.getEmittedBin();
     const step = b.step("native-jit-check", "Link opt-in compiler with no hosted dependencies");
@@ -154,8 +154,8 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     var compare_options = @import("native_aot.zig").moduleOptions(target, optimize);
     compare_options.pic = true;
     compare_options.root_source_file = b.path("src/jit_compare_native.zig");
-    const compare = b.addModule("wamr-jit-aot-sample", compare_options);
-    const compare_library = b.addLibrary(.{ .name = "wamr-jit-aot-sample", .linkage = .static, .root_module = compare });
+    const compare = b.addModule("zamr-jit-aot-sample", compare_options);
+    const compare_library = b.addLibrary(.{ .name = "zamr-jit-aot-sample", .linkage = .static, .root_module = compare });
     compare_library.bundle_compiler_rt = false;
     const install_compare = b.addInstallArtifact(compare_library, .{});
     b.getInstallStep().dependOn(&install_compare.step);
@@ -163,10 +163,10 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     compare_link_options.root_source_file = null;
     const compare_link_module = b.createModule(compare_link_options);
     compare_link_module.linkLibrary(compare_library);
-    const compare_check = b.addExecutable(.{ .name = "wamr-jit-aot-sample-link-check", .root_module = compare_link_module });
+    const compare_check = b.addExecutable(.{ .name = "zamr-jit-aot-sample-link-check", .root_module = compare_link_module });
     compare_check.bundle_compiler_rt = true;
     compare_check.pie = true;
-    compare_check.entry = .{ .symbol_name = "wamr_jit_aot_sample_link_check" };
+    compare_check.entry = .{ .symbol_name = "zamr_jit_aot_sample_link_check" };
     compare_check.rdynamic = true;
     _ = compare_check.getEmittedBin();
     step.dependOn(&compare_check.step);
@@ -175,7 +175,7 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const files = b.addWriteFiles();
     _ = files.addCopyFile(wasm, "matched.wasm");
     const embedded = files.add("workload.zig", "pub const wasm = @embedFile(\"matched.wasm\");\n");
-    const embedded_module = b.addModule("wamr-jit-workload", .{ .root_source_file = embedded, .target = target, .optimize = optimize, .pic = true });
+    const embedded_module = b.addModule("zamr-jit-workload", .{ .root_source_file = embedded, .target = target, .optimize = optimize, .pic = true });
     b.getInstallStep().dependOn(&b.addInstallFile(wasm, "native-jit-bench/matched.wasm").step);
     inline for (.{ true, false }) |with_compiler| {
         var guest_options = @import("native_aot.zig").moduleOptions(target, optimize);
@@ -183,17 +183,17 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         guest_options.root_source_file = b.path("src/jit_guest_link_check.zig");
         const guest = b.createModule(guest_options);
         guest.addImport("guest", if (with_compiler) module else compare);
-        guest.addImport("wamr-jit-workload", embedded_module);
+        guest.addImport("zamr-jit-workload", embedded_module);
         const audit_options = b.addOptions();
         audit_options.addOption(bool, "with_compiler", with_compiler);
         guest.addOptions("guest_audit_options", audit_options);
         const audit = b.addExecutable(.{
-            .name = if (with_compiler) "wamr-jit-guest-link-check" else "wamr-jit-aot-guest-link-check",
+            .name = if (with_compiler) "zamr-jit-guest-link-check" else "zamr-jit-aot-guest-link-check",
             .root_module = guest,
         });
         audit.bundle_compiler_rt = true;
         audit.pie = true;
-        audit.entry = .{ .symbol_name = "wamr_jit_guest_sample_link_check" };
+        audit.entry = .{ .symbol_name = "zamr_jit_guest_sample_link_check" };
         audit.rdynamic = true;
         _ = audit.getEmittedBin();
         step.dependOn(&audit.step);
@@ -209,7 +209,7 @@ pub fn build(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     });
     const archive_tests = b.addRunArtifact(archive_test_exe);
     archive_tests.has_side_effects = true;
-    @import("environment.zig").setPath(archive_tests, "WAMR_JIT_NATIVE_ARCHIVES", .{ .relative = .{ .base = .install_lib, .sub_path = "" } });
+    @import("environment.zig").setPath(archive_tests, "ZAMR_JIT_NATIVE_ARCHIVES", .{ .relative = .{ .base = .install_lib, .sub_path = "" } });
     archive_tests.step.dependOn(&install_library.step);
     archive_tests.step.dependOn(&install_compare.step);
     archive_tests.step.dependOn(step);

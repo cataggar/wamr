@@ -459,7 +459,7 @@ pub fn resolveWasmFunction(
         wasm_index = matches.items[0];
     }
     if (wasm_index < identity.imported_function_count) {
-        return fail("wasm function {d} is imported; a WAMR local_func must be defined", .{wasm_index});
+        return fail("wasm function {d} is imported; a Zamr local_func must be defined", .{wasm_index});
     }
     if (wasm_index >= identity.functionCount()) {
         return fail("wasm function {d} is outside 0..{d}", .{
@@ -487,21 +487,21 @@ pub const CwasmFunction = struct {
     function_count: usize,
 };
 
-pub fn readWamrFunction(
+pub fn readZamrFunction(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
     local_func: usize,
 ) !CwasmFunction {
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024)) catch {
-        return fail("{s}: cannot read WAMR cwasm", .{path});
+        return fail("{s}: cannot read Zamr cwasm", .{path});
     };
-    if (data.len < 8) return fail("{s}: truncated WAMR cwasm", .{path});
+    if (data.len < 8) return fail("{s}: truncated Zamr cwasm", .{path});
     const magic = std.mem.readInt(u32, data[0..4], .little);
     const version = std.mem.readInt(u32, data[4..8], .little);
-    if (magic != AOT_MAGIC) return fail("{s}: bad WAMR cwasm magic 0x{x}", .{ path, magic });
+    if (magic != AOT_MAGIC) return fail("{s}: bad Zamr cwasm magic 0x{x}", .{ path, magic });
     if (version != AOT_VERSION) {
-        return fail("{s}: WAMR cwasm version {d} is unsupported; expected {d}", .{ path, version, AOT_VERSION });
+        return fail("{s}: Zamr cwasm version {d} is unsupported; expected {d}", .{ path, version, AOT_VERSION });
     }
     var pos: usize = 8;
     var text: ?[]const u8 = null;
@@ -538,7 +538,7 @@ pub fn readWamrFunction(
     }
     if (offs[offs.len - 1] >= txt.len) return fail("{s}: final function offset is outside text", .{path});
     if (local_func >= offs.len) {
-        return fail("WAMR local_func {d} is outside 0..{d}", .{ local_func, offs.len - 1 });
+        return fail("Zamr local_func {d} is outside 0..{d}", .{ local_func, offs.len - 1 });
     }
     const start = offs[local_func];
     const end = if (local_func + 1 < offs.len) offs[local_func + 1] else txt.len;
@@ -1269,7 +1269,7 @@ fn sampleMetric(allocator: std.mem.Allocator, samples: i64, function_samples: i6
     return .{ .object = map };
 }
 
-pub fn wamrDynamicMetrics(
+pub fn zamrDynamicMetrics(
     allocator: std.mem.Allocator,
     attribution: ObjectMap,
 ) !struct { dynamic: ObjectMap, hotness: ObjectMap } {
@@ -1394,7 +1394,7 @@ pub fn wamrDynamicMetrics(
 
     var hotness: ObjectMap = .empty;
     try hotness.put(allocator, "status", .{ .string = "measured" });
-    try hotness.put(allocator, "source", .{ .string = "WAMR perf self samples" });
+    try hotness.put(allocator, "source", .{ .string = "Zamr perf self samples" });
     try hotness.put(allocator, "total_samples", .{ .integer = total });
     try hotness.put(allocator, "function_samples", .{ .integer = function_samples });
     try hotness.put(allocator, "percent_of_run", .{ .float = share });
@@ -1489,7 +1489,7 @@ pub const JumpTableRange = struct {
     entries: usize,
 };
 
-pub fn findWamrJumpTables(allocator: std.mem.Allocator, code: []const u8) ![]JumpTableRange {
+pub fn findZamrJumpTables(allocator: std.mem.Allocator, code: []const u8) ![]JumpTableRange {
     const dispatch_tail = [_]u8{ 0x4F, 0x63, 0x1C, 0x9A, 0x4D, 0x01, 0xDA, 0x41, 0xFF, 0xE2 };
     var ranges: std.ArrayList(JumpTableRange) = .empty;
     var search_from: usize = 0;
@@ -1503,14 +1503,14 @@ pub fn findWamrJumpTables(allocator: std.mem.Allocator, code: []const u8) ![]Jum
             }
         }
         if (inside_existing) continue;
-        if (tail < 13) return fail("WAMR br_table dispatch tail lacks its expected RIP-relative LEA", .{});
+        if (tail < 13) return fail("Zamr br_table dispatch tail lacks its expected RIP-relative LEA", .{});
         const lea = tail - 7;
         if (!std.mem.eql(u8, code[lea .. lea + 3], &[_]u8{ 0x4C, 0x8D, 0x15 })) {
-            return fail("WAMR br_table dispatch tail lacks its expected RIP-relative LEA", .{});
+            return fail("Zamr br_table dispatch tail lacks its expected RIP-relative LEA", .{});
         }
         const jae = lea - 6;
         if (!std.mem.eql(u8, code[jae .. jae + 2], &[_]u8{ 0x0F, 0x83 })) {
-            return fail("WAMR br_table dispatch lacks its expected unsigned bounds branch", .{});
+            return fail("Zamr br_table dispatch lacks its expected unsigned bounds branch", .{});
         }
         var count_opt: ?usize = null;
         if (jae >= 4 and std.mem.eql(u8, code[jae - 4 .. jae - 1], &[_]u8{ 0x49, 0x83, 0xFB })) {
@@ -1518,25 +1518,25 @@ pub fn findWamrJumpTables(allocator: std.mem.Allocator, code: []const u8) ![]Jum
         } else if (jae >= 7 and std.mem.eql(u8, code[jae - 7 .. jae - 4], &[_]u8{ 0x49, 0x81, 0xFB })) {
             count_opt = std.mem.readInt(u32, code[jae - 4 ..][0..4], .little);
         }
-        const count = count_opt orelse return fail("WAMR br_table dispatch target count could not be recovered", .{});
+        const count = count_opt orelse return fail("Zamr br_table dispatch target count could not be recovered", .{});
         const displacement = std.mem.readInt(i32, code[lea + 3 ..][0..4], .little);
         const table_start_signed: i64 = @as(i64, @intCast(lea + 7)) + displacement;
         const dispatch_end = tail + dispatch_tail.len;
         if (table_start_signed != @as(i64, @intCast(dispatch_end))) {
-            return fail("WAMR br_table LEA does not point immediately after the dispatch", .{});
+            return fail("Zamr br_table LEA does not point immediately after the dispatch", .{});
         }
         const table_start: usize = dispatch_end;
         if (count == 0) continue;
         const table_end = table_start + count * 4;
         if (table_end > code.len) {
-            return fail("WAMR br_table extends beyond the function", .{});
+            return fail("Zamr br_table extends beyond the function", .{});
         }
         var offset: usize = table_start;
         while (offset < table_end) : (offset += 4) {
             const rel = std.mem.readInt(i32, code[offset..][0..4], .little);
             const target: i64 = @as(i64, @intCast(table_start)) + rel;
             if (target < 0 or target >= @as(i64, @intCast(code.len))) {
-                return fail("WAMR br_table contains an out-of-function target", .{});
+                return fail("Zamr br_table contains an out-of-function target", .{});
             }
         }
         try ranges.append(allocator, .{
@@ -1553,7 +1553,7 @@ pub fn findWamrJumpTables(allocator: std.mem.Allocator, code: []const u8) ![]Jum
     if (ranges.items.len > 1) {
         for (1..ranges.items.len) |i| {
             if (ranges.items[i - 1].end > ranges.items[i].start) {
-                return fail("overlapping WAMR inline jump tables", .{});
+                return fail("overlapping Zamr inline jump tables", .{});
             }
         }
     }
@@ -1567,9 +1567,9 @@ pub const CaptureConfig = struct {
     core_wasm_sha256: []const u8,
     wasm_index: ?usize,
     function_name: ?[]const u8,
-    wamr_manifest_path: []const u8,
-    wamr_cwasm_path: []const u8,
-    wamr_local_func: usize,
+    zamr_manifest_path: []const u8,
+    zamr_cwasm_path: []const u8,
+    zamr_local_func: usize,
     wasmtime_profile_path: ?[]const u8,
     wasmtime_profile_sha256: ?[]const u8,
 };
@@ -1618,10 +1618,10 @@ pub fn loadCaptureConfig(allocator: std.mem.Allocator, io: std.Io, path: []const
         return fail("function must specify wasm_index, name, or both", .{});
     }
 
-    const wamr_raw = try requireObject(raw.get("wamr"), "wamr");
-    const wamr_manifest = try resolvePath(allocator, io, base, wamr_raw.get("manifest"), "wamr.manifest");
-    const wamr_cwasm = try resolvePath(allocator, io, base, wamr_raw.get("cwasm"), "wamr.cwasm");
-    const wamr_local_func: usize = @intCast(try requireInteger(wamr_raw.get("local_func"), "wamr.local_func", 0));
+    const zamr_raw = try requireObject(raw.get("zamr"), "zamr");
+    const zamr_manifest = try resolvePath(allocator, io, base, zamr_raw.get("manifest"), "zamr.manifest");
+    const zamr_cwasm = try resolvePath(allocator, io, base, zamr_raw.get("cwasm"), "zamr.cwasm");
+    const zamr_local_func: usize = @intCast(try requireInteger(zamr_raw.get("local_func"), "zamr.local_func", 0));
 
     const wt_raw = try requireObject(raw.get("wasmtime"), "wasmtime");
     var wt_profile_path: ?[]const u8 = null;
@@ -1641,9 +1641,9 @@ pub fn loadCaptureConfig(allocator: std.mem.Allocator, io: std.Io, path: []const
         .core_wasm_sha256 = core.sha256,
         .wasm_index = wasm_index,
         .function_name = function_name,
-        .wamr_manifest_path = wamr_manifest,
-        .wamr_cwasm_path = wamr_cwasm,
-        .wamr_local_func = wamr_local_func,
+        .zamr_manifest_path = zamr_manifest,
+        .zamr_cwasm_path = zamr_cwasm,
+        .zamr_local_func = zamr_local_func,
         .wasmtime_profile_path = wt_profile_path,
         .wasmtime_profile_sha256 = wt_profile_sha,
     };
@@ -1652,10 +1652,10 @@ pub fn loadCaptureConfig(allocator: std.mem.Allocator, io: std.Io, path: []const
 fn artifactHash(allocator: std.mem.Allocator, io: std.Io, report: ObjectMap, path: []const u8) ![]const u8 {
     const precompile = try requireObject(report.get("precompile"), "benchmark_report.precompile");
     const artifacts = try requireObject(precompile.get("artifacts"), "benchmark_report.precompile.artifacts");
-    const wamr_art = try requireObject(artifacts.get("wamr"), "benchmark_report.precompile.artifacts.wamr");
-    const files_val = wamr_art.get("files") orelse Value.null;
+    const zamr_art = try requireObject(artifacts.get("zamr"), "benchmark_report.precompile.artifacts.zamr");
+    const files_val = zamr_art.get("files") orelse Value.null;
     if (files_val != .array) {
-        return fail("benchmark_report.precompile.artifacts.wamr.files must be an array", .{});
+        return fail("benchmark_report.precompile.artifacts.zamr.files must be an array", .{});
     }
     const resolved_target = if (std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator)) |r|
         r
@@ -1750,12 +1750,12 @@ pub fn validateBenchmark(
                 return fail("benchmark_report frame_attribution.enabled must be true", .{});
             }
             const cwasm_path = try resolvePath(allocator, io, ".", perf_frame.get("cwasm"), "perf.frame_attribution.cwasm");
-            if (!std.mem.eql(u8, cwasm_path, config.wamr_cwasm_path)) {
-                return fail("perf.frame_attribution.cwasm does not match wamr.cwasm", .{});
+            if (!std.mem.eql(u8, cwasm_path, config.zamr_cwasm_path)) {
+                return fail("perf.frame_attribution.cwasm does not match zamr.cwasm", .{});
             }
             const cwasm_sha = try requireSha256(allocator, perf_frame.get("cwasm_sha256"), "perf.frame_attribution.cwasm_sha256");
-            if (!std.mem.eql(u8, try sha256File(allocator, io, config.wamr_cwasm_path), cwasm_sha)) {
-                return fail("perf.frame_attribution.cwasm_sha256 does not match wamr.cwasm", .{});
+            if (!std.mem.eql(u8, try sha256File(allocator, io, config.zamr_cwasm_path), cwasm_sha)) {
+                return fail("perf.frame_attribution.cwasm_sha256 does not match zamr.cwasm", .{});
             }
             const sidecar_path = try resolvePath(allocator, io, ".", perf_frame.get("sidecar"), "perf.frame_attribution.sidecar");
             const sidecar_sha = try requireSha256(allocator, perf_frame.get("sidecar_sha256"), "perf.frame_attribution.sidecar_sha256");
@@ -1770,7 +1770,7 @@ pub fn validateBenchmark(
     return .{ .report = report, .attribution = attribution, .component_sha = component_sha };
 }
 
-pub fn validateWamrIdentity(
+pub fn validateZamrIdentity(
     allocator: std.mem.Allocator,
     io: std.Io,
     config: CaptureConfig,
@@ -1780,60 +1780,60 @@ pub fn validateWamrIdentity(
     core_identity: WasmModuleIdentity,
     wasm_index: usize,
 ) !struct { cwasm_sha256: []const u8, manifest_sha256: []const u8 } {
-    const manifest = try loadJsonObject(allocator, io, config.wamr_manifest_path, "wamr.manifest");
-    if ((try requireInteger(manifest.get("version"), "wamr.manifest.version", 1)) != 4) {
-        return fail("wamr.manifest.version must be 4", .{});
+    const manifest = try loadJsonObject(allocator, io, config.zamr_manifest_path, "zamr.manifest");
+    if ((try requireInteger(manifest.get("version"), "zamr.manifest.version", 1)) != 4) {
+        return fail("zamr.manifest.version must be 4", .{});
     }
-    const manifest_component = try requireSha256(allocator, manifest.get("component_sha256"), "wamr.manifest.component_sha256");
+    const manifest_component = try requireSha256(allocator, manifest.get("component_sha256"), "zamr.manifest.component_sha256");
     if (!std.mem.eql(u8, manifest_component, component_sha)) {
-        return fail("wamr.manifest component_sha256 does not match benchmark component", .{});
+        return fail("zamr.manifest component_sha256 does not match benchmark component", .{});
     }
     const modules_val = manifest.get("modules") orelse Value.null;
     if (modules_val != .array or modules_val.array.items.len == 0) {
-        return fail("wamr.manifest.modules must be a non-empty array", .{});
+        return fail("zamr.manifest.modules must be a non-empty array", .{});
     }
     var matched_entries: std.ArrayList(ObjectMap) = .empty;
     for (modules_val.array.items) |entry_val| {
-        const entry = try requireObject(entry_val, "wamr.manifest.modules[]");
-        const cwasm_entry = try resolvePath(allocator, io, std.fs.path.dirname(config.wamr_manifest_path) orelse ".", entry.get("path"), "wamr.manifest.modules[].path");
-        if (std.mem.eql(u8, cwasm_entry, config.wamr_cwasm_path)) {
+        const entry = try requireObject(entry_val, "zamr.manifest.modules[]");
+        const cwasm_entry = try resolvePath(allocator, io, std.fs.path.dirname(config.zamr_manifest_path) orelse ".", entry.get("path"), "zamr.manifest.modules[].path");
+        if (std.mem.eql(u8, cwasm_entry, config.zamr_cwasm_path)) {
             try matched_entries.append(allocator, entry);
         }
     }
     if (matched_entries.items.len != 1) {
-        return fail("wamr.manifest must contain a unique module entry for {s}", .{config.wamr_cwasm_path});
+        return fail("zamr.manifest must contain a unique module entry for {s}", .{config.zamr_cwasm_path});
     }
     const entry = matched_entries.items[0];
-    const core_sha = try requireSha256(allocator, entry.get("core_sha256"), "wamr.manifest.modules[].core_sha256");
+    const core_sha = try requireSha256(allocator, entry.get("core_sha256"), "zamr.manifest.modules[].core_sha256");
     if (!std.mem.eql(u8, core_sha, core_identity.sha256)) {
-        return fail("core_wasm SHA-256 ({s}) does not match WAMR manifest core_sha256 ({s})", .{ core_identity.sha256, core_sha });
+        return fail("core_wasm SHA-256 ({s}) does not match Zamr manifest core_sha256 ({s})", .{ core_identity.sha256, core_sha });
     }
-    const manifest_cwasm_sha = try requireSha256(allocator, entry.get("sha256"), "wamr.manifest.modules[].sha256");
-    const actual_cwasm_sha = try sha256File(allocator, io, config.wamr_cwasm_path);
+    const manifest_cwasm_sha = try requireSha256(allocator, entry.get("sha256"), "zamr.manifest.modules[].sha256");
+    const actual_cwasm_sha = try sha256File(allocator, io, config.zamr_cwasm_path);
     if (!std.mem.eql(u8, actual_cwasm_sha, manifest_cwasm_sha)) {
-        return fail("wamr.cwasm SHA-256 ({s}) does not match WAMR manifest sha256 ({s})", .{ actual_cwasm_sha, manifest_cwasm_sha });
+        return fail("zamr.cwasm SHA-256 ({s}) does not match Zamr manifest sha256 ({s})", .{ actual_cwasm_sha, manifest_cwasm_sha });
     }
-    if (!std.mem.eql(u8, try artifactHash(allocator, io, report, config.wamr_cwasm_path), actual_cwasm_sha)) {
-        return fail("wamr.cwasm SHA-256 does not match benchmark_report precompile artifact", .{});
+    if (!std.mem.eql(u8, try artifactHash(allocator, io, report, config.zamr_cwasm_path), actual_cwasm_sha)) {
+        return fail("zamr.cwasm SHA-256 does not match benchmark_report precompile artifact", .{});
     }
-    const manifest_sha = try sha256File(allocator, io, config.wamr_manifest_path);
-    if (!std.mem.eql(u8, try artifactHash(allocator, io, report, config.wamr_manifest_path), manifest_sha)) {
-        return fail("wamr.manifest SHA-256 does not match benchmark_report precompile artifact", .{});
+    const manifest_sha = try sha256File(allocator, io, config.zamr_manifest_path);
+    if (!std.mem.eql(u8, try artifactHash(allocator, io, report, config.zamr_manifest_path), manifest_sha)) {
+        return fail("zamr.manifest SHA-256 does not match benchmark_report precompile artifact", .{});
     }
 
     const attr_cwasm = try resolvePath(allocator, io, ".", attribution.get("cwasm"), "perf.attribution.cwasm");
-    if (!std.mem.eql(u8, attr_cwasm, config.wamr_cwasm_path)) {
-        return fail("perf.attribution.cwasm ({s}) does not match wamr.cwasm ({s})", .{ attr_cwasm, config.wamr_cwasm_path });
+    if (!std.mem.eql(u8, attr_cwasm, config.zamr_cwasm_path)) {
+        return fail("perf.attribution.cwasm ({s}) does not match zamr.cwasm ({s})", .{ attr_cwasm, config.zamr_cwasm_path });
     }
     const classified = try requireObject(attribution.get("classified_function"), "perf.attribution.classified_function");
     const classified_local: usize = @intCast(try requireInteger(classified.get("local_func"), "perf.attribution.classified_function.local_func", 0));
-    if (classified_local != config.wamr_local_func) {
-        return fail("perf.attribution classified_function.local_func ({d}) does not match wamr.local_func ({d})", .{ classified_local, config.wamr_local_func });
+    if (classified_local != config.zamr_local_func) {
+        return fail("perf.attribution classified_function.local_func ({d}) does not match zamr.local_func ({d})", .{ classified_local, config.zamr_local_func });
     }
-    const expected_wasm_index = core_identity.imported_function_count + config.wamr_local_func;
+    const expected_wasm_index = core_identity.imported_function_count + config.zamr_local_func;
     if (expected_wasm_index != wasm_index) {
-        return fail("WAMR local_func {d} plus {d} imported functions maps to wasm function {d}, not configured wasm_index {d}", .{
-            config.wamr_local_func,
+        return fail("Zamr local_func {d} plus {d} imported functions maps to wasm function {d}, not configured wasm_index {d}", .{
+            config.zamr_local_func,
             core_identity.imported_function_count,
             expected_wasm_index,
             wasm_index,
@@ -1860,7 +1860,7 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8
     return .{ .stdout = res.stdout, .stderr = res.stderr };
 }
 
-pub fn disassembleWamr(
+pub fn disassembleZamr(
     allocator: std.mem.Allocator,
     io: std.Io,
     function: CwasmFunction,
@@ -1869,16 +1869,16 @@ pub fn disassembleWamr(
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
         return fail("native hot-function capture currently requires Linux x86_64", .{});
     }
-    const jump_tables = try findWamrJumpTables(allocator, function.code);
+    const jump_tables = try findZamrJumpTables(allocator, function.code);
     const masked = try allocator.dupe(u8, function.code);
     for (jump_tables) |table| {
         @memset(masked[table.start..table.end], 0x90);
     }
     std.Io.Dir.cwd().createDirPath(io, work_dir) catch {};
-    const scratch = try std.fs.path.join(allocator, &.{ work_dir, ".wamr-hot-function.bin" });
+    const scratch = try std.fs.path.join(allocator, &.{ work_dir, ".zamr-hot-function.bin" });
     defer std.Io.Dir.cwd().deleteFile(io, scratch) catch {};
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = scratch, .data = masked }) catch {
-        return fail("cannot write WAMR function scratch binary: {s}", .{scratch});
+        return fail("cannot write Zamr function scratch binary: {s}", .{scratch});
     };
     const proc = try runCommand(allocator, io, &.{
         "objdump",
@@ -1891,12 +1891,12 @@ pub fn disassembleWamr(
         "intel",
         "--adjust-vma=0",
         scratch,
-    }, "objdump WAMR function");
+    }, "objdump Zamr function");
     const all_instructions = try parseDisassembly(allocator, proc.stdout, null);
     var covered: usize = 0;
     for (all_instructions) |inst| covered += inst.size;
     if (covered != function.code_size) {
-        return fail("WAMR disassembly covered {d} bytes, expected {d}", .{ covered, function.code_size });
+        return fail("Zamr disassembly covered {d} bytes, expected {d}", .{ covered, function.code_size });
     }
     var instructions: std.ArrayList(Instruction) = .empty;
     for (all_instructions) |inst| {
@@ -1910,7 +1910,7 @@ pub fn disassembleWamr(
         if (!in_table) try instructions.append(allocator, inst);
     }
     if (instructions.items.len == 0) {
-        return fail("WAMR disassembly contained only inline jump-table data", .{});
+        return fail("Zamr disassembly contained only inline jump-table data", .{});
     }
     return .{
         .instructions = try instructions.toOwnedSlice(allocator),
@@ -2139,7 +2139,7 @@ pub fn capture(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8
     const resolved_fn = try resolveWasmFunction(allocator, core_identity, config.wasm_index, config.function_name);
     const wasm_index = resolved_fn.wasm_index;
     const function_name = resolved_fn.name;
-    const wamr_id = try validateWamrIdentity(
+    const zamr_id = try validateZamrIdentity(
         allocator,
         io,
         config,
@@ -2150,16 +2150,16 @@ pub fn capture(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8
         wasm_index,
     );
 
-    const wamr_fn = try readWamrFunction(allocator, io, config.wamr_cwasm_path, config.wamr_local_func);
-    if (wamr_fn.function_count != core_identity.local_function_count) {
-        return fail("WAMR cwasm function_count ({d}) does not match core wasm local_function_count ({d})", .{
-            wamr_fn.function_count,
+    const zamr_fn = try readZamrFunction(allocator, io, config.zamr_cwasm_path, config.zamr_local_func);
+    if (zamr_fn.function_count != core_identity.local_function_count) {
+        return fail("Zamr cwasm function_count ({d}) does not match core wasm local_function_count ({d})", .{
+            zamr_fn.function_count,
             core_identity.local_function_count,
         });
     }
-    const wamr_dis = try disassembleWamr(allocator, io, wamr_fn, work_dir);
-    const wamr_static = try aggregateStaticMetrics(allocator, wamr_dis.instructions, wamr_fn.code_size);
-    const wamr_dm = try wamrDynamicMetrics(allocator, bench.attribution);
+    const zamr_dis = try disassembleZamr(allocator, io, zamr_fn, work_dir);
+    const zamr_static = try aggregateStaticMetrics(allocator, zamr_dis.instructions, zamr_fn.code_size);
+    const zamr_dm = try zamrDynamicMetrics(allocator, bench.attribution);
 
     const wt_cap = try captureWasmtime(allocator, io, bench.report, config.core_wasm_path, wasm_index, work_dir);
     const wt_static = try aggregateStaticMetrics(allocator, wt_cap.instructions, wt_cap.code_size);
@@ -2194,7 +2194,7 @@ pub fn capture(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8
 
     var jump_table_bytes: usize = 0;
     var jt_arr = Array.init(allocator);
-    for (wamr_dis.jump_tables) |jt| {
+    for (zamr_dis.jump_tables) |jt| {
         jump_table_bytes += jt.end - jt.start;
         var jt_obj: ObjectMap = .empty;
         try jt_obj.put(allocator, "start_offset", .{ .integer = @intCast(jt.start) });
@@ -2207,7 +2207,7 @@ pub fn capture(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8
     const inputs = validation.get("inputs").?.object;
     const comp_input = inputs.get("component").?.object;
     const tools = validation.get("tools").?.object;
-    const wamrc_tool = tools.get("wamrc").?.object;
+    const zamrc_tool = tools.get("zamrc").?.object;
     const precompile = bench.report.get("precompile").?.object;
     const precompile_cmds = precompile.get("commands").?.object;
 
@@ -2225,7 +2225,7 @@ pub fn capture(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8
     var fn_obj: ObjectMap = .empty;
     try fn_obj.put(allocator, "wasm_index", .{ .integer = @intCast(wasm_index) });
     try fn_obj.put(allocator, "name", if (function_name) |n| .{ .string = n } else .null);
-    try fn_obj.put(allocator, "wamr_local_func", .{ .integer = @intCast(config.wamr_local_func) });
+    try fn_obj.put(allocator, "zamr_local_func", .{ .integer = @intCast(config.zamr_local_func) });
     try fn_obj.put(allocator, "wasmtime_symbol", .{ .string = try std.fmt.allocPrint(allocator, "wasm[0]::function[{d}]", .{wasm_index}) });
 
     var id_obj: ObjectMap = .empty;
@@ -2238,27 +2238,27 @@ pub fn capture(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8
     try br_obj.put(allocator, "sha256", .{ .string = config.benchmark_report_sha256 });
 
     var inline_data: ObjectMap = .empty;
-    try inline_data.put(allocator, "method", .{ .string = "x86_64 WAMR br_table dispatch pattern scan" });
+    try inline_data.put(allocator, "method", .{ .string = "x86_64 Zamr br_table dispatch pattern scan" });
     try inline_data.put(allocator, "jump_tables", .{ .array = jt_arr });
     try inline_data.put(allocator, "excluded_bytes", .{ .integer = @intCast(jump_table_bytes) });
 
-    var wamr_prov: ObjectMap = .empty;
-    try wamr_prov.put(allocator, "manifest_path", .{ .string = config.wamr_manifest_path });
-    try wamr_prov.put(allocator, "manifest_sha256", .{ .string = wamr_id.manifest_sha256 });
-    try wamr_prov.put(allocator, "cwasm_path", .{ .string = config.wamr_cwasm_path });
-    try wamr_prov.put(allocator, "cwasm_sha256", .{ .string = wamr_id.cwasm_sha256 });
-    try wamr_prov.put(allocator, "wamrc", wamrc_tool.get("path").?);
-    try wamr_prov.put(allocator, "wamrc_sha256", wamrc_tool.get("sha256").?);
-    try wamr_prov.put(allocator, "wamrc_version", wamrc_tool.get("version").?);
-    try wamr_prov.put(allocator, "precompile_command", precompile_cmds.get("wamr").?);
-    try wamr_prov.put(allocator, "text_offset", .{ .integer = @intCast(wamr_fn.text_offset) });
-    try wamr_prov.put(allocator, "code_size_bytes", .{ .integer = @intCast(wamr_fn.code_size) });
-    try wamr_prov.put(allocator, "inline_data_exclusion", .{ .object = inline_data });
+    var zamr_prov: ObjectMap = .empty;
+    try zamr_prov.put(allocator, "manifest_path", .{ .string = config.zamr_manifest_path });
+    try zamr_prov.put(allocator, "manifest_sha256", .{ .string = zamr_id.manifest_sha256 });
+    try zamr_prov.put(allocator, "cwasm_path", .{ .string = config.zamr_cwasm_path });
+    try zamr_prov.put(allocator, "cwasm_sha256", .{ .string = zamr_id.cwasm_sha256 });
+    try zamr_prov.put(allocator, "zamrc", zamrc_tool.get("path").?);
+    try zamr_prov.put(allocator, "zamrc_sha256", zamrc_tool.get("sha256").?);
+    try zamr_prov.put(allocator, "zamrc_version", zamrc_tool.get("version").?);
+    try zamr_prov.put(allocator, "precompile_command", precompile_cmds.get("zamr").?);
+    try zamr_prov.put(allocator, "text_offset", .{ .integer = @intCast(zamr_fn.text_offset) });
+    try zamr_prov.put(allocator, "code_size_bytes", .{ .integer = @intCast(zamr_fn.code_size) });
+    try zamr_prov.put(allocator, "inline_data_exclusion", .{ .object = inline_data });
 
-    var wamr_engine: ObjectMap = .empty;
-    try wamr_engine.put(allocator, "provenance", .{ .object = wamr_prov });
-    try wamr_engine.put(allocator, "static_metrics", .{ .object = wamr_static });
-    try wamr_engine.put(allocator, "dynamic_metrics", .{ .object = wamr_dm.dynamic });
+    var zamr_engine: ObjectMap = .empty;
+    try zamr_engine.put(allocator, "provenance", .{ .object = zamr_prov });
+    try zamr_engine.put(allocator, "static_metrics", .{ .object = zamr_static });
+    try zamr_engine.put(allocator, "dynamic_metrics", .{ .object = zamr_dm.dynamic });
 
     var wt_prov = wt_cap.provenance;
     try wt_prov.put(allocator, "dynamic_profile", .{ .object = wt_dynamic_prov });
@@ -2269,15 +2269,15 @@ pub fn capture(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8
     try wt_engine.put(allocator, "dynamic_metrics", .{ .object = wt_dynamic });
 
     var engines_obj: ObjectMap = .empty;
-    try engines_obj.put(allocator, "wamr", .{ .object = wamr_engine });
+    try engines_obj.put(allocator, "zamr", .{ .object = zamr_engine });
     try engines_obj.put(allocator, "wasmtime", .{ .object = wt_engine });
 
     var out: ObjectMap = .empty;
     try out.put(allocator, "schema_version", .{ .integer = CAPTURE_SCHEMA_VERSION });
-    try out.put(allocator, "kind", .{ .string = "wamr-wasmtime-hot-function-capture" });
+    try out.put(allocator, "kind", .{ .string = "zamr-wasmtime-hot-function-capture" });
     try out.put(allocator, "benchmark_report", .{ .object = br_obj });
     try out.put(allocator, "identity", .{ .object = id_obj });
-    try out.put(allocator, "hotness", .{ .object = wamr_dm.hotness });
+    try out.put(allocator, "hotness", .{ .object = zamr_dm.hotness });
     try out.put(allocator, "engines", .{ .object = engines_obj });
     return out;
 }
@@ -2316,8 +2316,8 @@ pub fn validateCapture(
 ) !struct {
     identity: ObjectMap,
     hotness: ObjectMap,
-    wamr_static: ObjectMap,
-    wamr_dynamic: ObjectMap,
+    zamr_static: ObjectMap,
+    zamr_dynamic: ObjectMap,
     wt_static: ObjectMap,
     wt_dynamic: ObjectMap,
 } {
@@ -2325,8 +2325,8 @@ pub fn validateCapture(
         return fail("capture.schema_version must be {d}", .{CAPTURE_SCHEMA_VERSION});
     }
     const kind = try requireString(capture_doc.get("kind"), "capture.kind");
-    if (!std.mem.eql(u8, kind, "wamr-wasmtime-hot-function-capture")) {
-        return fail("capture.kind must be 'wamr-wasmtime-hot-function-capture'", .{});
+    if (!std.mem.eql(u8, kind, "zamr-wasmtime-hot-function-capture")) {
+        return fail("capture.kind must be 'zamr-wasmtime-hot-function-capture'", .{});
     }
     const bench = try requireObject(capture_doc.get("benchmark_report"), "capture.benchmark_report");
     _ = try requireSha256(allocator, bench.get("sha256"), "capture.benchmark_report.sha256");
@@ -2340,8 +2340,8 @@ pub fn validateCapture(
     const local_count: usize = @intCast(try requireInteger(core.get("local_function_count"), "capture.identity.core_wasm.local_function_count", 1));
     const fn_obj = try requireObject(identity.get("function"), "capture.identity.function");
     const wasm_index: usize = @intCast(try requireInteger(fn_obj.get("wasm_index"), "capture.identity.function.wasm_index", 0));
-    const wamr_local: usize = @intCast(try requireInteger(fn_obj.get("wamr_local_func"), "capture.identity.function.wamr_local_func", 0));
-    if (wamr_local >= local_count or imported + wamr_local != wasm_index) {
+    const zamr_local: usize = @intCast(try requireInteger(fn_obj.get("zamr_local_func"), "capture.identity.function.zamr_local_func", 0));
+    if (zamr_local >= local_count or imported + zamr_local != wasm_index) {
         return fail("capture.identity.function indices are inconsistent", .{});
     }
     const expected_symbol = try std.fmt.allocPrint(allocator, "wasm[0]::function[{d}]", .{wasm_index});
@@ -2357,23 +2357,23 @@ pub fn validateCapture(
     _ = try requireNumber(hotness.get("percent_of_run"), "capture.hotness.percent_of_run", 0.0);
 
     const engines = try requireObject(capture_doc.get("engines"), "capture.engines");
-    const wamr = try requireObject(engines.get("wamr"), "capture.engines.wamr");
+    const zamr = try requireObject(engines.get("zamr"), "capture.engines.zamr");
     const wasmtime = try requireObject(engines.get("wasmtime"), "capture.engines.wasmtime");
-    const wamr_prov = try requireObject(wamr.get("provenance"), "capture.engines.wamr.provenance");
+    const zamr_prov = try requireObject(zamr.get("provenance"), "capture.engines.zamr.provenance");
     const wt_prov = try requireObject(wasmtime.get("provenance"), "capture.engines.wasmtime.provenance");
-    _ = try requireSha256(allocator, wamr_prov.get("cwasm_sha256"), "capture.engines.wamr.provenance.cwasm_sha256");
+    _ = try requireSha256(allocator, zamr_prov.get("cwasm_sha256"), "capture.engines.zamr.provenance.cwasm_sha256");
     _ = try requireSha256(allocator, wt_prov.get("cwasm_sha256"), "capture.engines.wasmtime.provenance.cwasm_sha256");
     _ = try requireSha256(allocator, wt_prov.get("explore_sha256"), "capture.engines.wasmtime.provenance.explore_sha256");
 
-    const wamr_static = try validateMetricMap(allocator, wamr.get("static_metrics"), "capture.engines.wamr.static_metrics", "static");
-    const wamr_dynamic = try validateMetricMap(allocator, wamr.get("dynamic_metrics"), "capture.engines.wamr.dynamic_metrics", "dynamic");
+    const zamr_static = try validateMetricMap(allocator, zamr.get("static_metrics"), "capture.engines.zamr.static_metrics", "static");
+    const zamr_dynamic = try validateMetricMap(allocator, zamr.get("dynamic_metrics"), "capture.engines.zamr.dynamic_metrics", "dynamic");
     const wt_static = try validateMetricMap(allocator, wasmtime.get("static_metrics"), "capture.engines.wasmtime.static_metrics", "static");
     const wt_dynamic = try validateMetricMap(allocator, wasmtime.get("dynamic_metrics"), "capture.engines.wasmtime.dynamic_metrics", "dynamic");
     return .{
         .identity = identity,
         .hotness = hotness,
-        .wamr_static = wamr_static,
-        .wamr_dynamic = wamr_dynamic,
+        .zamr_static = zamr_static,
+        .zamr_dynamic = zamr_dynamic,
         .wt_static = wt_static,
         .wt_dynamic = wt_dynamic,
     };
@@ -2399,9 +2399,9 @@ pub fn compareCapture(
     var ranked_candidates: std.ArrayList(ObjectMap) = .empty;
 
     for (METRIC_ORDER) |metric| {
-        const ws = v.wamr_static.get(metric).?.object;
+        const ws = v.zamr_static.get(metric).?.object;
         const ts = v.wt_static.get(metric).?.object;
-        const wd = v.wamr_dynamic.get(metric).?.object;
+        const wd = v.zamr_dynamic.get(metric).?.object;
         const td = v.wt_dynamic.get(metric).?.object;
 
         var static_delta: ?i64 = null;
@@ -2441,7 +2441,7 @@ pub fn compareCapture(
             } else if (static_delta == null or static_delta.? <= 0) {
                 headroom_pct = 0.0;
                 headroom_method = "non-positive-static-delta";
-                headroom_reason = "WAMR static count does not exceed Wasmtime";
+                headroom_reason = "Zamr static count does not exceed Wasmtime";
             } else if (!std.mem.eql(u8, wd.get("status").?.string, "measured")) {
                 headroom_method = "unavailable";
                 headroom_reason = wd.get("reason").?.string;
@@ -2454,7 +2454,7 @@ pub fn compareCapture(
             } else {
                 const w_run = try requireNumber(wd.get("percent_of_run_samples"), "", 0.0);
                 headroom_pct = w_run * (static_reduction_fraction orelse 0.0);
-                headroom_method = "wamr-dynamic-share-scaled-by-static-excess";
+                headroom_method = "zamr-dynamic-share-scaled-by-static-excess";
                 headroom_reason = td.get("reason").?.string;
             }
         }
@@ -2463,13 +2463,13 @@ pub fn compareCapture(
             headroom_pct != null and headroom_pct.? >= gate_headroom_pct;
 
         var st_obj: ObjectMap = .empty;
-        try st_obj.put(allocator, "wamr", .{ .object = ws });
+        try st_obj.put(allocator, "zamr", .{ .object = ws });
         try st_obj.put(allocator, "wasmtime", .{ .object = ts });
-        try st_obj.put(allocator, "delta_wamr_minus_wasmtime", if (static_delta) |d| .{ .integer = d } else .null);
+        try st_obj.put(allocator, "delta_zamr_minus_wasmtime", if (static_delta) |d| .{ .integer = d } else .null);
         try st_obj.put(allocator, "percent_vs_wasmtime", if (static_pct) |p| .{ .float = p } else .null);
 
         var dy_obj: ObjectMap = .empty;
-        try dy_obj.put(allocator, "wamr", .{ .object = wd });
+        try dy_obj.put(allocator, "zamr", .{ .object = wd });
         try dy_obj.put(allocator, "wasmtime", .{ .object = td });
         try dy_obj.put(allocator, "delta_percent_of_function_samples", if (dynamic_delta_fn) |d| .{ .float = d } else .null);
         try dy_obj.put(allocator, "delta_percent_of_run_samples", if (dynamic_delta_run) |d| .{ .float = d } else .null);
@@ -2508,8 +2508,8 @@ pub fn compareCapture(
             if (ap != bp) return ap > bp;
             const as = a.get("static").?.object;
             const bs = b.get("static").?.object;
-            const ad = if (as.get("delta_wamr_minus_wasmtime")) |dv| (if (dv == .integer) dv.integer else std.math.minInt(i64)) else std.math.minInt(i64);
-            const bd = if (bs.get("delta_wamr_minus_wasmtime")) |dv| (if (dv == .integer) dv.integer else std.math.minInt(i64)) else std.math.minInt(i64);
+            const ad = if (as.get("delta_zamr_minus_wasmtime")) |dv| (if (dv == .integer) dv.integer else std.math.minInt(i64)) else std.math.minInt(i64);
+            const bd = if (bs.get("delta_zamr_minus_wasmtime")) |dv| (if (dv == .integer) dv.integer else std.math.minInt(i64)) else std.math.minInt(i64);
             return ad > bd;
         }
     };
@@ -2523,7 +2523,7 @@ pub fn compareCapture(
         try r_obj.put(allocator, "metric", row.get("metric").?);
         try r_obj.put(allocator, "label", row.get("label").?);
         try r_obj.put(allocator, "candidate_lever", row.get("candidate_lever").?);
-        try r_obj.put(allocator, "static_delta", row.get("static").?.object.get("delta_wamr_minus_wasmtime").?);
+        try r_obj.put(allocator, "static_delta", row.get("static").?.object.get("delta_zamr_minus_wasmtime").?);
         try r_obj.put(allocator, "conservative_headroom_pct", row.get("conservative_headroom").?.object.get("percent_of_run").?);
         try r_obj.put(allocator, "headroom_method", row.get("conservative_headroom").?.object.get("method").?);
         try r_obj.put(allocator, "clears_gate", row.get("conservative_headroom").?.object.get("clears_gate").?);
@@ -2564,31 +2564,31 @@ pub fn compareCapture(
     }
 
     const engines = capture_doc.get("engines").?.object;
-    const wamr_prov = engines.get("wamr").?.object.get("provenance").?.object;
+    const zamr_prov = engines.get("zamr").?.object.get("provenance").?.object;
     const wt_prov = engines.get("wasmtime").?.object.get("provenance").?.object;
 
     var methodology: ObjectMap = .empty;
-    try methodology.put(allocator, "function_mapping", .{ .string = "Core wasm imports and functions are parsed directly; WAMR local_func is verified against imported_function_count + local_func == wasm_index, and Wasmtime uses wasm[0]::function[wasm_index]." });
-    try methodology.put(allocator, "wamr_data_exclusion", wamr_prov.get("inline_data_exclusion").?);
+    try methodology.put(allocator, "function_mapping", .{ .string = "Core wasm imports and functions are parsed directly; Zamr local_func is verified against imported_function_count + local_func == wasm_index, and Wasmtime uses wasm[0]::function[wasm_index]." });
+    try methodology.put(allocator, "zamr_data_exclusion", zamr_prov.get("inline_data_exclusion").?);
     try methodology.put(allocator, "wasmtime_data_exclusion", wt_prov.get("constant_pool_exclusion").?);
-    try methodology.put(allocator, "headroom_formula", .{ .string = "For gate-eligible instruction classes with WAMR static excess, use max(0, wamr_run_share - wasmtime_run_share) when both dynamic shares are measured; otherwise scale WAMR's measured run-share in that class by (wamr_static - wasmtime_static) / wamr_static." });
+    try methodology.put(allocator, "headroom_formula", .{ .string = "For gate-eligible instruction classes with Zamr static excess, use max(0, zamr_run_share - wasmtime_run_share) when both dynamic shares are measured; otherwise scale Zamr's measured run-share in that class by (zamr_static - wasmtime_static) / zamr_static." });
 
     var limitations = Array.init(allocator);
     try limitations.append(.{ .string = "Static instruction counts do not prove dynamic execution weight on their own." });
     if (std.mem.eql(u8, wt_prov.get("dynamic_profile").?.object.get("status").?.string, "unavailable")) {
         try limitations.append(.{ .string = "Wasmtime dynamic per-instruction-class sample share is unavailable unless a verified Wasmtime perf profile is supplied." });
     }
-    if (std.mem.eql(u8, v.wamr_dynamic.get("frame_loads").?.object.get("status").?.string, "unavailable")) {
-        try limitations.append(v.wamr_dynamic.get("frame_loads").?.object.get("reason").?);
+    if (std.mem.eql(u8, v.zamr_dynamic.get("frame_loads").?.object.get("status").?.string, "unavailable")) {
+        try limitations.append(v.zamr_dynamic.get("frame_loads").?.object.get("reason").?);
     }
 
     var cap_prov: ObjectMap = .empty;
-    try cap_prov.put(allocator, "wamr", .{ .object = wamr_prov });
+    try cap_prov.put(allocator, "zamr", .{ .object = zamr_prov });
     try cap_prov.put(allocator, "wasmtime", .{ .object = wt_prov });
 
     var out: ObjectMap = .empty;
     try out.put(allocator, "schema_version", .{ .integer = REPORT_SCHEMA_VERSION });
-    try out.put(allocator, "kind", .{ .string = "wamr-wasmtime-hot-function-comparison" });
+    try out.put(allocator, "kind", .{ .string = "zamr-wasmtime-hot-function-comparison" });
     try out.put(allocator, "benchmark_report", capture_doc.get("benchmark_report").?);
     try out.put(allocator, "identity", .{ .object = v.identity });
     try out.put(allocator, "hotness", .{ .object = v.hotness });
@@ -2619,7 +2619,7 @@ fn fmtDynamic(allocator: std.mem.Allocator, entry: ObjectMap) ![]const u8 {
 }
 
 fn fmtDelta(allocator: std.mem.Allocator, static: ObjectMap) ![]const u8 {
-    const delta_val = static.get("delta_wamr_minus_wasmtime");
+    const delta_val = static.get("delta_zamr_minus_wasmtime");
     if (delta_val == null or delta_val.? == .null) return "n/a";
     const delta = delta_val.?.integer;
     const sign: []const u8 = if (delta >= 0) "+" else "";
@@ -2653,34 +2653,34 @@ pub fn renderMarkdown(allocator: std.mem.Allocator, report: ObjectMap) ![]const 
     const rec = report.get("recommendation").?.object;
 
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(allocator, "# WAMR vs Wasmtime Hot-Function Codegen Comparison\n\n");
+    try out.appendSlice(allocator, "# Zamr vs Wasmtime Hot-Function Codegen Comparison\n\n");
     try out.appendSlice(allocator, "## Target Identity\n\n");
     try out.print(allocator, "- Component: `{s}` (`{s}`)\n", .{ comp.get("path").?.string, comp.get("sha256").?.string });
     try out.print(allocator, "- Core module: `{s}` (`{s}`)\n", .{ core.get("path").?.string, core.get("sha256").?.string });
     const fn_name = if (fn_obj.get("name")) |n| (if (n == .string) n.string else "<unnamed>") else "<unnamed>";
-    try out.print(allocator, "- Function: `{s}` (`wasm_index={d}`, `wamr local_func={d}`, Wasmtime `{s}`)\n", .{
+    try out.print(allocator, "- Function: `{s}` (`wasm_index={d}`, `zamr local_func={d}`, Wasmtime `{s}`)\n", .{
         fn_name,
         fn_obj.get("wasm_index").?.integer,
-        fn_obj.get("wamr_local_func").?.integer,
+        fn_obj.get("zamr_local_func").?.integer,
         fn_obj.get("wasmtime_symbol").?.string,
     });
-    try out.print(allocator, "- Hotness: `{d:.2}%` of WAMR profile samples (`{d}` / `{d}` samples)\n\n", .{
+    try out.print(allocator, "- Hotness: `{d:.2}%` of Zamr profile samples (`{d}` / `{d}` samples)\n\n", .{
         try requireNumber(hotness.get("percent_of_run"), "", 0.0),
         hotness.get("function_samples").?.integer,
         hotness.get("total_samples").?.integer,
     });
     try out.appendSlice(allocator, "## Metrics\n\n");
-    try out.appendSlice(allocator, "| Metric | WAMR static | Wasmtime static | Static delta | WAMR dynamic | Wasmtime dynamic | Conservative headroom |\n");
+    try out.appendSlice(allocator, "| Metric | Zamr static | Wasmtime static | Static delta | Zamr dynamic | Wasmtime dynamic | Conservative headroom |\n");
     try out.appendSlice(allocator, "| --- | --- | --- | --- | --- | --- | --- |\n");
 
     for (report.get("metrics").?.array.items) |row_val| {
         const row = row_val.object;
         try out.print(allocator, "| {s} | {s} | {s} | {s} | {s} | {s} | {s} |\n", .{
             row.get("label").?.string,
-            try fmtStatic(allocator, row.get("static").?.object.get("wamr").?.object),
+            try fmtStatic(allocator, row.get("static").?.object.get("zamr").?.object),
             try fmtStatic(allocator, row.get("static").?.object.get("wasmtime").?.object),
             try fmtDelta(allocator, row.get("static").?.object),
-            try fmtDynamic(allocator, row.get("dynamic").?.object.get("wamr").?.object),
+            try fmtDynamic(allocator, row.get("dynamic").?.object.get("zamr").?.object),
             try fmtDynamic(allocator, row.get("dynamic").?.object.get("wasmtime").?.object),
             try fmtHeadroom(allocator, row.get("conservative_headroom").?.object),
         });
@@ -2959,7 +2959,7 @@ fn makeCoreWasm(
     return std.mem.concat(allocator, u8, &.{ "\x00asm\x01\x00\x00\x00", sections.items });
 }
 
-fn makeWamrCwasm(allocator: std.mem.Allocator, functions: []const []const u8) ![]u8 {
+fn makeZamrCwasm(allocator: std.mem.Allocator, functions: []const []const u8) ![]u8 {
     var text: std.ArrayList(u8) = .empty;
     var func_sec: std.ArrayList(u8) = .empty;
     var count_bytes: [4]u8 = undefined;
@@ -2995,7 +2995,7 @@ fn makeWamrCwasm(allocator: std.mem.Allocator, functions: []const []const u8) ![
     return out.toOwnedSlice(allocator);
 }
 
-const TEST_WAMR_CODE = [_]u8{
+const TEST_ZAMR_CODE = [_]u8{
     0x55, // push rbp
     0x48, 0x89, 0xE5, // mov rbp, rsp
     0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
@@ -3125,7 +3125,7 @@ const FixtureOptions = struct {
     wasmtime_profile_verified: bool = true,
     unknown_frame_samples: i64 = 0,
     unclassified_frame_load_samples: i64 = 0,
-    wamr_code: []const u8 = &TEST_WAMR_CODE,
+    zamr_code: []const u8 = &TEST_ZAMR_CODE,
     fake_wasmtime_opts: FakeWasmtimeOptions = .{},
 };
 
@@ -3149,13 +3149,13 @@ fn buildFixture(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, opts:
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = core_wasm, .data = core_bytes });
 
     const cwasm = try std.fs.path.join(allocator, &.{ dir, "module3.cwasm" });
-    const cwasm_bytes = try makeWamrCwasm(allocator, &.{ "\xc3", opts.wamr_code });
+    const cwasm_bytes = try makeZamrCwasm(allocator, &.{ "\xc3", opts.zamr_code });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cwasm, .data = cwasm_bytes });
 
     const sidecar = try std.fs.path.join(allocator, &.{ dir, "module3.frame-origins.json" });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = sidecar,
-        .data = "{\"format\":\"wamr-aot-frame-origin-v1\",\"functions\":[{\"func_index\":1}]}\n",
+        .data = "{\"format\":\"zamr-aot-frame-origin-v1\",\"functions\":[{\"func_index\":1}]}\n",
     });
 
     const comp_sha = try sha256File(allocator, io, component);
@@ -3172,7 +3172,7 @@ fn buildFixture(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, opts:
     const manifest_json = try std.fmt.allocPrint(allocator,
         \\{{
         \\  "version": 4,
-        \\  "wamr_build_id": "test",
+        \\  "zamr_build_id": "test",
         \\  "component_digest": "{s}",
         \\  "component_sha256": "{s}",
         \\  "modules": [
@@ -3189,15 +3189,15 @@ fn buildFixture(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, opts:
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest, .data = manifest_json });
     const manifest_sha = try sha256File(allocator, io, manifest);
 
-    const wamrc = try std.fs.path.join(allocator, &.{ dir, "fake-wamrc" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wamrc, .data = "#!/bin/sh\nprintf 'wamrc 2.4.1\n'\n" });
+    const zamrc = try std.fs.path.join(allocator, &.{ dir, "fake-zamrc" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = zamrc, .data = "#!/bin/sh\nprintf 'zamrc 2.4.1\n'\n" });
     if (comptime builtin.os.tag != .windows) {
-        var f = try std.Io.Dir.cwd().openFile(io, wamrc, .{});
+        var f = try std.Io.Dir.cwd().openFile(io, zamrc, .{});
         defer f.close(io);
         try f.setPermissions(io, .executable_file);
     }
-    const wamrc_sha = try sha256File(allocator, io, wamrc);
-    const wamrc_j = try std.mem.replaceOwned(u8, allocator, wamrc, "\\", "\\\\");
+    const zamrc_sha = try sha256File(allocator, io, zamrc);
+    const zamrc_j = try std.mem.replaceOwned(u8, allocator, zamrc, "\\", "\\\\");
 
     const wasmtime_bin = try writeFakeWasmtime(allocator, io, dir, opts.fake_wasmtime_opts);
     const wasmtime_sha = try sha256File(allocator, io, wasmtime_bin);
@@ -3238,18 +3238,18 @@ fn buildFixture(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, opts:
         \\      "component": {{ "path": "{s}", "sha256": "{s}", "size_bytes": 21 }}
         \\    }},
         \\    "tools": {{
-        \\      "wamrc": {{ "path": "{s}", "sha256": "{s}", "version": "wamrc 2.4.1" }},
+        \\      "zamrc": {{ "path": "{s}", "sha256": "{s}", "version": "zamrc 2.4.1" }},
         \\      "wasmtime": {{ "path": "{s}", "sha256": "{s}", "version": "wasmtime 43.0.0 (deadbeef 2026-01-01)" }}
         \\    }}
         \\  }},
         \\  "precompile": {{
         \\    "commands": {{
-        \\      "wamr": ["{s}", "--opt-level=3", "-o", "{s}", "{s}"],
+        \\      "zamr": ["{s}", "--opt-level=3", "-o", "{s}", "{s}"],
         \\      "wasmtime": ["{s}", "compile", "-W", "component-model-async=y", "-o", "{s}", "{s}"]
         \\    }},
         \\    "frame_attribution": {s},
         \\    "artifacts": {{
-        \\      "wamr": {{
+        \\      "zamr": {{
         \\        "primary": "{s}",
         \\        "files": [
         \\          {{ "path": "{s}", "sha256": "{s}", "size_bytes": {d} }},
@@ -3269,11 +3269,11 @@ fn buildFixture(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, opts:
     , .{
         component_j,
         comp_sha,
-        wamrc_j,
-        wamrc_sha,
+        zamrc_j,
+        zamrc_sha,
         wasmtime_bin_j,
         wasmtime_sha,
-        wamrc_j,
+        zamrc_j,
         manifest_j,
         component_j,
         wasmtime_bin_j,
@@ -3393,7 +3393,7 @@ fn buildFixture(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, opts:
         \\  "benchmark_report": {{ "path": "{s}", "sha256": "{s}" }},
         \\  "core_wasm": {{ "path": "{s}", "sha256": "{s}" }},
         \\  "function": {{ "wasm_index": 3, "name": "hot_loop" }},
-        \\  "wamr": {{
+        \\  "zamr": {{
         \\    "manifest": "{s}",
         \\    "cwasm": "{s}",
         \\    "local_func": 1
@@ -3424,7 +3424,7 @@ fn buildSyntheticCaptureDoc(
     const bench = try validateBenchmark(allocator, io, config);
     const core_identity = try parseCoreWasm(allocator, io, config.core_wasm_path);
     const resolved_fn = try resolveWasmFunction(allocator, core_identity, config.wasm_index, config.function_name);
-    const wamr_id = try validateWamrIdentity(
+    const zamr_id = try validateZamrIdentity(
         allocator,
         io,
         config,
@@ -3434,9 +3434,9 @@ fn buildSyntheticCaptureDoc(
         core_identity,
         resolved_fn.wasm_index,
     );
-    const wamr_fn = try readWamrFunction(allocator, io, config.wamr_cwasm_path, config.wamr_local_func);
-    const jump_tables = try findWamrJumpTables(allocator, wamr_fn.code);
-    const wamr_dis_text =
+    const zamr_fn = try readZamrFunction(allocator, io, config.zamr_cwasm_path, config.zamr_local_func);
+    const jump_tables = try findZamrJumpTables(allocator, zamr_fn.code);
+    const zamr_dis_text =
         \\   0: 55                      push   rbp
         \\   1: 48 89 e5                mov    rbp,rsp
         \\   4: 48 83 ec 20             sub    rsp,0x20
@@ -3454,9 +3454,9 @@ fn buildSyntheticCaptureDoc(
         \\  37: c3                      ret
         \\
     ;
-    const wamr_insts = try parseDisassembly(allocator, wamr_dis_text, null);
-    const wamr_static = try aggregateStaticMetrics(allocator, wamr_insts, wamr_fn.code_size);
-    const wamr_dm = try wamrDynamicMetrics(allocator, bench.attribution);
+    const zamr_insts = try parseDisassembly(allocator, zamr_dis_text, null);
+    const zamr_static = try aggregateStaticMetrics(allocator, zamr_insts, zamr_fn.code_size);
+    const zamr_dm = try zamrDynamicMetrics(allocator, bench.attribution);
 
     const wt_cap = blk: {
         const wt_dis_text =
@@ -3530,7 +3530,7 @@ fn buildSyntheticCaptureDoc(
     const inputs = validation.get("inputs").?.object;
     const comp_input = inputs.get("component").?.object;
     const tools = validation.get("tools").?.object;
-    const wamrc_tool = tools.get("wamrc").?.object;
+    const zamrc_tool = tools.get("zamrc").?.object;
     const precompile = bench.report.get("precompile").?.object;
     const precompile_cmds = precompile.get("commands").?.object;
 
@@ -3548,7 +3548,7 @@ fn buildSyntheticCaptureDoc(
     var fn_obj: ObjectMap = .empty;
     try fn_obj.put(allocator, "wasm_index", .{ .integer = @intCast(resolved_fn.wasm_index) });
     try fn_obj.put(allocator, "name", if (resolved_fn.name) |n| .{ .string = n } else .null);
-    try fn_obj.put(allocator, "wamr_local_func", .{ .integer = @intCast(config.wamr_local_func) });
+    try fn_obj.put(allocator, "zamr_local_func", .{ .integer = @intCast(config.zamr_local_func) });
     try fn_obj.put(allocator, "wasmtime_symbol", .{ .string = try std.fmt.allocPrint(allocator, "wasm[0]::function[{d}]", .{resolved_fn.wasm_index}) });
 
     var id_obj: ObjectMap = .empty;
@@ -3561,27 +3561,27 @@ fn buildSyntheticCaptureDoc(
     try br_obj.put(allocator, "sha256", .{ .string = config.benchmark_report_sha256 });
 
     var inline_data: ObjectMap = .empty;
-    try inline_data.put(allocator, "method", .{ .string = "x86_64 WAMR br_table dispatch pattern scan" });
+    try inline_data.put(allocator, "method", .{ .string = "x86_64 Zamr br_table dispatch pattern scan" });
     try inline_data.put(allocator, "jump_tables", .{ .array = jt_arr });
     try inline_data.put(allocator, "excluded_bytes", .{ .integer = @intCast(jump_table_bytes) });
 
-    var wamr_prov: ObjectMap = .empty;
-    try wamr_prov.put(allocator, "manifest_path", .{ .string = config.wamr_manifest_path });
-    try wamr_prov.put(allocator, "manifest_sha256", .{ .string = wamr_id.manifest_sha256 });
-    try wamr_prov.put(allocator, "cwasm_path", .{ .string = config.wamr_cwasm_path });
-    try wamr_prov.put(allocator, "cwasm_sha256", .{ .string = wamr_id.cwasm_sha256 });
-    try wamr_prov.put(allocator, "wamrc", wamrc_tool.get("path").?);
-    try wamr_prov.put(allocator, "wamrc_sha256", wamrc_tool.get("sha256").?);
-    try wamr_prov.put(allocator, "wamrc_version", wamrc_tool.get("version").?);
-    try wamr_prov.put(allocator, "precompile_command", precompile_cmds.get("wamr").?);
-    try wamr_prov.put(allocator, "text_offset", .{ .integer = @intCast(wamr_fn.text_offset) });
-    try wamr_prov.put(allocator, "code_size_bytes", .{ .integer = @intCast(wamr_fn.code_size) });
-    try wamr_prov.put(allocator, "inline_data_exclusion", .{ .object = inline_data });
+    var zamr_prov: ObjectMap = .empty;
+    try zamr_prov.put(allocator, "manifest_path", .{ .string = config.zamr_manifest_path });
+    try zamr_prov.put(allocator, "manifest_sha256", .{ .string = zamr_id.manifest_sha256 });
+    try zamr_prov.put(allocator, "cwasm_path", .{ .string = config.zamr_cwasm_path });
+    try zamr_prov.put(allocator, "cwasm_sha256", .{ .string = zamr_id.cwasm_sha256 });
+    try zamr_prov.put(allocator, "zamrc", zamrc_tool.get("path").?);
+    try zamr_prov.put(allocator, "zamrc_sha256", zamrc_tool.get("sha256").?);
+    try zamr_prov.put(allocator, "zamrc_version", zamrc_tool.get("version").?);
+    try zamr_prov.put(allocator, "precompile_command", precompile_cmds.get("zamr").?);
+    try zamr_prov.put(allocator, "text_offset", .{ .integer = @intCast(zamr_fn.text_offset) });
+    try zamr_prov.put(allocator, "code_size_bytes", .{ .integer = @intCast(zamr_fn.code_size) });
+    try zamr_prov.put(allocator, "inline_data_exclusion", .{ .object = inline_data });
 
-    var wamr_engine: ObjectMap = .empty;
-    try wamr_engine.put(allocator, "provenance", .{ .object = wamr_prov });
-    try wamr_engine.put(allocator, "static_metrics", .{ .object = wamr_static });
-    try wamr_engine.put(allocator, "dynamic_metrics", .{ .object = wamr_dm.dynamic });
+    var zamr_engine: ObjectMap = .empty;
+    try zamr_engine.put(allocator, "provenance", .{ .object = zamr_prov });
+    try zamr_engine.put(allocator, "static_metrics", .{ .object = zamr_static });
+    try zamr_engine.put(allocator, "dynamic_metrics", .{ .object = zamr_dm.dynamic });
 
     var wt_prov = wt_cap.provenance;
     try wt_prov.put(allocator, "dynamic_profile", .{ .object = wt_dynamic_prov });
@@ -3592,15 +3592,15 @@ fn buildSyntheticCaptureDoc(
     try wt_engine.put(allocator, "dynamic_metrics", .{ .object = wt_dynamic });
 
     var engines_obj: ObjectMap = .empty;
-    try engines_obj.put(allocator, "wamr", .{ .object = wamr_engine });
+    try engines_obj.put(allocator, "zamr", .{ .object = zamr_engine });
     try engines_obj.put(allocator, "wasmtime", .{ .object = wt_engine });
 
     var out: ObjectMap = .empty;
     try out.put(allocator, "schema_version", .{ .integer = CAPTURE_SCHEMA_VERSION });
-    try out.put(allocator, "kind", .{ .string = "wamr-wasmtime-hot-function-capture" });
+    try out.put(allocator, "kind", .{ .string = "zamr-wasmtime-hot-function-capture" });
     try out.put(allocator, "benchmark_report", .{ .object = br_obj });
     try out.put(allocator, "identity", .{ .object = id_obj });
-    try out.put(allocator, "hotness", .{ .object = wamr_dm.hotness });
+    try out.put(allocator, "hotness", .{ .object = zamr_dm.hotness });
     try out.put(allocator, "engines", .{ .object = engines_obj });
     return out;
 }
@@ -3637,12 +3637,12 @@ test "end to end capture and report recommend lever when gate clears" {
     for (report.get("metrics").?.array.items) |item| {
         try metrics_by_name.put(allocator, item.object.get("metric").?.string, item.object);
     }
-    try testing.expectEqual(@as(i64, 15), metrics_by_name.get("native_instructions").?.get("static").?.object.get("wamr").?.object.get("value").?.integer);
+    try testing.expectEqual(@as(i64, 15), metrics_by_name.get("native_instructions").?.get("static").?.object.get("zamr").?.object.get("value").?.integer);
     try testing.expectEqual(@as(i64, 7), metrics_by_name.get("native_instructions").?.get("static").?.object.get("wasmtime").?.object.get("value").?.integer);
-    try testing.expectEqual(@as(i64, 40), metrics_by_name.get("frame_size_bytes").?.get("static").?.object.get("wamr").?.object.get("value").?.integer);
+    try testing.expectEqual(@as(i64, 40), metrics_by_name.get("frame_size_bytes").?.get("static").?.object.get("zamr").?.object.get("value").?.integer);
     try testing.expectEqual(@as(i64, 24), metrics_by_name.get("frame_size_bytes").?.get("static").?.object.get("wasmtime").?.object.get("value").?.integer);
     try testing.expectEqual(@as(i64, 15), metrics_by_name.get("code_size_bytes").?.get("static").?.object.get("wasmtime").?.object.get("value").?.integer);
-    try testing.expectEqual(@as(i64, 1), metrics_by_name.get("indirect_dispatch").?.get("static").?.object.get("wamr").?.object.get("value").?.integer);
+    try testing.expectEqual(@as(i64, 1), metrics_by_name.get("indirect_dispatch").?.get("static").?.object.get("zamr").?.object.get("value").?.integer);
 
     const md = try std.Io.Dir.cwd().readFileAlloc(io, report_md, allocator, .limited(1024 * 1024));
     try testing.expect(std.mem.indexOf(u8, md, "Selected lever: `register-pressure / frame-access reduction`") != null);
@@ -3917,7 +3917,7 @@ test "frame memory and register classification handles att and intel" {
     try testing.expectEqual(@as(i64, 1), metrics.get("calls").?.object.get("value").?.integer);
 }
 
-test "wamr jump table finder skips inline relative offsets" {
+test "zamr jump table finder skips inline relative offsets" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -3962,7 +3962,7 @@ test "wamr jump table finder skips inline relative offsets" {
         0x90,
         0xC3,
     };
-    const tables = try findWamrJumpTables(allocator, &code);
+    const tables = try findZamrJumpTables(allocator, &code);
     try testing.expectEqual(@as(usize, 1), tables.len);
     try testing.expectEqual(@as(usize, 28), tables[0].start);
     try testing.expectEqual(@as(usize, 36), tables[0].end);
@@ -3992,9 +3992,9 @@ test "incomplete frame origin coverage marks frame dynamic metrics unavailable" 
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
     const cap_doc = try buildSyntheticCaptureDoc(allocator, io, dir, .{ .unknown_frame_samples = 10 });
-    const wamr_dyn = cap_doc.get("engines").?.object.get("wamr").?.object.get("dynamic_metrics").?.object;
-    try testing.expectEqualStrings("unavailable", wamr_dyn.get("frame_loads").?.object.get("status").?.string);
-    try testing.expectEqualStrings("unavailable", wamr_dyn.get("frame_stores").?.object.get("status").?.string);
+    const zamr_dyn = cap_doc.get("engines").?.object.get("zamr").?.object.get("dynamic_metrics").?.object;
+    try testing.expectEqualStrings("unavailable", zamr_dyn.get("frame_loads").?.object.get("status").?.string);
+    try testing.expectEqualStrings("unavailable", zamr_dyn.get("frame_stores").?.object.get("status").?.string);
     const report = try compareCapture(allocator, cap_doc, 10.0, 2);
     try testing.expectEqualStrings("no-lever-clears-gate", report.get("recommendation").?.object.get("status").?.string);
 }
@@ -4008,9 +4008,9 @@ test "unclassified frame load samples invalidate frame dynamic metrics" {
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
     const cap_doc = try buildSyntheticCaptureDoc(allocator, io, dir, .{ .unclassified_frame_load_samples = 5 });
-    const wamr_dyn = cap_doc.get("engines").?.object.get("wamr").?.object.get("dynamic_metrics").?.object;
-    try testing.expectEqualStrings("unavailable", wamr_dyn.get("frame_loads").?.object.get("status").?.string);
-    try testing.expectEqualStrings("measured", wamr_dyn.get("frame_stores").?.object.get("status").?.string);
+    const zamr_dyn = cap_doc.get("engines").?.object.get("zamr").?.object.get("dynamic_metrics").?.object;
+    try testing.expectEqualStrings("unavailable", zamr_dyn.get("frame_loads").?.object.get("status").?.string);
+    try testing.expectEqualStrings("measured", zamr_dyn.get("frame_stores").?.object.get("status").?.string);
 }
 
 test "mismatched function identity is rejected" {

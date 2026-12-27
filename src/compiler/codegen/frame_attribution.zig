@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const schema_name = "wamr-aot-frame-attribution";
+pub const schema_name = "zamr-aot-frame-attribution";
 pub const legacy_x86_format_version: u32 = 1;
 pub const format_version: u32 = 2;
 
@@ -318,7 +318,7 @@ test "frame attribution JSON keeps signed offsets and null identities" {
 
     const json = try serializeAlloc(allocator, report);
     defer allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"schema\": \"wamr-aot-frame-attribution\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"schema\": \"zamr-aot-frame-attribution\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"frame_offset\": -560") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"vreg\": null") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"vreg_ambiguous\": false") != null);

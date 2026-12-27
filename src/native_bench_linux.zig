@@ -136,7 +136,7 @@ fn allocationDiagnostic(io: std.Io, counter: *const allocations.Counter, stage: 
     var buffer: [512]u8 = undefined;
     var output = std.Io.File.stderr().writer(io, &buffer);
     try output.interface.print(
-        "WAMR_NATIVE_ALLOCATOR stage={s} method=caller-requested-bytes live={d} peak={d}\n",
+        "ZAMR_NATIVE_ALLOCATOR stage={s} method=caller-requested-bytes live={d} peak={d}\n",
         .{ stage, counter.live, counter.peak },
     );
     try output.interface.flush();
@@ -152,7 +152,7 @@ fn diagnostics(io: std.Io, phase: []const u8, index: usize, invocation: runner.I
 fn resetDiagnostic(io: std.Io, event: runner.Reset, ordinal: usize) !void {
     var buffer: [2048]u8 = undefined;
     var output = std.Io.File.stderr().writer(io, &buffer);
-    try output.interface.writeAll("WAMR_NATIVE_RESET=");
+    try output.interface.writeAll("ZAMR_NATIVE_RESET=");
     try std.json.Stringify.value(.{
         .before_invocation = ordinal,
         .outcome = @tagName(event.outcome),
@@ -201,7 +201,7 @@ fn check(init: std.process.Init, args: []const []const u8) !void {
     var phases = json.object(a);
     var good = true;
     {
-        const session = try runner.Session.create(caller_allocator, pages.platform(), bytes, argv, &.{"WAMR_NATIVE_CHECK=1"}, try linux.wasiClock());
+        const session = try runner.Session.create(caller_allocator, pages.platform(), bytes, argv, &.{"ZAMR_NATIVE_CHECK=1"}, try linux.wasiClock());
         defer session.deinit();
         try allocationDiagnostic(init.io, &counter, "after_instantiation");
         try set(a, &phases, "compile_ticks", @as(?u64, null));
@@ -264,7 +264,7 @@ fn check(init: std.process.Init, args: []const []const u8) !void {
     }
     try json.put(a, &phases, "steady_state_ticks", steady_ticks);
     var result = json.object(a);
-    try set(a, &result, "kind", "wamr-native-correctness-check");
+    try set(a, &result, "kind", "zamr-native-correctness-check");
     try set(a, &result, "qualification", "correctness-only-not-performance");
     try set(a, &result, "reset_semantics", "same-instance-full-snapshot-reset");
     try set(a, &result, "execution_lifecycle", runner.execution_lifecycle);
@@ -278,7 +278,7 @@ fn check(init: std.process.Init, args: []const []const u8) !void {
     try json.put(a, &result, "invocations", records);
     try json.put(a, &result, "phases", phases);
     try json.put(a, &result, "memory_samples", samples);
-    try emit(init.io, a, "WAMR_NATIVE_CHECK_RESULT=", result);
+    try emit(init.io, a, "ZAMR_NATIVE_CHECK_RESULT=", result);
     if (pages.reserved() != 0 or counter.live != 0) return error.ResourceLeak;
     if (!good) return error.GuestFailed;
 }
@@ -509,8 +509,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--check")) return check(init, args);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--deployment")) return measure(init, args[2]);
     std.debug.print(
-        \\usage: wamr-native-bench --check FILE.cwasm ITERATIONS REPEATS WORKLOAD [FAULT]
-        \\       wamr-native-bench --deployment DEPLOYMENT.json
+        \\usage: zamr-native-bench --check FILE.cwasm ITERATIONS REPEATS WORKLOAD [FAULT]
+        \\       zamr-native-bench --deployment DEPLOYMENT.json
         \\--check is correctness-only, including on QEMU; it is never benchmark evidence.
         \\
     , .{});

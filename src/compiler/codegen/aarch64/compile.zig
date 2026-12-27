@@ -666,17 +666,17 @@ pub const CompileOptions = struct {
     /// sub-phase breakdown — the #778 bottleneck is the x86_64 host path).
     codegen_timing: passes.CodegenTimingOptions = .{},
     /// #808 Lever 1: per-function spill-cost diagnostics. Off unless
-    /// `WAMR_AOT_SPILL_METRIC` is set. Combines the scalar (X) and v128 (V)
+    /// `ZAMR_AOT_SPILL_METRIC` is set. Combines the scalar (X) and v128 (V)
     /// allocations into one per-function report.
     spill_metric: passes.SpillMetricOptions = .{},
     /// Compile-only snapshots of scalar linear scan for module 0 / local
     /// function 10 (CoreMark #985); never changes allocation decisions.
     allocator_trace_func10: bool = false,
     /// Versioned machine-readable AArch64 frame-origin metadata. Off unless
-    /// `WAMR_AOT_FRAME_ATTRIBUTION=<output-prefix>` is set.
+    /// `ZAMR_AOT_FRAME_ATTRIBUTION=<output-prefix>` is set.
     frame_attribution: passes.FrameAttributionOptions = .{},
     /// Component core/module index, used only to match the
-    /// `WAMR_AOT_CODEGEN_TIMING_MODULE` filter.
+    /// `ZAMR_AOT_CODEGEN_TIMING_MODULE` filter.
     module_idx: u32 = 0,
     /// #862 lazy-JIT spike: indexed by LOCAL function index (same
     /// indexing as `ir_module.functions.items`). When
@@ -792,7 +792,7 @@ pub const FuncCompileCtx = struct {
     current_kills: []const ir.VReg = &.{},
     options: CompileOptions = .{},
     /// #781: optional per-function sub-phase stopwatch. Non-null only when
-    /// `WAMR_AOT_CODEGEN_TIMING` is live for this module; `compileFunctionImpl`
+    /// `ZAMR_AOT_CODEGEN_TIMING` is live for this module; `compileFunctionImpl`
     /// threads its scheduling / range-split / prepass / liveness / regalloc /
     /// coalesce / post-emit-coalesce spans into it. Null is the normal
     /// (untimed) path — a hard no-op.
@@ -800,7 +800,7 @@ pub const FuncCompileCtx = struct {
     frame_attribution_ctx: ?FrameAttributionCtx = null,
     frame_attribution_out: ?*?PendingFrameAttribution = null,
     /// #808 Lever 1: local function index, used to label the spill-metric
-    /// line and to match the `WAMR_AOT_SPILL_METRIC_FUNC` filter. Defaults
+    /// line and to match the `ZAMR_AOT_SPILL_METRIC_FUNC` filter. Defaults
     /// to 0 on the single-function `compileFunctionWithOptions` entry.
     /// #808: fall-through elision support. `block_rep[block_pos[b]]` gives the
     /// block id whose address block `b` resolves to after empty single-`br`
@@ -20552,7 +20552,7 @@ test "#781 aarch64 Aarch64FuncTimer accumulates each phase independently" {
 }
 
 test "#781 aarch64 codegen timing is byte-identical to the untimed path" {
-    // Enabling WAMR_AOT_CODEGEN_TIMING is instrumentation only: it must not
+    // Enabling ZAMR_AOT_CODEGEN_TIMING is instrumentation only: it must not
     // perturb the generated code, offsets, or cache stats.
     const allocator = std.testing.allocator;
     var m_plain = try buildTwoFnAddModuleAarch64(allocator);

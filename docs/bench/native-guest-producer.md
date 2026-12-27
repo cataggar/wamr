@@ -1,6 +1,6 @@
 # Freestanding native AOT guest producer
 
-The `unikraft-aot` profile exports **`@import("wamr-aot").benchmark`** and
+The `unikraft-aot` profile exports **`@import("zamr-aot").benchmark`** and
 **`.runner`**, in addition to its existing `.aot` API. This is a reusable Zig
 integration boundary for #1045/#1046, not an Unikraft application or qualified
 image. Actual native pages, clocks, transport, image assembly and deployment
@@ -24,7 +24,7 @@ zig build test-native-bench-unit -Doptimize=safe -j2
 Session setup/invocation/reset, all error paths and streaming evidence in an
 `x86_64-freestanding-none` PIE ELF. Native modules, including the installed
 archive and shared WASI/producer modules, explicitly use PIC for the EFI final
-link. The default install also links the actual `libwamr-aot.a` into a separate
+link. The default install also links the actual `libzamr-aot.a` into a separate
 PIE consumer, alongside the complete C API and producer audits. This catches
 non-PIC archive relocations that an executable-only recompile could conceal.
 The installed archive explicitly excludes bundled Zig `compiler_rt`; the final
@@ -34,18 +34,18 @@ strong `memcpy`/`memset`/`memmove` helpers. In the EFI integration this is the
 the runtime archive. Standalone audits resolve their own final-link intrinsics.
 Audit ELFs are not bootable or executable as applications; they do not link libc
 or resolve hosted syscalls.
-The compiler remains external; building this profile never constructs `wamrc`.
+The compiler remains external; building this profile never constructs `zamrc`.
 
-Downstream, use the existing `wamr-aot` dependency module:
+Downstream, use the existing `zamr-aot` dependency module:
 
 ```zig
-const native = @import("wamr-aot");
+const native = @import("zamr-aot");
 const bench = native.benchmark;
 // native.aot == bench.aot == native.runner.aot
 // bench.wasi is the same minimal-wasi module used by the native import adapter.
 ```
 
-Add `dependency.module("wamr-aot")` to the application's imports using the native
+Add `dependency.module("zamr-aot")` to the application's imports using the native
 profile/target. Do **not** separately import copies of `src/api/aot.zig`,
 `native_runner.zig` or WASI files into another module: that creates distinct Zig
 types. No Linux source or duplicated Platform/Context declarations are needed.
@@ -146,7 +146,7 @@ embedded back into the image it hashes. No `.text`-only hash, fabricated receipt
 request echo, source ref alone or unrelated runtime artifact is sufficient.
 
 `Deployment.qualification` defaults to `correctness_only`, which emits
-`WAMR_NATIVE_CHECK_RESULT=`. The host measurement importer rejects that prefix.
+`ZAMR_NATIVE_CHECK_RESULT=`. The host measurement importer rejects that prefix.
 It carries the v2-shaped payload solely for software validation, not a newly
 accepted measurement evidence kind. Set `independently_qualified_hardware` only
 when the downstream integrator has genuine reviewed image/boot/hardware evidence;

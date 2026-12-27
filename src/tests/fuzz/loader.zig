@@ -6,7 +6,7 @@
 //! input at `<crashes>/in-flight.wasm` when the process aborts.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const common = @import("common.zig");
 
 /// Run the loader once over `input`. Shared between the CLI corpus
@@ -16,7 +16,7 @@ pub fn runOnce(allocator: std.mem.Allocator, input: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    if (wamr.loader.load(input, arena.allocator())) |_| {
+    if (zamr.loader.load(input, arena.allocator())) |_| {
         // Valid module — fine.
     } else |_| {
         // Typed error — fine.

@@ -27,11 +27,11 @@ fn timeout(env: *const std.process.Environ.Map, name: []const u8, fallback_ms: u
 }
 
 pub fn timeouts(env: *const std.process.Environ.Map, adapter: runtime.Runtime) !Timeouts {
-    const wait = if (adapter == .wamr) try timeout(env, "WAMR_TESTSUITE_TIMEOUT", 5000) else 5000;
+    const wait = if (adapter == .zamr) try timeout(env, "ZAMR_TESTSUITE_TIMEOUT", 5000) else 5000;
     return .{
         .wait_ms = wait,
-        .operation_ms = try timeout(env, "WAMR_TESTSUITE_OP_TIMEOUT", wait),
-        .compile_ms = if (adapter == .wamr) try timeout(env, "WAMR_COMPILE_TIMEOUT", 600_000) else 600_000,
+        .operation_ms = try timeout(env, "ZAMR_TESTSUITE_OP_TIMEOUT", wait),
+        .compile_ms = if (adapter == .zamr) try timeout(env, "ZAMR_COMPILE_TIMEOUT", 600_000) else 600_000,
     };
 }
 
@@ -123,10 +123,10 @@ pub fn freeCommand(allocator: Allocator, tokens: [][]u8) void {
 test "adapter commands honor shlex quoting, escapes, and empty arguments" {
     const allocator = std.testing.allocator;
     if (@import("builtin").os.tag == .windows) {
-        const actual = try splitCommand(allocator, ".\\zig-out\\bin\\wamr.exe \"C:\\a b\\x\" 'y'");
+        const actual = try splitCommand(allocator, ".\\zig-out\\bin\\zamr.exe \"C:\\a b\\x\" 'y'");
         defer freeCommand(allocator, actual);
         try std.testing.expectEqual(3, actual.len);
-        try std.testing.expectEqualStrings(".\\zig-out\\bin\\wamr.exe", actual[0]);
+        try std.testing.expectEqualStrings(".\\zig-out\\bin\\zamr.exe", actual[0]);
         try std.testing.expectEqualStrings("C:\\a b\\x", actual[1]);
         try std.testing.expectEqualStrings("y", actual[2]);
         return;
@@ -135,7 +135,7 @@ test "adapter commands honor shlex quoting, escapes, and empty arguments" {
         .{ .source = " x\\ y \"hi there\" 'x'\"y\" #literal", .expected = &.{ "x y", "hi there", "xy", "#literal" } },
         .{ .source = "\"a\\$b\" \"a\\\\b\" a\\\nb ''\"\"", .expected = &.{ "a\\$b", "a\\b", "a\nb", "" } },
         .{ .source = "\t \n", .expected = &.{} },
-        .{ .source = "'/path with spaces/wamr' --flag=\"two words\"", .expected = &.{ "/path with spaces/wamr", "--flag=two words" } },
+        .{ .source = "'/path with spaces/zamr' --flag=\"two words\"", .expected = &.{ "/path with spaces/zamr", "--flag=two words" } },
     };
     for (cases) |case| {
         const actual = try splitCommand(allocator, case.source);
@@ -152,13 +152,13 @@ test "adapter commands honor shlex quoting, escapes, and empty arguments" {
 test "timeouts honor adapter defaults and independent overrides" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    try std.testing.expectEqualDeep(Timeouts{ .wait_ms = 5000, .operation_ms = 5000, .compile_ms = 600_000 }, try timeouts(&environment, .wamr));
-    try environment.put("WAMR_TESTSUITE_TIMEOUT", "2.5");
-    try environment.put("WAMR_TESTSUITE_OP_TIMEOUT", "0.0011");
-    try environment.put("WAMR_COMPILE_TIMEOUT", "120");
-    try std.testing.expectEqualDeep(Timeouts{ .wait_ms = 2500, .operation_ms = 2, .compile_ms = 120_000 }, try timeouts(&environment, .wamr));
+    try std.testing.expectEqualDeep(Timeouts{ .wait_ms = 5000, .operation_ms = 5000, .compile_ms = 600_000 }, try timeouts(&environment, .zamr));
+    try environment.put("ZAMR_TESTSUITE_TIMEOUT", "2.5");
+    try environment.put("ZAMR_TESTSUITE_OP_TIMEOUT", "0.0011");
+    try environment.put("ZAMR_COMPILE_TIMEOUT", "120");
+    try std.testing.expectEqualDeep(Timeouts{ .wait_ms = 2500, .operation_ms = 2, .compile_ms = 120_000 }, try timeouts(&environment, .zamr));
     try std.testing.expectEqualDeep(Timeouts{ .wait_ms = 5000, .operation_ms = 2, .compile_ms = 600_000 }, try timeouts(&environment, .wasmtime));
     try std.testing.expectEqual(@as(?u32, null), try parseTimeout("0"));
-    try environment.put("WAMR_COMPILE_TIMEOUT", "1e100");
-    try std.testing.expectError(error.TimeoutOutOfRange, timeouts(&environment, .wamr));
+    try environment.put("ZAMR_COMPILE_TIMEOUT", "1e100");
+    try std.testing.expectError(error.TimeoutOutOfRange, timeouts(&environment, .zamr));
 }

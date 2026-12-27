@@ -9,16 +9,16 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 const aot_harness = @import("aot_harness.zig");
 const wast_runner = @import("wast_runner.zig");
 const spec_json_runner = @import("spec_json_runner.zig");
 const trap_order = @import("trap_order_test.zig");
 
-const aot_runtime = wamr.aot_runtime;
-const ir = wamr.ir;
-const Value = wamr.types.Value;
+const aot_runtime = zamr.aot_runtime;
+const ir = zamr.ir;
+const Value = zamr.types.Value;
 const allocator = std.testing.allocator;
 
 const Config = enum {
@@ -341,7 +341,7 @@ test "exception ops: try_table with every clause kind" {
 
 test "exception ops: baseline tier falls back per function and callers still promote" {
     if (comptime builtin.cpu.arch != .x86_64) return error.SkipZigTest;
-    const jit_tiering = wamr.component_jit_tiering;
+    const jit_tiering = zamr.component_jit_tiering;
     const wasm = try compileText(
         \\(module
         \\  (tag $t (param i32))
@@ -363,7 +363,7 @@ test "exception ops: baseline tier falls back per function and callers still pro
     {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const parsed = try wamr.loader.load(wasm, arena.allocator());
+        const parsed = try zamr.loader.load(wasm, arena.allocator());
         for ([_]jit_tiering.JitTier{ .baseline, .tiered }) |tier| {
             var compiled = try jit_tiering.compileModuleBaseline(allocator, &parsed, .{ .jit_tier = tier });
             defer compiled.deinit(allocator);
@@ -371,10 +371,10 @@ test "exception ops: baseline tier falls back per function and callers still pro
         }
     }
 
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(allocator, wasm, .{ .jit_tier = .tiered });
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(allocator, wasm, .{ .jit_tier = .tiered });
     defer allocator.free(cwasm);
-    var module = try wamr.aot_loader.load(cwasm, allocator);
-    defer wamr.aot_loader.unload(&module, allocator);
+    var module = try zamr.aot_loader.load(cwasm, allocator);
+    defer zamr.aot_loader.unload(&module, allocator);
     const inst = try aot_runtime.instantiate(&module, allocator);
     defer aot_runtime.destroy(inst);
     try aot_runtime.mapCodeExecutable(inst);
@@ -444,9 +444,9 @@ test "exception ops: the interpreter takes tags of up to sixteen parameters" {
         defer allocator.free(wasm);
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const module = try wamr.loader.load(wasm, arena.allocator());
-        if (wamr.instance.instantiate(&module, allocator)) |inst| {
-            defer wamr.instance.destroy(inst);
+        const module = try zamr.loader.load(wasm, arena.allocator());
+        if (zamr.instance.instantiate(&module, allocator)) |inst| {
+            defer zamr.instance.destroy(inst);
             try std.testing.expect(accepted);
         } else |err| {
             try std.testing.expect(!accepted);
@@ -456,7 +456,7 @@ test "exception ops: the interpreter takes tags of up to sixteen parameters" {
 }
 
 test "codegen rejects a block without a terminator" {
-    inline for (.{ wamr.x86_64_compile, wamr.aarch64_compile }) |backend| {
+    inline for (.{ zamr.x86_64_compile, zamr.aarch64_compile }) |backend| {
         for ([_]bool{ true, false }) |terminated| {
             var module = ir.IrModule.init(allocator);
             defer module.deinit();

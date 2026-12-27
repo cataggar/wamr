@@ -8,7 +8,7 @@ pub const SUPPORTED_AOT_VERSIONS = [_]u32{ 9, 10, 11, 12, 13, AOT_VERSION };
 pub const SEC_TARGET_INFO: u32 = 0;
 pub const SEC_TEXT: u32 = 2;
 pub const SEC_FUNCTION: u32 = 3;
-pub const FRAME_SCHEMA = "wamr-aot-frame-attribution";
+pub const FRAME_SCHEMA = "zamr-aot-frame-attribution";
 pub const FRAME_SCHEMA_VERSION: i64 = 2;
 pub const SUPPORTED_FRAME_SCHEMA_VERSIONS = [_]i64{ 1, FRAME_SCHEMA_VERSION };
 
@@ -2665,7 +2665,7 @@ pub fn loadFrameMetadataFromJson(
     }
     if (emitted_loads != metric.spill_ld or emitted_stores != metric.spill_st) {
         return fail(
-            "{s}: allocator access reconciliation failed: emitted ld/st={d}/{d}, WAMR_AOT_SPILL_METRIC={d}/{d}",
+            "{s}: allocator access reconciliation failed: emitted ld/st={d}/{d}, ZAMR_AOT_SPILL_METRIC={d}/{d}",
             .{ path, emitted_loads, emitted_stores, metric.spill_ld, metric.spill_st },
         );
     }
@@ -3560,7 +3560,7 @@ pub fn printFrameSummary(allocator: Allocator, writer: *std.Io.Writer, summary: 
         },
     );
     try writer.print(
-        "  reconciliation: emitted allocator ld/st={d}/{d} == WAMR_AOT_SPILL_METRIC {d}/{d} (match)\n",
+        "  reconciliation: emitted allocator ld/st={d}/{d} == ZAMR_AOT_SPILL_METRIC {d}/{d} (match)\n",
         .{
             rec.emitted_allocator_loads,
             rec.emitted_allocator_stores,
@@ -3664,7 +3664,7 @@ pub fn runCli(allocator: Allocator, io: std.Io, args: []const []const u8, stdout
     var authoritative = false;
     var frame_metadata_opt: ?[]const u8 = null;
     var validate_frame_metadata = false;
-    var wamrc_smoke_opt: ?[]const u8 = null;
+    var zamrc_smoke_opt: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -3735,19 +3735,19 @@ pub fn runCli(allocator: Allocator, io: std.Io, args: []const []const u8, stdout
             frame_metadata_opt = arg["--frame-metadata=".len..];
         } else if (std.mem.eql(u8, arg, "--validate-frame-metadata")) {
             validate_frame_metadata = true;
-        } else if (std.mem.eql(u8, arg, "--wamrc")) {
-            if (i + 1 >= args.len) return fail("--wamrc requires a path", .{});
+        } else if (std.mem.eql(u8, arg, "--zamrc")) {
+            if (i + 1 >= args.len) return fail("--zamrc requires a path", .{});
             i += 1;
-            wamrc_smoke_opt = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--wamrc=")) {
-            wamrc_smoke_opt = arg["--wamrc=".len..];
+            zamrc_smoke_opt = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--zamrc=")) {
+            zamrc_smoke_opt = arg["--zamrc=".len..];
         } else {
             return fail("unrecognized argument: {s}", .{arg});
         }
     }
 
-    if (wamrc_smoke_opt) |wamrc_path| {
-        return runCompilerSmokeTests(allocator, io, wamrc_path);
+    if (zamrc_smoke_opt) |zamrc_path| {
+        return runCompilerSmokeTests(allocator, io, zamrc_path);
     }
 
     const cwasm = cwasm_opt orelse return fail("--cwasm is required", .{});
@@ -4211,8 +4211,8 @@ fn parseSpillLdSt(stderr: []const u8) ?struct { ld: i64, st: i64 } {
     return null;
 }
 
-pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, wamrc_raw: []const u8) AttributionError!void {
-    const wamrc = try resolveRealOrGivenPath(allocator, io, wamrc_raw);
+pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, zamrc_raw: []const u8) AttributionError!void {
+    const zamrc = try resolveRealOrGivenPath(allocator, io, zamrc_raw);
 
     // 1. test_metric_only_scalar_fallback_preserves_native_bytes
     {
@@ -4229,7 +4229,7 @@ pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, wamrc_raw: []cons
         defer clean_env.deinit();
 
         const base_argv = [_][]const u8{
-            wamrc,
+            zamrc,
             "compile",
             "--target=aarch64",
             "--aarch64-no-xreg-alloc",
@@ -4240,19 +4240,19 @@ pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, wamrc_raw: []cons
         const base_res = std.process.run(allocator, io, .{
             .argv = &base_argv,
             .environ_map = &clean_env,
-        }) catch |err| return fail("wamrc baseline failed: {s}", .{@errorName(err)});
+        }) catch |err| return fail("zamrc baseline failed: {s}", .{@errorName(err)});
         switch (base_res.term) {
-            .exited => |c| if (c != 0) return fail("wamrc baseline exited {d}: {s}", .{ c, base_res.stderr }),
-            else => return fail("wamrc baseline abnormal exit", .{}),
+            .exited => |c| if (c != 0) return fail("zamrc baseline exited {d}: {s}", .{ c, base_res.stderr }),
+            else => return fail("zamrc baseline abnormal exit", .{}),
         }
 
         var diag_env = try buildSmokeEnv(allocator, &.{
-            .{ "WAMR_AOT_SPILL_METRIC", "1" },
-            .{ "WAMR_AOT_SPILL_METRIC_MIN_SPILLS", "0" },
+            .{ "ZAMR_AOT_SPILL_METRIC", "1" },
+            .{ "ZAMR_AOT_SPILL_METRIC_MIN_SPILLS", "0" },
         });
         defer diag_env.deinit();
         const diag_argv = [_][]const u8{
-            wamrc,
+            zamrc,
             "compile",
             "--target=aarch64",
             "--aarch64-no-xreg-alloc",
@@ -4263,10 +4263,10 @@ pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, wamrc_raw: []cons
         const diag_res = std.process.run(allocator, io, .{
             .argv = &diag_argv,
             .environ_map = &diag_env,
-        }) catch |err| return fail("wamrc diagnosed failed: {s}", .{@errorName(err)});
+        }) catch |err| return fail("zamrc diagnosed failed: {s}", .{@errorName(err)});
         switch (diag_res.term) {
-            .exited => |c| if (c != 0) return fail("wamrc diagnosed exited {d}: {s}", .{ c, diag_res.stderr }),
-            else => return fail("wamrc diagnosed abnormal exit", .{}),
+            .exited => |c| if (c != 0) return fail("zamrc diagnosed exited {d}: {s}", .{ c, diag_res.stderr }),
+            else => return fail("zamrc diagnosed abnormal exit", .{}),
         }
         if (std.mem.indexOf(u8, diag_res.stderr, "[aot-spill-metric]") == null) {
             return fail("expected [aot-spill-metric] in stderr", .{});
@@ -4296,34 +4296,34 @@ pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, wamrc_raw: []cons
         var clean_env = try buildSmokeEnv(allocator, &.{});
         defer clean_env.deinit();
         const base_argv = [_][]const u8{
-            wamrc, "compile", "--target", arch, "--cache", cache, fixture, "-o", baseline_cwasm,
+            zamrc, "compile", "--target", arch, "--cache", cache, fixture, "-o", baseline_cwasm,
         };
         const base_res = std.process.run(allocator, io, .{
             .argv = &base_argv,
             .environ_map = &clean_env,
-        }) catch |err| return fail("wamrc baseline {s} failed: {s}", .{ arch, @errorName(err) });
+        }) catch |err| return fail("zamrc baseline {s} failed: {s}", .{ arch, @errorName(err) });
         switch (base_res.term) {
-            .exited => |c| if (c != 0) return fail("wamrc baseline {s} exited {d}: {s}", .{ arch, c, base_res.stderr }),
-            else => return fail("wamrc baseline {s} abnormal exit", .{arch}),
+            .exited => |c| if (c != 0) return fail("zamrc baseline {s} exited {d}: {s}", .{ arch, c, base_res.stderr }),
+            else => return fail("zamrc baseline {s} abnormal exit", .{arch}),
         }
 
         var diag_env = try buildSmokeEnv(allocator, &.{
-            .{ "WAMR_AOT_FRAME_ATTRIBUTION", prefix },
-            .{ "WAMR_AOT_FRAME_ATTRIBUTION_FUNC", "0" },
-            .{ "WAMR_AOT_SPILL_METRIC", "1" },
-            .{ "WAMR_AOT_SPILL_METRIC_FUNC", "0" },
+            .{ "ZAMR_AOT_FRAME_ATTRIBUTION", prefix },
+            .{ "ZAMR_AOT_FRAME_ATTRIBUTION_FUNC", "0" },
+            .{ "ZAMR_AOT_SPILL_METRIC", "1" },
+            .{ "ZAMR_AOT_SPILL_METRIC_FUNC", "0" },
         });
         defer diag_env.deinit();
         const diag_argv = [_][]const u8{
-            wamrc, "compile", "--target", arch, "--cache", cache, fixture, "-o", cwasm,
+            zamrc, "compile", "--target", arch, "--cache", cache, fixture, "-o", cwasm,
         };
         const diag_res = std.process.run(allocator, io, .{
             .argv = &diag_argv,
             .environ_map = &diag_env,
-        }) catch |err| return fail("wamrc sidecar {s} failed: {s}", .{ arch, @errorName(err) });
+        }) catch |err| return fail("zamrc sidecar {s} failed: {s}", .{ arch, @errorName(err) });
         switch (diag_res.term) {
-            .exited => |c| if (c != 0) return fail("wamrc sidecar {s} exited {d}: {s}", .{ arch, c, diag_res.stderr }),
-            else => return fail("wamrc sidecar {s} abnormal exit", .{arch}),
+            .exited => |c| if (c != 0) return fail("zamrc sidecar {s} exited {d}: {s}", .{ arch, c, diag_res.stderr }),
+            else => return fail("zamrc sidecar {s} abnormal exit", .{arch}),
         }
 
         const base_bytes = std.Io.Dir.cwd().readFileAlloc(io, baseline_cwasm, allocator, .limited(16 * 1024 * 1024)) catch return fail("read baseline failed", .{});
@@ -4361,17 +4361,17 @@ pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, wamrc_raw: []cons
             return fail("spill_ld/spill_st mismatch with reconciliation", .{});
         }
 
-        const wamrc_dir = parentDirOrDot(wamrc);
-        const wamr_bin = try std.fmt.allocPrint(allocator, "{s}/wamr", .{wamrc_dir});
+        const zamrc_dir = parentDirOrDot(zamrc);
+        const zamr_bin = try std.fmt.allocPrint(allocator, "{s}/zamr", .{zamrc_dir});
         if (std.mem.eql(u8, arch, hostArchitecture())) {
-            if (std.Io.Dir.cwd().statFile(io, wamr_bin, .{})) |_| {
-                const run_argv = [_][]const u8{ wamr_bin, "run", cwasm };
+            if (std.Io.Dir.cwd().statFile(io, zamr_bin, .{})) |_| {
+                const run_argv = [_][]const u8{ zamr_bin, "run", cwasm };
                 const run_res = std.process.run(allocator, io, .{ .argv = &run_argv }) catch |err| {
-                    return fail("wamr run failed: {s}", .{@errorName(err)});
+                    return fail("zamr run failed: {s}", .{@errorName(err)});
                 };
                 switch (run_res.term) {
-                    .exited => |c| if (c != 0) return fail("wamr run exited {d}: {s}", .{ c, run_res.stderr }),
-                    else => return fail("wamr run abnormal exit", .{}),
+                    .exited => |c| if (c != 0) return fail("zamr run exited {d}: {s}", .{ c, run_res.stderr }),
+                    else => return fail("zamr run abnormal exit", .{}),
                 }
             } else |_| {}
         }
@@ -4423,29 +4423,29 @@ pub fn runCompilerSmokeTests(allocator: Allocator, io: std.Io, wamrc_raw: []cons
 
         var clean_env = try buildSmokeEnv(allocator, &.{});
         defer clean_env.deinit();
-        const base_argv = [_][]const u8{ wamrc, "compile", "--target", "aarch64", wasm, "-o", baseline };
+        const base_argv = [_][]const u8{ zamrc, "compile", "--target", "aarch64", wasm, "-o", baseline };
         const base_res = std.process.run(allocator, io, .{
             .argv = &base_argv,
             .environ_map = &clean_env,
-        }) catch |err| return fail("wamrc tail baseline failed: {s}", .{@errorName(err)});
+        }) catch |err| return fail("zamrc tail baseline failed: {s}", .{@errorName(err)});
         switch (base_res.term) {
-            .exited => |c| if (c != 0) return fail("wamrc tail baseline exited {d}: {s}", .{ c, base_res.stderr }),
-            else => return fail("wamrc tail baseline abnormal exit", .{}),
+            .exited => |c| if (c != 0) return fail("zamrc tail baseline exited {d}: {s}", .{ c, base_res.stderr }),
+            else => return fail("zamrc tail baseline abnormal exit", .{}),
         }
 
         var diag_env = try buildSmokeEnv(allocator, &.{
-            .{ "WAMR_AOT_FRAME_ATTRIBUTION", prefix },
-            .{ "WAMR_AOT_FRAME_ATTRIBUTION_FUNC", "1" },
+            .{ "ZAMR_AOT_FRAME_ATTRIBUTION", prefix },
+            .{ "ZAMR_AOT_FRAME_ATTRIBUTION_FUNC", "1" },
         });
         defer diag_env.deinit();
-        const diag_argv = [_][]const u8{ wamrc, "compile", "--target", "aarch64", wasm, "-o", diagnosed };
+        const diag_argv = [_][]const u8{ zamrc, "compile", "--target", "aarch64", wasm, "-o", diagnosed };
         const diag_res = std.process.run(allocator, io, .{
             .argv = &diag_argv,
             .environ_map = &diag_env,
-        }) catch |err| return fail("wamrc tail diagnosed failed: {s}", .{@errorName(err)});
+        }) catch |err| return fail("zamrc tail diagnosed failed: {s}", .{@errorName(err)});
         switch (diag_res.term) {
-            .exited => |c| if (c != 0) return fail("wamrc tail diagnosed exited {d}: {s}", .{ c, diag_res.stderr }),
-            else => return fail("wamrc tail diagnosed abnormal exit", .{}),
+            .exited => |c| if (c != 0) return fail("zamrc tail diagnosed exited {d}: {s}", .{ c, diag_res.stderr }),
+            else => return fail("zamrc tail diagnosed abnormal exit", .{}),
         }
 
         const base_bytes = std.Io.Dir.cwd().readFileAlloc(io, baseline, allocator, .limited(16 * 1024 * 1024)) catch return fail("read tail baseline failed", .{});
@@ -4574,7 +4574,7 @@ pub fn makeDefaultX86MetadataJson(allocator: Allocator, code: []const u8) ![]u8 
     return std.fmt.allocPrint(
         allocator,
         \\{{
-        \\  "schema": "wamr-aot-frame-attribution",
+        \\  "schema": "zamr-aot-frame-attribution",
         \\  "schema_version": 1,
         \\  "cwasm_aot_version": {d},
         \\  "compiler_build_id": "test",
@@ -4708,7 +4708,7 @@ pub fn makeDefaultAarch64MetadataJson(allocator: Allocator, code: []const u8) ![
     return std.fmt.allocPrint(
         allocator,
         \\{{
-        \\  "schema": "wamr-aot-frame-attribution",
+        \\  "schema": "zamr-aot-frame-attribution",
         \\  "schema_version": 2,
         \\  "cwasm_aot_version": {d},
         \\  "compiler_build_id": "test",
@@ -5370,7 +5370,7 @@ test "FrameAttributionUnitTests.test_address_counts_fall_back_to_perf_script_sel
     const script =
         \\0xffff00001000 ([JIT])
         \\0xffff00001000 ([JIT])
-        \\0xaaaa00002000 /usr/bin/wamr
+        \\0xaaaa00002000 /usr/bin/zamr
         \\
     ;
     const s_counts = try parsePerfScriptOutput(alloc, script);
@@ -5585,7 +5585,7 @@ fn makeAarch64PairMetadataJson(allocator: Allocator, mixed: bool) !struct { json
         try std.fmt.allocPrint(
             allocator,
             \\{{
-            \\  "schema": "wamr-aot-frame-attribution",
+            \\  "schema": "zamr-aot-frame-attribution",
             \\  "schema_version": 2,
             \\  "cwasm_aot_version": {d},
             \\  "compiler_build_id": "test",
@@ -5651,7 +5651,7 @@ fn makeAarch64PairMetadataJson(allocator: Allocator, mixed: bool) !struct { json
         try std.fmt.allocPrint(
             allocator,
             \\{{
-            \\  "schema": "wamr-aot-frame-attribution",
+            \\  "schema": "zamr-aot-frame-attribution",
             \\  "schema_version": 2,
             \\  "cwasm_aot_version": {d},
             \\  "compiler_build_id": "test",
@@ -5778,7 +5778,7 @@ test "FrameAttributionUnitTests.test_aarch64_materialized_frame_address_is_prove
     const json = try std.fmt.allocPrint(
         alloc,
         \\{{
-        \\  "schema": "wamr-aot-frame-attribution",
+        \\  "schema": "zamr-aot-frame-attribution",
         \\  "schema_version": 2,
         \\  "cwasm_aot_version": {d},
         \\  "compiler_build_id": "test",

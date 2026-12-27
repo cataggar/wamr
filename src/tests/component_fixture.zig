@@ -1,11 +1,11 @@
-//! A component of core modules for tests, in every mode that `wamr run` has.
+//! A component of core modules for tests, in every mode that `zamr run` has.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const aot_compile = wamr.component_aot_compile;
-const config = wamr.config;
+const aot_compile = zamr.component_aot_compile;
+const config = zamr.config;
 
 /// Without `options`, every core module runs in the interpreter.
 pub const Mode = struct { name: []const u8, options: ?aot_compile.PrecompileOptions };
@@ -19,7 +19,7 @@ pub const native_modes = [_]Mode{
     // Every loop moves into optimized code when it starts.
     .{ .name = "osr", .options = .{ .jit_tier = .tiered, .tier1_threshold = 1, .osr = .force } },
 } else [_]Mode{}) ++
-    // Like `wamr run`, which compiles components lazily on x86_64 only.
+    // Like `zamr run`, which compiles components lazily on x86_64 only.
     (if (config.lazy_jit and builtin.cpu.arch == .x86_64) [_]Mode{
         .{ .name = "lazy", .options = .{ .pass_preset = .fast, .lazy_jit = true } },
     } else [_]Mode{});
@@ -31,7 +31,7 @@ pub const all_modes = native_modes ++ (if (config.interp) [_]Mode{
 pub const Fixture = struct {
     arena: *std.heap.ArenaAllocator,
     precompiled: ?aot_compile.InMemoryPrecompiled,
-    inst: *wamr.component_instance.ComponentInstance,
+    inst: *zamr.component_instance.ComponentInstance,
 
     pub fn init(bytes: []const u8, mode: Mode) !Fixture {
         var self = try load(bytes, mode);
@@ -64,14 +64,14 @@ pub const Fixture = struct {
             .inst = undefined,
         };
         errdefer if (self.precompiled) |*p| p.deinit();
-        const component = try arena.allocator().create(wamr.component_types.Component);
-        component.* = try wamr.component_loader.load(bytes, arena.allocator());
-        var options: wamr.component_core_backend.Options = .{};
+        const component = try arena.allocator().create(zamr.component_types.Component);
+        component.* = try zamr.component_loader.load(bytes, arena.allocator());
+        var options: zamr.component_core_backend.Options = .{};
         if (self.precompiled) |*p| {
             options = p.instantiationOptions();
             options.aot_only = aot_only;
         }
-        self.inst = try wamr.component_instance.instantiateWithOptions(component, gpa, options);
+        self.inst = try zamr.component_instance.instantiateWithOptions(component, gpa, options);
         return self;
     }
 
@@ -84,8 +84,8 @@ pub const Fixture = struct {
 
     /// Call an export without parameters that returns a u32.
     pub fn call(self: *Fixture, name: []const u8) !u32 {
-        var results: [1]wamr.canonical_abi.InterfaceValue = undefined;
-        try wamr.component_executor.callComponentFunc(self.inst, name, &.{}, &results, std.testing.allocator);
+        var results: [1]zamr.canonical_abi.InterfaceValue = undefined;
+        try zamr.component_executor.callComponentFunc(self.inst, name, &.{}, &results, std.testing.allocator);
         return results[0].u32;
     }
 };

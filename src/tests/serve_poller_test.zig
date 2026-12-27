@@ -1,10 +1,10 @@
-//! `wamr serve`'s poller with real sockets and a worker that answers every head.
+//! `zamr serve`'s poller with real sockets and a worker that answers every head.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
-const http_poller = wamr.http_poller;
-const net_io = wamr.net_io;
+const zamr = @import("zamr");
+const http_poller = zamr.http_poller;
+const net_io = zamr.net_io;
 
 const testing = std.testing;
 const io = std.Io.Threaded.global_single_threaded.io();

@@ -15,8 +15,8 @@ Produces `zig-out/examples/zig-hello.wasm`.
 ## Run
 
 ```sh
-# wamr
-wamrc run zig-out/examples/zig-hello.wasm
+# zamr
+zamrc run zig-out/examples/zig-hello.wasm
 
 # wasmtime
 wasmtime run -S cli-exit-with-code zig-out/examples/zig-hello.wasm

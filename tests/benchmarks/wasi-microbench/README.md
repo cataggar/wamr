@@ -3,7 +3,7 @@
 CoreMark-aware micro-bench parallel to the existing `coremark` +
 `coldstart` benches. Drives `executor.dispatchCanonBuiltin` →
 `AsyncStream` → host_driver across four hot Preview-3 host paths so
-WAMR-side performance regressions surface in CI before they land in a
+Zamr-side performance regressions surface in CI before they land in a
 release.
 
 ## Scenarios

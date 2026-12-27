@@ -31,11 +31,11 @@ pub const JitTier = enum {
 };
 
 pub fn jitTierFromEnv(env: *const std.process.Environ.Map) JitTier {
-    if (env.get("WAMR_JIT_FULL_OPT")) |v| {
+    if (env.get("ZAMR_JIT_FULL_OPT")) |v| {
         const on = !(v.len == 0 or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false"));
         if (on) return .ssa;
     }
-    if (env.get("WAMR_JIT_TIER")) |v| {
+    if (env.get("ZAMR_JIT_TIER")) |v| {
         if (std.mem.eql(u8, v, "ssa")) return .ssa;
         if (std.mem.eql(u8, v, "baseline")) {
             return if (comptime builtin.cpu.arch == .x86_64) .baseline else .ssa;
@@ -48,7 +48,7 @@ pub fn jitTierFromEnv(env: *const std.process.Environ.Map) JitTier {
 }
 
 pub fn tier1ThresholdFromEnv(env: *const std.process.Environ.Map) i32 {
-    const raw = env.get("WAMR_JIT_TIER1_THRESHOLD") orelse return 64;
+    const raw = env.get("ZAMR_JIT_TIER1_THRESHOLD") orelse return 64;
     const parsed = std.fmt.parseInt(i32, raw, 10) catch return 64;
     return if (parsed > 0) parsed else 64;
 }
@@ -60,13 +60,13 @@ pub const OsrMode = @import("../runtime/aot/osr.zig").Mode;
 /// The variable is read more than once per run; report a bad value only once.
 var warned_osr_value: std.atomic.Value(bool) = .init(false);
 
-/// `WAMR_JIT_OSR`: `on` / `1` / `true` and `off` / `0` / `false` turn on-stack
+/// `ZAMR_JIT_OSR`: `on` / `1` / `true` and `off` / `0` / `false` turn on-stack
 /// replacement on and off (default on). An empty value means off, as for
-/// `WAMR_JIT_FULL_OPT`. `force` makes every eligible activation transfer
+/// `ZAMR_JIT_FULL_OPT`. `force` makes every eligible activation transfer
 /// deterministically (testing aid). See docs/design/jit-osr.md.
 pub fn osrModeFromEnv(env: *const std.process.Environ.Map) OsrMode {
     const default: OsrMode = .on;
-    const raw = env.get("WAMR_JIT_OSR") orelse return default;
+    const raw = env.get("ZAMR_JIT_OSR") orelse return default;
     const settings = [_]struct { []const u8, OsrMode }{
         .{ "on", .on },   .{ "1", .on },        .{ "true", .on },
         .{ "off", .off }, .{ "0", .off },       .{ "false", .off },
@@ -76,7 +76,7 @@ pub fn osrModeFromEnv(env: *const std.process.Environ.Map) OsrMode {
         if (std.ascii.eqlIgnoreCase(raw, setting[0])) return setting[1];
     }
     if (!warned_osr_value.swap(true, .monotonic)) {
-        std.log.warn("WAMR_JIT_OSR='{s}' is not one of on|off|1|0|true|false|force; using the default ({t})", .{ raw, default });
+        std.log.warn("ZAMR_JIT_OSR='{s}' is not one of on|off|1|0|true|false|force; using the default ({t})", .{ raw, default });
     }
     return default;
 }
@@ -516,7 +516,7 @@ pub const TieringAttachOptions = struct {
     /// them. Most runs are over before the background compiler looks at them.
     borrow_wasm_bytes: bool = false,
     /// Optional non-arena backing allocator for per-job Tier-0/Tier-1 compile
-    /// scratch arenas (prevents long-lived component arenas in `wamr serve`
+    /// scratch arenas (prevents long-lived component arenas in `zamr serve`
     /// from retaining temporary IR/pass memory across promotions). Defaults to
     /// the `allocator` parameter when null.
     scratch_allocator: ?std.mem.Allocator = null,

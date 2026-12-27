@@ -2,12 +2,12 @@
 //! reduced from random-program differential runs against the interpreter.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 
-const aot_loader = wamr.aot_loader;
-const aot_runtime = wamr.aot_runtime;
-const types = wamr.types;
+const aot_loader = zamr.aot_loader;
+const aot_runtime = zamr.aot_runtime;
+const types = zamr.types;
 
 const supported = switch (@import("builtin").cpu.arch) {
     .x86_64, .aarch64 => true,
@@ -23,7 +23,7 @@ fn expectRun(comptime wat: []const u8, args: []const i64, expected: []const i64)
     defer parsed.deinit();
     const wasm = try zabt.binary.writer.writeModule(gpa, &parsed);
     defer gpa.free(wasm);
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(gpa, wasm, .{ .jit_tier = .ssa, .pass_preset = .full });
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(gpa, wasm, .{ .jit_tier = .ssa, .pass_preset = .full });
     defer gpa.free(cwasm);
     var module = try aot_loader.load(cwasm, gpa);
     defer aot_loader.unload(&module, gpa);

@@ -7,12 +7,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const wamr = @import("wamr");
-const loader_mod = wamr.loader;
-const instance_mod = wamr.instance;
-const interp = wamr.interp;
-const ExecEnv = wamr.exec_env.ExecEnv;
-const aot_runtime = wamr.aot_runtime;
+const zamr = @import("zamr");
+const loader_mod = zamr.loader;
+const instance_mod = zamr.instance;
+const interp = zamr.interp;
+const ExecEnv = zamr.exec_env.ExecEnv;
+const aot_runtime = zamr.aot_runtime;
 const aot_harness = @import("aot_harness.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1210,7 +1210,7 @@ fn elapsedSince(start: u64) u64 {
 }
 
 fn nowNs() u64 {
-    return wamr.platform.timeGetBootUs() * std.time.ns_per_us;
+    return zamr.platform.timeGetBootUs() * std.time.ns_per_us;
 }
 
 fn runInterpMany(allocator: Allocator, wasm: []const u8, name: []const u8, iterations: u32) !RunResult {

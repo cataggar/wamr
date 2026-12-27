@@ -1,4 +1,4 @@
-//! Opt-in SIMD-128 (v128) benchmark using Zig @Vector to track cataggar/wamr#1143.
+//! Opt-in SIMD-128 (v128) benchmark using Zig @Vector to track wazig-dev/zamr#1143.
 //! Uses exact integer-valued f32 lanes alongside u32 and u8 vectors so checksums
 //! are bit-identical across x86_64 and AArch64 runtimes.
 const guest = @import("guest.zig");

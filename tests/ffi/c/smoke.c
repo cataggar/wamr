@@ -1,11 +1,11 @@
 /*
- * Standard wasm-c-api (include/wasm.h + include/wasi.h + include/wamr_ext.h)
- * C11 FFI smoke test against libwamr.a.
+ * Standard wasm-c-api (include/wasm.h + include/wasi.h + include/zamr_ext.h)
+ * C11 FFI smoke test against libzamr.a.
  */
 
 #include "wasm.h"
 #include "wasi.h"
-#include "wamr_ext.h"
+#include "zamr_ext.h"
 
 #include <assert.h>
 #include <math.h>
@@ -264,32 +264,32 @@ static int test_arith_and_module_ops(wasm_store_t* store) {
   wasm_byte_vec_delete(&bin);
   CHECK(mod != NULL);
 
-  wamr_backend_t backend = wamr_module_backend(mod);
-  CHECK(backend == WAMR_BACKEND_INTERP || backend == WAMR_BACKEND_JIT || backend == WAMR_BACKEND_AOT);
+  zamr_backend_t backend = zamr_module_backend(mod);
+  CHECK(backend == ZAMR_BACKEND_INTERP || backend == ZAMR_BACKEND_JIT || backend == ZAMR_BACKEND_AOT);
 
   /* Serialize + deserialize */
   wasm_byte_vec_t serialized;
   wasm_module_serialize(mod, &serialized);
   CHECK(serialized.size >= 8);
   /* If JIT produced a precompiled .cwasm (\0aot), verify wasm_module_new/validate
-   * reject it while trusted wamr_module_new_precompiled loads and executes it. */
+   * reject it while trusted zamr_module_new_precompiled loads and executes it. */
   if (serialized.data[0] == 0x00 && serialized.data[1] == 'a' &&
       serialized.data[2] == 'o' && serialized.data[3] == 't') {
     CHECK(!wasm_module_validate(store, &serialized));
     CHECK(wasm_module_new(store, &serialized) == NULL);
 
     wasm_config_t* icfg = wasm_config_new();
-    wamr_config_set_backend(icfg, WAMR_BACKEND_INTERP);
+    zamr_config_set_backend(icfg, ZAMR_BACKEND_INTERP);
     wasm_engine_t* ieng = wasm_engine_new_with_config(icfg);
     wasm_store_t* istore = wasm_store_new(ieng);
     CHECK(wasm_module_deserialize(istore, &serialized) == NULL);
-    CHECK(wamr_module_new_precompiled(istore, &serialized) == NULL);
+    CHECK(zamr_module_new_precompiled(istore, &serialized) == NULL);
     wasm_store_delete(istore);
     wasm_engine_delete(ieng);
 
-    wasm_module_t* pre = wamr_module_new_precompiled(store, &serialized);
+    wasm_module_t* pre = zamr_module_new_precompiled(store, &serialized);
     CHECK(pre != NULL);
-    CHECK(wamr_module_backend(pre) == WAMR_BACKEND_AOT);
+    CHECK(zamr_module_backend(pre) == ZAMR_BACKEND_AOT);
     wasm_extern_vec_t empty_imp = WASM_EMPTY_VEC;
     wasm_trap_t* p_trap = NULL;
     wasm_instance_t* p_inst = wasm_instance_new(store, pre, &empty_imp, &p_trap);
@@ -608,7 +608,7 @@ static int test_wasi_preview1(wasm_store_t* store) {
   CHECK(wcfg != NULL);
   const char* argv[] = {"smoke", "arg1"};
   CHECK(wasi_config_set_argv(wcfg, 2, argv));
-  const char* env_names[] = {"WAMR_TEST"};
+  const char* env_names[] = {"ZAMR_TEST"};
   const char* env_vals[] = {"ok"};
   CHECK(wasi_config_set_env(wcfg, 1, env_names, env_vals));
   CHECK(wasi_config_set_stdout_file(wcfg, out_path));
@@ -658,7 +658,7 @@ static int test_wasi_preview1(wasm_store_t* store) {
   CHECK(wasi_instance_exit_code(wasi, &exit_code));
   CHECK(exit_code == 42);
   uint32_t store_exit = 0;
-  CHECK(wamr_store_wasi_exit_code(store, &store_exit));
+  CHECK(zamr_store_wasi_exit_code(store, &store_exit));
   CHECK(store_exit == 42);
 
   /* Close WASI descriptors before reading output file. */
@@ -677,12 +677,12 @@ static int test_wasi_preview1(wasm_store_t* store) {
   return 0;
 }
 
-static int test_wamr_ext_controls(void) {
+static int test_zamr_ext_controls(void) {
   /* Explicit interpreter backend + fuel limit trapping an infinite loop. */
   wasm_config_t* cfg = wasm_config_new();
   CHECK(cfg != NULL);
-  wamr_config_set_backend(cfg, WAMR_BACKEND_INTERP);
-  wamr_config_set_fuel(cfg, 64);
+  zamr_config_set_backend(cfg, ZAMR_BACKEND_INTERP);
+  zamr_config_set_fuel(cfg, 64);
   wasm_engine_t* eng = wasm_engine_new_with_config(cfg);
   CHECK(eng != NULL);
   wasm_store_t* store = wasm_store_new(eng);
@@ -693,7 +693,7 @@ static int test_wamr_ext_controls(void) {
   wasm_module_t* mod = wasm_module_new(store, &bin);
   wasm_byte_vec_delete(&bin);
   CHECK(mod != NULL);
-  CHECK(wamr_module_backend(mod) == WAMR_BACKEND_INTERP);
+  CHECK(zamr_module_backend(mod) == ZAMR_BACKEND_INTERP);
 
   wasm_extern_vec_t empty = WASM_EMPTY_VEC;
   wasm_trap_t* trap = NULL;
@@ -710,10 +710,10 @@ static int test_wamr_ext_controls(void) {
   wasm_instance_delete(inst);
   wasm_module_delete(mod);
 
-  /* Store-level WASI auto-binding via wamr_store_set_wasi + NULL imports. */
+  /* Store-level WASI auto-binding via zamr_store_set_wasi + NULL imports. */
   wasi_config_t* scfg = wasi_config_new();
   CHECK(scfg != NULL);
-  wamr_store_set_wasi(store, scfg);
+  zamr_store_set_wasi(store, scfg);
   wasm_byte_vec_t wbin;
   wasm_byte_vec_new(&wbin, sizeof(WASI_HELLO_EXIT_WASM), (const byte_t*)WASI_HELLO_EXIT_WASM);
   wasm_module_t* wmod = wasm_module_new(store, &wbin);
@@ -724,17 +724,17 @@ static int test_wamr_ext_controls(void) {
   CHECK(winst != NULL && wtrap == NULL);
   wasm_instance_delete(winst);
   wasm_module_delete(wmod);
-  wamr_store_set_wasi(store, NULL);
+  zamr_store_set_wasi(store, NULL);
 
   /* Non-zero fuel MUST fail closed on AOT/JIT backends. */
   wasm_config_t* aot_fuel_cfg = wasm_config_new();
-  wamr_config_set_backend(aot_fuel_cfg, WAMR_BACKEND_AOT);
-  wamr_config_set_fuel(aot_fuel_cfg, 100);
+  zamr_config_set_backend(aot_fuel_cfg, ZAMR_BACKEND_AOT);
+  zamr_config_set_fuel(aot_fuel_cfg, 100);
   CHECK(wasm_engine_new_with_config(aot_fuel_cfg) == NULL);
 
   wasm_config_t* jit_fuel_cfg = wasm_config_new();
-  wamr_config_set_backend(jit_fuel_cfg, WAMR_BACKEND_JIT);
-  wamr_config_set_fuel(jit_fuel_cfg, 100);
+  zamr_config_set_backend(jit_fuel_cfg, ZAMR_BACKEND_JIT);
+  zamr_config_set_fuel(jit_fuel_cfg, 100);
   CHECK(wasm_engine_new_with_config(jit_fuel_cfg) == NULL);
 
   wasm_store_delete(store);
@@ -834,9 +834,9 @@ int main(void) {
 
   wasm_config_t* cfg = wasm_config_new();
   CHECK(cfg != NULL);
-  wamr_config_set_backend(cfg, WAMR_BACKEND_AUTO);
-  wamr_config_set_max_memory_pages(cfg, 64);
-  wamr_config_set_max_table_elements(cfg, 1024);
+  zamr_config_set_backend(cfg, ZAMR_BACKEND_AUTO);
+  zamr_config_set_max_memory_pages(cfg, 64);
+  zamr_config_set_max_table_elements(cfg, 1024);
 
   wasm_engine_t* engine = wasm_engine_new_with_config(cfg);
   CHECK(engine != NULL);
@@ -847,7 +847,7 @@ int main(void) {
   if (test_host_callback_and_traps(engine, store) != 0) return 1;
   if (test_memory_global_table_foreign(store) != 0) return 1;
   if (test_wasi_preview1(store) != 0) return 1;
-  if (test_wamr_ext_controls() != 0) return 1;
+  if (test_zamr_ext_controls() != 0) return 1;
   if (test_externref_and_host_grow(store) != 0) return 1;
 
   wasm_store_delete(store);

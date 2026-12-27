@@ -9,11 +9,11 @@
 #   $SRC, $OUT, $WORK, $CC, $CXX, $CFLAGS, $CXXFLAGS, $LIB_FUZZING_ENGINE
 #
 # This script is **local-only**. There is no upstream OSS-Fuzz
-# `projects/wamr/` submission. See tests/fuzz/OSS_FUZZ.md.
+# `projects/zamr/` submission. See tests/fuzz/OSS_FUZZ.md.
 
 set -euo pipefail
 
-cd "$SRC/wamr"
+cd "$SRC/zamr"
 
 # Build the static-archive shims. ReleaseSafe keeps Zig safety checks
 # enabled so panics surface as libFuzzer crashes.

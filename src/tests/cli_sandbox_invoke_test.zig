@@ -4,12 +4,12 @@
 //!   * `--heap-size` rejection and `--stack-size` mode handling
 //!   * AOT/JIT fuel metering, unmetered fuel-points safety, component `(start)`
 //!     fuel enforcement, HTTP/2 per-request sandboxing, `memory.atomic.wait32`
-//!     timeout interruption, `wamrc --fuel-points` / `--cancel-points`, and
+//!     timeout interruption, `zamrc --fuel-points` / `--cancel-points`, and
 //!     fail-closed rejection of uninstrumented `.cwasm`.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const zabt = @import("zabt");
 
 const can_exec_aot = switch (builtin.cpu.arch) {
@@ -340,43 +340,43 @@ test "aot sandbox: deterministic fuel exhaustion, callFunc start fuel, and unmet
     const wasm = try buildTestModule(testing.allocator);
     defer testing.allocator.free(wasm);
 
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .fuel_points = true,
     });
     defer testing.allocator.free(cwasm);
 
-    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
-    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+    const aot_mod = try zamr.aot_loader.load(cwasm, testing.allocator);
+    defer zamr.aot_loader.unload(&aot_mod, testing.allocator);
     try testing.expect(aot_mod.isFuelMetered());
     try testing.expect(aot_mod.hasCancelPoints());
 
-    const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
-    defer wamr.aot_runtime.destroy(inst);
-    try wamr.aot_runtime.mapCodeExecutable(inst);
+    const inst = try zamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+    defer zamr.aot_runtime.destroy(inst);
+    try zamr.aot_runtime.mapCodeExecutable(inst);
 
     // 1. Infinite loop exhausts fuel deterministically via callFuncScalar AND callFunc (component start path!)
     inst.setFuel(500);
-    const spin_idx = wamr.aot_runtime.findExportFunc(inst, "spin").?;
-    var no_res: [0]wamr.aot_runtime.ScalarResult = .{};
+    const spin_idx = zamr.aot_runtime.findExportFunc(inst, "spin").?;
+    var no_res: [0]zamr.aot_runtime.ScalarResult = .{};
     try testing.expectError(
         error.WasmTrap,
-        wamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
+        zamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
     );
-    try testing.expectEqual(wamr.aot_runtime.TrapReason.fuel_exhausted, wamr.aot_runtime.lastTrapReason(inst));
+    try testing.expectEqual(zamr.aot_runtime.TrapReason.fuel_exhausted, zamr.aot_runtime.lastTrapReason(inst));
 
     inst.setFuel(250);
     try testing.expectError(
         error.WasmTrap,
-        wamr.aot_runtime.callFunc(inst, spin_idx, void),
+        zamr.aot_runtime.callFunc(inst, spin_idx, void),
     );
-    try testing.expectEqual(wamr.aot_runtime.TrapReason.fuel_exhausted, wamr.aot_runtime.lastTrapReason(inst));
+    try testing.expectEqual(zamr.aot_runtime.TrapReason.fuel_exhausted, zamr.aot_runtime.lastTrapReason(inst));
 
     // 2. Unmetered execution on a fuel-points artifact (setFuel(null)):
     //    zero-safe fuel poll leaves cancel_flag at 0 (no wraparound / false trap).
     inst.setFuel(null);
-    const count_idx = wamr.aot_runtime.findExportFunc(inst, "count").?;
-    var one_res: [1]wamr.aot_runtime.ScalarResult = undefined;
-    const unmetered_ok = try wamr.aot_runtime.callFuncScalar(
+    const count_idx = zamr.aot_runtime.findExportFunc(inst, "count").?;
+    var one_res: [1]zamr.aot_runtime.ScalarResult = undefined;
+    const unmetered_ok = try zamr.aot_runtime.callFuncScalar(
         inst,
         count_idx,
         &.{.i32},
@@ -389,7 +389,7 @@ test "aot sandbox: deterministic fuel exhaustion, callFunc start fuel, and unmet
 
     // 3. Finite loop succeeds with enough fuel and fails with too little
     inst.setFuel(500);
-    const ok = try wamr.aot_runtime.callFuncScalar(
+    const ok = try zamr.aot_runtime.callFuncScalar(
         inst,
         count_idx,
         &.{.i32},
@@ -402,7 +402,7 @@ test "aot sandbox: deterministic fuel exhaustion, callFunc start fuel, and unmet
     inst.setFuel(10);
     try testing.expectError(
         error.WasmTrap,
-        wamr.aot_runtime.callFuncScalar(
+        zamr.aot_runtime.callFuncScalar(
             inst,
             count_idx,
             &.{.i32},
@@ -411,7 +411,7 @@ test "aot sandbox: deterministic fuel exhaustion, callFunc start fuel, and unmet
             &one_res,
         ),
     );
-    try testing.expectEqual(wamr.aot_runtime.TrapReason.fuel_exhausted, wamr.aot_runtime.lastTrapReason(inst));
+    try testing.expectEqual(zamr.aot_runtime.TrapReason.fuel_exhausted, zamr.aot_runtime.lastTrapReason(inst));
 }
 
 test "aot sandbox: cooperative timeout stops infinite loop and does not delay fast exit" {
@@ -419,36 +419,36 @@ test "aot sandbox: cooperative timeout stops infinite loop and does not delay fa
     const wasm = try buildTestModule(testing.allocator);
     defer testing.allocator.free(wasm);
 
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .cancel_points = true,
     });
     defer testing.allocator.free(cwasm);
 
-    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
-    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+    const aot_mod = try zamr.aot_loader.load(cwasm, testing.allocator);
+    defer zamr.aot_loader.unload(&aot_mod, testing.allocator);
     try testing.expect(!aot_mod.isFuelMetered());
     try testing.expect(aot_mod.hasCancelPoints());
 
-    const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
-    defer wamr.aot_runtime.destroy(inst);
-    try wamr.aot_runtime.mapCodeExecutable(inst);
+    const inst = try zamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+    defer zamr.aot_runtime.destroy(inst);
+    try zamr.aot_runtime.mapCodeExecutable(inst);
 
     const io = std.Io.Threaded.global_single_threaded.io();
 
     // Fast run with huge timeout finishes immediately
-    const add_idx = wamr.aot_runtime.findExportFunc(inst, "add").?;
-    var one_res: [1]wamr.aot_runtime.ScalarResult = undefined;
+    const add_idx = zamr.aot_runtime.findExportFunc(inst, "add").?;
+    var one_res: [1]zamr.aot_runtime.ScalarResult = undefined;
     {
-        var wd = wamr.timeout_watchdog.Watchdog.init(io);
+        var wd = zamr.timeout_watchdog.Watchdog.init(io);
         const t0 = std.Io.Clock.Timestamp.now(io, .awake);
         try wd.start(30_000, struct {
             fn cb(ctx: ?*anyopaque) void {
-                const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+                const ai: *zamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
                 ai.requestCancel();
             }
         }.cb, @ptrCast(inst), true);
         defer wd.stop();
-        const res = try wamr.aot_runtime.callFuncScalar(
+        const res = try zamr.aot_runtime.callFuncScalar(
             inst,
             add_idx,
             &.{ .i32, .i32 },
@@ -464,24 +464,24 @@ test "aot sandbox: cooperative timeout stops infinite loop and does not delay fa
     }
 
     // Infinite loop stopped cleanly by 40ms timeout
-    const spin_idx = wamr.aot_runtime.findExportFunc(inst, "spin").?;
-    var no_res: [0]wamr.aot_runtime.ScalarResult = .{};
+    const spin_idx = zamr.aot_runtime.findExportFunc(inst, "spin").?;
+    var no_res: [0]zamr.aot_runtime.ScalarResult = .{};
     {
-        var wd = wamr.timeout_watchdog.Watchdog.init(io);
+        var wd = zamr.timeout_watchdog.Watchdog.init(io);
         try wd.start(40, struct {
             fn cb(ctx: ?*anyopaque) void {
-                const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+                const ai: *zamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
                 ai.requestCancel();
             }
         }.cb, @ptrCast(inst), true);
         defer wd.stop();
         try testing.expectError(
             error.WasmTrap,
-            wamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
+            zamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
         );
         wd.stop();
         try testing.expect(wd.didTimeout());
-        try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+        try testing.expectEqual(zamr.aot_runtime.TrapReason.timed_out, zamr.aot_runtime.lastTrapReason(inst));
     }
 }
 
@@ -490,45 +490,45 @@ test "aot sandbox: combined fuel + timeout stops on timeout before huge fuel exp
     const wasm = try buildTestModule(testing.allocator);
     defer testing.allocator.free(wasm);
 
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .fuel_points = true,
         .cancel_points = true,
     });
     defer testing.allocator.free(cwasm);
 
-    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
-    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
-    const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
-    defer wamr.aot_runtime.destroy(inst);
-    try wamr.aot_runtime.mapCodeExecutable(inst);
+    const aot_mod = try zamr.aot_loader.load(cwasm, testing.allocator);
+    defer zamr.aot_loader.unload(&aot_mod, testing.allocator);
+    const inst = try zamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+    defer zamr.aot_runtime.destroy(inst);
+    try zamr.aot_runtime.mapCodeExecutable(inst);
 
     inst.setFuel(std.math.maxInt(u32));
     const io = std.Io.Threaded.global_single_threaded.io();
-    var wd = wamr.timeout_watchdog.Watchdog.init(io);
+    var wd = zamr.timeout_watchdog.Watchdog.init(io);
     try wd.start(40, struct {
         fn cb(ctx: ?*anyopaque) void {
-            const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+            const ai: *zamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
             ai.requestCancel();
         }
     }.cb, @ptrCast(inst), true);
     defer wd.stop();
 
-    const spin_idx = wamr.aot_runtime.findExportFunc(inst, "spin").?;
-    var no_res: [0]wamr.aot_runtime.ScalarResult = .{};
+    const spin_idx = zamr.aot_runtime.findExportFunc(inst, "spin").?;
+    var no_res: [0]zamr.aot_runtime.ScalarResult = .{};
     try testing.expectError(
         error.WasmTrap,
-        wamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
+        zamr.aot_runtime.callFuncScalar(inst, spin_idx, &.{}, &.{}, &.{}, &no_res),
     );
     wd.stop();
     try testing.expect(wd.didTimeout());
-    try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+    try testing.expectEqual(zamr.aot_runtime.TrapReason.timed_out, zamr.aot_runtime.lastTrapReason(inst));
 }
 
 test "sandbox: atomic waits end at their own time limit or at the timeout" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     const wasm = try buildAtomicWaitModule(testing.allocator);
     defer testing.allocator.free(wasm);
-    const cwasm = if (comptime can_exec_aot) try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+    const cwasm = if (comptime can_exec_aot) try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .cancel_points = true,
     });
     defer if (comptime can_exec_aot) testing.allocator.free(cwasm);
@@ -540,9 +540,9 @@ test "sandbox: atomic waits end at their own time limit or at the timeout" {
             const timeout: u64 = if (expires) 10_000 else 40;
             errdefer std.debug.print("{s}({d} << {d})\n", .{ name, args[0], args[1] });
 
-            // 1. Interpreter via wamr.SandboxOptions.timeout_ms
+            // 1. Interpreter via zamr.SandboxOptions.timeout_ms
             {
-                var rt = wamr.wamr.Runtime.init(testing.allocator);
+                var rt = zamr.zamr.Runtime.init(testing.allocator);
                 defer rt.deinit();
                 var mod = try rt.loadModule(wasm);
                 defer mod.deinit();
@@ -554,32 +554,32 @@ test "sandbox: atomic waits end at their own time limit or at the timeout" {
 
             // 2. AOT/JIT
             if (comptime can_exec_aot) {
-                const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
-                defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
-                const inst = try wamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
-                defer wamr.aot_runtime.destroy(inst);
-                try wamr.aot_runtime.mapCodeExecutable(inst);
+                const aot_mod = try zamr.aot_loader.load(cwasm, testing.allocator);
+                defer zamr.aot_loader.unload(&aot_mod, testing.allocator);
+                const inst = try zamr.aot_runtime.instantiate(&aot_mod, testing.allocator);
+                defer zamr.aot_runtime.destroy(inst);
+                try zamr.aot_runtime.mapCodeExecutable(inst);
 
                 const io = std.Io.Threaded.global_single_threaded.io();
-                var wd = wamr.timeout_watchdog.Watchdog.init(io);
+                var wd = zamr.timeout_watchdog.Watchdog.init(io);
                 try wd.start(timeout, struct {
                     fn cb(ctx: ?*anyopaque) void {
-                        const ai: *wamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
+                        const ai: *zamr.aot_runtime.AotInstance = @ptrCast(@alignCast(ctx.?));
                         ai.requestCancel();
                     }
                 }.cb, @ptrCast(inst), true);
                 defer wd.stop();
 
-                const func = wamr.aot_runtime.findExportFunc(inst, name).?;
-                var buffer: [1]wamr.aot_runtime.ScalarResult = undefined;
-                const result = wamr.aot_runtime.callFuncScalar(inst, func, &.{ .i32, .i32 }, &.{.i32}, &.{ .{ .i32 = args[0] }, .{ .i32 = args[1] } }, &buffer);
+                const func = zamr.aot_runtime.findExportFunc(inst, name).?;
+                var buffer: [1]zamr.aot_runtime.ScalarResult = undefined;
+                const result = zamr.aot_runtime.callFuncScalar(inst, func, &.{ .i32, .i32 }, &.{.i32}, &.{ .{ .i32 = args[0] }, .{ .i32 = args[1] } }, &buffer);
                 if (expires) {
                     try testing.expectEqual(2, (try result)[0].i32);
                 } else {
                     try testing.expectError(error.WasmTrap, result);
                     wd.stop();
                     try testing.expect(wd.didTimeout());
-                    try testing.expectEqual(wamr.aot_runtime.TrapReason.timed_out, wamr.aot_runtime.lastTrapReason(inst));
+                    try testing.expectEqual(zamr.aot_runtime.TrapReason.timed_out, zamr.aot_runtime.lastTrapReason(inst));
                 }
             }
         }
@@ -591,40 +591,40 @@ test "aot sandbox: max-memory and max-table-elements enforce initial and grow ca
     const wasm = try buildTestModule(testing.allocator);
     defer testing.allocator.free(wasm);
 
-    const cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{});
+    const cwasm = try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{});
     defer testing.allocator.free(cwasm);
 
-    const aot_mod = try wamr.aot_loader.load(cwasm, testing.allocator);
-    defer wamr.aot_loader.unload(&aot_mod, testing.allocator);
+    const aot_mod = try zamr.aot_loader.load(cwasm, testing.allocator);
+    defer zamr.aot_loader.unload(&aot_mod, testing.allocator);
 
     try testing.expectError(
         error.MemoryLimitExceeded,
-        wamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{ .max_memory_pages = 0 }),
+        zamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{ .max_memory_pages = 0 }),
     );
     try testing.expectError(
         error.TableLimitExceeded,
-        wamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{ .max_table_elements = 1 }),
+        zamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{ .max_table_elements = 1 }),
     );
 
-    const inst = try wamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{
+    const inst = try zamr.aot_runtime.instantiateWithLimits(&aot_mod, testing.allocator, .{
         .max_memory_pages = 2,
         .max_table_elements = 4,
     });
-    defer wamr.aot_runtime.destroy(inst);
-    try wamr.aot_runtime.mapCodeExecutable(inst);
+    defer zamr.aot_runtime.destroy(inst);
+    try zamr.aot_runtime.mapCodeExecutable(inst);
 
-    const grow_mem_idx = wamr.aot_runtime.findExportFunc(inst, "grow_mem").?;
-    const grow_tbl_idx = wamr.aot_runtime.findExportFunc(inst, "grow_tbl").?;
-    var res_buf: [1]wamr.aot_runtime.ScalarResult = undefined;
+    const grow_mem_idx = zamr.aot_runtime.findExportFunc(inst, "grow_mem").?;
+    const grow_tbl_idx = zamr.aot_runtime.findExportFunc(inst, "grow_tbl").?;
+    var res_buf: [1]zamr.aot_runtime.ScalarResult = undefined;
 
-    const m1 = try wamr.aot_runtime.callFuncScalar(inst, grow_mem_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
+    const m1 = try zamr.aot_runtime.callFuncScalar(inst, grow_mem_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
     try testing.expectEqual(@as(i32, 1), m1[0].i32);
-    const m2 = try wamr.aot_runtime.callFuncScalar(inst, grow_mem_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
+    const m2 = try zamr.aot_runtime.callFuncScalar(inst, grow_mem_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
     try testing.expectEqual(@as(i32, -1), m2[0].i32);
 
-    const t1 = try wamr.aot_runtime.callFuncScalar(inst, grow_tbl_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 2 }}, &res_buf);
+    const t1 = try zamr.aot_runtime.callFuncScalar(inst, grow_tbl_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 2 }}, &res_buf);
     try testing.expectEqual(@as(i32, 2), t1[0].i32);
-    const t2 = try wamr.aot_runtime.callFuncScalar(inst, grow_tbl_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
+    const t2 = try zamr.aot_runtime.callFuncScalar(inst, grow_tbl_idx, &.{.i32}, &.{.i32}, &.{.{ .i32 = 1 }}, &res_buf);
     try testing.expectEqual(@as(i32, -1), t2[0].i32);
 }
 
@@ -632,28 +632,28 @@ test "aarch64 codegen: fuel_points and cancel_points emit valid metered cwasm he
     const wasm = try buildTestModule(testing.allocator);
     defer testing.allocator.free(wasm);
 
-    const fuel_cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+    const fuel_cwasm = try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .target_arch = .aarch64,
         .fuel_points = true,
     });
     defer testing.allocator.free(fuel_cwasm);
-    const fuel_mod = try wamr.aot_loader.load(fuel_cwasm, testing.allocator);
-    defer wamr.aot_loader.unload(&fuel_mod, testing.allocator);
+    const fuel_mod = try zamr.aot_loader.load(fuel_cwasm, testing.allocator);
+    defer zamr.aot_loader.unload(&fuel_mod, testing.allocator);
     try testing.expect(fuel_mod.isFuelMetered());
     try testing.expect(fuel_mod.hasCancelPoints());
 
-    const cancel_cwasm = try wamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
+    const cancel_cwasm = try zamr.component_aot_compile.compileCoreWasm(testing.allocator, wasm, .{
         .target_arch = .aarch64,
         .cancel_points = true,
     });
     defer testing.allocator.free(cancel_cwasm);
-    const cancel_mod = try wamr.aot_loader.load(cancel_cwasm, testing.allocator);
-    defer wamr.aot_loader.unload(&cancel_mod, testing.allocator);
+    const cancel_mod = try zamr.aot_loader.load(cancel_cwasm, testing.allocator);
+    defer zamr.aot_loader.unload(&cancel_mod, testing.allocator);
     try testing.expect(!cancel_mod.isFuelMetered());
     try testing.expect(cancel_mod.hasCancelPoints());
 }
 
-// ── Part B: End-to-end CLI subprocess tests against built wamr/wamrc ────────
+// ── Part B: End-to-end CLI subprocess tests against built zamr/zamrc ────────
 
 const CliResult = struct {
     exit_code: u8,
@@ -725,31 +725,31 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     const cwd = std.Io.Dir.cwd();
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse return error.SkipZigTest;
     const wasm_path = "tests/coldstart/noop.wasm";
     try cwd.createDirPath(io, ".zig-cache");
     const cwasm_path = ".zig-cache/cli-stream-input.cwasm";
     defer cwd.deleteFile(io, cwasm_path) catch {};
-    const compiled = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_path });
+    const compiled = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_path });
     defer compiled.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 0), compiled.exit_code);
     const wasm = try cwd.readFileAlloc(io, wasm_path, testing.allocator, .unlimited);
     defer testing.allocator.free(wasm);
     const cwasm = try cwd.readFileAlloc(io, cwasm_path, testing.allocator, .unlimited);
     defer testing.allocator.free(cwasm);
-    const can_run_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
+    const can_run_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
 
     // Windows has no path for the standard input.
     if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
         const inputs: []const []const u8 = if (can_run_wasm) &.{ cwasm, wasm } else &.{cwasm};
         for (inputs) |input| try testing.expectEqual(
             @as(std.process.Child.Term, .{ .exited = 0 }),
-            try runBinWithInput(testing.allocator, io, wamr_bin, &.{ "run", "/dev/stdin" }, input),
+            try runBinWithInput(testing.allocator, io, zamr_bin, &.{ "run", "/dev/stdin" }, input),
         );
     }
     if (can_run_wasm) {
-        const regular_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", wasm_path });
+        const regular_result = try runBin(testing.allocator, io, zamr_bin, &.{ "run", wasm_path });
         defer regular_result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), regular_result.exit_code);
     }
@@ -760,7 +760,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
                 "-c",
                 "\"$1\" run <(cat \"$2\")",
                 "bash",
-                wamr_bin,
+                zamr_bin,
                 artifact,
             });
             defer result.deinit(testing.allocator);
@@ -769,7 +769,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     }
 
     const missing = ".zig-cache/cli-stream-input-missing.wasm";
-    const missing_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", missing });
+    const missing_result = try runBin(testing.allocator, io, zamr_bin, &.{ "run", missing });
     defer missing_result.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 1), missing_result.exit_code);
     try testing.expectEqualStrings("Error: '.zig-cache/cli-stream-input-missing.wasm' does not exist\n", missing_result.stderr);
@@ -777,7 +777,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     const directory = ".zig-cache/cli-stream-input-dir";
     cwd.createDirPath(io, directory) catch {};
     defer cwd.deleteTree(io, directory) catch {};
-    const directory_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", directory });
+    const directory_result = try runBin(testing.allocator, io, zamr_bin, &.{ "run", directory });
     defer directory_result.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 1), directory_result.exit_code);
     try testing.expect(std.mem.startsWith(u8, directory_result.stderr, "Error: '.zig-cache/cli-stream-input-dir' is a directory"));
@@ -788,13 +788,13 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     const old_path = ".zig-cache/cli-stream-input-old.cwasm";
     defer cwd.deleteFile(io, old_path) catch {};
     try cwd.writeFile(io, .{ .sub_path = old_path, .data = old });
-    const old_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", old_path });
+    const old_result = try runBin(testing.allocator, io, zamr_bin, &.{ "run", old_path });
     defer old_result.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 1), old_result.exit_code);
     const expected_old = try std.fmt.allocPrint(
         testing.allocator,
-        "Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of wamrc\n",
-        .{ wamr.types.aot_version, wamr.types.aot_indexed_memory_version },
+        "Error: the .cwasm file has neither version {d} nor {d}; compile it again with this version of zamrc\n",
+        .{ zamr.types.aot_version, zamr.types.aot_indexed_memory_version },
     );
     defer testing.allocator.free(expected_old);
     try testing.expectEqualStrings(expected_old, old_result.stderr);
@@ -807,7 +807,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
     @memcpy(large_bad[0..cwasm.len], cwasm);
     std.mem.writeInt(u32, large_bad[60..64], std.math.maxInt(u32), .little);
     try cwd.writeFile(io, .{ .sub_path = large_bad_path, .data = large_bad });
-    const large_bad_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", large_bad_path });
+    const large_bad_result = try runBin(testing.allocator, io, zamr_bin, &.{ "run", large_bad_path });
     defer large_bad_result.deinit(testing.allocator);
     try testing.expectEqual(@as(u8, 1), large_bad_result.exit_code);
     try testing.expectEqualStrings(
@@ -823,19 +823,19 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         try denied.writeStreamingAll(io, wasm);
         try denied.setPermissions(io, .fromMode(0));
         defer denied.setPermissions(io, .fromMode(0o600)) catch {};
-        const denied_result = try runBin(testing.allocator, io, wamr_bin, &.{ "run", denied_path });
+        const denied_result = try runBin(testing.allocator, io, zamr_bin, &.{ "run", denied_path });
         defer denied_result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), denied_result.exit_code);
         try testing.expectEqualStrings("Error: '.zig-cache/cli-stream-input-denied.wasm' could not be read (permission denied)\n", denied_result.stderr);
     }
 
-    if (comptime wamr.config.aot and can_exec_aot) {
+    if (comptime zamr.config.aot and can_exec_aot) {
         const component = "tests/regressions/cross-core-trap/http.wasm";
         const output = ".zig-cache/cli-stream-manifest";
         const manifest_path = output ++ "/c.cwasm.json";
         cwd.createDirPath(io, output) catch {};
         defer cwd.deleteTree(io, output) catch {};
-        const component_compile = try runBin(testing.allocator, io, wamrc_bin, &.{
+        const component_compile = try runBin(testing.allocator, io, zamrc_bin, &.{
             "compile-component",
             component,
             "-o",
@@ -845,7 +845,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         try testing.expectEqual(@as(u8, 0), component_compile.exit_code);
 
         const missing_manifest = ".zig-cache/cli-stream-manifest-missing.json";
-        const invoke_before_manifest = try runBin(testing.allocator, io, wamr_bin, &.{
+        const invoke_before_manifest = try runBin(testing.allocator, io, zamr_bin, &.{
             "run",
             "--invoke",
             "foo",
@@ -860,7 +860,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
             invoke_before_manifest.stderr,
         );
 
-        const fuel_before_manifest = try runBin(testing.allocator, io, wamr_bin, &.{
+        const fuel_before_manifest = try runBin(testing.allocator, io, zamr_bin, &.{
             "run",
             "--fuel=4294967296",
             "--precompiled-manifest",
@@ -875,7 +875,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         );
 
         const missing_config = ".zig-cache/cli-stream-config-missing.json";
-        const config_before_manifest = try runBin(testing.allocator, io, wamr_bin, &.{
+        const config_before_manifest = try runBin(testing.allocator, io, zamr_bin, &.{
             "run",
             "--config-store",
             missing_config,
@@ -892,8 +892,8 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
 
         var bad_log_env = try testing.environ.createMap(testing.allocator);
         defer bad_log_env.deinit();
-        try bad_log_env.put("WAMR_LOG_FORMAT", "bad");
-        const log_before_manifest = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+        try bad_log_env.put("ZAMR_LOG_FORMAT", "bad");
+        const log_before_manifest = try runBinEnv(testing.allocator, io, zamr_bin, &.{
             "run",
             "--precompiled-manifest",
             missing_manifest,
@@ -902,12 +902,12 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         defer log_before_manifest.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), log_before_manifest.exit_code);
         try testing.expectEqualStrings(
-            "error: WAMR_LOG_FORMAT='bad' is not one of text|json\n",
+            "error: ZAMR_LOG_FORMAT='bad' is not one of text|json\n",
             log_before_manifest.stderr,
         );
 
         const missing_component = ".zig-cache/cli-stream-component-missing.wasm";
-        const missing_component_result = try runBin(testing.allocator, io, wamr_bin, &.{
+        const missing_component_result = try runBin(testing.allocator, io, zamr_bin, &.{
             "run",
             "--precompiled-manifest",
             manifest_path,
@@ -928,7 +928,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
             .sub_path = empty_component,
             .data = &.{ 0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00 },
         });
-        const empty_compile = try runBin(testing.allocator, io, wamrc_bin, &.{
+        const empty_compile = try runBin(testing.allocator, io, zamrc_bin, &.{
             "compile-component",
             empty_component,
             "-o",
@@ -936,19 +936,19 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         });
         defer empty_compile.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), empty_compile.exit_code);
-        const empty_result = try runBin(testing.allocator, io, wamr_bin, &.{
+        const empty_result = try runBin(testing.allocator, io, zamr_bin, &.{
             "run",
             empty_component,
         });
         defer empty_result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 2), empty_result.exit_code);
         try testing.expectEqualStrings(
-            "Error: component has no AOT-compiled cores and `wamr run` is AOT-only.\n" ++
+            "Error: component has no AOT-compiled cores and `zamr run` is AOT-only.\n" ++
                 "  See issue #644.\n",
             empty_result.stderr,
         );
 
-        const missing_manifest_result = try runBin(testing.allocator, io, wamr_bin, &.{
+        const missing_manifest_result = try runBin(testing.allocator, io, zamr_bin, &.{
             "serve",
             "--precompiled-manifest",
             missing_manifest,
@@ -966,7 +966,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
             defer manifest_file.close(io);
             try manifest_file.setPermissions(io, .fromMode(0));
             defer manifest_file.setPermissions(io, .fromMode(0o600)) catch {};
-            const denied_manifest_result = try runBin(testing.allocator, io, wamr_bin, &.{
+            const denied_manifest_result = try runBin(testing.allocator, io, zamr_bin, &.{
                 "serve",
                 "--precompiled-manifest",
                 manifest_path,
@@ -985,7 +985,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         var manifest_arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer manifest_arena.deinit();
         const manifest = try std.json.parseFromSliceLeaky(
-            wamr.component_aot.Manifest,
+            zamr.component_aot.Manifest,
             manifest_arena.allocator(),
             manifest_bytes,
             .{ .ignore_unknown_fields = true },
@@ -996,7 +996,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         const saved_path = try std.fmt.allocPrint(testing.allocator, "{s}.save", .{core_path});
         defer testing.allocator.free(saved_path);
         try cwd.rename(core_path, cwd, saved_path, io);
-        const missing_core_result = try runBin(testing.allocator, io, wamr_bin, &.{
+        const missing_core_result = try runBin(testing.allocator, io, zamr_bin, &.{
             "run",
             "--precompiled-manifest",
             manifest_path,
@@ -1014,14 +1014,14 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         defer testing.allocator.free(old_core);
         std.mem.writeInt(u32, old_core[4..8], 0, .little);
         try cwd.writeFile(io, .{ .sub_path = core_path, .data = old_core });
-        const old_digest = try wamr.component_aot.manifestDigestHex(testing.allocator, old_core);
+        const old_digest = try zamr.component_aot.manifestDigestHex(testing.allocator, old_core);
         const digest_offset = std.mem.indexOf(u8, manifest_bytes, module.digest) orelse return error.TestUnexpectedResult;
         @memcpy(manifest_bytes[digest_offset..][0..old_digest.len], &old_digest);
-        const old_sha256 = wamr.component_aot.sha256Hex(old_core);
+        const old_sha256 = zamr.component_aot.sha256Hex(old_core);
         const sha256_offset = std.mem.indexOf(u8, manifest_bytes, module.sha256) orelse return error.TestUnexpectedResult;
         @memcpy(manifest_bytes[sha256_offset..][0..old_sha256.len], &old_sha256);
         try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = manifest_bytes });
-        const old_core_result = try runBin(testing.allocator, io, wamr_bin, &.{
+        const old_core_result = try runBin(testing.allocator, io, zamr_bin, &.{
             "run",
             "--precompiled-manifest",
             manifest_path,
@@ -1037,7 +1037,7 @@ test "cli e2e: run preserves stream inputs and file diagnostics" {
         try testing.expect(std.mem.endsWith(
             u8,
             old_core_result.stderr,
-            "Error: AOT cannot run this component yet. The `wamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). Use the library API directly to run on the interpreter (issue #644).\n",
+            "Error: AOT cannot run this component yet. The `zamr` CLI is AOT-only (see [aot reject] log line(s) above for the failing import). Use the library API directly to run on the interpreter (issue #644).\n",
         ));
     }
 }
@@ -1067,29 +1067,29 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
     const cwd = std.Io.Dir.cwd();
     var parent_env = try testing.environ.createMap(testing.allocator);
     defer parent_env.deinit();
-    const wamr_bin = parent_env.get("WAMR_BIN") orelse return error.SkipZigTest;
-    const wamrc_bin = parent_env.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const zamr_bin = parent_env.get("ZAMR_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = parent_env.get("ZAMRC_BIN") orelse return error.SkipZigTest;
     {
-        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        var f = cwd.openFile(io, zamr_bin, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
 
     const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_name = "cli-guest-env.wasm";
     const cwasm_name = "cli-guest-env.cwasm";
-    const wamrc_cwasm_name = "cli-guest-env-wamrc.cwasm";
+    const zamrc_cwasm_name = "cli-guest-env-zamrc.cwasm";
     const wasm_path = ".zig-cache/" ++ wasm_name;
     const cwasm_path = ".zig-cache/" ++ cwasm_name;
-    const wamrc_cwasm_path = ".zig-cache/" ++ wamrc_cwasm_name;
+    const zamrc_cwasm_path = ".zig-cache/" ++ zamrc_cwasm_name;
     const wasm = try buildEnvironmentModule(testing.allocator);
     defer testing.allocator.free(wasm);
     try cache_dir.writeFile(io, .{ .sub_path = wasm_name, .data = wasm });
     defer cache_dir.deleteFile(io, wasm_name) catch {};
 
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
-    const has_aot = wamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
     const artifact = if (can_run_core_wasm) wasm_path else if (has_aot) blk: {
-        const compile = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_path });
+        const compile = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_path });
         defer compile.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), compile.exit_code);
         break :blk cwasm_path;
@@ -1103,31 +1103,31 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
     try child_env.put("HOST_SET", "from-host");
 
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", artifact }, &child_env);
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{ "run", artifact }, &child_env);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), result.exit_code);
         try expectEnvironment(result.stdout, &.{});
     }
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "A=1", artifact }, &child_env);
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{ "run", "--env", "A=1", artifact }, &child_env);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), result.exit_code);
         try expectEnvironment(result.stdout, &.{"A=1"});
     }
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "HOST_SET", artifact }, &child_env);
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{ "run", "--env", "HOST_SET", artifact }, &child_env);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), result.exit_code);
         try expectEnvironment(result.stdout, &.{"HOST_SET=from-host"});
     }
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "MISSING", artifact }, &child_env);
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{ "run", "--env", "MISSING", artifact }, &child_env);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), result.exit_code);
         try expectEnvironment(result.stdout, &.{});
     }
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{
             "run", "--inherit-env", "--env", "A=1", "--env", "A=2", artifact,
         }, &child_env);
         defer result.deinit(testing.allocator);
@@ -1135,7 +1135,7 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
         try expectEnvironment(result.stdout, &.{ "A=2", "B=two", "HOST_SET=from-host" });
     }
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{
             "run", "--env", "MISSING=old", "--env", "MISSING", artifact,
         }, &child_env);
         defer result.deinit(testing.allocator);
@@ -1143,27 +1143,27 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
         try expectEnvironment(result.stdout, &.{"MISSING=old"});
     }
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "", artifact }, &child_env);
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{ "run", "--env", "", artifact }, &child_env);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), result.exit_code);
         try expectEnvironment(result.stdout, &.{});
     }
     {
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{ "run", "--env", "=VALUE", artifact }, &child_env);
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{ "run", "--env", "=VALUE", artifact }, &child_env);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), result.exit_code);
         try expectEnvironment(result.stdout, &.{"=VALUE"});
     }
 
     if (has_aot) {
-        defer cache_dir.deleteFile(io, wamrc_cwasm_name) catch {};
-        var wamrc_env = std.process.Environ.Map.init(testing.allocator);
-        defer wamrc_env.deinit();
-        try wamrc_env.put("A", "host");
-        try wamrc_env.put("WAMR_BIN", wamr_bin);
-        const result = try runBinEnv(testing.allocator, io, wamrc_bin, &.{
-            "run", "--env", "A=1", "-o", wamrc_cwasm_path, wasm_path,
-        }, &wamrc_env);
+        defer cache_dir.deleteFile(io, zamrc_cwasm_name) catch {};
+        var zamrc_env = std.process.Environ.Map.init(testing.allocator);
+        defer zamrc_env.deinit();
+        try zamrc_env.put("A", "host");
+        try zamrc_env.put("ZAMR_BIN", zamr_bin);
+        const result = try runBinEnv(testing.allocator, io, zamrc_bin, &.{
+            "run", "--env", "A=1", "-o", zamrc_cwasm_path, wasm_path,
+        }, &zamrc_env);
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), result.exit_code);
         try expectEnvironment(result.stdout, &.{"A=1"});
@@ -1177,7 +1177,7 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
         const manifest = output_dir ++ "/cli-env.cwasm.json";
         cwd.createDirPath(io, output_dir) catch return error.SkipZigTest;
         defer cwd.deleteTree(io, output_dir) catch {};
-        const compile = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile-component", "-o", manifest, component });
+        const compile = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile-component", "-o", manifest, component });
         defer compile.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), compile.exit_code);
 
@@ -1185,7 +1185,7 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
         defer component_env.deinit();
         try component_env.put("foo", "old");
         try component_env.put("baz", "old");
-        const result = try runBinEnv(testing.allocator, io, wamr_bin, &.{
+        const result = try runBinEnv(testing.allocator, io, zamr_bin, &.{
             "run",   "--precompiled-manifest", manifest,  "--inherit-env",
             "--env", "foo=ignored",            "--env",   "foo=bar",
             "--env", "baz=42",                 component, "a",
@@ -1196,11 +1196,11 @@ test "cli e2e: guest environment is explicit and deduplicated for core modules a
     }
 }
 
-test "cli e2e: wamrc serve reports an option without its value" {
+test "cli e2e: zamrc serve reports an option without its value" {
     const io = testing.io;
     var parent_env = try testing.environ.createMap(testing.allocator);
     defer parent_env.deinit();
-    const wamrc_bin = parent_env.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = parent_env.get("ZAMRC_BIN") orelse return error.SkipZigTest;
     for ([_][]const u8{
         "--addr",       "--allow-net",          "--env",
         "--fuel",       "--log-format",         "--log-level",
@@ -1209,7 +1209,7 @@ test "cli e2e: wamrc serve reports an option without its value" {
         "--tls-pem",
     }) |option| {
         errdefer std.debug.print("{s}\n", .{option});
-        const result = try runBin(testing.allocator, io, wamrc_bin, &.{ "serve", "app.wasm", option });
+        const result = try runBin(testing.allocator, io, zamrc_bin, &.{ "serve", "app.wasm", option });
         defer result.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), result.exit_code);
         try testing.expect(std.mem.indexOf(u8, result.stderr, "requires a value") != null);
@@ -1217,14 +1217,14 @@ test "cli e2e: wamrc serve reports an option without its value" {
 }
 
 test "cli e2e: a component opens and drops more files than the host allows at once" {
-    if (comptime !(wamr.config.aot and can_exec_aot) or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (comptime !(zamr.config.aot and can_exec_aot) or builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
-    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    // `zamrc run` starts the `zamr` named by `ZAMR_BIN`.
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse return error.SkipZigTest;
     const component = "tests/regressions/resource-release/files.wasm";
     const output = ".zig-cache/cli-resource-release";
     cwd.createDirPath(io, output ++ "/files") catch return error.SkipZigTest;
@@ -1236,10 +1236,10 @@ test "cli e2e: a component opens and drops more files than the host allows at on
 
     const limited = [_][]const u8{ "sh", "-c", "ulimit -n 64 && exec \"$@\"", "sh" };
     const commands = [_][]const []const u8{
-        &limited ++ .{ wamrc_bin, "run", "-o", output ++ "/files.cwasm", component, "--map-dir", output ++ "/files::/" },
-        &limited ++ .{ wamr_bin, "run", "--map-dir", output ++ "/files::/", component },
+        &limited ++ .{ zamrc_bin, "run", "-o", output ++ "/files.cwasm", component, "--map-dir", output ++ "/files::/" },
+        &limited ++ .{ zamr_bin, "run", "--map-dir", output ++ "/files::/", component },
     };
-    for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+    for (commands[0..if (zamr.config.jit) 2 else 1]) |argv| {
         errdefer std.debug.print("{s} {s}\n", .{ argv[4], argv[5] });
         var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore });
         errdefer child.kill(io);
@@ -1248,15 +1248,15 @@ test "cli e2e: a component opens and drops more files than the host allows at on
     }
 }
 
-test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, and atomic.wait timeout" {
+test "cli e2e: sandbox limits, --invoke, zamrc --fuel-points/--cancel-points, and atomic.wait timeout" {
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
     {
-        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        var f = cwd.openFile(io, zamr_bin, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
 
@@ -1294,20 +1294,20 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
     try cache_dir.writeFile(io, .{ .sub_path = start_name, .data = start_bytes });
     defer cache_dir.deleteFile(io, start_name) catch {};
 
-    const has_aot = wamr.config.aot and can_exec_aot;
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
 
     if (has_aot) {
-        // Produce precompiled artifacts via real `wamrc compile` CLI (testing --fuel-points & --cancel-points!)
-        const r_unm = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_unmetered_path });
+        // Produce precompiled artifacts via real `zamrc compile` CLI (testing --fuel-points & --cancel-points!)
+        const r_unm = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", wasm_path, "-o", cwasm_unmetered_path });
         defer r_unm.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_unm.exit_code);
 
-        const r_fuel = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--fuel-points", wasm_path, "-o", cwasm_metered_path });
+        const r_fuel = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", "--fuel-points", wasm_path, "-o", cwasm_metered_path });
         defer r_fuel.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_fuel.exit_code);
 
-        const r_canc = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_cancel_path });
+        const r_canc = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", "--cancel-points", wasm_path, "-o", cwasm_cancel_path });
         defer r_canc.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_canc.exit_code);
     }
@@ -1319,7 +1319,7 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
 
     // 1. Help text includes new flags on both `run` and `serve`
     {
-        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "help" });
+        const r = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "help" });
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r.exit_code);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "--fuel") != null);
@@ -1329,7 +1329,7 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
         try testing.expect(std.mem.indexOf(u8, r.stdout, "--invoke") != null);
     }
     {
-        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "serve", "help" });
+        const r = try runBin(testing.allocator, io, zamr_bin, &.{ "serve", "help" });
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r.exit_code);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "--fuel") != null);
@@ -1340,48 +1340,48 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
 
     // 2. Legacy --heap-size rejected with exit code 2
     {
-        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--heap-size=65536", wasm_path });
+        const r = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--heap-size=65536", wasm_path });
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 2), r.exit_code);
         try testing.expect(std.mem.indexOf(u8, r.stderr, "--max-memory") != null);
     }
     {
-        const r = try runBin(testing.allocator, io, wamr_bin, &.{ "serve", "--fuel=0", wasm_path });
+        const r = try runBin(testing.allocator, io, zamr_bin, &.{ "serve", "--fuel=0", wasm_path });
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 2), r.exit_code);
     }
 
-    // 3. Unmetered .cwasm fails closed for BOTH --fuel AND --timeout; wamrc --fuel-points / --cancel-points succeed!
+    // 3. Unmetered .cwasm fails closed for BOTH --fuel AND --timeout; zamrc --fuel-points / --cancel-points succeed!
     if (has_aot) {
-        const r_no_fuel = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", "1000", "--invoke", "spin", cwasm_unmetered_path });
+        const r_no_fuel = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--fuel", "1000", "--invoke", "spin", cwasm_unmetered_path });
         defer r_no_fuel.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 2), r_no_fuel.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_no_fuel.stderr, "--fuel-points") != null);
 
-        const r_no_to = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout", "50", "--invoke", "spin", cwasm_unmetered_path });
+        const r_no_to = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--timeout", "50", "--invoke", "spin", cwasm_unmetered_path });
         defer r_no_to.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 2), r_no_to.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_no_to.stderr, "--cancel-points") != null);
 
         // Precompiled .cwasm with --invoke works
-        const r_inv = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--invoke=add=19,23", cwasm_unmetered_path });
+        const r_inv = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--invoke=add=19,23", cwasm_unmetered_path });
         defer r_inv.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_inv.exit_code);
         try testing.expectEqualStrings("42\n", r_inv.stdout);
 
-        // `wamrc compile --fuel-points` enforces --fuel AND works unmetered without --fuel
-        const r_m_fuel = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel=200", "--invoke", "spin", cwasm_metered_path });
+        // `zamrc compile --fuel-points` enforces --fuel AND works unmetered without --fuel
+        const r_m_fuel = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--fuel=200", "--invoke", "spin", cwasm_metered_path });
         defer r_m_fuel.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), r_m_fuel.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_m_fuel.stderr, "fuel exhausted") != null);
 
-        const r_m_unm = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--invoke", "count=200", cwasm_metered_path });
+        const r_m_unm = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--invoke", "count=200", cwasm_metered_path });
         defer r_m_unm.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_m_unm.exit_code);
         try testing.expectEqualStrings("200\n", r_m_unm.stdout);
 
-        // `wamrc compile --cancel-points` enforces --timeout
-        const r_c_to = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=40", "--invoke", "spin", cwasm_cancel_path });
+        // `zamrc compile --cancel-points` enforces --timeout
+        const r_c_to = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--timeout=40", "--invoke", "spin", cwasm_cancel_path });
         defer r_c_to.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), r_c_to.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_c_to.stderr, "timed out") != null);
@@ -1404,7 +1404,7 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
             .{ .args = &.{ "run", "--invoke", "swap=10,20", target_artifact }, .expected = "20\n10\n" },
         };
         for (cases) |c| {
-            const r = try runBin(testing.allocator, io, wamr_bin, c.args);
+            const r = try runBin(testing.allocator, io, zamr_bin, c.args);
             defer r.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 0), r.exit_code);
             try testing.expectEqualStrings(c.expected, r.stdout);
@@ -1419,12 +1419,12 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
             &.{ "run", "--invoke", "add=1,notanint", target_artifact },
         };
         for (bad_invokes) |args| {
-            const r = try runBin(testing.allocator, io, wamr_bin, args);
+            const r = try runBin(testing.allocator, io, zamr_bin, args);
             defer r.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 2), r.exit_code);
         }
         if (can_run_core_wasm) {
-            const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--invoke", "simd_fn=0", simd_path });
+            const r = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--invoke", "simd_fn=0", simd_path });
             defer r.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 2), r.exit_code);
         }
@@ -1432,12 +1432,12 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
 
     // 4c. --fuel exhaustion on infinite loop, success on bounded loop, shared budget across (start)+export
     {
-        const r_fail = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", "500", "--invoke", "spin", target_artifact });
+        const r_fail = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--fuel", "500", "--invoke", "spin", target_artifact });
         defer r_fail.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), r_fail.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_fail.stderr, "fuel exhausted") != null);
 
-        const r_ok = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel=5000", "--invoke", "count=20", target_artifact });
+        const r_ok = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--fuel=5000", "--invoke", "count=20", target_artifact });
         defer r_ok.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_ok.exit_code);
         try testing.expectEqualStrings("20\n", r_ok.stdout);
@@ -1445,14 +1445,14 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
         if (can_run_core_wasm) {
             // (start) burns ~40 ticks (AOT) / ~500 ops (interp); run() burns another ~40 / ~500.
             // A budget that fits one half but not both must exhaust fuel!
-            const half_budget: []const u8 = if (wamr.config.jit) "60" else "650";
-            const full_budget: []const u8 = if (wamr.config.jit) "200" else "5000";
-            const r_half = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", half_budget, "--invoke", "run", start_path });
+            const half_budget: []const u8 = if (zamr.config.jit) "60" else "650";
+            const full_budget: []const u8 = if (zamr.config.jit) "200" else "5000";
+            const r_half = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--fuel", half_budget, "--invoke", "run", start_path });
             defer r_half.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 1), r_half.exit_code);
             try testing.expect(std.mem.indexOf(u8, r_half.stderr, "fuel exhausted") != null);
 
-            const r_full = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--fuel", full_budget, "--invoke", "run", start_path });
+            const r_full = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--fuel", full_budget, "--invoke", "run", start_path });
             defer r_full.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 0), r_full.exit_code);
             try testing.expectEqualStrings("42\n", r_full.stdout);
@@ -1462,20 +1462,20 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
     // 4d. --timeout stops infinite loop and blocking atomic.wait32, and does not delay fast exit
     {
         const t0 = std.Io.Clock.Timestamp.now(io, .awake);
-        const r_fast = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout", "30000", "--invoke", "add=3,4", target_artifact });
+        const r_fast = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--timeout", "30000", "--invoke", "add=3,4", target_artifact });
         defer r_fast.deinit(testing.allocator);
         const fast_ms = t0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
         try testing.expectEqual(@as(u8, 0), r_fast.exit_code);
         try testing.expectEqualStrings("7\n", r_fast.stdout);
         try testing.expect(fast_ms < 5_000);
 
-        const r_to = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=50", "--invoke", "spin", target_artifact });
+        const r_to = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--timeout=50", "--invoke", "spin", target_artifact });
         defer r_to.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), r_to.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_to.stderr, "timed out") != null);
 
         if (can_run_core_wasm) {
-            const r_wait = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--timeout=50", "--invoke", "wait32=-1,0", wait_path });
+            const r_wait = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--timeout=50", "--invoke", "wait32=-1,0", wait_path });
             defer r_wait.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 1), r_wait.exit_code);
             try testing.expect(std.mem.indexOf(u8, r_wait.stderr, "timed out") != null);
@@ -1484,17 +1484,17 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
 
     // 4e. --max-memory caps memory.grow and rejects oversized initial memory
     {
-        const r_grow_ok = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-memory", "131072", "--invoke", "grow_mem=1", target_artifact });
+        const r_grow_ok = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--max-memory", "131072", "--invoke", "grow_mem=1", target_artifact });
         defer r_grow_ok.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_grow_ok.exit_code);
         try testing.expectEqualStrings("1\n", r_grow_ok.stdout);
 
-        const r_grow_cap = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-memory=131072", "--invoke", "grow_mem=2", target_artifact });
+        const r_grow_cap = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--max-memory=131072", "--invoke", "grow_mem=2", target_artifact });
         defer r_grow_cap.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_grow_cap.exit_code);
         try testing.expectEqualStrings("-1\n", r_grow_cap.stdout);
 
-        const r_init_fail = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-memory=32768", "--invoke", "noop", target_artifact });
+        const r_init_fail = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--max-memory=32768", "--invoke", "noop", target_artifact });
         defer r_init_fail.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), r_init_fail.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_init_fail.stderr, "memory limit exceeded") != null);
@@ -1502,17 +1502,17 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
 
     // 4f. --max-table-elements caps table.grow and rejects oversized initial table
     {
-        const r_tbl_ok = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-table-elements", "4", "--invoke", "grow_tbl=2", target_artifact });
+        const r_tbl_ok = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--max-table-elements", "4", "--invoke", "grow_tbl=2", target_artifact });
         defer r_tbl_ok.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_tbl_ok.exit_code);
         try testing.expectEqualStrings("2\n", r_tbl_ok.stdout);
 
-        const r_tbl_cap = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-table-elements=4", "--invoke", "grow_tbl=3", target_artifact });
+        const r_tbl_cap = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--max-table-elements=4", "--invoke", "grow_tbl=3", target_artifact });
         defer r_tbl_cap.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 0), r_tbl_cap.exit_code);
         try testing.expectEqualStrings("-1\n", r_tbl_cap.stdout);
 
-        const r_tbl_init = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--max-table-elements=1", "--invoke", "noop", target_artifact });
+        const r_tbl_init = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--max-table-elements=1", "--invoke", "noop", target_artifact });
         defer r_tbl_init.deinit(testing.allocator);
         try testing.expectEqual(@as(u8, 1), r_tbl_init.exit_code);
         try testing.expect(std.mem.indexOf(u8, r_tbl_init.stderr, "table element limit exceeded") != null);
@@ -1520,9 +1520,9 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
 
     // 4g. --stack-size works in interpreter-only builds and is rejected in AOT/JIT builds
     {
-        const r_stack = try runBin(testing.allocator, io, wamr_bin, &.{ "run", "--stack-size=1024", "--invoke", "add=5,6", target_artifact });
+        const r_stack = try runBin(testing.allocator, io, zamr_bin, &.{ "run", "--stack-size=1024", "--invoke", "add=5,6", target_artifact });
         defer r_stack.deinit(testing.allocator);
-        if (comptime wamr.config.interp and !wamr.config.aot) {
+        if (comptime zamr.config.interp and !zamr.config.aot) {
             try testing.expectEqual(@as(u8, 0), r_stack.exit_code);
             try testing.expectEqualStrings("11\n", r_stack.stdout);
         } else {
@@ -1533,26 +1533,26 @@ test "cli e2e: sandbox limits, --invoke, wamrc --fuel-points/--cancel-points, an
 }
 
 test "cli e2e: a component reads stdin to its end" {
-    if (comptime !(wamr.config.aot and can_exec_aot)) return error.SkipZigTest;
+    if (comptime !(zamr.config.aot and can_exec_aot)) return error.SkipZigTest;
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
-    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    // `zamrc run` starts the `zamr` named by `ZAMR_BIN`.
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse return error.SkipZigTest;
     const component = "tests/regressions/stream-end/stdin.wasm";
     const output = ".zig-cache/cli-stream-end";
     cwd.createDirPath(io, output) catch return error.SkipZigTest;
     defer cwd.deleteTree(io, output) catch {};
 
     const commands = [_][]const []const u8{
-        &.{ wamrc_bin, "run", "-o", output ++ "/stdin.cwasm", component },
-        &.{ wamr_bin, "run", component },
+        &.{ zamrc_bin, "run", "-o", output ++ "/stdin.cwasm", component },
+        &.{ zamr_bin, "run", component },
     };
     for ([_][]const u8{ "", "abcdefgh" }) |input| {
         try cwd.writeFile(io, .{ .sub_path = output ++ "/input", .data = input });
-        for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+        for (commands[0..if (zamr.config.jit) 2 else 1]) |argv| {
             errdefer std.debug.print("{d} bytes: {s} {s}\n", .{ input.len, argv[0], argv[1] });
             const file = try cwd.openFile(io, output ++ "/input", .{});
             defer file.close(io);
@@ -1569,14 +1569,14 @@ test "cli e2e: a module with an import that is not defined does not run" {
     const cwd = std.Io.Dir.cwd();
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    const wamr_bin = env_map.get("WAMR_BIN") orelse "./zig-out/bin/wamr";
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse "./zig-out/bin/wamrc";
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse "./zig-out/bin/zamr";
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse "./zig-out/bin/zamrc";
     {
-        var f = cwd.openFile(io, wamr_bin, .{}) catch return error.SkipZigTest;
+        var f = cwd.openFile(io, zamr_bin, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
-    const has_aot = wamr.config.aot and can_exec_aot;
-    const can_run_core_wasm = wamr.config.jit or (wamr.config.interp and !wamr.config.aot);
+    const has_aot = zamr.config.aot and can_exec_aot;
+    const can_run_core_wasm = zamr.config.jit or (zamr.config.interp and !zamr.config.aot);
     const cache_dir = try cwd.createDirPathOpen(io, ".zig-cache", .{});
     const wasm_name = "cli-unresolved-import.wasm";
     const cwasm_name = "cli-unresolved-import.cwasm";
@@ -1672,14 +1672,14 @@ test "cli e2e: a module with an import that is not defined does not run" {
             count += 1;
         }
         if (has_aot) {
-            const compiled = try runBin(testing.allocator, io, wamrc_bin, &.{ "compile", ".zig-cache/" ++ wasm_name, "-o", ".zig-cache/" ++ cwasm_name });
+            const compiled = try runBin(testing.allocator, io, zamrc_bin, &.{ "compile", ".zig-cache/" ++ wasm_name, "-o", ".zig-cache/" ++ cwasm_name });
             defer compiled.deinit(testing.allocator);
             try testing.expectEqual(@as(u8, 0), compiled.exit_code);
             artifacts[count] = ".zig-cache/" ++ cwasm_name;
             count += 1;
         }
         for (artifacts[0..count]) |artifact| {
-            const r = try runBin(testing.allocator, io, wamr_bin, &.{ "run", artifact });
+            const r = try runBin(testing.allocator, io, zamr_bin, &.{ "run", artifact });
             defer r.deinit(testing.allocator);
             errdefer std.debug.print("{s}: exit code {d}\n{s}\n", .{ artifact, r.exit_code, r.stderr });
             try testing.expectEqual(@as(u8, if (case.message == null) 0 else 1), r.exit_code);
@@ -1694,14 +1694,14 @@ test "cli e2e: a module with an import that is not defined does not run" {
 }
 
 test "cli e2e: an unresolved import in a component traps" {
-    if (comptime !(wamr.config.aot and can_exec_aot)) return error.SkipZigTest;
+    if (comptime !(zamr.config.aot and can_exec_aot)) return error.SkipZigTest;
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
-    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    // `zamrc run` starts the `zamr` named by `ZAMR_BIN`.
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse return error.SkipZigTest;
     const output = "cli-unresolved-component";
     cwd.createDirPath(io, ".zig-cache/" ++ output) catch return error.SkipZigTest;
     defer cwd.deleteTree(io, ".zig-cache/" ++ output) catch {};
@@ -1714,8 +1714,8 @@ test "cli e2e: an unresolved import in a component traps" {
     };
     for (cases) |case| {
         const runs = [_]struct { bin: []const u8, args: []const []const u8, enabled: bool = true }{
-            .{ .bin = wamrc_bin, .args = &.{ "run", "-o", ".zig-cache/" ++ output ++ "/component.cwasm", case.component } },
-            .{ .bin = wamr_bin, .args = &.{ "run", case.component }, .enabled = wamr.config.jit },
+            .{ .bin = zamrc_bin, .args = &.{ "run", "-o", ".zig-cache/" ++ output ++ "/component.cwasm", case.component } },
+            .{ .bin = zamr_bin, .args = &.{ "run", case.component }, .enabled = zamr.config.jit },
         };
         for (runs) |run| {
             if (!run.enabled) continue;
@@ -1733,29 +1733,29 @@ test "cli e2e: an unresolved import in a component traps" {
 }
 
 test "cli e2e: a component owns the error of a failed write" {
-    if (comptime !(wamr.config.aot and can_exec_aot) or builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !(zamr.config.aot and can_exec_aot) or builtin.os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
     var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
-    // `wamrc run` starts the `wamr` named by `WAMR_BIN`.
-    const wamr_bin = env_map.get("WAMR_BIN") orelse return error.SkipZigTest;
-    const wamrc_bin = env_map.get("WAMRC_BIN") orelse return error.SkipZigTest;
+    // `zamrc run` starts the `zamr` named by `ZAMR_BIN`.
+    const zamr_bin = env_map.get("ZAMR_BIN") orelse return error.SkipZigTest;
+    const zamrc_bin = env_map.get("ZAMRC_BIN") orelse return error.SkipZigTest;
     const component = "tests/regressions/stream-end/failure.wasm";
     const output = ".zig-cache/cli-stream-failure";
     cwd.createDirPath(io, output) catch return error.SkipZigTest;
     defer cwd.deleteTree(io, output) catch {};
 
     const commands = [_][]const []const u8{
-        &.{ wamrc_bin, "run", "-o", output ++ "/failure.cwasm", component },
-        &.{ wamr_bin, "run", component },
+        &.{ zamrc_bin, "run", "-o", output ++ "/failure.cwasm", component },
+        &.{ zamr_bin, "run", component },
     };
     const full = try cwd.openFile(io, "/dev/full", .{ .mode = .write_only });
     defer full.close(io);
     // Normal use, use after the drop, and a second drop. The last two trap.
     for ([_][]const u8{ "n", "u", "d" }, [_]u8{ 0, 1, 1 }) |mode, code| {
         try cwd.writeFile(io, .{ .sub_path = output ++ "/input", .data = mode });
-        for (commands[0..if (wamr.config.jit) 2 else 1]) |argv| {
+        for (commands[0..if (zamr.config.jit) 2 else 1]) |argv| {
             errdefer std.debug.print("{s}: {s} {s}\n", .{ mode, argv[0], argv[1] });
             const file = try cwd.openFile(io, output ++ "/input", .{});
             defer file.close(io);

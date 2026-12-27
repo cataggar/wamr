@@ -103,9 +103,9 @@ fn run(init: std.process.Init, root_path: []const u8, runner_override: ?[]const 
     const cwd = Dir.cwd();
     const root = try cwd.realPathFileAlloc(io, root_path, allocator);
     const suite = try std.fs.path.resolve(allocator, &.{ root, "tests/wasi-testsuite/tests/rust/testsuite/wasm32-wasip3" });
-    const jit = if (init.environ_map.get("WAMR_JIT_TESTSUITE")) |value| value.len != 0 else false;
+    const jit = if (init.environ_map.get("ZAMR_JIT_TESTSUITE")) |value| value.len != 0 else false;
     if (jit) try removeJitSidecars(io, suite);
-    const override = init.environ_map.get("WAMR_P3_REPORT");
+    const override = init.environ_map.get("ZAMR_P3_REPORT");
     const report = if (override != null and override.?.len != 0) override.? else try std.fs.path.join(allocator, &.{ root, "zig-out", if (jit) "wasi-p3-unfiltered-jit.json" else "wasi-p3-unfiltered-aot.json" });
     try cwd.createDirPath(io, std.fs.path.dirname(report) orelse ".");
     cwd.deleteFile(io, report) catch |err| switch (err) {
@@ -123,7 +123,7 @@ fn run(init: std.process.Init, root_path: []const u8, runner_override: ?[]const 
         "--test-suite",
         suite,
         "--runtime-adapter",
-        "wamr-zig",
+        "zamr-zig",
         "--json-output-location",
         report,
     };

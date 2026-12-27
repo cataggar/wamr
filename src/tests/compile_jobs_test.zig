@@ -1,7 +1,7 @@
 //! Compiling with several threads must not show in the output.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
 const testing = std.testing;
 const Bytes = std.ArrayList(u8);
@@ -82,8 +82,8 @@ fn buildModule() !Bytes {
 test "the artifact is the same at every job count" {
     var wasm = try buildModule();
     defer wasm.deinit(allocator);
-    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| for ([_]bool{ true, false }) |optimize| {
-        const compile = wamr.component_aot_compile.compileCoreWasm;
+    for ([_]zamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| for ([_]bool{ true, false }) |optimize| {
+        const compile = zamr.component_aot_compile.compileCoreWasm;
         const expected = try compile(allocator, wasm.items, .{ .target_arch = target, .optimize = optimize });
         defer allocator.free(expected);
         for ([_]u32{ 2, 3, 8, 8, 8, 64 }) |jobs| {
@@ -97,9 +97,9 @@ test "the artifact is the same at every job count" {
 test "a codegen cache reuses the same functions at every job count" {
     var wasm = try buildModule();
     defer wasm.deinit(allocator);
-    const compile = wamr.component_aot_compile.compileCoreWasmCached;
+    const compile = zamr.component_aot_compile.compileCoreWasmCached;
 
-    var produced: ?wamr.codegen_cache.Cache = null;
+    var produced: ?zamr.codegen_cache.Cache = null;
     defer if (produced) |*cache| cache.deinit(allocator);
     const expected = try compile(allocator, wasm.items, .{ .target_arch = .x86_64 }, .{ .produced = &produced });
     defer allocator.free(expected);
@@ -115,7 +115,7 @@ test "a codegen cache reuses the same functions at every job count" {
     }
 }
 
-const Options = wamr.component_aot_compile.PrecompileOptions;
+const Options = zamr.component_aot_compile.PrecompileOptions;
 const Control = std.meta.Child(std.meta.Child(@FieldType(Options, "control")));
 const Metrics = std.meta.Child(std.meta.Child(@FieldType(Options, "metrics")));
 
@@ -160,8 +160,8 @@ test "a control interrupts codegen between functions at any job count" {
     defer wasm.deinit(allocator);
     Interrupter.is_caller = true;
     defer Interrupter.is_caller = false;
-    const compile = wamr.component_aot_compile.compileCoreWasm;
-    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| for ([_]u32{ 1, 8 }) |jobs| {
+    const compile = zamr.component_aot_compile.compileCoreWasm;
+    for ([_]zamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| for ([_]u32{ 1, 8 }) |jobs| {
         for ([_]bool{ false, true }) |by_deadline| {
             var interrupter: Interrupter = .{ .stop_after = 5, .by_deadline = by_deadline };
             var control = interrupter.control();
@@ -201,10 +201,10 @@ test "a control interrupts codegen between functions at any job count" {
 test "a code size limit holds for functions taken from a codegen cache" {
     var wasm = try buildModule();
     defer wasm.deinit(allocator);
-    const compile = wamr.component_aot_compile.compileCoreWasmCached;
-    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| {
+    const compile = zamr.component_aot_compile.compileCoreWasmCached;
+    for ([_]zamr.passes.TargetArch{ .x86_64, .aarch64 }) |target| {
         var metrics: Metrics = .{};
-        var produced: ?wamr.codegen_cache.Cache = null;
+        var produced: ?zamr.codegen_cache.Cache = null;
         defer if (produced) |*cache| cache.deinit(allocator);
         const expected = try compile(allocator, wasm.items, .{ .target_arch = target, .metrics = &metrics }, .{ .produced = &produced });
         defer allocator.free(expected);
@@ -245,15 +245,15 @@ test "a code size limit counts lazy entry stubs" {
     defer wasm.deinit(allocator);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const module = try wamr.loader.load(wasm.items, arena.allocator());
-    var ir_module = try wamr.frontend.lowerModule(&module, allocator);
+    const module = try zamr.loader.load(wasm.items, arena.allocator());
+    var ir_module = try zamr.frontend.lowerModule(&module, allocator);
     defer ir_module.deinit();
 
     const all: [leaf_count + caller_count]bool = @splat(true);
     const stubs_only = struct {
-        fn compile(module_ir: *const wamr.ir.IrModule, limit: usize) !usize {
+        fn compile(module_ir: *const zamr.ir.IrModule, limit: usize) !usize {
             var control: Control = .{ .remaining_polls = 1_000_000, .max_code_bytes = limit };
-            const result = try wamr.x86_64_compile.compileModuleCachedWithOptions(module_ir, null, allocator, .{
+            const result = try zamr.x86_64_compile.compileModuleCachedWithOptions(module_ir, null, allocator, .{
                 .control = &control,
                 .lazy_skip = &all,
                 .lazy_entry_stubs = &all,
@@ -277,10 +277,10 @@ test "AArch64 code generation without a cache obeys the compile control" {
     defer wasm.deinit(allocator);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var wasm_module = try wamr.loader.load(wasm.items, arena.allocator());
-    var module = try wamr.frontend.lowerModule(&wasm_module, allocator);
+    var wasm_module = try zamr.loader.load(wasm.items, arena.allocator());
+    var module = try zamr.frontend.lowerModule(&wasm_module, allocator);
     defer module.deinit();
-    const compile = wamr.aarch64_compile;
+    const compile = zamr.aarch64_compile;
     const leaf = &module.functions.items[0];
 
     const module_code = try compile.compileModule(&module, allocator);

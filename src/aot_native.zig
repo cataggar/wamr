@@ -40,17 +40,17 @@ pub const Result = extern struct {
 };
 pub const Handle = struct { instance: *aot.Instance, config: *const Config };
 
-pub export fn wamr_aot_contract_version() u32 {
+pub export fn zamr_aot_contract_version() u32 {
     return @import("runtime/aot/native_abi.zig").contract_version;
 }
 
 /// Config and CImport descriptors (including strings/signatures/contexts) must
 /// remain alive until destroy. Bytes are copied. On failure out is null.
-pub export fn wamr_aot_load(config: *const Config, bytes: ?[*]const u8, length: usize, imports: ?[*]const CImport, import_count: usize, out: *?*Handle) Result {
+pub export fn zamr_aot_load(config: *const Config, bytes: ?[*]const u8, length: usize, imports: ?[*]const CImport, import_count: usize, out: *?*Handle) Result {
     return load(config, bytes, length, imports, import_count, out, null);
 }
 
-pub export fn wamr_aot_load_timed(config: *const Config, bytes: ?[*]const u8, length: usize, imports: ?[*]const CImport, import_count: usize, out: *?*Handle, timings: *aot.LoadTimings) Result {
+pub export fn zamr_aot_load_timed(config: *const Config, bytes: ?[*]const u8, length: usize, imports: ?[*]const CImport, import_count: usize, out: *?*Handle, timings: *aot.LoadTimings) Result {
     timings.* = .{};
     return load(config, bytes, length, imports, import_count, out, timings);
 }
@@ -131,15 +131,15 @@ fn load(config: *const Config, bytes: ?[*]const u8, length: usize, imports: ?[*]
     return .{};
 }
 
-pub export fn wamr_aot_destroy(handle: *Handle) void {
+pub export fn zamr_aot_destroy(handle: *Handle) void {
     const allocator = makeAllocator(handle.config);
     handle.instance.deinit();
     allocator.destroy(handle);
 }
-pub export fn wamr_aot_start(handle: *Handle) Result {
+pub export fn zamr_aot_start(handle: *Handle) Result {
     return outcome(handle.instance.start() catch |err| return failure(err));
 }
-pub export fn wamr_aot_call(handle: *Handle, name: ?[*]const u8, name_len: usize, args: ?[*]const CValue, arg_count: usize, results: ?[*]CValue, result_capacity: usize) Result {
+pub export fn zamr_aot_call(handle: *Handle, name: ?[*]const u8, name_len: usize, args: ?[*]const CValue, arg_count: usize, results: ?[*]CValue, result_capacity: usize) Result {
     if (arg_count > 16) return failure(error.ArgumentCountMismatch);
     const export_name = checkedSlice(u8, name, name_len) orelse return failure(error.InvalidArgument);
     const arguments = checkedSlice(CValue, args, arg_count) orelse return failure(error.InvalidArgument);
@@ -154,21 +154,21 @@ pub export fn wamr_aot_call(handle: *Handle, name: ?[*]const u8, name_len: usize
     if (result == .returned and result.returned == 1) results.?[0] = .{ .kind = @backingInt(std.meta.activeTag(returned[0])), .bits = returned[0].raw() };
     return outcome(result);
 }
-pub export fn wamr_aot_memory(handle: *Handle, length: *usize) [*]u8 {
+pub export fn zamr_aot_memory(handle: *Handle, length: *usize) [*]u8 {
     const bytes = handle.instance.memory();
     length.* = bytes.len;
     return bytes.ptr;
 }
-pub export fn wamr_aot_host_memory(context: *aot.HostContext, length: *usize) [*]u8 {
+pub export fn zamr_aot_host_memory(context: *aot.HostContext, length: *usize) [*]u8 {
     const bytes = context.memory();
     length.* = bytes.len;
     return bytes.ptr;
 }
-pub export fn wamr_aot_host_clock(context: *aot.HostContext, ns: *u64) c_int {
+pub export fn zamr_aot_host_clock(context: *aot.HostContext, ns: *u64) c_int {
     ns.* = context.monotonicNs() catch return -1;
     return 0;
 }
-pub export fn wamr_aot_host_exit(context: *aot.HostContext, code: u32) void {
+pub export fn zamr_aot_host_exit(context: *aot.HostContext, code: u32) void {
     context.terminate(code);
 }
 fn checkedSlice(comptime T: type, pointer: ?[*]const T, length: usize) ?[]const T {

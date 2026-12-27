@@ -53,12 +53,12 @@ jobs:
       matrix:
         slot: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
-      ROOT: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86
-      HOME: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/home
-      TMPDIR: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/tmp
-      XDG_CACHE_HOME: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/xdg-cache
-      ZIG_GLOBAL_CACHE_DIR: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/zig-global-cache
-      ZIG_LOCAL_CACHE_DIR: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/zig-local-cache
+      ROOT: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86
+      HOME: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/home
+      TMPDIR: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/tmp
+      XDG_CACHE_HOME: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/xdg-cache
+      ZIG_GLOBAL_CACHE_DIR: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/zig-global-cache
+      ZIG_LOCAL_CACHE_DIR: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/zig-local-cache
     steps:
       - name: Acquire target x86 CPU class
         id: acquire
@@ -104,8 +104,8 @@ jobs:
           PREFLIGHT_PLATFORM: ${{ inputs.preflight_platform }}
         run: |
           set -euo pipefail
-          sudo mkdir -p /d/wamr-duration-cross
-          sudo chown "$USER":"$(id -gn)" /d /d/wamr-duration-cross
+          sudo mkdir -p /d/zamr-duration-cross
+          sudo chown "$USER":"$(id -gn)" /d /d/zamr-duration-cross
           case "$ROOT:$HOME:$TMPDIR:$XDG_CACHE_HOME:$ZIG_GLOBAL_CACHE_DIR:$ZIG_LOCAL_CACHE_DIR" in
             /d/*:/d/*:/d/*:/d/*:/d/*:/d/*) ;;
             *) echo "all diagnostic paths must remain under /d" >&2; exit 2 ;;
@@ -137,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           git -C "$ROOT/source" init
-          git -C "$ROOT/source" remote add origin https://github.com/cataggar/wamr.git
+          git -C "$ROOT/source" remote add origin https://github.com/wazig-dev/zamr.git
           git -C "$ROOT/source" fetch --depth=1 origin "$SOURCE_SHA"
           git -C "$ROOT/source" checkout --detach FETCH_HEAD
           test "$(git -C "$ROOT/source" rev-parse HEAD)" = "$SOURCE_SHA"
@@ -154,7 +154,7 @@ jobs:
           ghr-version: v0.10.5
           tools: |
             cataggar/zig@v0.17.1 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
-            cataggar/zig@v0.16.0 ?id=wamr-benchmark-zig016&alias=zig:zig016 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+            cataggar/zig@v0.16.0 ?id=zamr-benchmark-zig016&alias=zig:zig016 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 
       - name: Test diagnostic harness
         if: ${{ steps.acquire.outputs.should_run == 'true' }}
@@ -208,8 +208,8 @@ jobs:
         with:
           name: wasi-thread-duration-cross-ubuntu-22.04-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/report.json
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/report.md
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/report.json
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/report.md
           if-no-files-found: error
           retention-days: 90
 
@@ -219,8 +219,8 @@ jobs:
         with:
           name: wasi-thread-duration-cross-readiness-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/preflight-readiness.json
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/preflight-readiness.md
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/preflight-readiness.json
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/preflight-readiness.md
           if-no-files-found: error
           retention-days: 90
 
@@ -230,8 +230,8 @@ jobs:
         with:
           name: wasi-thread-duration-cross-failure-x86-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/failure-diagnostic.json
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/failure-diagnostic.md
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/failure-diagnostic.json
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-x86/output/failure-diagnostic.md
           if-no-files-found: ignore
           retention-days: 90
 
@@ -240,7 +240,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$ROOT" in
-            "/d/wamr-duration-cross/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-x86") ;;
+            "/d/zamr-duration-cross/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-x86") ;;
             *) exit 2 ;;
           esac
           rm -rf -- "$ROOT" || { sleep 1; rm -rf -- "$ROOT"; }
@@ -254,12 +254,12 @@ jobs:
       contents: read
       attestations: read
     env:
-      ROOT: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm
-      HOME: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/home
-      TMPDIR: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/tmp
-      XDG_CACHE_HOME: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/xdg-cache
-      ZIG_GLOBAL_CACHE_DIR: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/zig-global-cache
-      ZIG_LOCAL_CACHE_DIR: /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/zig-local-cache
+      ROOT: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm
+      HOME: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/home
+      TMPDIR: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/tmp
+      XDG_CACHE_HOME: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/xdg-cache
+      ZIG_GLOBAL_CACHE_DIR: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/zig-global-cache
+      ZIG_LOCAL_CACHE_DIR: /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/zig-local-cache
     steps:
       - name: Validate runner and create run-scoped paths
         env:
@@ -271,8 +271,8 @@ jobs:
           PREFLIGHT_PLATFORM: ${{ inputs.preflight_platform }}
         run: |
           set -euo pipefail
-          sudo mkdir -p /d/wamr-duration-cross
-          sudo chown "$USER":"$(id -gn)" /d /d/wamr-duration-cross
+          sudo mkdir -p /d/zamr-duration-cross
+          sudo chown "$USER":"$(id -gn)" /d /d/zamr-duration-cross
           case "$ROOT:$HOME:$TMPDIR:$XDG_CACHE_HOME:$ZIG_GLOBAL_CACHE_DIR:$ZIG_LOCAL_CACHE_DIR" in
             /d/*:/d/*:/d/*:/d/*:/d/*:/d/*) ;;
             *) echo "all diagnostic paths must remain under /d" >&2; exit 2 ;;
@@ -303,7 +303,7 @@ jobs:
         run: |
           set -euo pipefail
           git -C "$ROOT/source" init
-          git -C "$ROOT/source" remote add origin https://github.com/cataggar/wamr.git
+          git -C "$ROOT/source" remote add origin https://github.com/wazig-dev/zamr.git
           git -C "$ROOT/source" fetch --depth=1 origin "$SOURCE_SHA"
           git -C "$ROOT/source" checkout --detach FETCH_HEAD
           test "$(git -C "$ROOT/source" rev-parse HEAD)" = "$SOURCE_SHA"
@@ -319,7 +319,7 @@ jobs:
           ghr-version: v0.10.5
           tools: |
             cataggar/zig@v0.17.1 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
-            cataggar/zig@v0.16.0 ?id=wamr-benchmark-zig016&alias=zig:zig016 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
+            cataggar/zig@v0.16.0 ?id=zamr-benchmark-zig016&alias=zig:zig016 RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 
       - name: Test diagnostic harness
         if: ${{ inputs.preflight_only }}
@@ -373,8 +373,8 @@ jobs:
         with:
           name: wasi-thread-duration-cross-ubuntu-24.04-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/report.json
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/report.md
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/report.json
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/report.md
           if-no-files-found: error
           retention-days: 90
 
@@ -384,8 +384,8 @@ jobs:
         with:
           name: wasi-thread-duration-cross-readiness-arm-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/preflight-readiness.json
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/preflight-readiness.md
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/preflight-readiness.json
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/preflight-readiness.md
           if-no-files-found: error
           retention-days: 90
 
@@ -395,8 +395,8 @@ jobs:
         with:
           name: wasi-thread-duration-cross-failure-arm-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/failure-diagnostic.json
-            /d/wamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/failure-diagnostic.md
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/failure-diagnostic.json
+            /d/zamr-duration-cross/${{ github.run_id }}-${{ github.run_attempt }}-arm/output/failure-diagnostic.md
           if-no-files-found: ignore
           retention-days: 90
 
@@ -405,7 +405,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$ROOT" in
-            "/d/wamr-duration-cross/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-arm") ;;
+            "/d/zamr-duration-cross/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-arm") ;;
             *) exit 2 ;;
           esac
           rm -rf -- "$ROOT" || { sleep 1; rm -rf -- "$ROOT"; }

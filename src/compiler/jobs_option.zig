@@ -1,7 +1,7 @@
-//! The `--jobs` option of the `wamrc` subcommands that compile.
+//! The `--jobs` option of the `zamrc` subcommands that compile.
 
 const std = @import("std");
-const parallel = @import("wamr").parallel;
+const parallel = @import("zamr").parallel;
 
 /// Threads to compile with unless the option says otherwise.
 pub fn default() u32 {

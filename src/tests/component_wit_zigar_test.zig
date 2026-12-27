@@ -8,20 +8,20 @@
 
 const std = @import("std");
 const testing = std.testing;
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 
-const canon = wamr.component_canon_comptime;
-const coro = wamr.component_coro;
-const comp_aot = wamr.component_aot;
-const instance_mod = wamr.component_instance;
-const ctypes = wamr.component_types;
-const executor = wamr.component_executor;
-const async_mod = wamr.component_async;
-const async_canon = wamr.component_async_canon;
-const abi = wamr.canonical_abi;
-const wasi_cli = wamr.wasi_cli_adapter;
-const ExecEnv = wamr.exec_env.ExecEnv;
+const canon = zamr.component_canon_comptime;
+const coro = zamr.component_coro;
+const comp_aot = zamr.component_aot;
+const instance_mod = zamr.component_instance;
+const ctypes = zamr.component_types;
+const executor = zamr.component_executor;
+const async_mod = zamr.component_async;
+const async_canon = zamr.component_async_canon;
+const abi = zamr.canonical_abi;
+const wasi_cli = zamr.wasi_cli_adapter;
+const ExecEnv = zamr.exec_env.ExecEnv;
 
 // Core module exporting `(memory "memory" 1)` and `(func (export "add42") (param i32) (result i32))`
 const add42_core_wasm = [_]u8{
@@ -297,9 +297,9 @@ test "#1134: zero-copy stream<u8> stdout write-via-stream and stdin read-via-str
     defer stdin_results[0].deinit(allocator);
     const stdin_handle = stdin_results[0].tuple_val[0].handle;
 
-    var dummy_mod = wamr.types.WasmModule{};
-    const dummy_inst = try wamr.instance.instantiate(&dummy_mod, allocator);
-    defer wamr.instance.destroy(dummy_inst);
+    var dummy_mod = zamr.types.WasmModule{};
+    const dummy_inst = try zamr.instance.instantiate(&dummy_mod, allocator);
+    defer zamr.instance.destroy(dummy_inst);
     var env = try ExecEnv.create(dummy_inst, 256, allocator);
     defer env.destroy();
 
@@ -376,9 +376,9 @@ test "#1134: bidirectional zero-copy parked stream rendezvous (reader-first and 
     try comp_inst.enableTestMem(allocator, 4096);
     defer comp_inst.disableTestMem();
 
-    var dummy_mod = wamr.types.WasmModule{};
-    const dummy_inst = try wamr.instance.instantiate(&dummy_mod, allocator);
-    defer wamr.instance.destroy(dummy_inst);
+    var dummy_mod = zamr.types.WasmModule{};
+    const dummy_inst = try zamr.instance.instantiate(&dummy_mod, allocator);
+    defer zamr.instance.destroy(dummy_inst);
     var env = try ExecEnv.create(dummy_inst, 256, allocator);
     defer env.destroy();
 
@@ -552,9 +552,9 @@ test "#1134: waitable-set.wait suspends and resumes active coroutine TaskContext
     host_sp -= 64;
     const active_sp = host_sp;
 
-    var dummy_mod = wamr.types.WasmModule{};
-    const dummy_inst = try wamr.instance.instantiate(&dummy_mod, allocator);
-    defer wamr.instance.destroy(dummy_inst);
+    var dummy_mod = zamr.types.WasmModule{};
+    const dummy_inst = try zamr.instance.instantiate(&dummy_mod, allocator);
+    defer zamr.instance.destroy(dummy_inst);
     var env = try ExecEnv.create(dummy_inst, 256, allocator);
     defer env.destroy();
 
@@ -627,13 +627,13 @@ test "#1134: benchmark comptime CanonLift vs dynamic InterfaceValue host dispatc
     while (i < iterations) : (i += 1) {
         const dyn_args = try allocator.alloc(abi.InterfaceValue, 2);
         defer allocator.free(dyn_args);
-        var lift = wamr.component_lift.Lift{ .registry = reg, .memory = null, .allocator = allocator };
+        var lift = zamr.component_lift.Lift{ .registry = reg, .memory = null, .allocator = allocator };
         try lift.flatList(&.{ .{ .record = 0 }, .s32 }, &flat_args, dyn_args);
         defer for (dyn_args) |arg| arg.deinit(allocator);
         var dyn_results = [_]abi.InterfaceValue{.{ .s64 = 0 }};
         try adapter.call(null, &comp_inst, dyn_args, &dyn_results, allocator);
         var core_out: [1]u64 = undefined;
-        try wamr.component_lower.flat(reg, .s64, dyn_results[0], &core_out);
+        try zamr.component_lower.flat(reg, .s64, dyn_results[0], &core_out);
         std.mem.doNotOptimizeAway(core_out[0]);
     }
     const t3 = std.Io.Clock.Timestamp.now(io, .awake);

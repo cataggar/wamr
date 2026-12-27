@@ -1,6 +1,6 @@
 # Benchmarks
 
-Benchmark inputs and harnesses for wamr.
+Benchmark inputs and harnesses for zamr.
 
 ## Layout
 
@@ -12,8 +12,8 @@ Benchmark inputs and harnesses for wamr.
   - `zig build build-bench-compute` — compile all guest `.wasm` fixtures
     into `zig-out/bench-compute/` and build `zig-out/bin/bench-compute`.
   - `zig build bench-compute` — run compile-latency, cold-start (wall time +
-    peak RSS), and steady-state compute comparisons across `wamr` AOT, `wamr`
-    JIT (default), `wamr` JIT `.full` (`WAMR_JIT_FULL_OPT=1`), optional
+    peak RSS), and steady-state compute comparisons across `zamr` AOT, `zamr`
+    JIT (default), `zamr` JIT `.full` (`ZAMR_JIT_FULL_OPT=1`), optional
     `wasmtime` AOT/JIT, and optional `zwasm` AOT/JIT with deterministic
     checksum verification. Forward runner flags after `--`, e.g.
     `zig build bench-compute -- --samples 5 --warmup 1 --filter memmove --include-simd --out report.md --json report.json`.
@@ -48,7 +48,7 @@ demand through the unified workflow
 
 ```sh
 # Run PR #1147's pure-Zig compute suite on x86_64 + aarch64 (default suite;
-# measures a single target ref across wamr AOT/JIT and Wasmtime). Passing
+# measures a single target ref across zamr AOT/JIT and Wasmtime). Passing
 # `-f pr_number=<pr>` from `main` automatically resolves `refs/pull/<pr>/head`:
 gh workflow run benchmarks.yml -f suite=compute -f pr_number=<pr>
 

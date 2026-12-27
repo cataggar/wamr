@@ -1,6 +1,6 @@
 //! Module instantiation and export lookup for `wasm.h`:
 //! `wasm_instance_new`, `wasm_instance_exports`, and WASI-integrated
-//! instantiation backing `wamr_instance_new_wasi` / `wamr_store_set_wasi`.
+//! instantiation backing `zamr_instance_new_wasi` / `zamr_store_set_wasi`.
 
 const std = @import("std");
 const config = @import("../../config.zig");
@@ -42,7 +42,7 @@ pub const InstanceObj = struct {
     header: c.RefHeader,
     store: *engine.StoreObj,
     module: *module_mod.ModuleObj,
-    backend: c.WamrBackend,
+    backend: c.ZamrBackend,
 
     interp_inst: if (config.interp) ?*core_types.ModuleInstance else void =
         if (config.interp) null else {},

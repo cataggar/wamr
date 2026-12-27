@@ -17,7 +17,7 @@ the same number of leaf calls and validates the closed-form checksum:
 `seed + leaf_calls * step (mod 2^64)`.
 
 The harness builds one threads-enabled AOT runtime and compiles the exact wasm
-fixture twice with the same `wamrc`:
+fixture twice with the same `zamrc`:
 
 - `cancel-points-on`: normal threaded AOT compilation;
 - `cancel-points-off`: adds the existing benchmark-only

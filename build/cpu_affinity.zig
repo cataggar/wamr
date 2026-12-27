@@ -1,10 +1,10 @@
 const std = @import("std");
 
 pub const Options = struct {
-    wamr: *std.Build.Step.Compile,
-    /// Compiles the probe, when `wamr` runs precompiled code.
-    wamrc: ?*std.Build.Step.Compile,
-    /// `wamr` accepts the .wasm file itself (interpreter or JIT).
+    zamr: *std.Build.Step.Compile,
+    /// Compiles the probe, when `zamr` runs precompiled code.
+    zamrc: ?*std.Build.Step.Compile,
+    /// `zamr` accepts the .wasm file itself (interpreter or JIT).
     run_wasm: bool,
     guest_threads: u8,
     timeout_seconds: []const u8,
@@ -12,7 +12,7 @@ pub const Options = struct {
     bounded_runner: *std.Build.Step.Compile,
 };
 
-/// Check that `wamr run` leaves all of its threads on the CPUs the process was
+/// Check that `zamr run` leaves all of its threads on the CPUs the process was
 /// started with.
 pub fn addTests(b: *std.Build, steps: []const *std.Build.Step, options: Options) void {
     if (b.graph.host.result.os.tag != .linux) return;
@@ -31,8 +31,8 @@ pub fn addTests(b: *std.Build, steps: []const *std.Build.Step, options: Options)
         guests[count] = probe;
         count += 1;
     }
-    if (options.wamrc) |wamrc| {
-        const compile = b.addRunArtifact(wamrc);
+    if (options.zamrc) |zamrc| {
+        const compile = b.addRunArtifact(zamrc);
         compile.addArgs(&.{ "compile", "-o" });
         guests[count] = compile.addOutputFileArg("affinity-probe.cwasm");
         compile.addFileArg(probe);
@@ -43,7 +43,7 @@ pub fn addTests(b: *std.Build, steps: []const *std.Build.Step, options: Options)
         run.addArg(options.timeout_seconds);
         run.addArtifactArg(driver);
         run.addArg(b.fmt("{d}", .{options.guest_threads}));
-        run.addArtifactArg(options.wamr);
+        run.addArtifactArg(options.zamr);
         run.addArg("run");
         run.addFileArg(guest);
         run.expectExitCode(0);

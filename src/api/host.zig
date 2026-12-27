@@ -1,11 +1,11 @@
-//! Host function registration for embedding WAMR in Zig applications.
+//! Host function registration for embedding Zamr in Zig applications.
 //!
 //! Provides a comptime-typed API for registering native Zig functions as
 //! WebAssembly imports. Generates adapter glue for both interpreter (stack-
 //! based) and AOT (C-calling-convention) dispatch automatically.
 //!
 //! Usage:
-//!   const host = @import("wamr").host;
+//!   const host = @import("zamr").host;
 //!
 //!   fn add(ctx: host.HostContext, a: i32, b: i32) i32 {
 //!       return a + b;

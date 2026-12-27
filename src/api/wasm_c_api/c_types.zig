@@ -1,5 +1,5 @@
 //! Exact C ABI types, constants, and allocator helpers for the standard
-//! WebAssembly C API (`include/wasm.h`, `include/wasi.h`, `include/wamr_ext.h`).
+//! WebAssembly C API (`include/wasm.h`, `include/wasi.h`, `include/zamr_ext.h`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -124,13 +124,13 @@ pub const WasmExternKind = enum(u8) {
     }
 };
 
-pub const WamrBackend = enum(u32) {
+pub const ZamrBackend = enum(u32) {
     auto = 0,
     interp = 1,
     aot = 2,
     jit = 3,
 
-    pub fn fromU32(raw: u32) ?WamrBackend {
+    pub fn fromU32(raw: u32) ?ZamrBackend {
         return switch (raw) {
             0 => .auto,
             1 => .interp,

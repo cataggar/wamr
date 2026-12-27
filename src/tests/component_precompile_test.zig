@@ -9,17 +9,17 @@
 //! path the phase 1 smoke test exercises with in-memory bytes.
 
 const std = @import("std");
-const wamr = @import("wamr");
-const SegmentOffset = wamr.initializers.SegmentOffset;
+const zamr = @import("zamr");
+const SegmentOffset = zamr.initializers.SegmentOffset;
 const aot_harness = @import("aot_harness.zig");
 
-const config = wamr.config;
-const instance = wamr.component_instance;
-const core_types = wamr.types;
-const aot_runtime_mod = wamr.aot_runtime;
-const aot_loader_mod = wamr.aot_loader;
-const component_aot = wamr.component_aot;
-const component_aot_compile = wamr.component_aot_compile;
+const config = zamr.config;
+const instance = zamr.component_instance;
+const core_types = zamr.types;
+const aot_runtime_mod = zamr.aot_runtime;
+const aot_loader_mod = zamr.aot_loader;
+const component_aot = zamr.component_aot;
+const component_aot_compile = zamr.component_aot_compile;
 
 /// Same i32->i32 +42 module used by the phase-1 smoke test.
 const core_wasm = [_]u8{
@@ -138,7 +138,7 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     // produced from disk. (#676)
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component = try zamr.component_loader.load(component_bytes, parse_arena.allocator());
     const component_sha256 = component_aot.sha256Hex(component_bytes);
     try std.testing.expectEqualStrings(&component_sha256, precomp.manifest.component_sha256);
     const core_sha256 = component_aot.sha256Hex(component.core_modules[0].data);
@@ -196,10 +196,10 @@ test "#625 phase 2: precompile + loadManifest + instantiate round-trip" {
     const manifest_module = precomp.manifest.modules[0];
     const bad_manifest = try std.fmt.allocPrint(
         allocator,
-        "{{\"version\":{d},\"wamr_build_id\":\"{s}\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"digest\":\"00\",\"sha256\":\"{s}\",\"core_sha256\":\"{s}\"}}]}}",
+        "{{\"version\":{d},\"zamr_build_id\":\"{s}\",\"component_digest\":\"{s}\",\"component_sha256\":\"{s}\",\"modules\":[{{\"idx\":{d},\"path\":\"{s}\",\"digest\":\"00\",\"sha256\":\"{s}\",\"core_sha256\":\"{s}\"}}]}}",
         .{
             precomp.manifest.version,
-            precomp.manifest.wamr_build_id,
+            precomp.manifest.zamr_build_id,
             precomp.manifest.component_digest,
             precomp.manifest.component_sha256,
             manifest_module.idx,
@@ -275,7 +275,7 @@ test "manifest falls back when a later core is noncanonical" {
     entries[1].sha256 = &second_sha256;
     const manifest: component_aot.Manifest = .{
         .version = precomp.manifest.version,
-        .wamr_build_id = precomp.manifest.wamr_build_id,
+        .zamr_build_id = precomp.manifest.zamr_build_id,
         .component_digest = precomp.manifest.component_digest,
         .component_sha256 = precomp.manifest.component_sha256,
         .modules = entries,
@@ -330,7 +330,7 @@ test "two instances of one core in a component keep their functions apart" {
     defer loaded.deinit();
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component = try zamr.component_loader.load(component_bytes, parse_arena.allocator());
     const inst = try instance.instantiateWithOptions(&component, allocator, .{ .precompiled_cores = loaded.precompiledCores() });
     defer inst.deinit();
 
@@ -373,7 +373,7 @@ test "an instance whose segments failed keeps its functions apart from a later i
     defer loaded.deinit();
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component = try zamr.component_loader.load(component_bytes, parse_arena.allocator());
     // Without `aot_only`, a core whose active segments fail is kept, and instantiation goes on.
     const inst = try instance.instantiateWithOptions(&component, allocator, .{
         .precompiled_cores = loaded.precompiledCores(),
@@ -408,7 +408,7 @@ test "#979 component AOT core compile preserves mixed data segment indices" {
     );
     defer allocator.free(wasm);
 
-    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
+    for ([_]zamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
         const cwasm = try component_aot_compile.compileCoreWasm(
             allocator,
             wasm,
@@ -443,7 +443,7 @@ test "#889: precompileComponentInMemory lazy-JIT attaches for a single-core comp
 
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const component = try wamr.component_loader.load(component_bytes, parse_arena.allocator());
+    const component = try zamr.component_loader.load(component_bytes, parse_arena.allocator());
 
     const inst = try instance.instantiateWithOptions(&component, allocator, in_mem.instantiationOptions());
     defer inst.deinit();
@@ -488,7 +488,7 @@ test "tables and references reach deferred functions, also of a second instance"
     const bytes = @embedFile("lazy_jit_tables");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const component = try wamr.component_loader.load(bytes, arena.allocator());
+    const component = try zamr.component_loader.load(bytes, arena.allocator());
 
     // A new instance for each export, so that its call is the first one.
     for (component.exports) |exported| {
@@ -501,8 +501,8 @@ test "tables and references reach deferred functions, also of a second instance"
         defer inst.deinit();
         try inst.linkImports(.empty);
         for (0..2) |_| {
-            var results: [1]wamr.canonical_abi.InterfaceValue = undefined;
-            try wamr.component_executor.callComponentFunc(inst, exported.name, &.{}, &results, allocator);
+            var results: [1]zamr.canonical_abi.InterfaceValue = undefined;
+            try zamr.component_executor.callComponentFunc(inst, exported.name, &.{}, &results, allocator);
             try std.testing.expectEqual(7, results[0].u32);
         }
     }

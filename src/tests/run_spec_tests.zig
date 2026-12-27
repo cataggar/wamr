@@ -12,7 +12,7 @@ const std = @import("std");
 const spec_json_runner = @import("spec_json_runner.zig");
 const aot_skiplist = @import("aot_skiplist.zig");
 const aot_harness = @import("aot_harness.zig");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 var g_aot_run_wast: bool = false;
 
 const Dir = std.Io.Dir;
@@ -23,17 +23,17 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (init.environ_map.get("WAMR_AOT_RUN_WAST") != null) g_aot_run_wast = true;
-    if (init.environ_map.get("WAMR_AOT_O0") != null) aot_harness.g_optimize = false;
-    if (init.environ_map.get("WAMR_JIT_TIER")) |t| {
+    if (init.environ_map.get("ZAMR_AOT_RUN_WAST") != null) g_aot_run_wast = true;
+    if (init.environ_map.get("ZAMR_AOT_O0") != null) aot_harness.g_optimize = false;
+    if (init.environ_map.get("ZAMR_JIT_TIER")) |t| {
         if (std.mem.eql(u8, t, "baseline")) aot_harness.g_jit_tier = .baseline else if (std.mem.eql(u8, t, "tiered")) aot_harness.g_jit_tier = .tiered else aot_harness.g_jit_tier = .ssa;
     }
     // Only an explicit setting attaches the tiering driver to every instance.
-    if (init.environ_map.get("WAMR_JIT_OSR") != null) {
-        aot_harness.g_osr = wamr.component_jit_tiering.osrModeFromEnv(init.environ_map);
-        aot_harness.g_osr_threshold = wamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map);
-        if (aot_harness.g_osr != .off and !wamr.types.table_mutex_enabled) {
-            print("WAMR_JIT_OSR needs a build with tiering: -Djit=true\n", .{});
+    if (init.environ_map.get("ZAMR_JIT_OSR") != null) {
+        aot_harness.g_osr = zamr.component_jit_tiering.osrModeFromEnv(init.environ_map);
+        aot_harness.g_osr_threshold = zamr.component_jit_tiering.tier1ThresholdFromEnv(init.environ_map);
+        if (aot_harness.g_osr != .off and !zamr.types.table_mutex_enabled) {
+            print("ZAMR_JIT_OSR needs a build with tiering: -Djit=true\n", .{});
             std.process.exit(1);
         }
     }
@@ -146,7 +146,7 @@ pub fn main(init: std.process.Init) !void {
         // (The previous `memory_trap64.wast` skip was removed: the spec-test
         // runner iterates `tests/spec-json/` whose canonical content is .json
         // files plus a few salvaged .wast regression fixtures, and the
-        // underlying wamr panic no longer reproduces after the interp/AOT
+        // underlying zamr panic no longer reproduces after the interp/AOT
         // loader fixes.)
         var should_skip = false;
         if (mode == .aot and aot_skiplist.isSkippedInAot(name)) {
@@ -239,7 +239,7 @@ fn printResult(name: []const u8, result: TestResult) void {
     });
 }
 
-/// Run a .wast file using zabt's parser + WAMR's interpreter for conformance.
+/// Run a .wast file using zabt's parser + Zamr's interpreter for conformance.
 /// In AOT mode, .wast files are currently skipped (see issue #102 —
 /// a .wast-aware AOT harness is follow-up work).
 fn runWastFile(path: []const u8, mode: spec_json_runner.Mode, allocator: std.mem.Allocator, io: std.Io) TestResult {

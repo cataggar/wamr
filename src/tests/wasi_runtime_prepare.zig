@@ -41,7 +41,7 @@ pub const Preparation = struct {
     pub fn command(raw: *anyopaque, _: usize, run: fixture.Run) ![]const []const u8 {
         const self: *Preparation = @ptrCast(@alignCast(raw));
         var root: ?[]const u8 = null;
-        if (self.adapter != .wamr or self.config.world != .http_service) {
+        if (self.adapter != .zamr or self.config.world != .http_service) {
             if (run.root) |path| {
                 if (path.len != 0) {
                     const parent = std.fs.path.dirname(self.fixture_path) orelse ".";
@@ -68,7 +68,7 @@ pub const Preparation = struct {
         }
 
         var artifact = self.fixture_path;
-        if (self.adapter == .wamr) {
+        if (self.adapter == .zamr) {
             const started = if (self.timing != null) std.Io.Clock.awake.now(self.io) else undefined;
             var plan = try compile.prepare(self.allocator, self.io, self.compiler, self.fixture_path, self.jit, self.compiler_mtime);
             if (self.sampling) |sampler| {
@@ -268,7 +268,7 @@ test "sampling wraps compilation cache misses and fixture execution" {
     var preparation: Preparation = .{
         .allocator = allocator,
         .io = io,
-        .adapter = .wamr,
+        .adapter = .zamr,
         .executable = &.{ "/bin/sh", "-c", "printf fixture", "runtime" },
         .compiler = &.{ "/bin/sh", "-c", "printf compiled > \"$1\"", "compiler", marker },
         .fixture_path = fixture_path,

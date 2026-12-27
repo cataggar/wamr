@@ -433,7 +433,7 @@ pub const ParkingLot = struct {
     }
 
     /// Clear the sticky `cancelled` flag after an interrupted run finishes so a
-    /// long-lived host instance (e.g. `wamr serve`) can serve subsequent requests.
+    /// long-lived host instance (e.g. `zamr serve`) can serve subsequent requests.
     pub fn resetCancel(self: *ParkingLot) void {
         self.cancelled.store(0, .release);
     }

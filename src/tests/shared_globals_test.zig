@@ -2,12 +2,12 @@
 //! interpreter and for the host.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const aot_harness = @import("aot_harness.zig");
 const component_fixture = @import("component_fixture.zig");
 
-const ComponentInstance = wamr.component_instance.ComponentInstance;
-const InterfaceValue = wamr.canonical_abi.InterfaceValue;
+const ComponentInstance = zamr.component_instance.ComponentInstance;
+const InterfaceValue = zamr.canonical_abi.InterfaceValue;
 
 /// The global "word" of module $A in cores.wat.
 fn word(inst: *const ComponentInstance) *i32 {
@@ -25,10 +25,10 @@ fn triple(_: ?*anyopaque, inst: *ComponentInstance, _: []const InterfaceValue, r
 test "core modules, the interpreter and the host share the value of a global" {
     if (comptime !aot_harness.can_exec_aot) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    var host: wamr.component_instance.HostInstance = .{};
+    var host: zamr.component_instance.HostInstance = .{};
     defer host.deinit(gpa);
     try host.members.put(gpa, "triple", .{ .func = .{ .call = &triple } });
-    var providers: std.StringHashMapUnmanaged(wamr.component_instance.ImportBinding) = .empty;
+    var providers: std.StringHashMapUnmanaged(zamr.component_instance.ImportBinding) = .empty;
     defer providers.deinit(gpa);
     try providers.put(gpa, "h", .{ .host_instance = &host });
     for (component_fixture.all_modes) |mode| {

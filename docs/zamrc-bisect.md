@@ -1,20 +1,20 @@
-# wamrc AOT codegen bisection knobs
+# zamrc AOT codegen bisection knobs
 
 Three env vars let you narrow a suspected IR-optimisation miscompile down
 to a single (pass, function) pair without recompiling the rest of the
 module with a partial pipeline. Introduced for #743 keyvault bisection
 (issue #761).
 
-The knobs apply to every `wamrc` invocation — single-module `compile` and
+The knobs apply to every `zamrc` invocation — single-module `compile` and
 component `compile-component` — and are honoured by every
 `runPassesWithOptions` caller.
 
 ## Syntax
 
 ```text
-WAMR_AOT_SKIP_PASS=<spec>           # at most one skip spec
-WAMR_AOT_SKIP_PASSES=<spec>[;<spec>...]  # multiple, ';'-separated
-WAMR_AOT_PASSES_LIMIT=<limit_spec>  # cap pipeline length
+ZAMR_AOT_SKIP_PASS=<spec>           # at most one skip spec
+ZAMR_AOT_SKIP_PASSES=<spec>[;<spec>...]  # multiple, ';'-separated
+ZAMR_AOT_PASSES_LIMIT=<limit_spec>  # cap pipeline length
 ```
 
 ```text
@@ -40,26 +40,26 @@ as `--dump-ir-after`'s `func_index` and the AOT runtime's
 
 ```sh
 # Skip pass 15 in every function (module-global; useful first cut).
-WAMR_AOT_SKIP_PASS=15 wamrc compile-component …
+ZAMR_AOT_SKIP_PASS=15 zamrc compile-component …
 
 # Skip pass 15 only in function 11040. Every other function runs the
 # full pipeline, so the rest of the module remains correct.
-WAMR_AOT_SKIP_PASS=15:fn=11040 wamrc compile-component …
+ZAMR_AOT_SKIP_PASS=15:fn=11040 zamrc compile-component …
 
 # Skip a pass range across two specific functions (e.g. paired bisects
 # on caller + callee).
-WAMR_AOT_SKIP_PASS=15-19:fn=11040,11041 wamrc compile-component …
+ZAMR_AOT_SKIP_PASS=15-19:fn=11040,11041 zamrc compile-component …
 
 # Two independent skips — pass 15 everywhere AND pass 17 only in fn 11040.
-WAMR_AOT_SKIP_PASSES="15;17:fn=11040" wamrc compile-component …
+ZAMR_AOT_SKIP_PASSES="15;17:fn=11040" zamrc compile-component …
 
 # Cap the per-function pipeline at 30 passes for function 11040 only.
-WAMR_AOT_PASSES_LIMIT=30:fn=11040 wamrc compile-component …
+ZAMR_AOT_PASSES_LIMIT=30:fn=11040 zamrc compile-component …
 ```
 
 ## Diagnostics
 
-On startup wamrc logs one line per active knob:
+On startup zamrc logs one line per active knob:
 
 ```text
 warning: [#761 bisect] SKIP pass 15 for 1 func(s)
@@ -70,7 +70,7 @@ Parse errors degrade gracefully — the offending knob is ignored with a
 single warning, and the rest of the pipeline runs unmodified:
 
 ```text
-warning: [#761 bisect] WAMR_AOT_SKIP_PASS=abc: InvalidNumber — ignoring
+warning: [#761 bisect] ZAMR_AOT_SKIP_PASS=abc: InvalidNumber — ignoring
 ```
 
 ## Verifier suppression
@@ -121,7 +121,7 @@ running a bisect cycle.
   `promoteLocalsToSSA`, `lowerPhisToLocals`,
   `scrubUnreachableBlocks`) are not addressable by index — they run
   unconditionally on every function (subject to the
-  outer-inlining-round suppression above). `WAMR_AOT_PASSES_LIMIT=0`
+  outer-inlining-round suppression above). `ZAMR_AOT_PASSES_LIMIT=0`
   removes every indexed pass but does NOT remove these.
 * `fn=<lo>-<hi>` ranges are expanded into an explicit `[]u32` and
   scanned linearly per (function, pass) check, so very wide ranges
@@ -132,7 +132,7 @@ running a bisect cycle.
 ## Related
 
 * `#743` — the active bug this was built to unblock.
-* `#757` — `wamrc verify` differential testing (complementary: oracle).
+* `#757` — `zamrc verify` differential testing (complementary: oracle).
 * `#755` — per-function codegen trace knobs (`trace_select`,
   `trace_write_def_typed`); the optimiser-side counterpart of those
   knobs is what this file documents.

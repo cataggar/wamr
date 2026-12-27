@@ -1,4 +1,4 @@
-//! Cross-platform abstraction layer for WAMR.
+//! Cross-platform abstraction layer for Zamr.
 //!
 //! Replaces the 16 OS-specific C backends in `core/shared/platform/` with a
 //! single Zig module built on `std`.  Covers the APIs from both
@@ -239,7 +239,7 @@ fn mprotectPosix(addr: [*]u8, size: usize, prot: MemProt) !void {
 //
 // `MemoryInstance` (src/runtime/common/types.zig) backs each wasm linear
 // memory with a `[]u8`. Historically `MemoryInstance.grow` used
-// `allocator.realloc`, which can **relocate** the buffer. wamr's
+// `allocator.realloc`, which can **relocate** the buffer. zamr's
 // vmctx-subscriber machinery refreshes every AOT vmctx's `memory_base`
 // mirror after a grow, so generated code keeps working — but **external
 // pointers held outside the vmctx mechanism** (StarlingMonkey /

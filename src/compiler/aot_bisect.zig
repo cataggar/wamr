@@ -1,24 +1,24 @@
 //! AOT codegen bisection knobs (#761 / #743).
 //!
-//! `wamrc` exposes env vars to let bisects narrow a suspected
+//! `zamrc` exposes env vars to let bisects narrow a suspected
 //! IR-optimisation miscompile down to a single (pass, function) pair,
 //! or to one of the module/function-level prelude passes, without
 //! recompiling the rest of the module with a partial pipeline:
 //!
 //! ```
-//! WAMR_AOT_SKIP_PASS=15                      # skip pass 15 in every func
-//! WAMR_AOT_SKIP_PASS=15:fn=11040             # skip pass 15 only in fn 11040
-//! WAMR_AOT_SKIP_PASS=15-19:fn=11040          # skip a pass range
-//! WAMR_AOT_SKIP_PASS=15:mod=4                # skip pass 15 only in core module 4
-//! WAMR_AOT_SKIP_PASS=15:mod=4:fn=0-2079      # only module 4 + fn 0-2079
-//! WAMR_AOT_SKIP_PASSES=15;17:fn=11040        # multiple specs, ';'-joined
-//! WAMR_AOT_PASSES_LIMIT=30                   # cap pipeline at 30 passes
-//! WAMR_AOT_PASSES_LIMIT=30:fn=11040,11041    # cap only listed funcs
-//! WAMR_AOT_PASSES_LIMIT=30:mod=4             # cap only in module 4
-//! WAMR_AOT_SKIP_INLINE_SMALL=mod=4            # skip inlineSmallFunctions in module 4
-//! WAMR_AOT_SKIP_PROMOTE_SSA=1                 # skip promoteLocalsToSSA in every module
-//! WAMR_AOT_SKIP_PROMOTE_SSA=mod=4:fn=0-5999   # skip promote in module 4 funcs 0-5999
-//! WAMR_AOT_SKIP_PHIS_TO_LOCALS=mod=4          # skip lowerPhisToLocals in module 4
+//! ZAMR_AOT_SKIP_PASS=15                      # skip pass 15 in every func
+//! ZAMR_AOT_SKIP_PASS=15:fn=11040             # skip pass 15 only in fn 11040
+//! ZAMR_AOT_SKIP_PASS=15-19:fn=11040          # skip a pass range
+//! ZAMR_AOT_SKIP_PASS=15:mod=4                # skip pass 15 only in core module 4
+//! ZAMR_AOT_SKIP_PASS=15:mod=4:fn=0-2079      # only module 4 + fn 0-2079
+//! ZAMR_AOT_SKIP_PASSES=15;17:fn=11040        # multiple specs, ';'-joined
+//! ZAMR_AOT_PASSES_LIMIT=30                   # cap pipeline at 30 passes
+//! ZAMR_AOT_PASSES_LIMIT=30:fn=11040,11041    # cap only listed funcs
+//! ZAMR_AOT_PASSES_LIMIT=30:mod=4             # cap only in module 4
+//! ZAMR_AOT_SKIP_INLINE_SMALL=mod=4            # skip inlineSmallFunctions in module 4
+//! ZAMR_AOT_SKIP_PROMOTE_SSA=1                 # skip promoteLocalsToSSA in every module
+//! ZAMR_AOT_SKIP_PROMOTE_SSA=mod=4:fn=0-5999   # skip promote in module 4 funcs 0-5999
+//! ZAMR_AOT_SKIP_PHIS_TO_LOCALS=mod=4          # skip lowerPhisToLocals in module 4
 //! ```
 //!
 //! Grammar (single env var):
@@ -35,8 +35,8 @@
 //! appear at most once per spec; their order is interchangeable. A
 //! filter that's omitted means "match all" (all functions / all
 //! modules respectively). Module indices are the per-core indices
-//! assigned by `wamrc compile-component`; the single-module
-//! `wamrc compile` path treats every spec as module 0, so a
+//! assigned by `zamrc compile-component`; the single-module
+//! `zamrc compile` path treats every spec as module 0, so a
 //! `:mod=N` filter with `N != 0` never matches there.
 //! Prelude skip env vars use the `prelude` grammar above: set the env
 //! var to `1`, `true`, `all`, or an empty value to skip in every module;
@@ -45,9 +45,9 @@
 //! `lowerPhisToLocals` also skips `promoteLocalsToSSA` for the same
 //! scope so the pipeline cannot leave SSA phi nodes for later codegen.
 //!
-//! Multiple `Skip` entries may be supplied via `WAMR_AOT_SKIP_PASSES`
+//! Multiple `Skip` entries may be supplied via `ZAMR_AOT_SKIP_PASSES`
 //! by joining specs with `;`. The single-spec form
-//! (`WAMR_AOT_SKIP_PASS`) is an alias accepting at most one spec.
+//! (`ZAMR_AOT_SKIP_PASS`) is an alias accepting at most one spec.
 //!
 //! All parsing is pure (`parseSkipSpec` / `parseLimitSpec` /
 //! `parsePreludeFilter` / `parseFnList`) and unit-tested without
@@ -71,20 +71,20 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
-/// Process-global bisect spec. Populated by `parseFromEnv` at wamrc
+/// Process-global bisect spec. Populated by `parseFromEnv` at zamrc
 /// startup; consumed by both single-module (`runCompile`) and
 /// component (`compileCoreWasm`) AOT paths. Default `.{}` means "no
 /// filtering, full pipeline".
 ///
 /// Lifetime: the env parser leaks the backing slices into the GPA
-/// passed to `parseFromEnv` for the process lifetime — `wamrc` is a
+/// passed to `parseFromEnv` for the process lifetime — `zamrc` is a
 /// short-lived CLI tool and these are tens of bytes.
 ///
 /// #859 thread-safety note: this is genuinely shared, unsynchronized,
 /// process-wide mutable state — not `threadlocal`. Every compile call
 /// (`compileCoreWasm` et al.) reads it once, early, via a plain
 /// (non-atomic) load into that call's own `PrecompileOptions.bisect`
-/// snapshot. Both shipped entry points (`wamr`, `wamrc`) only ever
+/// snapshot. Both shipped entry points (`zamr`, `zamrc`) only ever
 /// call `parseFromEnv` once, at single-threaded CLI startup, strictly
 /// before any compile begins — so there is no actual concurrent
 /// access today. An embedder driving the library API directly MUST
@@ -107,24 +107,24 @@ pub fn parseFromEnv(env: *const std.process.Environ.Map, gpa: std.mem.Allocator)
     // Warn if both forms are set — we silently prefer the strictly-
     // more-expressive `_PASSES`, but a contradiction is worth
     // surfacing so users aren't confused by which spec is active.
-    if (env.get("WAMR_AOT_SKIP_PASS") != null and env.get("WAMR_AOT_SKIP_PASSES") != null) {
-        std.log.warn("[#761 bisect] both WAMR_AOT_SKIP_PASS and WAMR_AOT_SKIP_PASSES set — using WAMR_AOT_SKIP_PASSES", .{});
+    if (env.get("ZAMR_AOT_SKIP_PASS") != null and env.get("ZAMR_AOT_SKIP_PASSES") != null) {
+        std.log.warn("[#761 bisect] both ZAMR_AOT_SKIP_PASS and ZAMR_AOT_SKIP_PASSES set — using ZAMR_AOT_SKIP_PASSES", .{});
     }
 
     // Parse SKIP first. `appendSkipsFromMulti` is *atomic*: any parse
     // error leaves `skips` empty so a single typo in
-    // `WAMR_AOT_SKIP_PASSES="3;bad"` does NOT silently apply the
+    // `ZAMR_AOT_SKIP_PASSES="3;bad"` does NOT silently apply the
     // pass-3 skip while warning that the env var was ignored.
     var skips: std.ArrayList(Skip) = .empty;
-    if (env.get("WAMR_AOT_SKIP_PASSES")) |v| {
+    if (env.get("ZAMR_AOT_SKIP_PASSES")) |v| {
         appendSkipsFromMulti(&skips, v, gpa) catch |e| {
-            std.log.warn("[#761 bisect] WAMR_AOT_SKIP_PASSES={s}: {s} — ignoring entire spec", .{ v, @errorName(e) });
+            std.log.warn("[#761 bisect] ZAMR_AOT_SKIP_PASSES={s}: {s} — ignoring entire spec", .{ v, @errorName(e) });
         };
-    } else if (env.get("WAMR_AOT_SKIP_PASS")) |v| {
+    } else if (env.get("ZAMR_AOT_SKIP_PASS")) |v| {
         if (parseSkipSpec(v, gpa)) |s| {
             skips.append(gpa, s) catch {};
         } else |e| {
-            std.log.warn("[#761 bisect] WAMR_AOT_SKIP_PASS={s}: {s} — ignoring", .{ v, @errorName(e) });
+            std.log.warn("[#761 bisect] ZAMR_AOT_SKIP_PASS={s}: {s} — ignoring", .{ v, @errorName(e) });
         }
     }
     if (skips.items.len > 0) {
@@ -134,21 +134,21 @@ pub fn parseFromEnv(env: *const std.process.Environ.Map, gpa: std.mem.Allocator)
         }
     }
 
-    if (env.get("WAMR_AOT_PASSES_LIMIT")) |v| {
+    if (env.get("ZAMR_AOT_PASSES_LIMIT")) |v| {
         if (parseLimitSpec(v, gpa)) |lim| {
             global.limit = lim;
             logLimit(lim);
         } else |e| {
-            std.log.warn("[#761 bisect] WAMR_AOT_PASSES_LIMIT={s}: {s} — ignoring", .{ v, @errorName(e) });
+            std.log.warn("[#761 bisect] ZAMR_AOT_PASSES_LIMIT={s}: {s} — ignoring", .{ v, @errorName(e) });
         }
     }
 
-    parsePreludeModuleSkipFromEnv(env, "WAMR_AOT_SKIP_INLINE_SMALL", "inlineSmallFunctions", &global.skip_inline_small, gpa);
-    parsePreludeFunctionSkipFromEnv(env, "WAMR_AOT_SKIP_PROMOTE_SSA", "promoteLocalsToSSA", &global.skip_promote_ssa, gpa);
-    parsePreludeFunctionSkipFromEnv(env, "WAMR_AOT_SKIP_PHIS_TO_LOCALS", "lowerPhisToLocals", &global.skip_phis_to_locals, gpa);
+    parsePreludeModuleSkipFromEnv(env, "ZAMR_AOT_SKIP_INLINE_SMALL", "inlineSmallFunctions", &global.skip_inline_small, gpa);
+    parsePreludeFunctionSkipFromEnv(env, "ZAMR_AOT_SKIP_PROMOTE_SSA", "promoteLocalsToSSA", &global.skip_promote_ssa, gpa);
+    parsePreludeFunctionSkipFromEnv(env, "ZAMR_AOT_SKIP_PHIS_TO_LOCALS", "lowerPhisToLocals", &global.skip_phis_to_locals, gpa);
     if (global.lowerPhisSkipForcesPromote()) {
         std.log.warn(
-            "[#761 bisect] WAMR_AOT_SKIP_PHIS_TO_LOCALS also skips promoteLocalsToSSA for matching modules to avoid leaving SSA phis in IR",
+            "[#761 bisect] ZAMR_AOT_SKIP_PHIS_TO_LOCALS also skips promoteLocalsToSSA for matching modules to avoid leaving SSA phis in IR",
             .{},
         );
     }
@@ -627,9 +627,9 @@ test "parsePreludeFilter: function and module filters" {
 test "parseFromEnv: prelude skip env vars honour module and function filters" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    try env.put("WAMR_AOT_SKIP_INLINE_SMALL", "mod=4");
-    try env.put("WAMR_AOT_SKIP_PROMOTE_SSA", "mod=4:fn=1-2");
-    try env.put("WAMR_AOT_SKIP_PHIS_TO_LOCALS", "mod=0,4:fn=9");
+    try env.put("ZAMR_AOT_SKIP_INLINE_SMALL", "mod=4");
+    try env.put("ZAMR_AOT_SKIP_PROMOTE_SSA", "mod=4:fn=1-2");
+    try env.put("ZAMR_AOT_SKIP_PHIS_TO_LOCALS", "mod=0,4:fn=9");
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -841,7 +841,7 @@ test "appendSkipsFromMulti: tolerates trailing or doubled ';'" {
 }
 
 test "parseSkipSpec: rejects ';' embedded in single-spec form" {
-    // `WAMR_AOT_SKIP_PASS` accepts at most one spec; use _PASSES for
+    // `ZAMR_AOT_SKIP_PASS` accepts at most one spec; use _PASSES for
     // multi. We make sure `parseSkipSpec` (not the multi wrapper)
     // rejects.
     try testing.expectError(error.InvalidNumber, parseSkipSpec("3;7", testing.allocator));

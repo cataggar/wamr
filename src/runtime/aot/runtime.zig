@@ -89,13 +89,13 @@ pub const windows_trap_supported = builtin.os.tag == .windows and builtin.cpu.ar
 /// Uses the hand-rolled `trap_jmp` setjmp/longjmp (no libc on Linux). When
 /// false (other targets), AOT traps abort the process as before.
 const posix_trap_supported = !windows_trap_supported and trap_jmp.supported;
-/// Forensic dump targets parsed from `WAMR_TRAP_OOB_DUMP`; populated by
+/// Forensic dump targets parsed from `ZAMR_TRAP_OOB_DUMP`; populated by
 /// `main.zig` at startup. See `aotTrapOobDumpMem` (#719).
 pub var g_trap_oob_dump_env: ?[]const u8 = null;
 
 // ─── #719 watch-addr SIGUSR1-driven address watcher ─────────────────────
 //
-// When the env var `WAMR_WATCH_ADDR=<hex_off>:<lo>:<hi>[:<min_mem_mb>]`
+// When the env var `ZAMR_WATCH_ADDR=<hex_off>:<lo>:<hi>[:<min_mem_mb>]`
 // is set, a background thread polls `*(u32*)(host_base + wasm_off)`
 // and signals the main thread via SIGUSR1 the first time the watched
 // value enters the half-open range `[lo, hi)`. The handler decodes
@@ -214,7 +214,7 @@ fn watchPoller() void {
     }
 }
 
-/// Parse `WAMR_WATCH_ADDR=<hex_off>:<lo>:<hi>[:<min_mem_mb>]` and start
+/// Parse `ZAMR_WATCH_ADDR=<hex_off>:<lo>:<hi>[:<min_mem_mb>]` and start
 /// the watcher thread. Address fields accept `0x`-prefixed hex; the
 /// optional `<min_mem_mb>` arms only for memories at least that large
 /// (decimal). Inert if the platform isn't supported.
@@ -777,7 +777,7 @@ pub const VmCtx = extern struct {
     /// `src/runtime/aot/host_bridge.zig` then fall back to the
     /// stateless `wasi_core.zig` defaults (zero-args, stdout-only)
     /// instead of the full filesystem / preopen / fd-table surface.
-    /// Set during `wamr run <core.wasm>` after `instantiate` so the
+    /// Set during `zamr run <core.wasm>` after `instantiate` so the
     /// AOT path matches the interpreter's WASI semantics.
     wasi_ctx: usize = 0,
     /// Helper used by lazy-JIT entry stubs. Signature:
@@ -1272,7 +1272,7 @@ pub fn aotTrapOOB(vmctx: *VmCtx) callconv(.c) noreturn {
     std.process.exit(2);
 }
 
-/// Forensic dump for #719. Enabled by `WAMR_TRAP_OOB_DUMP=<hex>[,<hex>...]`
+/// Forensic dump for #719. Enabled by `ZAMR_TRAP_OOB_DUMP=<hex>[,<hex>...]`
 /// (each value is a wasm linear-memory address). For every address we
 /// print the surrounding 64 bytes, and if the 32-bit value there looks
 /// like a valid wasm-memory pointer we follow it and print 64 bytes
@@ -1643,7 +1643,7 @@ pub fn aotAtomicWait32Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, expecte
         error.SystemFailure,
         => {
             std.debug.print(
-                "wamr-aot-atomic-wait32 outcome=backend-error detail={s} timeout_ns={d}\n",
+                "zamr-aot-atomic-wait32 outcome=backend-error detail={s} timeout_ns={d}\n",
                 .{ @errorName(err), timeout_ns },
             );
             return 2;
@@ -1654,7 +1654,7 @@ pub fn aotAtomicWait32Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, expecte
         .timed_out => timed_out: {
             if (timeout_ns < 0) {
                 std.debug.print(
-                    "wamr-aot-atomic-wait32 outcome=unexpected-timeout timeout_ns={d}\n",
+                    "zamr-aot-atomic-wait32 outcome=unexpected-timeout timeout_ns={d}\n",
                     .{timeout_ns},
                 );
             }
@@ -1664,7 +1664,7 @@ pub fn aotAtomicWait32Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, expecte
             checkSandboxCancel(vmctx);
             if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
             std.debug.print(
-                "wamr-aot-atomic-wait32 outcome={s} terminating=false timeout_ns={d}\n",
+                "zamr-aot-atomic-wait32 outcome={s} terminating=false timeout_ns={d}\n",
                 .{ @tagName(outcome), timeout_ns },
             );
             return 2;
@@ -1698,7 +1698,7 @@ pub fn aotAtomicWait64Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, exp_lo:
         error.SystemFailure,
         => {
             std.debug.print(
-                "wamr-aot-atomic-wait64 outcome=backend-error detail={s} timeout_ns={d}\n",
+                "zamr-aot-atomic-wait64 outcome=backend-error detail={s} timeout_ns={d}\n",
                 .{ @errorName(err), timeout_ns },
             );
             return 2;
@@ -1709,7 +1709,7 @@ pub fn aotAtomicWait64Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, exp_lo:
         .timed_out => timed_out: {
             if (timeout_ns < 0) {
                 std.debug.print(
-                    "wamr-aot-atomic-wait64 outcome=unexpected-timeout timeout_ns={d}\n",
+                    "zamr-aot-atomic-wait64 outcome=unexpected-timeout timeout_ns={d}\n",
                     .{timeout_ns},
                 );
             }
@@ -1719,7 +1719,7 @@ pub fn aotAtomicWait64Indexed(vmctx: *VmCtx, memory_idx: u32, addr: u64, exp_lo:
             checkSandboxCancel(vmctx);
             if (threadGroupTerminating(vmctx)) terminateAotThread(vmctx);
             std.debug.print(
-                "wamr-aot-atomic-wait64 outcome={s} terminating=false timeout_ns={d}\n",
+                "zamr-aot-atomic-wait64 outcome={s} terminating=false timeout_ns={d}\n",
                 .{ @tagName(outcome), timeout_ns },
             );
             return 2;
@@ -2938,7 +2938,7 @@ pub fn refreshVmCtxMemory(vmctx: *VmCtx, mem: *types.MemoryInstance) void {
             .{ vmctx.memory_base, vmctx.memory_size, vmctx.memory_max_size },
         );
     }
-    // Keep the WAMR_WATCH_ADDR poller pointed at the current mapping;
+    // Keep the ZAMR_WATCH_ADDR poller pointed at the current mapping;
     // memory.grow can move us via mremap so this must run every refresh.
     watchAddrNoteMemory(vmctx.memory_base, vmctx.memory_size);
 }
@@ -4546,7 +4546,7 @@ fn dispatchAotLazyLocal(
     return if (lowered_sig.result_types.len == 0) 0 else raw_result;
 }
 
-pub export fn wamrAotDispatchLazyLocalAot(
+pub export fn zamrAotDispatchLazyLocalAot(
     ctx_opaque: *anyopaque,
     lowered_sig: *const host_trampolines.LoweredSig,
     local_func_idx: u32,

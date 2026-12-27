@@ -1,4 +1,4 @@
-//! Argument parsing + per-runtime translation for `wamrc verify`
+//! Argument parsing + per-runtime translation for `zamrc verify`
 //! (issue #757).
 //!
 //! Kept separate from `verify.zig` (the subprocess orchestrator) so
@@ -10,7 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const DiffMode = enum {
-    /// Diff stdout only. The default — wamr emits more stderr noise
+    /// Diff stdout only. The default — zamr emits more stderr noise
     /// (`[aot dispatch] …`) than wasmtime, so a strict-stderr default
     /// would surface false positives. Use `--strict-stderr` to opt in.
     stdout_only,
@@ -23,17 +23,17 @@ pub const DiffMode = enum {
 
 pub const Options = struct {
     /// Path to the input `.wasm` file. The orchestrator hands this to
-    /// `wasmtime run` directly and to `wamrc compile-component` /
-    /// `wamr run` after AOT compilation.
+    /// `wasmtime run` directly and to `zamrc compile-component` /
+    /// `zamr run` after AOT compilation.
     wasm_path: []const u8,
 
     /// `--wasmtime-bin <path>` override. Resolution order in
     /// `verify.zig`: this field → `$WASMTIME_BIN` → `wasmtime` on `$PATH`.
     wasmtime_bin: ?[]const u8 = null,
 
-    /// `--wamr-bin <path>` override. Resolution order in `verify.zig`:
-    /// this field → `$WAMR_BIN` → sibling-to-wamrc → `wamr` on `$PATH`.
-    wamr_bin: ?[]const u8 = null,
+    /// `--zamr-bin <path>` override. Resolution order in `verify.zig`:
+    /// this field → `$ZAMR_BIN` → sibling-to-zamrc → `zamr` on `$PATH`.
+    zamr_bin: ?[]const u8 = null,
 
     /// Each `--map-dir HOST::GUEST` flag. Slices borrow from the
     /// caller's argv; lifetime is the caller's.
@@ -42,7 +42,7 @@ pub const Options = struct {
     /// Each `--env K=V` (or `--env K`) flag.
     env_vars: []const []const u8 = &.{},
 
-    /// Guest argv after a literal `--` (`wamrc verify foo.wasm -- a b c`
+    /// Guest argv after a literal `--` (`zamrc verify foo.wasm -- a b c`
     /// → `["a", "b", "c"]`).
     guest_args: []const []const u8 = &.{},
 
@@ -58,7 +58,7 @@ pub const Options = struct {
 
     /// `--strict-exit` — also diff the runtimes' exit codes. Without
     /// it, a code mismatch is only a warning when the chosen stream(s)
-    /// match. Default off — wamr's "successful run then host SIGSEGV"
+    /// match. Default off — zamr's "successful run then host SIGSEGV"
     /// failure class (separate latent bug; see #760 for one instance)
     /// would otherwise drown out genuine codegen regressions.
     strict_exit: bool = false,
@@ -107,12 +107,12 @@ pub const ParsedOptions = struct {
     }
 };
 
-/// Parse `wamrc verify` subcommand arguments. `argv` excludes the
+/// Parse `zamrc verify` subcommand arguments. `argv` excludes the
 /// `verify` token itself (matches the convention used by every other
-/// `wamrc` subcommand in `src/compiler/main.zig`).
+/// `zamrc` subcommand in `src/compiler/main.zig`).
 ///
 /// On `ParseError.X` the `diag` is populated; the caller prints it +
-/// a `try wamrc verify help` line. The returned `ParsedOptions` owns
+/// a `try zamrc verify help` line. The returned `ParsedOptions` owns
 /// its three slices and must be `.deinit()`'d on success.
 pub fn parse(
     allocator: Allocator,
@@ -222,15 +222,15 @@ pub fn parse(
             parsed.options.wasmtime_bin = a["--wasmtime-bin=".len..];
             continue;
         }
-        if (std.mem.eql(u8, a, "--wamr-bin")) {
-            parsed.options.wamr_bin = nextValue(argv, &i) catch {
-                diag.option = "--wamr-bin";
+        if (std.mem.eql(u8, a, "--zamr-bin")) {
+            parsed.options.zamr_bin = nextValue(argv, &i) catch {
+                diag.option = "--zamr-bin";
                 return ParseError.MissingValue;
             };
             continue;
         }
-        if (std.mem.startsWith(u8, a, "--wamr-bin=")) {
-            parsed.options.wamr_bin = a["--wamr-bin=".len..];
+        if (std.mem.startsWith(u8, a, "--zamr-bin=")) {
+            parsed.options.zamr_bin = a["--zamr-bin=".len..];
             continue;
         }
 
@@ -293,11 +293,11 @@ fn parseU32(s: []const u8) !u32 {
 
 // ── Per-runtime argv builders ───────────────────────────────────────────
 //
-// `wasmtime run` and `wamr run` accept the same kinds of inputs
+// `wasmtime run` and `zamr run` accept the same kinds of inputs
 // (mounts, env, the wasm path, then guest argv after `--`) but the
 // flag spelling differs:
 //
-//   | concept | wasmtime          | wamr               |
+//   | concept | wasmtime          | zamr               |
 //   |---------|-------------------|--------------------|
 //   | mount   | `--dir A::B`      | `--map-dir A::B`   |
 //   | envvar  | `--env K=V`       | `--env K=V`        |
@@ -333,13 +333,13 @@ pub fn buildWasmtimeArgs(
     }
 }
 
-pub fn buildWamrArgs(
+pub fn buildZamrArgs(
     allocator: Allocator,
     options: Options,
-    wamr_path: []const u8,
+    zamr_path: []const u8,
     list: *std.ArrayList([]const u8),
 ) !void {
-    try list.append(allocator, wamr_path);
+    try list.append(allocator, zamr_path);
     try list.append(allocator, "run");
     for (options.map_dirs) |md| {
         try list.append(allocator, "--map-dir");
@@ -468,13 +468,13 @@ test "parse: invalid integer for --max-runtime populates diag" {
     try std.testing.expectEqualStrings("abc", diag.value);
 }
 
-test "parse: --wasmtime-bin and --wamr-bin overrides" {
+test "parse: --wasmtime-bin and --zamr-bin overrides" {
     var diag: ParseDiagnostic = .{};
-    const argv = [_][]const u8{ "foo.wasm", "--wasmtime-bin", "/opt/wt", "--wamr-bin=/opt/wamr" };
+    const argv = [_][]const u8{ "foo.wasm", "--wasmtime-bin", "/opt/wt", "--zamr-bin=/opt/zamr" };
     var parsed = try parse(std.testing.allocator, &argv, &diag);
     defer parsed.deinit();
     try std.testing.expectEqualStrings("/opt/wt", parsed.options.wasmtime_bin.?);
-    try std.testing.expectEqualStrings("/opt/wamr", parsed.options.wamr_bin.?);
+    try std.testing.expectEqualStrings("/opt/zamr", parsed.options.zamr_bin.?);
 }
 
 test "buildWasmtimeArgs: shape" {
@@ -504,7 +504,7 @@ test "buildWasmtimeArgs: no guest args → no trailing --" {
     try std.testing.expectEqualSlices([]const u8, &.{ "wasmtime", "run", "foo.wasm" }, list.items);
 }
 
-test "buildWamrArgs: shape with --map-dir not --dir" {
+test "buildZamrArgs: shape with --map-dir not --dir" {
     var list: std.ArrayList([]const u8) = .empty;
     defer list.deinit(std.testing.allocator);
     const opts: Options = .{
@@ -512,24 +512,24 @@ test "buildWamrArgs: shape with --map-dir not --dir" {
         .map_dirs = &.{"/h::/g"},
         .env_vars = &.{"K=V"},
     };
-    try buildWamrArgs(std.testing.allocator, opts, "/usr/bin/wamr", &list);
+    try buildZamrArgs(std.testing.allocator, opts, "/usr/bin/zamr", &list);
     try std.testing.expectEqualSlices([]const u8, &.{
-        "/usr/bin/wamr", "run",
+        "/usr/bin/zamr", "run",
         "--map-dir",     "/h::/g",
         "--env",         "K=V",
         "foo.wasm",
     }, list.items);
 }
 
-test "buildWamrArgs: guest args after --" {
+test "buildZamrArgs: guest args after --" {
     var list: std.ArrayList([]const u8) = .empty;
     defer list.deinit(std.testing.allocator);
     const opts: Options = .{
         .wasm_path = "foo.wasm",
         .guest_args = &.{ "x", "y" },
     };
-    try buildWamrArgs(std.testing.allocator, opts, "wamr", &list);
+    try buildZamrArgs(std.testing.allocator, opts, "zamr", &list);
     try std.testing.expectEqualSlices([]const u8, &.{
-        "wamr", "run", "foo.wasm", "--", "x", "y",
+        "zamr", "run", "foo.wasm", "--", "x", "y",
     }, list.items);
 }

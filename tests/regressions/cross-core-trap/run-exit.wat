@@ -1,4 +1,4 @@
-;; `wamr run` must exit with code 7, which $A asks for in the middle of a call by $B.
+;; `zamr run` must exit with code 7, which $A asks for in the middle of a call by $B.
 (component
   (import "wasi:cli/exit@0.2.6" (instance $cli (export "exit-with-code" (func (param "status-code" u8)))))
   (core func $exit (canon lower (func $cli "exit-with-code")))

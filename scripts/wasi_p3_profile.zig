@@ -86,8 +86,8 @@ pub const HostMetadata = struct {
 
 pub const ToolVersions = struct {
     zig: []const u8,
-    wamr: []const u8,
-    wamrc: []const u8,
+    zamr: []const u8,
+    zamrc: []const u8,
 };
 
 pub const CacheMetadata = struct {
@@ -419,14 +419,14 @@ pub fn collectMetadata(
     const release = try allocator.dupe(u8, std.mem.sliceTo(&uts.release, 0));
     const version = try allocator.dupe(u8, std.mem.sliceTo(&uts.version, 0));
     const machine = try allocator.dupe(u8, std.mem.sliceTo(&uts.machine, 0));
-    const default_wamr = try std.fs.path.join(allocator, &.{ repo, "zig-out/bin/wamr" });
-    const default_wamrc = try std.fs.path.join(allocator, &.{ repo, "zig-out/bin/wamrc" });
-    const wamr_raw = env.get("WAMR") orelse default_wamr;
-    const wamrc_raw = env.get("WAMRC") orelse default_wamrc;
-    const wamr_cmd = try splitCommand(allocator, if (wamr_raw.len != 0) wamr_raw else default_wamr);
-    const wamrc_cmd = try splitCommand(allocator, if (wamrc_raw.len != 0) wamrc_raw else default_wamrc);
-    const wamr_ver_argv = try std.mem.concat(allocator, []const u8, &.{ wamr_cmd, &.{"version"} });
-    const wamrc_ver_argv = try std.mem.concat(allocator, []const u8, &.{ wamrc_cmd, &.{"version"} });
+    const default_zamr = try std.fs.path.join(allocator, &.{ repo, "zig-out/bin/zamr" });
+    const default_zamrc = try std.fs.path.join(allocator, &.{ repo, "zig-out/bin/zamrc" });
+    const zamr_raw = env.get("ZAMR") orelse default_zamr;
+    const zamrc_raw = env.get("ZAMRC") orelse default_zamrc;
+    const zamr_cmd = try splitCommand(allocator, if (zamr_raw.len != 0) zamr_raw else default_zamr);
+    const zamrc_cmd = try splitCommand(allocator, if (zamrc_raw.len != 0) zamrc_raw else default_zamrc);
+    const zamr_ver_argv = try std.mem.concat(allocator, []const u8, &.{ zamr_cmd, &.{"version"} });
+    const zamrc_ver_argv = try std.mem.concat(allocator, []const u8, &.{ zamrc_cmd, &.{"version"} });
     const commit = if (commit_override) |sha|
         try allocator.dupe(u8, sha)
     else
@@ -449,8 +449,8 @@ pub fn collectMetadata(
         },
         .tools = .{
             .zig = try commandVersion(allocator, io, repo, env, &.{ tools.zig, "version" }, tools.timeout_ns, tools.grace_ns, interrupted),
-            .wamr = try commandVersion(allocator, io, repo, env, wamr_ver_argv, tools.timeout_ns, tools.grace_ns, interrupted),
-            .wamrc = try commandVersion(allocator, io, repo, env, wamrc_ver_argv, tools.timeout_ns, tools.grace_ns, interrupted),
+            .zamr = try commandVersion(allocator, io, repo, env, zamr_ver_argv, tools.timeout_ns, tools.grace_ns, interrupted),
+            .zamrc = try commandVersion(allocator, io, repo, env, zamrc_ver_argv, tools.timeout_ns, tools.grace_ns, interrupted),
         },
         .cache = .{
             .zig_global_cache_dir = env.get("ZIG_GLOBAL_CACHE_DIR") orelse "",
@@ -655,18 +655,18 @@ pub fn runProfile(
 
     var env = try base_env.clone(allocator);
     defer env.deinit();
-    try env.put("WAMR_PROFILE_TIMINGS", timing);
-    try env.put("WAMR_PROFILE_RUN_ID", run_id);
-    try env.put("WAMR_PROFILE_MODE", mode_name);
-    try env.put("WAMR_PROFILE_SELECTION", selection_abs);
-    try env.put("WAMR_PROFILE_OUTPUT_DIR", output_dir);
-    try env.put("WAMR_P3_REPORT", report);
-    try env.put("WAMR_TESTSUITE_TIMEOUT", "300");
-    const launcher = env.get("WAMR_PROFILE_LAUNCHER") orelse "";
+    try env.put("ZAMR_PROFILE_TIMINGS", timing);
+    try env.put("ZAMR_PROFILE_RUN_ID", run_id);
+    try env.put("ZAMR_PROFILE_MODE", mode_name);
+    try env.put("ZAMR_PROFILE_SELECTION", selection_abs);
+    try env.put("ZAMR_PROFILE_OUTPUT_DIR", output_dir);
+    try env.put("ZAMR_P3_REPORT", report);
+    try env.put("ZAMR_TESTSUITE_TIMEOUT", "300");
+    const launcher = env.get("ZAMR_PROFILE_LAUNCHER") orelse "";
     if (launcher.len == 0) {
-        try env.put("WAMR_PROFILE_LAUNCHER", try std.fs.path.join(allocator, &.{ opts.repo, "zig-out/bin/wasi-p3-sample-launch" }));
+        try env.put("ZAMR_PROFILE_LAUNCHER", try std.fs.path.join(allocator, &.{ opts.repo, "zig-out/bin/wasi-p3-sample-launch" }));
     }
-    if (opts.args.mode == .jit) try env.put("WAMR_JIT_TESTSUITE", "1") else _ = env.swapRemove("WAMR_JIT_TESTSUITE");
+    if (opts.args.mode == .jit) try env.put("ZAMR_JIT_TESTSUITE", "1") else _ = env.swapRemove("ZAMR_JIT_TESTSUITE");
 
     const argv = try allocator.alloc([]const u8, opts.runner.len + 2);
     @memcpy(argv[0..opts.runner.len], opts.runner);
@@ -732,7 +732,7 @@ pub fn defaultRunner(allocator: Allocator, repo: []const u8, suite: []const u8) 
         "-t",
         suite,
         "-r",
-        "wamr-zig",
+        "zamr-zig",
         "--disable-colors",
     });
 }
@@ -876,21 +876,21 @@ test "runCollection persists valid cold and warm samples and supports early dead
     try temp.dir.createDir(io, "suite", .default_dir);
     try temp.dir.writeFile(io, .{ .sub_path = "runner", .data =
         \\#!/bin/sh
-        \\[ "$1" = --json-output-location ] && [ "$2" = "$WAMR_P3_REPORT" ] || exit 8
-        \\case "$WAMR_PROFILE_RUN_ID" in *-cold-*) cache=miss;; *-warm-*) cache=hit;; *) exit 9;; esac
-        \\[ "$WAMR_PROFILE_MODE" != jit ] || cache=bypass
-        \\printf '{"results":[{"tests":[' > "$WAMR_P3_REPORT"
+        \\[ "$1" = --json-output-location ] && [ "$2" = "$ZAMR_P3_REPORT" ] || exit 8
+        \\case "$ZAMR_PROFILE_RUN_ID" in *-cold-*) cache=miss;; *-warm-*) cache=hit;; *) exit 9;; esac
+        \\[ "$ZAMR_PROFILE_MODE" != jit ] || cache=bypass
+        \\printf '{"results":[{"tests":[' > "$ZAMR_P3_REPORT"
         \\i=0
         \\while [ "$i" -lt 41 ]; do
-        \\  [ "$i" -eq 0 ] || printf ',' >> "$WAMR_P3_REPORT"
-        \\  printf '{"executed":true,"failures":[]}' >> "$WAMR_P3_REPORT"
+        \\  [ "$i" -eq 0 ] || printf ',' >> "$ZAMR_P3_REPORT"
+        \\  printf '{"executed":true,"failures":[]}' >> "$ZAMR_P3_REPORT"
         \\  for phase in fixture_execution component_precompile; do
         \\    c="$cache"; [ "$phase" != fixture_execution ] || c=n/a
-        \\    printf '{"schema_version":1,"event":"phase_timing","run_id":"%s","mode":"%s","fixture":"f%s","phase":"%s","artifact_kind":"component","cache":"%s","duration_ns":10,"pid":1}\n' "$WAMR_PROFILE_RUN_ID" "$WAMR_PROFILE_MODE" "$i" "$phase" "$c" >> "$WAMR_PROFILE_TIMINGS"
+        \\    printf '{"schema_version":1,"event":"phase_timing","run_id":"%s","mode":"%s","fixture":"f%s","phase":"%s","artifact_kind":"component","cache":"%s","duration_ns":10,"pid":1}\n' "$ZAMR_PROFILE_RUN_ID" "$ZAMR_PROFILE_MODE" "$i" "$phase" "$c" >> "$ZAMR_PROFILE_TIMINGS"
         \\  done
         \\  i=$((i + 1))
         \\done
-        \\printf ']}]}' >> "$WAMR_P3_REPORT"
+        \\printf ']}]}' >> "$ZAMR_P3_REPORT"
         \\
     });
     try temp.dir.setFilePermissions(io, "runner", .executable_file, .{});
@@ -898,8 +898,8 @@ test "runCollection persists valid cold and warm samples and supports early dead
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
-    try env.put("WAMR", "/bin/echo wamr-test");
-    try env.put("WAMRC", "/bin/echo wamrc-test");
+    try env.put("ZAMR", "/bin/echo zamr-test");
+    try env.put("ZAMRC", "/bin/echo zamrc-test");
     try env.put("ZIG_GLOBAL_CACHE_DIR", "/d/test-cache");
 
     const ok_dir = try std.fs.path.join(allocator, &.{ root, "ok" });
@@ -986,23 +986,23 @@ test "runProfile captures selected profiles and reports missing or empty sample 
     });
     try temp.dir.writeFile(io, .{ .sub_path = "runner", .data =
         \\#!/bin/sh
-        \\[ "$1" = --json-output-location ] && [ "$2" = "$WAMR_P3_REPORT" ] || exit 8
-        \\[ "$WAMR_TESTSUITE_TIMEOUT" = 300 ] || exit 9
-        \\[ -n "$WAMR_PROFILE_LAUNCHER" ] || exit 10
-        \\printf '{"results":[{"tests":[' > "$WAMR_P3_REPORT"
+        \\[ "$1" = --json-output-location ] && [ "$2" = "$ZAMR_P3_REPORT" ] || exit 8
+        \\[ "$ZAMR_TESTSUITE_TIMEOUT" = 300 ] || exit 9
+        \\[ -n "$ZAMR_PROFILE_LAUNCHER" ] || exit 10
+        \\printf '{"results":[{"tests":[' > "$ZAMR_P3_REPORT"
         \\i=0
         \\while [ "$i" -lt 41 ]; do
-        \\  [ "$i" -eq 0 ] || printf ',' >> "$WAMR_P3_REPORT"
-        \\  printf '{"executed":true,"failures":[]}' >> "$WAMR_P3_REPORT"
+        \\  [ "$i" -eq 0 ] || printf ',' >> "$ZAMR_P3_REPORT"
+        \\  printf '{"executed":true,"failures":[]}' >> "$ZAMR_P3_REPORT"
         \\  i=$((i + 1))
         \\done
-        \\printf ']}]}' >> "$WAMR_P3_REPORT"
+        \\printf ']}]}' >> "$ZAMR_P3_REPORT"
         \\if [ "$PROFILE_TEST_MODE" = ok ]; then
-        \\  printf sample1 > "$WAMR_PROFILE_OUTPUT_DIR/http-fields-fixture_execution-aot.sample.txt"
-        \\  printf sample2 > "$WAMR_PROFILE_OUTPUT_DIR/cli-args-component_precompile-aot.sample.txt"
+        \\  printf sample1 > "$ZAMR_PROFILE_OUTPUT_DIR/http-fields-fixture_execution-aot.sample.txt"
+        \\  printf sample2 > "$ZAMR_PROFILE_OUTPUT_DIR/cli-args-component_precompile-aot.sample.txt"
         \\elif [ "$PROFILE_TEST_MODE" = partial ]; then
-        \\  printf sample1 > "$WAMR_PROFILE_OUTPUT_DIR/http-fields-fixture_execution-aot.sample.txt"
-        \\  : > "$WAMR_PROFILE_OUTPUT_DIR/cli-args-component_precompile-aot.sample.txt"
+        \\  printf sample1 > "$ZAMR_PROFILE_OUTPUT_DIR/http-fields-fixture_execution-aot.sample.txt"
+        \\  : > "$ZAMR_PROFILE_OUTPUT_DIR/cli-args-component_precompile-aot.sample.txt"
         \\fi
         \\
     });

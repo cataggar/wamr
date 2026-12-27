@@ -109,8 +109,8 @@ pub fn lastErrorMessage() []const u8 {
 pub const Build = struct {
     name: []const u8,
     prefix: []const u8,
-    wamr: []const u8,
-    wamrc: ?[]const u8,
+    zamr: []const u8,
+    zamrc: ?[]const u8,
     command: []const []const u8,
     cache_key: []const u8,
 };
@@ -507,10 +507,10 @@ fn parseImportedFunctionCount(allocator: Allocator, payload: []const u8, label: 
 
 pub fn parseAot(allocator: Allocator, io: std.Io, path: []const u8) !AotImage {
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024)) catch {
-        return fail("not a WAMR AOT artifact: {s}", .{path});
+        return fail("not a Zamr AOT artifact: {s}", .{path});
     };
     if (data.len < 8 or std.mem.readInt(u32, data[0..4], .little) != AOT_MAGIC) {
-        return fail("not a WAMR AOT artifact: {s}", .{path});
+        return fail("not a Zamr AOT artifact: {s}", .{path});
     }
     const version = std.mem.readInt(u32, data[4..8], .little);
     if (version != AOT_VERSION) {
@@ -660,7 +660,7 @@ fn disassembleX86Function(
     work_dir: []const u8,
     label: []const u8,
 ) !struct { instructions: []compare_hot_function.Instruction, tables: []compare_hot_function.JumpTableRange } {
-    const tables = compare_hot_function.findWamrJumpTables(allocator, code) catch {
+    const tables = compare_hot_function.findZamrJumpTables(allocator, code) catch {
         return fail("{s}: invalid jump table", .{label});
     };
     const disassembly = try allocator.dupe(u8, code);
@@ -1270,7 +1270,7 @@ pub fn measure(
         try cmd_list.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{affinity[0]}));
     }
     for (opts.runner) |r| try cmd_list.append(allocator, r);
-    try cmd_list.append(allocator, opts.runtime.wamr);
+    try cmd_list.append(allocator, opts.runtime.zamr);
     try cmd_list.append(allocator, "run");
     try cmd_list.append(allocator, opts.artifact);
     try cmd_list.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{opts.calls}));
@@ -1629,8 +1629,8 @@ fn buildOne(
     const key = try cacheKey(allocator, .{ .object = parts });
     const build_sub = try std.fmt.allocPrint(allocator, "builds/{s}-{s}", .{ name, key[0..16] });
     const prefix = try std.fs.path.join(allocator, &.{ output, build_sub });
-    const wamr = try std.fs.path.join(allocator, &.{ prefix, "bin/wamr" });
-    const wamrc: ?[]const u8 = if (compiler) try std.fs.path.join(allocator, &.{ prefix, "bin/wamrc" }) else null;
+    const zamr = try std.fs.path.join(allocator, &.{ prefix, "bin/zamr" });
+    const zamrc: ?[]const u8 = if (compiler) try std.fs.path.join(allocator, &.{ prefix, "bin/zamrc" }) else null;
     const marker = try std.fs.path.join(allocator, &.{ prefix, "leaf-cancel-build.json" });
 
     var cmd_list: std.ArrayList([]const u8) = .empty;
@@ -1649,9 +1649,9 @@ fn buildOne(
     });
     const command = try cmd_list.toOwnedSlice(allocator);
 
-    const wamr_exists = (std.Io.Dir.cwd().statFile(io, wamr, .{}) catch null) != null;
-    const wamrc_exists = if (wamrc) |w| (std.Io.Dir.cwd().statFile(io, w, .{}) catch null) != null else true;
-    if (!rebuild and wamr_exists and wamrc_exists) {
+    const zamr_exists = (std.Io.Dir.cwd().statFile(io, zamr, .{}) catch null) != null;
+    const zamrc_exists = if (zamrc) |w| (std.Io.Dir.cwd().statFile(io, w, .{}) catch null) != null else true;
+    if (!rebuild and zamr_exists and zamrc_exists) {
         if (std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(64 * 1024))) |marker_bytes| {
             if (std.json.parseFromSlice(Value, allocator, marker_bytes, .{})) |parsed| {
                 if (parsed.value == .object) {
@@ -1660,8 +1660,8 @@ fn buildOne(
                             return .{
                                 .name = name,
                                 .prefix = prefix,
-                                .wamr = wamr,
-                                .wamrc = wamrc,
+                                .zamr = zamr,
+                                .zamrc = zamrc,
                                 .command = command,
                                 .cache_key = key,
                             };
@@ -1679,8 +1679,8 @@ fn buildOne(
     if (res.code != 0) {
         return fail("{s} build failed with exit {d}: {s}", .{ name, res.code, res.stderr });
     }
-    if ((std.Io.Dir.cwd().statFile(io, wamr, .{}) catch null) == null or
-        (if (wamrc) |w| (std.Io.Dir.cwd().statFile(io, w, .{}) catch null) == null else false))
+    if ((std.Io.Dir.cwd().statFile(io, zamr, .{}) catch null) == null or
+        (if (zamrc) |w| (std.Io.Dir.cwd().statFile(io, w, .{}) catch null) == null else false))
     {
         return fail("{s} build did not produce expected binaries", .{name});
     }
@@ -1696,8 +1696,8 @@ fn buildOne(
     return .{
         .name = name,
         .prefix = prefix,
-        .wamr = wamr,
-        .wamrc = wamrc,
+        .zamr = zamr,
+        .zamrc = zamrc,
         .command = command,
         .cache_key = key,
     };
@@ -1767,7 +1767,7 @@ fn compileArtifacts(
     compiler: Build,
     arch: []const u8,
 ) !CompiledArtifacts {
-    const wamrc = compiler.wamrc orelse return fail("host compiler is missing wamrc", .{});
+    const zamrc = compiler.zamrc orelse return fail("host compiler is missing zamrc", .{});
     const aot_dir = try std.fs.path.join(allocator, &.{ output, "aot" });
     try std.Io.Dir.cwd().createDirPath(io, aot_dir);
     const off_path = try std.fs.path.join(allocator, &.{ aot_dir, "leaf-calls-polls-off.cwasm" });
@@ -1775,7 +1775,7 @@ fn compileArtifacts(
     const fixture_path = try std.fs.path.join(allocator, &.{ repo, FIXTURE });
 
     const off_cmd = try allocator.dupe([]const u8, &.{
-        wamrc,
+        zamrc,
         "compile",
         "--target",
         arch,
@@ -1785,7 +1785,7 @@ fn compileArtifacts(
         off_path,
     });
     const on_cmd = try allocator.dupe([]const u8, &.{
-        wamrc,
+        zamrc,
         "compile",
         "--target",
         arch,
@@ -2031,13 +2031,13 @@ pub fn renderMarkdown(allocator: Allocator, report: ObjectMap) ![]const u8 {
     try out.print(allocator, "- Fixture: `{s}`\n", .{metadata.get("fixture").?.object.get("sha256").?.string});
     try out.print(allocator, "- Zig: `{s}`\n", .{tools.get("zig").?.string});
     try out.print(allocator, "- Objdump: `{s}`\n", .{tools.get("objdump").?.string});
-    try out.print(allocator, "- wamrc: `{s}` · `{s}`\n", .{
-        tools.get("compiler").?.object.get("wamrc_sha256").?.string,
-        tools.get("compiler").?.object.get("wamrc_version").?.string,
+    try out.print(allocator, "- zamrc: `{s}` · `{s}`\n", .{
+        tools.get("compiler").?.object.get("zamrc_sha256").?.string,
+        tools.get("compiler").?.object.get("zamrc_version").?.string,
     });
-    try out.print(allocator, "- wamr: `{s}` · `{s}`\n\n", .{
-        tools.get("runtime").?.object.get("wamr_sha256").?.string,
-        tools.get("runtime").?.object.get("wamr_version").?.string,
+    try out.print(allocator, "- zamr: `{s}` · `{s}`\n\n", .{
+        tools.get("runtime").?.object.get("zamr_sha256").?.string,
+        tools.get("runtime").?.object.get("zamr_version").?.string,
     });
     try out.appendSlice(allocator, "| AOT condition | SHA-256 | File bytes | Text bytes |\n|---|---|---:|---:|\n");
     for ([_][]const u8{ "cancel-points-off", "cancel-points-on" }) |cond| {
@@ -2434,21 +2434,21 @@ pub fn main(init: std.process.Init) !void {
     var comp_tool: ObjectMap = .empty;
     try comp_tool.put(allocator, "build_command", .{ .array = comp_cmd_arr });
     try comp_tool.put(allocator, "cache_key", .{ .string = built.compiler.cache_key });
-    try comp_tool.put(allocator, "wamrc_path", .{ .string = built.compiler.wamrc.? });
-    try comp_tool.put(allocator, "wamrc_sha256", .{ .string = try sha256File(allocator, io, built.compiler.wamrc.?) });
-    try comp_tool.put(allocator, "wamrc_version", .{ .string = try commandIdentity(allocator, io, &.{ built.compiler.wamrc.?, "version" }) });
+    try comp_tool.put(allocator, "zamrc_path", .{ .string = built.compiler.zamrc.? });
+    try comp_tool.put(allocator, "zamrc_sha256", .{ .string = try sha256File(allocator, io, built.compiler.zamrc.?) });
+    try comp_tool.put(allocator, "zamrc_version", .{ .string = try commandIdentity(allocator, io, &.{ built.compiler.zamrc.?, "version" }) });
 
     var rt_cmd_arr = Array.init(allocator);
     for (built.runtime.command) |s| try rt_cmd_arr.append(.{ .string = s });
     var rt_ver_cmd: std.ArrayList([]const u8) = .empty;
     for (runner) |r| try rt_ver_cmd.append(allocator, r);
-    try rt_ver_cmd.appendSlice(allocator, &.{ built.runtime.wamr, "version" });
+    try rt_ver_cmd.appendSlice(allocator, &.{ built.runtime.zamr, "version" });
     var rt_tool: ObjectMap = .empty;
     try rt_tool.put(allocator, "build_command", .{ .array = rt_cmd_arr });
     try rt_tool.put(allocator, "cache_key", .{ .string = built.runtime.cache_key });
-    try rt_tool.put(allocator, "wamr_path", .{ .string = built.runtime.wamr });
-    try rt_tool.put(allocator, "wamr_sha256", .{ .string = try sha256File(allocator, io, built.runtime.wamr) });
-    try rt_tool.put(allocator, "wamr_version", .{ .string = try commandIdentity(allocator, io, rt_ver_cmd.items) });
+    try rt_tool.put(allocator, "zamr_path", .{ .string = built.runtime.zamr });
+    try rt_tool.put(allocator, "zamr_sha256", .{ .string = try sha256File(allocator, io, built.runtime.zamr) });
+    try rt_tool.put(allocator, "zamr_version", .{ .string = try commandIdentity(allocator, io, rt_ver_cmd.items) });
 
     var tools_obj: ObjectMap = .empty;
     try tools_obj.put(allocator, "zig", .{ .string = try commandIdentity(allocator, io, &.{ "zig", "version" }) });
@@ -2720,8 +2720,8 @@ test "measurement requires leaf entry artifact proof" {
     const dummy_build = Build{
         .name = "dummy",
         .prefix = "zig-out/dummy",
-        .wamr = "zig-out/dummy/wamr",
-        .wamrc = null,
+        .zamr = "zig-out/dummy/zamr",
+        .zamrc = null,
         .command = &.{},
         .cache_key = &(@as([64]u8, @splat('0'))),
     };
@@ -2766,8 +2766,8 @@ test "artifact identity proves commands layout and leaf entry" {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = off, .data = try testBuildAot(allocator, &.{body}, 0) });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = on, .data = try testBuildAot(allocator, &.{on_body}, 0) });
 
-        const off_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
-        const on_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, FIXTURE, "-o", on };
+        const off_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
+        const on_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, FIXTURE, "-o", on };
         const norm_dir = try std.fs.path.join(allocator, &.{ dir, try std.fmt.allocPrint(allocator, "{s}-norm", .{arch}) });
         const identity = try artifactIdentity(allocator, io, off, on, &off_cmd, &on_cmd, arch, norm_dir);
 
@@ -2797,8 +2797,8 @@ test "global poll sequence without leaf entry is rejected" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = off, .data = try testBuildAot(allocator, &.{ body, other }, 0) });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = on, .data = try testBuildAot(allocator, &.{ body, on_other }, 0) });
 
-    const off_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
-    const on_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, FIXTURE, "-o", on };
+    const off_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
+    const on_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, FIXTURE, "-o", on };
     const norm_dir = try std.fs.path.join(allocator, &.{ dir, "norm" });
     try testing.expectError(error.InvalidHarness, artifactIdentity(allocator, io, off, on, &off_cmd, &on_cmd, arch, norm_dir));
     try testing.expect(std.mem.indexOf(u8, lastErrorMessage(), "leaf_step") != null);
@@ -2831,8 +2831,8 @@ test "unrelated function difference is rejected" {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = off, .data = try testBuildAot(allocator, &.{body}, 0) });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = on, .data = try testBuildAot(allocator, &.{on_body}, 0) });
 
-        const off_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
-        const on_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, FIXTURE, "-o", on };
+        const off_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
+        const on_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, FIXTURE, "-o", on };
         const norm_dir = try std.fs.path.join(allocator, &.{ dir, try std.fmt.allocPrint(allocator, "{s}-norm", .{arch}) });
         try testing.expectError(error.InvalidHarness, artifactIdentity(allocator, io, off, on, &off_cmd, &on_cmd, arch, norm_dir));
         try testing.expect(std.mem.indexOf(u8, lastErrorMessage(), "unrelated") != null or std.mem.indexOf(u8, lastErrorMessage(), "layout") != null);
@@ -2860,8 +2860,8 @@ test "compile command extra option is rejected" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = off, .data = try testBuildAot(allocator, &.{body}, 0) });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = on, .data = try testBuildAot(allocator, &.{on_body}, 0) });
 
-    const off_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
-    const on_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, "-O0", FIXTURE, "-o", on };
+    const off_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
+    const on_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, "-O0", FIXTURE, "-o", on };
     const norm_dir = try std.fs.path.join(allocator, &.{ dir, "norm" });
     try testing.expectError(error.InvalidHarness, artifactIdentity(allocator, io, off, on, &off_cmd, &on_cmd, arch, norm_dir));
     try testing.expect(std.mem.indexOf(u8, lastErrorMessage(), "commands differ") != null);
@@ -2890,8 +2890,8 @@ test "unrelated aot metadata difference is rejected" {
     enabled[16] = 1;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = on, .data = enabled });
 
-    const off_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
-    const on_cmd = [_][]const u8{ "wamrc", "compile", "--target", arch, FIXTURE, "-o", on };
+    const off_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, "--benchmark-disable-cancel-points", FIXTURE, "-o", off };
+    const on_cmd = [_][]const u8{ "zamrc", "compile", "--target", arch, FIXTURE, "-o", on };
     const norm_dir = try std.fs.path.join(allocator, &.{ dir, "norm" });
     try testing.expectError(error.InvalidHarness, artifactIdentity(allocator, io, off, on, &off_cmd, &on_cmd, arch, norm_dir));
     try testing.expect(std.mem.indexOf(u8, lastErrorMessage(), "section 0") != null);

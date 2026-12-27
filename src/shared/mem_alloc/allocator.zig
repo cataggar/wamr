@@ -1,7 +1,7 @@
 // Copyright (C) 2019 Intel Corporation.  All rights reserved.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-//! Top-level allocator module for the WAMR Zig runtime.
+//! Top-level allocator module for the Zamr Zig runtime.
 //!
 //! Provides a unified interface to obtain a `std.mem.Allocator` based on the
 //! runtime configuration.

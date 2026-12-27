@@ -6,7 +6,7 @@
 //! as named crashers.
 
 const std = @import("std");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 const common = @import("common.zig");
 const invoke = @import("invoke.zig");
 const aot_harness = @import("aot_harness");
@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
 fn runOnce(allocator: std.mem.Allocator, io: std.Io, crashes_dir: []const u8, bytes: []const u8, fuel_per_export: u32) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const module = wamr.loader.load(bytes, arena.allocator()) catch return;
+    const module = zamr.loader.load(bytes, arena.allocator()) catch return;
     if (!invoke.modulePolicyAllows(&module)) return;
 
     var targets: [invoke.max_exports_per_input]invoke.ExportTarget = undefined;
@@ -61,8 +61,8 @@ fn runOnce(allocator: std.mem.Allocator, io: std.Io, crashes_dir: []const u8, by
     }
     if (target_count == 0) return;
 
-    const interp_inst = wamr.instance.instantiate(&module, allocator) catch return;
-    defer wamr.instance.destroy(interp_inst);
+    const interp_inst = zamr.instance.instantiate(&module, allocator) catch return;
+    defer zamr.instance.destroy(interp_inst);
 
     // Full AOT compile + instantiate, but do NOT invoke start. Native AOT
     // invocation below is limited to the statically safe subset selected above.
@@ -83,7 +83,7 @@ fn runOnce(allocator: std.mem.Allocator, io: std.Io, crashes_dir: []const u8, by
             else => return err,
         };
 
-        var aot_raw_buf: [wamr.aot_runtime.MaxScalarResults]wamr.aot_runtime.ScalarResult = undefined;
+        var aot_raw_buf: [zamr.aot_runtime.MaxScalarResults]zamr.aot_runtime.ScalarResult = undefined;
         const aot_raw = h.callScalar(target.func_idx, &.{}, &aot_raw_buf) catch continue;
         if (aot_raw.len > invoke.max_results) {
             try common.saveCrasher(io, crashes_dir, bytes, "diff-mismatch");

@@ -11,7 +11,7 @@ builds and runs CoreMark using Zig's cross-compiler for both native and wasm32-w
 
 ## Prerequisites
 
-1. Build `wamr` and `wamrc` from the repo root:
+1. Build `zamr` and `zamrc` from the repo root:
    ```
    zig build
    ```
@@ -32,15 +32,15 @@ and verifies that checksum before running, eliminating upstream-source drift.
 
 ```
 zig build                          # compile native + wasm
-zig build aot                      # compile .wasm → .aot via wamrc
+zig build aot                      # compile .wasm → .aot via zamrc
 ```
 
 ## Running
 
 ```
 zig build run-native               # run native benchmark
-zig build run-aot                  # run AOT benchmark via wamr
-zig build run-interp               # run interpreter benchmark via wamr
+zig build run-aot                  # run AOT benchmark via zamr
+zig build run-interp               # run interpreter benchmark via zamr
 zig build bench                    # run all three
 ```
 
@@ -59,7 +59,7 @@ python3 scripts/bench_coremark.py \
 The authoritative defaults are two discarded warmups and ten measured runs
 per engine. Reports include architecture, CPU model, optimize mode, exact git
 refs and Wasmtime versions, fixture checksum, every measured sample,
-mean/median/range, and same-host WAMR/Wasmtime ratios. Every sample must contain
+mean/median/range, and same-host Zamr/Wasmtime ratios. Every sample must contain
 CoreMark's `Correct operation validated.` CRC result; command failures, CRC
 errors, missing results, and ambiguous output fail the run.
 
@@ -78,8 +78,8 @@ invocation to it. Engines are fully built/installed before timing and warmups
 and measured samples use a counterbalanced forward/reverse order (ABBA for two
 engines). The Markdown and JSON reports retain the exact order, per-sample UTC
 start/end timestamps, CPU selection, iterations, and raw throughput.
-Authoritative JSON reports use schema version 2. Each WAMR row contains the
-exact source SHA plus SHA-256 identities for `wamr`, `wamrc`, and the compiled
+Authoritative JSON reports use schema version 2. Each Zamr row contains the
+exact source SHA plus SHA-256 identities for `zamr`, `zamrc`, and the compiled
 CoreMark cwasm. Wasmtime rows contain the exact release/channel and runtime
 SHA-256. Report provenance includes a unique report ID, generation time,
 benchmark-harness source/script identity, and the GitHub Actions run identity
@@ -108,16 +108,16 @@ publishable cross-engine numbers.
 
 The AArch64 workflow also exposes a manual `profile` mode. For the requested
 `profile_ref` (or `target` when `profile_ref` is empty), it first resolves an
-exact SHA and runs a fresh authoritative WAMR/Wasmtime 44.0.1 benchmark on the
+exact SHA and runs a fresh authoritative Zamr/Wasmtime 44.0.1 benchmark on the
 profiling host. The profiler requires that schema-version-2 benchmark report;
 there is no historical-run fallback. It verifies the architecture, fixture and
 workload, host fingerprint and CPU affinity, GitHub run identity, tooling
-source SHA, exact WAMR source/runtime/compiler/cwasm identities, and exact
+source SHA, exact Zamr source/runtime/compiler/cwasm identities, and exact
 Wasmtime version/runtime identity before collecting samples. The profile JSON
 retains the benchmark report ID and SHA-256, so a profile cannot silently claim
 association with an unrelated benchmark. Because optimized Zig binaries retain
 build-path identity, the benchmark explicitly copies the exact measured
-`wamr`, `wamrc`, and cwasm into an ephemeral runner-local handoff directory.
+`zamr`, `zamrc`, and cwasm into an ephemeral runner-local handoff directory.
 The profiler validates its manifest and reuses those bytes; normal benchmark
 runs retain no build artifacts, and the handoff directory is not uploaded.
 The retained profile report records the ephemeral handoff manifest SHA-256.
@@ -129,18 +129,18 @@ Invoke a pinned current profile with:
 gh workflow run coremark-aarch64.yml \
   --ref <profiling-tooling-sha> \
   -f mode=profile \
-  -f profile_ref=<wamr-source-sha>
+  -f profile_ref=<zamr-source-sha>
 ```
 
 The uploaded artifact is named
-`coremark-aarch64-profile-<wamr-source-sha>` and includes
+`coremark-aarch64-profile-<zamr-source-sha>` and includes
 `benchmark-report.json`, `benchmark-table.md`, `profile.json`, and
 `profile.md`. The workflow installs Ubuntu `linux-tools-$(uname -r)`, verifies
 native `cycles:u` sampling, uses Wasmtime's documented v44
-`--profile=jitdump` integration followed by `perf inject --jit`, and maps WAMR
+`--profile=jitdump` integration followed by `perf inject --jit`, and maps Zamr
 `local_func` indices and Wasmtime full wasm indices through the fixture name
 section. Profiling uses the benchmark's fixed arguments and selected CPU, runs
-ABBA warmups, then records two captures per engine in ABBA order. Each WAMR
+ABBA warmups, then records two captures per engine in ABBA order. Each Zamr
 capture must independently find exactly one anonymous executable mmap with the
 precise host-page-rounded cwasm text size and attribute at least 99% of all self
 samples; both Wasmtime captures must independently clear the same coverage
@@ -155,7 +155,7 @@ cannot disappear merely because one engine calls them `other`. Immediate,
 register, and SIMD move forms participate too, so aliases such as `orr` and
 `movz` cannot create false cross-engine headroom. The same
 architecture-only CFG, reaching-definition, and producer/consumer analysis is
-used for WAMR and Wasmtime. Every candidate instruction lands in exactly one
+used for Zamr and Wasmtime. Every candidate instruction lands in exactly one
 category:
 
 - `address_generation`: every proven value path terminates as a memory address;
@@ -196,10 +196,10 @@ against the recorded commit. It rejects modified or untracked dependencies
 and detects changes during capture; a clean-looking `HEAD` alone is not proof
 of the code that produced an authorization decision.
 
-For forward reanalysis, the upload retains the exact benchmark-handoff WAMR
-cwasm as `wamr-profiled.cwasm.gz`, bound by SHA-256 in `profile.json`. Older
+For forward reanalysis, the upload retains the exact benchmark-handoff Zamr
+cwasm as `zamr-profiled.cwasm.gz`, bound by SHA-256 in `profile.json`. Older
 profile downloads that contain perf captures and summary JSON but not that
-exact cwasm do not contain enough WAMR native bytes for sound def-use
+exact cwasm do not contain enough Zamr native bytes for sound def-use
 reclassification; rebuilding from source is not an evidence-preserving
 substitute.
 
@@ -209,7 +209,7 @@ into a local directory and audit the sample-level partitions and gate offline:
 
 ```sh
 mkdir -p .cache/issue-986
-gh run download 34197146825 -R cataggar/wamr \
+gh run download 34197146825 -R wazig-dev/zamr \
   -n coremark-aarch64-profile-613865671a7eeabe5b0659ce8d7b4a74ddabd20e \
   -D .cache/issue-986
 python3 scripts/reanalyze_coremark_986.py \
@@ -225,7 +225,7 @@ deterministic `unknown_reason_clusters` partitions, and the recomputed >=5 pp
 conservative gate. `top_uncertain_paths` ranks the sampled `unknown`/`mixed`
 instructions and their recorded def-use evidence for each engine:
 
-- **WAMR (`13,027` uncertain common-universe samples = `11,724` `unknown` + `1,303` `mixed`, `18.9214%` of run)**:
+- **Zamr (`13,027` uncertain common-universe samples = `11,724` `unknown` + `1,303` `mixed`, `18.9214%` of run)**:
   `non_trap_control` = `8,769` samples (`12.7368%` of run, led by offset 708 `add x17, x15, #4` with `5,129` samples whose out-of-bounds branch targets an indirect call `blr x16` before `brk #0x0`), `ambiguous_cfg_join` = `2,879` samples (`4.1817%`), `mixed_categories` = `1,303` samples (`1.8926%`), `untyped_escape` = `66` samples (`0.0959%`), `opaque_or_call_boundary` = `9` samples (`0.0131%`), and `dead_or_unconsumed` = `1` sample (`0.0015%`).
 - **Wasmtime (`5,740` uncertain common-universe samples = `5,740` `unknown` + `0` `mixed`, `17.3314%` of run)**:
   `non_trap_control` = `3,411` samples (`10.2992%` of run, led by offset 176 `cmp w2, w3` with `1,318` samples), `ambiguous_cfg_join` = `2,025` samples (`6.1143%`, led by offset 284 `mov x3, x19` with `1,495` samples), `untyped_escape` = `216` samples (`0.6522%`), `opaque_or_call_boundary` = `76` samples (`0.2295%`), and `combined_memory_writeback` = `12` samples (`0.0362%`).
@@ -254,7 +254,7 @@ flag chains (`wasmtime_native_exhaustion`):
   `unblocked_wasmtime_samples + wasmtime_remaining_upper_bound_samples`
   invariant at `256 + 5,738 + 38 = 6,032` (`18.2131%` of run), conservative
   `address_generation` headroom remains **`-7.4314 pp`** (and **`-5.5388 pp`**
-  even if all `1,303` WAMR `mixed` samples were credited to WAMR
+  even if all `1,303` Zamr `mixed` samples were credited to Zamr
   `address_generation`), proving that the `+5.00 pp` conservative gate is
   exhausted (`status: "exhausted"`, `proven_exhausted: true`).
 
@@ -262,7 +262,7 @@ The optional artifact-backed test also rejects modified benchmark/cwasm bytes,
 tampered `wasmtime-objdump.txt` disassembly, changed sample partitions, and
 gate tampering; without the environment variable it skips only that test. The
 downloaded archive extracts `profile.json`, `benchmark-report.json`,
-`wamr-profiled.cwasm.gz`, and `wasmtime-objdump.txt` directly into the
+`zamr-profiled.cwasm.gz`, and `wasmtime-objdump.txt` directly into the
 specified directory.
 
 Exact frame-origin attribution is opt-in: pass `--frame-func 10` to the
@@ -304,7 +304,7 @@ python3 scripts/profile_coremark_aarch64.py \
   --benchmark-report coremark-report.json \
   --benchmark-artifacts "$artifact_dir" \
   --execution-id "$execution_id" \
-  --wamr-ref "$sha" \
+  --zamr-ref "$sha" \
   --out-dir coremark-profile
 ```
 
@@ -325,13 +325,13 @@ gate.
 
 ```
 zig build -Diterations=1000        # reduce iterations for quick testing
-zig build -Dwamrc=/path/to/wamrc   # custom wamrc path
-zig build -Dwamr=/path/to/wamr     # custom wamr path
+zig build -Dzamrc=/path/to/zamrc   # custom zamrc path
+zig build -Dzamr=/path/to/zamr     # custom zamr path
 ```
 
 ## Notes
 
-- The AOT and interpreter modes require `wamrc`/`wamr` to support all wasm opcodes
+- The AOT and interpreter modes require `zamrc`/`zamr` to support all wasm opcodes
   used by CoreMark. As the Zig-based toolchain matures, these modes will become functional.
 - Native mode works immediately and can be used as the baseline comparison.
 
@@ -378,5 +378,5 @@ This script runs `wasmtime compile` followed by `perf record -F 1000 -e
 cycles:u` and then `perf report --stdio --no-children`, finishing with the
 first 80 lines of `llvm-objdump -d` on the precompiled `.cwasm`. The `perf`
 path requires `kernel.perf_event_paranoid <= 2`; bump it once with
-`sudo sysctl -w kernel.perf_event_paranoid=1`. The wamr `coremark-profile`
+`sudo sysctl -w kernel.perf_event_paranoid=1`. The zamr `coremark-profile`
 step does **not** depend on `perf_event_paranoid` (it only uses POSIX SIGPROF).

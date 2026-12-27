@@ -14,12 +14,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const aot_loader_mod = wamr.aot_loader;
-const aot_runtime_mod = wamr.aot_runtime;
-const component_aot_compile = wamr.component_aot_compile;
-const passes = wamr.passes;
+const aot_loader_mod = zamr.aot_loader;
+const aot_runtime_mod = zamr.aot_runtime;
+const component_aot_compile = zamr.component_aot_compile;
+const passes = zamr.passes;
 
 const can_exec_aot = switch (@import("builtin").cpu.arch) {
     .x86_64, .aarch64 => true,
@@ -194,7 +194,7 @@ fn referenceSumLoop(n: i32) i32 {
     return acc;
 }
 
-fn irFuncHasParallelCopy(func: *const wamr.ir.IrFunction) bool {
+fn irFuncHasParallelCopy(func: *const zamr.ir.IrFunction) bool {
     for (func.blocks.items) |block| {
         for (block.instructions.items) |inst| {
             if (inst.op == .parallel_copy) return true;
@@ -203,47 +203,47 @@ fn irFuncHasParallelCopy(func: *const wamr.ir.IrFunction) bool {
     return false;
 }
 
-fn irModuleHasParallelCopy(ir_module: *const wamr.ir.IrModule) bool {
+fn irModuleHasParallelCopy(ir_module: *const zamr.ir.IrModule) bool {
     for (ir_module.functions.items) |*func| {
         if (irFuncHasParallelCopy(func)) return true;
     }
     return false;
 }
 
-const WamrcPipelineResult = struct {
+const ZamrcPipelineResult = struct {
     code: []u8,
     offsets: []u32,
     has_parallel_copy: bool,
 
-    fn deinit(self: *WamrcPipelineResult, allocator: std.mem.Allocator) void {
+    fn deinit(self: *ZamrcPipelineResult, allocator: std.mem.Allocator) void {
         allocator.free(self.code);
         allocator.free(self.offsets);
     }
 };
 
-fn compileLikeWamrc(
+fn compileLikeZamrc(
     allocator: std.mem.Allocator,
     wasm_bytes: []const u8,
-    target_arch: wamr.passes.TargetArch,
+    target_arch: zamr.passes.TargetArch,
     apply_post_opt_lowering: bool,
-) !WamrcPipelineResult {
+) !ZamrcPipelineResult {
     var module_arena = std.heap.ArenaAllocator.init(allocator);
     defer module_arena.deinit();
-    const module = try wamr.loader.load(wasm_bytes, module_arena.allocator());
+    const module = try zamr.loader.load(wasm_bytes, module_arena.allocator());
 
-    var ir_module = try wamr.frontend.lowerModule(&module, allocator);
+    var ir_module = try zamr.frontend.lowerModule(&module, allocator);
     defer ir_module.deinit();
 
-    _ = try wamr.passes.runPassesWithOptions(
+    _ = try zamr.passes.runPassesWithOptions(
         &ir_module,
-        wamr.passes.defaultPassesForTarget(target_arch),
+        zamr.passes.defaultPassesForTarget(target_arch),
         allocator,
         .{
             .verify_mode = if (std.debug.runtime_safety) .after_each_pass else .off,
         },
     );
     if (apply_post_opt_lowering) {
-        try wamr.passes.applyPostOptCodegenLowering(&ir_module, target_arch, allocator);
+        try zamr.passes.applyPostOptCodegenLowering(&ir_module, target_arch, allocator);
     }
     const has_parallel_copy = irModuleHasParallelCopy(&ir_module);
 
@@ -256,10 +256,10 @@ fn compileLikeWamrc(
         builtin.os.tag != .freestanding;
 
     const compiled = switch (target_arch) {
-        .x86_64 => try wamr.x86_64_compile.compileModuleCachedWithOptions(&ir_module, null, allocator, .{
+        .x86_64 => try zamr.x86_64_compile.compileModuleCachedWithOptions(&ir_module, null, allocator, .{
             .guard_page_bounds_elision = guard_page_bounds_elision,
         }),
-        .aarch64 => try wamr.aarch64_compile.compileModuleCachedWithOptions(&ir_module, null, allocator, .{
+        .aarch64 => try zamr.aarch64_compile.compileModuleCachedWithOptions(&ir_module, null, allocator, .{
             .guard_page_bounds_elision = guard_page_bounds_elision,
         }),
     };
@@ -278,20 +278,20 @@ fn compileLikeWamrc(
     };
 }
 
-test "#1144: compileCoreWasm(.full) emits byte-identical native code to wamrc compile on x86_64 and aarch64" {
+test "#1144: compileCoreWasm(.full) emits byte-identical native code to zamrc compile on x86_64 and aarch64" {
     const gpa = std.testing.allocator;
 
-    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
-        var wamrc_lowered = try compileLikeWamrc(gpa, &phi_loop_wasm, target_arch, true);
-        defer wamrc_lowered.deinit(gpa);
-        var wamrc_unlowered = try compileLikeWamrc(gpa, &phi_loop_wasm, target_arch, false);
-        defer wamrc_unlowered.deinit(gpa);
+    for ([_]zamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
+        var zamrc_lowered = try compileLikeZamrc(gpa, &phi_loop_wasm, target_arch, true);
+        defer zamrc_lowered.deinit(gpa);
+        var zamrc_unlowered = try compileLikeZamrc(gpa, &phi_loop_wasm, target_arch, false);
+        defer zamrc_unlowered.deinit(gpa);
 
         // Ensure the fixture actually exercises coalescePhiLocalsToParallelCopy
         // and that skipping applyPostOptCodegenLowering changes emitted bytes.
-        try std.testing.expect(wamrc_lowered.has_parallel_copy);
-        try std.testing.expect(!wamrc_unlowered.has_parallel_copy);
-        try std.testing.expect(!std.mem.eql(u8, wamrc_lowered.code, wamrc_unlowered.code));
+        try std.testing.expect(zamrc_lowered.has_parallel_copy);
+        try std.testing.expect(!zamrc_unlowered.has_parallel_copy);
+        try std.testing.expect(!std.mem.eql(u8, zamrc_lowered.code, zamrc_unlowered.code));
 
         const cwasm = try component_aot_compile.compileCoreWasm(gpa, &phi_loop_wasm, .{
             .target_arch = target_arch,
@@ -303,8 +303,8 @@ test "#1144: compileCoreWasm(.full) emits byte-identical native code to wamrc co
         defer aot_loader_mod.unload(&loaded, gpa);
 
         try std.testing.expect(loaded.text_section != null);
-        try std.testing.expectEqualSlices(u8, wamrc_lowered.code, loaded.text_section.?);
-        try std.testing.expectEqualSlices(u32, wamrc_lowered.offsets, loaded.func_offsets);
+        try std.testing.expectEqualSlices(u8, zamrc_lowered.code, loaded.text_section.?);
+        try std.testing.expectEqualSlices(u32, zamrc_lowered.offsets, loaded.func_offsets);
 
         const is_host = (target_arch == .x86_64 and builtin.cpu.arch == .x86_64) or
             (target_arch == .aarch64 and builtin.cpu.arch == .aarch64);
@@ -331,7 +331,7 @@ test "#1144: compileCoreWasm(.full) emits byte-identical native code to wamrc co
 test "#1144: lazy-JIT deferred functions receive applyPostOptCodegenLowering on x86_64 and aarch64" {
     const gpa = std.testing.allocator;
 
-    for ([_]wamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
+    for ([_]zamr.passes.TargetArch{ .x86_64, .aarch64 }) |target_arch| {
         const eager_cwasm = try component_aot_compile.compileCoreWasm(gpa, &phi_loop_wasm, .{
             .target_arch = target_arch,
             .pass_preset = .full,

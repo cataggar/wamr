@@ -1,4 +1,4 @@
-//! The end of a connection of `wamr serve`.
+//! The end of a connection of `zamr serve`.
 //!
 //! A socket that is closed while bytes from the client are still unread ends with a TCP
 //! reset instead of a FIN, and the system of the client can then drop an answer that it

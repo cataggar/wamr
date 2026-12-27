@@ -1,7 +1,7 @@
 //! AOT binary format loader.
 //!
 //! Parses an AOT (Ahead-Of-Time) compiled binary into an AotModule structure.
-//! The AOT binary format is WAMR-specific and contains pre-compiled native
+//! The AOT binary format is Zamr-specific and contains pre-compiled native
 //! code along with metadata sections for linking and instantiation.
 //!
 //! Binary layout:
@@ -43,7 +43,7 @@ pub const AotSectionType = enum(u32) {
 // ─── Target info ────────────────────────────────────────────────────────────
 
 pub const TargetInfo = struct {
-    // Upstream WAMR object-class value (2=ELF64LE, 6=COFF64);
+    // Upstream Zamr object-class value (2=ELF64LE, 6=COFF64);
     // legacy Zig-emitted containers used 1=AOT.
     bin_type: u16,
     abi_type: u16,

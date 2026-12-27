@@ -1,5 +1,5 @@
 //! Built to wasm32 by the installed matching Zig, then compiled by this
-//! checkout's host-side wamrc with --profile=unikraft-x86_64.
+//! checkout's host-side zamrc with --profile=unikraft-x86_64.
 extern "env" fn host_add(i32, i32) i32;
 extern "env" fn host_exit(u32) void;
 extern "env" fn host_fail() void;

@@ -1,5 +1,5 @@
 //! Minimal zero-dependency Rust FFI smoke test exercising `include/wasm.h`,
-//! `include/wasi.h`, and `include/wamr_ext.h` directly against `libwamr.a`.
+//! `include/wasi.h`, and `include/zamr_ext.h` directly against `libzamr.a`.
 
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
@@ -147,14 +147,14 @@ extern "C" {
 
     fn wasi_config_new() -> *mut WasiConfig;
     fn wasi_config_set_argv(cfg: *mut WasiConfig, argc: usize, argv: *const *const c_char) -> bool;
-    fn wamr_instance_new_wasi(
+    fn zamr_instance_new_wasi(
         store: *mut WasmStore,
         module: *const WasmModule,
         cfg: *mut WasiConfig,
         extra_imports: *const WasmExternVec,
         trap: *mut *mut WasmTrap,
     ) -> *mut WasmInstance;
-    fn wamr_store_wasi_exit_code(store: *const WasmStore, out: *mut u32) -> bool;
+    fn zamr_store_wasi_exit_code(store: *const WasmStore, out: *mut u32) -> bool;
 }
 
 /* (module
@@ -319,7 +319,7 @@ fn main() {
         let argv = [arg0.as_ptr()];
         assert!(wasi_config_set_argv(wcfg, 1, argv.as_ptr()));
         let mut wtrap: *mut WasmTrap = ptr::null_mut();
-        let winst = wamr_instance_new_wasi(store, wmod, wcfg, ptr::null(), &mut wtrap);
+        let winst = zamr_instance_new_wasi(store, wmod, wcfg, ptr::null(), &mut wtrap);
         assert!(!winst.is_null() && wtrap.is_null());
 
         let mut wexps = WasmExternVec { size: 0, data: ptr::null_mut() };
@@ -333,7 +333,7 @@ fn main() {
         wasm_trap_delete(exit_trap);
 
         let mut exit_code: u32 = 0;
-        assert!(wamr_store_wasi_exit_code(store, &mut exit_code));
+        assert!(zamr_store_wasi_exit_code(store, &mut exit_code));
         assert_eq!(exit_code, 7);
 
         wasm_extern_vec_delete(&mut wexps);

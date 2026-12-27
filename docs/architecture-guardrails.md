@@ -6,7 +6,7 @@ Two pure-Zig checks keep `src/` modular as it grows. Both run in CI (`Zig CI`, l
 $ zig build check-architecture   # = check-layers + check-file-sizes
 ```
 
-They are inspired by [zwasm](https://github.com/zwasm/zwasm)'s `zone_check` and `file_growth_ratchet`, adapted to wamr's zero-Python automation policy ([`scripts/automation_policy.zig`](../scripts/automation_policy.zig)) and committed-baseline style.
+They are inspired by [zwasm](https://github.com/zwasm/zwasm)'s `zone_check` and `file_growth_ratchet`, adapted to zamr's zero-Python automation policy ([`scripts/automation_policy.zig`](../scripts/automation_policy.zig)) and committed-baseline style.
 
 Both `--write-baseline` commands write and sync a temporary file in the destination directory, then close it and atomically replace the baseline. A failed scan, write, or rename leaves the previous baseline intact.
 
@@ -45,7 +45,7 @@ Consequences of that graph include:
 * `runtime-*`, `wasi`, `platform`, and `shared` never import `compiler*` or `component`;
 * `compiler-ir` stays independent of the runtime.
 
-In addition, the non-test import closure of `src/aot_native.zig`, the root of the compiler-free `wamr-aot` library, must never reach `src/compiler/`. A violation prints the full import chain.
+In addition, the non-test import closure of `src/aot_native.zig`, the root of the compiler-free `zamr-aot` library, must never reach `src/compiler/`. A violation prints the full import chain.
 
 Imports inside `test` declarations are exempt, because test code is only compiled into test binaries.
 

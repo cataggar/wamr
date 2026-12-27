@@ -591,7 +591,7 @@ pub fn classifyRematCandidates(
 ///     x86 diagnostics refine these to exact emitter-traced traffic,
 ///   - rematerialised vregs (#542), which avoid both slot and traffic,
 ///   - distinct callee-saved registers used (each a prologue push +
-///     epilogue pop — the only register save/restore traffic in WAMR's
+///     epilogue pop — the only register save/restore traffic in Zamr's
 ///     clobber-aware model, since values live across a call are forced
 ///     onto callee-saved regs rather than push/pop'd around the call).
 pub const SpillMetric = struct {

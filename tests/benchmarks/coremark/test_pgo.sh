@@ -8,10 +8,10 @@ PLATFORM=$(uname -s | tr A-Z a-z)
 
 if [ "$1" = "--sgx" ] && [ "$PLATFORM" = "linux" ]; then
     IWASM="../../../product-mini/platforms/${PLATFORM}-sgx/enclave-sample/iwasm"
-    WAMRC="../../../wamr-compiler/build/wamrc -sgx"
+    ZAMRC="../../../zamr-compiler/build/zamrc -sgx"
 else
     IWASM="../../../product-mini/platforms/${PLATFORM}/build/iwasm"
-    WAMRC="../../../wamr-compiler/build/wamrc"
+    ZAMRC="../../../zamr-compiler/build/zamrc"
 fi
 
 if [ ! -e "coremark.wasm" ]; then
@@ -21,11 +21,11 @@ fi
 
 echo ""
 echo "Compile coremark.wasm to coremark.aot .."
-${WAMRC} -o coremark.aot coremark.wasm
+${ZAMRC} -o coremark.aot coremark.wasm
 
 echo ""
 echo "Compile coremark.wasm to coremark_pgo.aot .."
-${WAMRC} --enable-llvm-pgo -o coremark_pgo.aot coremark.wasm
+${ZAMRC} --enable-llvm-pgo -o coremark_pgo.aot coremark.wasm
 
 echo ""
 echo "Run coremark_pgo.aot to generate the raw profile data .."
@@ -37,7 +37,7 @@ rm -f coremark.profdata && llvm-profdata merge -output=coremark.profdata coremar
 
 echo ""
 echo "Compile coremark.wasm to coremark_opt.aot with the profile data .."
-${WAMRC} --use-prof-file=coremark.profdata -o coremark_opt.aot coremark.wasm
+${ZAMRC} --use-prof-file=coremark.profdata -o coremark_opt.aot coremark.wasm
 
 echo ""
 echo "Run the coremark native"

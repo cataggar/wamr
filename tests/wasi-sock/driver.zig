@@ -1,10 +1,10 @@
 //! Integration-test driver for the WASI sockets plumbing (#437).
 //!
-//! Spawns `wamr run --listen=127.0.0.1:<port> <echo.wasm>` as a subprocess
+//! Spawns `zamr run --listen=127.0.0.1:<port> <echo.wasm>` as a subprocess
 //! and verifies that the guest's `sock_accept` / `sock_recv` / `sock_send`
 //! roundtrip a single payload back to a host client.
 //!
-//! Usage: `wasi-sock-driver <wamr_exe> <wasm_path> <port>`
+//! Usage: `wasi-sock-driver <zamr_exe> <wasm_path> <port>`
 //!
 //! Exit code 0 on success; non-zero (and a message on stderr) on failure.
 //! The driver is the run target for the `test-wasi-sock` build step.
@@ -13,8 +13,8 @@ const std = @import("std");
 const linux = std.os.linux;
 const builtin = @import("builtin");
 
-const message = "hello wamr sockets";
-const usage = "usage: wasi-sock-driver <wamr_exe> <wasm_path> <port>\n";
+const message = "hello zamr sockets";
+const usage = "usage: wasi-sock-driver <zamr_exe> <wasm_path> <port>\n";
 
 pub fn main(init: std.process.Init) !void {
     if (comptime builtin.os.tag != .linux) {
@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage, .{});
         std.process.exit(2);
     }
-    const wamr_exe = args[1];
+    const zamr_exe = args[1];
     const wasm_path = args[2];
     const port = std.fmt.parseInt(u16, args[3], 10) catch |err| {
         std.debug.print("invalid port '{s}': {t}\n", .{ args[3], err });
@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(listen_arg);
 
     var child = try std.process.spawn(io, .{
-        .argv = &.{ wamr_exe, "run", listen_arg, wasm_path },
+        .argv = &.{ zamr_exe, "run", listen_arg, wasm_path },
         .stdin = .ignore,
         .stdout = .inherit,
         .stderr = .inherit,
@@ -51,9 +51,9 @@ pub fn main(init: std.process.Init) !void {
     };
 
     // Open a host-side client socket and retry connect while the guest
-    // initialises. The bind happens before fork+exec of wamr's interpreter
+    // initialises. The bind happens before fork+exec of zamr's interpreter
     // loop (eager-bind contract documented in main.zig), so the kernel
-    // accepts the connect as soon as wamr is past arg parsing.
+    // accepts the connect as soon as zamr is past arg parsing.
     var connected_fd: i32 = -1;
     {
         const dest: linux.sockaddr.in = .{
@@ -122,12 +122,12 @@ pub fn main(init: std.process.Init) !void {
     child_owned = false;
     switch (term) {
         .exited => |code| if (code != 0) {
-            std.debug.print("driver: wamr exited with code {d}\n", .{code});
-            return error.WamrExitedNonZero;
+            std.debug.print("driver: zamr exited with code {d}\n", .{code});
+            return error.ZamrExitedNonZero;
         },
         else => {
-            std.debug.print("driver: wamr terminated abnormally: {any}\n", .{term});
-            return error.WamrAbnormalTerm;
+            std.debug.print("driver: zamr terminated abnormally: {any}\n", .{term});
+            return error.ZamrAbnormalTerm;
         },
     }
 }

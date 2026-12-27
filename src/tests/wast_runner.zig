@@ -1,7 +1,7 @@
-//! WAMR-native .wast spec test runner.
+//! Zamr-native .wast spec test runner.
 //!
 //! Converts .wast to JSON + .wasm in memory using Zabt, then runs the
-//! generated modules through WAMR's spec test runner.
+//! generated modules through Zamr's spec test runner.
 
 const std = @import("std");
 const zabt = @import("zabt");
@@ -42,7 +42,7 @@ fn runInner(allocator: std.mem.Allocator, source: []const u8, name: []const u8, 
     try convertWast(allocator, source, name, &json_buf, &modules);
 
     // Write to a unique temp subdirectory in CWD
-    const dir_name = try std.fmt.allocPrint(allocator, ".wamr-test-{s}", .{name});
+    const dir_name = try std.fmt.allocPrint(allocator, ".zamr-test-{s}", .{name});
     defer allocator.free(dir_name);
 
     // Create dir (ignore if exists)
@@ -1307,7 +1307,7 @@ test "zabt: parse and write simple module produces valid wasm" {
     try testing.expect(wasm_bytes.len >= 8);
     try testing.expectEqualSlices(u8, &.{ 0x00, 0x61, 0x73, 0x6d }, wasm_bytes[0..4]);
 
-    const root = @import("wamr");
+    const root = @import("zamr");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const module = try root.loader.load(wasm_bytes, arena.allocator());
@@ -1344,11 +1344,11 @@ test "wast runner: full pipeline for simple module" {
     const wasm = modules.get("test_add.0.wasm") orelse return error.TestFailed;
     try testing.expect(wasm.len >= 8);
 
-    const root = @import("wamr");
+    const root = @import("zamr");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const module = root.loader.load(wasm, arena.allocator()) catch |err| {
-        std.debug.print("WAMR load failed: {}\n", .{err});
+        std.debug.print("Zamr load failed: {}\n", .{err});
         std.debug.print("wasm ({d} bytes): ", .{wasm.len});
         for (wasm) |b| std.debug.print("{x:0>2}", .{b});
         std.debug.print("\n", .{});
@@ -1358,7 +1358,7 @@ test "wast runner: full pipeline for simple module" {
     try testing.expect(module.functions[0].code.len > 2);
 }
 
-test "zabt: memory load module round-trips through WAMR" {
+test "zabt: memory load module round-trips through Zamr" {
     const allocator = testing.allocator;
     const wat = "(module (memory 1) (func (export \"load\") (result i32) (i32.load (i32.const 0))))";
 
@@ -1368,11 +1368,11 @@ test "zabt: memory load module round-trips through WAMR" {
     const wasm_bytes = try zabt.binary.writer.writeModule(allocator, &mod);
     defer allocator.free(wasm_bytes);
 
-    const root = @import("wamr");
+    const root = @import("zamr");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const module = root.loader.load(wasm_bytes, arena.allocator()) catch |err| {
-        std.debug.print("WAMR load failed: {}\n", .{err});
+        std.debug.print("Zamr load failed: {}\n", .{err});
         for (wasm_bytes) |b| std.debug.print("{x:0>2}", .{b});
         std.debug.print("\n", .{});
         return err;
@@ -1383,7 +1383,7 @@ test "zabt: memory load module round-trips through WAMR" {
     try testing.expectEqual(@as(usize, 6), module.functions[0].code.len);
 }
 
-test "zabt: memory store module round-trips through WAMR" {
+test "zabt: memory store module round-trips through Zamr" {
     const allocator = testing.allocator;
     const wat = "(module (memory 1) (func (export \"store\") (i32.store (i32.const 0) (i32.const 42))))";
 
@@ -1393,11 +1393,11 @@ test "zabt: memory store module round-trips through WAMR" {
     const wasm_bytes = try zabt.binary.writer.writeModule(allocator, &mod);
     defer allocator.free(wasm_bytes);
 
-    const root = @import("wamr");
+    const root = @import("zamr");
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const module = root.loader.load(wasm_bytes, arena.allocator()) catch |err| {
-        std.debug.print("WAMR load failed: {}\n", .{err});
+        std.debug.print("Zamr load failed: {}\n", .{err});
         return err;
     };
 

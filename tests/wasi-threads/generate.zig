@@ -260,7 +260,7 @@ pub fn main(init: std.process.Init) !u8 {
             // The pinned Zabt parser/writer supports passive data and
             // return_call syntax, but its validator does not fully model
             // data-count indices or tail-call typing, and only accepts an
-            // imported global in a segment offset. WAMR's loader validates
+            // imported global in a segment offset. Zamr's loader validates
             // the emitted binary in both fixture suites, so narrowly bypass
             // only these known cases.
             std.debug.print(

@@ -321,7 +321,7 @@ fn resolvePath(allocator: Allocator, base: []const u8, p: []const u8) ![]const u
 }
 
 fn resolveRepoRoot(allocator: Allocator, io: std.Io, environ: std.process.Environ) ![]const u8 {
-    if (environ.getAlloc(allocator, "WAMR_REPO_ROOT") catch null) |r| {
+    if (environ.getAlloc(allocator, "ZAMR_REPO_ROOT") catch null) |r| {
         if (r.len > 0) return r;
     }
     return std.process.currentPathAlloc(io, allocator);
@@ -601,7 +601,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, a
             .repo = context.repo,
             .runner = runner_cmd,
             .cpu_placement = cpu_placement,
-            .wamr_path = selected.wamr,
+            .zamr_path = selected.zamr,
             .module_path = module_path,
             .workload = guest_wl,
             .threads = p_spec.get("threads").?.integer,
@@ -721,7 +721,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, a
             .repo = cand_ctx.repo,
             .runner = runner_cmd,
             .cpu_placement = cpu_placement,
-            .wamr_path = cand_ctx.builds.get("enabled-aot").?.wamr,
+            .zamr_path = cand_ctx.builds.get("enabled-aot").?.zamr,
             .module_path = cand_ctx.aot_artifacts.get("threaded-polls-on").?.string,
             .thread_counts = args.thread_counts,
             .iterations_by_thread = iteration_plan.get("aot").?.object.get("hot").?.object,
@@ -763,7 +763,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, a
                     .repo = ctx.repo,
                     .runner = runner_cmd,
                     .cpu_placement = cpu_placement,
-                    .wamr_path = ctx.builds.get("enabled-aot").?.wamr,
+                    .zamr_path = ctx.builds.get("enabled-aot").?.zamr,
                     .module_path = ctx.aot_artifacts.get("threaded-polls-on").?.string,
                     .workload = "atomic",
                     .threads = 1,
@@ -835,7 +835,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, a
                             .repo = ctx.repo,
                             .runner = runner_cmd,
                             .cpu_placement = cpu_placement,
-                            .wamr_path = ctx.builds.get(build_key).?.wamr,
+                            .zamr_path = ctx.builds.get(build_key).?.zamr,
                             .module_path = mod_path,
                             .workload = "single-hot",
                             .threads = 1,
@@ -918,7 +918,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, a
                         .repo = ctx.repo,
                         .runner = runner_cmd,
                         .cpu_placement = cpu_placement,
-                        .wamr_path = ctx.builds.get(build_key).?.wamr,
+                        .zamr_path = ctx.builds.get(build_key).?.zamr,
                         .module_path = mod_path,
                         .workload = scenario.workload,
                         .threads = scenario.threads,
@@ -992,7 +992,7 @@ pub fn execute(allocator: Allocator, io: std.Io, environ: std.process.Environ, a
                             .repo = ctx.repo,
                             .runner = runner_cmd,
                             .cpu_placement = cpu_placement,
-                            .wamr_path = ctx.builds.get("enabled-aot").?.wamr,
+                            .zamr_path = ctx.builds.get("enabled-aot").?.zamr,
                             .module_path = mod_path,
                             .workload = "hot",
                             .threads = tc,

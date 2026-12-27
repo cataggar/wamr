@@ -3,8 +3,8 @@
 //! Companion to the subprocess timing harness in #394. Subprocess timing
 //! measures the user-visible total but is too noisy on hosted CI to gate
 //! small (< 100 µs) regressions, and bundles in process-launch overhead
-//! from the kernel/libc/Zig startup that's outside WAMR's control. This
-//! file isolates the WAMR-internal slice of cold-start so even GitHub-
+//! from the kernel/libc/Zig startup that's outside Zamr's control. This
+//! file isolates the Zamr-internal slice of cold-start so even GitHub-
 //! hosted x86 runners can reliably catch regressions there.
 //!
 //! Measured baseline (subprocess median, AArch64 D16pds_v6 `ab887c59`):
@@ -14,7 +14,7 @@
 //!
 //! After subtracting Linux process spawn (~200–400 µs), Zig stdlib init
 //! (allocator setup, args slicing, arena init), and the noop wasm/cwasm
-//! file read, the WAMR-attributable slice is plausibly:
+//! file read, the Zamr-attributable slice is plausibly:
 //!
 //!     noop.cwasm    < 100 µs   (load + instantiate + map + call)
 //!     noop.wasm     < 200 µs   (parse + load + instantiate + interp)
@@ -28,17 +28,17 @@
 //!     cwasm budget  200 µs   (400 µs on macOS — see #395 jitter note)
 //!
 //! Skip from the build with `-Dskip-coldstart=true`. See
-//! https://github.com/cataggar/wamr/issues/395 for context and #394 for
+//! https://github.com/wazig-dev/zamr/issues/395 for context and #394 for
 //! the subprocess companion.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 
-const wamr = @import("wamr");
-const aot_loader = wamr.aot_loader;
-const aot_file_loader = wamr.aot_file_loader;
-const aot_runtime = wamr.aot_runtime;
+const zamr = @import("zamr");
+const aot_loader = zamr.aot_loader;
+const aot_file_loader = zamr.aot_file_loader;
+const aot_runtime = zamr.aot_runtime;
 
 const coldstart_options = @import("coldstart_options");
 
@@ -47,8 +47,8 @@ const coldstart_options = @import("coldstart_options");
 /// timed loop never touches the filesystem.
 const NOOP_WASM = @embedFile("noop_wasm");
 
-/// `wamrc compile`-produced AOT image of `NOOP_WASM`, generated at
-/// build time via `b.addRunArtifact(wamrc)` (see `build.zig`).
+/// `zamrc compile`-produced AOT image of `NOOP_WASM`, generated at
+/// build time via `b.addRunArtifact(zamrc)` (see `build.zig`).
 const NOOP_CWASM = @embedFile("noop_cwasm");
 
 /// Number of untimed iterations executed before sampling. Warms page
@@ -118,7 +118,7 @@ fn nowNanos() u64 {
 /// (Runtime → loadModule → instantiate → callVoid("_start")) so the
 /// budget tracks the actual CLI cold-start path.
 fn runOneWasm(allocator: std.mem.Allocator) !void {
-    var runtime = wamr.wamr.Runtime.init(allocator);
+    var runtime = zamr.zamr.Runtime.init(allocator);
     defer runtime.deinit();
     var module = try runtime.loadModule(NOOP_WASM);
     defer module.deinit();

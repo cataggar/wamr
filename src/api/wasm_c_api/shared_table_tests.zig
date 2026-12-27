@@ -51,7 +51,7 @@ const Store = struct {
         var bytes: c_types.WasmByteVec = .{};
         vec.wasm_byte_vec_new(&bytes, cwasm.len, cwasm.ptr);
         defer vec.wasm_byte_vec_delete(&bytes);
-        const module = ext.wamr_module_new_precompiled(self.store, &bytes) orelse return error.TestUnexpectedResult;
+        const module = ext.zamr_module_new_precompiled(self.store, &bytes) orelse return error.TestUnexpectedResult;
         self.modules[self.module_count] = module;
         self.module_count += 1;
         return module;

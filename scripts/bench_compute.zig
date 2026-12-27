@@ -1,7 +1,7 @@
 //! Pure-Zig compute, cold-start, bulk-memory, and SIMD benchmark harness.
 //!
-//! Compares `wamr` AOT, `wamr` JIT `.fast`, `wamr` JIT `.full`
-//! (`WAMR_JIT_FULL_OPT=1`), optional `wasmtime` AOT/JIT, and optional `zwasm`
+//! Compares `zamr` AOT, `zamr` JIT `.fast`, `zamr` JIT `.full`
+//! (`ZAMR_JIT_FULL_OPT=1`), optional `wasmtime` AOT/JIT, and optional `zwasm`
 //! AOT/JIT across pure-Zig `wasm32-wasi` fixtures under
 //! `tests/benchmarks/compute/`.
 const std = @import("std");
@@ -25,11 +25,11 @@ const usage =
     \\  --filter PATTERN      run only fixtures matching PATTERN (repeatable, comma-separated)
     \\  --include-simd        include opt-in SIMD-128 fixture (simd_vec, tracks #1143)
     \\  --skip-compile        omit timed compile-latency section
-    \\  --skip-build          reuse existing wamr/wamrc binaries and built .wasm fixtures
+    \\  --skip-build          reuse existing zamr/zamrc binaries and built .wasm fixtures
     \\  --wasmtime-path PATH  wasmtime executable (default: auto-detect on PATH / ~/.wasmtime/bin)
     \\  --zwasm-path PATH     zwasm executable (default: auto-detect on PATH)
-    \\  --wamr-path PATH      wamr runtime executable override
-    \\  --wamrc-path PATH     wamrc AOT compiler executable override
+    \\  --zamr-path PATH      zamr runtime executable override
+    \\  --zamrc-path PATH     zamrc AOT compiler executable override
     \\  --fixtures-dir DIR    directory containing built *.wasm fixtures
     \\  --out FILE            write Markdown report to FILE
     \\  --json FILE           write structured JSON report to FILE
@@ -158,8 +158,8 @@ pub const Options = struct {
     skip_build: bool = false,
     wasmtime_path: ?[]const u8 = null,
     zwasm_path: ?[]const u8 = null,
-    wamr_path: ?[]const u8 = null,
-    wamrc_path: ?[]const u8 = null,
+    zamr_path: ?[]const u8 = null,
+    zamrc_path: ?[]const u8 = null,
     fixtures_dir: ?[]const u8 = null,
     out_path: ?[]const u8 = null,
     json_path: ?[]const u8 = null,
@@ -199,8 +199,8 @@ pub fn parseOptions(allocator: Allocator, args: []const []const u8) !Options {
             std.mem.eql(u8, option, "--filter") or
             std.mem.eql(u8, option, "--wasmtime-path") or
             std.mem.eql(u8, option, "--zwasm-path") or
-            std.mem.eql(u8, option, "--wamr-path") or
-            std.mem.eql(u8, option, "--wamrc-path") or
+            std.mem.eql(u8, option, "--zamr-path") or
+            std.mem.eql(u8, option, "--zamrc-path") or
             std.mem.eql(u8, option, "--fixtures-dir") or
             std.mem.eql(u8, option, "--out") or
             std.mem.eql(u8, option, "--json") or
@@ -231,10 +231,10 @@ pub fn parseOptions(allocator: Allocator, args: []const []const u8) !Options {
             result.wasmtime_path = value;
         } else if (std.mem.eql(u8, option, "--zwasm-path")) {
             result.zwasm_path = value;
-        } else if (std.mem.eql(u8, option, "--wamr-path")) {
-            result.wamr_path = value;
-        } else if (std.mem.eql(u8, option, "--wamrc-path")) {
-            result.wamrc_path = value;
+        } else if (std.mem.eql(u8, option, "--zamr-path")) {
+            result.zamr_path = value;
+        } else if (std.mem.eql(u8, option, "--zamrc-path")) {
+            result.zamrc_path = value;
         } else if (std.mem.eql(u8, option, "--fixtures-dir")) {
             result.fixtures_dir = value;
         } else if (std.mem.eql(u8, option, "--out")) {
@@ -1168,7 +1168,7 @@ pub fn renderJson(allocator: Allocator, report: *const Report) ![]u8 {
 
     var root: std.json.ObjectMap = .empty;
     try root.put(a, "schema_version", .{ .integer = 2 });
-    try root.put(a, "kind", .{ .string = "wamr-compute-benchmark" });
+    try root.put(a, "kind", .{ .string = "zamr-compute-benchmark" });
 
     var host_obj: std.json.ObjectMap = .empty;
     try host_obj.put(a, "date", .{ .string = report.host.date });
@@ -1397,35 +1397,35 @@ fn benchmark(init: std.process.Init, options: Options) !void {
 
     var base_env = try init.environ_map.clone(allocator);
     defer base_env.deinit();
-    _ = base_env.swapRemove("WAMR_JIT_FULL_OPT");
+    _ = base_env.swapRemove("ZAMR_JIT_FULL_OPT");
     _ = base_env.swapRemove("ZIG_LOCAL_CACHE_DIR");
 
     var full_jit_env = try base_env.clone(allocator);
     defer full_jit_env.deinit();
-    try full_jit_env.put("WAMR_JIT_FULL_OPT", "1");
+    try full_jit_env.put("ZAMR_JIT_FULL_OPT", "1");
 
     const ext = if (comptime builtin.os.tag == .windows) ".exe" else "";
     const fixtures_dir = options.fixtures_dir orelse try std.fs.path.join(allocator, &.{ root, "zig-out", "bench-compute" });
 
-    var wamr_path: []const u8 = undefined;
-    var wamrc_path: []const u8 = undefined;
+    var zamr_path: []const u8 = undefined;
+    var zamrc_path: []const u8 = undefined;
 
-    if (options.wamr_path != null and options.wamrc_path != null) {
-        wamr_path = options.wamr_path.?;
-        wamrc_path = options.wamrc_path.?;
+    if (options.zamr_path != null and options.zamrc_path != null) {
+        zamr_path = options.zamr_path.?;
+        zamrc_path = options.zamrc_path.?;
     } else if (options.skip_build) {
-        wamr_path = options.wamr_path orelse try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/wamr{s}", .{ root, ext });
-        wamrc_path = options.wamrc_path orelse try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/wamrc{s}", .{ root, ext });
+        zamr_path = options.zamr_path orelse try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/zamr{s}", .{ root, ext });
+        zamrc_path = options.zamrc_path orelse try std.fmt.allocPrint(allocator, "{s}/zig-out/bin/zamrc{s}", .{ root, ext });
     } else {
-        // Build wamr + wamrc with -Djit=true -Doptimize=fast into a dedicated
+        // Build zamr + zamrc with -Djit=true -Doptimize=fast into a dedicated
         // prefix and cache directory under .zig-cache so nested invocation from
         // `zig build bench-compute` never contends on the outer build cache or
-        // overwrites a developer's Debug zig-out/bin/wamr.
+        // overwrites a developer's Debug zig-out/bin/zamr.
         const fast_prefix = try std.fs.path.join(allocator, &.{ root, ".zig-cache", "bench-compute-fast" });
         const fast_cache = try std.fs.path.join(allocator, &.{ root, ".zig-cache", "bench-compute-zig-cache" });
         try cwd.createDirPath(io, fast_prefix);
         try cwd.createDirPath(io, fast_cache);
-        std.debug.print("[bench-compute] building wamr/wamrc (-Djit=true -Doptimize=fast) in {s}\n", .{fast_prefix});
+        std.debug.print("[bench-compute] building zamr/zamrc (-Djit=true -Doptimize=fast) in {s}\n", .{fast_prefix});
         const build_res = try runRequired(gpa, io, root, &base_env, &.{
             "zig",         "build",
             "-Djit=true",  "-Doptimize=fast",
@@ -1433,8 +1433,8 @@ fn benchmark(init: std.process.Init, options: Options) !void {
             "--prefix",    fast_prefix,
         }, 600);
         build_res.deinit(gpa);
-        wamr_path = options.wamr_path orelse try std.fmt.allocPrint(allocator, "{s}/bin/wamr{s}", .{ fast_prefix, ext });
-        wamrc_path = options.wamrc_path orelse try std.fmt.allocPrint(allocator, "{s}/bin/wamrc{s}", .{ fast_prefix, ext });
+        zamr_path = options.zamr_path orelse try std.fmt.allocPrint(allocator, "{s}/bin/zamr{s}", .{ fast_prefix, ext });
+        zamrc_path = options.zamrc_path orelse try std.fmt.allocPrint(allocator, "{s}/bin/zamrc{s}", .{ fast_prefix, ext });
 
         if (options.fixtures_dir == null) {
             const probe_fixture = try std.fs.path.join(allocator, &.{ fixtures_dir, "small_fib.wasm" });
@@ -1448,10 +1448,10 @@ fn benchmark(init: std.process.Init, options: Options) !void {
         }
     }
 
-    try cwd.access(io, wamr_path, .{});
-    try cwd.access(io, wamrc_path, .{});
-    wamr_path = try cwd.realPathFileAlloc(io, wamr_path, allocator);
-    wamrc_path = try cwd.realPathFileAlloc(io, wamrc_path, allocator);
+    try cwd.access(io, zamr_path, .{});
+    try cwd.access(io, zamrc_path, .{});
+    zamr_path = try cwd.realPathFileAlloc(io, zamr_path, allocator);
+    zamrc_path = try cwd.realPathFileAlloc(io, zamrc_path, allocator);
     const abs_fixtures_dir = try cwd.realPathFileAlloc(io, fixtures_dir, allocator);
 
     const raw_wasmtime_path = try findWasmtime(allocator, io, &base_env, options.wasmtime_path);
@@ -1465,14 +1465,14 @@ fn benchmark(init: std.process.Init, options: Options) !void {
         std.debug.print("[bench-compute] info: zwasm not found; omitting zwasm columns\n", .{});
     }
 
-    const wamr_ver = try probeVersion(allocator, io, wamr_path, "--version");
+    const zamr_ver = try probeVersion(allocator, io, zamr_path, "--version");
     const wasmtime_ver = if (wasmtime_path) |p| try probeVersion(allocator, io, p, "--version") else "";
     const zwasm_ver = if (zwasm_path) |p| try probeVersion(allocator, io, p, "--version") else "";
 
     var engines: std.ArrayList(EngineMeta) = .empty;
-    try engines.append(allocator, .{ .key = "wamr_aot", .label = "wamr AOT", .binary_path = wamr_path, .version = wamr_ver });
-    try engines.append(allocator, .{ .key = "wamr_jit", .label = "wamr JIT", .binary_path = wamr_path, .version = wamr_ver });
-    try engines.append(allocator, .{ .key = "wamr_jit_full", .label = "wamr JIT .full", .binary_path = wamr_path, .version = wamr_ver });
+    try engines.append(allocator, .{ .key = "zamr_aot", .label = "zamr AOT", .binary_path = zamr_path, .version = zamr_ver });
+    try engines.append(allocator, .{ .key = "zamr_jit", .label = "zamr JIT", .binary_path = zamr_path, .version = zamr_ver });
+    try engines.append(allocator, .{ .key = "zamr_jit_full", .label = "zamr JIT .full", .binary_path = zamr_path, .version = zamr_ver });
     if (wasmtime_path) |p| {
         try engines.append(allocator, .{ .key = "wasmtime_aot", .label = "wasmtime AOT", .binary_path = p, .version = wasmtime_ver });
         try engines.append(allocator, .{ .key = "wasmtime_jit", .label = "wasmtime JIT", .binary_path = p, .version = wasmtime_ver });
@@ -1514,18 +1514,18 @@ fn benchmark(init: std.process.Init, options: Options) !void {
             .expected_checksum = spec.expected_checksum,
         });
 
-        const wamr_cwasm = try std.fmt.allocPrint(allocator, "{s}/{s}.wamr.cwasm", .{ scratch.path, spec.name });
-        const wamr_o0_cwasm = try std.fmt.allocPrint(allocator, "{s}/{s}.wamr.O0.cwasm", .{ scratch.path, spec.name });
+        const zamr_cwasm = try std.fmt.allocPrint(allocator, "{s}/{s}.zamr.cwasm", .{ scratch.path, spec.name });
+        const zamr_o0_cwasm = try std.fmt.allocPrint(allocator, "{s}/{s}.zamr.O0.cwasm", .{ scratch.path, spec.name });
         const wt_cwasm = try std.fmt.allocPrint(allocator, "{s}/{s}.wt.cwasm", .{ scratch.path, spec.name });
         const zw_cwasm = try std.fmt.allocPrint(allocator, "{s}/{s}.zwasm.cwasm", .{ scratch.path, spec.name });
 
-        var wamr_aot_unsupported: ?[]const u8 = null;
+        var zamr_aot_unsupported: ?[]const u8 = null;
         var wt_aot_unsupported: ?[]const u8 = null;
         var zw_aot_unsupported: ?[]const u8 = null;
 
         if (!options.skip_compile) {
             std.debug.print("[bench-compute] compile {s} ({d} B)...\n", .{ spec.name, stat.size });
-            const wamr_c = try measureCompile(
+            const zamr_c = try measureCompile(
                 allocator,
                 gpa,
                 io,
@@ -1533,17 +1533,17 @@ fn benchmark(init: std.process.Init, options: Options) !void {
                 &base_env,
                 spec,
                 stat.size,
-                "wamrc",
-                "wamrc compile",
-                &.{ wamrc_path, "compile", wasm_path, "-o", wamr_cwasm },
-                wamr_cwasm,
+                "zamrc",
+                "zamrc compile",
+                &.{ zamrc_path, "compile", wasm_path, "-o", zamr_cwasm },
+                zamr_cwasm,
                 options.samples,
                 options.warmup,
             );
-            if (wamr_c.status == .unsupported) wamr_aot_unsupported = wamr_c.reason;
-            try compile_results.append(allocator, wamr_c);
+            if (zamr_c.status == .unsupported) zamr_aot_unsupported = zamr_c.reason;
+            try compile_results.append(allocator, zamr_c);
 
-            const wamr_o0_c = try measureCompile(
+            const zamr_o0_c = try measureCompile(
                 allocator,
                 gpa,
                 io,
@@ -1551,14 +1551,14 @@ fn benchmark(init: std.process.Init, options: Options) !void {
                 &base_env,
                 spec,
                 stat.size,
-                "wamrc_o0",
-                "wamrc compile -O0",
-                &.{ wamrc_path, "compile", "-O0", wasm_path, "-o", wamr_o0_cwasm },
-                wamr_o0_cwasm,
+                "zamrc_o0",
+                "zamrc compile -O0",
+                &.{ zamrc_path, "compile", "-O0", wasm_path, "-o", zamr_o0_cwasm },
+                zamr_o0_cwasm,
                 options.samples,
                 options.warmup,
             );
-            try compile_results.append(allocator, wamr_o0_c);
+            try compile_results.append(allocator, zamr_o0_c);
 
             if (wasmtime_path) |wt| {
                 const wt_c = try measureCompile(
@@ -1599,8 +1599,8 @@ fn benchmark(init: std.process.Init, options: Options) !void {
                 try compile_results.append(allocator, zw_c);
             }
         } else {
-            wamr_aot_unsupported = try precompileOnce(allocator, gpa, io, scratch.path, &base_env, spec, &.{
-                wamrc_path, "compile", wasm_path, "-o", wamr_cwasm,
+            zamr_aot_unsupported = try precompileOnce(allocator, gpa, io, scratch.path, &base_env, spec, &.{
+                zamrc_path, "compile", wasm_path, "-o", zamr_cwasm,
             });
             if (wasmtime_path) |wt| {
                 wt_aot_unsupported = try precompileOnce(allocator, gpa, io, scratch.path, &base_env, spec, &.{
@@ -1619,13 +1619,13 @@ fn benchmark(init: std.process.Init, options: Options) !void {
             spec.name, spec.category.label(), options.samples,
         });
 
-        // 1. wamr AOT
-        if (wamr_aot_unsupported) |reason| {
+        // 1. zamr AOT
+        if (zamr_aot_unsupported) |reason| {
             try target_list.append(allocator, .{
                 .fixture = spec.name,
                 .category = spec.category,
-                .engine_key = "wamr_aot",
-                .engine_label = "wamr AOT",
+                .engine_key = "zamr_aot",
+                .engine_label = "zamr AOT",
                 .status = .unsupported,
                 .reason = reason,
             });
@@ -1637,15 +1637,15 @@ fn benchmark(init: std.process.Init, options: Options) !void {
                 scratch.path,
                 &base_env,
                 spec,
-                "wamr_aot",
-                "wamr AOT",
-                &.{ wamr_path, "run", wamr_cwasm },
+                "zamr_aot",
+                "zamr AOT",
+                &.{ zamr_path, "run", zamr_cwasm },
                 options.samples,
                 options.warmup,
             ));
         }
 
-        // 2. wamr JIT
+        // 2. zamr JIT
         try target_list.append(allocator, try measureExecution(
             allocator,
             gpa,
@@ -1653,14 +1653,14 @@ fn benchmark(init: std.process.Init, options: Options) !void {
             scratch.path,
             &base_env,
             spec,
-            "wamr_jit",
-            "wamr JIT",
-            &.{ wamr_path, "run", wasm_path },
+            "zamr_jit",
+            "zamr JIT",
+            &.{ zamr_path, "run", wasm_path },
             options.samples,
             options.warmup,
         ));
 
-        // 3. wamr JIT .full (WAMR_JIT_FULL_OPT=1)
+        // 3. zamr JIT .full (ZAMR_JIT_FULL_OPT=1)
         try target_list.append(allocator, try measureExecution(
             allocator,
             gpa,
@@ -1668,9 +1668,9 @@ fn benchmark(init: std.process.Init, options: Options) !void {
             scratch.path,
             &full_jit_env,
             spec,
-            "wamr_jit_full",
-            "wamr JIT .full",
-            &.{ wamr_path, "run", wasm_path },
+            "zamr_jit_full",
+            "zamr JIT .full",
+            &.{ zamr_path, "run", wasm_path },
             options.samples,
             options.warmup,
         ));
@@ -1759,40 +1759,40 @@ fn benchmark(init: std.process.Init, options: Options) !void {
     }
 
     var compile_geomeans: std.ArrayList(GeomeanEntry) = .empty;
-    if (try buildCompileGeomeanEntry(allocator, compile_results.items, "wamrc_over_wamrc_o0", "wamrc / wamrc -O0", "wamrc", "wamrc_o0")) |gm| {
+    if (try buildCompileGeomeanEntry(allocator, compile_results.items, "zamrc_over_zamrc_o0", "zamrc / zamrc -O0", "zamrc", "zamrc_o0")) |gm| {
         try compile_geomeans.append(allocator, gm);
     }
     if (wasmtime_path != null) {
-        if (try buildCompileGeomeanEntry(allocator, compile_results.items, "wamrc_over_wasmtime", "wamrc / wasmtime compile", "wamrc", "wasmtime")) |gm| {
+        if (try buildCompileGeomeanEntry(allocator, compile_results.items, "zamrc_over_wasmtime", "zamrc / wasmtime compile", "zamrc", "wasmtime")) |gm| {
             try compile_geomeans.append(allocator, gm);
         }
     }
     if (zwasm_path != null) {
-        if (try buildCompileGeomeanEntry(allocator, compile_results.items, "wamrc_over_zwasm", "wamrc / zwasm compile", "wamrc", "zwasm")) |gm| {
+        if (try buildCompileGeomeanEntry(allocator, compile_results.items, "zamrc_over_zwasm", "zamrc / zwasm compile", "zamrc", "zwasm")) |gm| {
             try compile_geomeans.append(allocator, gm);
         }
     }
 
     var compute_geomeans: std.ArrayList(GeomeanEntry) = .empty;
-    if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_over_aot", "wamr JIT / wamr AOT (tracks #1144)", "wamr_jit", "wamr_aot")) |gm| {
+    if (try buildGeomeanEntry(allocator, compute_results.items, "zamr_jit_over_aot", "zamr JIT / zamr AOT (tracks #1144)", "zamr_jit", "zamr_aot")) |gm| {
         try compute_geomeans.append(allocator, gm);
     }
-    if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_full_over_aot", "wamr JIT .full / wamr AOT (tracks #1144)", "wamr_jit_full", "wamr_aot")) |gm| {
+    if (try buildGeomeanEntry(allocator, compute_results.items, "zamr_jit_full_over_aot", "zamr JIT .full / zamr AOT (tracks #1144)", "zamr_jit_full", "zamr_aot")) |gm| {
         try compute_geomeans.append(allocator, gm);
     }
     if (wasmtime_path != null) {
-        if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_aot_over_wasmtime_aot", "wamr AOT / wasmtime AOT (< 1.0x = wamr faster)", "wamr_aot", "wasmtime_aot")) |gm| {
+        if (try buildGeomeanEntry(allocator, compute_results.items, "zamr_aot_over_wasmtime_aot", "zamr AOT / wasmtime AOT (< 1.0x = zamr faster)", "zamr_aot", "wasmtime_aot")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
-        if (try buildGeomeanEntry(allocator, compute_results.items, "wamr_jit_over_wasmtime_jit", "wamr JIT / wasmtime JIT (< 1.0x = wamr faster)", "wamr_jit", "wasmtime_jit")) |gm| {
+        if (try buildGeomeanEntry(allocator, compute_results.items, "zamr_jit_over_wasmtime_jit", "zamr JIT / wasmtime JIT (< 1.0x = zamr faster)", "zamr_jit", "wasmtime_jit")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
     }
     if (zwasm_path != null) {
-        if (try buildGeomeanEntry(allocator, compute_results.items, "zwasm_aot_over_wamr_aot", "zwasm AOT / wamr AOT (> 1.0x = wamr faster)", "zwasm_aot", "wamr_aot")) |gm| {
+        if (try buildGeomeanEntry(allocator, compute_results.items, "zwasm_aot_over_zamr_aot", "zwasm AOT / zamr AOT (> 1.0x = zamr faster)", "zwasm_aot", "zamr_aot")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
-        if (try buildGeomeanEntry(allocator, compute_results.items, "zwasm_jit_over_wamr_jit", "zwasm JIT / wamr JIT (> 1.0x = wamr faster)", "zwasm_jit", "wamr_jit")) |gm| {
+        if (try buildGeomeanEntry(allocator, compute_results.items, "zwasm_jit_over_zamr_jit", "zwasm JIT / zamr JIT (> 1.0x = zamr faster)", "zwasm_jit", "zamr_jit")) |gm| {
             try compute_geomeans.append(allocator, gm);
         }
     }
@@ -1868,9 +1868,9 @@ test "parseOptions parses flags, filters, and rejects invalid arguments" {
         "--wasmtime-path=/opt/wasmtime",
         "--zwasm-path",
         "/opt/zwasm",
-        "--wamr-path",
-        "/bin/wamr",
-        "--wamrc-path=/bin/wamrc",
+        "--zamr-path",
+        "/bin/zamr",
+        "--zamrc-path=/bin/zamrc",
         "--fixtures-dir",
         "/tmp/fixtures",
         "--out",
@@ -1892,8 +1892,8 @@ test "parseOptions parses flags, filters, and rejects invalid arguments" {
     try std.testing.expect(opts.skip_build);
     try std.testing.expectEqualStrings("/opt/wasmtime", opts.wasmtime_path.?);
     try std.testing.expectEqualStrings("/opt/zwasm", opts.zwasm_path.?);
-    try std.testing.expectEqualStrings("/bin/wamr", opts.wamr_path.?);
-    try std.testing.expectEqualStrings("/bin/wamrc", opts.wamrc_path.?);
+    try std.testing.expectEqualStrings("/bin/zamr", opts.zamr_path.?);
+    try std.testing.expectEqualStrings("/bin/zamrc", opts.zamrc_path.?);
     try std.testing.expectEqualStrings("/tmp/fixtures", opts.fixtures_dir.?);
     try std.testing.expectEqualStrings("report.md", opts.out_path.?);
     try std.testing.expectEqualStrings("report.json", opts.json_path.?);
@@ -1980,7 +1980,7 @@ test "parseChecksum and verifyChecksum enforce deterministic fixture output" {
 test "renderMarkdown and renderJson produce complete, valid reports" {
     const allocator = std.testing.allocator;
     const engines = [_]EngineMeta{
-        .{ .key = "wamr_aot", .label = "wamr AOT", .binary_path = "/bin/wamr", .version = "wamr dev" },
+        .{ .key = "zamr_aot", .label = "zamr AOT", .binary_path = "/bin/zamr", .version = "zamr dev" },
         .{ .key = "wasmtime_aot", .label = "wasmtime AOT", .binary_path = "/bin/wasmtime", .version = "wasmtime 50.0.1" },
     };
     const fixtures = [_]FixtureMeta{
@@ -1993,8 +1993,8 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
             .fixture = "memmove",
             .category = .bulk_memory,
             .wasm_bytes = 1372,
-            .compiler_key = "wamrc",
-            .compiler_label = "wamrc compile",
+            .compiler_key = "zamrc",
+            .compiler_label = "zamrc compile",
             .status = .ok,
             .artifact_bytes = 2517,
             .stats = .{ .samples = 3, .mean_ms = 5.2, .median_ms = 5.1, .p95_ms = 5.5, .min_ms = 5.0, .max_ms = 5.5, .median_rss_bytes = 8 * 1024 * 1024, .max_rss_bytes = 8 * 1024 * 1024 },
@@ -2003,8 +2003,8 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
             .fixture = "simd_vec",
             .category = .simd,
             .wasm_bytes = 3759,
-            .compiler_key = "wamrc",
-            .compiler_label = "wamrc compile",
+            .compiler_key = "zamrc",
+            .compiler_label = "zamrc compile",
             .status = .unsupported,
             .reason = "UnsupportedV128",
         },
@@ -2013,8 +2013,8 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
         .{
             .fixture = "small_fib",
             .category = .coldstart,
-            .engine_key = "wamr_aot",
-            .engine_label = "wamr AOT",
+            .engine_key = "zamr_aot",
+            .engine_label = "zamr AOT",
             .status = .ok,
             .checksum = "0x0000000043a53f82",
             .stats = .{ .samples = 3, .mean_ms = 1.8, .median_ms = 1.75, .p95_ms = 1.9, .min_ms = 1.7, .max_ms = 1.9, .median_rss_bytes = 3 * 1024 * 1024, .max_rss_bytes = 3 * 1024 * 1024 },
@@ -2024,8 +2024,8 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
         .{
             .fixture = "memmove",
             .category = .bulk_memory,
-            .engine_key = "wamr_aot",
-            .engine_label = "wamr AOT",
+            .engine_key = "zamr_aot",
+            .engine_label = "zamr AOT",
             .status = .ok,
             .checksum = "0xda023177bd681334",
             .stats = .{ .samples = 3, .mean_ms = 240.0, .median_ms = 240.0, .p95_ms = 245.0, .min_ms = 235.0, .max_ms = 245.0, .median_rss_bytes = 4 * 1024 * 1024, .max_rss_bytes = 4 * 1024 * 1024 },
@@ -2042,8 +2042,8 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
         .{
             .fixture = "simd_vec",
             .category = .simd,
-            .engine_key = "wamr_aot",
-            .engine_label = "wamr AOT",
+            .engine_key = "zamr_aot",
+            .engine_label = "zamr AOT",
             .status = .unsupported,
             .reason = "UnsupportedV128",
         },
@@ -2059,9 +2059,9 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
     };
     const compute_geomeans = [_]GeomeanEntry{
         .{
-            .key = "wamr_aot_over_wasmtime_aot",
-            .label = "wamr AOT / wasmtime AOT",
-            .numerator_engine = "wamr_aot",
+            .key = "zamr_aot_over_wasmtime_aot",
+            .label = "zamr AOT / wasmtime AOT",
+            .numerator_engine = "zamr_aot",
             .denominator_engine = "wasmtime_aot",
             .fixture_count = 1,
             .ratio = 12.25,
@@ -2097,7 +2097,7 @@ test "renderMarkdown and renderJson produce complete, valid reports" {
     defer parsed.deinit();
     const root_obj = parsed.value.object;
     try std.testing.expectEqual(@as(i64, 2), root_obj.get("schema_version").?.integer);
-    try std.testing.expectEqualStrings("wamr-compute-benchmark", root_obj.get("kind").?.string);
+    try std.testing.expectEqualStrings("zamr-compute-benchmark", root_obj.get("kind").?.string);
     try std.testing.expectEqual(@as(usize, 2), root_obj.get("compile").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 1), root_obj.get("coldstart").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 4), root_obj.get("compute").?.array.items.len);

@@ -17,16 +17,16 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const aot_loader = wamr.aot_loader;
-const aot_runtime = wamr.aot_runtime;
-const component_aot_compile = wamr.component_aot_compile;
-const jit_tiering = wamr.component_jit_tiering;
-const core_loader = wamr.loader;
-const core_instance = wamr.instance;
-const core_interp = wamr.interp;
-const core_types = wamr.types;
+const aot_loader = zamr.aot_loader;
+const aot_runtime = zamr.aot_runtime;
+const component_aot_compile = zamr.component_aot_compile;
+const jit_tiering = zamr.component_jit_tiering;
+const core_loader = zamr.loader;
+const core_instance = zamr.instance;
+const core_interp = zamr.interp;
+const core_types = zamr.types;
 
 const is_x86_64 = builtin.cpu.arch == .x86_64;
 const coremark_wasm = @embedFile("coremark_wasm");
@@ -124,7 +124,7 @@ fn evalInterp(
     const mod = try core_loader.load(wasm_bytes, arena.allocator());
     const inst = try core_instance.instantiate(&mod, arena.allocator());
     const exp = mod.findExport(export_name, .function) orelse return error.ExportNotFound;
-    const env = try wamr.exec_env.ExecEnv.create(inst, 65536, arena.allocator());
+    const env = try zamr.exec_env.ExecEnv.create(inst, 65536, arena.allocator());
     for (args) |arg| try env.push(arg);
     try core_interp.executeFunction(env, exp.index);
     const ft = mod.getFuncType(exp.index) orelse return error.InvalidFuncType;
@@ -678,7 +678,7 @@ test "#1138: concurrent racing callers on lazy Tier-0 function compile once and 
 
             fn runWorker(self: *@This()) void {
                 // Without its own context, a thread borrows the instance's.
-                var context: wamr.execution_context.ThreadExecutionContext = .{};
+                var context: zamr.execution_context.ThreadExecutionContext = .{};
                 const scope = context.enter();
                 defer scope.deinit();
                 self.barrier.wait(num_threads);
@@ -830,7 +830,7 @@ test "#1138: CoreMark (42 KB) Tier-0 baseline compile latency beats SSA .full an
     try std.testing.expect(tiered_ns < full_ns);
 }
 
-test "#1138: env knob selection respects WAMR_JIT_FULL_OPT and WAMR_JIT_TIER" {
+test "#1138: env knob selection respects ZAMR_JIT_FULL_OPT and ZAMR_JIT_TIER" {
     const gpa = std.testing.allocator;
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
@@ -839,17 +839,17 @@ test "#1138: env knob selection respects WAMR_JIT_FULL_OPT and WAMR_JIT_TIER" {
     try std.testing.expectEqual(expected_default, jit_tiering.jitTierFromEnv(&env));
     try std.testing.expectEqual(@as(i32, 64), jit_tiering.tier1ThresholdFromEnv(&env));
 
-    try env.put("WAMR_JIT_TIER", "baseline");
+    try env.put("ZAMR_JIT_TIER", "baseline");
     try std.testing.expectEqual(if (is_x86_64) jit_tiering.JitTier.baseline else jit_tiering.JitTier.ssa, jit_tiering.jitTierFromEnv(&env));
 
-    try env.put("WAMR_JIT_TIER", "ssa");
+    try env.put("ZAMR_JIT_TIER", "ssa");
     try std.testing.expectEqual(jit_tiering.JitTier.ssa, jit_tiering.jitTierFromEnv(&env));
 
-    try env.put("WAMR_JIT_TIER", "baseline");
-    try env.put("WAMR_JIT_FULL_OPT", "1");
+    try env.put("ZAMR_JIT_TIER", "baseline");
+    try env.put("ZAMR_JIT_FULL_OPT", "1");
     try std.testing.expectEqual(jit_tiering.JitTier.ssa, jit_tiering.jitTierFromEnv(&env));
 
-    try env.put("WAMR_JIT_TIER1_THRESHOLD", "128");
+    try env.put("ZAMR_JIT_TIER1_THRESHOLD", "128");
     try std.testing.expectEqual(@as(i32, 128), jit_tiering.tier1ThresholdFromEnv(&env));
 }
 
@@ -913,7 +913,7 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
             .code = &.{ 0x41, 1 }, // missing 0x0B!
         }};
         const mod = core_types.WasmModule{ .types = &.{ft_void_i32}, .functions = &funcs };
-        try std.testing.expectError(error.InvalidBytecode, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.InvalidBytecode, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 
     // 2. Unclosed inner block -> InvalidBytecode
@@ -926,7 +926,7 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
             .code = &.{ 0x02, 0x40, 0x01, 0x0B }, // only 1 end for block + func
         }};
         const mod = core_types.WasmModule{ .types = &.{ft_void_void}, .functions = &funcs };
-        try std.testing.expectError(error.InvalidBytecode, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.InvalidBytecode, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 
     // 3. Trailing garbage bytes after outer `end` -> InvalidBytecode
@@ -939,7 +939,7 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
             .code = &.{ 0x0B, 0x01 },
         }};
         const mod = core_types.WasmModule{ .types = &.{ft_void_void}, .functions = &funcs };
-        try std.testing.expectError(error.InvalidBytecode, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.InvalidBytecode, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 
     // 4. ValKind mismatch: i64 address fed to i32.load -> InvalidBytecode
@@ -952,7 +952,7 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
             .code = &.{ 0x42, 0, 0x28, 0x02, 0x00, 0x0B }, // i64.const 0; i32.load
         }};
         const mod = core_types.WasmModule{ .types = &.{ft_void_i32}, .functions = &funcs, .memories = &mems };
-        try std.testing.expectError(error.InvalidBytecode, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{ .guard_page_bounds_elision = true }));
+        try std.testing.expectError(error.InvalidBytecode, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{ .guard_page_bounds_elision = true }));
     }
 
     // 5. call_ref, invalid select_t byte (0xFF), and positive ref.null heaptype (111) -> BaselineUnsupported
@@ -965,7 +965,7 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
             .code = &.{ 0xD0, 0x6F, 0x14, 0x00, 0x0B }, // ref.null externref; call_ref 0
         }};
         const mod = core_types.WasmModule{ .types = &.{ft_void_void}, .functions = &funcs };
-        try std.testing.expectError(error.BaselineUnsupported, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.BaselineUnsupported, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 
     // 6. Pop below enclosing block's ctrl_floor -> InvalidBytecode
@@ -978,7 +978,7 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
             .code = &.{ 0x41, 7, 0x02, 0x40, 0x1A, 0x0B, 0x0B }, // i32.const 7; block; drop; end; end
         }};
         const mod = core_types.WasmModule{ .types = &.{ft_void_i32}, .functions = &funcs };
-        try std.testing.expectError(error.InvalidBytecode, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.InvalidBytecode, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 
     // 7. Stack-clash guard: frame >= 4096 bytes returns BaselineUnsupported
@@ -992,7 +992,7 @@ test "#1138: security — Tier-0 self-validates closure, ValKind, ctrl_floor, ca
             .code = &.{0x0B},
         }};
         const mod = core_types.WasmModule{ .types = &.{ft_void_void}, .functions = &funcs };
-        try std.testing.expectError(error.BaselineUnsupported, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.BaselineUnsupported, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 }
 
@@ -1011,7 +1011,7 @@ test "the operand of a memory access can have a memory index and a long offset" 
             .functions = &.{.{ .type_idx = 0, .func_type = func_type, .local_count = 0, .locals = &.{}, .code = body }},
             .memories = &.{.{ .limits = .{ .min = 1 } }},
         };
-        const result = try wamr.baseline_x86_64.compileFunction(&module, 0, &.{}, arena.allocator(), .{});
+        const result = try zamr.baseline_x86_64.compileFunction(&module, 0, &.{}, arena.allocator(), .{});
         if (expected) |code| try std.testing.expectEqualSlices(u8, code, result.code);
         expected = result.code;
     }
@@ -1191,7 +1191,7 @@ test "#1138: security — loader rejects TypeMismatch even when i32.const 123 (0
             .code = &.{ 0x41, 1, 0x41, 2, 0x41, 1, 0x1C, 0x01, 0xFF, 0x0B },
         }};
         const mod = core_types.WasmModule{ .types = &.{ft}, .functions = &funcs };
-        try std.testing.expectError(error.BaselineUnsupported, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.BaselineUnsupported, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 
     // 3. Tier-0 ref.null with positive concrete type index 111 (signed LEB 0xEF 0x00) -> BaselineUnsupported.
@@ -1205,7 +1205,7 @@ test "#1138: security — loader rejects TypeMismatch even when i32.const 123 (0
             .code = &.{ 0xD0, 0xEF, 0x00, 0x0B },
         }};
         const mod = core_types.WasmModule{ .types = &.{ft}, .functions = &funcs };
-        try std.testing.expectError(error.BaselineUnsupported, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.BaselineUnsupported, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 
     // 4. Tier-0 rejects table64 modules cleanly -> BaselineUnsupported.
@@ -1220,7 +1220,7 @@ test "#1138: security — loader rejects TypeMismatch even when i32.const 123 (0
         }};
         const tables = [_]core_types.TableType{.{ .elem_type = .funcref, .limits = .{ .min = 1 }, .is_table64 = true }};
         const mod = core_types.WasmModule{ .types = &.{ft}, .functions = &funcs, .tables = &tables };
-        try std.testing.expectError(error.BaselineUnsupported, wamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
+        try std.testing.expectError(error.BaselineUnsupported, zamr.baseline_x86_64.compileFunction(&mod, 0, &.{}, gpa, .{}));
     }
 }
 
@@ -1315,8 +1315,8 @@ test "#1138: component precompileComponentInMemory forwards lazy_local_indices i
 
     var comp_arena = std.heap.ArenaAllocator.init(gpa);
     defer comp_arena.deinit();
-    const parsed_comp = try wamr.component_loader.load(comp.items, comp_arena.allocator());
-    var comp_inst = try wamr.component_instance.instantiateWithOptions(
+    const parsed_comp = try zamr.component_loader.load(comp.items, comp_arena.allocator());
+    var comp_inst = try zamr.component_instance.instantiateWithOptions(
         &parsed_comp,
         gpa,
         in_mem.instantiationOptions(),

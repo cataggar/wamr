@@ -4,13 +4,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wamr = @import("wamr");
+const zamr = @import("zamr");
 
-const cwasm_cache = wamr.cwasm_cache;
-const component_aot_compile = wamr.component_aot_compile;
-const aot_loader = wamr.aot_loader;
-const aot_runtime = wamr.aot_runtime;
-const core_types = wamr.types;
+const cwasm_cache = zamr.cwasm_cache;
+const component_aot_compile = zamr.component_aot_compile;
+const aot_loader = zamr.aot_loader;
+const aot_runtime = zamr.aot_runtime;
+const core_types = zamr.types;
 const testing = std.testing;
 
 const can_exec_aot = switch (builtin.cpu.arch) {
@@ -43,8 +43,8 @@ fn effectiveUid() u32 {
 /// Fake but structurally valid payload (AOT magic + version prefix).
 fn fakeCwasm(comptime body: []const u8) [8 + body.len]u8 {
     var out: [8 + body.len]u8 = undefined;
-    std.mem.writeInt(u32, out[0..4], wamr.emit_aot.aot_magic, .little);
-    std.mem.writeInt(u32, out[4..8], wamr.emit_aot.aot_version, .little);
+    std.mem.writeInt(u32, out[0..4], zamr.emit_aot.aot_magic, .little);
+    std.mem.writeInt(u32, out[4..8], zamr.emit_aot.aot_version, .little);
     @memcpy(out[8..], body);
     return out;
 }
@@ -136,7 +136,7 @@ test "cwasm_cache: key is stable and sensitive to identity, input, and codegen o
 
     const variants = [_]?cwasm_cache.Key{
         cwasm_cache.cacheKey(cwasm_cache.compiler_build_id, "other-caller-identity", &core_wasm, base),
-        cwasm_cache.cacheKey("src=other-wamr-build;options=", test_identity, &core_wasm, base),
+        cwasm_cache.cacheKey("src=other-zamr-build;options=", test_identity, &core_wasm, base),
         testKey(&changed_input, base),
         testKey(&core_wasm, full),
         testKey(&core_wasm, no_opt),
@@ -161,7 +161,7 @@ test "cwasm_cache: key is stable and sensitive to identity, input, and codegen o
 }
 
 test "cwasm_cache: options that cannot be replayed from an artifact bypass the cache" {
-    var metrics: wamr.component_aot_compile.PrecompileOptions = .{};
+    var metrics: zamr.component_aot_compile.PrecompileOptions = .{};
     var m: @TypeOf(metrics.metrics.?.*) = .{};
     metrics.metrics = &m;
     var lazy: cwasm_cache.PrecompileOptions = .{};
@@ -179,11 +179,11 @@ test "cwasm_cache: options that cannot be replayed from an artifact bypass the c
         try testing.expect(testKey(&core_wasm, opts) == null);
     }
 
-    const saved = wamr.aot_bisect.global;
-    defer wamr.aot_bisect.global = saved;
-    wamr.aot_bisect.global = .{ .limit = .{ .n = 1 } };
+    const saved = zamr.aot_bisect.global;
+    defer zamr.aot_bisect.global = saved;
+    zamr.aot_bisect.global = .{ .limit = .{ .n = 1 } };
     try testing.expect(testKey(&core_wasm, .{}) == null);
-    wamr.aot_bisect.global = saved;
+    zamr.aot_bisect.global = saved;
     try testing.expect(testKey(&core_wasm, .{}) != null);
 
     // A bypassed compile still succeeds and never touches the cache.
@@ -454,7 +454,7 @@ test "cwasm_cache: defaultDir honours XDG_CACHE_HOME, HOME, and the platform lay
     try env.put("HOME", "/home/u");
     const home_dir = try cwasm_cache.defaultDir(testing.allocator, &env);
     defer testing.allocator.free(home_dir);
-    const expected_home = if (comptime builtin.os.tag.isDarwin()) "/home/u/Library/Caches/wamr/cwasm" else "/home/u/.cache/wamr/cwasm";
+    const expected_home = if (comptime builtin.os.tag.isDarwin()) "/home/u/Library/Caches/zamr/cwasm" else "/home/u/.cache/zamr/cwasm";
     try testing.expectEqualStrings(expected_home, home_dir);
 
     try env.put("XDG_CACHE_HOME", "relative/ignored");
@@ -465,25 +465,25 @@ test "cwasm_cache: defaultDir honours XDG_CACHE_HOME, HOME, and the platform lay
     try env.put("XDG_CACHE_HOME", "/xdg");
     const xdg = try cwasm_cache.defaultDir(testing.allocator, &env);
     defer testing.allocator.free(xdg);
-    try testing.expectEqualStrings("/xdg/wamr/cwasm", xdg);
+    try testing.expectEqualStrings("/xdg/zamr/cwasm", xdg);
 }
 
 test "cwasm_cache: hostIdentity fingerprints the running executable" {
     var buf: [cwasm_cache.identity_buf_len]u8 = undefined;
     const id = cwasm_cache.hostIdentity(testing.io, &buf) orelse return error.SkipZigTest;
-    try testing.expect(std.mem.indexOf(u8, id, wamr.version.string) != null);
+    try testing.expect(std.mem.indexOf(u8, id, zamr.version.string) != null);
     try testing.expect(std.mem.indexOf(u8, id, "mtime=") != null);
     var buf2: [cwasm_cache.identity_buf_len]u8 = undefined;
     try testing.expectEqualStrings(id, cwasm_cache.hostIdentity(testing.io, &buf2).?);
 }
 
 test "cwasm_cache: a different compiler build identity misses" {
-    // build.zig bakes a digest of the wamr sources plus every build option
-    // into the compiler; an upgraded wamr library under an unchanged host
+    // build.zig bakes a digest of the zamr sources plus every build option
+    // into the compiler; an upgraded zamr library under an unchanged host
     // executable therefore keys differently.
     try testing.expect(std.mem.startsWith(u8, cwasm_cache.compiler_build_id, "src="));
     try testing.expect(std.mem.indexOf(u8, cwasm_cache.compiler_build_id, "jit=") != null);
-    const upgraded = "src=upgraded-wamr-library;options=";
+    const upgraded = "src=upgraded-zamr-library;options=";
     const k = testKey(&core_wasm, .{}).?;
     try testing.expect(!std.mem.eql(u8, &k, &cwasm_cache.cacheKey(upgraded, test_identity, &core_wasm, .{}).?));
     try testing.expect(cwasm_cache.cacheKey("", test_identity, &core_wasm, .{}) == null);

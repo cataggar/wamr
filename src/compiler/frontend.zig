@@ -951,7 +951,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     }
                 }
                 current_block = frame.else_block orelse {
-                    report("wamrc: else without else_block (if-frame state desync)\n", .{});
+                    report("zamrc: else without else_block (if-frame state desync)\n", .{});
                     return error.InvalidBytecode;
                 };
                 frame.else_block = null; // consumed
@@ -1919,7 +1919,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                         try vreg_stack.append(allocator, hi);
                     },
                     else => {
-                        report("wamrc: unsupported misc opcode 0xFC 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
+                        report("zamrc: unsupported misc opcode 0xFC 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
                         return error.UnsupportedOpcode;
                     },
                 }
@@ -2115,7 +2115,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
                     },
 
                     else => {
-                        report("wamrc: unsupported atomic opcode 0xFE 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
+                        report("zamrc: unsupported atomic opcode 0xFE 0x{X:0>2}\n", .{@backingInt(sub_opcode)});
                         return error.UnsupportedOpcode;
                     },
                 }
@@ -2432,7 +2432,7 @@ pub fn lowerFunction(func: *const types.WasmFunction, func_type: *const types.Fu
             },
 
             else => {
-                report("wamrc: unsupported opcode 0x{X:0>2}\n", .{byte});
+                report("zamrc: unsupported opcode 0x{X:0>2}\n", .{byte});
                 return error.UnsupportedOpcode;
             },
         }
@@ -6509,7 +6509,7 @@ test "lower unreachable" {
 // emit `ret`/`ret_multi`, producing two terminators when the body fell
 // into dead code via `unreachable`/`return`/`return_call` immediately
 // before the implicit function `end`. The bytecode here mirrors what
-// `wamrc compile-component` saw in stdio-echo.wasm and tripped the IR
+// `zamrc compile-component` saw in stdio-echo.wasm and tripped the IR
 // verifier's `MultipleTerminators` (check 4) at the first pass that ran
 // with verification on (`inlineSmallFunctions` in ReleaseSafe builds).
 test "lower: function body ending in unreachable; end emits a single terminator" {

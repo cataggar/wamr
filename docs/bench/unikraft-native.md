@@ -1,7 +1,7 @@
 # Matched Linux / native Unikraft AOT evidence
 
 This is the **host-side software portion** of
-[#1046](https://github.com/cataggar/wamr/issues/1046), not a performance
+[#1046](https://github.com/wazig-dev/zamr/issues/1046), not a performance
 result or completion claim. [cataggar/unikraft#156](https://github.com/cataggar/unikraft/issues/156)
 completed the initial source-pinned, compiler-free tiny-AOT image integration,
 direct Azure Gen2 execution and ownership-checked cleanup, and supplies
@@ -36,7 +36,7 @@ failure evidence. It rejects warm-instance or version 1 declarations for this pa
 Standalone parser/capture tests do not depend on those APIs.
 
 The optional [freestanding AOT guest producer](native-guest-producer.md) now
-exposes that Session lifecycle through `wamr-aot.benchmark`, consumes the same v2
+exposes that Session lifecycle through `zamr-aot.benchmark`, consumes the same v2
 requests without host OS services, and emits bounded results/evidence through
 caller-owned transports. Actual Unikraft pages/clocks, independent build/image/
 deployment attestations and hardware/campaign qualification remain downstream.
@@ -154,11 +154,11 @@ with the base commit.
 
 Each target configuration has:
 
-* `runtime_path`: exact linked WAMR runtime artifact (the archive/object used in the
+* `runtime_path`: exact linked Zamr runtime artifact (the archive/object used in the
   native image, or the actual static compiler-free Linux embedding ELF executed,
-  **not** an unrelated hosted `wamr` executable). The runtime ELF is not automatically
+  **not** an unrelated hosted `zamr` executable). The runtime ELF is not automatically
   a complete deployment image; their identities and byte counts remain separate.
-* `compiler_path`, `compiler_version`: exact external `wamrc` executable and public
+* `compiler_path`, `compiler_version`: exact external `zamrc` executable and public
   version token. Both targets must use the same compiler bytes and source identity.
 * `compile_profile`: `null` when the compiler's profile option was omitted, or the
   explicit `unikraft-x86_64` profile. This per-target compiler/ABI setting is not
@@ -196,17 +196,17 @@ Sources, compiler identities, options, architecture, CPU model, active CPU count
 SKU and region must match. Source/build settings or guest CPU counts that cannot
 be established are pending evidence, not `"unknown"` measurements.
 For measurement plans, both targets must use a currently supported native
-Unikraft SDK WAMR source commit:
+Unikraft SDK Zamr source commit:
 `bb24e3e3f0ce5b998c0b24f6c06007d9a8ad7d20` (the Zig 0.17.0 compatibility pin
-published by `cataggar/wamr#1081` and consumed by `cataggar/unikraft#270`
+published by `wazig-dev/zamr#1081` and consumed by `cataggar/unikraft#270`
 `support/apps/wamr-aot/build-tool-contract.zig`),
 `578b5619c61c93742e9bcba0af550c0fe675acb7` (the post-Wave-12 / Zig CLI pin
-published by `cataggar/wamr#1130`),
+published by `wazig-dev/zamr#1130`),
 `370e8e83ac8298b6faa2b288714ffcc9b8798c4b` (the host receipt/ABI-proof CLI pin
-published by `cataggar/wamr#1131`), or the preserved historical
+published by `wazig-dev/zamr#1131`), or the preserved historical
 Zig 0.16.0 pin `a53205d77be3b880eb8f8b96679512ba58e2331a` (the pin consumed by
 cataggar/unikraft#163). Both targets and both compilers in a campaign must
-still report the exact same commit; mixing supported pins across targets is rejected. A different WAMR revision requires a separately qualified
+still report the exact same commit; mixing supported pins across targets is rejected. A different Zamr revision requires a separately qualified
 native image integration and an explicit adapter pin update; matching two
 unsupported revisions is not sufficient. The commit check validates a declared
 source identity against the supported SDK, not the actual build or deployed image:
@@ -296,7 +296,7 @@ zig-out/bin/bench-coremark native-abi-proof \
 # Or directly with CLI flags:
 # zig-out/bin/bench-coremark native-abi-proof \
 #   --aot zig-out/native-bench/coremark.cwasm \
-#   --source-repo . --source-commit "$WAMR_SOURCE_COMMIT" \
+#   --source-repo . --source-commit "$ZAMR_SOURCE_COMMIT" \
 #   --linux-target-abi x86_64-unknown-none-elf \
 #   --unikraft-target-abi x86_64-unknown-none-elf \
 #   --out .bench-coremark/native/coremark-abi-proof.json

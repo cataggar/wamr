@@ -1,21 +1,21 @@
-//! Hash map utilities for WAMR (replaces `bh_hashmap.h`).
+//! Hash map utilities for Zamr (replaces `bh_hashmap.h`).
 //!
 //! The C version implements a custom chained hash map with optional locking,
 //! user-supplied hash/equal/destroy callbacks, and `void *` key/value pairs.
 //! In Zig the standard library already provides high-quality hash maps, so
-//! this module simply re-exports the relevant types and adds WAMR-specific
+//! this module simply re-exports the relevant types and adds Zamr-specific
 //! convenience aliases.
 
 const std = @import("std");
 
-/// A general-purpose hash map for the WAMR runtime.
+/// A general-purpose hash map for the Zamr runtime.
 /// Wraps `std.AutoHashMap` with the allocator pattern used throughout the
 /// codebase.  Keys are hashed automatically via Zig's `autoHash`.
 pub fn HashMap(comptime K: type, comptime V: type) type {
     return std.AutoHashMap(K, V);
 }
 
-/// String-keyed hash map — common in WAMR for symbol / export lookup.
+/// String-keyed hash map — common in Zamr for symbol / export lookup.
 /// Uses `[]const u8` keys with the standard string hash & eql functions.
 pub fn StringHashMap(comptime V: type) type {
     return std.StringHashMap(V);

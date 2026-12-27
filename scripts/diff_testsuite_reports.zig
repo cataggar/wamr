@@ -323,7 +323,7 @@ test "classify parity outcomes, execution mismatches and stale entries" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const a = try parseReport(allocator,
-        \\{"results":[{"name":"suite","runtime":{"name":"wamr","version":"1"},"tests":[
+        \\{"results":[{"name":"suite","runtime":{"name":"zamr","version":"1"},"tests":[
         \\{"name":"pass","executed":true,"failures":[]},
         \\{"name":"regression","executed":true,"failures":["broken"]},
         \\{"name":"shared","executed":true,"failures":["broken"]},
@@ -348,7 +348,7 @@ test "classify parity outcomes, execution mismatches and stale entries" {
     , "b");
     const skips = try parseSkip(allocator, "{\"documented\":\"issue 1\",\"pass\":\"issue 2\",\"missing\":\"issue 3\",\"_comment\":\"ignored\"}");
     const summary = try classify(allocator, &a, &b, &skips, a.label, b.label);
-    try std.testing.expectEqualStrings("wamr 1", summary.labels.a);
+    try std.testing.expectEqualStrings("zamr 1", summary.labels.a);
     try std.testing.expectEqualStrings("wasmtime 2", summary.labels.b);
     try std.testing.expectEqualDeep(&[_]Pair{.{ "suite", "only_a" }}, summary.only_in_a);
     try std.testing.expectEqualDeep(&[_]Pair{.{ "suite", "only_b" }}, summary.only_in_b);

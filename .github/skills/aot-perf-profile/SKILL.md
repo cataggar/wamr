@@ -1,23 +1,23 @@
 ---
 name: aot-perf-profile
-description: Profile a precompiled WAMR AOT run (a component like keyvault/#798, or a core module like CoreMark/#393) on an Azure Linux x86_64 VM and attribute cycles per wasm function and per instruction class. Installs `perf` (kernel-tools), records the precompiled load+execute run, then de-anonymizes the `[JIT]` mapping that perf cannot symbolize by mapping sample IPs to `local_func` indices via the `.cwasm` function section. With the opt-in compiler sidecar it distinguishes allocator spills from wasm local/phi traffic, explicit frame scratch, fixed runtime/ABI state, and unknown frame accesses. Use for runtime-gap investigations to decide whether allocator spills, local/frame traffic, zero-extension/move overhead, bounds-checks, or dispatch dominate before committing to codegen levers.
+description: Profile a precompiled Zamr AOT run (a component like keyvault/#798, or a core module like CoreMark/#393) on an Azure Linux x86_64 VM and attribute cycles per wasm function and per instruction class. Installs `perf` (kernel-tools), records the precompiled load+execute run, then de-anonymizes the `[JIT]` mapping that perf cannot symbolize by mapping sample IPs to `local_func` indices via the `.cwasm` function section. With the opt-in compiler sidecar it distinguishes allocator spills from wasm local/phi traffic, explicit frame scratch, fixed runtime/ABI state, and unknown frame accesses. Use for runtime-gap investigations to decide whether allocator spills, local/frame traffic, zero-extension/move overhead, bounds-checks, or dispatch dominate before committing to codegen levers.
 ---
 
 # AOT perf profiling + JIT de-anonymization
 
-Attribute where a **precompiled** WAMR AOT run spends its cycles, broken
+Attribute where a **precompiled** Zamr AOT run spends its cycles, broken
 down per wasm `local_func` and per instruction class. Built for the #798
-"close the WAMR↔Wasmtime AOT runtime gap" work (the keyvault/TCGC /
+"close the Zamr↔Wasmtime AOT runtime gap" work (the keyvault/TCGC /
 SpiderMonkey workload), but applies to any precompiled component run.
 
-The hard part this skill solves: WAMR maps generated AOT code as an
+The hard part this skill solves: Zamr maps generated AOT code as an
 **anonymous RX mmap**, so `perf` lumps ~98% of the run into one
 unsymbolized `[JIT]` bucket. This skill recovers per-function and
 per-instruction attribution from the `.cwasm` layout.
 
 ## When to use
 
-- You have a precompiled WAMR run that is slower than a reference
+- You have a precompiled Zamr run that is slower than a reference
   (wasmtime/native) and need to know **what** is slow — spills vs.
   bounds-checks vs. dispatch vs. memcpy — before picking a codegen lever
   (#798 Tier 0; gates #808).
@@ -30,7 +30,7 @@ Do **not** use this skill for:
 
 - AOT *correctness* bugs (wrong output / traps) — use `aot-diff-debug`
   then `aot-pass-bisect`.
-- Compile-time cost — that's `WAMR_AOT_CODEGEN_TIMING` / pass-timing, not
+- Compile-time cost — that's `ZAMR_AOT_CODEGEN_TIMING` / pass-timing, not
   a runtime `perf record`.
 
 ## Pinned keyvault harness (preferred)
@@ -41,7 +41,7 @@ commands ad hoc. The harness validates full source revisions and SHA-256 values
 for every binary/input/mounted tree, precompiles both runtimes outside measured
 execution, requires at least five measured runs, and rejects response-byte or
 generated-file drift. It also records host/tool/input identity and the
-Wasmtime-time/WAMR-time ratio:
+Wasmtime-time/Zamr-time ratio:
 
 ```sh
 ./zig-out/bin/bench-keyvault \
@@ -50,7 +50,7 @@ Wasmtime-time/WAMR-time ratio:
   --warmups 2 --runs 7
 ```
 
-Add `--profile` to capture and attribute a WAMR perf run. In that mode missing
+Add `--profile` to capture and attribute a Zamr perf run. In that mode missing
 perf/objdump, inadequate permissions or sample count, and insufficient
 attribution coverage are hard failures; the harness never silently falls back
 to an unprofiled success. See `tests/benchmarks/keyvault/README.md` for the
@@ -82,18 +82,18 @@ cat /proc/sys/kernel/kptr_restrict         # 0 = kernel symbols visible
 # If paranoid > 1:  sudo sysctl kernel.perf_event_paranoid=0
 ```
 
-## Step 2 — build wamr/wamrc (ReleaseFast, isolated cache)
+## Step 2 — build zamr/zamrc (ReleaseFast, isolated cache)
 
 The bench/perf convention is **ReleaseFast** (a Debug host inflates
 host-side symbols; the generated AOT code is identical either way). Per
 #374, isolate the Zig cache per worktree.
 
 ```sh
-cd <wamr>
+cd <zamr>
 unset ZIG_LOCAL_CACHE_DIR
 export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-global-cache"
 zig build -Doptimize=fast
-./zig-out/bin/wamr version    # expect: optimize ReleaseFast
+./zig-out/bin/zamr version    # expect: optimize ReleaseFast
 ```
 
 ## Step 3 — precompile with the spill metric (compile-time ranking)
@@ -103,9 +103,9 @@ ranks functions by **emitted reloads** (`spill_ld` = real traffic) and is
 the compile-time half of the picture.
 
 ```sh
-WAMR_AOT_SPILL_METRIC=1 WAMR_AOT_SPILL_METRIC_MIN_SPILLS=1 \
-WAMR_AOT_CODEGEN_TIMING=1 WAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS=0 \
-  ./zig-out/bin/wamrc compile-component \
+ZAMR_AOT_SPILL_METRIC=1 ZAMR_AOT_SPILL_METRIC_MIN_SPILLS=1 \
+ZAMR_AOT_CODEGEN_TIMING=1 ZAMR_AOT_CODEGEN_TIMING_THRESHOLD_MS=0 \
+  ./zig-out/bin/zamrc compile-component \
   -o /work/perf/comp.cwasm.json <component>.wasm 2> spill.log
 ```
 
@@ -129,18 +129,18 @@ After the first profile identifies the runtime-hot core/function, recompile
 that selection with the versioned sidecar enabled (or enable it before a
 fresh perf capture). The diagnostic does not change native code or default
 logging. It supports x86_64 and AArch64; add `--target aarch64` to the
-`wamrc` command when compiling AArch64 code. Its parent directory must already
+`zamrc` command when compiling AArch64 code. Its parent directory must already
 exist:
 
 ```sh
 mkdir -p /work/perf/frame
-WAMR_AOT_FRAME_ATTRIBUTION=/work/perf/frame/keyvault \
-WAMR_AOT_FRAME_ATTRIBUTION_MODULE=4 \
-WAMR_AOT_FRAME_ATTRIBUTION_FUNC=6145 \
-WAMR_AOT_SPILL_METRIC=1 \
-WAMR_AOT_SPILL_METRIC_MODULE=4 \
-WAMR_AOT_SPILL_METRIC_FUNC=6145 \
-  ./zig-out/bin/wamrc compile-component \
+ZAMR_AOT_FRAME_ATTRIBUTION=/work/perf/frame/keyvault \
+ZAMR_AOT_FRAME_ATTRIBUTION_MODULE=4 \
+ZAMR_AOT_FRAME_ATTRIBUTION_FUNC=6145 \
+ZAMR_AOT_SPILL_METRIC=1 \
+ZAMR_AOT_SPILL_METRIC_MODULE=4 \
+ZAMR_AOT_SPILL_METRIC_FUNC=6145 \
+  ./zig-out/bin/zamrc compile-component \
   -o /work/perf/comp.cwasm.json <component>.wasm
 ```
 
@@ -182,43 +182,43 @@ offset/size, and normalized function bytes.
 ### Core wasm modules (e.g. CoreMark, #393)
 
 For a **single core module** (not a component) — CoreMark, a microbench,
-any `.wasm` core — use `wamrc compile` instead of `compile-component`,
-and run it with `wamr run <m>.cwasm` directly (the CLI runs `.cwasm`
+any `.wasm` core — use `zamrc compile` instead of `compile-component`,
+and run it with `zamr run <m>.cwasm` directly (the CLI runs `.cwasm`
 core modules). Everything else (Steps 4–6) is identical; pass that one
 `.cwasm` to `./zig-out/bin/aot-jit-attr` (`zig build build-aot-jit-attr`) — its function indices are module-local.
 
 ```sh
-./zig-out/bin/wamrc compile tests/benchmarks/coremark/coremark_wasi.wasm \
+./zig-out/bin/zamrc compile tests/benchmarks/coremark/coremark_wasi.wasm \
   -o /work/cm/coremark.cwasm
 perf record -g --call-graph=dwarf -F 999 -o /work/cm/cm.perf -- \
-  ./zig-out/bin/wamr run /work/cm/coremark.cwasm
+  ./zig-out/bin/zamr run /work/cm/coremark.cwasm
 ./zig-out/bin/aot-jit-attr \
   --perf /work/cm/cm.perf --cwasm /work/cm/coremark.cwasm --func 10
 ```
 
-(Spill ranking from Step 3 still works on a core module: `wamrc compile`
-honours `WAMR_AOT_SPILL_METRIC=1`; there's just one module, `mod=0`.)
+(Spill ranking from Step 3 still works on a core module: `zamrc compile`
+honours `ZAMR_AOT_SPILL_METRIC=1`; there's just one module, `mod=0`.)
 
 ## Step 4 — `perf record` the precompiled run (runtime, the gate)
 
 Profile **load+execute only** (precompiled — no compile in the loop). The
-`wamr` CLI uses `--map-dir HOST::GUEST` preopens and auto-discovers a
+`zamr` CLI uses `--map-dir HOST::GUEST` preopens and auto-discovers a
 sibling `<input>.cwasm.json`, or takes `--precompiled-manifest <path>`.
 For the keyvault repro, the azure-sdk-for-zig `run.sh` is wasmtime-only;
-this skill ships `run_wamr_keyvault.sh` that mirrors its WASI preopens
-against the `wamr` binary (paths overridable via env).
+this skill ships `run_zamr_keyvault.sh` that mirrors its WASI preopens
+against the `zamr` binary (paths overridable via env).
 
 ```sh
 SKILL=.github/skills/aot-perf-profile
-perf record -g --call-graph=dwarf -F 999 -o wamr.perf -- \
-  env WAMR_BIN=$PWD/zig-out/bin/wamr MANIFEST=/work/perf/comp.cwasm.json \
-      OUT=/work/perf/out $SKILL/run_wamr_keyvault.sh
+perf record -g --call-graph=dwarf -F 999 -o zamr.perf -- \
+  env ZAMR_BIN=$PWD/zig-out/bin/zamr MANIFEST=/work/perf/comp.cwasm.json \
+      OUT=/work/perf/out $SKILL/run_zamr_keyvault.sh
 # ...or for any component:
-perf record -g --call-graph=dwarf -F 999 -o wamr.perf -- <wamr run cmd>
-perf report -i wamr.perf --stdio --sort=dso | head   # sanity: ~98% [JIT]
+perf record -g --call-graph=dwarf -F 999 -o zamr.perf -- <zamr run cmd>
+perf report -i zamr.perf --stdio --sort=dso | head   # sanity: ~98% [JIT]
 ```
 
-Expect ~98% in `[JIT]` (generated code) and <2% in the `wamr`
+Expect ~98% in `[JIT]` (generated code) and <2% in the `zamr`
 host/libc/kernel. That alone tells you **host helpers (memcpy / trap_oob
 / dispatch trampolines) are immaterial** — the cost is in generated code.
 
@@ -236,13 +236,13 @@ instruction mix.
 ```sh
 zig build build-aot-jit-attr
 # Per-function runtime ranking (which function is actually hot):
-./zig-out/bin/aot-jit-attr --perf wamr.perf --cwasm comp.4.cwasm
+./zig-out/bin/aot-jit-attr --perf zamr.perf --cwasm comp.4.cwasm
 
 # Add --func <N> to classify the hot function's instruction mix:
-./zig-out/bin/aot-jit-attr --perf wamr.perf --cwasm comp.4.cwasm --func 6145
+./zig-out/bin/aot-jit-attr --perf zamr.perf --cwasm comp.4.cwasm --func 6145
 
 # Machine-readable output + a minimum useful sample gate:
-./zig-out/bin/aot-jit-attr --perf wamr.perf --cwasm comp.4.cwasm \
+./zig-out/bin/aot-jit-attr --perf zamr.perf --cwasm comp.4.cwasm \
   --func 6145 \
   --frame-metadata /work/perf/frame/keyvault.mod4.func6145.json \
   --min-samples 5000 --json-out attribution.json
@@ -253,7 +253,7 @@ self-samples, and for `--func` the class breakdown plus the 20 hottest
 instructions. With `--frame-metadata`, it also ranks allocator contributors by
 slot/vreg/source, reports static and sampled frame-attribution coverage and
 unknowns, and requires exact reconciliation between emitted allocator
-load/store records and the sidecar's `WAMR_AOT_SPILL_METRIC` totals.
+load/store records and the sidecar's `ZAMR_AOT_SPILL_METRIC` totals.
 On x86_64, and for AArch64 functions selected for a frame sidecar,
 `spill_ld`/`spill_st` are emitter-traced totals. AArch64 metric-only runs
 retain the legacy IR estimate, including when an allocator is disabled.
@@ -293,7 +293,7 @@ mapping impossible (the accepted captures are about 99.96%).
 
 For manual diagnostics only, pass `--base 0x...`; the JSON marks that mapping
 non-authoritative and `--authoritative` rejects the override. Get candidates from
-`perf script -i wamr.perf --show-mmap-events | grep '//anon' | grep -E 'r[w-]xp'`.
+`perf script -i zamr.perf --show-mmap-events | grep '//anon' | grep -E 'r[w-]xp'`.
 
 Static sidecar/cwasm validation (no perf needed) is useful before a long run:
 
@@ -325,7 +325,7 @@ contains both lowered-local frame traffic and allocator spills across a call.
 To decide whether the hot function is **register-supply-bound** vs.
 **spill-quality-bound** without writing real codegen: temporarily add
 GPRs to `x86_64_alloc_regs` / `x86_64_callee_saved_indices` in
-`src/compiler/codegen/x86_64/compile.zig`, rebuild wamrc, re-run Step 3,
+`src/compiler/codegen/x86_64/compile.zig`, rebuild zamrc, re-run Step 3,
 and diff the hot fn's `spill_ld`. **The metric is computed from the
 allocation, so it is valid even though the emitted code is wrong** — just
 do not *run* that build. (Worked example: 8→13 GPRs cut the keyvault hot
@@ -350,7 +350,7 @@ with Step 5 before optimizing the compile-time "monster".
 
 ## Worked example (#393 CoreMark, captured 2026-06)
 
-Same tooling on the core module `coremark_wasi.wasm` (`wamr run`, 16.5 s):
+Same tooling on the core module `coremark_wasi.wasm` (`zamr run`, 16.5 s):
 
 | metric | value |
 |---|---|
@@ -379,12 +379,12 @@ distinguishes the two workload classes directly.
 ## References
 
 - Issue #798 — the runtime-gap tracker + lever list this profiles for.
-- Issue #808 / PRs #809, #810 — the `WAMR_AOT_SPILL_METRIC*` diagnostic
+- Issue #808 / PRs #809, #810 — the `ZAMR_AOT_SPILL_METRIC*` diagnostic
   (`src/compiler/codegen/timing.zig:printSpill`,
   `src/compiler/ir/passes.zig:spillMetricOptionsFromEnv`).
 - `src/compiler/codegen/frame_attribution.zig` and the x86_64/AArch64
   `compile.zig`/`emit.zig` backends — schema, slot/source metadata, and exact
-  final-emission native ranges behind `WAMR_AOT_FRAME_ATTRIBUTION*`.
+  final-emission native ranges behind `ZAMR_AOT_FRAME_ATTRIBUTION*`.
 - `src/runtime/aot/loader.zig:parseFunctionSection` — the `.cwasm`
   function section (`type=3`: count then `(offset:u32, type_idx:u32)`)
   that `scripts/aot_jit_attr.zig` parses for `func_offsets[]`. Text section is

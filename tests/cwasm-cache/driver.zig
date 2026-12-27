@@ -1,41 +1,41 @@
-//! End-to-end driver for `wamr run --cache[=DIR]` / `--cache-clear` (#1141).
+//! End-to-end driver for `zamr run --cache[=DIR]` / `--cache-clear` (#1141).
 //!
-//! Runs the just-built `-Djit=true` `wamr` against a tiny WASI module and
-//! checks, via the `WAMR_AOT_DEBUG=1` cache diagnostics on stderr, that:
+//! Runs the just-built `-Djit=true` `zamr` against a tiny WASI module and
+//! checks, via the `ZAMR_AOT_DEBUG=1` cache diagnostics on stderr, that:
 //!   * the first run misses and stores an entry; the next run hits;
-//!   * a different JIT tier (`WAMR_JIT_FULL_OPT=1`, x86_64) or `--fuel` misses;
+//!   * a different JIT tier (`ZAMR_JIT_FULL_OPT=1`, x86_64) or `--fuel` misses;
 //!   * a corrupt entry falls back to a fresh compile and is replaced;
 //!   * an unusable cache directory never fails the run;
 //!   * `--cache-clear` with no input clears only cache-owned files and exits;
 //!   * `--cache-clear` before a run forces a recompile;
-//!   * bare `--cache` uses `$XDG_CACHE_HOME/wamr/cwasm`;
+//!   * bare `--cache` uses `$XDG_CACHE_HOME/zamr/cwasm`;
 //!   * a group/other-writable or symlinked cache directory is refused, and
 //!     `--cache-clear` deletes nothing through it (final or intermediate
 //!     symlink);
-//!   * `wamr serve` parses the same flags (`--cache-clear` with no
+//!   * `zamr serve` parses the same flags (`--cache-clear` with no
 //!     component clears and exits; `--cache=` is rejected).
 //! On Windows the cache fails closed (ACLs are not verified), so the driver
 //! only checks that `--cache` runs succeed without writing anything and that
 //! `--cache-clear` fails.
 //!
-//! Components (`wamr run`/`wamr serve` on a component) need the AOT
+//! Components (`zamr run`/`zamr serve` on a component) need the AOT
 //! trampoline pool, unavailable on Windows and macOS-aarch64, so per-core
 //! component caching is covered by `src/tests/cwasm_cache_test.zig`.
 //!
-//! Usage: `cwasm-cache-driver <wamr_exe> <hello_stdout.wasm> <scratch_dir>`
+//! Usage: `cwasm-cache-driver <zamr_exe> <hello_stdout.wasm> <scratch_dir>`
 //!
 //! Exit 0 (silently) on success; non-zero with a message on stderr otherwise.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-const usage = "usage: cwasm-cache-driver <wamr_exe> <hello_stdout.wasm> <scratch_dir>\n";
+const usage = "usage: cwasm-cache-driver <zamr_exe> <hello_stdout.wasm> <scratch_dir>\n";
 const expected_stdout = "hello from jit\n";
 
 const Ctx = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    wamr_exe: []const u8,
+    zamr_exe: []const u8,
     wasm: []const u8,
     env: std.process.Environ.Map,
 
@@ -49,7 +49,7 @@ const Ctx = struct {
         for (extra_env) |kv| try env.put(kv[0], kv[1]);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.allocator);
-        try argv.appendSlice(self.allocator, &.{ self.wamr_exe, sub });
+        try argv.appendSlice(self.allocator, &.{ self.zamr_exe, sub });
         try argv.appendSlice(self.allocator, args);
         return std.process.run(self.allocator, self.io, .{
             .argv = argv.items,
@@ -58,7 +58,7 @@ const Ctx = struct {
         });
     }
 
-    /// Run `wamr run <args> <wasm>`; require a clean exit with the guest's
+    /// Run `zamr run <args> <wasm>`; require a clean exit with the guest's
     /// stdout and `needle` (when non-empty) in stderr.
     fn expectRun(self: *Ctx, label: []const u8, extra_env: []const [2][]const u8, args: []const []const u8, needle: []const u8) !void {
         var full: std.ArrayList([]const u8) = .empty;
@@ -77,7 +77,7 @@ const Ctx = struct {
         }
     }
 
-    /// Run `wamr <sub> <args>`; require exit `code`, no stdout, and `needle`
+    /// Run `zamr <sub> <args>`; require exit `code`, no stdout, and `needle`
     /// in stderr.
     fn expectExit(self: *Ctx, label: []const u8, sub: []const u8, args: []const []const u8, code: u8, needle: []const u8) !void {
         const r = try self.runSub(sub, &.{}, args);
@@ -154,13 +154,13 @@ pub fn main(init: std.process.Init) !void {
     var ctx: Ctx = .{
         .io = io,
         .allocator = allocator,
-        .wamr_exe = args[1],
+        .zamr_exe = args[1],
         .wasm = args[2],
         .env = try init.environ_map.clone(allocator),
     };
-    for ([_][]const u8{ "WAMR_JIT_FULL_OPT", "WAMR_JIT_TIER", "WAMR_JIT_TIER1_THRESHOLD", "XDG_CACHE_HOME", "LOCALAPPDATA" }) |k|
+    for ([_][]const u8{ "ZAMR_JIT_FULL_OPT", "ZAMR_JIT_TIER", "ZAMR_JIT_TIER1_THRESHOLD", "XDG_CACHE_HOME", "LOCALAPPDATA" }) |k|
         _ = ctx.env.swapRemove(k);
-    try ctx.env.put("WAMR_AOT_DEBUG", "1");
+    try ctx.env.put("ZAMR_AOT_DEBUG", "1");
 
     if (builtin.os.tag == .windows) {
         try ctx.expectRun("windows fails closed", &.{}, &.{cache_flag}, "cwasm cache disabled");
@@ -180,8 +180,8 @@ pub fn main(init: std.process.Init) !void {
     // Without a baseline tier the default is the same fully optimized code.
     const tiered = builtin.cpu.arch == .x86_64;
     const entries: usize = if (tiered) 3 else 2;
-    try ctx.expectRun("full optimization has its own entry", &.{.{ "WAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, if (tiered) "cwasm cache miss" else "cwasm cache hit");
-    try ctx.expectRun("full optimization hits", &.{.{ "WAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, "cwasm cache hit");
+    try ctx.expectRun("full optimization has its own entry", &.{.{ "ZAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, if (tiered) "cwasm cache miss" else "cwasm cache hit");
+    try ctx.expectRun("full optimization hits", &.{.{ "ZAMR_JIT_FULL_OPT", "1" }}, &.{cache_flag}, "cwasm cache hit");
     try ctx.expectRun("fuel misses", &.{}, &.{ cache_flag, "--fuel=100000000" }, "cwasm cache miss");
     try ctx.expectRun("fuel hits", &.{}, &.{ cache_flag, "--fuel=100000000" }, "cwasm cache hit");
     try expectEntries(io, "option-sensitive keys", cache_dir, entries);
@@ -242,7 +242,7 @@ pub fn main(init: std.process.Init) !void {
     try expectEntries(io, "clear-only", cache_dir, 0);
     _ = try cwd.statFile(io, keep, .{});
 
-    // `wamr serve` shares the flags; a component cannot be served here, but
+    // `zamr serve` shares the flags; a component cannot be served here, but
     // clear-only and argument validation need none.
     try ctx.expectRun("repopulate", &.{}, &.{cache_flag}, "cwasm cache miss");
     try ctx.expectExit("serve clear-only", "serve", &.{ cache_flag, "--cache-clear" }, 0, "removed 1 cached .cwasm file(s)");
@@ -256,7 +256,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Bare `--cache` resolves the platform default under the scratch dir.
     const default_base = try std.fs.path.join(allocator, &.{ scratch, "default-base" });
-    const default_cache = try std.fs.path.join(allocator, &.{ default_base, "wamr", "cwasm" });
+    const default_cache = try std.fs.path.join(allocator, &.{ default_base, "zamr", "cwasm" });
     cwd.deleteTree(io, default_base) catch {};
     const base_var = if (builtin.os.tag == .windows) "LOCALAPPDATA" else "XDG_CACHE_HOME";
     try ctx.expectRun("default dir stores", &.{.{ base_var, default_base }}, &.{"--cache"}, "cwasm cache miss");
